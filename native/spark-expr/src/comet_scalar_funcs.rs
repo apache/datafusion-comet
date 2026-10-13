@@ -32,7 +32,7 @@ use crate::math_funcs::SparkGreatestLeast;
 use crate::{
     spark_ceil, spark_day_name, spark_decimal_div, spark_decimal_integral_div, spark_floor,
     spark_isnan, spark_lpad, spark_make_decimal, spark_month_name, spark_read_side_padding,
-    spark_round, spark_rpad, spark_sequence, spark_sequence_recomputed, spark_to_time, spark_unhex,
+    spark_round, spark_rpad, spark_sequence_recomputed, spark_to_time, spark_unhex,
     spark_unscaled_value, EvalMode, SparkArrayExtrema, SparkArrayPositionFunc, SparkArrayRemove,
     SparkArraySetOp, SparkArraySlice, SparkArraySort, SparkArraysOverlap, SparkContains,
     SparkDateDiff, SparkDateFromUnixDate, SparkDateTrunc, SparkDayOfWeek, SparkFlatten,
@@ -131,9 +131,9 @@ pub fn create_comet_physical_fun_with_eval_mode(
         "ceil" => {
             make_comet_scalar_udf!("ceil", spark_ceil, data_type)
         }
-        "spark_sequence" => {
-            make_comet_scalar_udf!("spark_sequence", spark_sequence, data_type)
-        }
+        "spark_sequence" => datafusion::common::internal_err!(
+            "spark_sequence requires the task memory pool; construct SparkSequence in the planner"
+        ),
         "spark_sequence_recomputed" => {
             make_comet_scalar_udf!(
                 "spark_sequence_recomputed",
