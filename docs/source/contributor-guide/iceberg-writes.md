@@ -502,9 +502,10 @@ for Spark 4.2 or 4.3, so both profiles build against the 4.0 runtime and the Ice
 there (`icebergAvailable` is false on both 4.2 and 4.3; Spark 4.3 is also compile-only in Stage 1).
 Only the default profile runs on every pull request.
 
-Bloom-enabled native writes additionally require an identifiable Iceberg version >= 1.10.
-With the pinned Spark 3.5 / Iceberg 1.8.1 runtime, any per-column Bloom property (including `false` enablement and standalone FPP/NDV) selects Java,
-even when the Bloom folding opt-in is enabled. Other native-write eligibility is unchanged.
+Bloom-enabled native writes require an identifiable Iceberg version >= 1.5. See the
+[user-guide runtime matrix](../user-guide/latest/iceberg.md#bloom-filters) for property and naming
+rules. Ambiguous legacy aliases and invalid lookup names use Java. Iceberg 1.6/1.7 also uses Java
+for explicit FPP properties because those releases validate them independently.
 
 Behaviour that differs between Iceberg versions, such as reflection targets, metrics conventions
 and partition path spelling, needs a test that runs on each. When you bump one of these pins, also
