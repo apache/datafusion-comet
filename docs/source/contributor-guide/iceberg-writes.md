@@ -503,7 +503,7 @@ there (`icebergAvailable` is false on both 4.2 and 4.3; Spark 4.3 is also compil
 Only the default profile runs on every pull request.
 
 Bloom-enabled native writes additionally require an identifiable Iceberg version >= 1.10.
-On the 3.4 and 3.5 profiles, any per-column Bloom property (including `false` enablement and standalone FPP/NDV) selects Java,
+With the pinned Spark 3.5 / Iceberg 1.8.1 runtime, any per-column Bloom property (including `false` enablement and standalone FPP/NDV) selects Java,
 even when the Bloom folding opt-in is enabled. Other native-write eligibility is unchanged.
 
 Behaviour that differs between Iceberg versions, such as reflection targets, metrics conventions
