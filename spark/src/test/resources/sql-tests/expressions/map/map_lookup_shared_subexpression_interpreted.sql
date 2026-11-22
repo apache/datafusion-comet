@@ -45,6 +45,9 @@ FROM test_map_lookup_interpreted
 query expect_dispatch(element_at)
 SELECT element_at(m, CAST(s AS DOUBLE)) IS NULL FROM test_map_lookup_interpreted
 
+query expect_dispatch(getmapvalue)
+SELECT m[CAST(s AS DOUBLE)] IS NULL FROM test_map_lookup_interpreted
+
 -- Native shuffle declines the hash key; JVM columnar shuffle evaluates it with Spark's projection
 query
 SELECT s FROM test_map_lookup_interpreted
