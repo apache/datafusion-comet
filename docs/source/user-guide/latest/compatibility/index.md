@@ -106,8 +106,11 @@ a result:
 - **Parquet BINARY columns read as strings.** A BINARY column without the UTF8 annotation can hold
   bytes that are not valid UTF-8 when it is read as `string`, through the read schema or
   `spark.sql.parquet.binaryAsString=true`. Comet decodes such a value in a struct field, list element
-  or map value, and in a top-level column that reaches its schema adapter as binary. Map keys and
-  top-level values that DataFusion reads directly as strings bypass decoding. See
+  or map value. It also decodes top-level columns that reach its schema adapter as binary, including
+  unannotated columns read as Arrow `Binary` with the setting on. If a `JSON` annotation or an
+  embedded `ARROW:schema` identifies a top-level column as `Utf8`, Comet reads it without UTF-8
+  validation even with the setting on. Top-level values read through the read schema and map keys
+  can also reach Arrow unchecked. See
   [Parquet](../parquet.md#reads-that-differ-from-spark).
 - **Text files.** Spark's Text reader keeps the bytes of each line as they are, so a Text file in an
   encoding other than UTF-8, such as Latin-1, holds strings that are not valid UTF-8. Comet decodes
