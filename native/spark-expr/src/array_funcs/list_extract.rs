@@ -138,6 +138,15 @@ impl PhysicalExpr for ListExtract {
             || self.child_field(input_schema)?.is_nullable())
     }
 
+    fn return_field(&self, input_schema: &Schema) -> DataFusionResult<FieldRef> {
+        Ok(Arc::new(
+            self.child_field(input_schema)?
+                .as_ref()
+                .clone()
+                .with_nullable(self.nullable(input_schema)?),
+        ))
+    }
+
     fn evaluate(&self, batch: &RecordBatch) -> DataFusionResult<ColumnarValue> {
         let child_value = self.child.evaluate(batch)?.into_array(batch.num_rows())?;
         let ordinal_value = self.ordinal.evaluate(batch)?.into_array(batch.num_rows())?;
@@ -782,5 +791,35 @@ mod test {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn test_list_extract_preserves_field_metadata() -> Result<()> {
+        let metadata = std::collections::HashMap::from([
+            ("ARROW:extension:name".to_string(), "spark.ext".to_string()),
+            ("custom_key".to_string(), "custom_val".to_string()),
+        ]);
+        let element_field =
+            Arc::new(Field::new("item", DataType::Binary, false).with_metadata(metadata.clone()));
+        let schema = Schema::new(vec![
+            Field::new("arr", DataType::List(element_field), true),
+            Field::new("idx", DataType::Int32, false),
+        ]);
+
+        let list_extract = ListExtract::new(
+            Arc::new(Column::new("arr", 0)),
+            Arc::new(Column::new("idx", 1)),
+            None,
+            true,
+            true,
+            None,
+            crate::create_query_context_map(),
+        );
+
+        let return_field = list_extract.return_field(&schema)?;
+        assert_eq!(return_field.data_type(), &DataType::Binary);
+        assert!(return_field.is_nullable());
+        assert_eq!(return_field.metadata(), &metadata);
+        Ok(())
     }
 }
