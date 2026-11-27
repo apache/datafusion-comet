@@ -57,6 +57,9 @@ object IcebergWriteProtoTranslation {
       IcebergReflection.tablePropertyConstant("PARQUET_PAGE_ROW_LIMIT")
     lazy val ParquetDictSizeBytes: String =
       IcebergReflection.tablePropertyConstant("PARQUET_DICT_SIZE_BYTES")
+    // A parquet-mr key, not a `TableProperties` constant: iceberg-java copies the table and write
+    // properties into its Parquet writer's Hadoop configuration, where `ParquetWriter` reads it.
+    val ColumnIndexTruncateLength: String = "parquet.columnindex.truncate.length"
   }
 
   /** Iceberg's numeric defaults, pulled at runtime so they stay in lock-step with the runtime. */
@@ -69,6 +72,8 @@ object IcebergWriteProtoTranslation {
       IcebergReflection.tablePropertyIntConstant("PARQUET_DICT_SIZE_BYTES_DEFAULT").toLong
     lazy val PageRowLimit: Int =
       IcebergReflection.tablePropertyIntConstant("PARQUET_PAGE_ROW_LIMIT_DEFAULT")
+    // `ParquetWriter.DEFAULT_COLUMN_INDEX_TRUNCATE_LENGTH`, private in every supported Iceberg.
+    val ColumnIndexTruncateLength: Int = 64
   }
 
   /**
@@ -126,6 +131,24 @@ object IcebergWriteProtoTranslation {
   def compressesWithBrotli(props: Map[String, String]): Boolean =
     nativeCodec(codecName(props)).contains(CompressionCodec.Brotli)
 
+  /**
+   * Why the write's column index truncation length (if set) cannot be honoured natively, or
+   * `None` when it can. iceberg-java's `ParquetWriter` reads it with Hadoop's
+   * `Configuration.getInt`, which trims the value and also accepts hex and `${var}` references.
+   * The native writer takes a trimmed decimal int only, and only a positive one: parquet-rs has
+   * no zero length, and iceberg-java fails on a negative one. Anything else falls back.
+   */
+  def columnIndexTruncateLengthRejection(props: Map[String, String]): Option[String] =
+    props.get(Keys.ColumnIndexTruncateLength).flatMap { raw =>
+      parseHadoopDecimalInt(raw) match {
+        case Some(length) if length > 0 => None
+        case _ =>
+          Some(
+            s"${Keys.ColumnIndexTruncateLength}=$raw is not a positive decimal int " +
+              "(the native writer reads only what Hadoop's Configuration.getInt reads that way)")
+      }
+    }
+
   /** Builds the parquet settings message. Pure: no SparkWrite or Iceberg `Table` access. */
   def buildParquetSettings(
       props: Map[String, String],
@@ -146,6 +169,7 @@ object IcebergWriteProtoTranslation {
       .setDictSizeBytes(dictSize)
       .setPageRowLimit(pageRowLimit)
       .setCreatedBy(createdBy)
+      .setColumnIndexTruncateLength(resolveColumnIndexTruncateLength(props))
 
     resolveCompressionLevel(props, compression).foreach(builder.setCompressionLevel)
 
@@ -255,5 +279,29 @@ object IcebergWriteProtoTranslation {
    */
   private def parseJavaInt(props: Map[String, String], key: String, default: Int): Int =
     props.get(key).map(java.lang.Integer.parseInt).getOrElse(default)
+
+  /**
+   * The gate declines any value `columnIndexTruncateLengthRejection` rejects, so throwing here is
+   * a translation-bug tripwire, as in `parseJavaInt`.
+   */
+  private def resolveColumnIndexTruncateLength(props: Map[String, String]): Int =
+    props.get(Keys.ColumnIndexTruncateLength) match {
+      case None => Defaults.ColumnIndexTruncateLength
+      case Some(raw) =>
+        parseHadoopDecimalInt(raw).filter(_ > 0).getOrElse {
+          throw new IllegalArgumentException(
+            s"Unsupported ${Keys.ColumnIndexTruncateLength} '$raw'")
+        }
+    }
+
+  private val DecimalInt = "[+-]?[0-9]+".r
+
+  // The subset of `Configuration.getInt` that is a plain decimal: `getTrimmed` (`String.trim`)
+  // and then `Integer.parseInt`. Hex, `${var}` substitution and non-ASCII digits are left out.
+  private def parseHadoopDecimalInt(raw: String): Option[Int] =
+    raw.trim match {
+      case s @ DecimalInt() => scala.util.Try(java.lang.Integer.parseInt(s)).toOption
+      case _ => None
+    }
 
 }

@@ -2320,6 +2320,12 @@ fn build_output_batch(
 /// the JVM re-derives from the footer with Iceberg's own `MetricsConfig` logic before commit.
 fn build_writer_properties(settings: &IcebergParquetWriteSettings) -> DFResult<WriterProperties> {
     let compression = compression_from_proto(settings.compression, settings.compression_level)?;
+    // `set_column_index_truncate_length` panics on zero, and a panic must not escape the JNI call.
+    if settings.column_index_truncate_length == 0 {
+        return Err(DataFusionError::Internal(
+            "column index truncate length must be positive".to_string(),
+        ));
+    }
     Ok(WriterProperties::builder()
         .set_compression(compression)
         .set_created_by(settings.created_by.clone())
@@ -2332,6 +2338,7 @@ fn build_writer_properties(settings: &IcebergParquetWriteSettings) -> DFResult<W
         .set_data_page_row_count_limit(settings.page_row_limit as usize)
         .set_statistics_enabled(EnabledStatistics::Page)
         .set_statistics_truncate_length(None)
+        .set_column_index_truncate_length(Some(settings.column_index_truncate_length as usize))
         .build())
 }
 
@@ -2502,7 +2509,24 @@ mod tests {
             dict_size_bytes: 2 * 1024 * 1024,
             page_row_limit: 20_000,
             created_by: "Apache Iceberg (Comet test)".to_string(),
+            column_index_truncate_length: 64,
         }
+    }
+
+    #[test]
+    fn translates_column_index_truncate_length() {
+        let mut settings = base_settings();
+        settings.column_index_truncate_length = 8;
+        let props = build_writer_properties(&settings).unwrap();
+        assert_eq!(props.column_index_truncate_length(), Some(8));
+    }
+
+    #[test]
+    fn rejects_zero_column_index_truncate_length() {
+        let mut settings = base_settings();
+        settings.column_index_truncate_length = 0;
+        let err = build_writer_properties(&settings).unwrap_err();
+        assert!(format!("{err}").contains("column index truncate length"));
     }
 
     #[test]
@@ -3056,6 +3080,7 @@ mod tests {
                 dict_size_bytes: 2 * 1024 * 1024,
                 page_row_limit: 20_000,
                 created_by: "Apache Iceberg (Comet integration test)".to_string(),
+                column_index_truncate_length: 64,
             };
             Arc::new(IcebergWriteCommon {
                 catalog_properties: HashMap::new(),

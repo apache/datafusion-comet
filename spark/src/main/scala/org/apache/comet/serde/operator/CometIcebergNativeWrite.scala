@@ -403,7 +403,11 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
   // rule. CometIcebergWriteActionSuite classifies the keys parquet-mr's ParquetOutputFormat and
   // ZstandardCodec declare, fails on a new one, and checks that iceberg-java writes the same bytes
   // with the inert ones set. A key read anywhere else is checked by hand on an Iceberg bump.
-  private val UnsupportedParquetMrKeys: Set[String] = Set("parquet.columnindex.truncate.length")
+  //
+  // Each of these keys is translated from the table and write properties, which iceberg-java sets
+  // over its Hadoop configuration. Set only in a Hadoop configuration, it falls back.
+  private val ParquetMrKeysReadByWriter: Set[String] =
+    Set(IcebergWriteProtoTranslation.Keys.ColumnIndexTruncateLength)
 
   private lazy val vettedParquetWriteKeys: Set[String] = Set(
     PropertyKeys.ParquetCompressionCodec,
@@ -571,11 +575,11 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
     requirePropertyAbsent(
       PropertyKeys.ParquetEnableDictionary,
       "dictionary override unsupported"),
-    requireNoUnsupportedParquetMrProperties,
+    requireNativeColumnIndexTruncateLength,
     requireRecognizedTableFileIO,
     requirePlaintextEncryptionManager,
     requirePositiveIntParquetSizes,
-    requireNoUnsupportedParquetMrHadoopSettings,
+    requireNoParquetMrKeyOnlyInHadoopConf,
     requireSupportedStorageScheme,
     requireSupportedHadoopS3Settings,
     requireSupportedS3FileIOProperties,
@@ -801,17 +805,16 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
       }
       .map { case (k, v) => s"$k=$v is not a vetted parquet write property" }
 
-  private val requireNoUnsupportedParquetMrProperties: TriggerRule = ctx =>
-    ctx.properties.keys
-      .find(UnsupportedParquetMrKeys.contains)
-      .map(k => s"$k is set (iceberg-java's Parquet writer reads it, the native writer does not)")
+  private val requireNativeColumnIndexTruncateLength: TriggerRule = ctx =>
+    IcebergWriteProtoTranslation.columnIndexTruncateLengthRejection(ctx.properties)
 
   // A HadoopFileIO hands the Parquet writer its own configuration, which carries the catalog's
   // `hadoop.*` overrides. Other FileIOs hand it a new Configuration, which loads the same site
-  // files as the session configuration.
-  private val requireNoUnsupportedParquetMrHadoopSettings: TriggerRule = ctx => {
+  // files as the session configuration. A table or write property overrides either.
+  private val requireNoParquetMrKeyOnlyInHadoopConf: TriggerRule = ctx => {
     val confs = ctx.hadoopConf +: IcebergReflection.getFileIOHadoopConf(ctx.table).toSeq
-    UnsupportedParquetMrKeys
+    ParquetMrKeysReadByWriter
+      .filterNot(ctx.properties.contains)
       .find(key => confs.exists(_.get(key) != null))
       .map(k => s"Hadoop configuration sets $k (reaches iceberg-java's writer but not native)")
   }
