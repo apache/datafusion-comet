@@ -33,6 +33,7 @@ use std::io::Cursor;
 
 use crate::jvm_bridge::OutputStreamSink;
 use crate::parquet::datetime_rebase::SPARK_VERSION_METADATA_KEY;
+use crate::parquet::objectstore::url_redaction::without_credentials;
 use crate::parquet::parquet_support::is_hdfs_scheme;
 #[cfg(feature = "hdfs-opendal")]
 use crate::parquet::parquet_support::{create_hdfs_operator, prepare_object_store_with_configs};
@@ -354,7 +355,6 @@ impl Write for OutputStreamWriter {
 }
 
 /// Parquet writer operator that writes input batches to a Parquet file
-#[derive(Debug)]
 pub struct ParquetWriterExec {
     /// Input execution plan
     input: Arc<dyn ExecutionPlan>,
@@ -569,6 +569,55 @@ impl ParquetWriterExec {
                 output_file_path
             )))
         }
+    }
+}
+
+impl Debug for ParquetWriterExec {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ParquetWriterExec")
+            .field("input", &self.input)
+            .field("output_path", &RedactedPath(&self.output_path))
+            .field("compression", &self.compression)
+            .field("partition_id", &self.partition_id)
+            .field("column_names", &self.column_names)
+            .field("output_schema", &self.output_schema)
+            .field("spark_version", &self.spark_version)
+            .field(
+                "object_store_options",
+                &RedactedOptions(&self.object_store_options),
+            )
+            .field("output_stream", &self.output_stream)
+            .field("metrics", &self.metrics)
+            .field("cache", &self.cache)
+            .finish()
+    }
+}
+
+/// Drops the userinfo and query, which can hold a password, access key ID or SAS token.
+struct RedactedPath<'a>(&'a str);
+
+impl Debug for RedactedPath<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match Url::parse(self.0) {
+            Ok(url) => Debug::fmt(without_credentials(&url).as_str(), f),
+            // Credentials cannot be stripped from a path that does not parse.
+            Err(_) => f.write_str("<unparseable>"),
+        }
+    }
+}
+
+/// Shows the option keys but not their values, which can hold object store credentials.
+struct RedactedOptions<'a>(&'a HashMap<String, String>);
+
+impl Debug for RedactedOptions<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let mut keys: Vec<_> = self.0.keys().collect();
+        keys.sort();
+        let mut m = f.debug_map();
+        for k in keys {
+            m.key(k).value(&"<redacted>");
+        }
+        m.finish()
     }
 }
 
@@ -1416,6 +1465,30 @@ mod tests {
             1,
             "the writer wrote to a failed stream"
         );
+    }
+
+    #[test]
+    fn test_parquet_writer_debug_redacts_credentials() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, true)]));
+        let memory_source = MemorySourceConfig::try_new(&[vec![]], Arc::clone(&schema), None)?;
+        let writer = ParquetWriterExec::try_new(
+            Arc::new(DataSourceExec::new(Arc::new(memory_source))),
+            "s3a://AKIDEXAMPLE:s3cretpw@bucket/part-00000.parquet?sig=sastoken".to_string(),
+            ParquetCompression::None,
+            0,
+            vec!["id".to_string()],
+            None,
+            HashMap::from([("fs.s3a.secret.key".to_string(), "supersecret".to_string())]),
+        )?;
+
+        let debug = format!("{writer:?}");
+        assert!(debug.contains("s3a://bucket/part-00000.parquet"), "{debug}");
+        assert!(debug.contains("fs.s3a.secret.key"), "{debug}");
+        for secret in ["AKIDEXAMPLE", "s3cretpw", "sastoken", "supersecret"] {
+            assert!(!debug.contains(secret), "{debug}");
+        }
+
+        Ok(())
     }
 
     #[tokio::test]
