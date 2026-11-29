@@ -1338,10 +1338,15 @@ query-stage wrappers when checking the native operator and reused exchange.</p>
 </section>
 <section id="restoring-the-spark-operator-sparkfallback">
 <h3>Restoring the Spark operator (<code class="docutils literal notranslate"><span class="pre">sparkFallback</span></code>)<a class="headerlink" href="#restoring-the-spark-operator-sparkfallback" title="Link to this heading">#</a></h3>
-<p><code class="docutils literal notranslate"><span class="pre">CometExec.originalPlan</span></code> is the Spark operator this node replaced. <code class="docutils literal notranslate"><span class="pre">CometExecRule</span></code> copies
-<code class="docutils literal notranslate"><span class="pre">originalPlan.logicalLink</span></code> onto the Comet node, which is how AQE finds the node again when it
-re-plans a stage. <code class="docutils literal notranslate"><span class="pre">RevertNativeForTransitionHeavyStages</span></code> calls <code class="docutils literal notranslate"><span class="pre">sparkFallback(newChildren)</span></code> to
-rebuild that Spark operator with the children of the reverted stage.</p>
+<p><code class="docutils literal notranslate"><span class="pre">CometExec.originalPlan</span></code> is the Spark operator this node replaced. When adaptive query execution
+(AQE) reuses a <code class="docutils literal notranslate"><span class="pre">CometExec</span></code>, <code class="docutils literal notranslate"><span class="pre">CometExecRule</span></code> preserves an existing direct link to a
+<code class="docutils literal notranslate"><span class="pre">LogicalQueryStage</span></code>. It also preserves an inherited stage link if the stage wraps the exact
+logical node referenced by <code class="docutils literal notranslate"><span class="pre">originalPlan.logicalLink</span></code>, even through nested stages. This lets AQE
+find the current stage by identity during replanning. In all other cases, the rule restores the
+direct and inherited tags separately on the Comet node itself, clearing each tag missing from
+<code class="docutils literal notranslate"><span class="pre">originalPlan</span></code>.</p>
+<p><code class="docutils literal notranslate"><span class="pre">RevertNativeForTransitionHeavyStages</span></code> calls <code class="docutils literal notranslate"><span class="pre">sparkFallback(newChildren)</span></code> to rebuild the original
+Spark operator with the children of the reverted stage.</p>
 <p>The default implementation is <code class="docutils literal notranslate"><span class="pre">originalPlan.withNewChildren(newChildren)</span></code>. It refuses a null
 <code class="docutils literal notranslate"><span class="pre">originalPlan</span></code>, an <code class="docutils literal notranslate"><span class="pre">originalPlan</span></code> that is one of the node’s own children, or a different number of
 children than the Spark operator has.</p>
