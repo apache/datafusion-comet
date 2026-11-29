@@ -202,6 +202,20 @@ SELECT g,
   regr_intercept(x, y) FILTER (WHERE keep), regr_r2(x, y) FILTER (WHERE keep)
 FROM test_regr_filtered GROUP BY g ORDER BY g
 
+-- A DISTINCT aggregate beside regr_* adds PartialMerge stages, which merge regr states and
+-- emit states again. Without GROUP BY the last stages merge states that grouped stages wrote.
+query tolerance=1e-6
+SELECT g, count(DISTINCT x),
+  regr_sxx(y, x), regr_syy(y, x), regr_sxy(y, x),
+  regr_slope(y, x), regr_intercept(y, x), regr_r2(y, x)
+FROM test_regr_filtered GROUP BY g ORDER BY g
+
+query tolerance=1e-6
+SELECT count(DISTINCT x),
+  regr_sxx(y, x), regr_syy(y, x), regr_sxy(y, x),
+  regr_slope(y, x), regr_intercept(y, x), regr_r2(y, x)
+FROM test_regr_filtered
+
 -- NaN, infinities and -0.0 through the grouped path, in y (groups 0, 2, 4) and in
 -- x (groups 1, 3, 5). Group 6 has a NaN and an infinity only in rows the FILTER drops.
 -- Group 7 has exactly one non-null pair.
