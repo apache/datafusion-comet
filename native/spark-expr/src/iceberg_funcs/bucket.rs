@@ -40,7 +40,7 @@ use std::sync::Arc;
 /// mixes the trailing 1 to 3 bytes into the hash one byte at a time, whereas the reference
 /// algorithm packs them into a single little-endian word first, so the two disagree on every
 /// input whose length is not a multiple of four.
-pub(crate) fn murmur3_32(data: &[u8]) -> i32 {
+pub fn murmur3_32(data: &[u8]) -> i32 {
     const C1: u32 = 0xcc9e_2d51;
     const C2: u32 = 0x1b87_3593;
 

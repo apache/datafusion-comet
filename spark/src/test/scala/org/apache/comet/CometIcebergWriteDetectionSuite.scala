@@ -198,13 +198,66 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
     }
   }
 
-  test("fall-back: write.object-storage.enabled=true") {
+  test("Compatible when write.object-storage.enabled=true") {
     withDetectionCatalog { _ =>
       createTable(
         "obj_store",
         partitionSpec = "",
         properties = Some("'write.object-storage.enabled'='true'"))
-      assertUnsupportedContains("obj_store", "write.object-storage.enabled")
+      assertSupportLevelIs[Compatible]("obj_store")
+    }
+  }
+
+  test("object storage layout does not bypass storage or writer setting gates") {
+    withDetectionCatalog { _ =>
+      createTable(
+        "object_hdfs",
+        partitionSpec = "",
+        properties =
+          Some("'write.object-storage.enabled'='true', 'write.data.path'='hdfs://nn/table/data'"))
+      assertUnsupportedContains(
+        planInsertWriteExec(s"$catalog.$ns.object_hdfs"),
+        "object_hdfs",
+        "unsupported storage scheme: hdfs")
+      createTable(
+        "object_settings",
+        partitionSpec = "",
+        properties =
+          Some("'write.object-storage.enabled'='true', 'write.parquet.page-version'='v2'"))
+      assertUnsupportedContains(
+        planInsertWriteExec(s"$catalog.$ns.object_settings"),
+        "object_settings",
+        "write.parquet.page-version")
+    }
+  }
+
+  test("write options do not select a layout the table provider did not adopt") {
+    withDetectionCatalog { _ =>
+      for (enabled <- Seq(false, true)) {
+        val name = s"object_options_$enabled"
+        createTable(
+          name,
+          partitionSpec = "",
+          properties = Some(s"'write.object-storage.enabled'='$enabled'"))
+        val write = dfWriteExec(
+          name,
+          "write.object-storage.enabled" -> (!enabled).toString,
+          "write.object-storage.partitioned-paths" -> "false",
+          "write.data.path" -> "hdfs://ignored/write-option")
+        assert(CometIcebergNativeWrite.getSupportLevel(write).isInstanceOf[Compatible])
+        val sparkWrite = IcebergReflection.getOuterSparkWrite(write.batchWrite).get
+        val table = IcebergReflection.getTableFromSparkWrite(sparkWrite).get
+        val layout = IcebergReflection.resolveWriteLocationLayout(table).toOption.get
+        assert(layout.objectStorage.isDefined == enabled)
+        val proto = CometIcebergNativeWrite
+          .convert(write, org.apache.comet.serde.OperatorOuterClass.Operator.newBuilder())
+          .get
+          .getIcebergWrite
+          .getCommon
+        assert(proto.hasObjectStorageLayout == enabled)
+        assert(proto.getDataLocation == layout.dataLocation)
+        if (enabled) assert(proto.getObjectStorageLayout.getIncludePartitionPaths)
+      }
     }
   }
 

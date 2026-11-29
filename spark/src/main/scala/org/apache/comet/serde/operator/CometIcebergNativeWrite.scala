@@ -472,6 +472,8 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
       properties: Map[String, String],
       sparkWrite: Any,
       hadoopConfs: LazyHadoopConfs) {
+    lazy val writeLocationLayout = IcebergReflection.resolveWriteLocationLayout(table)
+    def dataLocation: Option[String] = writeLocationLayout.toOption.map(_.dataLocation)
     def hadoopConf: Configuration = hadoopConfs.session
     def s3HadoopConf: Configuration = hadoopConfs.effective
     lazy val fileIOProperties: Map[String, String] =
@@ -547,13 +549,10 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
 
   private lazy val triggers: Seq[TriggerRule] = Seq(
     requireFormatParquet,
-    requirePropertyAbsentOrNotTrue(
-      PropertyKeys.ObjectStoreEnabled,
-      "object-storage layout unsupported"),
     requirePropertyAbsent(
       PropertyKeys.WriteLocationProviderImpl,
       "custom location provider unsupported"),
-    requireDefaultLocationProvider,
+    requireSupportedLocationProvider,
     requireSupportedFormatVersion,
     requireNoMetadataColumns,
     requireSupportedColumnTypes,
@@ -589,42 +588,13 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
       case Some(other) => Some(s"resolved write format=$other (only parquet is supported)")
     }
 
-  private def requirePropertyAbsentOrNotTrue(key: String, reason: String): TriggerRule =
-    ctx => {
-      if (ctx.properties.get(key).exists(_.equalsIgnoreCase("true"))) {
-        Some(s"$key=true ($reason)")
-      } else {
-        None
-      }
-    }
-
   private def requirePropertyAbsent(key: String, reason: String): TriggerRule =
     ctx => {
       if (ctx.properties.contains(key)) Some(s"$key is set ($reason)") else None
     }
 
-  // The property rule above only sees providers configured through table/write properties. A
-  // custom TableOperations can return a LocationProvider directly, while the native writer always
-  // generates `<data location>/<partition path>/<file>`. Admit only Iceberg's default provider;
-  // object-storage layout is already declined by the preceding property rule.
-  //
-  // Before Iceberg 1.11, iceberg-java does not preserve that TableOperations-supplied provider on
-  // executors: it reconstructs the provider from the table location and properties, so those
-  // writes use the default layout anyway. From 1.11 on, iceberg-java keeps and uses the custom
-  // provider. This gate stays unconditional and fail-closed on every Iceberg version Comet pins,
-  // so a non-default provider always falls back.
-  private val requireDefaultLocationProvider: TriggerRule = ctx =>
-    IcebergReflection.getLocationProvider(ctx.table) match {
-      case None =>
-        Some("could not resolve table.locationProvider() for native write compatibility checking")
-      case Some(provider)
-          if provider.getClass.getName == IcebergReflection.ClassNames.DEFAULT_LOCATION_PROVIDER =>
-        None
-      case Some(provider) =>
-        Some(
-          s"table.locationProvider() is ${provider.getClass.getName}, " +
-            "which the native write path would bypass")
-    }
+  private val requireSupportedLocationProvider: TriggerRule = ctx =>
+    ctx.writeLocationLayout.left.toOption
 
   // Format version 4 is still being specified, and its metadata may change under the writer.
   private val requireSupportedFormatVersion: TriggerRule = ctx =>
@@ -850,7 +820,7 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
   }
 
   private val requireSupportedStorageScheme: TriggerRule = ctx =>
-    IcebergReflection.getDataLocation(ctx.table) match {
+    ctx.dataLocation match {
       case None => Some("could not resolve the table data location")
       case Some(location) =>
         val scheme = storageScheme(location)
@@ -867,7 +837,7 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
     S3StorageSchemes.contains(storageScheme(location))
 
   private def s3DataLocation(ctx: TriggerContext): Option[String] =
-    IcebergReflection.getDataLocation(ctx.table).filter(isS3Location)
+    ctx.dataLocation.filter(isS3Location)
 
   private def unsupportedSettingsReason(namespace: String, keys: Seq[String]): Option[String] =
     keys match {
@@ -1112,12 +1082,11 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
   // native writer (only `fs.s3a.*` is bridged). Admit a gs:// data location only when the FileIO
   // Iceberg resolves for it is a GCSFileIO, whose `gcs.*` settings are forwarded.
   private val requireGcsFileIOForGcsDataLocation: TriggerRule = ctx =>
-    IcebergReflection.getDataLocation(ctx.table).filter(storageScheme(_) == "gs").flatMap {
-      location =>
-        val resolved = IcebergReflection
-          .getFileIO(ctx.table)
-          .flatMap(io => IcebergReflection.resolveFileIOClass(io, location))
-        gcsDataLocationRejection(location, resolved)
+    ctx.dataLocation.filter(storageScheme(_) == "gs").flatMap { location =>
+      val resolved = IcebergReflection
+        .getFileIO(ctx.table)
+        .flatMap(io => IcebergReflection.resolveFileIOClass(io, location))
+      gcsDataLocationRejection(location, resolved)
     }
 
   private[comet] def gcsDataLocationRejection(
@@ -1433,10 +1402,13 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
     // pinned runtime is bumped, otherwise default to 0.
     val sortOrderId =
       IcebergReflection.getOutputSortOrderIdFromSparkWrite(sparkWrite).getOrElse(0)
-    val dataLocation = IcebergReflection.getDataLocation(table).getOrElse {
-      withFallbackReason(op, "Table.locationProvider().newDataLocation reflection failed")
-      return None
+    val locationLayout = IcebergReflection.resolveWriteLocationLayout(table) match {
+      case Right(layout) => layout
+      case Left(reason) =>
+        withFallbackReason(op, reason)
+        return None
     }
+    val dataLocation = locationLayout.dataLocation
     val operationId = IcebergReflection.getOperationIdFromSparkWrite(sparkWrite).getOrElse {
       withFallbackReason(op, "SparkWrite.queryId reflection failed")
       return None
@@ -1529,7 +1501,8 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
       targetFileSizeBytes = targetFileSize,
       writerMode = writerMode,
       parquetSettings = parquetSettings,
-      catalogName = IcebergReflection.deriveCatalogName(table))
+      catalogName = IcebergReflection.deriveCatalogName(table),
+      objectStorageLayout = locationLayout.objectStorage)
 
     Some(OperatorOuterClass.IcebergWrite.newBuilder().setCommon(common).build())
   }

@@ -837,6 +837,11 @@ message IcebergParquetWriteSettings {
   string created_by = 7;
 }
 
+message IcebergObjectStorageLayout {
+  optional bool include_partition_paths = 1;
+  optional string context = 2;
+}
+
 // Broadcast payload -- one of these per write, identical for every task.
 message IcebergWriteCommon {
   // Catalog properties for FileIO (same shape as `IcebergScanCommon.catalog_properties`).
@@ -881,6 +886,8 @@ message IcebergWriteCommon {
   // string when the table has no catalog identity (e.g. HadoopTables loaded by raw path). Mirrors
   // `IcebergScanCommon.catalog_name`.
   string catalog_name = 11;
+  // Absent means DefaultLocationProvider; present means ObjectStoreLocationProvider.
+  IcebergObjectStorageLayout object_storage_layout = 12;
 }
 
 // Single Iceberg write operator. Per-task fields are populated by the JVM exec wrapper at task
