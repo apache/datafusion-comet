@@ -474,8 +474,9 @@ class ArrowCachedBatchSerializer extends SimpleMetricsCachedBatchSerializer {
   // makes a comparison against them evaluate to null and therefore prune the batch. That would
   // silently drop rows, so predicates over columns without bounds are not pushed down at all.
   // Null counts and row counts are recorded for every column, so IsNull and IsNotNull stay safe.
-  // A column that does have bounds can still be unsafe to prune on through StartsWith; see
-  // prunesOnCollatedPrefix.
+  // Spark prunes StartsWith by character count. We skip predicates with StartsWith under a
+  // non-default collation (prunesOnCollatedPrefix). Under the default binary collation,
+  // bytePrefixRange rewrites StartsWith with a malformed UTF-8 literal as byte comparisons.
   override def buildFilter(
       predicates: Seq[Expression],
       cachedAttributes: Seq[Attribute]): (Int, Iterator[CachedBatch]) => Iterator[CachedBatch] = {
