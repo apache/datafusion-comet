@@ -640,15 +640,14 @@ abstract class ParquetReadSuite extends CometTestBase {
     }
   }
 
-  test("TIMESTAMP_MILLIS overflow when Spark applies filters above the Parquet reader") {
-    val errorClass =
-      if (isSpark40Plus) "FAILED_READ_FILE.NO_HINT" else "_LEGACY_ERROR_TEMP_2064"
+  private def withFilteredMillisFile(f: Path => Unit): Unit = {
     withTempDir { dir =>
       val path = new Path(dir.toURI.toString, "part-r-0.parquet")
       val schema = MessageTypeParser.parseMessageType("""
         |message root {
         |  optional int64 id;
         |  optional int64 match_id;
+        |  optional int64 ts(TIMESTAMP_MILLIS);
         |  optional group s {
         |    optional int32 k;
         |    optional int64 ts(TIMESTAMP_MILLIS);
@@ -660,99 +659,119 @@ abstract class ParquetReadSuite extends CometTestBase {
         val record = new SimpleGroup(schema)
         record.add(0, k.toLong)
         record.add(1, 0L)
-        val nested = record.addGroup(2)
+        record.add(2, millis)
+        val nested = record.addGroup(3)
         nested.add(0, k)
         nested.add(1, millis)
         writer.write(record)
       }
       writer.close()
+      f(path)
+    }
+  }
 
+  test("TIMESTAMP_MILLIS overflow when Spark applies filters above the Parquet reader") {
+    val errorClass =
+      if (isSpark40Plus) "FAILED_READ_FILE.NO_HINT" else "_LEGACY_ERROR_TEMP_2064"
+    withFilteredMillisFile { path =>
       Seq(false, true).foreach { rowFilterPushdown =>
         withSQLConf(
           CometConf.COMET_PARQUET_ROW_FILTER_PUSHDOWN_ENABLED.key -> rowFilterPushdown.toString) {
-          readParquetFile(path.toString) { df =>
-            def checkOverflow(predicate: String): Unit = {
-              val filtered = df.where(predicate).select("s.ts")
-              assert(collect(filtered.queryExecution.executedPlan) {
-                case _: CometNativeScanExec => true
-              }.nonEmpty)
-              val error = checkSparkError(filtered, errorClass)
-              assert(new java.net.URI(error.getMessageParameters.get("path")) == path.toUri)
-              assert(error.getCause.getClass == classOf[ArithmeticException])
-              assert(error.getCause.getMessage == "long overflow")
+          val df = spark.read.parquet(path.toString)
+          def checkOverflow(predicate: String, column: String): Unit = {
+            val filtered = df.where(predicate).select(column)
+            assert(collect(filtered.queryExecution.executedPlan) { case _: CometNativeScanExec =>
+              true
+            }.nonEmpty)
+            val error = checkSparkError(filtered, errorClass)
+            assert(new java.net.URI(error.getMessageParameters.get("path")) == path.toUri)
+            assert(error.getCause.getClass == classOf[ArithmeticException])
+            assert(error.getCause.getMessage == "long overflow")
+          }
+
+          // A null-safe column comparison has no V1 filter. Comet's row filter could
+          // otherwise discard the second row before converting the selected timestamp.
+          checkOverflow("id <=> match_id", "ts")
+          checkOverflow("id <=> match_id", "s.ts")
+          checkSparkAnswerAndOperator(
+            df.where("s.k < 0").select("s.ts"),
+            Seq(classOf[CometNativeScanExec]))
+
+          if (isSpark40Plus) {
+            withSQLConf(SQLConf.NESTED_PREDICATE_PUSHDOWN_FILE_SOURCE_LIST.key -> "") {
+              checkOverflow("s.k >= 0", "s.ts")
+              checkOverflow("s.k < 0", "s.ts")
             }
-
-            def checkWithAndWithoutLimit(predicate: String): Unit = {
-              checkOverflow(predicate)
-              // Spark stops after the valid first batch. Comet can decode both rows together.
-              withSQLConf(
-                SQLConf.PARQUET_VECTORIZED_READER_BATCH_SIZE.key -> "1",
-                CometConf.COMET_BATCH_SIZE.key -> "2") {
-                val filtered = df.where(predicate).select("s.ts")
-                checkSparkAnswerAndOperator(filtered.limit(1), Seq(classOf[CometNativeScanExec]))
-
-                // The same plan can serve a partial RDD read and a full SQL collection.
-                val first = filtered.queryExecution.toRdd.take(1)
-                assert(
-                  first.length == 1 && !first.head.isNullAt(0) && first.head.getLong(0) == 0L)
-                val error = intercept[SparkException](filtered.collect())
-                assert(causeChain(error).last.isInstanceOf[ArithmeticException])
-              }
-            }
-
-            // A column-to-column comparison has no V1 filter. Comet's row filter could
-            // otherwise discard the second row before converting its timestamp.
-            checkWithAndWithoutLimit("id <=> match_id")
-            checkSparkAnswerAndOperator(
-              df.where("s.k < 0").select("s.ts"),
-              Seq(classOf[CometNativeScanExec]))
-
-            if (isSpark40Plus) {
-              withSQLConf(SQLConf.NESTED_PREDICATE_PUSHDOWN_FILE_SOURCE_LIST.key -> "") {
-                checkOverflow("s.k >= 0")
-                checkOverflow("s.k < 0")
-              }
-              withSQLConf(SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "false") {
-                checkWithAndWithoutLimit("id <=> (SELECT min(id) FROM range(2))")
-              }
+            withSQLConf(SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "false") {
+              checkOverflow("id <=> (SELECT min(id) FROM range(2))", "s.ts")
             }
           }
         }
       }
+    }
+  }
 
-      // Spark 4.x translates filters when it builds the reader. Spark 3.5 can translate
-      // them earlier when it builds the scan metadata for display.
-      if (isSpark40Plus) {
-        val nestedPushdown = SQLConf.NESTED_PREDICATE_PUSHDOWN_FILE_SOURCE_LIST.key
-        Seq(false, true).foreach { cometEnabled =>
-          withSQLConf(
-            CometConf.COMET_ENABLED.key -> cometEnabled.toString,
-            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
-            nestedPushdown -> "") {
-            val filtered = spark.read.parquet(path.toString).where("s.k < 0").select("s.ts")
-            val nativeScans = collect(filtered.queryExecution.executedPlan) {
-              case _: CometNativeScanExec => true
+  test("partial filtered TIMESTAMP_MILLIS reads can stop before an overflowing batch") {
+    withFilteredMillisFile { path =>
+      Seq(false, true).foreach { rowFilterPushdown =>
+        withSQLConf(
+          CometConf.COMET_PARQUET_ROW_FILTER_PUSHDOWN_ENABLED.key -> rowFilterPushdown.toString,
+          SQLConf.PARQUET_VECTORIZED_READER_BATCH_SIZE.key -> "1",
+          CometConf.COMET_BATCH_SIZE.key -> "2") {
+          val df = spark.read.parquet(path.toString)
+          def checkPartialRead(predicate: String): Unit = {
+            val filtered = df.where(predicate).select("s.ts")
+            checkSparkAnswerAndOperator(filtered.limit(1), Seq(classOf[CometNativeScanExec]))
+
+            // The same plan can serve a partial RDD read and a full SQL collection.
+            val first = filtered.queryExecution.toRdd.take(1)
+            assert(first.length == 1 && !first.head.isNullAt(0) && first.head.getLong(0) == 0L)
+            val error = intercept[SparkException](filtered.collect())
+            assert(causeChain(error).last.isInstanceOf[ArithmeticException])
+          }
+
+          checkPartialRead("id <=> match_id")
+          if (isSpark40Plus) {
+            withSQLConf(SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "false") {
+              checkPartialRead("id <=> (SELECT min(id) FROM range(2))")
             }
-            assert(nativeScans.nonEmpty == cometEnabled)
-            withSQLConf(nestedPushdown -> "parquet") {
-              assert(filtered.collect().isEmpty)
-            }
-            // Spark reuses the reader that prunes the overflowing row group.
-            assert(filtered.collect().isEmpty)
           }
         }
+      }
+    }
+  }
 
-        val owner = spark.newSession()
-        val pushdown = SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key
-        owner.conf.set(SQLConf.USE_V1_SOURCE_LIST.key, "parquet")
-        owner.conf.set(pushdown, "true")
-        withGlobalTempView("millis_overflow") {
-          owner.read.parquet(path.toString).createGlobalTempView("millis_overflow")
-          withSQLConf(pushdown -> "false") {
-            val shared = spark.table("global_temp.millis_overflow")
-            val filtered = shared.where("id <=> (SELECT min(id) FROM range(2, 4))").select("s.ts")
-            checkSparkAnswerAndOperator(filtered, Seq(classOf[CometNativeScanExec]))
-          }
+  test("filtered TIMESTAMP_MILLIS reads retain the pushdown setting from reader construction") {
+    assume(isSpark40Plus, "Spark 3.5 can translate filters earlier when displaying scan metadata")
+    withFilteredMillisFile { path =>
+      val nestedPushdown = SQLConf.NESTED_PREDICATE_PUSHDOWN_FILE_SOURCE_LIST.key
+      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false", nestedPushdown -> "") {
+        val filtered = spark.read.parquet(path.toString).where("s.k < 0").select("s.ts")
+        assert(collect(filtered.queryExecution.executedPlan) { case _: CometNativeScanExec =>
+          true
+        }.nonEmpty)
+        withSQLConf(nestedPushdown -> "parquet") {
+          assert(filtered.collect().isEmpty)
+        }
+        // The cached reader still prunes the overflowing row group.
+        assert(filtered.collect().isEmpty)
+      }
+    }
+  }
+
+  test("filtered TIMESTAMP_MILLIS reads use the Parquet relation owner's pushdown setting") {
+    assume(isSpark40Plus, "Spark 4.0+ can push down the resolved scalar subquery")
+    withFilteredMillisFile { path =>
+      val owner = spark.newSession()
+      val pushdown = SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key
+      owner.conf.set(SQLConf.USE_V1_SOURCE_LIST.key, "parquet")
+      owner.conf.set(pushdown, "true")
+      withGlobalTempView("millis_overflow") {
+        owner.read.parquet(path.toString).createGlobalTempView("millis_overflow")
+        withSQLConf(pushdown -> "false") {
+          val shared = spark.table("global_temp.millis_overflow")
+          val filtered = shared.where("id <=> (SELECT min(id) FROM range(2, 4))").select("s.ts")
+          checkSparkAnswerAndOperator(filtered, Seq(classOf[CometNativeScanExec]))
         }
       }
     }

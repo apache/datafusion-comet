@@ -18,7 +18,7 @@
 use std::io::Write;
 use std::sync::Arc;
 
-use crate::parquet::parquet_exec::init_datasource_exec;
+use crate::parquet::parquet_exec::{init_datasource_exec, ParquetScanFilters};
 use crate::parquet::parquet_support::ObjectStoreBackend;
 use arrow::array::{ArrayRef, Int32Array};
 use arrow::compute::cast;
@@ -110,7 +110,7 @@ pub(super) fn parquet_scan(
             })
             .collect()],
         Some(projection),
-        data_filters,
+        data_filters.map(ParquetScanFilters::pushed),
         None,
         "UTC",
         true,

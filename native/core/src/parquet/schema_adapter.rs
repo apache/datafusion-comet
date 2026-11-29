@@ -51,7 +51,7 @@ use std::sync::Arc;
 
 /// Tag scan predicates that Spark evaluates only after decoding. The file's
 /// timestamp units are available only when the reader adapts the predicates.
-pub(crate) fn protect_timestamp_overflow(
+pub(super) fn protect_timestamp_overflow(
     predicates: Vec<Arc<dyn PhysicalExpr>>,
     required_schema: &SchemaRef,
 ) -> Vec<Arc<dyn PhysicalExpr>> {
@@ -67,7 +67,7 @@ pub(crate) fn protect_timestamp_overflow(
     predicates
         .into_iter()
         .map(|predicate| {
-            Arc::new(CometOnlyPredicate {
+            Arc::new(DeferrablePredicate {
                 predicate,
                 timestamp_roots: Arc::clone(&timestamp_roots),
             }) as Arc<dyn PhysicalExpr>
@@ -75,32 +75,34 @@ pub(crate) fn protect_timestamp_overflow(
         .collect()
 }
 
+/// The filter above the scan re-evaluates every data predicate, so this copy
+/// can return true until the file adapter determines whether pruning is safe.
 #[derive(Debug, Eq)]
-pub(super) struct CometOnlyPredicate {
+struct DeferrablePredicate {
     predicate: Arc<dyn PhysicalExpr>,
     timestamp_roots: Arc<[FieldRef]>,
 }
 
-impl PartialEq for CometOnlyPredicate {
+impl PartialEq for DeferrablePredicate {
     fn eq(&self, other: &Self) -> bool {
         self.predicate.eq(&other.predicate) && self.timestamp_roots == other.timestamp_roots
     }
 }
 
-impl Hash for CometOnlyPredicate {
+impl Hash for DeferrablePredicate {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.predicate.hash(state);
         self.timestamp_roots.hash(state);
     }
 }
 
-impl Display for CometOnlyPredicate {
+impl Display for DeferrablePredicate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         Display::fmt(&self.predicate, f)
     }
 }
 
-impl PhysicalExpr for CometOnlyPredicate {
+impl PhysicalExpr for DeferrablePredicate {
     fn data_type(&self, schema: &Schema) -> DataFusionResult<DataType> {
         self.predicate.data_type(schema)
     }
@@ -110,7 +112,6 @@ impl PhysicalExpr for CometOnlyPredicate {
     }
 
     fn evaluate(&self, _batch: &RecordBatch) -> DataFusionResult<ColumnarValue> {
-        // Before per-file adaptation, pruning could still mask an overflow.
         Ok(ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))))
     }
 
@@ -123,7 +124,7 @@ impl PhysicalExpr for CometOnlyPredicate {
         children: Vec<Arc<dyn PhysicalExpr>>,
     ) -> DataFusionResult<Arc<dyn PhysicalExpr>> {
         let [predicate] = children.as_slice() else {
-            return datafusion::common::internal_err!("Expected one child for CometOnlyPredicate");
+            return datafusion::common::internal_err!("Expected one child for DeferrablePredicate");
         };
         Ok(Arc::new(Self {
             predicate: Arc::clone(predicate),
@@ -1204,11 +1205,12 @@ struct SparkPhysicalExprAdapter {
 
 impl PhysicalExprAdapter for SparkPhysicalExprAdapter {
     fn rewrite(&self, expr: Arc<dyn PhysicalExpr>) -> DataFusionResult<Arc<dyn PhysicalExpr>> {
-        // All tagged predicates in the opener's conjunction share one projection.
+        // A bare projection column cannot contain a deferrable predicate.
         let expr = if self.parquet_options.checked_timestamp_overflow && !expr.is::<Column>() {
+            // All tagged predicates in the opener's conjunction share one projection.
             let mut defer_filters = None;
             expr.transform_down(|expr| {
-                let Some(filter) = expr.downcast_ref::<CometOnlyPredicate>() else {
+                let Some(filter) = expr.downcast_ref::<DeferrablePredicate>() else {
                     return Ok(Transformed::no(expr));
                 };
                 let defer = defer_filters.get_or_insert_with(|| {
@@ -1928,7 +1930,7 @@ pub(crate) mod test {
     use std::sync::Arc;
 
     #[test]
-    fn comet_only_predicate_depends_on_projected_timestamp_unit() -> Result<(), DataFusionError> {
+    fn predicate_deferral_depends_on_projected_timestamp_unit() -> Result<(), DataFusionError> {
         let schema = |fields| {
             Arc::new(Schema::new(vec![
                 Field::new("keep", DataType::Boolean, true),

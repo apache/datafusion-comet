@@ -106,8 +106,7 @@ use datafusion::physical_expr::expressions::Literal;
 use datafusion::physical_expr::LexOrdering;
 use literal::literal_to_scalar;
 
-use crate::parquet::parquet_exec::init_datasource_exec;
-use crate::parquet::schema_adapter::protect_timestamp_overflow;
+use crate::parquet::parquet_exec::{init_datasource_exec, ParquetScanFilters};
 use arrow::array::{
     Array, ArrayRef, BinaryBuilder, BooleanArray, Date32Array, Decimal128Array, Float32Array,
     Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, IntervalYearMonthArray, ListArray,
@@ -625,13 +624,6 @@ impl PhysicalPlanner {
                     .collect()
             };
 
-        let predicates = data_filters?;
-        let scan_filters = if common.check_filtered_timestamp_overflow {
-            (!predicates.is_empty())
-                .then(|| protect_timestamp_overflow(predicates, &required_schema))
-        } else {
-            (common.has_data_filters || !predicates.is_empty()).then_some(predicates)
-        };
         let default_values = self.parse_default_values(common, &required_schema)?;
 
         let file_groups: Vec<Vec<PartitionedFile>> = vec![files];
@@ -644,7 +636,14 @@ impl PhysicalPlanner {
             object_store_backend,
             file_groups,
             Some(projection_vector),
-            scan_filters,
+            if common.has_data_filters || !common.data_filters.is_empty() {
+                Some(ParquetScanFilters {
+                    predicates: data_filters?,
+                    check_timestamp_overflow: common.check_filtered_timestamp_overflow,
+                })
+            } else {
+                None
+            },
             default_values,
             common.session_timezone.as_str(),
             common.case_sensitive,

@@ -23,7 +23,7 @@ use crate::parquet::name_fold::fold_schema_names;
 use crate::parquet::parquet_support::{
     object_store_authority, ObjectStoreBackend, SparkParquetOptions,
 };
-use crate::parquet::schema_adapter::{CometOnlyPredicate, SparkPhysicalExprAdapterFactory};
+use crate::parquet::schema_adapter::{protect_timestamp_overflow, SparkPhysicalExprAdapterFactory};
 use arrow::datatypes::{Field, FieldRef, Schema, SchemaRef};
 use datafusion::common::tree_node::TreeNode;
 use datafusion::config::{ParquetOptions, TableParquetOptions};
@@ -64,6 +64,23 @@ pub(crate) struct CometParquetScanOptions {
     pub prefetch_next_file_metadata: bool,
 }
 
+pub(crate) struct ParquetScanFilters {
+    /// Empty when Spark supplied filters that Comet could not serialize.
+    pub predicates: Vec<Arc<dyn PhysicalExpr>>,
+    /// True when Spark reads every row before applying the filters.
+    pub check_timestamp_overflow: bool,
+}
+
+#[cfg(test)]
+impl ParquetScanFilters {
+    pub(crate) fn pushed(predicates: Vec<Arc<dyn PhysicalExpr>>) -> Self {
+        Self {
+            predicates,
+            check_timestamp_overflow: false,
+        }
+    }
+}
+
 /// Initializes a DataSourceExec plan with a ParquetSource for Comet's native Parquet scan.
 ///
 ///   `required_schema`: Schema to be projected by the scan.
@@ -80,9 +97,8 @@ pub(crate) struct CometParquetScanOptions {
 ///
 ///   `projection_vector`: A vector of the indexes in the schema of the fields to be projected
 ///
-///   `data_filters`: Any predicate that must be applied to the data returned by the scan. An empty
-/// `Vec` means Spark supplied filters that Comet could not serialize. If specified, then
-/// `data_schema` must also be specified.
+///   `data_filters`: `None` for an unfiltered scan. If specified, then `data_schema` must
+/// also be specified.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn init_datasource_exec(
     required_schema: SchemaRef,
@@ -92,7 +108,7 @@ pub(crate) fn init_datasource_exec(
     object_store_backend: ObjectStoreBackend,
     file_groups: Vec<Vec<PartitionedFile>>,
     projection_vector: Option<Vec<usize>>,
-    data_filters: Option<Vec<Arc<dyn PhysicalExpr>>>,
+    data_filters: Option<ParquetScanFilters>,
     default_values: Option<HashMap<Column, ScalarValue>>,
     session_timezone: &str,
     case_sensitive: bool,
@@ -123,16 +139,10 @@ pub(crate) fn init_datasource_exec(
         &session_config.options().execution.parquet,
     );
     spark_parquet_options.use_field_id = use_field_id;
-    // Spark may skip overflowing values via page, dictionary or row filters, even
-    // when none serialize for Comet (Some([])). Comet-only predicates are removed
-    // by the per-file adapter when they could hide an overflow Spark would read.
-    spark_parquet_options.checked_timestamp_overflow = match data_filters.as_deref() {
-        None => true,
-        Some([]) => false,
-        Some(filters) => filters
-            .iter()
-            .all(|filter| filter.is::<CometOnlyPredicate>()),
-    };
+    // Spark may prune overflowing values even when no filter serializes for Comet.
+    spark_parquet_options.checked_timestamp_overflow = data_filters
+        .as_ref()
+        .is_none_or(|filters| filters.check_timestamp_overflow);
     spark_parquet_options.rebase_from_file_metadata = rebase_from_file_metadata;
     spark_parquet_options.datetime_rebase_mode_in_read = datetime_rebase_mode_in_read.to_string();
     spark_parquet_options.int96_rebase_mode_in_read = int96_rebase_mode_in_read.to_string();
@@ -278,7 +288,7 @@ pub(crate) fn init_datasource_exec(
             session_config.options().execution.parquet.pushdown_filters
                 && data_filters
                     .as_ref()
-                    .is_some_and(|filters| !filters.is_empty()),
+                    .is_some_and(|filters| !filters.predicates.is_empty()),
         )
         .with_next_file_metadata_prefetch(prefetch_files),
     );
@@ -298,12 +308,18 @@ pub(crate) fn init_datasource_exec(
     // to drop the filters that call into the JVM first; see `calls_jvm`.
     let data_filters = data_filters.map(|filters| {
         filters
+            .predicates
             .into_iter()
             .filter(|filter| !calls_jvm(filter))
             .collect::<Vec<_>>()
     });
     let file_source: Arc<dyn FileSource> = match data_filters {
         Some(filters) if !filters.is_empty() => {
+            let filters = if spark_parquet_options.checked_timestamp_overflow {
+                protect_timestamp_overflow(filters, &required_schema)
+            } else {
+                filters
+            };
             let propagation =
                 parquet_source.try_pushdown_filters(filters, session_config.options())?;
             // `updated_node` is `None` when every filter classified as `No`
@@ -568,7 +584,7 @@ mod tests {
             ObjectStoreBackend::Local,
             vec![vec![partitioned_file]],
             projection,
-            filters,
+            filters.map(ParquetScanFilters::pushed),
             None,
             "UTC",
             true,
