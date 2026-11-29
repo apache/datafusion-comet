@@ -1245,6 +1245,27 @@ impl<'a> SortedRowEncoder<'a> {
     }
 }
 
+/// The bytes one batch's rows may add up to. Arrow indexes the values of a string or binary
+/// column with `i32` offsets, and a row's size bounds the bytes it adds to any one column,
+/// including strings nested in arrays, maps and structs. Each Arrow buffer is also no larger than
+/// the part of the rows it comes from, so the batch's encoded block stays close to its row bytes.
+/// The reader rejects a block past `Integer.MAX_VALUE` bytes (`NativeBatchDecoderIterator`), and
+/// data that does not compress, or the `none` codec, keeps a block that large, so the budget
+/// leaves half of that as headroom rather than stopping at `i32::MAX`.
+const MAX_BATCH_ROW_BYTES: usize = 1 << 30;
+
+/// Whether a batch of `rows` rows adding up to `bytes` bytes can take a row of `row_size` bytes.
+/// It always takes its first row, which is at most `i32::MAX` bytes, as every `UnsafeRow` is.
+fn batch_has_room(
+    rows: usize,
+    bytes: usize,
+    row_size: usize,
+    batch_size: usize,
+    max_batch_bytes: usize,
+) -> bool {
+    rows == 0 || (rows < batch_size && bytes + row_size <= max_batch_bytes)
+}
+
 /// Processes a sorted row partition and writes the result to the given output path.
 #[allow(clippy::too_many_arguments)]
 pub fn process_sorted_row_partition(
@@ -1261,6 +1282,40 @@ pub fn process_sorted_row_partition(
     // each shuffle partition Spark processes. It is called "initial" here to indicate
     // this is the initial checksum for this method, as it also gets updated iteratively
     // inside the loop within the method across batches.
+    initial_checksum: Option<u32>,
+    codec: &CompressionCodec,
+    offsets_as_lengths: bool,
+) -> Result<(i64, Option<u32>, i64), CometError> {
+    process_sorted_row_partition_within(
+        row_num,
+        batch_size,
+        MAX_BATCH_ROW_BYTES,
+        row_addresses_ptr,
+        row_sizes_ptr,
+        schema,
+        output_path,
+        prefer_dictionary_ratio,
+        checksum_enabled,
+        checksum_algo,
+        initial_checksum,
+        codec,
+        offsets_as_lengths,
+    )
+}
+
+/// `process_sorted_row_partition`, ending each batch before its rows pass `max_batch_bytes`.
+#[allow(clippy::too_many_arguments)]
+fn process_sorted_row_partition_within(
+    row_num: usize,
+    batch_size: usize,
+    max_batch_bytes: usize,
+    row_addresses_ptr: *mut jlong,
+    row_sizes_ptr: *mut jint,
+    schema: &[DataType],
+    output_path: String,
+    prefer_dictionary_ratio: f64,
+    checksum_enabled: bool,
+    checksum_algo: i32,
     initial_checksum: Option<u32>,
     codec: &CompressionCodec,
     offsets_as_lengths: bool,
@@ -1286,15 +1341,31 @@ pub fn process_sorted_row_partition(
     )?;
 
     while current_row < row_num {
-        let n = std::cmp::min(batch_size, row_num - current_row);
+        let mut end = current_row;
+        let mut bytes = 0;
+        while end < row_num {
+            // SAFETY: the caller passes `row_num` row sizes.
+            let row_size = unsafe { *row_sizes_ptr.add(end) }.max(0) as usize;
+            if !batch_has_room(
+                end - current_row,
+                bytes,
+                row_size,
+                batch_size,
+                max_batch_bytes,
+            ) {
+                break;
+            }
+            bytes += row_size;
+            end += 1;
+        }
         written += encoder.encode_batch(
             row_addresses_ptr,
             row_sizes_ptr,
             current_row,
-            current_row + n,
+            end,
             current_checksum.as_mut(),
         )?;
-        current_row += n;
+        current_row = end;
     }
     let encode_nanos = encoder.finish()?;
 
@@ -1330,6 +1401,43 @@ pub unsafe fn process_sorted_partitions(
     output_path: &str,
     prefer_dictionary_ratio: f64,
     batch_size: usize,
+    checksum_algo: Option<i32>,
+    partition_checksums: &mut [i64],
+    partition_lengths: &mut [i64],
+    codec: &CompressionCodec,
+    offsets_as_lengths: bool,
+) -> Result<i64, CometError> {
+    process_sorted_partitions_within(
+        record_pointers,
+        page_addresses,
+        uao_size,
+        schema,
+        output_path,
+        prefer_dictionary_ratio,
+        batch_size,
+        MAX_BATCH_ROW_BYTES,
+        checksum_algo,
+        partition_checksums,
+        partition_lengths,
+        codec,
+        offsets_as_lengths,
+    )
+}
+
+/// `process_sorted_partitions`, ending each batch before its rows pass `max_batch_bytes`.
+///
+/// # Safety
+/// As for `process_sorted_partitions`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn process_sorted_partitions_within(
+    record_pointers: &[i64],
+    page_addresses: &[i64],
+    uao_size: usize,
+    schema: &[DataType],
+    output_path: &str,
+    prefer_dictionary_ratio: f64,
+    batch_size: usize,
+    max_batch_bytes: usize,
     checksum_algo: Option<i32>,
     partition_checksums: &mut [i64],
     partition_lengths: &mut [i64],
@@ -1392,22 +1500,41 @@ pub unsafe fn process_sorted_partitions(
             })
             .transpose()?;
         let mut written = 0;
-        for pointers in run.chunks(batch_size) {
-            row_addresses.clear();
-            row_sizes.clear();
-            for &pointer in pointers {
-                let (address, size) = resolve_record(pointer, page_addresses, uao_size)?;
-                row_addresses.push(address);
-                row_sizes.push(size);
+        let mut bytes = 0;
+        for &pointer in run {
+            let (address, size) = resolve_record(pointer, page_addresses, uao_size)?;
+            let row_size = size.max(0) as usize;
+            if !batch_has_room(
+                row_addresses.len(),
+                bytes,
+                row_size,
+                batch_size,
+                max_batch_bytes,
+            ) {
+                written += encoder.encode_batch(
+                    row_addresses.as_mut_ptr(),
+                    row_sizes.as_mut_ptr(),
+                    0,
+                    row_addresses.len(),
+                    checksum.as_mut(),
+                )?;
+                row_addresses.clear();
+                row_sizes.clear();
+                bytes = 0;
             }
-            written += encoder.encode_batch(
-                row_addresses.as_mut_ptr(),
-                row_sizes.as_mut_ptr(),
-                0,
-                pointers.len(),
-                checksum.as_mut(),
-            )?;
+            row_addresses.push(address);
+            row_sizes.push(size);
+            bytes += row_size;
         }
+        written += encoder.encode_batch(
+            row_addresses.as_mut_ptr(),
+            row_sizes.as_mut_ptr(),
+            0,
+            row_addresses.len(),
+            checksum.as_mut(),
+        )?;
+        row_addresses.clear();
+        row_sizes.clear();
 
         partition_lengths[partition] = written as i64;
         if let Some(checksum) = checksum {
@@ -1921,5 +2048,150 @@ mod test {
             assert_eq!(actual, vec![Some(5), None, Some(9)]);
             assert!(lists.is_null(1) && lists.is_null(2));
         }
+    }
+
+    #[test]
+    fn batch_has_room_takes_the_first_row_then_respects_both_limits() {
+        assert!(batch_has_room(0, 0, 100, 1, 10));
+        assert!(batch_has_room(1, 40, 60, 8, 100));
+        assert!(!batch_has_room(1, 40, 61, 8, 100));
+        assert!(!batch_has_room(8, 0, 0, 8, 100));
+    }
+
+    /// Lays out an 8-byte-aligned `UnsafeRow` with one string field stored in the variable-length
+    /// region.
+    fn unsafe_row_with_string(value: &str) -> Vec<u64> {
+        let bytes = value.as_bytes();
+        let mut row = vec![0, (16 << 32) | bytes.len() as u64];
+        let start = row.len();
+        row.resize(start + bytes.len().div_ceil(8), 0);
+        // SAFETY: the words from `start` on hold at least `bytes.len()` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                row[start..].as_mut_ptr() as *mut u8,
+                bytes.len(),
+            );
+        }
+        row
+    }
+
+    /// The strings of the first column of every block in `bytes`, in order, and the block count.
+    fn read_back_strings(bytes: &[u8]) -> (Vec<String>, usize) {
+        let batches = crate::writers::decode_blocks(bytes);
+        let strings = batches
+            .iter()
+            .flat_map(|batch| {
+                let column = arrow::compute::cast(batch.column(0), &DataType::Utf8).unwrap();
+                column
+                    .as_string::<i32>()
+                    .iter()
+                    .map(|v| v.unwrap().to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        (strings, batches.len())
+    }
+
+    #[test]
+    fn sorted_row_partition_ends_batches_at_the_byte_budget() {
+        let values: Vec<String> = (0..10).map(|i| format!("{i:0>40}")).collect();
+        let rows: Vec<Vec<u64>> = values.iter().map(|v| unsafe_row_with_string(v)).collect();
+        let mut row_addresses: Vec<jlong> = rows.iter().map(|r| r.as_ptr() as jlong).collect();
+        let mut row_sizes: Vec<jint> = rows.iter().map(|r| (r.len() * 8) as jint).collect();
+        let row_bytes = row_sizes[0] as usize;
+
+        // (batch size, byte budget, blocks written)
+        for (batch_size, budget, blocks) in [
+            (8192, MAX_BATCH_ROW_BYTES, 1),
+            (4, MAX_BATCH_ROW_BYTES, 3),
+            (8192, 3 * row_bytes, 4),
+            (8192, 3 * row_bytes + 1, 4),
+            (2, 3 * row_bytes, 5),
+            // A row larger than the budget still makes a batch of its own.
+            (8192, row_bytes - 1, 10),
+        ] {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            process_sorted_row_partition_within(
+                rows.len(),
+                batch_size,
+                budget,
+                row_addresses.as_mut_ptr(),
+                row_sizes.as_mut_ptr(),
+                &[DataType::Utf8],
+                file.path().to_str().unwrap().to_string(),
+                1.0,
+                false,
+                0,
+                None,
+                &CompressionCodec::None,
+                false,
+            )
+            .unwrap();
+            let (strings, written) = read_back_strings(&std::fs::read(file.path()).unwrap());
+            assert_eq!(written, blocks, "batch size {batch_size}, budget {budget}");
+            assert_eq!(strings, values, "batch size {batch_size}, budget {budget}");
+        }
+    }
+
+    #[test]
+    fn sorted_partitions_end_batches_at_the_byte_budget() {
+        // Five rows for partition 0 and three for partition 2, stored in one page the way Spark's
+        // sorter stores records: a 4-byte record length, the row's 4-byte size, then the row.
+        let values: Vec<String> = (0..8).map(|i| format!("{i:0>40}")).collect();
+        let partitions = [0_i64, 0, 0, 0, 0, 2, 2, 2];
+        let mut page: Vec<u8> = Vec::new();
+        let mut offsets = Vec::new();
+        for value in &values {
+            let row = unsafe_row_with_string(value);
+            let row_len = row.len() * 8;
+            offsets.push(page.len());
+            page.extend(((4 + row_len) as i32).to_le_bytes());
+            page.extend((row_len as i32).to_be_bytes());
+            page.extend(row.iter().flat_map(|word| word.to_le_bytes()));
+        }
+        let mut words = vec![0_u64; page.len().div_ceil(8)];
+        // SAFETY: `words` holds at least `page.len()` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(page.as_ptr(), words.as_mut_ptr() as *mut u8, page.len())
+        };
+        let page_addresses = [0, words.as_ptr() as i64];
+        let pointers: Vec<i64> = partitions
+            .iter()
+            .zip(&offsets)
+            .map(|(&partition, &offset)| (partition << 40) | (1 << 27) | offset as i64)
+            .collect();
+        let row_bytes = 16 + 40;
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut lengths = [0_i64; 3];
+        // SAFETY: every pointer resolves to a record in the page.
+        unsafe {
+            process_sorted_partitions_within(
+                &pointers,
+                &page_addresses,
+                4,
+                &[DataType::Utf8],
+                file.path().to_str().unwrap(),
+                1.0,
+                8192,
+                2 * row_bytes,
+                None,
+                &mut [],
+                &mut lengths,
+                &CompressionCodec::None,
+                false,
+            )
+        }
+        .unwrap();
+
+        let bytes = std::fs::read(file.path()).unwrap();
+        assert_eq!(lengths[1], 0);
+        assert_eq!((lengths[0] + lengths[2]) as usize, bytes.len());
+        let (first, first_blocks) = read_back_strings(&bytes[..lengths[0] as usize]);
+        let (last, last_blocks) = read_back_strings(&bytes[lengths[0] as usize..]);
+        assert_eq!((first_blocks, last_blocks), (3, 2));
+        assert_eq!(first, values[..5]);
+        assert_eq!(last, values[5..]);
     }
 }
