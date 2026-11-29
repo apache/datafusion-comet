@@ -229,7 +229,9 @@ impl Display for CometFairMemoryPool {
 /// pure `PartialMerge` that the planner runs as `Final` over input sorted on some of its keys
 /// (#6880). That one is not a `CometSortAggregateExec` and its input is only partially sorted, but
 /// it is checked only against the pool as well. The planner does not switch a `PartialMerge` over
-/// fully sorted input, where the final aggregate would have no spill path.
+/// fully sorted input, where the final aggregate would have no spill path. It stays `Single` and
+/// runs as a `ClusteredSingleAggregateStream`, which has no spill path there either but registers
+/// as unable to spill, so it needs no exemption.
 ///
 /// Only the check differs. The aggregate still counts as a consumer that can spill everywhere
 /// else, so it is one of `num_spill` once it is active, and its bytes are not `unspillable`.
@@ -618,6 +620,119 @@ mod tests {
         // Its bytes come out of the sort's share instead.
         assert!(sort.try_grow(31).is_err());
         sort.try_grow(30).unwrap();
+    }
+
+    /// Records each consumer that registers and whether it can spill.
+    #[derive(Debug, Default)]
+    struct RegistrationsPool {
+        inner: datafusion::execution::memory_pool::UnboundedMemoryPool,
+        registered: parking_lot::Mutex<Vec<(String, bool)>>,
+    }
+
+    impl std::fmt::Display for RegistrationsPool {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "RegistrationsPool")
+        }
+    }
+
+    impl MemoryPool for RegistrationsPool {
+        fn name(&self) -> &str {
+            "RegistrationsPool"
+        }
+
+        fn register(&self, consumer: &MemoryConsumer) {
+            self.registered
+                .lock()
+                .push((consumer.name().to_string(), consumer.can_spill()));
+        }
+
+        fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+            self.inner.grow(reservation, additional)
+        }
+
+        fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+            self.inner.shrink(reservation, shrink)
+        }
+
+        fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> DFResult<()> {
+            self.inner.try_grow(reservation, additional)
+        }
+
+        fn reserved(&self) -> usize {
+            self.inner.reserved()
+        }
+    }
+
+    /// A `Single` aggregate over input sorted on every grouping key has no spill path either, as
+    /// when the planner keeps a `PartialMerge` over fully sorted input as `Single`. Unlike
+    /// `ClusteredFinalAggregateStream`, it registers as unable to spill, so the pool checks it only
+    /// against the pool without an exemption. Over input sorted on some of its keys it can spill
+    /// and is held to its share.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_single_aggregate_over_fully_sorted_input_is_limited_as_a_consumer_that_cannot_spill()
+    {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("b", DataType::Int64, false),
+            Field::new("c", DataType::Int64, false),
+        ]));
+        let input: Arc<dyn ExecutionPlan> = MemorySourceConfig::try_new_exec(
+            &[batches(&schema, |keys| {
+                vec![
+                    int64s(keys.iter().map(|key| key / 4)),
+                    int64s(keys.iter().map(|key| key % 4)),
+                ]
+            })],
+            Arc::clone(&schema),
+            None,
+        )
+        .unwrap();
+        let count = AggregateExprBuilder::new(count_udaf(), vec![col("c", &schema).unwrap()])
+            .schema(Arc::clone(&schema))
+            .alias("count(c)")
+            .build()
+            .unwrap();
+
+        for (keys, clustering, can_spill) in [
+            (&["b"][..], GroupClusteringMode::Full, false),
+            (&["b", "c"][..], GroupClusteringMode::Partial(vec![0]), true),
+        ] {
+            let group_by = PhysicalGroupBy::new_single(
+                keys.iter()
+                    .map(|key| (col(key, &schema).unwrap(), key.to_string()))
+                    .collect(),
+            );
+            let aggregate = AggregateExec::try_new(
+                AggregateMode::Single,
+                group_by,
+                vec![Arc::new(count.clone())],
+                vec![None],
+                sort_on("b", Arc::clone(&input)) as _,
+                Arc::clone(&schema),
+            )
+            .unwrap();
+            assert_eq!(aggregate.group_clustering_mode(), &clustering);
+
+            let pool = Arc::new(RegistrationsPool::default());
+            collect_with(
+                Arc::new(aggregate),
+                Arc::clone(&pool) as _,
+                SessionConfig::new(),
+            )
+            .await;
+            let registered = pool.registered.lock().clone();
+            let aggregate = registered
+                .iter()
+                .find(|(name, _)| name.starts_with("ClusteredSingleAggregateStream["))
+                .unwrap_or_else(|| panic!("{keys:?}: {registered:?}"));
+            assert_eq!(aggregate.1, can_spill, "{keys:?}");
+            assert_eq!(
+                limited_to_its_share(
+                    &MemoryConsumer::new(&aggregate.0).with_can_spill(aggregate.1)
+                ),
+                can_spill,
+                "{keys:?}"
+            );
+        }
     }
 
     #[test]
