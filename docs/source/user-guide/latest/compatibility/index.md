@@ -161,11 +161,11 @@ Spark returns `'0'` after the first row matches. Comet can evaluate the filter p
 second row in the same batch and raise `CAST_INVALID_INPUT`. SQL without `ORDER BY` does not
 guarantee this input order; the example describes a physical scan order that exposes the difference.
 
-With native local limits enabled, Comet caps projection input at the limit when `CollectLimit`,
-`LocalLimit`, or `GlobalLimit` directly consumes the projection. This protects the projection's
-expressions from evaluating rows beyond the limit, but does not bound evaluation inside its child
-operators. Throwing filter predicates remain affected. These limitations and the investigation of
-already-ordered `TakeOrderedAndProject` inputs are tracked in
+With `spark.comet.exec.localLimit.enabled=true` (the default), Comet caps projection input at the
+limit when `CollectLimit`, `LocalLimit`, or `GlobalLimit` directly consumes the projection. This
+protects the projection's expressions from evaluating rows beyond the limit, but does not bound
+evaluation inside its child operators. Throwing filter predicates remain affected. These
+limitations and the investigation of already-ordered `TakeOrderedAndProject` inputs are tracked in
 [#7147](https://github.com/apache/datafusion-comet/issues/7147).
 
 An error on a row absent from the final result is not always a mismatch: Spark can also need to

@@ -779,7 +779,7 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
   }
 
   /**
-   * Spark's limits stop consuming rows, but a native limit slices a projection's output after the
+   * Spark's limits stop consuming rows, but a Comet limit slices a projection's output after the
    * whole input batch has been evaluated. Cap the projection's input first so expressions on
    * unconsumed rows cannot raise an error. The cap includes the OFFSET prefix; the outer limit
    * still applies the offset and, for collect/global limits, preserves the single-partition
