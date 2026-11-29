@@ -23,6 +23,7 @@ import scala.jdk.CollectionConverters._
 
 import org.apache.spark.sql.{CometTestBase, Row}
 import org.apache.spark.sql.catalyst.expressions.aggregate.Partial
+import org.apache.spark.sql.comet.CometBaseAggregate
 import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
 import org.apache.spark.sql.types.{StringType, StructField, StructType}
 
@@ -65,10 +66,15 @@ class CometAggregateCollationSuite extends CometTestBase {
     val aggregate = partialAggregate(StringType("UTF8_LCASE"))
     assert(QueryPlanSerde.isStringCollationType(aggregate.groupingExpressions.head.dataType))
     assert(!CometExecRule(spark).canAggregateBeConverted(aggregate, Partial))
+    assert(
+      CometBaseAggregate
+        .unsupportedGroupingReason(aggregate.groupingExpressions)
+        .contains("Grouping on non-default collated strings is not supported"))
   }
 
   test("canAggregateBeConverted still accepts a default UTF8_BINARY grouping key") {
     val aggregate = partialAggregate(StringType)
     assert(CometExecRule(spark).canAggregateBeConverted(aggregate, Partial))
+    assert(CometBaseAggregate.unsupportedGroupingReason(aggregate.groupingExpressions).isEmpty)
   }
 }
