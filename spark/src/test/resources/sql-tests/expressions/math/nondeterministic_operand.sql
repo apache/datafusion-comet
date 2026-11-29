@@ -31,6 +31,12 @@ SELECT id, id / monotonically_increasing_id(),
        id DIV monotonically_increasing_id(), id % monotonically_increasing_id()
 FROM test_operand
 
+query expect_native(divide)
+SELECT id, try_divide(id, monotonically_increasing_id()) FROM test_operand
+
+query expect_native(divide)
+SELECT id, CAST(id AS DECIMAL(10,2)) / monotonically_increasing_id() FROM test_operand
+
 -- Cycle through -1, 0, 1 so the expected results are NULL, NULL, and exactly zero.
 query expect_native(ln, log10, log2)
 SELECT id, ln(monotonically_increasing_id() % 3 - 1),
