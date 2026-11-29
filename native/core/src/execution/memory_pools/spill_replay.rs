@@ -41,11 +41,17 @@
 //!   `ClusteredFinalAggregateStream[{partition}]`, `SingleHashAggregateStream[{partition}]` and
 //!   `ClusteredSingleAggregateStream[{partition}]`, and their merge and replay reserve through
 //!   sibling reservations of that consumer (`aggregates/spill.rs`).
-//! - A final aggregate grows one reservation while another of its reservations holds memory only
-//!   during the replay, while the merge holds its read buffers. Before that, the aggregate's table
-//!   is its only reservation holding memory, so a refusal stands and makes it spill. The merge
-//!   picks its files, including its headroom check, through a single reservation, so a refusal
-//!   there still limits how many it opens.
+//! - While the aggregate reads its input, its table is the consumer's only reservation holding
+//!   memory, so a refusal stands and makes it spill.
+//! - To start the replay, the aggregate frees its table and builds the replay stream, whose table
+//!   reservation takes the consumer's first memory from zero. Only then does the merge pick its
+//!   spill files, through a sibling of that reservation. So while the merge picks its files,
+//!   including its headroom check, the rest of the consumer holds exactly that first growth, and a
+//!   refusal there stands and limits how many files it opens.
+//! - During the replay, the merge holds read buffers for at least two spill files, normally far
+//!   more than the replay's empty table took. A refusal while the rest of the consumer holds more
+//!   than that first growth is the replay's, or the merge's while it streams to the replay. If the
+//!   merge holds less, the replay's refusal stands, as it would without this wrapper.
 //! - The replay asks for memory only after it has aggregated a batch, so like a `grow`, the request
 //!   is for memory that already exists.
 //! - The replay emits every finished group after each batch, so it holds about one batch of groups
@@ -77,10 +83,28 @@ use parking_lot::Mutex;
 pub(super) struct SpillReplayPool {
     task_attempt_id: i64,
     inner: Arc<dyn MemoryPool>,
-    /// Bytes held by each final aggregate's consumer across all of its reservations, keyed by
-    /// [`MemoryConsumer::id`], because `reservation.size()` covers only one reservation. Other
+    /// What each final aggregate's consumer holds, keyed by [`MemoryConsumer::id`]. Other
     /// consumers aren't tracked, so they never take the lock.
-    final_aggregates: Mutex<HashMap<usize, usize>>,
+    final_aggregates: Mutex<HashMap<usize, FinalAggregate>>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct FinalAggregate {
+    /// Bytes held across all of the consumer's reservations, because `reservation.size()` covers
+    /// only one.
+    used: usize,
+    /// The most recent growth that started while the consumer held nothing. Once the replay
+    /// stream is built, this is what its table took before the merge picks its files.
+    first_growth: usize,
+}
+
+impl FinalAggregate {
+    fn add(&mut self, additional: usize) {
+        if self.used == 0 {
+            self.first_growth = additional;
+        }
+        self.used = self.used.saturating_add(additional);
+    }
 }
 
 impl SpillReplayPool {
@@ -93,7 +117,7 @@ impl SpillReplayPool {
     }
 
     /// Applies `update` to what `reservation`'s consumer holds, if it is a final aggregate.
-    fn track(&self, reservation: &MemoryReservation, update: impl FnOnce(&mut usize)) {
+    fn track(&self, reservation: &MemoryReservation, update: impl FnOnce(&mut FinalAggregate)) {
         if is_final_aggregate(reservation.consumer()) {
             if let Some(used) = self
                 .final_aggregates
@@ -106,14 +130,16 @@ impl SpillReplayPool {
     }
 
     /// Whether a refused request from `reservation` comes from a final aggregate reading its spill
-    /// files back, the only time one of its reservations grows while another holds memory.
+    /// files back, the only time its other reservations hold more than its first growth.
     fn is_spill_replay(&self, reservation: &MemoryReservation) -> bool {
         is_final_aggregate(reservation.consumer())
             && self
                 .final_aggregates
                 .lock()
                 .get(&reservation.consumer().id())
-                .is_some_and(|&consumer_used| consumer_used > reservation.size())
+                .is_some_and(|tracked| {
+                    tracked.used.saturating_sub(reservation.size()) > tracked.first_growth
+                })
     }
 }
 
@@ -130,7 +156,9 @@ impl MemoryPool for SpillReplayPool {
 
     fn register(&self, consumer: &MemoryConsumer) {
         if is_final_aggregate(consumer) {
-            self.final_aggregates.lock().insert(consumer.id(), 0);
+            self.final_aggregates
+                .lock()
+                .insert(consumer.id(), FinalAggregate::default());
         }
         self.inner.register(consumer)
     }
@@ -144,12 +172,14 @@ impl MemoryPool for SpillReplayPool {
 
     fn grow(&self, reservation: &MemoryReservation, additional: usize) {
         self.inner.grow(reservation, additional);
-        self.track(reservation, |used| *used = used.saturating_add(additional));
+        self.track(reservation, |tracked| tracked.add(additional));
     }
 
     fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
         self.inner.shrink(reservation, shrink);
-        self.track(reservation, |used| *used = used.saturating_sub(shrink));
+        self.track(reservation, |tracked| {
+            tracked.used = tracked.used.saturating_sub(shrink)
+        });
     }
 
     fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()> {
@@ -167,7 +197,7 @@ impl MemoryPool for SpillReplayPool {
             }
             Err(e) => return Err(e),
         }
-        self.track(reservation, |used| *used = used.saturating_add(additional));
+        self.track(reservation, |tracked| tracked.add(additional));
         Ok(())
     }
 
@@ -243,14 +273,30 @@ mod tests {
         (pool, fake)
     }
 
+    /// What the replay stream's empty table reserves when it is built.
+    const REPLAY_TABLE: usize = 5;
+
+    /// The reservations of a final aggregate that has spilled, in the order DataFusion makes them:
+    /// the aggregate frees its table, builds the replay stream, whose table reserves from zero,
+    /// and then gives the merge a sibling of the replay's reservation. Returns `(replay, merge)`.
+    fn start_replay(
+        name: &str,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> (MemoryReservation, MemoryReservation) {
+        let table = spillable(name, pool);
+        hold(&table, 20);
+        table.free();
+        let replay = table.new_empty();
+        replay.try_grow(REPLAY_TABLE).unwrap();
+        let merge = replay.new_empty();
+        (replay, merge)
+    }
+
     #[test]
     fn a_final_aggregate_reading_its_spill_files_back_carries_what_spark_refuses() {
         for (name, pool, fake) in each_pool_type([-3011, -3012]) {
-            // Like DataFusion's final hash aggregate, whose spill merge and replay table are
-            // sibling reservations of one consumer.
-            let merge = spillable("FinalHashAggregateStream[0]", &pool);
-            let replay = merge.new_empty();
-            merge.try_grow(90).unwrap();
+            let (replay, merge) = start_replay("FinalHashAggregateStream[0]", &pool);
+            merge.try_grow(85).unwrap();
 
             // Spark grants 10 of the replay's 30 bytes, and the other 20 are overcommit.
             replay.try_grow(30).unwrap();
@@ -272,9 +318,8 @@ mod tests {
     #[test]
     fn a_final_aggregate_reading_its_spill_files_back_may_pass_its_fair_limit() {
         let (pool, fake) = fair_pool(-3013, 100);
-        let merge = spillable("FinalHashAggregateStream[0]", &pool);
-        let replay = merge.new_empty();
-        merge.try_grow(90).unwrap();
+        let (replay, merge) = start_replay("FinalHashAggregateStream[0]", &pool);
+        merge.try_grow(85).unwrap();
 
         // The aggregate is the only consumer, so its share is the whole pool.
         replay.try_grow(30).unwrap();
@@ -283,24 +328,23 @@ mod tests {
         assert_eq!(overcommit(&pool), 0);
     }
 
-    /// DataFusion 56's merge asks for its read buffers plus as much again for the replay, then gives
-    /// the extra back before the replay starts. A consumer that becomes active in between lowers
-    /// the aggregate's share below what the replay needs.
+    /// The merge asks for its read buffers plus as much again for the replay, then gives the extra
+    /// back before the replay starts. A consumer that becomes active in between lowers the
+    /// aggregate's share below what the replay needs.
     #[test]
     fn a_final_aggregate_reading_its_spill_files_back_may_pass_a_share_lowered_after_the_merge() {
         let (pool, fake) = fair_pool(-3021, 100);
-        let merge = spillable("FinalHashAggregateStream[0]", &pool);
-        let replay = merge.new_empty();
-        hold(&merge, 80);
+        let (replay, merge) = start_replay("FinalHashAggregateStream[0]", &pool);
+        merge.try_grow(80).unwrap();
         merge.shrink(40);
 
         let sort = spillable("ExternalSorter[0]", &pool);
         hold(&sort, 10);
 
-        // 40 + 15 is over the aggregate's share of 50 now that the sort is active.
+        // 5 + 40 + 15 is over the aggregate's share of 50 now that the sort is active.
         replay.try_grow(15).unwrap();
-        assert_eq!(pool.reserved(), 65);
-        assert_eq!(fake.held(), 65);
+        assert_eq!(pool.reserved(), 70);
+        assert_eq!(fake.held(), 70);
         assert_eq!(overcommit(&pool), 0);
     }
 
@@ -309,11 +353,10 @@ mod tests {
         let (pool, fake) = fair_pool(-3014, 100);
         let sort = spillable("ExternalSorter[0]", &pool);
         hold(&sort, 70);
-        let merge = spillable("FinalHashAggregateStream[0]", &pool);
-        let replay = merge.new_empty();
-        merge.try_grow(25).unwrap();
+        let (replay, merge) = start_replay("FinalHashAggregateStream[0]", &pool);
+        merge.try_grow(20).unwrap();
 
-        // 25 + 20 is within the aggregate's share of 50, but 70 + 25 + 20 is over the pool's 100.
+        // 5 + 20 + 20 is within the aggregate's share of 50, but 70 + 45 is over the pool's 100.
         replay.try_grow(20).unwrap();
         assert_eq!(pool.reserved(), 115);
         assert_eq!(fake.held(), 115);
@@ -326,17 +369,17 @@ mod tests {
             // While the aggregate reads its input, its table is the consumer's only reservation
             // holding memory, so a refusal makes it spill.
             let table = spillable("FinalHashAggregateStream[0]", &pool);
-            let replay = table.new_empty();
             table.try_grow(90).unwrap();
             assert!(table.try_grow(30).is_err(), "{name}");
             drop(table);
 
-            // The merge picks its spill files while nothing else is held, so a refusal still
-            // limits how many it opens.
-            let merge = replay.new_empty();
-            merge.try_grow(90).unwrap();
+            // The merge picks its spill files while the replay holds only its empty table, so a
+            // refusal still limits how many it opens.
+            let (replay, merge) = start_replay("FinalHashAggregateStream[1]", &pool);
+            merge.try_grow(85).unwrap();
             assert!(merge.try_grow(30).is_err(), "{name}");
             drop(merge);
+            drop(replay);
 
             // Any other operator with a sibling holding memory is still refused.
             let sort = MemoryConsumer::new("ExternalSorterMerge[0]").register(&pool);
@@ -346,6 +389,25 @@ mod tests {
             assert_eq!(pool.reserved(), 90, "{name}");
             assert_eq!(fake.held(), 90, "{name}");
         }
+    }
+
+    /// The #6880 PartialMerge failure: the merge's request for replay headroom went past the pool
+    /// limit, was taken for the replay's, and was granted, so the merge opened every spill file
+    /// and starved the aggregate below it.
+    #[test]
+    fn the_merge_picking_its_spill_files_keeps_to_the_pool_limit() {
+        let (pool, fake) = fair_pool(-3022, 100);
+        let partial = spillable("ClusteredPartialAggregateStream[0]", &pool);
+        hold(&partial, 10);
+        let (replay, merge) = start_replay("ClusteredFinalAggregateStream[0]", &pool);
+        merge.try_grow(80).unwrap();
+
+        // 10 + 5 + 80 + 10 is over the pool's 100.
+        assert!(merge.try_grow(10).is_err());
+        assert_eq!(pool.reserved(), 95);
+        assert_eq!(fake.held(), 95);
+        assert_eq!(overcommit(&pool), 0);
+        drop(replay);
     }
 
     #[test]
@@ -359,9 +421,10 @@ mod tests {
             let pool = create_pool(&config, task_attempt_id, &RunningTasks::default(), || {
                 fake.memory()
             });
-            let merge = spillable("FinalHashAggregateStream[0]", &pool);
-            let replay = merge.new_empty();
-            merge.grow(90);
+            let replay = spillable("FinalHashAggregateStream[0]", &pool);
+            replay.grow(REPLAY_TABLE);
+            let merge = replay.new_empty();
+            merge.grow(85);
 
             // Only a refusal is recorded. A JNI error goes back to the aggregate.
             let err = replay.try_grow(30).unwrap_err();
@@ -380,18 +443,32 @@ mod tests {
             Arc::new(UnboundedMemoryPool::default()),
         ));
         let dyn_pool: Arc<dyn MemoryPool> = Arc::clone(&pool) as _;
-        let merge = MemoryConsumer::new("FinalHashAggregateStream[0]").register(&dyn_pool);
-        let replay = merge.new_empty();
-        merge.try_grow(90).unwrap();
-        replay.grow(20);
-        replay.shrink(5);
+        let table = MemoryConsumer::new("FinalHashAggregateStream[0]").register(&dyn_pool);
+        table.try_grow(1).unwrap();
+        table.try_grow(89).unwrap();
+        table.free();
+        let replay = table.new_empty();
+        replay.try_grow(REPLAY_TABLE).unwrap();
+        let merge = replay.new_empty();
+        merge.grow(20);
+        merge.shrink(5);
         let sort = MemoryConsumer::new("ExternalSorter[0]").register(&dyn_pool);
         sort.grow(10);
-        let id = merge.consumer().id();
-        assert_eq!(*pool.final_aggregates.lock(), HashMap::from([(id, 105)]));
+        let id = table.consumer().id();
+        assert_eq!(
+            *pool.final_aggregates.lock(),
+            HashMap::from([(
+                id,
+                FinalAggregate {
+                    used: 20,
+                    first_growth: REPLAY_TABLE
+                }
+            )])
+        );
 
-        drop(merge);
+        drop(table);
         drop(replay);
+        drop(merge);
         assert!(pool.final_aggregates.lock().is_empty());
     }
 
