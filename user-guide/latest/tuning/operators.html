@@ -915,15 +915,20 @@ limit, or to a non-positive value to convert every eligible join regardless of s
 <p>A left-semi join returns each left row if any right row matches. For an unfiltered batch join
 on a single integer equality key (<code class="docutils literal notranslate"><span class="pre">=</span></code>), set <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.sortMergeJoin.rightKeyReduction.enabled=true</span></code>
 to keep one copy of each repeated key per batch before the native sort. The option is off by
-default. The right sort must read the key column directly from a Comet shuffle. With the
+default. The right sort must read from a Comet shuffle. Its key can be a single shuffled integer column
+or a <code class="docutils literal notranslate"><span class="pre">coalesce</span></code> of same-type integer columns and literals, such as <code class="docutils literal notranslate"><span class="pre">coalesce(r.primary_id,</span> <span class="pre">r.backup_id)</span></code>. With the
 <code class="docutils literal notranslate"><span class="pre">fair_unified</span></code> memory pool, the native planner checks at first execution for memory held by another
 Spark consumer in the task and skips reduction if it finds any, logging the reason at
 debug level. This best-effort check does not cover consumers that allocate memory later.</p>
 <p>The reducer skips reduction until it has seen 8,192 rows in a partition and forwards
 batches smaller than 1,024 rows. Many small shuffle blocks can therefore bypass reduction even in a large
 partition. Batches with too few repeated keys also pass through; after an unprofitable
-batch, reduction is only tried again on a larger batch in the same partition. The join
-reports rows entering, leaving, and bypassing reduction, plus time spent on all attempts.</p>
+batch, reduction is only tried again on a larger batch in the same partition.</p>
+<p>The right sort’s compute time includes evaluating <code class="docutils literal notranslate"><span class="pre">coalesce</span></code>. The join reports rows entering,
+leaving, and bypassing reduction. Its reduction time includes all deduplication attempts.
+When the JVM shuffle reader supplies multiple columns, the reducer also copies the projected key
+for each bypassed batch so the sort can release the other columns. The reduction time includes
+these copies.</p>
 <p>Left-anti joins and joins with residual conditions keep their ordinary native sort.
 Extending reduction to those joins or across small batches is separate follow-up work.</p>
 </section>

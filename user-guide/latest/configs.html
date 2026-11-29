@@ -1131,7 +1131,7 @@ under the License.
 <td><p>true</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">spark.comet.exec.sortMergeJoin.rightKeyReduction.enabled</span></code></p></td>
-<td><p>Reduce duplicate keys when an unfiltered left-semi sort-merge join reads its single integer equality key directly from a Comet shuffle. For more information, refer to the <a class="reference external" href="https://datafusion.apache.org/comet/user-guide/latest/tuning.html">Comet Tuning Guide</a>.</p></td>
+<td><p>Reduce repeated integer keys before the right sort of an unfiltered left-semi join over a Comet shuffle. Supports a single column or coalesce expression. For more information, refer to the <a class="reference external" href="https://datafusion.apache.org/comet/user-guide/latest/tuning.html">Comet Tuning Guide</a>.</p></td>
 <td><p>false</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">spark.comet.exec.strictFloatingPoint</span></code></p></td>
