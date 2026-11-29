@@ -39,7 +39,7 @@ import org.apache.spark.sql.types.{ArrayType, BinaryType, BooleanType, ByteType,
 
 import org.apache.comet.expressions.{CometCast, CometEvalMode}
 import org.apache.comet.rules.CometScanTypeChecker
-import org.apache.comet.serde.{Compatible, Incompatible, QueryPlanSerde, SparkFixes, Unsupported}
+import org.apache.comet.serde.{Compatible, Incompatible, JdkFixes, QueryPlanSerde, SparkFixes, Unsupported}
 
 /**
  * Spark-parity coverage for Comet's **native** `Cast` implementation, and for the
@@ -1557,7 +1557,8 @@ class CometNativeCastSuite
         Some(SparkFixes.castsZeroWithAnyExponentToDecimal(version)))
     assert(
       cast.map(_.getDecimalTinyToZero) == Some(SparkFixes.castsTinyStringToDecimalZero(version)))
-    assert(cast.map(_.getDecimalFullDivisorRange) == Some(Runtime.version().feature() >= 25))
+    val fullRange = JdkFixes.supportsFullDecimalDivisorRange(Runtime.version().feature())
+    assert(cast.map(_.getDecimalFullDivisorRange) == Some(fullRange))
   }
 
   test(

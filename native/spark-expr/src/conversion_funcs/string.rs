@@ -808,6 +808,11 @@ fn max_power_of_ten(full_divisor_range: bool) -> i64 {
     }
 }
 
+// SPARK-60119 skips the divisor below 0.01 ulp or above the target precision.
+fn needs_decimal_divisor(digits: i64, adjustment: i64, precision: u8, tiny_to_zero: bool) -> bool {
+    digits != 0 && (!tiny_to_zero || (-1..=i64::from(precision)).contains(&(digits + adjustment)))
+}
+
 /// Multiply validated digits by `10^shift` and round HALF_UP to an integer magnitude.
 fn rescale_digits(digits: &[u8], shift: i64) -> Option<i128> {
     if shift < 0 {
@@ -922,15 +927,15 @@ fn parse_decimal_str(
     if adjustment > 38 {
         return Ok((digits() == 0).then_some(0));
     }
-    if -adjustment > max_power_of_ten(options.decimal_full_divisor_range) {
-        let digits = digits();
-        // SPARK-60119 avoids the divisor for values below 0.01 ulp or above
-        // the target precision. Otherwise setScale needs it for a nonzero value.
-        let needs_divisor = !options.decimal_tiny_to_zero
-            || (-1..=i64::from(precision)).contains(&(digits + adjustment));
-        if digits != 0 && needs_divisor {
-            return Err(invalid_decimal_cast(original_str, precision, scale));
-        }
+    if -adjustment > max_power_of_ten(options.decimal_full_divisor_range)
+        && needs_decimal_divisor(
+            digits(),
+            adjustment,
+            precision,
+            options.decimal_tiny_to_zero,
+        )
+    {
+        return Err(invalid_decimal_cast(original_str, precision, scale));
     }
 
     // Only one slice can contribute a rounding digit. If we discard integral digits,
@@ -3027,6 +3032,16 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_decimal_divisor_at_magnitude_boundaries() {
+        let drop = 536_870_920;
+        let needs_divisor = |digits| needs_decimal_divisor(digits, -drop, 10, true);
+        assert!(!needs_divisor(drop - 2));
+        assert!(needs_divisor(drop - 1));
+        assert!(needs_divisor(drop + 10));
+        assert!(!needs_divisor(drop + 11));
     }
 
     #[test]

@@ -15,8 +15,9 @@
 -- specific language governing permissions and limitations
 -- under the License.
 
--- cast(string as decimal) of a string whose integral part has more than 38 digits, ANSI mode.
--- Spark rejects such a string as soon as it has parsed it, before it checks the value against the
+-- The first two queries cast long fractions to decimal with ANSI off and then on.
+-- The remaining queries run with ANSI on and check Spark's 38 integral-digit limit.
+-- Spark rejects a string over that limit as soon as it parses it, before checking it against the
 -- target type, so the error is NUMERIC_OUT_OF_SUPPORTED_RANGE whatever the target type. A string
 -- with up to 38 integral digits that does not fit the target type raises
 -- NUMERIC_VALUE_OUT_OF_RANGE instead. With spark.sql.legacy.allowNegativeScaleOfDecimal Spark
