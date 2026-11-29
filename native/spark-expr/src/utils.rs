@@ -19,11 +19,7 @@ use arrow::datatypes::{
     DataType, TimeUnit, MAX_DECIMAL128_FOR_EACH_PRECISION, MIN_DECIMAL128_FOR_EACH_PRECISION,
 };
 use arrow::{
-    array::{
-        cast::as_primitive_array,
-        types::{Int32Type, TimestampMicrosecondType},
-        BooleanBufferBuilder,
-    },
+    array::{cast::as_primitive_array, types::TimestampMicrosecondType, BooleanBufferBuilder},
     buffer::BooleanBuffer,
 };
 use datafusion::logical_expr::EmitTo;
@@ -33,7 +29,7 @@ use arrow::array::timezone::Tz;
 use arrow::array::types::TimestampMillisecondType;
 use arrow::error::ArrowError;
 use arrow::{
-    array::{as_dictionary_array, Array, ArrayRef, PrimitiveArray},
+    array::{Array, ArrayRef, AsArray, PrimitiveArray},
     temporal_conversions::as_datetime,
 };
 use chrono::{DateTime, LocalResult, NaiveDateTime, Offset, TimeZone};
@@ -72,47 +68,15 @@ pub fn array_with_timezone(
     to_type: Option<&DataType>,
 ) -> Result<ArrayRef, ArrowError> {
     match array.data_type() {
-        DataType::Timestamp(TimeUnit::Millisecond, None) => {
-            require_timezone(&timezone)?;
-            match to_type {
-                Some(DataType::Utf8) | Some(DataType::Date32) => Ok(array),
-                Some(DataType::Timestamp(_, Some(target_tz))) => {
-                    // Interpret NTZ as local time in session TZ; annotate output with target TZ
-                    // so the result has the exact annotation the caller expects.
-                    timestamp_ntz_to_timestamp(array, timezone.as_str(), Some(target_tz.as_ref()))
-                }
-                _ => {
-                    // Not supported
-                    Err(ArrowError::CastError(format!(
-                        "Cannot convert from {:?} to {:?}",
-                        array.data_type(),
-                        to_type.unwrap()
-                    )))
-                }
-            }
-        }
-        DataType::Timestamp(TimeUnit::Microsecond, None) => {
-            require_timezone(&timezone)?;
-            match to_type {
-                Some(DataType::Utf8) | Some(DataType::Date32) => Ok(array),
-                Some(DataType::Timestamp(_, Some(target_tz))) => {
-                    timestamp_ntz_to_timestamp(array, timezone.as_str(), Some(target_tz.as_ref()))
-                }
-                _ => {
-                    // Not supported
-                    Err(ArrowError::CastError(format!(
-                        "Cannot convert from {:?} to {:?}",
-                        array.data_type(),
-                        to_type.unwrap()
-                    )))
-                }
-            }
-        }
         DataType::Timestamp(_, None) => {
             require_timezone(&timezone)?;
             match to_type {
-                Some(DataType::Utf8) | Some(DataType::Date32) => Ok(array),
+                Some(DataType::Utf8)
+                | Some(DataType::Date32)
+                | Some(DataType::Timestamp(_, None)) => Ok(array),
                 Some(DataType::Timestamp(_, Some(target_tz))) => {
+                    // Interpret NTZ as local time in session TZ; annotate output with target TZ
+                    // so the result has the exact annotation the caller expects.
                     timestamp_ntz_to_timestamp(array, timezone.as_str(), Some(target_tz.as_ref()))
                 }
                 _ => {
@@ -152,12 +116,10 @@ pub fn array_with_timezone(
         DataType::Dictionary(_, value_type)
             if matches!(value_type.as_ref(), &DataType::Timestamp(_, _)) =>
         {
-            let dict = as_dictionary_array::<Int32Type>(&array);
-            let array = as_primitive_array::<TimestampMicrosecondType>(dict.values());
+            let dict = array.as_any_dictionary();
             let array_with_timezone =
-                array_with_timezone(Arc::new(array.clone()) as ArrayRef, timezone, to_type)?;
-            let dict = dict.with_values(array_with_timezone);
-            Ok(Arc::new(dict))
+                array_with_timezone(Arc::clone(dict.values()), timezone, to_type)?;
+            Ok(dict.with_values(array_with_timezone))
         }
         _ => Ok(array),
     }
@@ -473,6 +435,61 @@ mod tests {
         let ntz = array_containing("2024-01-15 10:30:00");
         let utc = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
         assert!(array_with_timezone(ntz, String::new(), Some(&utc)).is_err());
+    }
+
+    #[test]
+    fn test_array_with_timezone_dictionary_non_microsecond_timestamp() {
+        use arrow::array::{
+            DictionaryArray, Int32Array, Int8Array, TimestampMillisecondArray, TimestampSecondArray,
+        };
+        use arrow::datatypes::{Int32Type, Int8Type};
+
+        let millis_values = Arc::new(TimestampMillisecondArray::from(vec![7i64]));
+        let millis_dict: ArrayRef = Arc::new(
+            DictionaryArray::<Int32Type>::try_new(Int32Array::from(vec![0]), millis_values)
+                .unwrap(),
+        );
+        let ntz_us = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let res = array_with_timezone(Arc::clone(&millis_dict), "UTC".to_string(), Some(&ntz_us))
+            .unwrap();
+        assert_eq!(
+            res.data_type(),
+            &DataType::Dictionary(
+                Box::new(DataType::Int32),
+                Box::new(DataType::Timestamp(TimeUnit::Millisecond, None)),
+            )
+        );
+
+        let int8_millis_values = Arc::new(TimestampMillisecondArray::from(vec![7i64]));
+        let int8_dict: ArrayRef = Arc::new(
+            DictionaryArray::<Int8Type>::try_new(Int8Array::from(vec![0]), int8_millis_values)
+                .unwrap(),
+        );
+        let utc_us = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+        let res_utc = array_with_timezone(int8_dict, "UTC".to_string(), Some(&utc_us)).unwrap();
+        assert_eq!(
+            res_utc.data_type(),
+            &DataType::Dictionary(
+                Box::new(DataType::Int8),
+                Box::new(DataType::Timestamp(
+                    TimeUnit::Millisecond,
+                    Some("UTC".into())
+                )),
+            )
+        );
+
+        let sec_values = Arc::new(TimestampSecondArray::from(vec![7i64]));
+        let sec_dict: ArrayRef = Arc::new(
+            DictionaryArray::<Int32Type>::try_new(Int32Array::from(vec![0]), sec_values).unwrap(),
+        );
+        let res_sec = array_with_timezone(sec_dict, "UTC".to_string(), Some(&ntz_us)).unwrap();
+        assert_eq!(
+            res_sec.data_type(),
+            &DataType::Dictionary(
+                Box::new(DataType::Int32),
+                Box::new(DataType::Timestamp(TimeUnit::Second, None)),
+            )
+        );
     }
 
     #[test]

@@ -3083,6 +3083,72 @@ pub(crate) mod test {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn dictionary_timestamp_millis_unwrapped_to_micros() -> Result<(), DataFusionError> {
+        let keys = Int32Array::from(vec![0]);
+        let values = TimestampMillisecondArray::from(vec![7i64]);
+        let dict = DictionaryArray::<Int32Type>::try_new(keys, Arc::new(values))?;
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "ts",
+            DataType::Dictionary(
+                Box::new(DataType::Int32),
+                Box::new(DataType::Timestamp(TimeUnit::Millisecond, None)),
+            ),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(dict)])?;
+        let required_schema = Arc::new(Schema::new(vec![Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            true,
+        )]));
+
+        let read = roundtrip(&batch, required_schema).await?;
+
+        assert_eq!(
+            read.column(0).data_type(),
+            &DataType::Timestamp(TimeUnit::Microsecond, None)
+        );
+        let ts = read.column(0).as_primitive::<TimestampMicrosecondType>();
+        assert_eq!(ts.value(0), 7_000);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dictionary_timestamp_millis_unwrapped_to_micros_edge_cases(
+    ) -> Result<(), DataFusionError> {
+        let keys = Int32Array::from(vec![Some(0), Some(1), None, Some(2)]);
+        let values = TimestampMillisecondArray::from(vec![0i64, -5, 7]);
+        let dict = DictionaryArray::<Int32Type>::try_new(keys, Arc::new(values))?;
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "ts",
+            DataType::Dictionary(
+                Box::new(DataType::Int32),
+                Box::new(DataType::Timestamp(TimeUnit::Millisecond, None)),
+            ),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(dict)])?;
+        let required_schema = Arc::new(Schema::new(vec![Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            true,
+        )]));
+
+        let read = roundtrip(&batch, required_schema).await?;
+
+        assert_eq!(
+            read.column(0).data_type(),
+            &DataType::Timestamp(TimeUnit::Microsecond, None)
+        );
+        let ts = read.column(0).as_primitive::<TimestampMicrosecondType>();
+        assert_eq!(ts.value(0), 0);
+        assert_eq!(ts.value(1), -5_000);
+        assert!(ts.is_null(2));
+        assert_eq!(ts.value(3), 7_000);
+        Ok(())
+    }
+
     /// Build a one-column batch `s: struct<field>` holding `values`, for the nested
     /// conversion tests (#5671).
     fn struct_batch(field: Field, values: ArrayRef) -> Result<RecordBatch, DataFusionError> {
