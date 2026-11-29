@@ -188,10 +188,9 @@ With normalization enabled, `map_from_entries` stores `0.0` for a `-0.0` key and
 NaN for any NaN key. Like Spark, `map_from_arrays` preserves the original keys when they are
 distinct. When `LAST_WIN` removes a duplicate, it stores normalized keys throughout that map.
 
-Comet selects Rust for projections, filters, generated hash aggregate inputs and expands when
-it can identify Spark's original codegen stage and when the first key is inserted. Builders
-converted during adaptive query stage preparation use JVM codegen dispatch or Spark fallback.
-Projections that Spark plans directly can use Rust with adaptive execution enabled.
+Set both options before planning the query. The Rust builders keep these settings for the
+life of the plan, including with adaptive query execution enabled. Changes after planning
+and task-local overrides are unsupported. To use different settings, plan a new query.
 
 The Rust builders accept array columns, including arrays with variable-width values. They also
 accept directly supported array literals and simple constructors with fixed-width fields.

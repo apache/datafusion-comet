@@ -28,10 +28,7 @@ import org.apache.comet.exceptions.CometQueryExecutionException
 import org.apache.comet.vector.NativeUtil
 
 /** Task-thread-owned Arrow batches; native close can also interrupt a concurrent result pull. */
-private[local] class LocalQueryIterator(
-    spec: LocalQuerySpec,
-    context: TaskContext,
-    driverMapKeyDedupPolicy: String)
+private[local] class LocalQueryIterator(spec: LocalQuerySpec, context: TaskContext)
     extends Iterator[ColumnarBatch]
     with AutoCloseable {
   private val native = new NativeLocal
@@ -55,7 +52,7 @@ private[local] class LocalQueryIterator(
     val maxResultSize = SparkEnv.get.conf.getSizeAsBytes("spark.driver.maxResultSize", "1g")
     id = native.createQuery(
       spec.plan,
-      CometExecIterator.serializeCometSQLConfs(driverMapKeyDedupPolicy),
+      CometExecIterator.serializeCometSQLConfs(),
       spec.partitions,
       spec.columns,
       taskMemory.manager,

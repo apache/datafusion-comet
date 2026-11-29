@@ -22,11 +22,10 @@ use arrow::array::{
     StructArray,
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer};
-use arrow::compute::{cast, take};
+use arrow::compute::take;
 use arrow::datatypes::{ArrowPrimitiveType, DataType, Field, FieldRef, Float32Type, Float64Type};
 use datafusion::common::cast::{as_list_array, as_struct_array};
-use datafusion::common::config::MapKeyDedupPolicy;
-use datafusion::common::{exec_err, internal_err, HashMap, Result};
+use datafusion::common::{exec_err, internal_err, HashMap, Result, ScalarValue};
 use datafusion::logical_expr::function::Hint;
 use datafusion::logical_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature,
@@ -44,37 +43,37 @@ use crate::SparkError;
 /// Spark map construction for a top-level FLOAT or DOUBLE key.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct SparkFloatMap {
-    name: &'static str,
     signature: Signature,
-    normalize: bool,
-    last_win: bool,
+}
+
+impl Default for SparkFloatMap {
+    fn default() -> Self {
+        Self {
+            signature: Signature::one_of(
+                vec![TypeSignature::Any(3), TypeSignature::Any(4)],
+                Volatility::Immutable,
+            ),
+        }
+    }
 }
 
 impl SparkFloatMap {
-    pub fn new(name: &'static str, normalize: bool, policy: MapKeyDedupPolicy) -> Self {
-        Self {
-            name,
-            signature: Signature::one_of(
-                vec![TypeSignature::Any(1), TypeSignature::Any(2)],
-                Volatility::Immutable,
-            ),
-            normalize,
-            last_win: policy == MapKeyDedupPolicy::LastWin,
-        }
-    }
-
-    fn build(&self, args: &[ArrayRef]) -> Result<ArrayRef> {
-        let lists = args.iter().map(to_list).collect::<Result<Vec<_>>>()?;
-        let input = match lists.as_slice() {
-            [keys, values] => MapInput {
-                key_rows: keys,
-                value_rows: values,
-                keys: keys.values(),
-                values: values.values(),
-                entry_nulls: None,
-                from_arrays: true,
-            },
+    fn build(&self, args: &[ArrayRef], normalize: bool, last_win: bool) -> Result<ArrayRef> {
+        let input = match args {
+            [keys, values] => {
+                let keys = as_list_array(keys)?;
+                let values = as_list_array(values)?;
+                MapInput {
+                    key_rows: keys,
+                    value_rows: values,
+                    keys: keys.values(),
+                    values: values.values(),
+                    entry_nulls: None,
+                    from_arrays: true,
+                }
+            }
             [rows] => {
+                let rows = as_list_array(rows)?;
                 let entries = as_struct_array(rows.values())?;
                 let [keys, values] = entries.columns() else {
                     return exec_err!("{}: expected key-value pairs", self.name());
@@ -91,15 +90,20 @@ impl SparkFloatMap {
             _ => return exec_err!("{}: expected one or two arguments", self.name()),
         };
         match input.keys.data_type() {
-            DataType::Float32 => self.build_typed::<Float32Type, _>(input, f32::to_bits),
-            DataType::Float64 => self.build_typed::<Float64Type, _>(input, f64::to_bits),
+            DataType::Float32 => {
+                Self::build_typed::<Float32Type, _>(input, normalize, last_win, f32::to_bits)
+            }
+            DataType::Float64 => {
+                Self::build_typed::<Float64Type, _>(input, normalize, last_win, f64::to_bits)
+            }
             dt => exec_err!("{}: expected floating-point keys, got {dt}", self.name()),
         }
     }
 
     fn build_typed<T, Bits>(
-        &self,
         input: MapInput,
+        normalize: bool,
+        last_win: bool,
         bits: impl Fn(T::Native) -> Bits,
     ) -> Result<ArrayRef>
     where
@@ -148,15 +152,21 @@ impl SparkFloatMap {
                 return Err(SparkError::MapKeyValueDiffSizes.into());
             }
 
+            if count == 0 {
+                continue;
+            }
+
             positions.clear();
-            // Bound the cost of clearing the table on subsequent rows after a large map.
-            positions.shrink_to(count);
+            // Reuse the table across varied row sizes but bound clear costs after an outlier.
+            if positions.capacity() > count.saturating_mul(8) {
+                positions.shrink_to(count);
+            }
             for (i, value_index) in key_range.zip(value_range) {
                 if keys.is_null(i) {
                     return Err(SparkError::NullMapKey.into());
                 }
                 let key = keys.value(i);
-                let compared = if self.normalize {
+                let compared = if normalize {
                     normalize_float(key)
                 } else {
                     canonicalize_nan(key)
@@ -164,7 +174,7 @@ impl SparkFloatMap {
                 let slot = *positions.entry(bits(compared)).or_insert(len);
                 let prefix_len = len;
                 if slot == len {
-                    let stored = if self.normalize && !input.from_arrays {
+                    let stored = if normalize && !input.from_arrays {
                         compared
                     } else {
                         key
@@ -176,7 +186,7 @@ impl SparkFloatMap {
                         keys.push(stored);
                     }
                     len += 1;
-                } else if !self.last_win {
+                } else if !last_win {
                     return Err(SparkError::DuplicatedMapKey {
                         key: java_float_string(key),
                         key_type: T::DATA_TYPE.to_string(),
@@ -194,7 +204,7 @@ impl SparkFloatMap {
             }
             // ArrayBasedMapBuilder.from returns the original arrays if all keys are unique.
             // Once LAST_WIN collapses a duplicate, it builds the entire row with normalized keys.
-            if input.from_arrays && self.normalize && len - start < count {
+            if input.from_arrays && normalize && len - start < count {
                 let out = output_keys.get_or_insert_with(|| raw_keys[..len].to_vec());
                 for key in &mut out[start..] {
                     *key = normalize_float(*key);
@@ -234,19 +244,9 @@ struct MapInput<'a> {
     entry_nulls: Option<&'a NullBuffer>,
 }
 
-fn to_list(array: &ArrayRef) -> Result<ListArray> {
-    match array.data_type() {
-        DataType::LargeList(field) | DataType::FixedSizeList(field, _) => {
-            let list = cast(array, &DataType::List(Arc::clone(field)))?;
-            Ok(as_list_array(&list)?.clone())
-        }
-        _ => Ok(as_list_array(array)?.clone()),
-    }
-}
-
 impl ScalarUDFImpl for SparkFloatMap {
     fn name(&self) -> &str {
-        self.name
+        "spark_float_map"
     }
 
     fn signature(&self) -> &Signature {
@@ -258,7 +258,17 @@ impl ScalarUDFImpl for SparkFloatMap {
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        match args.arg_fields {
+        let [fields @ .., _, _] = args.arg_fields else {
+            return exec_err!("{}: missing map settings", self.name());
+        };
+        let args = ReturnFieldArgs {
+            arg_fields: fields,
+            scalar_arguments: args
+                .scalar_arguments
+                .get(..fields.len())
+                .unwrap_or_default(),
+        };
+        match fields {
             [_] => MapFromEntries::default().return_field_from_args(args),
             [_, _] => MapFromArrays::default().return_field_from_args(args),
             _ => exec_err!("{}: expected one or two arguments", self.name()),
@@ -266,13 +276,24 @@ impl ScalarUDFImpl for SparkFloatMap {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        if args.args.iter().any(
+        use ColumnarValue::Scalar;
+        use ScalarValue::Boolean;
+
+        let [inputs @ .., Scalar(Boolean(Some(normalize))), Scalar(Boolean(Some(last_win)))] =
+            args.args.as_slice()
+        else {
+            return exec_err!("{}: expected constant boolean map settings", self.name());
+        };
+        if inputs.iter().any(
             |arg| matches!(arg, ColumnarValue::Array(array) if array.len() != args.number_rows),
         ) {
             return exec_err!("{}: expected length {}", self.name(), args.number_rows);
         }
         // Reuse the scalar list across rows so LAST_WIN only copies surviving values.
-        make_scalar_function(|args| self.build(args), vec![Hint::AcceptsSingular; 2])(&args.args)
+        make_scalar_function(
+            |args| self.build(args, *normalize, *last_win),
+            vec![Hint::AcceptsSingular; inputs.len()],
+        )(inputs)
     }
 }
 
@@ -303,11 +324,13 @@ mod tests {
             Some([Some(4.0), Some(4.0)]),
         ]);
         let invoke = |start| {
-            SparkFloatMap::new("spark_float_map", true, MapKeyDedupPolicy::LastWin)
+            SparkFloatMap::default()
                 .invoke_with_args(ScalarFunctionArgs {
                     args: vec![
                         ColumnarValue::Array(Arc::new(keys.slice(start, 2))),
                         ColumnarValue::Scalar(values.clone()),
+                        ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))),
+                        ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))),
                     ],
                     arg_fields: vec![],
                     number_rows: 2,
@@ -349,10 +372,9 @@ mod tests {
             sliced_rows(Arc::new(values), [0, 2, 4, 2]),
         ];
         for normalize in [true, false] {
-            let result =
-                SparkFloatMap::new("spark_float_map", normalize, MapKeyDedupPolicy::LastWin)
-                    .build(&args)
-                    .unwrap();
+            let result = SparkFloatMap::default()
+                .build(&args, normalize, true)
+                .unwrap();
             let map = result.as_map();
             assert_eq!(map.value_offsets(), &[0, 2, 5, 7]);
             let (zero, stored_nan) = if normalize {
@@ -414,10 +436,9 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         for normalize in [true, false] {
-            let result =
-                SparkFloatMap::new("spark_float_map", normalize, MapKeyDedupPolicy::LastWin)
-                    .build(&args)
-                    .unwrap();
+            let result = SparkFloatMap::default()
+                .build(&args, normalize, true)
+                .unwrap();
             let map = result.as_map();
             assert_eq!(map.value_offsets(), &[0, 1, 1, 3]);
             assert!(map.is_null(1));

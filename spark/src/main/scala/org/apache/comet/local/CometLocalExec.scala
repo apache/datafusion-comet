@@ -25,8 +25,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, SortOrder}
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, UnknownPartitioning}
-import org.apache.spark.sql.comet.{CapturedSQLConf, CometNativeExec}
-import org.apache.spark.sql.execution.{ColumnarToRowExec, LeafExecNode}
+import org.apache.spark.sql.execution.{ColumnarToRowExec, LeafExecNode, SparkPlan}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.types.DataType
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -41,13 +40,13 @@ private[local] case class LocalQuerySpec(
 
 /**
  * A whole query run as one native graph by the single Spark task of its result. `block` is the
- * Comet native block the graph is created from.
+ * Comet native block the graph is created from, kept for explain only.
  */
 case class CometLocalExec private[local] (
     override val output: Seq[Attribute],
     spec: LocalQuerySpec,
     ordering: Seq[SortOrder],
-    block: CometNativeExec)
+    block: SparkPlan)
     extends LeafExecNode {
   override def supportsColumnar: Boolean = true
 
@@ -70,8 +69,7 @@ case class CometLocalExec private[local] (
   override protected def doExecuteColumnar(): RDD[ColumnarBatch] = {
     val rows = longMetric("numOutputRows")
     val batches = longMetric("numOutputBatches")
-    val resolved = spec.copy(plan = block.executionSerializedPlan)
-    new LocalQueryRDD(sparkContext, resolved).mapPartitions { input =>
+    new LocalQueryRDD(sparkContext, spec).mapPartitions { input =>
       input.map { batch =>
         rows += batch.numRows().toLong
         batches += 1L
@@ -83,8 +81,6 @@ case class CometLocalExec private[local] (
 
 private[local] class LocalQueryRDD(sc: SparkContext, spec: LocalQuerySpec)
     extends RDD[ColumnarBatch](sc, Nil) {
-  private val driverMapKeyDedupPolicy = CapturedSQLConf.currentMapKeyDedupPolicy
-
   override protected def getPartitions: Array[Partition] = Array(new Partition {
     override def index: Int = 0
   })
@@ -92,6 +88,6 @@ private[local] class LocalQueryRDD(sc: SparkContext, spec: LocalQuerySpec)
   override def compute(split: Partition, context: TaskContext): Iterator[ColumnarBatch] = {
     // A retried result task creates an entirely fresh native graph. No partition of an
     // existing graph is replayed. Creation stays lazy, so explain alone allocates nothing.
-    new LocalQueryIterator(spec, context, driverMapKeyDedupPolicy)
+    new LocalQueryIterator(spec, context)
   }
 }

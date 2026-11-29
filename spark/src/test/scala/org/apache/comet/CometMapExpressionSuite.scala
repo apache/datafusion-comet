@@ -24,6 +24,7 @@ import scala.util.Random
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{CometTestBase, Row}
 import org.apache.spark.sql.catalyst.expressions.ArrayContains
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.BinaryType
@@ -293,215 +294,40 @@ class CometMapExpressionSuite extends CometTestBase {
     }
   }
 
-  test("float maps match Spark when switching to interpreted projections after planning") {
+  test("float map builders use the settings captured when planning") {
+    assume(isSpark40Plus)
     val policy = SQLConf.MAP_KEY_DEDUP_POLICY.key
-    val factory = SQLConf.CODEGEN_FACTORY_MODE.key
-    val limit = SQLConf.WHOLESTAGE_HUGE_METHOD_LIMIT
-    val sc = spark.sparkContext
-    withParquetTable(Seq((Seq(1.0, 1.0), Seq(7, 8))), "duplicate_keys") {
-      for {
-        comet <- Seq(false, true)
-        sort <- Seq(false, true)
-      } {
-        // The sort consumes its input inside SQLExecutionRDD's session scope. Without it,
-        // the first evaluation takes place after Spark has restored the task's local properties.
-        val (sessionPolicy, taskPolicy) =
-          if (sort) ("LAST_WIN", "EXCEPTION") else ("EXCEPTION", "LAST_WIN")
-        withSQLConf(
-          CometConf.COMET_ENABLED.key -> comet.toString,
-          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
-          factory -> "FALLBACK",
-          limit.key -> limit.defaultValueString,
-          policy -> sessionPolicy) {
-          val order = if (sort) " SORT BY s" else ""
-          val df = sql("SELECT size(map_from_arrays(_1, _2)) AS s FROM duplicate_keys" + order)
-          val plan = df.queryExecution.executedPlan
-          if (comet) assertExpressionImpl(plan, Seq("map_from_arrays"), Seq.empty)
-          spark.conf.set(limit.key, "1")
-          spark.conf.set(factory, "NO_CODEGEN")
-          val previous = sc.getLocalProperty(policy)
-          sc.setLocalProperty(policy, taskPolicy)
-          try {
-            assert(df.queryExecution.toRdd.map(_.getInt(0)).collect().toSeq == Seq(1))
-          } finally {
-            sc.setLocalProperty(policy, previous)
-          }
-        }
-      }
-    }
-  }
-
-  test("float map builders match Spark's policy and normalization on repeated actions") {
-    assume(isSpark40Plus)
     val disableNormalization = "spark.sql.legacy.disableMapKeyNormalization"
-    withTable("map_normalization") {
-      sql("CREATE TABLE map_normalization(k ARRAY<DOUBLE>, v ARRAY<INT>) USING parquet")
-      sql("INSERT INTO map_normalization VALUES (array(0.0D, double('-0.0')), array(1, 2))")
-      val generated = SQLConf.WHOLESTAGE_MAX_NUM_FIELDS.key -> "2"
-      val limit = SQLConf.WHOLESTAGE_HUGE_METHOD_LIMIT
-      val lowerLimitAfterPlanning = limit.key -> limit.defaultValueString
-      val query = "SELECT map_values(map_from_arrays(k, v)), " +
-        "map_values(map_from_entries(arrays_zip(k, v))) FROM map_normalization"
-      var fittingLimit = 0
-      withSQLConf(
-        CometConf.COMET_ENABLED.key -> "false",
-        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
-        val stages = sql(query).queryExecution.debug.codegenToSeq()
-        assert(stages.size == 1)
-        fittingLimit = stages.head._3.maxMethodCodeSize
-      }
-      assert(fittingLimit > 1 && fittingLimit < limit.defaultValue.get)
-      val interpreted = SQLConf.CODEGEN_FACTORY_MODE.key -> "NO_CODEGEN"
-      val modes = Seq(
-        interpreted,
-        generated,
-        lowerLimitAfterPlanning,
-        limit.key -> "1",
-        SQLConf.WHOLESTAGE_MAX_NUM_FIELDS.key -> "1",
-        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false")
-      for {
-        comet <- Seq(false, true)
-        mode <- modes
-        loweredLimit <-
-          (if (mode == lowerLimitAfterPlanning)
-             Seq(Some(1), Some(fittingLimit - 1), Some(fittingLimit))
-           else Seq(None))
-      } {
-        // Spark captures the policy on the driver when this two-column projection runs in
-        // a whole-stage subtree. Otherwise each task creates its own builder.
-        val retainsPolicy = mode == generated || loweredLimit.contains(fittingLimit)
-        val (firstPolicy, secondPolicy) =
-          if (retainsPolicy) ("LAST_WIN", "EXCEPTION") else ("EXCEPTION", "LAST_WIN")
-        withSQLConf(
-          CometConf.COMET_ENABLED.key -> comet.toString,
-          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
-          mode,
-          SQLConf.MAP_KEY_DEDUP_POLICY.key -> firstPolicy,
-          disableNormalization -> "true") {
-          val df = sql(query)
-          val plan = df.queryExecution.executedPlan
-          loweredLimit.foreach(n => spark.conf.set(limit.key, n.toString))
-          assert(df.collect().toSeq == Seq(Row(Seq(1, 2), Seq(1, 2))))
-          if (mode == generated) {
-            // The RDD action reads the task's default normalization when it consumes the row.
-            assert(df.rdd.collect().toSeq == Seq(Row(Seq(2), Seq(2))))
-          }
-          if (comet) {
-            val builders = Seq("map_from_arrays", "map_from_entries")
-            if (mode == interpreted) assertExpressionImpl(plan, Seq.empty, builders)
-            else assertExpressionImpl(plan, builders, Seq.empty)
-          }
-          withSQLConf(
-            SQLConf.MAP_KEY_DEDUP_POLICY.key -> secondPolicy,
-            disableNormalization -> "false") {
-            assert(df.collect().toSeq == Seq(Row(Seq(2), Seq(2))))
-          }
-        }
-      }
-    }
-  }
-
-  test("local sort preserves signed zero map keys in an RDD action") {
-    assume(isSpark40Plus)
-    withParquetTable(Seq((0.0, -0.0)), "zero_keys") {
-      for (comet <- Seq("false", "true")) {
-        withSQLConf(
-          CometConf.COMET_ENABLED.key -> comet,
-          CometConf.COMET_SCALA_UDF_CODEGEN_ENABLED.key -> "false",
-          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
-          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
-          "spark.sql.legacy.disableMapKeyNormalization" -> "true") {
-          val df = sql(
-            "SELECT size(map_from_arrays(array(_1, _2), array(1, 2))) AS s FROM zero_keys SORT BY s")
-          assert(df.rdd.collect().toSeq == Seq(Row(2)))
-        }
-      }
-    }
-  }
-
-  test("float maps above and below a sort match Spark after lowering the method limit") {
-    assume(isSpark40Plus)
-    val limit = SQLConf.WHOLESTAGE_HUGE_METHOD_LIMIT
     withParquetTable(Seq((Seq(0.0, -0.0), Seq(1, 2))), "zero_keys") {
-      for {
-        comet <- Seq(false, true)
-        (loweredLimit, sizeBelowSort) <- Seq(64 -> 2, (limit.defaultValue.get - 1) -> 1)
-      } {
-        withSQLConf(
-          CometConf.COMET_ENABLED.key -> comet.toString,
-          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
-          SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN",
-          "spark.sql.legacy.disableMapKeyNormalization" -> "true",
-          limit.key -> limit.defaultValueString) {
-          val df = sql(
-            "SELECT s, size(map_from_entries(arrays_zip(_1, _2))) FROM " +
-              "(SELECT _1, _2, size(map_from_arrays(_1, _2)) AS s FROM zero_keys SORT BY s)")
-          val plan = df.queryExecution.executedPlan
-          if (comet) {
-            assertExpressionImpl(plan, Seq("map_from_arrays", "map_from_entries"), Seq.empty)
-          }
-          spark.conf.set(limit.key, loweredLimit.toString)
-          // The fallback sort consumes its input while SQLExecutionRDD has the session's
-          // normalization setting installed. The projection above it reads the task default.
-          val row = df.queryExecution.toRdd.collect().head
-          assert(row.getInt(0) == sizeBelowSort)
-          assert(row.getInt(1) == 1)
+      withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        policy -> "LAST_WIN",
+        disableNormalization -> "false") {
+        val df = sql(
+          "SELECT map_values(map_from_arrays(_1, _2)), " +
+            "map_values(map_from_entries(arrays_zip(_1, _2))) FROM zero_keys")
+        assertExpressionImpl(
+          df.queryExecution.executedPlan,
+          Seq("map_from_arrays", "map_from_entries"),
+          Seq.empty)
+        withSQLConf(policy -> "EXCEPTION", disableNormalization -> "true") {
+          assert(df.collect().toSeq == Seq(Row(Seq(2), Seq(2))))
         }
       }
     }
   }
 
-  test("float map builders use dispatch when AQE prepares a shuffle") {
-    val adaptive = SQLConf.ADAPTIVE_EXECUTION_ENABLED.key
-    val builder = Seq("map_from_arrays")
-    val query = "SELECT size(map_from_arrays(_1, _2)) AS s FROM duplicate_keys"
-    withParquetTable(Seq((Seq(1.0, 1.0), Seq(7, 8))), "duplicate_keys") {
-      withSQLConf(adaptive -> "true", SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
-        assertExpressionImpl(sql(query).queryExecution.executedPlan, builder, Seq.empty)
-        // A fresh query keeps the expression coverage tags of the two plans independent.
-        val shuffled = sql(query).repartition(2, col("s"))
-        val plan = shuffled.queryExecution.executedPlan
-        // The adaptive plan needs its exchange to remain the stage root when the action runs.
-        spark.conf.set(adaptive, "false")
-        assert(shuffled.collect().toSeq == Seq(Row(1)))
-        assertExpressionImpl(plan, Seq.empty, builder)
-      }
-    }
-  }
-
-  test("float map builder matches Spark's dedup policy before a shuffle in an RDD action") {
-    val policyKey = SQLConf.MAP_KEY_DEDUP_POLICY.key
-    val limit = SQLConf.WHOLESTAGE_HUGE_METHOD_LIMIT
-    val sc = spark.sparkContext
-    withParquetTable(Seq((Seq(1.0, 1.0), Seq(7, 8))), "duplicate_keys") {
-      for {
-        comet <- Seq(false, true)
-        (wholeStage, lowerLimit) <- Seq((false, false), (true, false), (true, true))
-      } {
-        val (sessionPolicy, taskPolicy) =
-          if (wholeStage && !lowerLimit) ("LAST_WIN", "EXCEPTION") else ("EXCEPTION", "LAST_WIN")
-        withSQLConf(
-          CometConf.COMET_ENABLED.key -> comet.toString,
-          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
-          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage.toString,
-          limit.key -> limit.defaultValueString,
-          policyKey -> sessionPolicy) {
-          val df = sql("SELECT size(map_from_arrays(_1, _2)) AS s FROM duplicate_keys")
-            .repartition(2, col("s"))
-          val plan = df.queryExecution.executedPlan
-          if (comet) {
-            assertExpressionImpl(plan, native = Seq("map_from_arrays"), dispatched = Seq.empty)
-          }
-          val previousPolicy = sc.getLocalProperty(policyKey)
-          sc.setLocalProperty(policyKey, taskPolicy)
-          try {
-            if (lowerLimit) spark.conf.set(limit.key, "64")
-            // Execute the inspected plan under the task-local settings.
-            assert(df.queryExecution.toRdd.map(_.getInt(0)).collect().toSeq == Seq(1))
-          } finally {
-            sc.setLocalProperty(policyKey, previousPolicy)
-          }
-        }
+  test("map_from_arrays runs in Rust on collect_list results with AQE") {
+    withParquetTable(Seq((0, 1.0, 7), (0, 1.0, 7), (1, 2.0, 8)), "map_inputs") {
+      withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
+        val (_, plan) = checkSparkAnswerAndImpl(
+          sql(
+            "SELECT _1, map_from_arrays(collect_list(_2), collect_list(_3)) " +
+              "FROM map_inputs GROUP BY _1"),
+          native = Seq("map_from_arrays"))
+        assert(plan.isInstanceOf[AdaptiveSparkPlanExec])
       }
     }
   }

@@ -232,7 +232,7 @@ case class CometShuffleExchangeExec(
             serializer,
             metrics,
             NativeShuffleSpec(
-              nativeChild.executionNativeOp,
+              nativeChild.nativeOp,
               nativeChildMetricNode,
               ctx,
               CapturedSQLConf.capture(),

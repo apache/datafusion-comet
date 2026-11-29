@@ -100,25 +100,21 @@ object QueryContextInterner {
    */
   private def walk(
       builder: Message.Builder,
-      f: ExprOuterClass.QueryContext => Option[ExprOuterClass.QueryContext]): Unit =
-    ProtoMessageVisitor.visit(builder) {
+      f: ExprOuterClass.QueryContext => Option[ExprOuterClass.QueryContext]): Unit = {
+    builder match {
       case e: ExprOuterClass.Expr.Builder if e.hasQueryContext =>
-        val _ = f(e.getQueryContext) match {
+        f(e.getQueryContext) match {
           case Some(ctx) => e.setQueryContext(ctx)
           case None => e.clearQueryContext()
         }
       case a: ExprOuterClass.AggExpr.Builder if a.hasQueryContext =>
-        val _ = f(a.getQueryContext) match {
+        f(a.getQueryContext) match {
           case Some(ctx) => a.setQueryContext(ctx)
           case None => a.clearQueryContext()
         }
       case _ =>
     }
-}
 
-private[apache] object ProtoMessageVisitor {
-  def visit(builder: Message.Builder)(f: Message.Builder => Unit): Unit = {
-    f(builder)
     val fields = builder.getDescriptorForType.getFields.iterator()
     while (fields.hasNext) {
       val field = fields.next()
@@ -129,11 +125,11 @@ private[apache] object ProtoMessageVisitor {
           var i = 0
           val count = builder.getRepeatedFieldCount(field)
           while (i < count) {
-            visit(builder.getRepeatedFieldBuilder(field, i))(f)
+            walk(builder.getRepeatedFieldBuilder(field, i), f)
             i += 1
           }
         } else if (builder.hasField(field)) {
-          visit(builder.getFieldBuilder(field))(f)
+          walk(builder.getFieldBuilder(field), f)
         }
       }
     }

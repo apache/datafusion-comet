@@ -153,8 +153,7 @@ private[spark] class CometExecRDD(
       encryptedFilePaths,
       shuffleBlockIters,
       taskFilePaths = partition.filePaths,
-      outputTypes = outputTypes,
-      driverMapKeyDedupPolicy = sqlConf.mapKeyDedupPolicy)
+      outputTypes = outputTypes)
 
     // Register ScalarSubqueries so native code can look them up
     subqueries.foreach(sub => CometScalarSubquery.setSubquery(it.id, sub))

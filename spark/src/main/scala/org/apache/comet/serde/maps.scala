@@ -19,21 +19,12 @@
 
 package org.apache.comet.serde
 
-import java.util.IdentityHashMap
-
-import scala.util.DynamicVariable
-
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.util.GenericArrayData
-import org.apache.spark.sql.comet.{CometNativeExec, CometPlan, MapCodegenStage, MapCodegenStagePolicy => Policy}
-import org.apache.spark.sql.execution.{CollectLimitExec, ColumnarToRowExec, DeserializeToObjectExec, ExpandExec, FilterExec, GlobalLimitExec, InputAdapter, LocalLimitExec, ProjectExec, RowToColumnarExec, SortExec, SparkPlan, WholeStageCodegenExec}
-import org.apache.spark.sql.execution.adaptive.QueryStageExec
-import org.apache.spark.sql.execution.aggregate.HashAggregateExec
-import org.apache.spark.sql.execution.exchange.Exchange
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 
+import org.apache.comet.CometSparkSessionExtensions.isSpark40Plus
 import org.apache.comet.DataTypeSupport.isComplexType
 import org.apache.comet.serde.QueryPlanSerde.{exprToProtoInternal, hasNonDefaultStringCollation, scalarFunctionExprToProto, withNullShortCircuit}
 import org.apache.comet.serde.literals.CometLiteral
@@ -144,108 +135,22 @@ object CometMapExtract extends CometExpressionSerde[GetMapValue] {
   }
 }
 
-private[comet] object MapBuilderKeySupport {
-  private val taskPolicy = CometScalarFunction[Expression](Policy.Task)
-  private val driverPolicy = CometScalarFunction[Expression](Policy.Driver)
-
-  private type Policies = IdentityHashMap[Expression, Option[Policy]]
-  private class Context(plan: SparkPlan) {
-    var used: Option[Policy] = None
-    lazy val policies: Policies = builderPolicies(plan)
-  }
-  private val context = new DynamicVariable[Option[Context]](None)
-
-  // AQE forms codegen stages after query stage preparation, possibly with different settings.
-  def withPlan(plan: SparkPlan, queryStagePrep: Boolean)(f: => SparkPlan): SparkPlan =
-    context.withValue(if (queryStagePrep) None else Some(new Context(plan)))(f)
-
-  private def select(expr: Expression): Option[Policy] =
-    context.value.flatMap(_.policies.getOrDefault(expr, None))
-
-  // Every admitted builder belonging to one operator has the same stage and consumers.
-  def record(f: => Option[CometNativeExec]): Option[CometNativeExec] = context.value match {
-    case None => f
-    case Some(ctx) =>
-      val outer = ctx.used
-      ctx.used = None
-      try {
-        val result = f
-        result.foreach(exec => ctx.used.foreach(_.record(exec)))
-        result
-      } finally {
-        ctx.used = outer
-      }
-  }
-
-  private def builderPolicies(plan: SparkPlan): Policies = {
-    val policies = new Policies
-    // Converted inputs and materialized stages can hide Spark's original columnar transitions.
-    if (plan.exists(p => p.isInstanceOf[CometPlan] || p.isInstanceOf[QueryStageExec])) {
-      return policies
-    }
-    val conf = SQLConf.get
-    if (conf.getConf(SQLConf.CODEGEN_FACTORY_MODE).toString == "NO_CODEGEN") return policies
-
-    // Walk the stages Spark would form before Comet replaces scans or fuses operators.
-    // None for consumers means the first insertion can happen in an unknown scope.
-    def visit(
-        node: SparkPlan,
-        stage: Option[MapCodegenStage],
-        consumers: Option[List[MapCodegenStage]]): Unit = node match {
-      case generated: WholeStageCodegenExec =>
-        val probe = MapCodegenStage.probe(generated)
-        visit(generated.child, probe, consumers.filter(_ => probe.isDefined))
-      case adapter: InputAdapter => visit(adapter.child, None, consumers)
-      case _ =>
-        val inputConsumers = node match {
-          case _: Exchange => Some(Nil)
-          case _: ProjectExec | _: FilterExec | _: DeserializeToObjectExec | _: LocalLimitExec |
-              _: GlobalLimitExec | _: CollectLimitExec | _: ExpandExec | _: ColumnarToRowExec |
-              _: RowToColumnarExec =>
-            consumers
-          case _: HashAggregateExec | _: SortExec =>
-            for (outer <- consumers; current <- stage) yield current :: outer
-          case _ => None
-        }
-        val policy = node match {
-          case _: ProjectExec | _: FilterExec => consumers.map(Policy(stage, _))
-          case _: ExpandExec if stage.isDefined => consumers.map(Policy(stage, _))
-          case _: HashAggregateExec => inputConsumers.map(Policy(stage, _))
-          case _ => None
-        }
-        def recordExpression(expr: Expression, interpreted: Boolean): Unit = {
-          expr match {
-            case _: MapFromArrays | _: MapFromEntries =>
-              val selected = if (interpreted) None else policy
-              val previous = policies.getOrDefault(expr, selected)
-              val _ = policies.put(expr, if (previous == selected) selected else None)
-            case _ =>
-          }
-          expr.children.foreach(
-            recordExpression(_, interpreted || expr.isInstanceOf[CodegenFallback]))
-        }
-        node.expressions.foreach(recordExpression(_, interpreted = false))
-        node match {
-          case agg: HashAggregateExec =>
-            // A fallback aggregate evaluates result expressions eagerly only for empty input.
-            agg.resultExpressions.foreach(recordExpression(_, interpreted = true))
-          case _ =>
-        }
-        node.children.foreach(visit(_, stage, inputConsumers))
-    }
-    visit(MapCodegenStage.prepare(plan), None, Some(Nil))
-    policies
-  }
-
+private object MapBuilderKeySupport {
   def convertFloatMap(
       expr: Expression,
       inputs: Seq[Attribute],
       binding: Boolean): Option[ExprOuterClass.Expr] = {
-    val policy = select(expr)
-    val native = if (policy.exists(_.stage.isDefined)) driverPolicy else taskPolicy
-    val result = withNullShortCircuit(expr, native.convert(expr, inputs, binding))
-    if (result.isDefined && policy.isDefined) context.value.foreach(_.used = policy)
-    result.orElse {
+    val normalize = isSpark40Plus &&
+      !SQLConf.get
+        .getConfString("spark.sql.legacy.disableMapKeyNormalization", "false")
+        .trim
+        .toBoolean
+    val args =
+      expr.children ++ Seq(Literal(normalize), Literal(MapKeyDedupPolicySupport.isLastWin))
+    val native = scalarFunctionExprToProto(
+      "spark_float_map",
+      args.map(exprToProtoInternal(_, inputs, binding)): _*)
+    withNullShortCircuit(expr, native).orElse {
       CometScalaUDF.emitJvmCodegenDispatch(expr, inputs, binding)
     }
   }
@@ -294,6 +199,8 @@ private[comet] object MapBuilderKeySupport {
     case _ => isColumn(expr)
   }
 
+  // The outer null guard cannot prevent arrays_zip from evaluating an input in both its
+  // null check and its body. A stateful input can give different values on the second call.
   private def safeInput(expr: Expression): Boolean = expr match {
     case Literal(value, ArrayType(element, _)) =>
       CometLiteral.listLiteralElementSupported(element) && sparkPreservesLiteralBits(value)
@@ -302,20 +209,13 @@ private[comet] object MapBuilderKeySupport {
   }
 
   val computedInputReason: String =
-    "Floating-point map builders use Spark to preserve evaluation of computed inputs."
-
-  val policyReason: String =
-    "Floating-point map builders use Spark when the operator can change when map settings are read."
+    "Floating-point map builders use codegen dispatch for inputs that may be evaluated " +
+      "more than once, expand large values before deduplication, or change NaN bits."
 
   def keySupport(keyType: DataType, expr: Expression): SupportLevel = {
     if (isFloatingPoint(keyType)) {
-      if (!expr.children.forall(safeInput)) {
-        Incompatible(Some(computedInputReason))
-      } else if (select(expr).isEmpty) {
-        Incompatible(Some(policyReason))
-      } else {
-        Compatible()
-      }
+      if (expr.children.forall(safeInput)) Compatible()
+      else Incompatible(Some(computedInputReason))
     } else if (SupportLevel.containsType(keyType, classOf[FloatType], classOf[DoubleType])) {
       Incompatible(Some(nestedFloatingPointReason))
     } else if (MapKeyDedupPolicySupport.isLastWin) {
@@ -350,7 +250,6 @@ object CometMapFromArrays
   override def getIncompatibleReasons(): Seq[String] =
     Seq(
       MapBuilderKeySupport.computedInputReason,
-      MapBuilderKeySupport.policyReason,
       MapBuilderKeySupport.nestedFloatingPointReason,
       MapKeyDedupPolicySupport.incompatibleReason)
 
@@ -414,7 +313,6 @@ object CometMapFromEntries
       keyUnsupportedReason,
       valueUnsupportedReason,
       MapBuilderKeySupport.computedInputReason,
-      MapBuilderKeySupport.policyReason,
       MapBuilderKeySupport.nestedFloatingPointReason,
       MapKeyDedupPolicySupport.incompatibleReason)
 
