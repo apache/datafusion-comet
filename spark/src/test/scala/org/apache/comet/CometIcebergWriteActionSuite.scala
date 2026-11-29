@@ -3816,7 +3816,7 @@ class CometIcebergWriteActionSuite
     try
       files.asScala.foreach { task =>
         val file = task.file()
-        val path = file.path().toString
+        val path = IcebergReflection.extractFileLocation(file).get
         val basename = path.substring(path.lastIndexOf('/') + 1)
         val filename = if (layout.context.isEmpty && !layout.includePartitionPaths) {
           assert(basename.take(8).matches("[01]{8}") && basename.charAt(8) == '-', path)

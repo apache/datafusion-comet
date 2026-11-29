@@ -472,7 +472,8 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
       properties: Map[String, String],
       sparkWrite: Any,
       hadoopConfs: LazyHadoopConfs) {
-    lazy val writeLocationLayout = IcebergReflection.resolveWriteLocationLayout(table)
+    lazy val writeLocationLayout: Either[String, IcebergReflection.WriteLocationLayout] =
+      IcebergReflection.resolveWriteLocationLayout(table)
     def dataLocation: Option[String] = writeLocationLayout.toOption.map(_.dataLocation)
     def hadoopConf: Configuration = hadoopConfs.session
     def s3HadoopConf: Configuration = hadoopConfs.effective
