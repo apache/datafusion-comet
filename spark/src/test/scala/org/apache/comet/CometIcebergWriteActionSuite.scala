@@ -3713,7 +3713,7 @@ class CometIcebergWriteActionSuite
         val native = s"object_native_$suffix"
         val jvm = s"object_jvm_$suffix"
         val root = new File(warehouse, "object-data").toURI.toString.stripSuffix("/")
-        val properties = s"'write.object-storage.enabled'='true', " +
+        val properties = "'write.object-storage.enabled'='true', " +
           s"'write.object-storage.partitioned-paths'='$include', " +
           s"'write.spark.fanout.enabled'='${mode == "fanout"}', " +
           "'write.distribution-mode'='none'" +
@@ -3743,8 +3743,8 @@ class CometIcebergWriteActionSuite
         }
         def metadata(table: String): Row = spark
           .sql(
-            s"SELECT sum(record_count), min(spec_id), max(spec_id), " +
-              s"min(readable_metrics.id.lower_bound), max(readable_metrics.id.upper_bound) " +
+            "SELECT sum(record_count), min(spec_id), max(spec_id), " +
+              "min(readable_metrics.id.lower_bound), max(readable_metrics.id.upper_bound) " +
               s"FROM $catalog.$ns.$table.files")
           .first()
         assert(metadata(native) == metadata(jvm))
