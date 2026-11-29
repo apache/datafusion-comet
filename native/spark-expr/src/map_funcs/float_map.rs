@@ -18,11 +18,11 @@
 use std::{hash::Hash, sync::Arc};
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, Int32Array, ListArray, MapArray, NullBufferBuilder, PrimitiveArray,
-    StructArray,
+    make_array, Array, ArrayRef, AsArray, Int32Array, ListArray, MapArray, MutableArrayData,
+    NullBufferBuilder, PrimitiveArray, StructArray,
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer};
-use arrow::compute::{interleave, take};
+use arrow::compute::take;
 use arrow::datatypes::{ArrowPrimitiveType, DataType, Field, FieldRef, Float32Type, Float64Type};
 use datafusion::common::cast::{as_list_array, as_struct_array};
 use datafusion::common::{exec_err, internal_err, HashMap, Result, ScalarValue};
@@ -217,18 +217,29 @@ impl SparkFloatMap {
             None => keys.slice(first_key, len),
         };
         let values = match value_indices {
-            // Repeating a scalar list can overflow its child offsets. Unlike take_list,
-            // interleave checks the offsets before allocating the surviving children.
+            // take_list assumes the child offsets fit i32 and sizes its buffer using even
+            // discarded values. For repeated lists, copy only the selected ranges with
+            // checked offsets at each nesting level.
             Some(indices)
                 if input.value_rows.len() == 1
                     && num_rows > 1
                     && matches!(input.values.data_type(), DataType::List(_)) =>
             {
-                let indices = indices
-                    .into_iter()
-                    .map(|i| (0, i as usize))
-                    .collect::<Vec<_>>();
-                interleave(&[input.values.as_ref()], &indices)?
+                let list = input.values.as_list::<i32>();
+                let count: usize = indices
+                    .iter()
+                    .map(|&i| list.value_length(i as usize) as usize)
+                    .sum();
+                if count > i32::MAX as usize {
+                    return Err(arrow::error::ArrowError::OffsetOverflowError(count).into());
+                }
+                let data = list.to_data();
+                let mut out = MutableArrayData::new(vec![&data], false, indices.len());
+                for i in indices {
+                    let i = i as usize;
+                    out.try_extend(0, i, i + 1)?;
+                }
+                make_array(out.freeze())
             }
             Some(indices) => take(input.values, &Int32Array::from(indices), None)?,
             None => input.values.slice(first_value as usize, len),
@@ -367,28 +378,35 @@ mod tests {
     }
 
     #[test]
-    fn repeated_list_values_check_child_offsets() {
-        let keys = ListArray::from_iter_primitive::<Float32Type, _, _>([
-            Some([Some(1.0)]),
-            Some([Some(2.0)]),
-        ]);
+    fn repeated_list_values_check_only_surviving_child_offsets() {
         // NullArray represents this length without allocating a values buffer.
         let list = ListArray::new(
             Arc::new(Field::new("item", DataType::Null, true)),
-            OffsetBuffer::from_lengths([1 << 30]),
-            Arc::new(arrow::array::NullArray::new(1 << 30)),
+            OffsetBuffer::from_lengths([1 << 30, 1]),
+            Arc::new(arrow::array::NullArray::new((1 << 30) + 1)),
             None,
         );
-        let values = ListArray::new(
+        let values: ArrayRef = Arc::new(ListArray::new(
             Arc::new(Field::new("item", list.data_type().clone(), true)),
-            OffsetBuffer::from_lengths([1]),
+            OffsetBuffer::from_lengths([2]),
             Arc::new(list),
             None,
+        ));
+        let build = |second_key| {
+            let keys = ListArray::from_iter_primitive::<Float32Type, _, _>(
+                [Some([Some(1.0), Some(second_key)]); 2],
+            );
+            SparkFloatMap::default().build(&[Arc::new(keys), values.clone()], true, true)
+        };
+        assert!(build(2.0)
+            .unwrap_err()
+            .to_string()
+            .contains("Offset overflow"));
+        let result = build(1.0).unwrap();
+        assert_eq!(
+            result.as_map().values().as_list::<i32>().value_offsets(),
+            &[0, 1, 2]
         );
-        let error = SparkFloatMap::default()
-            .build(&[Arc::new(keys), Arc::new(values)], true, false)
-            .unwrap_err();
-        assert!(error.to_string().contains("Offset overflow"));
     }
 
     #[test]
