@@ -1474,12 +1474,14 @@ impl SparkPhysicalExprAdapter {
                 return Ok(Transformed::no(expr));
             }
 
-            // These ARROW:schema representations need the same replacement decoder
-            // as nested binary values. The scalar cast delegates them to Arrow.
+            // Use the nested Parquet decoder for these ARROW:schema types so both
+            // binary dictionary widths share its entry selection and overflow diagnostic.
             let needs_binary_decode = target_type == &DataType::Utf8
                 && match physical_type {
                     DataType::LargeBinary | DataType::BinaryView => true,
-                    DataType::Dictionary(_, value) => **value == DataType::LargeBinary,
+                    DataType::Dictionary(_, value) => {
+                        matches!(value.as_ref(), DataType::Binary | DataType::LargeBinary)
+                    }
                     _ => false,
                 };
 
@@ -3085,6 +3087,49 @@ pub(crate) mod test {
         let batch = RecordBatch::try_from_iter([("s", new_null_array(&dictionary_type, 3))])?;
         let read = roundtrip(&batch, required_schema).await?;
         assert_eq!(read.column(0).null_count(), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn nested_all_null_binary_dictionary_reads_as_string() -> Result<(), DataFusionError> {
+        let dictionary =
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Binary));
+        let values = new_null_array(&dictionary, 3);
+        let batch = struct_batch(Field::new("x", dictionary, true), values)?;
+        let required = struct_schema(vec![Field::new("x", DataType::Utf8, true)]);
+        let read = roundtrip(&batch, required).await?;
+        let parent = read.column(0).as_struct();
+        assert_eq!(parent.len(), 3);
+        assert_eq!(parent.null_count(), 0);
+        assert_eq!(parent.column(0).as_string::<i32>().null_count(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn dictionary_binary_to_string_reports_full_size_on_overflow() -> Result<(), DataFusionError> {
+        // Each non-null key references 264,000 replacement bytes. Arrow checks
+        // the offsets before allocating the expanded buffer (#7254).
+        let wide = vec![0xFF; 88_000];
+        let values = BinaryArray::from(vec![wide.as_slice()]);
+        let mut keys = vec![Some(0); 8192];
+        keys[0] = None;
+        let keys = Int32Array::from(keys);
+        for value_type in [DataType::Binary, DataType::LargeBinary] {
+            let values = arrow::compute::cast(&values, &value_type)?;
+            let input = DictionaryArray::<Int32Type>::new(keys.clone(), values);
+            let expr = rewrite_events_column(
+                input.data_type().clone(),
+                DataType::Utf8,
+                default_options(),
+            )?;
+            let batch = RecordBatch::try_from_iter([("events", Arc::new(input) as ArrayRef)])?;
+            let error = expr.evaluate(&batch).unwrap_err().to_string();
+            assert!(error.contains("2162424000 bytes"), "{value_type}: {error}");
+            assert!(
+                error.contains("spark.comet.batchSize"),
+                "{value_type}: {error}"
+            );
+        }
         Ok(())
     }
 

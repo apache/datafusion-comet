@@ -1097,11 +1097,6 @@ fn cast_binary_to_string<O: OffsetSizeTrait>(
             }
         };
         written.expect("writing to a string builder cannot fail");
-        // Other output styles can overflow when append_value records the row offset.
-        let end = builder.values_slice().len();
-        if !utf8_style && end > O::MAX_OFFSET {
-            return Err(ArrowError::OffsetOverflowError(end));
-        }
         builder.append_value("");
     }
     let strings = builder.finish();

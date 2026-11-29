@@ -1414,29 +1414,6 @@ mod tests {
         assert!(Arc::ptr_eq(&same, &small));
     }
 
-    #[test]
-    fn dictionary_binary_to_string_reports_full_size_on_overflow() {
-        use super::{parquet_convert_array, SparkParquetOptions};
-        use arrow::array::{DictionaryArray, Int32Array, LargeBinaryArray};
-        use arrow::datatypes::{DataType, Int32Type};
-        use datafusion_comet_spark_expr::EvalMode;
-        use std::sync::Arc;
-
-        // Each non-null key references 264,000 replacement bytes. Arrow checks
-        // the offsets before allocating the expanded buffer (#7254).
-        let wide = vec![0xFF; 88_000];
-        let values = LargeBinaryArray::from(vec![wide.as_slice()]);
-        let mut keys = vec![Some(0); 8192];
-        keys[0] = None;
-        let input = DictionaryArray::<Int32Type>::new(Int32Array::from(keys), Arc::new(values));
-        let options = SparkParquetOptions::new(EvalMode::Legacy, "UTC");
-        let error = parquet_convert_array(Arc::new(input), &DataType::Utf8, &options)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("2162424000 bytes"), "{error}");
-        assert!(error.contains("spark.comet.batchSize"), "{error}");
-    }
-
     /// Checks parser-backed I/O labels without constructing stores, including libhdfs overrides
     /// and rejection of unknown native schemes. Configured S3 aliases follow URL normalization.
     #[test]
