@@ -204,8 +204,11 @@ Selection logic in `CometShuffleManager.shouldBypassMergeSort()`:
    passes them, with the address of each data page, to `Native.writeSortedPartitionsNative()`. That
    call reads the rows in place, writes every partition of the spill, and returns each partition's
    length and checksum. Both calls end an Arrow batch at the batch size in rows, or earlier, before
-   the sizes of its rows add up to 1 GiB, so that a batch of large string or binary values does not
-   overflow Arrow's 32-bit offsets
+   the sizes of its rows add up to 1 GiB, counting each row three times when the schema holds a
+   string, since invalid UTF-8 can triple when decoded. That keeps a batch of large string or
+   binary values within Arrow's 32-bit offsets. A batch whose encoded block still passes
+   `i32::MAX` bytes, which the reader cannot take, is encoded again as two halves before the block
+   is written or checksummed
 6. For bypass writer: partition files are concatenated into final output
 7. For sort writer: spill files are merged
 
@@ -253,7 +256,7 @@ writes the same Arrow IPC block format as native shuffle, so direct read applies
 
 | Config                                                     | Description                                                                                   |
 | ---------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| `spark.comet.shuffle.jvm.batchSize`                        | Maximum rows per Arrow batch; a batch also ends before 1 GiB of row bytes                     |
+| `spark.comet.shuffle.jvm.batchSize`                        | Maximum rows per Arrow batch; large rows end a batch earlier                                  |
 | `spark.comet.shuffle.jvm.spillThreshold`                   | Row count threshold for spill                                                                 |
 | `spark.comet.shuffle.compression.codec`                    | Compression codec, `lz4` by default                                                           |
 | `spark.comet.shuffle.compression.offsetsAsLengths.enabled` | Store offsets as lengths in zstd blocks without dictionary-encoded columns, `true` by default |
