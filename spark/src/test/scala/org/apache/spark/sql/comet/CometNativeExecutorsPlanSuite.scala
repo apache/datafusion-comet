@@ -24,7 +24,7 @@ import scala.jdk.CollectionConverters._
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.execution.{InputAdapter, ScalarSubquery, SparkPlan, WholeStageCodegenExec}
-import org.apache.spark.sql.functions.{col, count, sum}
+import org.apache.spark.sql.functions.{broadcast, col, count, sum}
 import org.apache.spark.sql.internal.SQLConf
 
 import org.apache.comet.{CometConf, CometIcebergTestBase, CometRuntimeException}
@@ -168,6 +168,21 @@ class CometNativeExecutorsPlanSuite
     }
   }
 
+  test("an empty range that reads only broadcasts gets one partition") {
+    withSQLConf(
+      CometConf.COMET_EXEC_RANGE_ENABLED.key -> "true",
+      SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+      val left = spark.range(1, -2, 1, 4).toDF("a")
+      val right = spark.range(0, 10, 1, 2).toDF("b")
+      val df = left.join(broadcast(right), left("a") === right("b"), "left_outer")
+      val stages = stagesOf(df)
+      val join = stages.last
+      assert(join.getInputsList.asScala.exists(_.getBroadcast), stages)
+      assert(join.getInputsList.asScala.forall(_.getBroadcast), stages)
+      assert(join.getNumPartitions == 1, stages)
+    }
+  }
+
   test("a scalar subquery's result replaces it in the plan") {
     withTable { path =>
       spark.read.parquet(path).createOrReplaceTempView("t")
@@ -179,8 +194,13 @@ class CometNativeExecutorsPlanSuite
         case sub: ScalarSubquery => sub
       }
       assert(subqueries.size == 1)
+      // A stage that reads files runs its partition plans, not its plan.
       def plans(query: QueryRequest): String =
-        query.getStagesList.asScala.map(_.getPlan.toString).mkString
+        query.getStagesList.asScala
+          .flatMap(stage =>
+            stage.getPlan.toString +:
+              stage.getPartitionPlansList.asScala.map(Operator.parseFrom(_).toString))
+          .mkString
       val query = CometNativeExecutors.buildQuery(plan)
       assert(plans(query).contains("subquery"))
       val rewritten = CometNativeExecutors.withSubqueryResults(query, subqueries)
@@ -214,6 +234,25 @@ class CometNativeExecutorsPlanSuite
           assert(df.queryExecution.executedPlan.collect { case e: CometNativeExecutorsExec =>
             e
           }.isEmpty)
+        }
+      }
+    }
+  }
+
+  test("a write's query stays in Spark") {
+    withTable { path =>
+      withTempView("t") {
+        spark.read.parquet(path).createOrReplaceTempView("t")
+        withTable("cne_ctas") {
+          // The query under the write is a plan Comet could run, and nothing listens at the
+          // scheduler URL, so each write only succeeds if its query ran in Spark.
+          withSQLConf(
+            CometConf.COMET_NATIVE_EXECUTORS_ENABLED.key -> "true",
+            CometConf.COMET_NATIVE_EXECUTORS_SCHEDULER_URL.key -> "http://localhost:1") {
+            sql("create table cne_ctas using parquet as select id from t where k = 3")
+            sql("insert into cne_ctas select id from t where k = 4")
+          }
+          assert(spark.table("cne_ctas").count() == spark.table("t").where("k in (3, 4)").count())
         }
       }
     }

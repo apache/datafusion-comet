@@ -286,6 +286,12 @@ mod tests {
     }
 
     #[test]
+    fn the_jvm_is_told_the_feature_is_enabled() {
+        // `NativeBase.isFeatureEnabled` is how the driver decides it can reach this client.
+        assert!(crate::is_feature_enabled("native-executors"));
+    }
+
+    #[test]
     fn a_read_after_expiry_names_the_setting_to_raise() {
         assert!(message(1).contains("COMET_SCHEDULER_RESULT_RETENTION_SECONDS"));
     }
