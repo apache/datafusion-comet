@@ -589,10 +589,12 @@ Run the release-tarball script to move the tarball to the release subversion rep
 
 ### Update the Download Page
 
-Once the tarball is on `downloads.apache.org`, update `docs/source/download.md`: replace the previous version in every
-file name and link, including the `user-guide/<major>.<minor>/` links, with the new one. Open a pull request against
-the main branch. The page must not link a release that is not published yet, so do this after the tarball is
-published and before the announcement.
+After uploading the tarball, wait at least one hour for it to propagate, as required by the
+[ASF release policy](https://www.apache.org/legal/release-policy.html#release-announcements). Then update
+`docs/source/download.md`: replace the previous version in every file name and link, including the
+`user-guide/<major>.<minor>/` links, with the new one. Open a pull request against the main branch and wait for it
+to merge and the site to deploy. Before sending the announcement, check that the live download page shows the new
+version and that its download links work.
 
 ### Create a release in the GitHub repository
 

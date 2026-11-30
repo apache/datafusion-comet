@@ -30,16 +30,14 @@ To use this version of Comet, see the following section on building from the Git
 
 <!-- ENDIF -->
 
-<!-- IF_RELEASE -->
-
 Official source releases, with their signatures and checksums, are listed on the [Download](../../download.md) page.
+
+<!-- IF_RELEASE -->
 
 ```console
 # Pick the latest version
 export COMET_VERSION=$COMET_VERSION
-# Download the tarball
-curl -O "https://dist.apache.org/repos/dist/release/datafusion/datafusion-comet-$COMET_VERSION/apache-datafusion-comet-$COMET_VERSION.tar.gz"
-# Unpack
+# Unpack the verified tarball downloaded from the Download page
 tar -xzf apache-datafusion-comet-$COMET_VERSION.tar.gz
 cd apache-datafusion-comet-$COMET_VERSION
 ```
