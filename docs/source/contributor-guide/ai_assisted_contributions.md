@@ -37,8 +37,6 @@ On top of the AI Policy, a change to Comet has to meet these:
   explains which changes need which suites.
 - Read the diff the way a reviewer will. Remove comments that narrate how the change was developed,
   tests that don't cover anything new, and edits unrelated to the change.
-- Make sure that your contribution can be licensed under the Apache License. The ASF's
-  [Generative Tooling Guidance] explains what that involves when a tool wrote part of it.
 
 The repository has instructions for coding agents in [`AGENTS.md`] and skills for common Comet
 tasks, such as adding an expression or reviewing a pull request, under [`.ai/skills`].
@@ -76,7 +74,6 @@ In practice:
 - If you are a committer, don't merge a pull request on the strength of a tool's approval. GitHub
   counts it, but the pull request still needs an approval from a person.
 
-[Generative Tooling Guidance]: https://www.apache.org/legal/generative-tooling.html
 [`AGENTS.md`]: https://github.com/apache/datafusion-comet/blob/main/AGENTS.md
 [`.ai/skills`]: https://github.com/apache/datafusion-comet/tree/main/.ai/skills
 [AI Policy]: https://datafusion.apache.org/contributor-guide/ai-policy.html
