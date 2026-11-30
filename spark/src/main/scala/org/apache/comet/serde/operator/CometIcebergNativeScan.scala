@@ -1410,8 +1410,9 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
     // can still mean a column the table has since replaced with a new one.
     //
     // This workaround can go once the pin includes the iceberg-rust fixes for the row filter
-    // (#3540) and the page index (#3507). Until then, IN lookups on BIGINT keys of migrated tables
-    // lose row group pruning in the native scan.
+    // (#3540, 90e454aa51) and the page index (#3507, 58af4edf51). Both come after iceberg-rust's
+    // Arrow 60 bump (#3257), so the pin needs that dependency first. Until then, IN lookups on
+    // BIGINT keys of migrated tables lose row group pruning in the native scan.
     val filesMayBeNarrower = metadata.nameMapping.isDefined
     val promotedColumns = Seq(metadata.tableSchema, metadata.scanSchema)
       .flatMap(IcebergReflection.promotedColumns(metadata.table, _, filesMayBeNarrower))
