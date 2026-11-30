@@ -104,6 +104,18 @@ pub struct CometFragmentExec {
 
 impl CometFragmentExec {
     pub fn try_new(fragment: Arc<Fragment>, children: Vec<Arc<dyn ExecutionPlan>>) -> Result<Self> {
+        Self::build(fragment, children, true)
+    }
+
+    /// Builds the node, checking that each input has as many partitions as it reads unless
+    /// `check_input_partitions` is false. An optimizer rule can rebuild the node while an input
+    /// is between rewrites: `EnsureRequirements` removes the `CoalescePartitionsExec` over a
+    /// single-partition input before it adds one back for this node's requirement.
+    fn build(
+        fragment: Arc<Fragment>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+        check_input_partitions: bool,
+    ) -> Result<Self> {
         if fragment
             .output_schema
             .iter()
@@ -126,7 +138,8 @@ impl CometFragmentExec {
             ));
         }
         let partitions = descriptor.output_partitioning().partition_count();
-        for (index, (input, broadcast)) in inputs.iter().zip(&fragment.broadcast).enumerate() {
+        let checked = inputs.iter().zip(&fragment.broadcast).enumerate();
+        for (index, (input, broadcast)) in checked.filter(|_| check_input_partitions) {
             let expected = if *broadcast { 1 } else { partitions };
             let actual = input.output_partitioning().partition_count();
             if actual != expected {
@@ -193,10 +206,13 @@ impl ExecutionPlan for CometFragmentExec {
 
     /// The descriptor's and the partitioned inputs' partitions line up with this plan's, while a
     /// broadcast input is read whole by every partition, so a distributed engine must not split
-    /// it between tasks.
+    /// it between tasks. A fragment with one partition reads every input as one partition, such as
+    /// a coalesced range exchange, which `EnsureRequirements` would otherwise drop the coalesce
+    /// from.
     fn input_distribution_requirements(&self) -> InputDistributionRequirements {
+        let single = self.props.output_partitioning().partition_count() == 1;
         let inputs = self.fragment.broadcast.iter().map(|broadcast| {
-            if *broadcast {
+            if *broadcast || single {
                 Distribution::SinglePartition
             } else {
                 Distribution::UnspecifiedDistribution
@@ -226,9 +242,10 @@ impl ExecutionPlan for CometFragmentExec {
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(Self::try_new(
+        Ok(Arc::new(Self::build(
             Arc::clone(&self.fragment),
             children,
+            false,
         )?))
     }
 
