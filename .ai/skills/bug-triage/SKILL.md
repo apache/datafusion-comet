@@ -71,10 +71,14 @@ Fetch all open issues labeled `requires-triage`:
 gh issue list \
   --repo apache/datafusion-comet \
   --label requires-triage \
+  --search '-label:EPIC' \
   --state open \
   --limit 200 \
   --json number,title,author,createdAt,labels,body,url
 ```
+
+Issues labeled `EPIC` are tracking issues that group other issues, not bugs or
+enhancements. The search excludes them, so do not classify, label, or list them.
 
 Ignore any issue whose title starts with `Bug triage results: `. Those are
 earlier summary issues, which `requires-triage` is also auto-applied to. Do not
@@ -187,10 +191,15 @@ Fetch every open critical bug:
 gh issue list \
   --repo apache/datafusion-comet \
   --label bug --label priority:critical \
+  --search '-label:EPIC' \
   --state open \
   --limit 300 \
   --json number,title,labels,url,createdAt
 ```
+
+The search leaves out issues labeled `EPIC`. Many carry `bug` and
+`priority:critical`, but they are tracking issues, so they are not listed or
+counted.
 
 **Primary area.** Give each issue exactly one area so the counts add up to the
 total. Use the first label from this list that the issue carries:
