@@ -15,6 +15,12 @@
 -- specific language governing permissions and limitations
 -- under the License.
 
+-- ExcludeRules: org.apache.spark.sql.catalyst.optimizer.InferFiltersFromGenerate
+
+-- InferFiltersFromGenerate would add a size(arr) > 0 filter below a plain
+-- inline, so the NULL and empty arrays (ids 5 and 6) would never reach the
+-- native generator. Excluding it keeps those rows in the plan.
+
 -- inline and inline_outer run natively: the planner unnests the array of
 -- structs and flattens each struct into one column per field. A NULL struct
 -- element yields a row of NULLs. inline_outer emits one row of NULLs for a
