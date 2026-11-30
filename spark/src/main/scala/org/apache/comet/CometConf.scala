@@ -415,9 +415,13 @@ object CometConf extends ShimCometConf {
           "KiB and 4 MiB. The threshold is " +
           "`spark.comet.datafusion.execution.sort_in_place_threshold_bytes`, which takes " +
           "effect with `spark.comet.exec.respectDataFusionConfigs=true`. A sort with a " +
-          "limit is not affected. Off by default: a combined batch is larger than the batches " +
-          "it replaces, so a sort with a very small memory share can fail with \"Not enough " +
-          "memory to continue external sort\" where the original batches fit.")
+          "limit is not affected. Off by default for two reasons. A combined batch is larger " +
+          "than the batches it replaces, so a sort with a very small memory share can fail " +
+          "with \"Not enough memory to continue external sort\" where the original batches " +
+          "fit. And a sort on one key whose input is combined but that does not spill gets " +
+          "slower, about 16% in one measurement, because DataFusion already combines its runs " +
+          "in memory, so the copy is extra work. It helps most when a sort spills over many " +
+          "small batches.")
       .booleanConf
       .createWithDefault(false)
   val COMET_EXEC_LOCAL_LIMIT_ENABLED: ConfigEntry[Boolean] =

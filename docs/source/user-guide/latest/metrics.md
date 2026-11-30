@@ -113,7 +113,7 @@ separate evaluated/pruned row counters on the aggregate.
 
 ### CometSort
 
-Native sorts report these additional metrics:
+`CometSort` reports these additional metrics:
 
 | Metric                                                        | Description                                                                                         |
 | ------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
