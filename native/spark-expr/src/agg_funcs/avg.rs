@@ -284,19 +284,25 @@ where
         // first batch is partial sums, second is counts
         let partial_sums = values[0].as_primitive::<T>();
         let partial_counts = values[1].as_primitive::<Int64Type>();
-        // update counts with partial counts
         self.counts.resize(total_num_groups, 0);
-        let iter1 = group_indices.iter().zip(partial_counts.values().iter());
-        for (&group_index, &partial_count) in iter1 {
-            self.counts[group_index] += partial_count;
+        self.sums.resize(total_num_groups, T::default_value());
+
+        let counts = partial_counts.values();
+        let sums = partial_sums.values();
+        for ((&group, &count), &value) in group_indices.iter().zip(counts).zip(sums) {
+            self.counts[group] += count;
+            self.sums[group] = self.sums[group].add_wrapping(value);
         }
 
-        // update sums - no overflow checking (in all eval modes)
-        self.sums.resize(total_num_groups, T::default_value());
-        let iter2 = group_indices.iter().zip(partial_sums.values().iter());
-        for (&group_index, &new_value) in iter2 {
-            let sum = &mut self.sums[group_index];
-            *sum = sum.add_wrapping(new_value);
+        // Preserve the independent zip lengths for uneven partial columns.
+        if counts.len() != sums.len() {
+            let shared = counts.len().min(sums.len());
+            for (&group, &count) in group_indices.iter().zip(counts).skip(shared) {
+                self.counts[group] += count;
+            }
+            for (&group, &value) in group_indices.iter().zip(sums).skip(shared) {
+                self.sums[group] = self.sums[group].add_wrapping(value);
+            }
         }
 
         Ok(())
@@ -352,6 +358,44 @@ where
 mod tests {
     use super::*;
     use arrow::array::Float64Array;
+
+    #[test]
+    fn merge_interleaved_partial_averages() -> Result<()> {
+        let mut avg = AvgGroupsAccumulator::<Float64Type, _>::new(
+            &DataType::Float64,
+            |sum: f64, count: i64| Ok(sum / count as f64),
+        );
+        let sums = Float64Array::from(vec![0.0, 1e16, 8.0, -1e16, 3.0, 0.0]).slice(1, 5);
+        let counts = Int64Array::from(vec![0, 1, 2, 1, 1, 0]).slice(1, 5);
+        avg.merge_batch(&[Arc::new(sums), Arc::new(counts)], &[0, 1, 0, 0, 2], 3)?;
+        let prefix = avg.evaluate(EmitTo::First(1))?;
+        assert_eq!(
+            prefix.as_primitive::<Float64Type>(),
+            &Float64Array::from(vec![1.0])
+        );
+        let rest = avg.evaluate(EmitTo::All)?;
+        assert_eq!(
+            rest.as_primitive::<Float64Type>(),
+            &Float64Array::from(vec![Some(4.0), None])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn merge_uneven_partial_columns() -> Result<()> {
+        let mut avg = AvgGroupsAccumulator::<Float64Type, _>::new(
+            &DataType::Float64,
+            |sum: f64, count: i64| Ok(sum / count as f64),
+        );
+        for (sums, counts) in [(vec![2.0, 3.0], vec![1]), (vec![4.0], vec![1, 2])] {
+            let sums = Arc::new(Float64Array::from(sums));
+            let counts = Arc::new(Int64Array::from(counts));
+            avg.merge_batch(&[sums, counts], &[0, 1], 2)?;
+        }
+        assert_eq!(avg.sums, vec![6.0, 3.0]);
+        assert_eq!(avg.counts, vec![2, 2]);
+        Ok(())
+    }
 
     #[test]
     fn empty_partial_state_matches_spark() -> Result<()> {
