@@ -33,10 +33,11 @@
 //! DataFusion's `ExternalSorter` would reserve one by one
 //! (<https://github.com/apache/datafusion/issues/25804>).
 //!
-//! The operators bounded are the projection, the filter, the hash aggregate, a sort with a limit
-//! and the hash and range shuffle writers. A join filter, `ExpandExec`, a window's partition and
-//! order expressions, a generator and a sort without a limit still expand a large scalar over
-//! the whole batch they receive. See <https://github.com/apache/datafusion-comet/issues/7689>.
+//! The operators bounded are the projection, the filter, the hash aggregate, `ExpandExec`, a
+//! sort, a join filter and the hash and range shuffle writers. A window's partition and order
+//! expressions need no bound, since Spark moves them into a projection below the window. A
+//! generator still expands a large scalar over the whole batch it receives. See
+//! <https://github.com/apache/datafusion-comet/issues/7689>.
 //!
 //! To measure a scalar, the planner evaluates each widest column-free string, binary or nested
 //! subtree in these operators' expressions on a one-row batch, once per task. Nearly all of them are
