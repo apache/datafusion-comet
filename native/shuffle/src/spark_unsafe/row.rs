@@ -38,6 +38,7 @@ use arrow::array::{
 };
 use arrow::compute::cast;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use arrow::error::ArrowError;
 use datafusion::physical_plan::metrics::Time;
 use datafusion_comet_jni_bridge::errors::CometError;
 use jni::sys::{jint, jlong};
@@ -215,7 +216,7 @@ pub(super) fn append_field(
 ) -> Result<(), CometError> {
     /// A macro for generating code of appending value into field builder of Arrow struct builder.
     macro_rules! append_field_to_builder {
-        ($builder_type:ty, $accessor:expr) => {{
+        ($builder_type:ty, $accessor:expr $(, $try:tt)?) => {{
             let field_builder = get_field_builder!(struct_builder, $builder_type, idx);
 
             if row.is_null_row() {
@@ -229,7 +230,7 @@ pub(super) fn append_field(
                     // Append a null value to the field builder.
                     field_builder.append_null();
                 } else {
-                    $accessor(field_builder);
+                    $accessor(field_builder)$($try)?;
                 }
             }
         }};
@@ -290,8 +291,11 @@ pub(super) fn append_field(
                 .append_value(row.get_binary(idx)));
         }
         DataType::Utf8 => {
-            append_field_to_builder!(StringBuilder, |builder: &mut StringBuilder| builder
-                .append_value(row.get_string(idx)));
+            append_field_to_builder!(
+                StringBuilder,
+                |builder: &mut StringBuilder| append_string(builder, &row.get_string(idx)),
+                ?
+            );
         }
         DataType::Decimal128(p, _) => {
             append_field_to_builder!(Decimal128Builder, |builder: &mut Decimal128Builder| builder
@@ -388,7 +392,13 @@ fn append_nested_struct_fields_field_major(
 
     // Process one field across all rows with the appropriate Arrow builder.
     macro_rules! process_field {
-        ($builder_type:ty, $field_idx:expr, $getter:ident $(, $arg:expr)?) => {{
+        (@append $builder:ident, $value:expr) => {
+            $builder.append_value($value)
+        };
+        (@append $builder:ident, $value:expr, $append:path) => {
+            $append($builder, &$value)?
+        };
+        ($builder_type:ty, $field_idx:expr, $getter:ident $(, $arg:expr)? $(; $append:path)?) => {{
             let field_builder = get_field_builder!(struct_builder, $builder_type, $field_idx);
 
             for row_idx in 0..num_rows {
@@ -399,7 +409,11 @@ fn append_nested_struct_fields_field_major(
                     if row.is_null_at($field_idx) {
                         field_builder.append_null();
                     } else {
-                        field_builder.append_value(row.$getter($field_idx $(, $arg)?));
+                        process_field!(
+                            @append field_builder,
+                            row.$getter($field_idx $(, $arg)?)
+                            $(, $append)?
+                        );
                     }
                 }
             }
@@ -424,7 +438,7 @@ fn append_nested_struct_fields_field_major(
                 process_field!(Time64NanosecondBuilder, field_idx, get_long)
             }
             DataType::Binary => process_field!(BinaryBuilder, field_idx, get_binary),
-            DataType::Utf8 => process_field!(StringBuilder, field_idx, get_string),
+            DataType::Utf8 => process_field!(StringBuilder, field_idx, get_string; append_string),
             DataType::Decimal128(p, _) => {
                 process_field!(Decimal128Builder, field_idx, get_decimal, *p)
             }
@@ -797,7 +811,7 @@ fn append_columns(
 ) -> Result<(), CometError> {
     /// A macro for generating code of appending values into Arrow array builders.
     macro_rules! append_column_to_builder {
-        ($builder_type:ty, $accessor:expr) => {{
+        ($builder_type:ty, $accessor:expr $(, $try:tt)?) => {{
             let element_builder = builder
                 .as_any_mut()
                 .downcast_mut::<$builder_type>()
@@ -814,7 +828,7 @@ fn append_columns(
                     // Append a null value to the element builder.
                     element_builder.append_null();
                 } else {
-                    $accessor(element_builder, &row, column_idx);
+                    $accessor(element_builder, &row, column_idx)$($try)?;
                 }
             }
         }};
@@ -881,17 +895,34 @@ fn append_columns(
         }
         DataType::Utf8 => {
             if prefer_dictionary_ratio > 1.0 {
+                // The dictionary builder does not expose its values' length. The bytes appended,
+                // repeats included, bound it.
+                let mut appended = 0_usize;
                 append_column_to_builder!(
                     StringDictionaryBuilder<Int32Type>,
                     |builder: &mut StringDictionaryBuilder<Int32Type>,
                      row: &SparkUnsafeRow,
-                     idx| builder.append_value(row.get_string(idx))
+                     idx| {
+                        let value = row.get_string(idx);
+                        appended += value.len();
+                        if appended > i32::MAX as usize {
+                            return Err(CometError::from(ArrowError::OffsetOverflowError(
+                                appended,
+                            )));
+                        }
+                        builder.append_value(value);
+                        Ok(())
+                    },
+                    ?
                 );
             } else {
                 append_column_to_builder!(
                     StringBuilder,
-                    |builder: &mut StringBuilder, row: &SparkUnsafeRow, idx| builder
-                        .append_value(row.get_string(idx))
+                    |builder: &mut StringBuilder, row: &SparkUnsafeRow, idx| append_string(
+                        builder,
+                        &row.get_string(idx)
+                    ),
+                    ?
                 );
             }
         }
@@ -1089,6 +1120,29 @@ const PACKED_OFFSET_MASK: u64 = (1 << 27) - 1;
 /// Bytes `UnsafeRowSerializer` writes before each row for the row's size.
 const SERIALIZED_ROW_SIZE_BYTES: i64 = 4;
 
+/// Appends `value` to `builder`. Returns `OffsetOverflowError` where arrow's `append_value` would
+/// panic, because the builder's values would pass the `i32::MAX` bytes its offsets can index.
+/// `get_string` can triple a string that holds invalid UTF-8, so one row's strings can overflow
+/// even though the row is smaller than `i32::MAX`.
+pub(super) fn append_string(builder: &mut StringBuilder, value: &str) -> Result<(), CometError> {
+    let bytes = builder.values_slice().len() + value.len();
+    if bytes > i32::MAX as usize {
+        return Err(ArrowError::OffsetOverflowError(bytes).into());
+    }
+    builder.append_value(value);
+    Ok(())
+}
+
+/// The bytes of an `OffsetOverflowError`, from `append_string` or from a cast to plain strings.
+fn offset_overflow_bytes(result: &Result<usize, CometError>) -> Option<usize> {
+    match result {
+        Err(CometError::Arrow {
+            source: ArrowError::OffsetOverflowError(bytes),
+        }) => Some(*bytes),
+        _ => None,
+    }
+}
+
 /// Encoded blocks are buffered until they reach this many bytes, so that a spill of many small
 /// partitions is not written one partition at a time.
 const OUTPUT_BUFFER_BYTES: usize = 1 << 20;
@@ -1117,6 +1171,8 @@ struct SortedRowEncoder<'a> {
     ipc_time: Time,
     /// Bytes of one encoded block past which a batch of several rows is encoded as two halves.
     max_block_bytes: usize,
+    /// The rows the builders are sized for.
+    capacity: usize,
 }
 
 impl<'a> SortedRowEncoder<'a> {
@@ -1151,7 +1207,19 @@ impl<'a> SortedRowEncoder<'a> {
             buffer: Vec::new(),
             ipc_time: Time::default(),
             max_block_bytes,
+            capacity,
         })
+    }
+
+    /// Replaces the builders, which an append that failed part way through a batch leaves
+    /// holding some of its rows, and in a nested builder children of different lengths.
+    fn reset_builders(&mut self) -> Result<(), CometError> {
+        self.data_builders = self
+            .schema
+            .iter()
+            .map(|dt| make_builders(dt, self.capacity, self.prefer_dictionary_ratio))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(())
     }
 
     /// Converts rows `row_start..row_end` of the rows at `row_addresses_ptr` and `row_sizes_ptr`
@@ -1162,7 +1230,9 @@ impl<'a> SortedRowEncoder<'a> {
     /// array of structs in one slot, while Arrow gives it a slot in every child array. When the
     /// block of a batch of several rows passes `max_block_bytes`, which the block writer and the
     /// JVM reader cannot take past `i32::MAX`, the block is dropped before it reaches `checksum`
-    /// or the file, and each half of the rows is encoded instead.
+    /// or the file, and each half of the rows is encoded instead. A batch whose string values pass
+    /// the `i32::MAX` bytes one Arrow array holds is split the same way; a single row whose strings
+    /// alone do not fit fails with an error that says so.
     ///
     /// # Safety
     ///
@@ -1178,7 +1248,22 @@ impl<'a> SortedRowEncoder<'a> {
     ) -> Result<usize, CometError> {
         let start = self.buffer.len();
         let result = self.encode_block(row_addresses_ptr, row_sizes_ptr, row_start, row_end);
-        if self.buffer.len() - start > self.max_block_bytes && row_end - row_start > 1 {
+        let overflow = offset_overflow_bytes(&result);
+        if let (Some(bytes), 1) = (overflow, row_end - row_start) {
+            self.buffer.truncate(start);
+            return Err(CometError::Internal(format!(
+                "A row of the JVM columnar shuffle holds string values that take {bytes} bytes \
+                 in Arrow, more than one Arrow array holds ({}). Invalid UTF-8 in a string \
+                 triples when it is decoded",
+                i32::MAX
+            )));
+        }
+        if overflow.is_some() {
+            self.reset_builders()?;
+        }
+        if (overflow.is_some() || self.buffer.len() - start > self.max_block_bytes)
+            && row_end - row_start > 1
+        {
             self.buffer.truncate(start);
             // The dropped block could be gigabytes; do not keep that capacity for the spill.
             self.buffer.shrink_to(start.max(OUTPUT_BUFFER_BYTES));
@@ -2366,9 +2451,37 @@ mod test {
         )
     }
 
+    /// Writes `rows` through `process_sorted_row_partition_within` with one column of
+    /// `data_type`, and returns the file's bytes or the error.
+    fn try_write_row_partition(
+        rows: &[Vec<u64>],
+        limits: BatchLimits,
+        data_type: &DataType,
+        prefer_dictionary_ratio: f64,
+    ) -> Result<Vec<u8>, CometError> {
+        let (mut addresses, mut sizes) = row_pointers(rows);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        process_sorted_row_partition_within(
+            rows.len(),
+            limits,
+            addresses.as_mut_ptr(),
+            sizes.as_mut_ptr(),
+            std::slice::from_ref(data_type),
+            file.path().to_str().unwrap().to_string(),
+            prefer_dictionary_ratio,
+            false,
+            0,
+            None,
+            &CompressionCodec::None,
+            false,
+        )
+        .map(|_| std::fs::read(file.path()).unwrap())
+    }
+
     /// The case from the review of #7787: 8,192 distinct 96 KiB strings of `0xff` but for an
     /// 8-digit ID take about 768 MiB as rows, and more than 2 GiB once each invalid byte becomes
-    /// `U+FFFD`.
+    /// `U+FFFD`. The row weight keeps such a batch small enough; without it, the checked string
+    /// appends find the overflow and the batch is split instead, for plain and dictionary strings.
     #[test]
     #[ignore = "allocates several GiB; run with --ignored"]
     fn invalid_utf8_strings_tripled_past_2_gib_do_not_overflow() {
@@ -2379,46 +2492,83 @@ mod test {
                 unsafe_row_with_bytes(&value)
             })
             .collect();
-        let (mut addresses, mut sizes) = row_pointers(&rows);
-        let write = |limits: BatchLimits, addresses: &mut Vec<jlong>, sizes: &mut Vec<jint>| {
-            let file = tempfile::NamedTempFile::new().unwrap();
-            process_sorted_row_partition_within(
-                rows.len(),
-                limits,
-                addresses.as_mut_ptr(),
-                sizes.as_mut_ptr(),
-                &[DataType::Utf8],
-                file.path().to_str().unwrap().to_string(),
-                1.0,
-                false,
-                0,
-                None,
-                &CompressionCodec::None,
-                false,
-            )
-            .map(|_| std::fs::read(file.path()).unwrap())
-        };
-
-        // Cut by rows alone, as before the byte budget, the batch overflows.
-        let unweighted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            write(
-                limits(8192, usize::MAX / 4, MAX_BLOCK_BYTES),
-                &mut addresses,
-                &mut sizes,
-            )
-        }));
-        assert!(
-            !matches!(unweighted, Ok(Ok(_))),
-            "expected the rows-only cut to overflow"
-        );
-
-        let bytes = write(BatchLimits::new(8192), &mut addresses, &mut sizes).unwrap();
-        let batches = crate::writers::decode_blocks(&bytes);
-        assert!(batches.len() >= 3, "got {} blocks", batches.len());
-        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 8192);
-        let first = arrow::compute::cast(batches[0].column(0), &DataType::Utf8).unwrap();
         let expected = format!("00000000{}", "\u{fffd}".repeat(96 * 1024 - 8));
-        assert_eq!(first.as_string::<i32>().value(0), expected);
+        let unweighted = limits(8192, usize::MAX / 4, MAX_BLOCK_BYTES);
+        for (limits, ratio, min_blocks) in [
+            (BatchLimits::new(8192), 1.0, 3),
+            (unweighted, 1.0, 2),
+            (unweighted, 2.0, 2),
+        ] {
+            let bytes = try_write_row_partition(&rows, limits, &DataType::Utf8, ratio).unwrap();
+            let batches = crate::writers::decode_blocks(&bytes);
+            assert!(batches.len() >= min_blocks, "{limits:?}, ratio {ratio}");
+            assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 8192);
+            let first = arrow::compute::cast(batches[0].column(0), &DataType::Utf8).unwrap();
+            assert_eq!(first.as_string::<i32>().value(0), expected);
+        }
+    }
+
+    /// A single row whose string decodes past 2 GiB cannot be written as an Arrow string at all.
+    /// It fails with an error, not arrow's panic, wherever the string sits: a top-level column
+    /// (plain or dictionary), a struct field (appended field by field), a list element, or a field
+    /// of a struct inside a list (appended row by row).
+    #[test]
+    #[ignore = "allocates several GiB; run with --ignored"]
+    fn a_single_row_whose_string_decodes_past_2_gib_fails_cleanly() {
+        let bytes = vec![0xff_u8; 800 << 20];
+        let words: Vec<u64> = bytes
+            .chunks(8)
+            .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let string_field = |name: &str| Field::new(name, DataType::Utf8, true);
+        let struct_type = DataType::Struct(Fields::from(vec![string_field("s")]));
+        let list_of = |dt: DataType| DataType::List(Arc::new(Field::new("item", dt, true)));
+
+        // An `UnsafeArrayData` of one variable-length element holding `element`.
+        let array_of = |element: &[u64]| {
+            let size = 8 * (3 + element.len());
+            let mut row = vec![0, (16 << 32) | size as u64, 1, 0];
+            row.push((24 << 32) | (8 * element.len()) as u64);
+            row.extend_from_slice(element);
+            row
+        };
+        let struct_row = unsafe_row_with_struct(Some(&[Some(words.clone())]));
+        let cases = [
+            ("string", DataType::Utf8, unsafe_row_with_bytes(&bytes), 1.0),
+            (
+                "dictionary string",
+                DataType::Utf8,
+                unsafe_row_with_bytes(&bytes),
+                2.0,
+            ),
+            ("struct field", struct_type.clone(), struct_row.clone(), 1.0),
+            (
+                "list element",
+                list_of(DataType::Utf8),
+                array_of(&words),
+                1.0,
+            ),
+            (
+                "struct in a list",
+                list_of(struct_type),
+                array_of(&struct_row[2..]),
+                1.0,
+            ),
+        ];
+        for (name, data_type, row, ratio) in cases {
+            let error = try_write_row_partition(
+                std::slice::from_ref(&row),
+                BatchLimits::new(8192),
+                &data_type,
+                ratio,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains("more than one Arrow array holds"),
+                "{name}: {error}"
+            );
+        }
     }
 
     /// The case from the review of #7787: 8,192 rows, each an array of 10,000 null structs of four

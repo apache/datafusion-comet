@@ -17,7 +17,7 @@
 
 use crate::spark_unsafe::{
     map::append_map_elements,
-    row::{append_field, downcast_builder_ref, SparkUnsafeRow},
+    row::{append_field, append_string, downcast_builder_ref, SparkUnsafeRow},
     unsafe_object::{impl_primitive_accessors, SparkUnsafeObject},
 };
 use arrow::array::{
@@ -305,13 +305,13 @@ pub fn append_to_builder<const NULLABLE: bool>(
     array: &SparkUnsafeArray,
 ) -> Result<(), CometError> {
     macro_rules! add_values {
-        ($builder_type:ty, $add_value:expr, $add_null:expr) => {
+        ($builder_type:ty, $add_value:expr, $add_null:expr $(, $try:tt)?) => {
             let builder = downcast_builder_ref!($builder_type, builder);
             for idx in 0..array.get_num_elements() {
                 if NULLABLE && array.is_null_at(idx) {
                     $add_null(builder);
                 } else {
-                    $add_value(builder, array, idx);
+                    $add_value(builder, array, idx)$($try)?;
                 }
             }
         };
@@ -375,9 +375,11 @@ pub fn append_to_builder<const NULLABLE: bool>(
         DataType::Utf8 => {
             add_values!(
                 StringBuilder,
-                |builder: &mut StringBuilder, values: &SparkUnsafeArray, idx: usize| builder
-                    .append_value(values.get_string(idx)),
-                |builder: &mut StringBuilder| builder.append_null()
+                |builder: &mut StringBuilder, values: &SparkUnsafeArray, idx: usize| {
+                    append_string(builder, &values.get_string(idx))
+                },
+                |builder: &mut StringBuilder| builder.append_null(),
+                ?
             );
         }
         DataType::List(field) => {
