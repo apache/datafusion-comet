@@ -308,11 +308,14 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
       Types.NestedField.optional(2, "id", Types.LongType.get()),
       Types.NestedField.optional(3, "f", Types.DoubleType.get()),
       Types.NestedField.optional(4, "r", Types.FloatType.get()),
-      Types.NestedField.optional(5, "s", Types.StringType.get()))
+      Types.NestedField.optional(5, "s", Types.StringType.get()),
+      Types.NestedField.optional(6, "amount", Types.DecimalType.of(10, 2)),
+      Types.NestedField.optional(7, "ts", Types.TimestampType.withoutZone()),
+      Types.NestedField.optional(8, "tstz", Types.TimestampType.withZone()))
     val table = new SchemaHistory(0 -> schema)
     IcebergReflection.promotedColumns(table, schema) shouldBe empty
     IcebergReflection.promotedColumns(table, schema, filesMayBeNarrower = true) shouldBe
-      Set("i", "id", "f")
+      Set("i", "id", "f", "amount", "ts")
   }
 
   test("NOT declines equality on a nullable column, which may be a null-safe comparison") {

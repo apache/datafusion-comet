@@ -2695,21 +2695,8 @@ class CometIcebergNativeSuite
               s"CREATE TABLE $sourceName (${logicalSchema.toDDL}) " +
                 s"USING parquet LOCATION '$dataPath'")
             try {
-              val actions = Class
-                .forName("org.apache.iceberg.spark.actions.SparkActions")
-                .getMethod("get")
-                .invoke(null)
-              val snapshot = actions.getClass
-                .getMethod("snapshotTable", classOf[String])
-                .invoke(actions, sourceName)
-              val destination = snapshot.getClass
-                .getMethod("as", classOf[String])
-                .invoke(snapshot, destName)
-              destination.getClass.getMethod("execute").invoke(destination)
-              val table = Spark3Util.loadIcebergTable(spark, destName)
+              val table = snapshotIntoIceberg(sourceName, destName)
               val mapping = table.properties().get("schema.name-mapping.default")
-              assert(mapping != null)
-              assert(table.schemas().size() == 1)
               if (alias) {
                 table
                   .updateProperties()
@@ -4899,6 +4886,30 @@ class CometIcebergNativeSuite
     }
   }
 
+  /**
+   * Imports a Parquet table with `SparkActions.snapshotTable`, which sets the name mapping and
+   * records no schema change, and returns the Iceberg table it creates.
+   */
+  private def snapshotIntoIceberg(
+      source: String,
+      destination: String): org.apache.iceberg.Table = {
+    val actions = Class
+      .forName("org.apache.iceberg.spark.actions.SparkActions")
+      .getMethod("get")
+      .invoke(null)
+    val snapshot = actions.getClass
+      .getMethod("snapshotTable", classOf[String])
+      .invoke(actions, source)
+    val withDestination = snapshot.getClass
+      .getMethod("as", classOf[String])
+      .invoke(snapshot, destination)
+    withDestination.getClass.getMethod("execute").invoke(withDestination)
+    val table = Spark3Util.loadIcebergTable(spark, destination)
+    assert(table.properties().get("schema.name-mapping.default") != null)
+    assert(table.schemas().size() == 1)
+    table
+  }
+
   private def checkResidualPredicates(table: String, predicates: Seq[String]): Unit =
     for (predicate <- predicates) {
       checkIcebergNativeScan(s"SELECT id FROM $table WHERE ($predicate)")
@@ -5067,22 +5078,8 @@ class CometIcebergNativeSuite
           withTable(sourceName) {
             spark.sql(s"CREATE TABLE $sourceName (id BIGINT, t INT, d DOUBLE) " +
               s"USING parquet LOCATION '$dataPath'")
-            val actions = Class
-              .forName("org.apache.iceberg.spark.actions.SparkActions")
-              .getMethod("get")
-              .invoke(null)
-            val snapshot = actions.getClass
-              .getMethod("snapshotTable", classOf[String])
-              .invoke(actions, sourceName)
-            val destination = snapshot.getClass
-              .getMethod("as", classOf[String])
-              .invoke(snapshot, table)
-            destination.getClass.getMethod("execute").invoke(destination)
+            snapshotIntoIceberg(sourceName, table)
             try {
-              val icebergTable = Spark3Util.loadIcebergTable(spark, table)
-              assert(icebergTable.properties().get("schema.name-mapping.default") != null)
-              assert(icebergTable.schemas().size() == 1)
-
               // iceberg-rust skips the imported file's pages for these, or casts 200 and
               // 3000000000 to a NULL TINYINT and INT. Range predicates on d are not pushed to the
               // native scan with or without a name mapping, so d is covered by IN only.
@@ -5096,9 +5093,7 @@ class CometIcebergNativeSuite
                 "id = 2",
                 "t = 2",
                 "d = 2.0D")
-              for (predicate <- predicates) {
-                checkIcebergNativeScan(s"SELECT id FROM $table WHERE $predicate")
-              }
+              checkResidualPredicates(table, predicates)
 
               // Equality stays pushed: it is correct for the imported file.
               val df = spark.sql(s"SELECT id FROM $table WHERE id = 2 AND t = 2")

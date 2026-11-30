@@ -134,7 +134,7 @@ different rows than Spark:
   `!=` reaches iceberg-rust as a separate comparison and is not affected.
 - Comparisons other than `=` on a column whose type was promoted. This applies to every `BIGINT`,
   `DOUBLE`, `DECIMAL` and `TIMESTAMP_NTZ` column when expiring snapshots removed older schemas,
-  and to every `INT`, `BIGINT` and `DOUBLE` column of a table with a
+  and to every `INT`, `BIGINT`, `DOUBLE`, `DECIMAL` and `TIMESTAMP_NTZ` column of a table with a
   `schema.name-mapping.default` property, which `add_files`, `migrate` and `snapshot` set.
 
 Iceberg still skips data files by their column bounds for these predicates, but the native scan
