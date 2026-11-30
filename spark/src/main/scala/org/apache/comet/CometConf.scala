@@ -728,7 +728,7 @@ object CometConf extends ShimCometConf {
           s"$TUNING_GUIDE.")
       .bytesConf(ByteUnit.BYTE)
       .checkValue(_ >= 0, "The idle size of shared broadcast decodes must not be negative")
-      .createWithDefault(128L * 1024 * 1024)
+      .createWithDefault(32L * 1024 * 1024)
 
   val COMET_BROADCAST_PRODUCER_COALESCE_ENABLED: ConfigEntry[Boolean] =
     conf("spark.comet.exec.broadcastExchange.producerCoalesce.enabled")

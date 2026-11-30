@@ -70,12 +70,14 @@ driver cleans it up. The driver cleans up a broadcast only after it garbage-coll
 query that used it. Each task still builds its own hash table.
 
 The kept copies are JVM-side Arrow memory that neither Spark nor Comet's memory pools account for. The kept copies of
-all broadcasts on an executor are capped by `spark.comet.exec.broadcastExchange.shareDecoded.maxIdleSize`, 128 MiB by
+all broadcasts on an executor are capped by `spark.comet.exec.broadcastExchange.shareDecoded.maxIdleSize`, 32 MiB by
 default, which is what bounds them in a long-running application. A copy larger than the cap is freed as soon as no
-task holds it, and keeping a copy frees the copies that have been kept longest until the rest fit. Raise the cap to
-keep larger broadcasts between waves, if the executor's memory overhead has room for them. Set the cap to `0` to free
-the copy as soon as no task holds it. Set `spark.comet.exec.broadcastExchange.shareDecoded.enabled=false` to have
-every task decode the whole broadcast for itself.
+task holds it, and keeping a copy frees the copies that have been kept longest until the rest fit. Each query builds
+its own broadcasts, so the copies that save decodes are those of the stage that is running. Raise the cap when the
+broadcasts that one stage reads together decode to more than it, if the executor's memory overhead has room for them.
+Set the cap to `0` to free the copy as soon as no task holds it. Set
+`spark.comet.exec.broadcastExchange.shareDecoded.enabled=false` to have every task decode the whole broadcast for
+itself.
 
 #### Broadcast compression
 

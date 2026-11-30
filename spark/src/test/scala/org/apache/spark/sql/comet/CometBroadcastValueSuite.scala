@@ -31,7 +31,7 @@ import scala.util.Try
 import org.apache.arrow.vector.{IntVector, VarCharVector}
 import org.apache.arrow.vector.dictionary.{Dictionary, DictionaryProvider}
 import org.apache.arrow.vector.types.pojo.{ArrowType, DictionaryEncoding, FieldType}
-import org.apache.spark.{SparkConf, TaskContextImpl, TaskKilledException}
+import org.apache.spark.{SparkConf, SparkEnv, TaskContextImpl, TaskKilledException}
 import org.apache.spark.executor.TaskMetrics
 import org.apache.spark.memory.{TaskMemoryManager, TestMemoryManager}
 import org.apache.spark.serializer.{JavaSerializer, KryoSerializer}
@@ -39,9 +39,10 @@ import org.apache.spark.sql.CometTestBase
 import org.apache.spark.sql.comet.util.Utils
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
+import org.apache.spark.storage.BroadcastBlockId
 import org.apache.spark.util.io.ChunkedByteBuffer
 
-import org.apache.comet.{CometArrowAllocator, CometKryoRegistrator}
+import org.apache.comet.{CometArrowAllocator, CometConf, CometKryoRegistrator}
 import org.apache.comet.vector.CometVector
 
 class CometBroadcastValueSuite extends CometTestBase {
@@ -362,7 +363,7 @@ class CometBroadcastValueSuite extends CometTestBase {
     }
   }
 
-  test("removing a broadcast frees the decode that the executor kept") {
+  test("dropping a broadcast's block frees the decode that the executor kept") {
     val broadcast =
       spark.sparkContext.broadcast(new CometBroadcastValue(broadcastValue(rows(100))))
     val before = CometArrowAllocator.getAllocatedMemory
@@ -374,25 +375,27 @@ class CometBroadcastValueSuite extends CometTestBase {
       task.markTaskCompleted(None)
       assert(broadcast.value.holders == 0)
       assert(CometArrowAllocator.getAllocatedMemory > before)
+      // Eviction, unpersist, destroy and the driver's cleanup all drop the block from the memory
+      // store, which closes the value.
+      SparkEnv.get.blockManager.removeBlock(BroadcastBlockId(broadcast.id))
+      assert(CometArrowAllocator.getAllocatedMemory == before)
     } finally {
-      // Removes the broadcast from the memory store of each executor, here the local one, as the
-      // driver's cleanup of a broadcast that nothing references any more does.
-      broadcast.destroy(blocking = true)
+      broadcast.destroy()
     }
-    assert(CometArrowAllocator.getAllocatedMemory == before)
   }
 
-  test("broadcast joins over nested columns release the shared decode") {
+  test("broadcast joins over nested columns keep their decode until the broadcast is removed") {
     withSQLConf(
       SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
       SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
-      SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+      SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+      CometConf.COMET_EXEC_BROADCAST_SHARE_DECODED_MAX_IDLE_SIZE.key -> "1g") {
       withParquetTable((0 until 4000).map(i => (i % 400, s"fact-$i")), "fact") {
         val dim = (0 until 300).map { i =>
           (i, if (i % 9 == 0) null else s"dim-$i", (i, s"s$i"), Seq(i, i + 1))
         }
         withParquetTable(dim, "dim") {
-          // The repartition gives the probe side eight tasks, which read the broadcast at once.
+          // The repartition gives the probe side eight tasks, more than the session has cores.
           val fact = "(SELECT /*+ REPARTITION(8) */ * FROM fact) f"
           Seq(
             (
@@ -402,12 +405,22 @@ class CometBroadcastValueSuite extends CometTestBase {
               s"SELECT /*+ BROADCAST(d) */ * FROM $fact JOIN dim d ON f._1 < d._1 AND d._1 < 5",
               classOf[CometBroadcastNestedLoopJoinExec])).foreach { case (query, join) =>
             val before = CometArrowAllocator.getAllocatedMemory
-            checkSparkAnswerAndOperator(
+            val (_, plan) = checkSparkAnswerAndOperator(
               sql(query),
               Seq(classOf[CometBroadcastExchangeExec], join))
+            val broadcasts = plan.collect { case exchange: CometBroadcastExchangeExec =>
+              exchange.executeBroadcast[CometBroadcastValue]()
+            }
+            try {
+              assert(
+                CometArrowAllocator.getAllocatedMemory > before,
+                "the executor kept no decode")
+            } finally {
+              broadcasts.foreach(_.destroy(blocking = true))
+            }
             assert(
               CometArrowAllocator.getAllocatedMemory == before,
-              "a completed task still holds a broadcast")
+              "a removed broadcast still holds its decode")
           }
         }
       }
