@@ -17,7 +17,7 @@
 
 //! Native Iceberg table scan operator using iceberg-rust
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -195,6 +195,7 @@ impl IcebergScanExec {
 
         let metrics = IcebergScanMetrics::new(&self.metrics);
         metrics.num_splits.add(tasks.len());
+        let partition_files = PartitionFiles::new(&self.metadata_location, &tasks);
 
         // Fill delete-file sizes as the first step of the task stream so the stats run on the
         // iceberg runtime alongside the reads, not on the calling executor thread (see
@@ -251,6 +252,7 @@ impl IcebergScanExec {
             scan_metrics,
             bytes_scanned: metrics.bytes_scanned,
             last_reported_bytes: 0,
+            partition_files,
         };
 
         Ok(Box::pin(wrapped_stream))
@@ -452,6 +454,63 @@ struct IcebergStreamWrapper<S> {
     bytes_scanned: Count,
     /// Last reported bytes_read value for delta computation
     last_reported_bytes: u64,
+    partition_files: PartitionFiles,
+}
+
+const MAX_DATA_FILES_IN_ERROR: usize = 3;
+
+/// The files one partition reads, kept for error messages. Batches cannot name their data file
+/// because iceberg-rust merges every task of the partition into one stream.
+struct PartitionFiles {
+    metadata_location: String,
+    first_data_files: Vec<String>,
+    num_data_files: usize,
+}
+
+impl PartitionFiles {
+    fn new(metadata_location: &str, tasks: &[FileScanTask]) -> Self {
+        let mut seen = HashSet::new();
+        let mut first_data_files = Vec::new();
+        for path in tasks.iter().map(FileScanTask::data_file_path) {
+            if seen.insert(path) && first_data_files.len() < MAX_DATA_FILES_IN_ERROR {
+                first_data_files.push(path.to_string());
+            }
+        }
+        Self {
+            metadata_location: metadata_location.to_string(),
+            first_data_files,
+            num_data_files: seen.len(),
+        }
+    }
+}
+
+impl fmt::Display for PartitionFiles {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let noun = if self.num_data_files == 1 {
+            "data file"
+        } else {
+            "data files"
+        };
+        write!(
+            f,
+            "the partition reads {} {noun} of table {}: ",
+            self.num_data_files,
+            redacted_url_display(&self.metadata_location)
+        )?;
+        for (i, path) in self.first_data_files.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            f.write_str(&redacted_url_display(path))?;
+        }
+        let hidden = self
+            .num_data_files
+            .saturating_sub(self.first_data_files.len());
+        if hidden > 0 {
+            write!(f, " and {hidden} more")?;
+        }
+        Ok(())
+    }
 }
 
 /// Cached projection state: file schema, adapter, and pre-built projection expressions.
@@ -495,8 +554,8 @@ where
                             build_projection_expressions(&self.schema, &file_schema, &adapter)
                                 .map_err(|e| {
                                     DataFusionError::Execution(format!(
-                                        "Failed to build projection expressions: {}",
-                                        e
+                                        "Failed to build projection expressions: {} ({})",
+                                        e, self.partition_files
                                     ))
                                 })?;
                         self.cached = Some(CachedProjection {
@@ -797,12 +856,131 @@ mod tests {
         assert!(error.contains("'b' is missing"), "{error}");
     }
 
+    #[tokio::test]
+    async fn missing_column_error_names_partition_files_redacted() {
+        use arrow::array::Int64Array;
+        use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+        use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+        use futures::StreamExt;
+
+        let physical = Arc::new(ArrowSchema::new(vec![Field::new(
+            "a",
+            DataType::Int64,
+            true,
+        )]));
+        let target = Arc::new(ArrowSchema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Int64, true),
+        ]));
+        let batch = super::RecordBatch::try_new(
+            Arc::clone(&physical),
+            vec![Arc::new(Int64Array::from(vec![1]))],
+        )
+        .unwrap();
+        let tasks = vec![
+            task_at(
+                "s3://alice:SECRET@bucket/data/f1.parquet?X-Amz-Signature=SAS-MARKER",
+                vec![],
+            ),
+            task_at(
+                "s3://alice:SECRET@bucket/data/f2.parquet?sig=SAS-MARKER#FRAG-MARKER",
+                vec![],
+            ),
+        ];
+        let scan_metrics = iceberg::arrow::ArrowReaderBuilder::new(
+            fs_file_io(),
+            iceberg::Runtime::try_current().unwrap(),
+        )
+        .build()
+        .read(futures::stream::empty().boxed())
+        .unwrap()
+        .metrics()
+        .clone();
+        let metrics = super::IcebergScanMetrics::new(&ExecutionPlanMetricsSet::new());
+        let mut wrapper = super::IcebergStreamWrapper {
+            inner: futures::stream::iter(vec![Ok::<_, super::DataFusionError>(batch)]),
+            schema: target,
+            adapter_factory: super::SparkPhysicalExprAdapterFactory::new(
+                super::iceberg_parquet_options(),
+                None,
+            ),
+            cached: None,
+            baseline_metrics: metrics.baseline,
+            scan_metrics,
+            bytes_scanned: metrics.bytes_scanned,
+            last_reported_bytes: 0,
+            partition_files: super::PartitionFiles::new(
+                "s3://alice:SECRET@bucket/metadata/v1.metadata.json?sig=SAS-MARKER",
+                &tasks,
+            ),
+        };
+
+        let error = wrapper
+            .next()
+            .await
+            .expect("the wrapper yields the failed batch")
+            .expect_err("a missing top-level column must fail")
+            .to_string();
+
+        assert!(error.contains("'b' is missing"), "{error}");
+        assert!(
+            error.ends_with(
+                "(the partition reads 2 data files of table \
+                 s3://***@bucket/metadata/v1.metadata.json: \
+                 s3://***@bucket/data/f1.parquet, s3://***@bucket/data/f2.parquet)"
+            ),
+            "{error}"
+        );
+        assert_no_url_marker(&error);
+    }
+
+    #[test]
+    fn partition_files_lists_at_most_the_cap() {
+        let metadata = "s3://bucket/metadata/v1.metadata.json";
+        for (files, expected) in [
+            (
+                vec![1],
+                "the partition reads 1 data file of table \
+                 s3://bucket/metadata/v1.metadata.json: s3://bucket/data/f1.parquet",
+            ),
+            (
+                (1..=super::MAX_DATA_FILES_IN_ERROR).collect(),
+                "the partition reads 3 data files of table \
+                 s3://bucket/metadata/v1.metadata.json: s3://bucket/data/f1.parquet, \
+                 s3://bucket/data/f2.parquet, s3://bucket/data/f3.parquet",
+            ),
+            (
+                (1..=super::MAX_DATA_FILES_IN_ERROR + 2).collect(),
+                "the partition reads 5 data files of table \
+                 s3://bucket/metadata/v1.metadata.json: s3://bucket/data/f1.parquet, \
+                 s3://bucket/data/f2.parquet, s3://bucket/data/f3.parquet and 2 more",
+            ),
+            (
+                vec![1, 1, 2, 1, 3, 4],
+                "the partition reads 4 data files of table \
+                 s3://bucket/metadata/v1.metadata.json: s3://bucket/data/f1.parquet, \
+                 s3://bucket/data/f2.parquet, s3://bucket/data/f3.parquet and 1 more",
+            ),
+        ] {
+            let tasks: Vec<FileScanTask> = files
+                .iter()
+                .map(|i| task_at(&format!("s3://bucket/data/f{i}.parquet"), vec![]))
+                .collect();
+            let shown = super::PartitionFiles::new(metadata, &tasks).to_string();
+            assert_eq!(shown, expected);
+        }
+    }
+
     fn task_with_deletes(deletes: Vec<FileScanTaskDeleteFile>) -> FileScanTask {
+        task_at("data.parquet", deletes)
+    }
+
+    fn task_at(data_file_path: &str, deletes: Vec<FileScanTaskDeleteFile>) -> FileScanTask {
         FileScanTask::builder()
             .with_file_size_in_bytes(0)
             .with_start(0)
             .with_length(0)
-            .with_data_file_path("data.parquet".to_string())
+            .with_data_file_path(data_file_path.to_string())
             .with_data_file_format(DataFileFormat::Parquet)
             .with_schema(Arc::new(Schema::builder().build().unwrap()))
             .with_project_field_ids(vec![])
