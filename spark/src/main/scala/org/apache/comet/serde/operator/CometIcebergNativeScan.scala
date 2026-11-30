@@ -926,28 +926,37 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
       output.map(attr => attr.name -> attr).toMap,
       pageIndexUnsupportedColumns,
       promotedColumns,
-      underNot = false)
+      underNot = false,
+      parentIsAnd = false)
 
   /**
    * `underNot` is true beneath a NOT. The native side pushes that NOT down to the leaves, so a
    * leaf whose negation the native reader evaluates differently from Spark is declined.
+   * `parentIsAnd` is true for the child of an AND, whose `attributes` already reflect the
+   * `NOT_NULL` conjuncts of the whole chain.
    */
   private def icebergExprToProto(
       icebergExpr: Any,
       attributes: Map[String, Attribute],
       pageIndexUnsupportedColumns: Set[String],
       promotedColumns: Set[String],
-      underNot: Boolean): Option[OperatorOuterClass.IcebergPredicate] = {
+      underNot: Boolean,
+      parentIsAnd: Boolean): Option[OperatorOuterClass.IcebergPredicate] = {
     val exprClass = icebergExpr.getClass
     def call(method: String): Any =
       IcebergReflection.getMethod(exprClass, method).invoke(icebergExpr)
-    def convertChild(child: Any, underNot: Boolean, childAttributes: Map[String, Attribute]) =
+    def convertChild(
+        child: Any,
+        underNot: Boolean,
+        childAttributes: Map[String, Attribute],
+        parentIsAnd: Boolean) =
       icebergExprToProto(
         child,
         childAttributes,
         pageIndexUnsupportedColumns,
         promotedColumns,
-        underNot)
+        underNot,
+        parentIsAnd)
 
     if (exprClass.getName.endsWith(Constants.ExpressionTypes.UNBOUND_PREDICATE)) {
       val operation = call("op").toString
@@ -1003,12 +1012,18 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
       // A row whose column is NULL fails a conjunct `NOT_NULL(column)`, so the whole AND is
       // false in Spark and the native reader alike. The other conjuncts can then treat the column
       // as non-nullable. Spark infers that conjunct for the columns a filter compares, so it keeps
-      // `c = false`, which Spark rewrites to `NOT c`, pushable on a nullable boolean.
-      val nonNullAttributes = attributes ++ notNullColumns(icebergExpr).flatMap { name =>
-        attributes.get(name).map(attribute => name -> attribute.withNullability(false))
-      }
-      val left = convertChild(call("left"), underNot, nonNullAttributes)
-      val right = convertChild(call("right"), underNot, nonNullAttributes)
+      // `c = false`, which Spark rewrites to `NOT c`, pushable on a nullable boolean. The root of
+      // an AND chain collects the `NOT_NULL` columns of the whole chain, which child ANDs reuse.
+      val nonNullAttributes =
+        if (parentIsAnd) {
+          attributes
+        } else {
+          attributes ++ notNullColumns(icebergExpr).flatMap { name =>
+            attributes.get(name).map(attribute => name -> attribute.withNullability(false))
+          }
+        }
+      val left = convertChild(call("left"), underNot, nonNullAttributes, parentIsAnd = true)
+      val right = convertChild(call("right"), underNot, nonNullAttributes, parentIsAnd = true)
       (left, right) match {
         // Push the residual only if it converts whole. Dropping a conjunct is safe in positive
         // position but strengthens the predicate under a NOT (De Morgan), which would wrongly
@@ -1018,15 +1033,16 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
         case _ => None
       }
     } else if (exprClass.getName.endsWith(Constants.ExpressionTypes.OR)) {
-      val left = convertChild(call("left"), underNot, attributes)
-      val right = convertChild(call("right"), underNot, attributes)
+      val left = convertChild(call("left"), underNot, attributes, parentIsAnd = false)
+      val right = convertChild(call("right"), underNot, attributes, parentIsAnd = false)
       // Dropping a disjunct would strengthen the predicate and wrongly prune, so require both.
       (left, right) match {
         case (Some(l), Some(r)) => Some(logicalPredicate(isAnd = false, l, r))
         case _ => None
       }
     } else if (exprClass.getName.endsWith(Constants.ExpressionTypes.NOT)) {
-      convertChild(call("child"), underNot = true, attributes).map(notPredicate)
+      convertChild(call("child"), underNot = true, attributes, parentIsAnd = false)
+        .map(notPredicate)
     } else {
       // Anything else, such as Expressions.alwaysTrue or alwaysFalse, or a node type a future
       // Iceberg introduces, carries no pushdown this serde can express.
@@ -1049,21 +1065,24 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
       None
     }
 
-  /** Columns that a `NOT_NULL` conjunct of this AND chain checks by bare reference. */
-  private def notNullColumns(icebergExpr: Any): Set[String] = {
+  /**
+   * `columns` plus those that a `NOT_NULL` conjunct of this AND chain checks by bare reference.
+   */
+  private def notNullColumns(icebergExpr: Any, columns: Set[String] = Set.empty): Set[String] = {
     import Constants.Operations._
     val exprClass = icebergExpr.getClass
     def call(method: String): Any =
       IcebergReflection.getMethod(exprClass, method).invoke(icebergExpr)
     if (exprClass.getName.endsWith(Constants.ExpressionTypes.AND)) {
-      notNullColumns(call("left")) ++ notNullColumns(call("right"))
+      val left = notNullColumns(call("left"), columns)
+      notNullColumns(call("right"), left)
     } else if (exprClass.getName.endsWith(Constants.ExpressionTypes.UNBOUND_PREDICATE)) {
       call("op").toString match {
-        case IS_NOT_NULL | NOT_NULL => referencedColumn(call("term")).toSet
-        case _ => Set.empty
+        case IS_NOT_NULL | NOT_NULL => referencedColumn(call("term")).fold(columns)(columns + _)
+        case _ => columns
       }
     } else {
-      Set.empty
+      columns
     }
   }
 

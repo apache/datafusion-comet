@@ -334,8 +334,13 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
     for (residual <- Seq(
         Expressions.and(notNull, Expressions.not(eq)),
         Expressions.and(Expressions.and(lt, notNull), Expressions.not(eq)),
+        Expressions.and(Expressions.and(lt, Expressions.not(eq)), notNull),
         Expressions.and(notNull, Expressions.or(lt, Expressions.not(eq))),
-        Expressions.not(Expressions.and(notNull, eq)))) {
+        Expressions.not(Expressions.and(notNull, eq)),
+        // A chain below OR or NOT collects its own checks and keeps the enclosing chain's.
+        Expressions.and(lt, Expressions.or(lt, Expressions.and(notNull, Expressions.not(eq)))),
+        Expressions.and(lt, Expressions.not(Expressions.and(notNull, eq))),
+        Expressions.and(notNull, Expressions.or(lt, Expressions.and(lt, Expressions.not(eq)))))) {
       withClue(s"$residual: ") {
         serialize(residual).nonEmpty shouldBe true
       }
@@ -353,6 +358,29 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
           .isEmpty shouldBe true
       }
     }
+  }
+
+  /**
+   * A null check on `value` that counts how often the converter reads its operation. Like
+   * [[ThrowingUnboundPredicate]], it has to stay a named class.
+   */
+  class CountingUnboundPredicate(reads: AtomicInteger) extends Expression {
+    override def op(): Expression.Operation = {
+      reads.incrementAndGet()
+      Expression.Operation.NOT_NULL
+    }
+    def term(): AnyRef = Expressions.ref[Integer]("value")
+  }
+
+  test("an AND chain reads two operations per conjunct") {
+    // Iceberg ANDs a scan's filters left to right, and the driver converts the residual of every
+    // file task. Collecting the NOT_NULL columns again at each AND of the chain would read the
+    // conjuncts a quadratic number of times.
+    val reads = new AtomicInteger()
+    val conjuncts = Seq.fill[Expression](64)(new CountingUnboundPredicate(reads))
+    serialize(conjuncts.reduceLeft((l, r) => Expressions.and(l, r))).nonEmpty shouldBe true
+    // Once to collect the chain's NOT_NULL columns and once to convert the conjunct.
+    reads.get() shouldBe 2 * conjuncts.size
   }
 
   test("a transform residual is declined rather than read as its source column") {
