@@ -521,8 +521,7 @@ async fn broadcasts_the_right_side_of_a_left_outer_join() {
         column_values(&rows, 0),
         (0..10_000).map(Some).collect::<Vec<_>>()
     );
-    let mut expected: Vec<Option<i64>> = std::iter::repeat(None)
-        .take(9_900)
+    let mut expected: Vec<Option<i64>> = std::iter::repeat_n(None, 9_900)
         .chain((0..100).map(Some))
         .collect();
     expected.sort();
@@ -537,8 +536,7 @@ async fn broadcasts_the_left_side_of_a_right_outer_join() {
 
     let rows = cluster.run(&request).await.concat();
 
-    let mut expected: Vec<Option<i64>> = std::iter::repeat(None)
-        .take(9_900)
+    let mut expected: Vec<Option<i64>> = std::iter::repeat_n(None, 9_900)
         .chain((0..100).map(Some))
         .collect();
     expected.sort();
