@@ -15,8 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Builders for the native join operators (hash join, sort-merge join, and broadcast nested loop
-//! join), and the join-key and join-filter planning they share.
+//! Builders for the native join operators (hash join, sort-merge join, broadcast nested loop
+//! join, and cross join), and the join-key and join-filter planning they share.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -32,12 +32,14 @@ use datafusion::{
     config::ConfigOptions,
     physical_expr::{
         expressions::{CastExpr, Column},
-        LexOrdering, PhysicalExpr,
+        LexOrdering, PhysicalExpr, PhysicalSortExpr,
     },
     physical_plan::{
+        empty::EmptyExec,
         filter::FilterExec,
         joins::{
-            utils::JoinFilter, HashJoinExec, NestedLoopJoinExec, PartitionMode, SortMergeJoinExec,
+            utils::JoinFilter, CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PartitionMode,
+            SortMergeJoinExec,
         },
         projection::ProjectionExec,
         sorts::sort::SortExec,
@@ -215,19 +217,23 @@ fn reduce_before_sort(
     if params.join_type != DFJoinType::LeftSemi || params.join_filter.is_some() {
         return Ok(None);
     }
-    let Some(sort) = params.right.native_plan.downcast_ref::<SortExec>() else {
+    let right = Arc::make_mut(&mut params.right);
+    let Some(sort) = right.native_plan.downcast_ref::<SortExec>() else {
         return Ok(None);
     };
+    // Removing duplicates before a fetch can bring new keys into the first N rows.
+    if sort.fetch().is_some() {
+        return Ok(None);
+    }
     let input = sort.input();
-    let ([(_, key)], [options]) = (params.join_on.as_slice(), sort_options) else {
+    let ([(_, key)], [options]) = (params.join_on.as_mut_slice(), sort_options) else {
         return Ok(None);
     };
     let schema = input.schema();
     let order = sort.expr().first();
     if !(input.is::<ScanExec>() || input.is::<ShuffleScanExec>())
-        || schema.fields().len() != 1
-        || !schema.field(0).data_type().is_signed_integer()
-        || !key.is::<Column>()
+        || !key.data_type(&schema).is_ok_and(|t| t.is_signed_integer())
+        || (key.is::<Column>() && schema.fields().len() != 1)
         || sort.expr().len() != 1
         || order.options != *options
         || !order.expr.eq(key)
@@ -255,18 +261,37 @@ fn reduce_before_sort(
             log::debug!(
                 "Skipping semi-join right-key reduction before sort {}: another Spark \
                  consumer holds execution memory in this task",
-                params.right.plan_id
+                right.plan_id
             );
             return Ok(None);
         }
     }
+    // A projected FFI column can keep the entire imported batch alive while the
+    // sort only accounts for that column. Successful reductions already copy via take.
+    let copy_bypassed_keys = input.is::<ScanExec>() && schema.fields().len() > 1;
+    let (input, ordering) = if key.is::<Column>() {
+        (Arc::clone(input), sort.expr().clone())
+    } else {
+        // Spark admitted an integer coalesce. Evaluate it once and use that column for
+        // reduction, sorting, and the join. A left-semi join needs no other right columns.
+        let name = "membership_key";
+        let projected: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
+            [(Arc::clone(key), name.to_owned())],
+            Arc::clone(input),
+        )?);
+        // Key evaluation moves out of the sort but still contributes to its compute time.
+        right.additional_native_plans.push(Arc::clone(&projected));
+        *key = Arc::new(Column::new(name, 0));
+        let ordering = LexOrdering::from([PhysicalSortExpr::new(Arc::clone(key), *options)]);
+        (projected, ordering)
+    };
     let reducer: Arc<dyn ExecutionPlan> =
-        Arc::new(MembershipKeyReductionExec::new(Arc::clone(input)));
-    let sort = Arc::clone(&params.right.native_plan).replace_children(
-        vec![Arc::clone(&reducer)],
-        ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-    )?;
-    Arc::make_mut(&mut params.right).native_plan = sort;
+        Arc::new(MembershipKeyReductionExec::new(input).with_bypass_copy(copy_bypassed_keys));
+    let sort = Arc::new(
+        SortExec::new(ordering, Arc::clone(&reducer))
+            .with_preserve_partitioning(sort.preserve_partitioning()),
+    );
+    right.native_plan = sort;
     // The Spark sort collects from its replacement. The join owns the reducer's named metrics.
     Ok(Some(reducer))
 }
@@ -307,8 +332,7 @@ impl OperatorBuilder for SortMergeJoinBuilder {
             .collect();
 
         let reducer = if join.right_key_reduction_enabled
-            && matches!(&children[1].op_struct, Some(OpStruct::Sort(sort))
-                if sort.fetch.is_none() && sort.skip.is_none())
+            && matches!(&children[1].op_struct, Some(OpStruct::Sort(sort)) if sort.skip.is_none())
         {
             reduce_before_sort(planner, &mut join_params, &sort_options)?
         } else {
@@ -420,6 +444,48 @@ impl OperatorBuilder for BroadcastNestedLoopJoinBuilder {
     }
 }
 
+/// Builder for `CrossJoin` (Spark's `CartesianProductExec`).
+pub struct CrossJoinBuilder;
+
+impl OperatorBuilder for CrossJoinBuilder {
+    fn build(
+        &self,
+        spark_plan: &Operator,
+        inputs: &mut Vec<Arc<Global<JObject<'static>>>>,
+        partition_count: usize,
+        planner: &PhysicalPlanner,
+    ) -> PlanCreationResult {
+        let children = &spark_plan.children;
+
+        // No keys or condition. The join type only satisfies the helper; CrossJoinExec emits left
+        // then right columns, as Spark does.
+        let (join_params, scans, shuffle_scans) = planner.parse_join_parameters(
+            inputs,
+            children,
+            &[],
+            &[],
+            JoinType::Inner as i32,
+            &None,
+            partition_count,
+        )?;
+
+        let left = Arc::clone(&join_params.left.native_plan);
+        let right = Arc::clone(&join_params.right.native_plan);
+
+        let cross_join = Arc::new(CrossJoinExec::new(left, right));
+
+        Ok((
+            scans,
+            shuffle_scans,
+            Arc::new(SparkPlan::new(
+                spark_plan.plan_id,
+                cross_join,
+                vec![join_params.left, join_params.right],
+            )),
+        ))
+    }
+}
+
 impl PhysicalPlanner {
     /// Keep Spark metric identities for the small set of nodes whose children
     /// runtime-filter placement can replace. Stop at native/Spark tree boundaries.
@@ -478,27 +544,31 @@ impl PhysicalPlanner {
         Ok(Arc::new(prepared))
     }
 
-    /// `plan`, declaring `sort_orders` as the order its rows arrive in, unless it already
-    /// declares one. Spark's plan knows the order of an input that enters the native plan from
-    /// the JVM, and of a scan of sorted files, but the `ScanExec` or the file scan the rows
-    /// arrive through declares none. Only that order is declared: when an operator in between may
-    /// have moved rows, `plan` is left as it is.
+    /// `plan`, declaring `sort_orders` as the order its rows arrive in, unless the order it
+    /// declares already satisfies them. Spark's plan knows the order of an input that enters the
+    /// native plan from the JVM, and of a scan of sorted files, but the `ScanExec` or the file
+    /// scan the rows arrive through declares none. Only that order is declared: when an operator
+    /// in between may have moved rows, `plan` is left as it is.
     ///
-    /// The serde sends an order only when the streamed side's Comet operators report it, and it
-    /// checks that nothing under them moves rows (`mayReportFalseOrder`), while this walk asks
-    /// the native operators the same thing through `maintains_input_order`. The two agree as
-    /// long as a Comet operator that reports an order keeps it natively and says so, and a Comet
-    /// leaf that reports one is a source this walk knows or declares its order itself, as the
-    /// native range does. One that does not lands here with `plan` unchanged, and the join then
-    /// moves its unmatched rows after Spark has dropped the sort above it. Nothing here can fall
-    /// back at that point, so the invariant is kept at the operator: see "Adding a New Operator"
-    /// in the contributor guide.
-    fn with_declared_order(
+    /// An input that declares only part of `sort_orders`, such as a window over another window,
+    /// gets them declared next to its own order.
+    ///
+    /// The serde sends an order only when the Comet operators of a join's streamed side or of a
+    /// window's input report it, and it checks that nothing under them moves rows
+    /// (`mayReportFalseOrder`), while this walk asks the native operators the same thing through
+    /// `maintains_input_order`. The two agree as long as a Comet operator that reports an order
+    /// keeps it natively and says so, and a Comet leaf that reports one is a source this walk
+    /// knows or declares its order itself, as the native range does. One that does not lands
+    /// here with `plan` unchanged, and the join then moves its unmatched rows after Spark has
+    /// dropped the sort above it, or the window rejects its input. Nothing here can fall back at
+    /// that point, so the invariant is kept at the operator: see "Adding a New Operator" in the
+    /// contributor guide.
+    pub(super) fn with_declared_order(
         &self,
         plan: Arc<dyn ExecutionPlan>,
         sort_orders: &[Expr],
     ) -> Result<Arc<dyn ExecutionPlan>, ExecutionError> {
-        if plan.output_ordering().is_some() || !Self::keeps_source_order(&plan) {
+        if sort_orders.is_empty() || !Self::keeps_source_order(&plan) {
             return Ok(plan);
         }
         let exprs = sort_orders
@@ -506,8 +576,14 @@ impl PhysicalPlanner {
             .map(|expr| self.create_sort_expr(expr, plan.schema()))
             .collect::<Result<Vec<_>, _>>()?;
         match LexOrdering::new(exprs) {
-            Some(ordering) => Ok(Arc::new(SortedInputExec::new(plan, ordering))),
-            None => Ok(plan),
+            Some(ordering)
+                if !plan
+                    .equivalence_properties()
+                    .ordering_satisfy(ordering.iter().cloned())? =>
+            {
+                Ok(Arc::new(SortedInputExec::new(plan, ordering)))
+            }
+            _ => Ok(plan),
         }
     }
 
@@ -515,11 +591,12 @@ impl PhysicalPlanner {
     /// keep their input's order, so that the order Spark reports for them still holds. A source is
     /// an input from the JVM, or a scan of files, which reads the files of its one file group one
     /// after the other: Spark reports an order for a file scan only when every partition reads one
-    /// sorted file, as for a sorted bucketed table with one file per bucket. Any other operator may
-    /// have moved rows, such as the null-aware anti join, whose streamed side Comet builds on, and
-    /// declaring Spark's order over it would be wrong.
+    /// sorted file, as for a sorted bucketed table with one file per bucket. An `EmptyExec`, a
+    /// bucket with no file, has no rows to be out of order. Any other operator may have moved
+    /// rows, such as the null-aware anti join, whose streamed side Comet builds on, and declaring
+    /// Spark's order over it would be wrong.
     pub(super) fn keeps_source_order(plan: &Arc<dyn ExecutionPlan>) -> bool {
-        if plan.is::<ScanExec>() || plan.is::<ShuffleScanExec>() {
+        if plan.is::<ScanExec>() || plan.is::<ShuffleScanExec>() || plan.is::<EmptyExec>() {
             return true;
         }
         if let Some(scan) = plan.downcast_ref::<DataSourceExec>() {
@@ -529,18 +606,21 @@ impl PhysicalPlanner {
                 .is_some_and(|config| config.file_groups.len() == 1);
         }
         // DataFusion reports every right hash join as keeping its probe order, but a right outer
-        // join keeps it only when the probe declares one, and no input on this path declares an
-        // order. An inner join emits its matches probe row by probe row, and a right semi, anti or
-        // mark join builds its probe indices in ascending order, so none of them depends on a
-        // declaration. Any other join type keeps no probe order at all.
+        // join keeps its unmatched probe rows in place only when the probe declares an order, as
+        // the planner does for the join's streamed side. An inner join emits its matches probe
+        // row by probe row, and a right semi, anti or mark join builds its probe indices in
+        // ascending order, so none of them depends on a declaration. Any other join type keeps no
+        // probe order at all.
         if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
-            if !matches!(
-                join.join_type(),
+            let keeps_probe_order = match join.join_type() {
                 DFJoinType::Inner
-                    | DFJoinType::RightSemi
-                    | DFJoinType::RightAnti
-                    | DFJoinType::RightMark
-            ) {
+                | DFJoinType::RightSemi
+                | DFJoinType::RightAnti
+                | DFJoinType::RightMark => true,
+                DFJoinType::Right => join.right().output_ordering().is_some(),
+                _ => false,
+            };
+            if !keeps_probe_order {
                 return false;
             }
         }
