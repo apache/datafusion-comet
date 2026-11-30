@@ -980,6 +980,66 @@ fn try_classify_file_read_error(error: &DataFusionError) -> Option<SparkError> {
     }
 }
 
+/// Names `file_path` in an error raised while scanning that one file, when the error is a
+/// per-file failure that does not name its file yet. Other errors are returned unchanged.
+///
+/// The native Parquet scan calls this inside each file's planning and stream, where the file is
+/// still known. Without it, a schema-conversion error names no file, and a read failure reaches
+/// the JVM without a path, which then names every file of the task (#4316, #7213). A read
+/// failure is classified here exactly as at the JNI boundary, so only its path changes.
+pub fn with_scan_file_path(error: DataFusionError, file_path: &str) -> DataFusionError {
+    let named = match extract_spark_payload(&error) {
+        Some(SparkPayload::Bare(spark_error)) => spark_error_with_file_path(spark_error, file_path),
+        // A Java exception or a Spark error with query context is surfaced as is.
+        Some(_) => None,
+        None => match try_classify_file_read_error(&error) {
+            Some(SparkError::CannotReadFile {
+                file_path: found,
+                message,
+            }) if found.is_empty() => Some(SparkError::CannotReadFile {
+                file_path: file_path.to_string(),
+                message,
+            }),
+            _ => None,
+        },
+    };
+    named.map(DataFusionError::from).unwrap_or(error)
+}
+
+/// `error` naming `file_path`, if it is a per-file scan error. A path the error already carries
+/// is kept, except for `ParquetTimestampOverflow`, whose reader never knows the original Spark
+/// path.
+fn spark_error_with_file_path(error: &SparkError, file_path: &str) -> Option<SparkError> {
+    let file_path = file_path.to_string();
+    match error {
+        SparkError::ParquetTimestampOverflow { .. } => {
+            Some(SparkError::ParquetTimestampOverflow { file_path })
+        }
+        SparkError::ParquetSchemaConvert {
+            file_path: found,
+            column,
+            physical_type,
+            spark_type,
+        } if found.is_empty() => Some(SparkError::ParquetSchemaConvert {
+            file_path,
+            column: column.clone(),
+            physical_type: physical_type.clone(),
+            spark_type: spark_type.clone(),
+        }),
+        SparkError::ParquetMissingFieldIds { file_path: found } if found.is_empty() => {
+            Some(SparkError::ParquetMissingFieldIds { file_path })
+        }
+        SparkError::CannotReadFile {
+            file_path: found,
+            message,
+        } if found.is_empty() => Some(SparkError::CannotReadFile {
+            file_path,
+            message: message.clone(),
+        }),
+        _ => None,
+    }
+}
+
 /// True if `pe` is a `ParquetError::External` wrapping an `ArrowError`. DataFusion's parquet row
 /// filter returns a pushed-down predicate's evaluation failure as an `ArrowError` (e.g.
 /// `ComputeError` for an ANSI divide-by-zero), which the parquet reader then surfaces as
@@ -2006,6 +2066,97 @@ mod tests {
         );
         // No path available from a bare ParquetError; JVM fills it from the per-task list.
         assert_eq!(file_path_of(&classified.unwrap()), "");
+    }
+
+    fn bare_spark_error(error: &DataFusionError) -> &SparkError {
+        match extract_spark_payload(error) {
+            Some(SparkPayload::Bare(spark_error)) => spark_error,
+            _ => panic!("expected a bare Spark error, got {error:?}"),
+        }
+    }
+
+    /// A read failure classified inside the file's scan names that file, through the wrappers
+    /// DataFusion adds, and keeps the message the JNI boundary would have built.
+    #[test]
+    fn with_scan_file_path_names_read_failures() {
+        let path = "file:///data/part-00001.parquet";
+        let corrupt = DataFusionError::Context(
+            "open".to_string(),
+            Box::new(DataFusionError::ParquetError(Box::new(
+                ParquetError::General("Corrupt footer".to_string()),
+            ))),
+        );
+        let classified = try_classify_file_read_error(&corrupt).unwrap();
+        let named = with_scan_file_path(corrupt, path);
+        assert!(matches!((bare_spark_error(&named), &classified),
+            (SparkError::CannotReadFile { file_path, message },
+                SparkError::CannotReadFile { message: expected, .. })
+                if file_path == path && message == expected));
+    }
+
+    /// Schema-conversion and missing-field-id errors gain the path when they have none, and keep
+    /// a path they already name. Timestamp overflow always takes the scan's original Spark path.
+    #[test]
+    fn with_scan_file_path_fills_only_missing_paths() {
+        let path = "s3a://bucket/part-00000.parquet";
+        let convert = |file_path: &str| SparkError::ParquetSchemaConvert {
+            file_path: file_path.to_string(),
+            column: "[a]".to_string(),
+            physical_type: "BINARY".to_string(),
+            spark_type: "int".to_string(),
+        };
+        let named = with_scan_file_path(convert("").into(), path);
+        assert!(matches!(bare_spark_error(&named),
+            SparkError::ParquetSchemaConvert { file_path, .. } if file_path == path));
+        let kept = with_scan_file_path(convert("other.parquet").into(), path);
+        assert!(matches!(bare_spark_error(&kept),
+            SparkError::ParquetSchemaConvert { file_path, .. } if file_path == "other.parquet"));
+
+        let missing_ids = SparkError::ParquetMissingFieldIds {
+            file_path: String::new(),
+        };
+        let named = with_scan_file_path(missing_ids.into(), path);
+        assert!(matches!(bare_spark_error(&named),
+            SparkError::ParquetMissingFieldIds { file_path } if file_path == path));
+
+        let overflow = SparkError::ParquetTimestampOverflow {
+            file_path: "/normalized/part-00000.parquet".to_string(),
+        };
+        let named = with_scan_file_path(overflow.into(), path);
+        assert!(matches!(bare_spark_error(&named),
+            SparkError::ParquetTimestampOverflow { file_path } if file_path == path));
+    }
+
+    /// Errors that are not per-file read failures surface unchanged: a missing file, a pushed-down
+    /// predicate failing inside the reader, a non-file Spark error, and a plain execution error.
+    #[test]
+    fn with_scan_file_path_leaves_other_errors() {
+        let path = "file:///data/part-00001.parquet";
+        let not_found =
+            DataFusionError::ObjectStore(Box::new(datafusion::object_store::Error::NotFound {
+                path: "data/part-00001.parquet".to_string(),
+                source: "gone".into(),
+            }));
+        assert!(matches!(
+            with_scan_file_path(not_found, path),
+            DataFusionError::ObjectStore(_)
+        ));
+        let predicate = DataFusionError::ParquetError(Box::new(ParquetError::External(Box::new(
+            ArrowError::ComputeError("Divide by zero".to_string()),
+        ))));
+        assert!(matches!(
+            with_scan_file_path(predicate, path),
+            DataFusionError::ParquetError(_)
+        ));
+        let divide = with_scan_file_path(SparkError::DivideByZero.into(), path);
+        assert!(matches!(
+            bare_spark_error(&divide),
+            SparkError::DivideByZero
+        ));
+        assert!(matches!(
+            with_scan_file_path(DataFusionError::Execution("bug".to_string()), path),
+            DataFusionError::Execution(_)
+        ));
     }
 
     #[test]
