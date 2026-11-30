@@ -32,7 +32,7 @@ To use this version of Comet, see the following section on building from the Git
 
 <!-- IF_RELEASE -->
 
-Official source releases can be downloaded from https://dist.apache.org/repos/dist/release/datafusion/
+Official source releases, with their signatures and checksums, are listed on the [Download](../../download.md) page.
 
 ```console
 # Pick the latest version

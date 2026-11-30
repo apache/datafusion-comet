@@ -71,6 +71,7 @@ instructions on each step.
   - [ ] Start the email voting thread
 - [ ] Once the vote passes:
   - [ ] Publish source tarball
+  - [ ] Update the download page
   - [ ] Create GitHub release
   - [ ] Promote Maven artifacts to production
   - [ ] Push the release tag
@@ -586,6 +587,13 @@ Run the release-tarball script to move the tarball to the release subversion rep
 ./dev/release/release-tarball.sh 0.13.0 1
 ```
 
+### Update the Download Page
+
+Once the tarball is on `downloads.apache.org`, update `docs/source/download.md`: replace the previous version in every
+file name and link, including the `user-guide/<major>.<minor>/` links, with the new one. Open a pull request against
+the main branch. The page must not link a release that is not published yet, so do this after the tarball is
+published and before the announcement.
+
 ### Create a release in the GitHub repository
 
 Go to https://github.com/apache/datafusion-comet/releases and create a release for the release tag, and paste the
@@ -611,7 +619,7 @@ Reply to the vote thread to close the vote and announce the release. The announc
 
 - The release version
 - A link to the release notes / changelog
-- A link to the download page or Maven coordinates
+- A link to the [download page](https://datafusion.apache.org/comet/download.html)
 - Thanks to everyone who contributed and voted
 
 ## Post Release
