@@ -203,7 +203,9 @@ Selection logic in `CometShuffleManager.shouldBypassMergeSort()`:
    uses the half of the pointer array `ShuffleInMemorySorter` keeps free as scratch space, then
    passes them, with the address of each data page, to `Native.writeSortedPartitionsNative()`. That
    call reads the rows in place, writes every partition of the spill, and returns each partition's
-   length and checksum
+   length and checksum. Both calls end an Arrow batch at the batch size in rows, or earlier, before
+   the sizes of its rows add up to 1 GiB, so that a batch of large string or binary values does not
+   overflow Arrow's 32-bit offsets
 6. For bypass writer: partition files are concatenated into final output
 7. For sort writer: spill files are merged
 
@@ -251,7 +253,7 @@ writes the same Arrow IPC block format as native shuffle, so direct read applies
 
 | Config                                                     | Description                                                                                   |
 | ---------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| `spark.comet.shuffle.jvm.batchSize`                        | Rows per Arrow batch                                                                          |
+| `spark.comet.shuffle.jvm.batchSize`                        | Maximum rows per Arrow batch; a batch also ends before 1 GiB of row bytes                     |
 | `spark.comet.shuffle.jvm.spillThreshold`                   | Row count threshold for spill                                                                 |
 | `spark.comet.shuffle.compression.codec`                    | Compression codec, `lz4` by default                                                           |
 | `spark.comet.shuffle.compression.offsetsAsLengths.enabled` | Store offsets as lengths in zstd blocks without dictionary-encoded columns, `true` by default |

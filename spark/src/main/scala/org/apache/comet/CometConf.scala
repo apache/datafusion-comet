@@ -1147,7 +1147,8 @@ object CometConf extends ShimCometConf {
       .withAlternative("spark.comet.columnar.shuffle.batch.size")
       .category(CATEGORY_SHUFFLE)
       .doc(
-        "Batch size when writing out sorted spill files on the native side. A value larger " +
+        "Maximum number of rows per batch when writing out sorted spill files on the native " +
+          "side. A batch also ends early, before its rows add up to 1 GiB. A value larger " +
           "than the batch size (i.e., `spark.comet.batchSize`) is capped at the batch size, so " +
           "that the native operators after the shuffle do not receive larger batches than " +
           "expected.")

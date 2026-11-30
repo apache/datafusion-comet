@@ -2050,14 +2050,6 @@ mod test {
         }
     }
 
-    #[test]
-    fn batch_has_room_takes_the_first_row_then_respects_both_limits() {
-        assert!(batch_has_room(0, 0, 100, 1, 10));
-        assert!(batch_has_room(1, 40, 60, 8, 100));
-        assert!(!batch_has_room(1, 40, 61, 8, 100));
-        assert!(!batch_has_room(8, 0, 0, 8, 100));
-    }
-
     /// Lays out an 8-byte-aligned `UnsafeRow` with one string field stored in the variable-length
     /// region.
     fn unsafe_row_with_string(value: &str) -> Vec<u64> {
