@@ -76,7 +76,11 @@ gh issue list \
   --json number,title,author,createdAt,labels,body,url
 ```
 
-If the list is empty, stop and tell the user there is nothing to triage. Do not
+Ignore any issue whose title starts with `Bug triage results: `. Those are
+earlier summary issues, which `requires-triage` is also auto-applied to. Do not
+classify them and do not modify their labels.
+
+If nothing is left, stop and tell the user there is nothing to triage. Do not
 file an empty summary issue and do not modify any labels.
 
 ## Step 3: Classify Each Issue
@@ -192,13 +196,15 @@ gh issue list \
 total. Use the first label from this list that the issue carries:
 `area:Iceberg`, `area:Delta`, `area:udf`, `area:writer`, `area:shuffle`,
 `area:joins`, `area:aggregation`, `area:memory`, `area:ffi`, `area:scan`,
-`area:expressions`, `area:ci`. An issue with none of them goes under
-`No area label`. Only read the labels that are already on the issue here; this
-step never adds one.
+`area:expressions`, `area:ci`. If it carries none of those but has another
+`area:*` label, use the first of those in alphabetical order, so a new or renamed
+label still gets its own section, after the listed ones. An issue with no
+`area:*` label goes under `No area label`. Only read the labels that are already
+on the issue here; this step never adds one.
 
-**New this week.** A critical bug is new if it was in this pass's
-`requires-triage` queue and ended up `bug` + `priority:critical`. That includes
-issues whose author already applied the labels.
+**New this week.** A critical bug is new if its `createdAt` is 7 or fewer days
+before the report date. This does not depend on the `requires-triage` queue, so
+it includes issues whose author already applied the labels.
 
 **Age.** Every issue in the report shows how old it is, from its `createdAt`.
 Age is the number of whole calendar days (UTC) from the day the issue was
@@ -232,7 +238,8 @@ that lists only that week's new issues.
 If both hold, take each area's `<N> open` from its heading and the total from
 the first line, and use the difference from this week's count. An area missing
 from the previous report had zero. Keep a heading for an area that dropped to
-zero when the previous report had it, so the drop is visible. The previous
+zero when the previous report listed it with a count above zero, so the drop is
+visible. The previous
 counts are what that report published; do not recompute them from today's
 labels.
 
@@ -277,7 +284,8 @@ order:
      Leave out `new` when it is zero. The area is the primary area from Step 6,
      or `No area label`. Next week's run reads `<N> open` from these headings.
    - Order the sections by open count, largest first, and leave out areas with no
-     open critical bugs unless the previous report had a heading for them.
+     open critical bugs unless the previous report listed them with a count above
+     zero.
    - Within a section, list the new issues first, marked `**NEW**` and followed
      by a one-sentence rationale. Older issues are a title, an age and a link
      only.
