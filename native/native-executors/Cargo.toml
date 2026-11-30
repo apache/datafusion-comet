@@ -34,14 +34,12 @@ edition = "2021"
 publish = false
 
 [dependencies]
-# Ballista is pinned to a commit of its main branch because it has not released 56.0.0 yet.
-# Move to the release once it ships.
 arrow-flight = "60.1.0"
-ballista-core = { git = "https://github.com/apache/datafusion-ballista", rev = "5a387e19316bbcc1d555b95e6eaf0d58bf508ed0" }
-ballista-executor = { git = "https://github.com/apache/datafusion-ballista", rev = "5a387e19316bbcc1d555b95e6eaf0d58bf508ed0", default-features = false, features = ["arrow-ipc-optimizations"] }
+ballista-core = "56.0.0"
+ballista-executor = { version = "56.0.0", default-features = false, features = ["arrow-ipc-optimizations"] }
 # `rest-api` compiles the scheduler's event-log writer (COMET_SCHEDULER_EVENT_LOG_DIR) and its REST
 # API.
-ballista-scheduler = { git = "https://github.com/apache/datafusion-ballista", rev = "5a387e19316bbcc1d555b95e6eaf0d58bf508ed0", default-features = false, features = ["rest-api"] }
+ballista-scheduler = { version = "56.0.0", default-features = false, features = ["rest-api"] }
 datafusion = { version = "56.0.0", default-features = false }
 # Comet's core crate, under the name of its library. Without the default hdfs-opendal feature,
 # which links libjvm through libhdfs.
