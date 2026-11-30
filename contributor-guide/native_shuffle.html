@@ -933,6 +933,13 @@ unsupported type fails before any shuffle resource is acquired.</p>
 <li><p>Computes hash of partition key columns</p></li>
 <li><p>Applies modulo by partition count: <code class="docutils literal notranslate"><span class="pre">partition_id</span> <span class="pre">=</span> <span class="pre">hash</span> <span class="pre">%</span> <span class="pre">num_partitions</span></code></p></li>
 </ul>
+<p>The partitioner writes each partition’s rows out of the buffered batches in chunks of up to
+<code class="docutils literal notranslate"><span class="pre">batch_size</span></code> rows. When a chunk’s rows sit in contiguous runs that average at least 64 rows
+(<code class="docutils literal notranslate"><span class="pre">MIN_AVG_RUN_ROWS</span></code>), as when every row of a batch hashes to one partition, it slices the runs out
+and concatenates them, and it hands a chunk that is a single run to the IPC writer as a slice of
+the buffered batch. It gathers any other chunk a row at a time with <code class="docutils literal notranslate"><span class="pre">interleave_record_batch</span></code>, as it
+does every chunk when the schema has a view type or a dictionary anywhere, since the IPC writer
+would write a slice of either with data its rows do not use.</p>
 </section>
 <section id="range-partitioning">
 <h3>Range Partitioning<a class="headerlink" href="#range-partitioning" title="Link to this heading">#</a></h3>
@@ -943,6 +950,9 @@ unsupported type fails before any shuffle resource is acquired.</p>
 <li><p>Native code converts sort key columns to comparable row format.</p></li>
 <li><p>Binary search (<code class="docutils literal notranslate"><span class="pre">partition_point</span></code>) determines which partition each row belongs to.</p></li>
 </ol>
+<p>The partitioner then writes each partition’s rows as described in
+<a class="reference internal" href="#hash-partitioning">Hash Partitioning</a>, so input that is already clustered on the sort key is
+sliced rather than gathered.</p>
 </section>
 <section id="single-partition">
 <h3>Single Partition<a class="headerlink" href="#single-partition" title="Link to this heading">#</a></h3>
@@ -1035,11 +1045,13 @@ size, and so a different placement, from the attempt it replaces.</p>
 one <code class="docutils literal notranslate"><span class="pre">(batch,</span> <span class="pre">row)</span></code> pair per row, so the index list charged against the spill reservation is
 smaller, and <code class="docutils literal notranslate"><span class="pre">RunIterator</span></code> builds each output chunk by slicing and concatenating runs. A run that
 covers an entire <code class="docutils literal notranslate"><span class="pre">batch_size</span></code> buffered batch is passed through without copying.</p>
-<p>One schema-level restriction is applied in <code class="docutils literal notranslate"><span class="pre">create_repartitioner</span></code>: positional placement is the only
-strategy that hands a sliced array to the IPC writer, and while the writer truncates a slice’s
-buffers for every other type, for <code class="docutils literal notranslate"><span class="pre">Utf8View</span></code> and <code class="docutils literal notranslate"><span class="pre">BinaryView</span></code> it serializes every shared data
-buffer in full. A schema containing a view type anywhere therefore falls back to <code class="docutils literal notranslate"><span class="pre">HashAll</span></code>, with
-the same <code class="docutils literal notranslate"><span class="pre">maxHashColumns</span></code>.</p>
+<p>One schema-level restriction is applied in <code class="docutils literal notranslate"><span class="pre">create_repartitioner</span></code>. The IPC writer truncates a
+slice’s buffers for every type except <code class="docutils literal notranslate"><span class="pre">Utf8View</span></code> and <code class="docutils literal notranslate"><span class="pre">BinaryView</span></code>, where it serializes every shared
+data buffer in full, and dictionaries, where it writes the whole values array. Positional placement
+always hands the writer slices, so a schema containing a view type anywhere falls back to
+<code class="docutils literal notranslate"><span class="pre">HashAll</span></code>, with the same <code class="docutils literal notranslate"><span class="pre">maxHashColumns</span></code>. The other strategies also slice chunks that sit in long
+contiguous runs (see <a class="reference internal" href="#hash-partitioning">Hash Partitioning</a>), and on a schema with a view type or a
+dictionary they gather those rows instead.</p>
 </section>
 <section id="retry-safety-under-rowgroups">
 <h4>Retry safety under <code class="docutils literal notranslate"><span class="pre">RowGroups</span></code><a class="headerlink" href="#retry-safety-under-rowgroups" title="Link to this heading">#</a></h4>
