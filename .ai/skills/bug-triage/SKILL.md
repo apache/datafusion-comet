@@ -78,7 +78,7 @@ gh issue list \
 ```
 
 Issues labeled `EPIC` are tracking issues that group other issues, not bugs or
-enhancements. The search excludes them, so do not classify, label, or list them.
+enhancements. The search excludes them, so do not classify or label them.
 
 Ignore any issue whose title starts with `Bug triage results: `. Those are
 earlier summary issues, which `requires-triage` is also auto-applied to. Do not
