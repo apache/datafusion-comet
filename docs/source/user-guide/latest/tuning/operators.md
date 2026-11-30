@@ -178,7 +178,8 @@ pruning does not require that setting.
 Set `spark.comet.exec.aggregate.skipPartial.enabled=true` to let Comet bypass partial hash
 aggregation for high-cardinality grouping when it is not reducing the number of rows enough. This
 experimental optimization is disabled by default. It currently applies only to fused native
-shuffle-writer plans whose partial aggregates are grouping-only or single-argument `COUNT`.
+shuffle-writer plans whose partial aggregates are grouping-only, single-argument `COUNT`, or `AVG`
+of a decimal with precision above 11.
 Low-cardinality inputs continue to aggregate normally. The SQL metric
 `rows bypassing partial aggregation` shows whether skipping occurred.
 

@@ -3369,6 +3369,63 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
     }
   }
 
+  test("skip partial aggregation converts decimal AVG rows to partial states") {
+    withTempDir { dir =>
+      val path = new Path(dir.toURI.toString, "input").toUri.toString
+      withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+        // Mostly distinct keys, with every 4th key also given to the next row, so groups of
+        // one and two rows both reach the final aggregate.
+        spark
+          .range(0L, 16384L, 1L, 8)
+          .selectExpr(
+            "id - CAST(id % 4 = 1 AS BIGINT) AS k",
+            "CASE WHEN id % 5 = 0 THEN NULL " +
+              "ELSE CAST(id * 1000003 % 99999999 - 50000000 AS DECIMAL(20, 2)) END AS d",
+            "CAST('9' || repeat('9', 37) AS DECIMAL(38, 0)) AS big")
+          .write
+          .parquet(path)
+      }
+      withParquetTable(path, "skip_partial_avg") {
+        withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.SHUFFLE_PARTITIONS.key -> "8",
+          CometConf.COMET_BATCH_SIZE.key -> "128",
+          CometConf.COMET_SHUFFLE_ENABLED.key -> "true",
+          CometConf.COMET_SHUFFLE_MODE.key -> "native",
+          CometConf.COMET_EXEC_AGGREGATE_SKIP_PARTIAL_ENABLED.key -> "true",
+          CometConf.COMET_RESPECT_DATAFUSION_CONFIGS.key -> "true",
+          "spark.comet.datafusion.execution.skip_partial_aggregation_probe_rows_threshold" -> "100",
+          "spark.comet.datafusion.execution.skip_partial_aggregation_probe_ratio_threshold" -> "0.5") {
+          def skipped(query: String): Long = {
+            val (_, plan) = checkSparkAnswerAndOperator(query)
+            stripAQEPlan(plan).collect { case aggregate: CometHashAggregateExec =>
+              aggregate.metrics.get("skipped_aggregation_rows").map(_.value).getOrElse(0L)
+            }.sum
+          }
+
+          for (expression <- Seq(
+              "avg(d)",
+              "avg(d) FILTER (WHERE d > 0)",
+              "avg(d), count(d)",
+              // Two rows of the same key overflow DECIMAL(38, 0) only after the shuffle.
+              "avg(big)")) {
+            val query = "SELECT k, " + expression + " FROM skip_partial_avg GROUP BY k"
+            assert(skipped(query) > 0L, s"Expected skipping for $expression")
+          }
+          // A DOUBLE result is Comet's Float64 AVG, which cannot convert rows to states.
+          assert(
+            skipped("SELECT k, avg(CAST(d AS DOUBLE)) FROM skip_partial_avg GROUP BY k") == 0L)
+
+          withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+            checkSparkError(
+              sql("SELECT k, avg(big) FROM skip_partial_avg GROUP BY k"),
+              "ARITHMETIC_OVERFLOW")
+          }
+        }
+      }
+    }
+  }
+
   test("first/last") {
     withSQLConf(
       SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "true",

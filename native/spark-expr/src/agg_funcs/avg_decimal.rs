@@ -30,6 +30,7 @@ use datafusion::logical_expr::{
 use datafusion::physical_expr::expressions::format_state_name;
 use std::sync::Arc;
 
+use super::collect::filter_to_nulls;
 use crate::utils::{build_bool_state, unlikely, Decimal128Bounds};
 use crate::{decimal_sum_overflow_error, EvalMode, SparkErrorWithContext};
 use arrow::array::ArrowNativeTypeOp;
@@ -590,12 +591,43 @@ impl GroupsAccumulator for AvgDecimalGroupsAccumulator {
         ])
     }
 
+    /// Each row's own partial state, as `state` emits it for a group holding only that row: the
+    /// value and a count of one, or a zero sum and count for a null or filtered-out row. A value
+    /// outside the sum's precision is an overflow, which nulls its sum and count.
     fn convert_to_state(
         &self,
-        _values: &[ArrayRef],
-        _opt_filter: Option<&arrow::array::BooleanArray>,
+        values: &[ArrayRef],
+        opt_filter: Option<&arrow::array::BooleanArray>,
     ) -> Result<Vec<ArrayRef>> {
-        not_impl_err!("Input batch conversion to state not implemented")
+        let values = values[0].as_primitive::<Decimal128Type>();
+        let filter_nulls = opt_filter.map(filter_to_nulls);
+        let included = NullBuffer::union(filter_nulls.as_ref(), values.nulls());
+
+        let mut sums = Vec::with_capacity(values.len());
+        let mut counts = Vec::with_capacity(values.len());
+        let mut is_not_null = BooleanBufferBuilder::new(values.len());
+        for (idx, &value) in values.values().iter().enumerate() {
+            if included
+                .as_ref()
+                .is_some_and(|included| included.is_null(idx))
+            {
+                sums.push(0);
+                counts.push(0);
+                is_not_null.append(true);
+            } else {
+                sums.push(value);
+                counts.push(1);
+                is_not_null.append(self.sum_bounds.contains(value));
+            }
+        }
+
+        let nulls = Some(NullBuffer::new(is_not_null.finish()));
+        let sums = Decimal128Array::new(sums.into(), nulls.clone())
+            .with_data_type(self.sum_data_type.clone());
+        Ok(vec![
+            Arc::new(sums) as ArrayRef,
+            Arc::new(Int64Array::new(counts.into(), nulls)) as ArrayRef,
+        ])
     }
 
     fn size(&self) -> usize {
@@ -663,6 +695,7 @@ fn avg_result_overflow_error(value: i256, precision: u8, scale: i8) -> crate::Sp
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::array::BooleanArray;
 
     fn accumulator(mode: EvalMode) -> AvgDecimalAccumulator {
         AvgDecimalAccumulator::new(
@@ -913,6 +946,64 @@ mod tests {
             let sums = state[0].as_primitive::<Decimal128Type>();
             assert_eq!(sums.iter().collect::<Vec<_>>(), vec![Some(max), None]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn convert_to_state_matches_one_row_groups() -> Result<()> {
+        // Input decimal(5, 2) with a sum of decimal(5, 2), so 1000.00 is past the sum's precision.
+        let new_accumulator = || {
+            AvgDecimalGroupsAccumulator::new(
+                &DataType::Decimal128(9, 6),
+                &DataType::Decimal128(5, 2),
+                9,
+                6,
+                5,
+                2,
+                EvalMode::Legacy,
+                None,
+                crate::create_query_context_map(),
+            )
+        };
+        let check = |values: &Decimal128Array, filter: Option<&BooleanArray>| -> Result<()> {
+            let values: ArrayRef = Arc::new(values.clone());
+            let converted = new_accumulator().convert_to_state(&[Arc::clone(&values)], filter)?;
+            let groups: Vec<usize> = (0..values.len()).collect();
+            let mut grouped = new_accumulator();
+            grouped.update_batch(&[values], &groups, filter, groups.len())?;
+            assert_eq!(converted, grouped.state(EmitTo::All)?);
+            Ok(())
+        };
+
+        let values = Decimal128Array::from(vec![
+            Some(150),
+            None,
+            Some(-200),
+            Some(100_000),
+            Some(99_999),
+            None,
+        ])
+        .with_precision_and_scale(5, 2)?;
+        let no_nulls =
+            Decimal128Array::from(vec![150, -200, 400, 99_999]).with_precision_and_scale(5, 2)?;
+        // A null predicate, as `FILTER (WHERE d > 1)` gives where `d` is null, excludes its row.
+        let filter = BooleanArray::from(vec![
+            Some(true),
+            Some(true),
+            None,
+            Some(false),
+            Some(true),
+            Some(true),
+        ]);
+
+        for values in [&values, &no_nulls] {
+            check(values, None)?;
+            check(values, Some(&filter.slice(0, values.len())))?;
+        }
+        // Inputs and filters whose buffers start at an offset.
+        check(&values.slice(1, 4), None)?;
+        check(&values.slice(1, 4), Some(&filter.slice(2, 4)))?;
+        check(&no_nulls.slice(1, 3), Some(&filter.slice(1, 3)))?;
         Ok(())
     }
 }
