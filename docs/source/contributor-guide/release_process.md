@@ -621,7 +621,7 @@ Reply to the vote thread to close the vote and announce the release. The announc
 
 - The release version
 - A link to the release notes / changelog
-- A link to the [download page](https://datafusion.apache.org/comet/download.html)
+- A link to the [download page](../download.md)
 - Thanks to everyone who contributed and voted
 
 ## Post Release
