@@ -37,7 +37,7 @@ import org.apache.parquet.example.data.simple.SimpleGroup
 import org.apache.parquet.hadoop.example.ExampleParquetWriter
 import org.apache.parquet.io.api.Binary
 import org.apache.parquet.schema.MessageTypeParser
-import org.apache.spark.SparkException
+import org.apache.spark.{SparkException, SparkThrowable}
 import org.apache.spark.sql.{CometTestBase, DataFrame, Row}
 import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, OptimizeIn}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
@@ -354,6 +354,83 @@ abstract class ParquetReadSuite extends CometTestBase {
                 Row(ts, ts, ts, ldt, ts, ldt)
             })
         }
+      }
+    }
+  }
+
+  // https://github.com/apache/datafusion-comet/issues/7213
+  test("native scan read failure names only the corrupt file of a multi-file task") {
+    val errorClass =
+      if (isSpark40Plus) "FAILED_READ_FILE.NO_HINT" else "_LEGACY_ERROR_TEMP_2064"
+    withTempDir { dir =>
+      // Spark orders a task's files by size, largest first. Make the healthy file the larger one,
+      // so the task reads it first and the error cannot just name the task's first file.
+      val healthyPath = new Path(dir.toURI.toString, "healthy.parquet")
+      makeParquetFileAllPrimitiveTypes(healthyPath, dictionaryEnabled = false, 5000)
+      val corruptPath = new Path(dir.toURI.toString, "corrupt.parquet")
+      makeParquetFileAllPrimitiveTypes(corruptPath, dictionaryEnabled = false, 1000)
+      // Overwrite page data after the magic header and keep the footer, so the file still plans
+      // and the native reader fails while decoding it.
+      val raf = new java.io.RandomAccessFile(new java.io.File(corruptPath.toUri), "rw")
+      try {
+        raf.seek(8)
+        raf.write(Array.fill[Byte](math.min(2048, (raf.length() / 2).toInt))(0xff.toByte))
+      } finally {
+        raf.close()
+      }
+
+      withSQLConf(
+        SQLConf.FILES_MIN_PARTITION_NUM.key -> "1",
+        SQLConf.FILES_MAX_PARTITION_BYTES.key -> "134217728") {
+        readParquetFile(dir.toString) { df =>
+          val scans = collect(df.queryExecution.executedPlan) { case scan: CometNativeScanExec =>
+            scan
+          }
+          // One task reads both files.
+          assert(scans.flatMap(_.perPartitionFilePaths.map(_.size)).toSeq == Seq(2))
+          val error = intercept[SparkException](df.collect())
+          val chain = causeChain(error)
+          val readError = chain
+            .collectFirst {
+              case e: SparkThrowable if e.getErrorClass == errorClass => e
+            }
+            .getOrElse(fail(s"Expected $errorClass in:\n  ${chain.mkString("\n  ")}"))
+          // Path normalizes file:/// and file:/ spellings of the same file.
+          assert(new Path(readError.getMessageParameters.get("path")) == corruptPath, readError)
+        }
+      }
+    }
+  }
+
+  // https://github.com/apache/datafusion-comet/issues/4316
+  test("native scan schema conversion error names the file that cannot be converted") {
+    withTempDir { dir =>
+      val goodDir = new File(dir, "good").getCanonicalPath
+      val badDir = new File(dir, "bad").getCanonicalPath
+      // The good file is larger, so the task reads it before the bad one.
+      spark.range(5000).selectExpr("CAST(id AS INT) AS a").coalesce(1).write.parquet(goodDir)
+      Seq("x").toDF("a").coalesce(1).write.parquet(badDir)
+      val badFile = new File(badDir).listFiles().map(_.getName).find(_.endsWith(".parquet")).get
+
+      withSQLConf(
+        SQLConf.FILES_MIN_PARTITION_NUM.key -> "1",
+        SQLConf.FILES_MAX_PARTITION_BYTES.key -> "134217728") {
+        val df = spark.read.schema("a int").parquet(goodDir, badDir)
+        assert(collect(df.queryExecution.executedPlan) { case s: CometNativeScanExec =>
+          s
+        }.nonEmpty)
+        val error = intercept[SparkException](df.collect())
+        val messages = causeChain(error).map(e => String.valueOf(e.getMessage))
+        val chain = messages.mkString("\n  ")
+        assert(
+          causeChain(error).exists(_.isInstanceOf[SchemaColumnConvertNotSupportedException]),
+          chain)
+        // Spark 3.5 says "Parquet column cannot be converted in file <path>", and Spark 4 raises
+        // FAILED_READ_FILE.PARQUET_COLUMN_DATA_TYPE_MISMATCH naming the file.
+        assert(
+          messages.exists(_.contains(badFile)),
+          s"Expected the error to name $badFile:\n  $chain")
+        assert(!messages.exists(_.contains(goodDir)), s"Expected only the bad file:\n  $chain")
       }
     }
   }
