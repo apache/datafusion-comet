@@ -273,6 +273,9 @@ The following scenarios will fall back to the JVM Iceberg reader:
 - Encrypted tables with 192-bit data keys (no AES-192-GCM in the underlying crypto)
 - Delete files in a format other than Parquet or Puffin (Avro or ORC positional/equality deletes)
 - Equality deletes keyed on a field nested in a struct
+- Equality deletes keyed on a column that the promoted-column exclusion under
+  [Supported features](#supported-features) covers, because iceberg-rust compares the delete value
+  with a file that stores a narrower type incorrectly
 - Tables backed by Avro or ORC data files (only Parquet is accelerated)
 - Queries that use `input_file_name()`, `input_file_block_start()` or `input_file_block_length()`
 - Scans whose data or delete files span more than one S3 bucket (the native reader uses one

@@ -5110,6 +5110,46 @@ class CometIcebergNativeSuite
     }
   }
 
+  test("equality delete keyed on a promoted column falls back to Spark") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+
+    withTempIcebergDir { warehouseDir =>
+      withSQLConf(
+        "spark.sql.catalog.test_cat" -> "org.apache.iceberg.spark.SparkCatalog",
+        "spark.sql.catalog.test_cat.type" -> "hadoop",
+        "spark.sql.catalog.test_cat.warehouse" -> warehouseDir.getAbsolutePath,
+        CometConf.COMET_ENABLED.key -> "true",
+        CometConf.COMET_EXEC_ENABLED.key -> "true",
+        CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "true") {
+        val table = "test_cat.db.promoted_eq_delete_key"
+        spark.sql(
+          s"CREATE TABLE $table (id INT, v STRING) USING iceberg " +
+            "TBLPROPERTIES ('format-version' = '2')")
+        try {
+          withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+            spark.sql(s"INSERT INTO $table VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+            spark.sql(s"ALTER TABLE $table ALTER COLUMN id TYPE BIGINT")
+            spark.sql(s"INSERT INTO $table VALUES (4, 'd'), (3000000000, 'e')")
+          }
+          // The delete value does not fit the INT the first file stores. iceberg-rust narrows it
+          // to NULL for that file and would drop every one of its rows.
+          commitEqualityDelete(
+            "test_cat",
+            "db",
+            "promoted_eq_delete_key",
+            "id",
+            3000000000L,
+            warehouseDir)
+          checkIcebergNativeScanFallback(
+            s"SELECT * FROM $table ORDER BY id",
+            "an equality delete keyed on a promoted column")
+        } finally {
+          spark.sql(s"DROP TABLE IF EXISTS $table")
+        }
+      }
+    }
+  }
+
   test("literal residuals on promoted columns keep rows from older files") {
     assume(icebergAvailable, "Iceberg not available in classpath")
 

@@ -1184,6 +1184,18 @@ case class CometScanRule(session: SparkSession)
               val topLevelIds = (metadata.tableSchema +: historicSchemas)
                 .flatMap(IcebergReflection.buildFieldIdMapping(_).values)
                 .toSet
+              // iceberg-rust turns each equality-delete row into a filter on the key column and
+              // compares it with a file that still stores a narrower type incorrectly, so a key
+              // that may have been promoted drops rows Spark keeps (apache/iceberg-rust#3122). A
+              // dropped key exists only in the history, so every schema is checked.
+              lazy val promotedKeyColumns = (Seq(metadata.tableSchema, metadata.scanSchema) ++
+                historicSchemas)
+                .flatMap(
+                  IcebergReflection.promotedColumns(
+                    metadata.table,
+                    _,
+                    filesMayBeNarrower = metadata.nameMapping.isDefined))
+                .toSet
               val contentFileClass =
                 IcebergReflection.loadClass(IcebergReflection.ClassNames.CONTENT_FILE)
               val deleteFileClass =
@@ -1236,6 +1248,13 @@ case class CometScanRule(session: SparkSession)
                           s"Equality delete on nested field '$fieldName' (id $fid) is not yet " +
                             "supported by iceberg-rust, which resolves equality field ids " +
                             "among top-level columns only."
+                      case Some((fieldName, _)) if promotedKeyColumns.contains(fieldName) =>
+                        hasUnsupportedDeletes = true
+                        fallbackReasons +=
+                          s"Equality delete on column '$fieldName', whose data files may store " +
+                            "a narrower type than the column, is not supported by iceberg-rust, " +
+                            "which would compare the delete value with the older type " +
+                            "incorrectly and drop matching rows."
                       case Some((fieldName, fieldType)) =>
                         if (fieldType.contains("struct") || fieldType.equalsIgnoreCase(
                             "variant")) {
