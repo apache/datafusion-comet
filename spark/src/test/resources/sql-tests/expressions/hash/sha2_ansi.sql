@@ -33,6 +33,12 @@ query expect_native(sha2)
 SELECT sha2(payload, CAST(bits AS INT)) FROM test_sha2_ansi_string
 
 statement
+INSERT INTO test_sha2_ansi_string VALUES ('hello', 'invalid')
+
+query expect_error_class(CAST_INVALID_INPUT)
+SELECT sha2(payload, CAST(bits AS INT)) FROM test_sha2_ansi_string
+
+statement
 CREATE TABLE test_sha2_ansi_binary(payload BINARY, bits STRING) USING parquet
 
 statement
@@ -42,4 +48,10 @@ SELECT /*+ COALESCE(1) */ payload, bits FROM VALUES
 AS v(payload, bits)
 
 query expect_native(sha2)
+SELECT sha2(payload, CAST(bits AS INT)) FROM test_sha2_ansi_binary
+
+statement
+INSERT INTO test_sha2_ansi_binary VALUES (X'0080FF', 'invalid')
+
+query expect_error_class(CAST_INVALID_INPUT)
 SELECT sha2(payload, CAST(bits AS INT)) FROM test_sha2_ansi_binary
