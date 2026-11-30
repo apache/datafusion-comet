@@ -49,7 +49,7 @@ use crate::{
 use std::collections::HashSet;
 
 use arrow::array::{Array, RecordBatch};
-use arrow::datatypes::DataType as ArrowDataType;
+use arrow::datatypes::{DataType as ArrowDataType, DECIMAL128_MAX_PRECISION};
 use datafusion::common::{DataFusionError, Result as DataFusionResult};
 use datafusion::config::SpillCompression;
 use datafusion::execution::memory_pool::MemoryPool;
@@ -60,7 +60,10 @@ use datafusion::{
     prelude::{SessionConfig, SessionContext},
 };
 use datafusion_comet_proto::spark_expression::agg_expr::ExprStruct as AggExprStruct;
-use datafusion_comet_proto::spark_expression::data_type::DataTypeId;
+use datafusion_comet_proto::spark_expression::data_type::{
+    data_type_info::DatatypeStruct, DataTypeId,
+};
+use datafusion_comet_proto::spark_expression::{Avg, DataType as ProtoDataType};
 use datafusion_comet_proto::spark_operator::{AggregateMode, Operator, ShuffleScan};
 use datafusion_comet_shuffle::decoded_batch_coalescer::DecodedBatchCoalescer;
 use datafusion_comet_spark_expr::url_funcs::{CometParseUrl, CometTryParseUrl};
@@ -1034,6 +1037,29 @@ pub extern "system" fn Java_org_apache_comet_Native_setOutputStream(
     })
 }
 
+/// Whether `avg` is built as `AvgDecimal` (a decimal result; any other result is Comet's Float64
+/// `Avg`, which cannot convert rows to states) and no order of adding its values can overflow the
+/// sum. Skipping changes the order in which the final aggregate adds a group's values, and a sum
+/// that leaves its precision stays null, so `[M, 1 - M]` in each of two tasks gives 1 + 1 when
+/// aggregated but overflows at 1 + M when skipped. Spark gives the sum 10 more digits than the
+/// input up to precision 38, so a sum below 38 has all of them, and a group needs more than 10^10
+/// values before any partial sum can leave it.
+fn avg_decimal_cannot_overflow(avg: &Avg) -> bool {
+    let decimal_precision = |datatype: Option<&ProtoDataType>| match datatype {
+        Some(datatype) if datatype.type_id == DataTypeId::Decimal as i32 => {
+            match datatype.type_info.as_ref()?.datatype_struct.as_ref()? {
+                DatatypeStruct::Decimal(decimal) => Some(decimal.precision),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    avg.child.is_some()
+        && decimal_precision(avg.datatype.as_ref()).is_some()
+        && decimal_precision(avg.sum_datatype.as_ref())
+            .is_some_and(|precision| precision < DECIMAL128_MAX_PRECISION as i32)
+}
+
 /// Skipping is opt-in (`spark.comet.exec.aggregate.skipPartial.enabled`): once DataFusion's probe
 /// decides to skip, it never aggregates again, so a task whose keys repeat after a mostly distinct
 /// start shuffles every later row (#6466).
@@ -1055,13 +1081,8 @@ fn configure_skip_partial_aggregation(config: &mut SessionConfig, plan: &Operato
                         && agg.agg_exprs.iter().all(|expr| {
                             matches!(&expr.expr_struct, Some(AggExprStruct::Count(count))
                                 if count.children.len() == 1)
-                                // A decimal result is built as `AvgDecimal`. Any other result is
-                                // Comet's Float64 `Avg`, which cannot convert rows to states.
                                 || matches!(&expr.expr_struct, Some(AggExprStruct::Avg(avg))
-                                    if avg.child.is_some()
-                                        && avg.datatype.as_ref().is_some_and(|datatype| {
-                                            datatype.type_id == DataTypeId::Decimal as i32
-                                        }))
+                                    if avg_decimal_cannot_overflow(avg))
                         })
                 }
                 // PartialMerge consumes states, not rows.
@@ -2655,23 +2676,28 @@ mod tests {
             type_id: type_id as i32,
             ..Default::default()
         };
-        let decimal = ProtoDataType {
+        let decimal = |precision: i32| ProtoDataType {
             type_info: Some(Box::new(DataTypeInfo {
                 datatype_struct: Some(DatatypeStruct::Decimal(DecimalInfo {
-                    precision: 38,
-                    scale: 10,
+                    precision,
+                    scale: 2,
                 })),
             })),
             ..proto_type(DataTypeId::Decimal)
         };
-        let avg = |child: Option<Expr>, datatype: Option<ProtoDataType>| AggExpr {
+        let avg = |child: Option<Expr>,
+                   datatype: Option<ProtoDataType>,
+                   sum_datatype: Option<ProtoDataType>| AggExpr {
             expr_struct: Some(AggExprStruct::Avg(Avg {
                 child,
                 datatype,
+                sum_datatype,
                 ..Default::default()
             })),
             ..Default::default()
         };
+        // AVG over a DECIMAL(27, 2), the widest input whose sum has 10 more digits.
+        let avg_decimal = avg(Some(Expr::default()), Some(decimal(31)), Some(decimal(37)));
         let partial = HashAggregate {
             grouping_exprs: vec![Expr::default()],
             agg_exprs: vec![count.clone()],
@@ -2717,10 +2743,7 @@ mod tests {
                 ..partial.clone()
             },
             HashAggregate {
-                agg_exprs: vec![
-                    count.clone(),
-                    avg(Some(Expr::default()), Some(decimal.clone())),
-                ],
+                agg_exprs: vec![count.clone(), avg_decimal.clone()],
                 ..partial.clone()
             },
             HashAggregate {
@@ -2747,21 +2770,41 @@ mod tests {
                 agg_exprs: vec![AggExpr::default()],
                 ..partial.clone()
             },
-            // An AVG without an input or a result type, or with a result other than a decimal,
-            // which is Comet's Float64 `Avg`, is not admitted.
-            HashAggregate {
-                agg_exprs: vec![avg(None, Some(decimal))],
-                ..partial.clone()
-            },
-            HashAggregate {
-                agg_exprs: vec![avg(Some(Expr::default()), None)],
-                ..partial.clone()
-            },
+            // An AVG over a DECIMAL(28, 2) has a DECIMAL(38, 2) sum, which skipping can overflow.
             HashAggregate {
                 agg_exprs: vec![
                     count.clone(),
-                    avg(Some(Expr::default()), Some(proto_type(DataTypeId::Double))),
+                    avg(Some(Expr::default()), Some(decimal(32)), Some(decimal(38))),
                 ],
+                ..partial.clone()
+            },
+            // An AVG with a result other than a decimal is Comet's Float64 `Avg`.
+            HashAggregate {
+                agg_exprs: vec![avg(
+                    Some(Expr::default()),
+                    Some(proto_type(DataTypeId::Double)),
+                    Some(proto_type(DataTypeId::Double)),
+                )],
+                ..partial.clone()
+            },
+            HashAggregate {
+                agg_exprs: vec![avg(None, Some(decimal(31)), Some(decimal(37)))],
+                ..partial.clone()
+            },
+            HashAggregate {
+                agg_exprs: vec![avg(Some(Expr::default()), None, Some(decimal(37)))],
+                ..partial.clone()
+            },
+            HashAggregate {
+                agg_exprs: vec![avg(Some(Expr::default()), Some(decimal(31)), None)],
+                ..partial.clone()
+            },
+            HashAggregate {
+                agg_exprs: vec![avg(
+                    Some(Expr::default()),
+                    Some(decimal(31)),
+                    Some(proto_type(DataTypeId::Decimal)),
+                )],
                 ..partial.clone()
             },
             HashAggregate {

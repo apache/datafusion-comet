@@ -179,7 +179,8 @@ Set `spark.comet.exec.aggregate.skipPartial.enabled=true` to let Comet bypass pa
 aggregation for high-cardinality grouping when it is not reducing the number of rows enough. This
 experimental optimization is disabled by default. It currently applies only to fused native
 shuffle-writer plans whose partial aggregates are grouping-only, single-argument `COUNT`, or `AVG`
-of a decimal with precision above 11.
+of a decimal with precision 12 to 27. An `AVG` of a wider decimal is not admitted, because adding
+its values in a different order can overflow the sum.
 Low-cardinality inputs continue to aggregate normally. The SQL metric
 `rows bypassing partial aggregation` shows whether skipping occurred.
 

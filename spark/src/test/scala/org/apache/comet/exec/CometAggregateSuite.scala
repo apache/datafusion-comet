@@ -3380,50 +3380,86 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
           .selectExpr(
             "id - CAST(id % 4 = 1 AS BIGINT) AS k",
             "CASE WHEN id % 5 = 0 THEN NULL " +
-              "ELSE CAST(id * 1000003 % 99999999 - 50000000 AS DECIMAL(20, 2)) END AS d",
-            "CAST('9' || repeat('9', 37) AS DECIMAL(38, 0)) AS big")
+              "ELSE CAST(id * 1000003 % 99999999 - 50000000 AS DECIMAL(20, 2)) END AS d")
           .write
           .parquet(path)
       }
       withParquetTable(path, "skip_partial_avg") {
-        withSQLConf(
-          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
-          SQLConf.SHUFFLE_PARTITIONS.key -> "8",
-          CometConf.COMET_BATCH_SIZE.key -> "128",
-          CometConf.COMET_SHUFFLE_ENABLED.key -> "true",
-          CometConf.COMET_SHUFFLE_MODE.key -> "native",
-          CometConf.COMET_EXEC_AGGREGATE_SKIP_PARTIAL_ENABLED.key -> "true",
-          CometConf.COMET_RESPECT_DATAFUSION_CONFIGS.key -> "true",
-          "spark.comet.datafusion.execution.skip_partial_aggregation_probe_rows_threshold" -> "100",
-          "spark.comet.datafusion.execution.skip_partial_aggregation_probe_ratio_threshold" -> "0.5") {
-          def skipped(query: String): Long = {
-            val (_, plan) = checkSparkAnswerAndOperator(query)
-            stripAQEPlan(plan).collect { case aggregate: CometHashAggregateExec =>
-              aggregate.metrics.get("skipped_aggregation_rows").map(_.value).getOrElse(0L)
-            }.sum
-          }
-
+        withSQLConf(skipPartialAvgConf: _*) {
           for (expression <- Seq(
               "avg(d)",
               "avg(d) FILTER (WHERE d > 0)",
               "avg(d), count(d)",
-              // Two rows of the same key overflow DECIMAL(38, 0) only after the shuffle.
-              "avg(big)")) {
+              // The widest input whose sum still has 10 more digits.
+              "avg(CAST(d AS DECIMAL(27, 2)))")) {
             val query = "SELECT k, " + expression + " FROM skip_partial_avg GROUP BY k"
-            assert(skipped(query) > 0L, s"Expected skipping for $expression")
+            assert(skippedRows(query) > 0L, s"Expected skipping for $expression")
           }
-          // A DOUBLE result is Comet's Float64 AVG, which cannot convert rows to states.
-          assert(
-            skipped("SELECT k, avg(CAST(d AS DOUBLE)) FROM skip_partial_avg GROUP BY k") == 0L)
-
-          withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
-            checkSparkError(
-              sql("SELECT k, avg(big) FROM skip_partial_avg GROUP BY k"),
-              "ARITHMETIC_OVERFLOW")
+          for (expression <- Seq(
+              // The sum is DECIMAL(38, 2), so regrouping can change whether it overflows.
+              "avg(CAST(d AS DECIMAL(28, 2)))",
+              // A DOUBLE result is Comet's Float64 AVG, which cannot convert rows to states.
+              "avg(CAST(d AS DOUBLE))")) {
+            val query = "SELECT k, " + expression + " FROM skip_partial_avg GROUP BY k"
+            assert(skippedRows(query) == 0L, s"Unexpected skipping for $expression")
           }
         }
       }
     }
+  }
+
+  test("skip partial aggregation keeps decimal AVG whose sum can overflow when regrouped") {
+    withTempDir { dir =>
+      val path = new Path(dir.toURI.toString, "input").toUri.toString
+      val max = "CAST(repeat('9', 38) AS DECIMAL(38, 0))"
+      withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+        // Two files, each with 200 distinct keys, so skipping starts in the first batch, and
+        // then M and 1 - M for key -1. Each task sums them to 1, but adding the four rows one
+        // by one overflows at 1 + M.
+        spark
+          .range(0L, 404L, 1L, 2)
+          .selectExpr(
+            "CASE WHEN id % 202 >= 200 THEN -1 ELSE id END AS k",
+            s"CASE id % 202 WHEN 200 THEN $max WHEN 201 THEN 1 - $max " +
+              "ELSE CAST(id AS DECIMAL(38, 0)) END AS v")
+          .write
+          .parquet(path)
+      }
+      withParquetTable(path, "skip_partial_avg_regroup") {
+        for (ansi <- Seq("false", "true")) {
+          withSQLConf(
+            skipPartialAvgConf ++ Seq(
+              SQLConf.ANSI_ENABLED.key -> ansi,
+              // One file per task.
+              SQLConf.FILES_OPEN_COST_IN_BYTES.key -> (1L << 30).toString): _*) {
+            val query = "SELECT k, avg(v) FROM skip_partial_avg_regroup GROUP BY k"
+            assert(skippedRows(query) == 0L, s"Unexpected skipping with ANSI $ansi")
+            assert(
+              sql(query).where("k = -1").collect().toSeq == Seq(
+                Row(-1L, BigDecimal("0.5000").bigDecimal)))
+          }
+        }
+      }
+    }
+  }
+
+  private def skipPartialAvgConf: Seq[(String, String)] = Seq(
+    SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+    SQLConf.SHUFFLE_PARTITIONS.key -> "8",
+    CometConf.COMET_BATCH_SIZE.key -> "128",
+    CometConf.COMET_SHUFFLE_ENABLED.key -> "true",
+    CometConf.COMET_SHUFFLE_MODE.key -> "native",
+    CometConf.COMET_EXEC_AGGREGATE_SKIP_PARTIAL_ENABLED.key -> "true",
+    CometConf.COMET_RESPECT_DATAFUSION_CONFIGS.key -> "true",
+    "spark.comet.datafusion.execution.skip_partial_aggregation_probe_rows_threshold" -> "100",
+    "spark.comet.datafusion.execution.skip_partial_aggregation_probe_ratio_threshold" -> "0.5")
+
+  /** Checks the answer and native operators, and returns the rows the aggregates skipped. */
+  private def skippedRows(query: String): Long = {
+    val (_, plan) = checkSparkAnswerAndOperator(query)
+    stripAQEPlan(plan).collect { case aggregate: CometHashAggregateExec =>
+      aggregate.metrics.get("skipped_aggregation_rows").map(_.value).getOrElse(0L)
+    }.sum
   }
 
   test("first/last") {
