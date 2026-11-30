@@ -28,6 +28,7 @@ import scala.jdk.CollectionConverters._
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Expression, SortOrder}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateMode, Final, Partial, PartialMerge}
+import org.apache.spark.sql.catalyst.expressions.objects.AssertNotNull
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -200,6 +201,16 @@ object CometExecRule {
    */
   private val TYPED_DATASET_PARTIAL_READER: TreeNodeTag[String] =
     TreeNodeTag[String]("comet.typedDatasetPartialReader")
+
+  /**
+   * Tag set on a projection holding `AssertNotNull` that an OFFSET in the same stage skips rows
+   * of. See `tagOffsetSkippedChecks`.
+   */
+  private val OFFSET_SKIPPED_CHECK: TreeNodeTag[Unit] =
+    TreeNodeTag[Unit]("comet.offsetSkippedCheck")
+
+  private[comet] val OffsetSkippedCheckReason: String =
+    "AssertNotNull under an OFFSET stays in Spark, which checks only the rows the OFFSET keeps"
 
   /** Why Comet does not convert rows to Arrow in a plan that reads `InputFileBlockHolder`. */
   private val INPUT_FILE_BLOCK_FALLBACK_REASON: String =
@@ -454,10 +465,15 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
     if (CometConf.COMET_CONVERT_FROM_TYPED_DATASET_ENABLED.get(conf)) {
       tagPartiallyReadTypedDatasetOutputs(plan)
     }
+    tagOffsetSkippedChecks(plan)
 
     def convertNode(op: SparkPlan): SparkPlan = op match {
       case op if MakeDateEvaluation.reason(op).isDefined =>
         withFallbackReason(op, MakeDateEvaluation.reason(op).get)
+
+      case project: ProjectExec
+          if project.getTagValue(CometExecRule.OFFSET_SKIPPED_CHECK).isDefined =>
+        withFallbackReason(project, CometExecRule.OffsetSkippedCheckReason)
 
       // Scan marker produced by an optional, out-of-tree scan contrib (e.g. contrib/delta).
       // Matched by trait (no compile-time dependency on the contrib) and present only when that
@@ -1517,6 +1533,26 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
     allExecs.get(op.getClass).exists(_.enabledConfig.forall(_.get(op.conf)))
 
   /**
+   * Tags each projection holding `AssertNotNull` directly under a global limit with an OFFSET, or
+   * under the local limit right below it, so `transform` leaves it in Spark. With no exchange in
+   * between, Spark computes the projection in the same stage as the OFFSET, only for the rows the
+   * OFFSET keeps, while a native projection would check the skipped rows too. Conversion is
+   * bottom-up, so this runs first.
+   */
+  private def tagOffsetSkippedChecks(plan: SparkPlan): Unit = plan.foreach {
+    case limit: GlobalLimitExec if limit.offset > 0 =>
+      val project = limit.child match {
+        case p: ProjectExec => Some(p)
+        case LocalLimitExec(_, p: ProjectExec) => Some(p)
+        case _ => None
+      }
+      project
+        .filter(_.projectList.exists(_.exists(_.isInstanceOf[AssertNotNull])))
+        .foreach(_.setTagValue(CometExecRule.OFFSET_SKIPPED_CHECK, ()))
+    case _ =>
+  }
+
+  /**
    * Tags each `SerializeFromObjectExec` whose output an operator above it can stop reading early
    * with that operator, so `transform` does not convert it. Spark computes the rows of a typed
    * Dataset operation one at a time, as the operator above reads them, while the conversion fills
@@ -2166,6 +2202,11 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
 
     val aggregateExpressions = agg.aggregateExpressions
     val groupingExpressions = agg.groupingExpressions
+
+    // The aggregate serde leaves these to Spark; see CometBaseAggregate.AssertNotNullInResult.
+    if (agg.resultExpressions.exists(_.exists(_.isInstanceOf[AssertNotNull]))) {
+      return false
+    }
 
     if (groupingExpressions.exists(e =>
         SupportLevel.containsType(e.dataType, classOf[MapType]))) {

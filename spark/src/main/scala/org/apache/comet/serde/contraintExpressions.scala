@@ -20,8 +20,10 @@
 package org.apache.comet.serde
 
 import org.apache.spark.sql.catalyst.expressions.{Attribute, KnownFloatingPointNormalized, KnownNotNull, KnownNullable, TaggingExpression}
+import org.apache.spark.sql.catalyst.expressions.objects.AssertNotNull
 import org.apache.spark.sql.catalyst.optimizer.NormalizeNaNAndZero
 
+import org.apache.comet.CometConf
 import org.apache.comet.serde.QueryPlanSerde.{exprToProtoInternal, serializeDataType}
 
 object CometKnownFloatingPointNormalized
@@ -114,4 +116,43 @@ object CometKnownNotNull extends CometExpressionSerde[KnownNotNull] {
       inputs: Seq[Attribute],
       binding: Boolean): Option[ExprOuterClass.Expr] =
     CometTaggingExpression.convert(expr, inputs, binding)
+}
+
+/**
+ * Spark adds `AssertNotNull` when writing a nullable value into a `NOT NULL` column or struct
+ * field of a V2 table, including UPDATE and MERGE assignments. The native check fails with the
+ * same error as Spark.
+ */
+object CometAssertNotNull extends CometExpressionSerde[AssertNotNull] {
+  private val localLimitsOff =
+    s"Comet runs this check only when ${CometConf.COMET_EXEC_LOCAL_LIMIT_ENABLED.key}=true, " +
+      "so that it reads only the rows a LIMIT reads"
+
+  // Spark puts a write's check directly under a LIMIT, and only a native local limit stops a
+  // native projection from checking rows past it.
+  override def getSupportLevel(expr: AssertNotNull): SupportLevel =
+    if (CometConf.COMET_EXEC_LOCAL_LIMIT_ENABLED.get()) Compatible()
+    else Unsupported(Some(localLimitsOff))
+
+  override def getUnsupportedReasons(): Seq[String] = Seq(localLimitsOff)
+
+  override def getCompatibleNotes(): Seq[String] = Seq(
+    "Checks a whole batch at a time, so when a batch holds more than one bad value the error " +
+      "can differ from Spark's. See \"Errors from AssertNotNull\" in the compatibility guide.")
+
+  override def convert(
+      expr: AssertNotNull,
+      inputs: Seq[Attribute],
+      binding: Boolean): Option[ExprOuterClass.Expr] = {
+    exprToProtoInternal(expr.child, inputs, binding).map { child =>
+      ExprOuterClass.Expr
+        .newBuilder()
+        .setAssertNotNull(
+          ExprOuterClass.AssertNotNull
+            .newBuilder()
+            .setChild(child)
+            .setWalkedTypePath(expr.walkedTypePath.mkString("\n", "\n", "\n")))
+        .build()
+    }
+  }
 }

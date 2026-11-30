@@ -183,6 +183,28 @@ abstract class CometTestBase
   protected def causeChain(error: Throwable): Seq[Throwable] =
     Iterator.iterate(error)(_.getCause).takeWhile(_ != null).toSeq
 
+  /**
+   * Both failures carry the same `AssertNotNull` violation, and Comet's is not a raw native
+   * error. Spark 4.x raises NOT_NULL_ASSERT_VIOLATION and Spark 3.5 a plain
+   * `NullPointerException`.
+   */
+  protected def assertSameNotNullViolation(sparkError: Throwable, cometError: Throwable): Unit = {
+    def violation(error: Throwable, engine: String): Throwable = {
+      val chain = causeChain(error)
+      assert(!chain.exists(_.isInstanceOf[CometNativeException]), s"$engine: $error")
+      chain
+        .find {
+          case e: SparkThrowable => e.getErrorClass == "NOT_NULL_ASSERT_VIOLATION"
+          case e => e.isInstanceOf[NullPointerException]
+        }
+        .getOrElse(fail(s"$engine did not fail with a not-null violation: $error"))
+    }
+    val expected = violation(sparkError, "Spark")
+    val actual = violation(cometError, "Comet")
+    assert(actual.getClass == expected.getClass)
+    assert(actual.getMessage == expected.getMessage)
+  }
+
   protected def internalCheckSparkAnswer(
       df: => DataFrame,
       assertCometNative: Boolean,

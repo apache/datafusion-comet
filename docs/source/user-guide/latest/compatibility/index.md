@@ -175,6 +175,41 @@ input cap includes that prefix. When `GlobalLimit` and the projection share a wh
 stage, Spark can skip evaluating the prefix, while Comet still evaluates it. Comet can therefore
 raise an error that Spark does not. The input cap does not address this existing difference.
 
+## Errors from AssertNotNull
+
+Spark adds `AssertNotNull` when a nullable value is written into a `NOT NULL` column, struct field,
+array element or map value of a DataSource V2 table, such as an Iceberg table. This includes `UPDATE`
+and `MERGE` assignments. When the check finds a NULL, Comet raises the same error as Spark. The
+checks on array elements and map values sit inside a lambda, which runs through the JVM codegen
+dispatcher.
+
+Spark rejects `spark.sql.storeAssignmentPolicy=LEGACY` for DataSource V2 writes, so these writes
+always carry the check, and it raises the error whether or not ANSI mode is on.
+
+Comet checks a whole batch at a time, where Spark checks one row at a time. So a write whose batch
+holds more than one bad value can fail with a different error than Spark's: one that names another
+column, or another kind of error, such as a cast overflow from another row.
+
+An `AssertNotNull` that you build yourself with the DataFrame API can also fail on a row that Spark
+never evaluates it for:
+
+- as an operand of a null-intolerant operator, such as `a + assertnotnull(b)` on a row where `a` is
+  NULL
+- in an `IN` list, such as `a IN (assertnotnull(b))` on a row where `a` is NULL
+- as the argument of an aggregate that has a `FILTER` clause
+- under a `LIMIT` that does not directly consume its projection, in the cases described in
+  [ANSI errors from rows skipped by LIMIT](#ansi-errors-from-rows-skipped-by-limit)
+
+Spark's own write plans do not put the check in any of these places. A write such as
+`INSERT INTO t SELECT * FROM src LIMIT 5` puts it directly under the limit, where Comet checks only
+the rows the limit reads. A write with `GROUP BY` or `DISTINCT` puts it in the aggregate, which
+Comet then leaves to Spark, with or without a `LIMIT`. When Spark plans the check's projection below
+an `OFFSET` with no shuffle in between, as Spark 4.1 and later do for a write with an `OFFSET`, Spark
+checks only the rows the `OFFSET` keeps, so Comet leaves that projection to Spark too. When
+`spark.comet.exec.localLimit.enabled` is false, Comet leaves an `AssertNotNull` outside a lambda to
+Spark, but the checks on array elements and map values still run in Comet through the codegen
+dispatcher, and can fail on a row past a `LIMIT`.
+
 ## ANSI-mode error classes and messages
 
 Under `spark.sql.ansi.enabled=true`, several native error paths raise the error at the correct

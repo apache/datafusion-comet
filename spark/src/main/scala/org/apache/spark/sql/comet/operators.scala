@@ -34,6 +34,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeSeq, AttributeSet, Coalesce, CodegenObjectFactoryMode, Expression, ExpressionSet, Generator, LeafExpression, Literal, NamedExpression, SortOrder, XXH64}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateMode, Average, CollectList, CollectSet, Final, ImperativeAggregate, Mode, Partial, PartialMerge, Percentile, Sum}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
+import org.apache.spark.sql.catalyst.expressions.objects.AssertNotNull
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.physical._
@@ -2129,6 +2130,12 @@ case class CometUnionExec(
   override def hashCode(): Int = Objects.hashCode(output, children)
 }
 
+object CometBaseAggregate {
+  val AssertNotNullInResult: String =
+    "Spark evaluates an AssertNotNull in an aggregate's result expressions only for the groups " +
+      "a LIMIT reads, so the aggregate stays in Spark, with or without a LIMIT"
+}
+
 /**
  * Shared serde for Spark's aggregate operators. HashAggregateExec, ObjectHashAggregateExec and
  * SortAggregateExec all serialize to the same native HashAggregate, so each serde object supplies
@@ -2465,6 +2472,12 @@ trait CometBaseAggregate[T <: BaseAggregateExec] extends CometOperatorSerde[T] {
       aggregate: BaseAggregateExec): Option[Operator] = {
     if (resultExpressions.map(_.toAttribute) == naturalOutput) {
       return Some(builder.setHashAgg(hashAggBuilder).build())
+    }
+    // Spark folds a write's NOT NULL checks into the aggregate below a LIMIT, and evaluates them
+    // only for the groups the limit reads. The native projection would check every group.
+    if (resultExpressions.exists(_.exists(_.isInstanceOf[AssertNotNull]))) {
+      withFallbackReason(aggregate, CometBaseAggregate.AssertNotNullInResult)
+      return None
     }
     val resultExprs = resultExpressions.map(exprToProto(_, naturalOutput))
     if (resultExprs.exists(_.isEmpty)) {
