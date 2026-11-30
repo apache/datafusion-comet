@@ -32,6 +32,16 @@
 //! scalar of ordinary size never hands the operator zero-copy slices of a shared buffer, which
 //! DataFusion's `ExternalSorter` would reserve one by one
 //! (<https://github.com/apache/datafusion/issues/25804>).
+//!
+//! The operators bounded are the projection, the filter, the hash aggregate, a sort with a limit
+//! and the hash and range shuffle writers. A join filter, `ExpandExec`, a window's partition and
+//! order expressions, a generator and a sort without a limit still expand a large scalar over
+//! the whole batch they receive. See <https://github.com/apache/datafusion-comet/issues/7689>.
+//!
+//! To measure a scalar, the planner evaluates each widest column-free string, binary or nested
+//! subtree in these operators' expressions on a one-row batch, once per task. Nearly all of them are
+//! literals. A scalar function that is expensive to evaluate should be treated as per row in
+//! `PhysicalPlanner::expansion`, as a JVM UDF is.
 
 use std::sync::Arc;
 
@@ -135,37 +145,80 @@ impl PhysicalPlanner {
     /// The bytes of the string and binary scalars that evaluating `expr` expands to the batch's
     /// length, including those inside a list, struct or map scalar, added up, so that a scalar
     /// used twice counts twice.
-    ///
-    /// A scalar is any subtree without a column reference or a volatile function, evaluated
-    /// here on a one-row batch: `repeat(<subquery>, 8)` is wider than the subquery result it is
-    /// built from. A subtree that is not a scalar is evaluated per row, so only the scalars
-    /// among its children count. A subtree that fails to evaluate counts nothing, so that its
-    /// error surfaces where Spark's would, at execution. A scalar that a comparison or an `IN`
-    /// list takes as a constant is compared and never expanded; an operand computed per row
-    /// counts the scalars it contains.
     fn expanded_scalar_bytes(&self, expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> usize {
+        match self.expansion(expr, schema) {
+            Expansion::Scalar => self.scalar_bytes(expr, schema),
+            Expansion::PerRow(bytes) => bytes,
+        }
+    }
+
+    /// Classifies `expr` in one pass over its tree.
+    ///
+    /// A scalar is any subtree without a column reference or a volatile function. Only the widest
+    /// scalar subtrees under an expression evaluated per row are evaluated, by `scalar_bytes`:
+    /// `repeat(<subquery>, 8)` is wider than the subquery result it is built from. A scalar that a
+    /// comparison or an `IN` list takes as a constant is compared and never expanded, and an
+    /// operand computed per row counts the scalars it contains.
+    fn expansion(&self, expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> Expansion {
+        // Evaluating a volatile function advances its seeded generator. A JVM UDF is the user's
+        // code, which may have side effects or be slow, and a planner unit test has no JVM to
+        // read a subquery result from.
+        let per_row = expr.is::<Column>()
+            || is_volatile(expr)
+            || expr.is::<JvmScalarUdfExpr>()
+            || (self.exec_context_id == TEST_EXEC_CONTEXT_ID && expr.is::<Subquery>());
         if let Some(in_list) = expr.downcast_ref::<InListExpr>() {
             // The tested value is expanded to the batch's length. A member that IN compares as
-            // a constant is not; one computed per row is, along with the scalars it contains.
-            return self.expanded_scalar_bytes(in_list.expr(), schema)
-                + self.per_row_operand_bytes(in_list.list().iter(), schema);
-        }
-        if let Some(comparison) = expr
-            .downcast_ref::<BinaryExpr>()
-            .filter(|binary| compares_as_datum(binary.op()))
-        {
-            return self.per_row_operand_bytes(
-                [comparison.left(), comparison.right()].into_iter(),
-                schema,
+            // a constant is not.
+            let tested = self.expansion(in_list.expr(), schema);
+            let members: Vec<_> = in_list
+                .list()
+                .iter()
+                .map(|member| self.expansion(member, schema))
+                .collect();
+            if !per_row && tested.is_scalar() && members.iter().all(Expansion::is_scalar) {
+                return Expansion::Scalar;
+            }
+            return Expansion::PerRow(
+                self.bytes(in_list.expr(), tested, schema)
+                    + members.iter().map(Expansion::per_row_bytes).sum::<usize>(),
             );
         }
-        if !self.is_scalar(expr) {
-            return expr
-                .children()
-                .into_iter()
-                .map(|child| self.expanded_scalar_bytes(child, schema))
-                .sum();
+        let children = expr.children();
+        let expansions: Vec<_> = children
+            .iter()
+            .map(|child| self.expansion(child, schema))
+            .collect();
+        if !per_row && expansions.iter().all(Expansion::is_scalar) {
+            return Expansion::Scalar;
         }
+        let compared = expr
+            .downcast_ref::<BinaryExpr>()
+            .is_some_and(|binary| compares_as_datum(binary.op()));
+        if compared {
+            return Expansion::PerRow(expansions.iter().map(Expansion::per_row_bytes).sum());
+        }
+        Expansion::PerRow(
+            children
+                .into_iter()
+                .zip(expansions)
+                .map(|(child, expansion)| self.bytes(child, expansion, schema))
+                .sum(),
+        )
+    }
+
+    /// The bytes `expr` expands to the batch's length, given its `expansion`.
+    fn bytes(&self, expr: &Arc<dyn PhysicalExpr>, expansion: Expansion, schema: &Schema) -> usize {
+        match expansion {
+            Expansion::Scalar => self.scalar_bytes(expr, schema),
+            Expansion::PerRow(bytes) => bytes,
+        }
+    }
+
+    /// The string and binary bytes of the scalar `expr`, evaluated here on a one-row batch. A
+    /// scalar that fails to evaluate counts nothing, so that its error surfaces where Spark's
+    /// would, at execution.
+    fn scalar_bytes(&self, expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> usize {
         if !expr
             .data_type(schema)
             .is_ok_and(|data_type| holds_offset_bytes(&data_type))
@@ -190,18 +243,27 @@ impl PhysicalPlanner {
         };
         offset_bytes(&value)
     }
+}
 
-    /// The bytes of the scalars inside the `operands` computed per row. An operand that is a
-    /// scalar is compared as it is.
-    fn per_row_operand_bytes<'a>(
-        &self,
-        operands: impl Iterator<Item = &'a Arc<dyn PhysicalExpr>>,
-        schema: &Schema,
-    ) -> usize {
-        operands
-            .filter(|operand| !self.is_scalar(operand))
-            .map(|operand| self.expanded_scalar_bytes(operand, schema))
-            .sum()
+/// Whether an expression yields one value for a batch, computed at plan time, or a value per
+/// row, with the bytes of the scalars that evaluating it expands to the batch's length.
+#[derive(Clone, Copy)]
+enum Expansion {
+    Scalar,
+    PerRow(usize),
+}
+
+impl Expansion {
+    fn is_scalar(&self) -> bool {
+        matches!(self, Expansion::Scalar)
+    }
+
+    /// The bytes an operand compared as a constant when it is a scalar expands.
+    fn per_row_bytes(&self) -> usize {
+        match self {
+            Expansion::Scalar => 0,
+            Expansion::PerRow(bytes) => *bytes,
+        }
     }
 }
 
@@ -257,21 +319,6 @@ fn compares_as_datum(op: &Operator) -> bool {
             | Operator::NotLikeMatch
             | Operator::NotILikeMatch
     )
-}
-
-impl PhysicalPlanner {
-    /// Whether `expr` yields one value for a batch that can be computed at plan time. A column
-    /// reference and a volatile function yield a value per row, and evaluating a volatile
-    /// function advances its seeded generator. A JVM UDF is the user's code, which may have
-    /// side effects or be slow, and a planner unit test has no JVM to read a subquery result
-    /// from.
-    fn is_scalar(&self, expr: &Arc<dyn PhysicalExpr>) -> bool {
-        let per_row = expr.is::<Column>()
-            || is_volatile(expr)
-            || expr.is::<JvmScalarUdfExpr>()
-            || (self.exec_context_id == TEST_EXEC_CONTEXT_ID && expr.is::<Subquery>());
-        !per_row && expr.children().iter().all(|child| self.is_scalar(child))
-    }
 }
 
 fn is_volatile(expr: &Arc<dyn PhysicalExpr>) -> bool {
