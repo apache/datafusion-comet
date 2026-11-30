@@ -342,7 +342,8 @@ The partitioner writes each partition's rows out of the buffered batches in chun
 (`MIN_AVG_RUN_ROWS`), as when every row of a batch hashes to one partition, it slices the runs out
 and concatenates them, and it hands a chunk that is a single run to the IPC writer as a slice of
 the buffered batch. It gathers any other chunk a row at a time with `interleave_record_batch`, as it
-does every chunk when the schema has a view type.
+does every chunk when the schema has a view type or a dictionary anywhere, since the IPC writer
+would write a slice of either with data its rows do not use.
 
 ### Range Partitioning
 
@@ -459,10 +460,11 @@ covers an entire `batch_size` buffered batch is passed through without copying.
 
 One schema-level restriction is applied in `create_repartitioner`. The IPC writer truncates a
 slice's buffers for every type except `Utf8View` and `BinaryView`, where it serializes every shared
-data buffer in full. Positional placement always hands the writer slices, so a schema containing a
-view type anywhere falls back to `HashAll`, with the same `maxHashColumns`. The other strategies
-also slice chunks that sit in long contiguous runs (see [Hash Partitioning](#hash-partitioning)),
-and on a schema with a view type they gather those rows instead.
+data buffer in full, and dictionaries, where it writes the whole values array. Positional placement
+always hands the writer slices, so a schema containing a view type anywhere falls back to
+`HashAll`, with the same `maxHashColumns`. The other strategies also slice chunks that sit in long
+contiguous runs (see [Hash Partitioning](#hash-partitioning)), and on a schema with a view type or a
+dictionary they gather those rows instead.
 
 #### Retry safety under `RowGroups`
 

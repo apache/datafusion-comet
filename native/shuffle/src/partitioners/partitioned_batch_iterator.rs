@@ -19,7 +19,7 @@ use crate::shuffle_writer::contains_view_type;
 use arrow::array::{cast::AsArray, Array, ArrayRef, BooleanArray, RecordBatch};
 use arrow::buffer::{BooleanBuffer, NullBuffer};
 use arrow::compute::{concat_batches, interleave, interleave_record_batch};
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, Schema};
 use arrow::error::ArrowError;
 #[cfg(test)]
 use datafusion::common::utils::proxy::VecAllocExt;
@@ -99,9 +99,8 @@ pub(super) struct PartitionedBatchesProducer {
     batch_size: usize,
     // Every partition borrows the same immutable schema. Check it once per flush.
     has_boolean_columns: bool,
-    /// Slicing a view array keeps every data buffer it shares, so rows of a schema with a view
-    /// type are always gathered (see `contains_view_type`).
-    has_view_types: bool,
+    /// Whether rows are gathered even when they sit in long runs (see `always_gathered`).
+    always_gather: bool,
 }
 
 impl PartitionedBatchesProducer {
@@ -110,23 +109,22 @@ impl PartitionedBatchesProducer {
         indices: PartitionIndices,
         batch_size: usize,
     ) -> Self {
-        let schema_has = |matches: fn(&DataType) -> bool| {
-            buffered_batches.first().is_some_and(|batch| {
-                batch
-                    .schema_ref()
-                    .fields()
-                    .iter()
-                    .any(|field| matches(field.data_type()))
-            })
-        };
-        let has_boolean_columns = schema_has(|data_type| data_type == &DataType::Boolean);
-        let has_view_types = schema_has(contains_view_type);
+        let has_boolean_columns = buffered_batches.first().is_some_and(|batch| {
+            batch
+                .schema_ref()
+                .fields()
+                .iter()
+                .any(|field| field.data_type() == &DataType::Boolean)
+        });
+        let always_gather = buffered_batches
+            .first()
+            .is_some_and(|batch| always_gathered(batch.schema_ref()));
         Self {
             partition_indices: indices,
             buffered_batches,
             batch_size,
             has_boolean_columns,
-            has_view_types,
+            always_gather,
         }
     }
 
@@ -160,7 +158,7 @@ impl PartitionedBatchesProducer {
                 self.batch_size,
                 interleave_time,
                 self.has_boolean_columns,
-                self.has_view_types,
+                self.always_gather,
             )),
             PartitionIndices::Runs(runs) => PartitionedBatchIterator::Runs(RunIterator::new(
                 &runs[partition_id],
@@ -195,10 +193,11 @@ impl Iterator for PartitionedBatchIterator<'_> {
 /// Produces a partition's output by gathering individually named rows.
 ///
 /// Rows that already sit together, such as a batch whose rows all hash to one partition, are
-/// sliced out instead of copied a row at a time. See [`has_long_runs`].
+/// sliced out instead of copied a row at a time. See [`has_long_runs`], and `always_gathered` for
+/// the schemas whose rows are gathered whatever their runs.
 pub(crate) struct RowIterator<'a> {
     has_boolean_columns: bool,
-    has_view_types: bool,
+    always_gather: bool,
     record_batches: &'a [&'a RecordBatch],
     batch_size: usize,
     indices: &'a [(u32, u32)],
@@ -220,13 +219,13 @@ impl<'a> RowIterator<'a> {
         batch_size: usize,
         interleave_time: &'a Time,
         has_boolean_columns: bool,
-        has_view_types: bool,
+        always_gather: bool,
     ) -> Self {
         if indices.is_empty() {
             // Avoid unnecessary allocations when the partition is empty
             return Self {
                 has_boolean_columns,
-                has_view_types,
+                always_gather,
                 record_batches: &[],
                 batch_size,
                 indices: &[],
@@ -238,7 +237,7 @@ impl<'a> RowIterator<'a> {
         }
         Self {
             has_boolean_columns,
-            has_view_types,
+            always_gather,
             record_batches,
             batch_size,
             indices,
@@ -261,7 +260,7 @@ impl Iterator for RowIterator<'_> {
         let indices_end = std::cmp::min(self.pos + self.batch_size, self.indices.len());
         let chunk = &self.indices[self.pos..indices_end];
         let mut timer = self.interleave_time.timer();
-        let result = if !self.has_view_types && has_long_runs(chunk) {
+        let result = if !self.always_gather && has_long_runs(chunk) {
             self.slice_scratch.clear();
             self.slice_scratch.extend(contiguous_runs(chunk).map(|run| {
                 let (batch, start) = run[0];
@@ -332,12 +331,28 @@ fn has_long_runs(chunk: &[(u32, u32)]) -> bool {
     broken < max_runs && contiguous_runs(chunk).take(max_runs + 1).count() <= max_runs
 }
 
+/// Whether [`RowIterator`] gathers the rows of `schema` even when they sit in long runs. The IPC
+/// writer truncates a sliced array's buffers for every type but two: it writes every data buffer
+/// a view array shares (see `contains_view_type`) and the whole values array of a dictionary. A
+/// slice of either, at any depth, can carry far more than its rows into the shuffle block.
+fn always_gathered(schema: &Schema) -> bool {
+    schema
+        .fields()
+        .iter()
+        .any(|field| contains_view_type(field.data_type()))
+        || schema
+            .flattened_fields()
+            .iter()
+            .any(|field| matches!(field.data_type(), DataType::Dictionary(_, _)))
+}
+
 /// One output batch from the slices making up a chunk.
 ///
 /// `concat_batches` over a single slice returns the slice rather than compacting it (arrow's
 /// `concat` short-circuits at one input), so skip the call and let the slice through: the IPC
-/// writer truncates a sliced array's buffers per type, and the one family it does not, the view
-/// types, cannot reach here (see `contains_view_type`).
+/// writer truncates a sliced array's buffers per type. Of the two families it does not, view
+/// types never reach here (see `contains_view_type`), and dictionaries only under positional
+/// placement, since [`RowIterator`] gathers them (see `always_gathered`).
 fn concat_slices(slices: &mut Vec<RecordBatch>) -> Result<RecordBatch, ArrowError> {
     if slices.len() == 1 {
         Ok(slices.pop().expect("one slice"))
@@ -493,8 +508,11 @@ impl Iterator for RunIterator<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::{Decimal128Array, Int32Array, Int64Array, StringArray, StringViewArray};
-    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::array::{
+        ArrayData, Decimal128Array, DictionaryArray, Int32Array, Int64Array, StringArray,
+        StringViewArray, StructArray,
+    };
+    use arrow::datatypes::{DataType, Field, Int32Type, Schema};
     use std::sync::Arc;
 
     fn batches() -> Vec<RecordBatch> {
@@ -902,36 +920,53 @@ mod tests {
         );
     }
 
-    /// A sliced view array keeps every data buffer it shares, so view columns are gathered even
-    /// when their rows are contiguous.
+    /// A sliced view array keeps every data buffer it shares, and a sliced dictionary its whole
+    /// values array, so view and dictionary columns, nested or not, are gathered even when their
+    /// rows are contiguous.
     #[test]
-    fn view_columns_are_gathered_even_when_contiguous() {
-        let values = StringViewArray::from_iter_values(
+    fn view_and_dictionary_columns_are_gathered_even_when_contiguous() {
+        // The first buffer a column owns, looking through a struct to its child.
+        fn first_buffer(data: &ArrayData) -> usize {
+            match data.buffers().first() {
+                Some(buffer) => buffer.data_ptr().as_ptr() as usize,
+                None => first_buffer(&data.child_data()[0]),
+            }
+        }
+        let views: ArrayRef = Arc::new(StringViewArray::from_iter_values(
             (0..300).map(|r| format!("a view value longer than twelve bytes {r}")),
+        ));
+        let dictionary: ArrayRef = Arc::new(
+            (0..300)
+                .map(|r| ["a", "b", "c"][r % 3])
+                .collect::<DictionaryArray<Int32Type>>(),
         );
-        let batch = RecordBatch::try_from_iter([("s", Arc::new(values) as ArrayRef)]).unwrap();
-        let views = batch.column(0).to_data().buffers()[0].clone();
-        // Long enough to take the slice path if the schema allowed it.
-        let producer = PartitionedBatchesProducer::new(
-            vec![batch.clone()],
-            PartitionIndices::Rows(vec![(0..300).map(|r| (0, r)).collect()]),
-            300,
-        );
-        let refs = producer.batch_refs();
-        let time = Time::default();
-        let produced: Vec<RecordBatch> = producer
-            .produce(&refs, 0, &time)
-            .collect::<datafusion::common::Result<_>>()
-            .unwrap();
+        let nested: ArrayRef = Arc::new(StructArray::from(vec![(
+            Arc::new(Field::new("d", dictionary.data_type().clone(), false)),
+            Arc::clone(&dictionary),
+        )]));
+        for column in [views, dictionary, nested] {
+            let batch = RecordBatch::try_from_iter([("c", Arc::clone(&column))]).unwrap();
+            // Long enough to take the slice path if the schema allowed it.
+            let producer = PartitionedBatchesProducer::new(
+                vec![batch.clone()],
+                PartitionIndices::Rows(vec![(0..300).map(|r| (0, r)).collect()]),
+                300,
+            );
+            let refs = producer.batch_refs();
+            let time = Time::default();
+            let produced: Vec<RecordBatch> = producer
+                .produce(&refs, 0, &time)
+                .collect::<datafusion::common::Result<_>>()
+                .unwrap();
 
-        assert_eq!(produced, vec![batch]);
-        assert_ne!(
-            produced[0].column(0).to_data().buffers()[0]
-                .data_ptr()
-                .as_ptr() as usize,
-            views.data_ptr().as_ptr() as usize,
-            "expected the views to be gathered, not sliced"
-        );
+            assert_eq!(produced, vec![batch], "{}", column.data_type());
+            assert_ne!(
+                first_buffer(&produced[0].column(0).to_data()),
+                first_buffer(&column.to_data()),
+                "expected {} to be gathered, not sliced",
+                column.data_type()
+            );
+        }
     }
 
     /// The probe-per-stretch lower bound in `has_long_runs` never changes the exact count's
