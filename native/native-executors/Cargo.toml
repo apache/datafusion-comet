@@ -19,9 +19,9 @@
 # DataFusion Ballista. See https://github.com/apache/datafusion-comet/issues/7288.
 #
 # This is its own workspace, with its own lockfile, so that the main Comet build never depends
-# on Ballista. It builds Comet's native crates by path together with a pinned commit of Ballista's
-# main branch, which has the enhancements Comet Native Executors need (apache/datafusion-ballista#2682,
-# #2721, #2722, #2723 and #2743) but no release yet, on the same DataFusion major version.
+# on Ballista. It builds Comet's native crates by path together with the Ballista release on the
+# same DataFusion major version. Comet Native Executors need Ballista 56.0.0 or later, the first
+# release with apache/datafusion-ballista#2682, #2721, #2722, #2723 and #2743.
 [workspace]
 
 [package]

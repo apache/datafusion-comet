@@ -148,16 +148,15 @@ binaries and runs queries through the scheduler's Flight service, as a driver wo
 
 ## Keeping it building
 
-This workspace builds Comet's native crates by path against a commit of Ballista's main branch,
-pinned by `rev` in `Cargo.toml`. That commit has the enhancements Comet Native Executors need,
-which haven't been released yet
+This workspace builds Comet's native crates by path against the Ballista release on the same
+DataFusion major version. It needs Ballista 56.0.0 or later, the first release with the
+enhancements Comet Native Executors need
 ([#2682](https://github.com/apache/datafusion-ballista/pull/2682),
 [#2721](https://github.com/apache/datafusion-ballista/pull/2721),
 [#2722](https://github.com/apache/datafusion-ballista/pull/2722),
 [#2723](https://github.com/apache/datafusion-ballista/pull/2723) and
-[#2743](https://github.com/apache/datafusion-ballista/pull/2743)), on the same DataFusion major
-version. To pick up newer Ballista changes, move the `rev` to a newer commit. CI builds and tests the workspace in the
-`linux-test-native-executors` job. When Comet moves to a DataFusion major that Ballista hasn't
-caught up with, the upgrade can turn that job off until it does. Dependabot updates this
-workspace's lockfile, which is separate from `native/Cargo.lock`, so the two can resolve a crate to
-different versions between updates.
+[#2743](https://github.com/apache/datafusion-ballista/pull/2743)). CI builds and tests the
+workspace in the `linux-test-native-executors` job. When Comet moves to a DataFusion major that
+Ballista hasn't released yet, the upgrade can turn that job off until Ballista catches up.
+Dependabot updates this workspace's lockfile, which is separate from `native/Cargo.lock`, so the
+two can resolve a crate to different versions between updates.
