@@ -21,6 +21,7 @@ use std::{
 };
 
 use super::spark_memory::SparkMemory;
+use super::spill_replay::CLUSTERED_FINAL_AGGREGATE;
 use super::task_shared::RunningTasks;
 use datafusion::common::resources_err;
 use datafusion::execution::memory_pool::MemoryConsumer;
@@ -94,8 +95,8 @@ struct ConsumerUsage {
 }
 
 impl ConsumerUsage {
-    /// Whether the consumer holds more than its low-water mark. DataFusion 56's aggregates reserve
-    /// their initial table when the plan starts, before any batch flows (apache/datafusion#25900),
+    /// Whether the consumer holds more than its low-water mark. The aggregates reserve their
+    /// initial table when the plan starts, before any batch flows (apache/datafusion#25900),
     /// so a first reservation does not show that an operator has started work. A consumer that has
     /// emptied, such as an aggregate that emitted early, is active again once it holds memory, and
     /// one that only gives memory back, such as a sort emitting what it buffered, is not.
@@ -215,10 +216,6 @@ impl Display for CometFairMemoryPool {
     }
 }
 
-/// The prefix of the name DataFusion gives the consumer of a `ClusteredFinalAggregateStream`, the
-/// final aggregate over input sorted on some or all of its keys.
-const CLUSTERED_FINAL_AGGREGATE: &str = "ClusteredFinalAggregateStream[";
-
 /// Whether a request from `consumer` is held to its fair limit and the task's share.
 ///
 /// That is the case for every consumer that can spill, with one exception. DataFusion
@@ -232,7 +229,9 @@ const CLUSTERED_FINAL_AGGREGATE: &str = "ClusteredFinalAggregateStream[";
 /// pure `PartialMerge` that the planner runs as `Final` over input sorted on some of its keys
 /// (#6880). That one is not a `CometSortAggregateExec` and its input is only partially sorted, but
 /// it is checked only against the pool as well. The planner does not switch a `PartialMerge` over
-/// fully sorted input, where the final aggregate would have no spill path.
+/// fully sorted input, where the final aggregate would have no spill path. It stays `Single` and
+/// runs as a `ClusteredSingleAggregateStream`, which has no spill path there either but registers
+/// as unable to spill, so it needs no exemption.
 ///
 /// Only the check differs. The aggregate still counts as a consumer that can spill everywhere
 /// else, so it is one of `num_spill` once it is active, and its bytes are not `unspillable`.
@@ -247,15 +246,15 @@ fn limited_to_its_share(consumer: &MemoryConsumer) -> bool {
     consumer.can_spill() && !consumer.name().starts_with(CLUSTERED_FINAL_AGGREGATE)
 }
 
-/// The name prefix of the consumer that DataFusion 55.2's `ExternalSorter` registers for what it
-/// buffers. Its merge registers a separate consumer, `ExternalSorterMerge[`, that cannot spill.
+/// The name prefix of the consumer that `ExternalSorter` registers for what it buffers. Its merge
+/// registers a separate consumer, `ExternalSorterMerge[`, that cannot spill.
 const EXTERNAL_SORTER: &str = "ExternalSorter[";
 
 /// Whether `consumer` is a sort's. `ExternalSorter` fails when its first request is refused,
 /// since it has nothing to spill yet, so a sort that has registered but not reserved takes a share
 /// from every consumer that can spill except another sort. The others can keep what they hold
-/// until they have emitted it: DataFusion 55.2's hash aggregates keep their output reserved until
-/// they have emitted all of it, and emit slices of it, whose buffers a sort above is charged for in
+/// until they have emitted it: the hash aggregates keep their output reserved until they have
+/// emitted all of it, and emit slices of it, whose buffers a sort above is charged for in
 /// full. A sort gives memory back before it emits (see [`limited_to_its_share`]) and emits compact
 /// batches, so it needs to leave a sort above it no room.
 fn is_sort(consumer: &MemoryConsumer) -> bool {
@@ -623,6 +622,119 @@ mod tests {
         sort.try_grow(30).unwrap();
     }
 
+    /// Records each consumer that registers and whether it can spill.
+    #[derive(Debug, Default)]
+    struct RegistrationsPool {
+        inner: datafusion::execution::memory_pool::UnboundedMemoryPool,
+        registered: parking_lot::Mutex<Vec<(String, bool)>>,
+    }
+
+    impl std::fmt::Display for RegistrationsPool {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "RegistrationsPool")
+        }
+    }
+
+    impl MemoryPool for RegistrationsPool {
+        fn name(&self) -> &str {
+            "RegistrationsPool"
+        }
+
+        fn register(&self, consumer: &MemoryConsumer) {
+            self.registered
+                .lock()
+                .push((consumer.name().to_string(), consumer.can_spill()));
+        }
+
+        fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+            self.inner.grow(reservation, additional)
+        }
+
+        fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+            self.inner.shrink(reservation, shrink)
+        }
+
+        fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> DFResult<()> {
+            self.inner.try_grow(reservation, additional)
+        }
+
+        fn reserved(&self) -> usize {
+            self.inner.reserved()
+        }
+    }
+
+    /// A `Single` aggregate over input sorted on every grouping key has no spill path either, as
+    /// when the planner keeps a `PartialMerge` over fully sorted input as `Single`. Unlike
+    /// `ClusteredFinalAggregateStream`, it registers as unable to spill, so the pool checks it only
+    /// against the pool without an exemption. Over input sorted on some of its keys it can spill
+    /// and is held to its share.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_single_aggregate_over_fully_sorted_input_is_limited_as_a_consumer_that_cannot_spill()
+    {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("b", DataType::Int64, false),
+            Field::new("c", DataType::Int64, false),
+        ]));
+        let input: Arc<dyn ExecutionPlan> = MemorySourceConfig::try_new_exec(
+            &[batches(&schema, |keys| {
+                vec![
+                    int64s(keys.iter().map(|key| key / 4)),
+                    int64s(keys.iter().map(|key| key % 4)),
+                ]
+            })],
+            Arc::clone(&schema),
+            None,
+        )
+        .unwrap();
+        let count = AggregateExprBuilder::new(count_udaf(), vec![col("c", &schema).unwrap()])
+            .schema(Arc::clone(&schema))
+            .alias("count(c)")
+            .build()
+            .unwrap();
+
+        for (keys, clustering, can_spill) in [
+            (&["b"][..], GroupClusteringMode::Full, false),
+            (&["b", "c"][..], GroupClusteringMode::Partial(vec![0]), true),
+        ] {
+            let group_by = PhysicalGroupBy::new_single(
+                keys.iter()
+                    .map(|key| (col(key, &schema).unwrap(), key.to_string()))
+                    .collect(),
+            );
+            let aggregate = AggregateExec::try_new(
+                AggregateMode::Single,
+                group_by,
+                vec![Arc::new(count.clone())],
+                vec![None],
+                sort_on("b", Arc::clone(&input)) as _,
+                Arc::clone(&schema),
+            )
+            .unwrap();
+            assert_eq!(aggregate.group_clustering_mode(), &clustering);
+
+            let pool = Arc::new(RegistrationsPool::default());
+            collect_with(
+                Arc::new(aggregate),
+                Arc::clone(&pool) as _,
+                SessionConfig::new(),
+            )
+            .await;
+            let registered = pool.registered.lock().clone();
+            let aggregate = registered
+                .iter()
+                .find(|(name, _)| name.starts_with("ClusteredSingleAggregateStream["))
+                .unwrap_or_else(|| panic!("{keys:?}: {registered:?}"));
+            assert_eq!(aggregate.1, can_spill, "{keys:?}");
+            assert_eq!(
+                limited_to_its_share(
+                    &MemoryConsumer::new(&aggregate.0).with_can_spill(aggregate.1)
+                ),
+                can_spill,
+                "{keys:?}"
+            );
+        }
+    }
+
     #[test]
     fn grow_past_the_fair_limit_is_recorded_and_refuses_the_next_try_grow() {
         let fake = FakeSpark::with(100);
@@ -690,9 +802,9 @@ mod tests {
         assert_eq!(fake.held(), 90);
     }
 
-    /// DataFusion 56's aggregates reserve their initial table when the plan starts, before any
-    /// batch flows (apache/datafusion#25900), so a consumer takes a share only while it holds more
-    /// than the least it has held since its first reservation.
+    /// The aggregates reserve their initial table when the plan starts, before any batch flows
+    /// (apache/datafusion#25900), so a consumer takes a share only while it holds more than the
+    /// least it has held since its first reservation.
     #[test]
     fn a_consumer_takes_a_share_while_it_holds_more_than_its_low_water_mark() {
         let fake = FakeSpark::with(usize::MAX);
@@ -896,10 +1008,9 @@ mod tests {
     /// In a `CometSortAggregateExec` over a native sort, the final aggregate's input is sorted on
     /// every grouping key, so DataFusion runs it as a `ClusteredFinalAggregateStream` with no spill
     /// path, and a refused request fails the query. While the sort reads its input, the aggregate
-    /// holds only the table that DataFusion 56 reserves when the plan starts
-    /// (apache/datafusion#25900), so the sort can fill the rest of the task's share. It must give
-    /// part of it back before
-    /// the aggregate's first request, which it does whether it emits from one sorted batch or
+    /// holds only the table it reserves when the plan starts (apache/datafusion#25900), so the
+    /// sort can fill the rest of the task's share. It must give part of it back before the
+    /// aggregate's first request, which it does whether it emits from one sorted batch or
     /// merges sorted runs, with or without its merge reservation, and with 256 or 1024 groups in
     /// each batch.
     #[tokio::test(flavor = "multi_thread")]
@@ -1043,13 +1154,12 @@ mod tests {
         [distinct, partial, Arc::new(final_agg.unwrap())]
     }
 
-    /// The aggregates above the first one in `distinct_count` hold only the tables that
-    /// DataFusion 56 reserves when the plan starts (apache/datafusion#25900) while it reads its
-    /// input, so it can fill the rest of the task's share, and it holds all of its output until it has emitted
-    /// it. With wide values that leaves the `Partial` aggregate too little room, so it emits early,
-    /// and the `Final` aggregate starts while the first one still holds nearly all of the share.
-    /// DataFusion 55.2's `FinalHashAggregateStream` then spills and completes rather than failing
-    /// the query.
+    /// The aggregates above the first one in `distinct_count` hold only the tables they reserve
+    /// when the plan starts (apache/datafusion#25900) while it reads its input, so it can fill the
+    /// rest of the task's share, and it holds all of its output until it has emitted it. With wide
+    /// values that leaves the `Partial` aggregate too little room, so it emits early, and the
+    /// `Final` aggregate starts while the first one still holds nearly all of the share.
+    /// `FinalHashAggregateStream` then spills and completes rather than failing the query.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_final_aggregate_that_starts_while_the_one_below_fills_the_share_spills() {
         let schema = Arc::new(Schema::new(vec![
@@ -1109,8 +1219,7 @@ mod tests {
     }
 
     /// A sort above a hash aggregate, as for a window or a sort-merge join over an aggregate.
-    /// DataFusion 55.2's hash aggregates keep their output reserved until they have emitted all of
-    /// it, and `ExternalSorter` fails when its first request is refused, since it has nothing to
+    /// The hash aggregates keep their output reserved until they have emitted all of it, and `ExternalSorter` fails when its first request is refused, since it has nothing to
     /// spill yet.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_sort_above_a_hash_aggregate_gets_room_for_its_first_batch() {
