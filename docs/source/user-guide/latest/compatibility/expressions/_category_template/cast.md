@@ -123,12 +123,14 @@ Supported input formats match Spark exactly:
 
 ## Date to Timestamp
 
-Comet's native implementation of `CAST(date AS TIMESTAMP)` matches Spark for dates within chrono's
-range. For dates outside it, the cast can fail in Rust even when Spark returns a value
-([#7471](https://github.com/apache/datafusion-comet/issues/7471)). The cast interprets each date as midnight in the session timezone and converts to a UTC epoch value. DST
-transitions are handled correctly, including spring-forward gaps (where midnight may not exist)
-and fall-back ambiguity (where Comet picks the earlier/DST occurrence, matching Spark's
-`LocalDate.atStartOfDay(zoneId)` behavior).
+Comet's native implementation of `CAST(date AS TIMESTAMP)` interprets each date as midnight in the
+session timezone and converts it to a UTC epoch value. DST transitions are handled correctly,
+including spring-forward gaps (where midnight may not exist) and fall-back ambiguity (where Comet
+picks the earlier/DST occurrence, matching Spark's `LocalDate.atStartOfDay(zoneId)` behavior). The
+UTC offset can differ from Spark's when the timezone databases disagree, including for dates beyond
+chrono-tz's last DST transition (see "Date and Time Functions" on the
+[datetime page](datetime.md)). Outside chrono's date range, the cast can fail in Rust even when
+Spark returns a value ([#7471](https://github.com/apache/datafusion-comet/issues/7471)).
 
 ## Date to TimestampNTZ
 
@@ -197,9 +199,9 @@ the same result regardless of the session timezone.
 
 Comet's native implementation of `CAST(date AS STRING)` matches Spark for dates within chrono's
 range. For dates outside it, the cast can fail in Rust even when Spark returns a value
-([#7471](https://github.com/apache/datafusion-comet/issues/7471)). Years below
-1000 are zero-padded to four digits (e.g. year 999 renders as `0999-01-01`). Years above 9999 are
-rendered without truncation. The cast is timezone-independent.
+([#7471](https://github.com/apache/datafusion-comet/issues/7471)). Years below 1000 are
+zero-padded to four digits (e.g. year 999 renders as `0999-01-01`). Years above 9999 are rendered
+without truncation. The cast is timezone-independent.
 
 ## Decimal with Negative Scale to String
 
