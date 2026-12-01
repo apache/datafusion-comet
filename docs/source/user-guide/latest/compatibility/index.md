@@ -37,8 +37,8 @@ This guide documents areas where Comet's behavior is known to differ from Spark.
 
 Some expressions offer an opt-in native implementation that can differ from Spark for certain
 inputs. For the cases that require an opt-in, Comet uses Spark's codegen dispatcher by default or
-leaves the operator to Spark. Comet can select the native implementation automatically for cases it
-knows to be compatible. Some of those cases still differ from Spark; see the sections below, such as
+leaves the operator to Spark. Comet selects the native implementation automatically for some
+inputs. Results can still differ from Spark for those inputs; see the sections below, such as
 [Strings with non-UTF-8 bytes](#strings-with-non-utf-8-bytes), and the per-category expression
 pages. To use the native implementation for cases that require the opt-in, set the relevant
 `spark.comet.expression.<Name>.allowIncompatible=true` config (a few use a dedicated config, noted
@@ -58,20 +58,20 @@ fallback reasons include `spark.comet.exec.scalaUDF.codegen.enabled=false`.
 Some Spark expressions have two implementations in Comet:
 
 - A **codegen-dispatch** implementation that runs Spark's own generated code for the
-  expression inside the Comet pipeline (via the Arrow-direct codegen dispatcher). This
-  produces byte-exact Spark results at the cost of one JNI round-trip per batch. It is gated
+  expression inside the Comet pipeline (via the Arrow-direct codegen dispatcher), at the cost of
+  one JNI round-trip per batch. Results are subject to Arrow's representation limits, as for
+  `make_interval`. It is gated
   globally by `spark.comet.exec.scalaUDF.codegen.enabled` (enabled by default); when the
   dispatcher is disabled, cases that need it fall back to Spark.
 - A **native** (Rust / DataFusion) implementation that avoids the JNI round-trip but has
   known semantic differences from Spark for some inputs or patterns.
 
-Because the codegen-dispatch path matches Spark exactly, Comet uses it by **default** for
-applicable cases where Comet does not select its native implementation automatically. Comet
-selects the native implementation automatically for cases it knows to be compatible, such as a
-supported literal `rlike` pattern. For the other cases, the native implementation is **opt-in per
-expression**: set the config
-named for the expression, usually `spark.comet.expression.<ExprClassName>.allowIncompatible=true`,
-which declares that you accept its differences from Spark. There is no global opt-in. If the
+Comet uses codegen dispatch by **default** for applicable cases where it does not select its
+native implementation automatically. For example, Comet uses its native implementation
+automatically for a supported literal `rlike` pattern. For the other cases, the native
+implementation is **opt-in per expression**: set the config named for the expression, usually
+`spark.comet.expression.<ExprClassName>.allowIncompatible=true`, which declares that you accept
+its differences from Spark. There is no global opt-in. If the
 native implementation cannot handle a specific input, the serde may route it through the codegen
 dispatcher or leave the operator in Spark, rather than running something incompatible.
 

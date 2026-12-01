@@ -21,7 +21,7 @@ under the License.
 
 Cast operations in Comet fall into three levels of support:
 
-- **C (Compatible)**: Comet enables this cast without an opt-in. See the per-cast notes below for known differences
+- **C (Compatible)**: Comet runs its Rust cast without an opt-in. See the per-cast notes below for known differences
   from Spark.
 - **I (Incompatible)**: Comet's Rust cast may produce different results from Apache Spark for some inputs. By
   default, Comet instead runs Spark's own code-generated cast inside the Comet pipeline, so the results match Spark.
@@ -224,8 +224,8 @@ integer types to a negative-scale `DecimalType`. Comet reports these as unsuppor
 routes them through the JVM codegen dispatcher (Spark's own generated code) inside the Comet
 pipeline, so the results match Spark exactly.
 
-The Rust kernels align scale by computing `10^|scale|` in fixed-point arithmetic, which
-overflows when the scale is negative. See
+These Rust kernels convert the scale to an unsigned exponent when computing a power of ten, so
+they cannot handle negative scales. See
 [#5013](https://github.com/apache/datafusion-comet/issues/5013).
 
 All other cast directions to and from negative-scale decimals run in Rust: `FloatType` and
@@ -272,9 +272,8 @@ casts that Spark accepts under `TRY_CAST`, such as narrowing `BIGINT` to `INT`. 
 
 Casting a `DecimalType` with a negative scale, which Spark only creates when
 `spark.sql.legacy.allowNegativeScaleOfDecimal=true`, to `ByteType`, `ShortType`, `IntegerType`
-or `LongType` is not supported in Rust in any eval mode. The Rust kernels divide by
-`10^scale`, which overflows for a negative scale, so Comet runs Spark's own code-generated cast
-instead.
+or `LongType` is not supported in Rust in any eval mode, because the Rust kernels cannot handle
+a negative scale, so Comet runs Spark's own code-generated cast instead.
 
 ## Legacy Mode
 
