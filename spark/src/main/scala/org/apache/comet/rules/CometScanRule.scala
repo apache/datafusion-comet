@@ -1186,16 +1186,13 @@ case class CometScanRule(session: SparkSession)
                 .toSet
               // iceberg-rust turns each equality-delete row into a filter on the key column and
               // compares it with a file that still stores a narrower type incorrectly, so a key
-              // that may have been promoted drops rows Spark keeps (apache/iceberg-rust#3122). A
-              // dropped key exists only in the history, so every schema is checked.
-              lazy val promotedKeyColumns = (Seq(metadata.tableSchema, metadata.scanSchema) ++
-                historicSchemas)
-                .flatMap(
-                  IcebergReflection.promotedColumns(
-                    metadata.table,
-                    _,
-                    filesMayBeNarrower = metadata.nameMapping.isDefined))
-                .toSet
+              // that may have been promoted drops rows Spark keeps (apache/iceberg-rust#3122).
+              // Keyed by field id, since a dropped key exists only in the history and a later
+              // column may reuse its name.
+              lazy val promotedKeyIds = IcebergReflection.promotedFieldIds(
+                metadata.table,
+                Seq(metadata.tableSchema, metadata.scanSchema),
+                filesMayBeNarrower = metadata.nameMapping.isDefined)
               val contentFileClass =
                 IcebergReflection.loadClass(IcebergReflection.ClassNames.CONTENT_FILE)
               val deleteFileClass =
@@ -1248,7 +1245,7 @@ case class CometScanRule(session: SparkSession)
                           s"Equality delete on nested field '$fieldName' (id $fid) is not yet " +
                             "supported by iceberg-rust, which resolves equality field ids " +
                             "among top-level columns only."
-                      case Some((fieldName, _)) if promotedKeyColumns.contains(fieldName) =>
+                      case Some((fieldName, _)) if promotedKeyIds.contains(fid) =>
                         hasUnsupportedDeletes = true
                         fallbackReasons +=
                           s"Equality delete on column '$fieldName', whose data files may store " +

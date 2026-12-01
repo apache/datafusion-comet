@@ -1255,32 +1255,53 @@ object IcebergReflection extends Logging {
       table: Any,
       schema: Any,
       filesMayBeNarrower: Boolean = false): Set[String] = {
+    val ids = promotedFieldIds(table, Seq(schema), filesMayBeNarrower)
+    topLevelColumns(schema).filter(c => ids.contains(fieldIdOf(c))).map(fieldName).toSet
+  }
+
+  /**
+   * The field ids [[promotedColumns]] reports, for the top-level columns of `schemas` together
+   * with the table's history, computed in one pass over each schema. A field id belongs to one
+   * column for the life of the table, so a dropped column and a later one of the same name are
+   * different ids, and only the id whose type changed or may be narrower is returned.
+   */
+  def promotedFieldIds(
+      table: Any,
+      schemas: Seq[Any],
+      filesMayBeNarrower: Boolean = false): Set[Int] = {
     import scala.jdk.CollectionConverters._
-    val findField = getMethod(schema.getClass, "findField", classOf[Int])
-    def typeOf(field: Any): String = fieldTypeOf(field).toString
     val schemasById = getMethod(table.getClass, "schemas")
       .invoke(table)
       .asInstanceOf[java.util.Map[_, _]]
       .asScala
-    val history = schemasById.values.toSeq
-    val ids = schemasById.keys.map(_.asInstanceOf[Integer].intValue).toSet
-    val historyComplete = ids.nonEmpty && ids.min == 0 && ids.max == ids.size - 1
+    val schemaIds = schemasById.keys.map(_.asInstanceOf[Integer].intValue).toSet
+    val historyComplete =
+      schemaIds.nonEmpty && schemaIds.min == 0 && schemaIds.max == schemaIds.size - 1
     val assumeNarrower = filesMayBeNarrower || !historyComplete
     val promotableTypes = Set("long", "double", "timestamp", "timestamp_ns") ++
       (if (filesMayBeNarrower) Some("int") else None)
+    def promotable(tpe: String): Boolean =
+      tpe.startsWith("decimal(") || promotableTypes.contains(tpe)
+
+    val typesById = scala.collection.mutable.Map.empty[Int, Set[String]]
+    (schemasById.values.toSeq ++ schemas).foreach { schema =>
+      topLevelColumns(schema).foreach { column =>
+        val id = fieldIdOf(column)
+        typesById(id) = typesById.getOrElse(id, Set.empty[String]) + fieldTypeOf(column).toString
+      }
+    }
+    typesById.collect {
+      case (id, types) if types.size > 1 || (assumeNarrower && types.exists(promotable)) => id
+    }.toSet
+  }
+
+  private def topLevelColumns(schema: Any): Seq[Any] = {
+    import scala.jdk.CollectionConverters._
     getMethod(schema.getClass, "columns")
       .invoke(schema)
       .asInstanceOf[java.util.List[_]]
       .asScala
-      .filter { column =>
-        val id = fieldIdOf(column).asInstanceOf[AnyRef]
-        val current = typeOf(column)
-        val promotable = current.startsWith("decimal(") || promotableTypes.contains(current)
-        (promotable && assumeNarrower) ||
-        history.exists(older => Option(findField.invoke(older, id)).exists(typeOf(_) != current))
-      }
-      .map(fieldName)
-      .toSet
+      .toSeq
   }
 
   /**

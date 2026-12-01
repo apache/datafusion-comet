@@ -5150,6 +5150,46 @@ class CometIcebergNativeSuite
     }
   }
 
+  // The promoted INT -> BIGINT column is dropped and a STRING column named `id` takes its place.
+  // They have different field ids, so a delete keyed on the new one is applied natively.
+  test("equality delete keyed on a column that reuses the name of a promoted one is native") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+
+    withTempIcebergDir { warehouseDir =>
+      withSQLConf(
+        "spark.sql.catalog.test_cat" -> "org.apache.iceberg.spark.SparkCatalog",
+        "spark.sql.catalog.test_cat.type" -> "hadoop",
+        "spark.sql.catalog.test_cat.warehouse" -> warehouseDir.getAbsolutePath,
+        CometConf.COMET_ENABLED.key -> "true",
+        CometConf.COMET_EXEC_ENABLED.key -> "true",
+        CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "true") {
+        val table = "test_cat.db.reused_name_eq_delete_key"
+        spark.sql(
+          s"CREATE TABLE $table (id INT, v STRING) USING iceberg " +
+            "TBLPROPERTIES ('format-version' = '2')")
+        try {
+          withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+            spark.sql(s"INSERT INTO $table VALUES (1, 'a'), (2, 'b')")
+            spark.sql(s"ALTER TABLE $table ALTER COLUMN id TYPE BIGINT")
+            spark.sql(s"ALTER TABLE $table DROP COLUMN id")
+            spark.sql(s"ALTER TABLE $table ADD COLUMN id STRING")
+            spark.sql(s"INSERT INTO $table VALUES ('c', 'x'), ('d', 'y')")
+          }
+          commitEqualityDelete(
+            "test_cat",
+            "db",
+            "reused_name_eq_delete_key",
+            "id",
+            "x",
+            warehouseDir)
+          checkIcebergNativeScan(s"SELECT * FROM $table ORDER BY v")
+        } finally {
+          spark.sql(s"DROP TABLE IF EXISTS $table")
+        }
+      }
+    }
+  }
+
   test("literal residuals on promoted columns keep rows from older files") {
     assume(icebergAvailable, "Iceberg not available in classpath")
 

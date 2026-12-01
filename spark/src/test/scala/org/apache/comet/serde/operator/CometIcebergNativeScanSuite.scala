@@ -275,6 +275,16 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
     IcebergReflection.promotedColumns(new SchemaHistory(0 -> current), current) shouldBe empty
   }
 
+  test("a dropped column and a later one of the same name are told apart by field id") {
+    val original = new Schema(Types.NestedField.optional(1, "id", Types.IntegerType.get()))
+    val promoted = new Schema(Types.NestedField.optional(1, "id", Types.LongType.get()))
+    val dropped = new Schema(Types.NestedField.optional(2, "other", Types.StringType.get()))
+    val reused = new Schema(Types.NestedField.optional(3, "id", Types.StringType.get()))
+    val table = new SchemaHistory(0 -> original, 1 -> promoted, 2 -> dropped, 3 -> reused)
+    IcebergReflection.promotedFieldIds(table, Seq(reused)) shouldBe Set(1)
+    IcebergReflection.promotedColumns(table, reused) shouldBe empty
+  }
+
   test("an incomplete schema history treats every promotable column as promoted") {
     // Without schema 0, as after expiring snapshots with cleanExpiredMetadata, a long, double,
     // decimal or timestamp column may still hold files written as a narrower type. A date can be
