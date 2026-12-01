@@ -32,6 +32,7 @@ import org.apache.arrow.vector.ipc.ArrowStreamReader
 import org.apache.arrow.vector.ipc.message.ArrowRecordBatch
 import org.apache.arrow.vector.types.pojo.Schema
 import org.apache.spark.{SparkEnv, TaskContext}
+import org.apache.spark.internal.Logging
 import org.apache.spark.io.CompressionCodec
 import org.apache.spark.sql.comet.util.Utils
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -60,14 +61,14 @@ private[comet] final class CometBroadcastValue(val chunks: Array[ChunkedByteBuff
 
   // A lazy val rather than a field initializer, because deserializing this class, with Java
   // serialization or with Kryo, does not run its constructor.
-  @transient private lazy val shared = new SharedDecode(chunks, SharedDecode.decode)
+  @transient private lazy val shared = new SharedDecode(SharedDecode.decode)
 
   /** See [[SharedDecode.batches]]. */
   def batches(
       context: TaskContext,
       source: String,
       retention: SharedDecode.Retention): Iterator[ColumnarBatch] =
-    shared.batches(context, source, retention)
+    shared.batches(chunks, context, source, retention)
 
   /** See [[SharedDecode.holders]]. */
   def holders: Int = shared.holders
@@ -95,21 +96,20 @@ private[comet] final class CometBroadcastValue(val chunks: Array[ChunkedByteBuff
  * than the cap is freed at once, and keeping a decode frees the decodes that have been kept
  * longest, until the kept decodes fit the cap again. A value that Spark does not hold in its
  * memory store, as when the broadcast does not fit there, is never closed, so only the cap bounds
- * its kept decode. A native join keeps a build side of one batch, which is what coalescing makes
- * of a broadcast, for as long as its task runs, so for such a broadcast the decode holds no
- * memory that running tasks would not hold anyway, apart from while it is kept. A native join
- * copies a build side of several batches, so the decode keeps one copy of such a broadcast that
- * the tasks would have freed once they built their tables.
+ * its kept decode. Each read passes in the compressed streams, rather than this object holding
+ * them, because the cap keeps a kept decode reachable after Spark drops its value. A native join
+ * keeps a build side of one batch, which is what coalescing makes of a broadcast, for as long as
+ * its task runs, so for such a broadcast the decode holds no memory that running tasks would not
+ * hold anyway, apart from while it is kept. A native join copies a build side of several batches,
+ * so the decode keeps one copy of such a broadcast that the tasks would have freed once they
+ * built their tables.
  *
- * @param chunks
- *   the compressed Arrow IPC streams of the broadcast value
  * @param decode
  *   decodes the streams; `None` makes each task decode them for itself
  * @param idleDecodes
  *   the kept decodes that count against the cap, shared with the other broadcasts
  */
 private[comet] final class SharedDecode(
-    chunks: Array[ChunkedByteBuffer],
     decode: (Array[ChunkedByteBuffer], String) => Option[SharedDecode.Decoded],
     idleDecodes: SharedDecode.IdleDecodes = SharedDecode.idleDecodes) {
   import SharedDecode.{Decoded, Idle, KillCheckIntervalMs, Retention}
@@ -122,17 +122,18 @@ private[comet] final class SharedDecode(
   private var closed = false
 
   /**
-   * The batches of the broadcast value for the task of `context`. As with
-   * [[Utils.decodeBatches]], each batch is valid until the next call to `hasNext` or `next`, or
-   * until the task completes. A task must read them on its own thread, because that is where its
-   * completion listener runs and gives back the buffers. If the task is the last to hold the
-   * decode, the decode is kept as `retention` says after the task completes.
+   * The batches of the broadcast value, whose compressed streams are `chunks`, for the task of
+   * `context`. As with [[Utils.decodeBatches]], each batch is valid until the next call to
+   * `hasNext` or `next`, or until the task completes. A task must read them on its own thread,
+   * because that is where its completion listener runs and gives back the buffers. If the task is
+   * the last to hold the decode, the decode is kept as `retention` says after the task completes.
    */
   def batches(
+      chunks: Array[ChunkedByteBuffer],
       context: TaskContext,
       source: String,
       retention: Retention): Iterator[ColumnarBatch] =
-    new SharedBatchIterator(context, source, retention)
+    new SharedBatchIterator(chunks, context, source, retention)
 
   /** The number of holds on the decode, one for each read by a running task. */
   def holders: Int = synchronized(if (current == null) 0 else current.holders)
@@ -187,8 +188,9 @@ private[comet] final class SharedDecode(
     if (free) {
       entry.close()
     }
-    // Outside this object's lock, because each takes the lock of the decode that it frees.
-    evicted.foreach(_.free())
+    // Outside this object's lock, because each takes the lock of the decode that it frees. Each
+    // is another broadcast's, so a failure to free one is logged rather than failing this task.
+    evicted.foreach(SharedDecode.freeEvicted)
   }
 
   /**
@@ -224,7 +226,7 @@ private[comet] final class SharedDecode(
     @volatile private var decoded: Option[Decoded] = None
 
     /** Decodes the broadcast for every task that holds the entry. Runs in the first of them. */
-    def load(source: String): Option[Decoded] = {
+    def load(chunks: Array[ChunkedByteBuffer], source: String): Option[Decoded] = {
       try {
         decoded = decode(chunks, source)
         decoded
@@ -259,6 +261,7 @@ private[comet] final class SharedDecode(
    * task's own decode when it does not.
    */
   private final class SharedBatchIterator(
+      chunks: Array[ChunkedByteBuffer],
       context: TaskContext,
       source: String,
       retention: Retention)
@@ -298,7 +301,7 @@ private[comet] final class SharedDecode(
         finally release(entry, retention)
       }
       try {
-        batches = (if (loading) entry.load(source) else entry.await(context)) match {
+        batches = (if (loading) entry.load(chunks, source) else entry.await(context)) match {
           case Some(decoded) =>
             Iterator.tabulate(decoded.numBatches) { i =>
               current = decoded.view(i)
@@ -322,10 +325,21 @@ private[comet] final class SharedDecode(
   }
 }
 
-private[comet] object SharedDecode {
+private[comet] object SharedDecode extends Logging {
 
   /** How often a task waiting for another task's decode checks whether it has been killed. */
   private val KillCheckIntervalMs = 100L
+
+  /**
+   * Frees a decode that the cap evicted, logging rather than throwing what freeing it throws, as
+   * Spark's memory store does when it closes a value.
+   */
+  private def freeEvicted(decode: Idle): Unit =
+    try decode.free()
+    catch {
+      case NonFatal(e) =>
+        logWarning("Failed to free a shared broadcast decode that the cap evicted", e)
+    }
 
   /**
    * How a decode is kept once no task holds it: until its broadcast value is closed, while the

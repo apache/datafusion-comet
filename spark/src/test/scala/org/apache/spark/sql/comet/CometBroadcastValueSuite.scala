@@ -19,6 +19,7 @@
 
 package org.apache.spark.sql.comet
 
+import java.lang.ref.WeakReference
 import java.nio.charset.StandardCharsets
 import java.util.Properties
 import java.util.concurrent.{CountDownLatch, TimeUnit}
@@ -55,15 +56,15 @@ class CometBroadcastValueSuite extends CometTestBase {
 
   test("tasks that read a broadcast at the same time decode it once") {
     val value = broadcastValue(rows(1000))
-    val (shared, decodes) = countingDecode(value)
+    val (shared, decodes) = countingDecode()
     val before = CometArrowAllocator.getAllocatedMemory
     val tasks = (1 to 4).map(i => newTask(i.toLong))
 
-    assert(readAll(shared.batches(tasks.head, "test", NoRetention)) == rows(1000))
+    assert(readAll(shared.batches(value, tasks.head, "test", NoRetention)) == rows(1000))
     val sharedCopy = CometArrowAllocator.getAllocatedMemory - before
     assert(sharedCopy > 0)
     tasks.tail.init.foreach { task =>
-      assert(readAll(shared.batches(task, "test", NoRetention)) == rows(1000))
+      assert(readAll(shared.batches(value, task, "test", NoRetention)) == rows(1000))
     }
     assert(decodes.get == 1)
     assert(shared.holders == 3)
@@ -73,7 +74,9 @@ class CometBroadcastValueSuite extends CometTestBase {
 
     // A consumer that leaves its batches open, as the JVM columnar-to-row path does, has them
     // closed when it moves on and when its task completes.
-    assert(readAll(shared.batches(tasks.last, "test", NoRetention), close = false) == rows(1000))
+    assert(
+      readAll(shared.batches(value, tasks.last, "test", NoRetention), close = false) == rows(
+        1000))
     assert(decodes.get == 1)
 
     // The last task to complete frees the decode, and a task that comes later decodes again.
@@ -85,26 +88,23 @@ class CometBroadcastValueSuite extends CometTestBase {
     assert(CometArrowAllocator.getAllocatedMemory == before)
 
     val later = newTask(5)
-    assert(readAll(shared.batches(later, "test", NoRetention)) == rows(1000))
+    assert(readAll(shared.batches(value, later, "test", NoRetention)) == rows(1000))
     assert(decodes.get == 2)
     later.markTaskCompleted(None)
     assert(CometArrowAllocator.getAllocatedMemory == before)
   }
 
   test("a decode outlives its last holder until its broadcast value is closed") {
+    val value = broadcastValue(rows(1000))
     val decodes = new AtomicInteger
-    val shared =
-      new SharedDecode(
-        broadcastValue(rows(1000)),
-        counting(decodes),
-        new SharedDecode.IdleDecodes)
+    val shared = new SharedDecode(counting(decodes), new SharedDecode.IdleDecodes)
     val retention = Retention(Long.MaxValue)
     val before = CometArrowAllocator.getAllocatedMemory
 
     // A task that comes after the last holder completes reads the kept decode.
     Seq(1L, 2L).foreach { id =>
       val task = newTask(id)
-      assert(readAll(shared.batches(task, "test", retention)) == rows(1000))
+      assert(readAll(shared.batches(value, task, "test", retention)) == rows(1000))
       task.markTaskCompleted(None)
       assert(shared.holders == 0)
       assert(CometArrowAllocator.getAllocatedMemory > before)
@@ -113,7 +113,7 @@ class CometBroadcastValueSuite extends CometTestBase {
 
     // Closing the value while a task holds the decode frees it once that task completes.
     val holder = newTask(3)
-    assert(readAll(shared.batches(holder, "test", retention)) == rows(1000))
+    assert(readAll(shared.batches(value, holder, "test", retention)) == rows(1000))
     shared.close()
     assert(CometArrowAllocator.getAllocatedMemory > before)
     holder.markTaskCompleted(None)
@@ -121,31 +121,31 @@ class CometBroadcastValueSuite extends CometTestBase {
 
     // A task that reads the closed value decodes it again, and frees its decode on completion.
     val later = newTask(4)
-    assert(readAll(shared.batches(later, "test", retention)) == rows(1000))
+    assert(readAll(shared.batches(value, later, "test", retention)) == rows(1000))
     assert(decodes.get == 2)
     later.markTaskCompleted(None)
     assert(CometArrowAllocator.getAllocatedMemory == before)
   }
 
   test("kept decodes over the cap are freed, the longest kept first") {
-    val decoded = SharedDecode.decode(broadcastValue(rows(1000)), "test").get
+    val small = broadcastValue(rows(1000))
+    val decoded = SharedDecode.decode(small, "test").get
     val size = decoded.bytes
     decoded.close()
     // Room for one decode of 1000 rows, but not for two.
     val retention = Retention(size + size / 2)
     val idle = new SharedDecode.IdleDecodes
     val decodes = new AtomicInteger
-    def sharedDecode(rowCount: Int) =
-      new SharedDecode(broadcastValue(rows(rowCount)), counting(decodes), idle)
-    val a = sharedDecode(1000)
-    val b = sharedDecode(1000)
-    val large = sharedDecode(4000)
+    val a = new SharedDecode(counting(decodes), idle)
+    val b = new SharedDecode(counting(decodes), idle)
+    val large = new SharedDecode(counting(decodes), idle)
+    val largeValue = broadcastValue(rows(4000))
     val before = CometArrowAllocator.getAllocatedMemory
     var taskId = 0L
-    def readAndComplete(shared: SharedDecode): Unit = {
+    def readAndComplete(shared: SharedDecode, value: Array[ChunkedByteBuffer] = small): Unit = {
       taskId += 1
       val task = newTask(taskId)
-      assert(readAll(shared.batches(task, "test", retention)).nonEmpty)
+      assert(readAll(shared.batches(value, task, "test", retention)).nonEmpty)
       task.markTaskCompleted(None)
     }
 
@@ -163,14 +163,14 @@ class CometBroadcastValueSuite extends CometTestBase {
     assert(CometArrowAllocator.getAllocatedMemory - before == size)
 
     // A decode larger than the cap is freed as soon as its task completes.
-    readAndComplete(large)
+    readAndComplete(large, largeValue)
     assert(decodes.get == 4)
     assert(idle.bytes == size)
     assert(CometArrowAllocator.getAllocatedMemory - before == size)
 
     // A task that takes a kept decode takes it out of the cap until it completes.
     val task = newTask(taskId + 1)
-    assert(readAll(a.batches(task, "test", retention)) == rows(1000))
+    assert(readAll(a.batches(small, task, "test", retention)) == rows(1000))
     assert(decodes.get == 4)
     assert(idle.bytes == 0)
     task.markTaskCompleted(None)
@@ -180,6 +180,49 @@ class CometBroadcastValueSuite extends CometTestBase {
     Seq(a, b, large).foreach(_.close())
     assert(idle.bytes == 0)
     assert(Seq(a, b, large).forall(_.holders == 0))
+    assert(CometArrowAllocator.getAllocatedMemory == before)
+  }
+
+  test("a kept decode that fails to free does not fail the task whose decode evicts it") {
+    val value = broadcastValue(rows(1000))
+    val decoded = SharedDecode.decode(value, "test").get
+    val size = decoded.bytes
+    decoded.close()
+    // Three decodes of other broadcasts, kept before this one, of which the first and the last
+    // fail to free, so that one fails first whichever order the evictions are freed in.
+    val idle = new SharedDecode.IdleDecodes
+    val freed = new AtomicInteger
+    def fail(): Unit = throw new IllegalStateException("free failed")
+    Seq[() => Unit](() => fail(), () => freed.incrementAndGet(), () => fail()).foreach { free =>
+      idle.add(SharedDecode.Idle(new Object, size, free), Long.MaxValue)
+    }
+    val shared = new SharedDecode(SharedDecode.decode, idle)
+    val before = CometArrowAllocator.getAllocatedMemory
+    val task = newTask(1)
+    assert(readAll(shared.batches(value, task, "test", Retention(size))) == rows(1000))
+    // Keeping this decode evicts the three others. The task still completes, and the one that can
+    // be freed is.
+    task.markTaskCompleted(None)
+    assert(freed.get == 1)
+    assert(idle.bytes == size)
+    shared.close()
+    assert(idle.bytes == 0)
+    assert(CometArrowAllocator.getAllocatedMemory == before)
+  }
+
+  test("a kept decode does not keep the compressed streams of its value alive") {
+    val idle = new SharedDecode.IdleDecodes
+    val shared = new SharedDecode(SharedDecode.decode, idle)
+    val before = CometArrowAllocator.getAllocatedMemory
+    val streams = readKeepingTheDecode(shared)
+    assert(idle.bytes > 0)
+    // As when Spark keeps a broadcast only on disk: it drops the value, which it never closes,
+    // and only the cap keeps the decode.
+    eventually(timeout(Timeout), interval(100.millis)) {
+      System.gc()
+      assert(streams.get == null, "the kept decode keeps the compressed streams alive")
+    }
+    shared.close()
     assert(CometArrowAllocator.getAllocatedMemory == before)
   }
 
@@ -203,7 +246,7 @@ class CometBroadcastValueSuite extends CometTestBase {
     val waiter = newTask(2)
 
     val loaded = gated.startLoad(loader)
-    val waited = inThread(readAll(gated.shared.batches(waiter, "test", NoRetention)))
+    val waited = inThread(readAll(gated.batches(waiter)))
     gated.awaitHolders(2)
     Thread.sleep(200)
     assert(!waited.isCompleted)
@@ -226,7 +269,7 @@ class CometBroadcastValueSuite extends CometTestBase {
     val waiter = newTask(2)
 
     val loaded = gated.startLoad(loader)
-    val waited = inThread(gated.shared.batches(waiter, "test", NoRetention).hasNext)
+    val waited = inThread(gated.batches(waiter).hasNext)
     gated.awaitHolders(2)
     waiter.markInterrupted("killed by the test")
     val killed = intercept[TaskKilledException](Await.result(waited, Timeout))
@@ -247,7 +290,7 @@ class CometBroadcastValueSuite extends CometTestBase {
     val waiter = newTask(2)
 
     val loaded = gated.startLoad(loader)
-    val waited = inThread(readAll(gated.shared.batches(waiter, "test", NoRetention)))
+    val waited = inThread(readAll(gated.batches(waiter)))
     gated.awaitHolders(2)
     gated.finish.countDown()
     val failure = intercept[IllegalStateException](Await.result(loaded, Timeout))
@@ -257,7 +300,7 @@ class CometBroadcastValueSuite extends CometTestBase {
 
     // The failed entry is no longer handed out, so the next task decodes the broadcast again.
     val later = newTask(3)
-    assert(readAll(gated.shared.batches(later, "test", NoRetention)) == rows(1000))
+    assert(readAll(gated.batches(later)) == rows(1000))
     assert(gated.decodes.get == 2)
 
     loader.markTaskCompleted(Some(failure))
@@ -274,10 +317,10 @@ class CometBroadcastValueSuite extends CometTestBase {
     assert(SharedDecode.decode(value, "test").isEmpty)
     assert(CometArrowAllocator.getAllocatedMemory == before)
 
-    val (shared, decodes) = countingDecode(value)
+    val (shared, decodes) = countingDecode()
     val tasks = (1 to 2).map(i => newTask(i.toLong))
     tasks.foreach { task =>
-      val strings = shared.batches(task, "test", NoRetention).flatMap { batch =>
+      val strings = shared.batches(value, task, "test", NoRetention).flatMap { batch =>
         (0 until batch.numRows()).map { i =>
           if (batch.column(0).isNullAt(i)) null else batch.column(0).getUTF8String(i).toString
         }
@@ -294,12 +337,12 @@ class CometBroadcastValueSuite extends CometTestBase {
     val batches = Seq(rows(10), rows(300).drop(10), Seq.empty, rows(1000).drop(300))
     // Without coalescing, as for the streams that coalescing leaves as it found them.
     val value = batches.flatMap(serialize).toArray
-    val (shared, decodes) = countingDecode(value)
+    val (shared, decodes) = countingDecode()
     val before = CometArrowAllocator.getAllocatedMemory
     val tasks = (1 to 2).map(i => newTask(i.toLong))
     // The second task leaves each batch open, so moving on to the next one has to close it.
     tasks.zip(Seq(true, false)).foreach { case (task, close) =>
-      assert(readAll(shared.batches(task, "test", NoRetention), close) == rows(1000))
+      assert(readAll(shared.batches(value, task, "test", NoRetention), close) == rows(1000))
     }
     assert(decodes.get == 1)
     tasks.foreach(_.markTaskCompleted(None))
@@ -516,9 +559,22 @@ class CometBroadcastValueSuite extends CometTestBase {
       }
     }.toList
 
-  private def countingDecode(chunks: Array[ChunkedByteBuffer]): (SharedDecode, AtomicInteger) = {
+  /**
+   * Reads streams of its own through `shared`, which keeps the decode, and returns a weak
+   * reference to the streams. Nothing on the caller's frame then holds them.
+   */
+  private def readKeepingTheDecode(
+      shared: SharedDecode): WeakReference[Array[ChunkedByteBuffer]] = {
+    val value = broadcastValue(rows(1000))
+    val task = newTask(1)
+    assert(readAll(shared.batches(value, task, "test", Retention(Long.MaxValue))) == rows(1000))
+    task.markTaskCompleted(None)
+    new WeakReference(value)
+  }
+
+  private def countingDecode(): (SharedDecode, AtomicInteger) = {
     val decodes = new AtomicInteger
-    (new SharedDecode(chunks, counting(decodes)), decodes)
+    (new SharedDecode(counting(decodes)), decodes)
   }
 
   /** [[SharedDecode.decode]], counting its calls in `decodes`. */
@@ -562,24 +618,26 @@ class CometBroadcastValueSuite extends CometTestBase {
     private val decoding = new CountDownLatch(1)
     val finish = new CountDownLatch(1)
     val decodes = new AtomicInteger
-    val shared = new SharedDecode(
-      chunks,
-      (chunks, source) => {
-        if (decodes.incrementAndGet() == 1) {
-          decoding.countDown()
-          finish.await()
-          if (failFirst) {
-            throw new IllegalStateException("decode failed")
-          }
+    val shared = new SharedDecode((chunks, source) => {
+      if (decodes.incrementAndGet() == 1) {
+        decoding.countDown()
+        finish.await()
+        if (failFirst) {
+          throw new IllegalStateException("decode failed")
         }
-        SharedDecode.decode(chunks, source)
-      })
+      }
+      SharedDecode.decode(chunks, source)
+    })
+
+    /** `task`'s read of the broadcast. */
+    def batches(task: TaskContextImpl): Iterator[ColumnarBatch] =
+      shared.batches(chunks, task, "test", NoRetention)
 
     /**
      * Starts `task`'s read of the broadcast on a thread of its own and waits until it decodes.
      */
     def startLoad(task: TaskContextImpl): Future[Seq[(Any, Any)]] = {
-      val loaded = inThread(readAll(shared.batches(task, "test", NoRetention)))
+      val loaded = inThread(readAll(batches(task)))
       assert(decoding.await(Timeout.toSeconds, TimeUnit.SECONDS))
       loaded
     }
