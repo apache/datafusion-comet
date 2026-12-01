@@ -396,7 +396,7 @@ mod tests {
             let keys = ListArray::from_iter_primitive::<Float32Type, _, _>(
                 [Some([Some(1.0), Some(second_key)]); 2],
             );
-            SparkFloatMap::default().build(&[Arc::new(keys), values.clone()], true, true)
+            SparkFloatMap::default().build(&[Arc::new(keys), Arc::clone(&values)], true, true)
         };
         assert!(build(2.0)
             .unwrap_err()
@@ -427,6 +427,10 @@ mod tests {
             sliced_rows(Arc::new(keys), [1, 2, 4, 2]),
             sliced_rows(Arc::new(values), [0, 2, 4, 2]),
         ];
+        let err = SparkFloatMap::default()
+            .build(&args, true, false)
+            .unwrap_err();
+        assert!(err.to_string().contains("DUPLICATED_MAP_KEY"));
         for normalize in [true, false] {
             let result = SparkFloatMap::default()
                 .build(&args, normalize, true)

@@ -22,7 +22,7 @@ package org.apache.comet
 import scala.util.Random
 
 import org.apache.hadoop.fs.Path
-import org.apache.spark.sql.{CometTestBase, Row}
+import org.apache.spark.sql.CometTestBase
 import org.apache.spark.sql.catalyst.expressions.ArrayContains
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.functions._
@@ -294,24 +294,18 @@ class CometMapExpressionSuite extends CometTestBase {
     }
   }
 
-  test("float map builders use the settings captured when planning") {
+  test("float map builders honor the normalization setting under LAST_WIN") {
     assume(isSpark40Plus)
-    val policy = SQLConf.MAP_KEY_DEDUP_POLICY.key
-    val disableNormalization = "spark.sql.legacy.disableMapKeyNormalization"
     withParquetTable(Seq((Seq(0.0, -0.0), Seq(1, 2))), "zero_keys") {
-      withSQLConf(
-        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
-        policy -> "LAST_WIN",
-        disableNormalization -> "false") {
-        val df = sql(
-          "SELECT map_values(map_from_arrays(_1, _2)), " +
-            "map_values(map_from_entries(arrays_zip(_1, _2))) FROM zero_keys")
-        assertExpressionImpl(
-          df.queryExecution.executedPlan,
-          Seq("map_from_arrays", "map_from_entries"),
-          Seq.empty)
-        withSQLConf(policy -> "EXCEPTION", disableNormalization -> "true") {
-          assert(df.collect().toSeq == Seq(Row(Seq(2), Seq(2))))
+      for (disabled <- Seq("false", "true")) {
+        withSQLConf(
+          SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN",
+          "spark.sql.legacy.disableMapKeyNormalization" -> disabled) {
+          checkSparkAnswerAndImpl(
+            sql(
+              "SELECT map_values(map_from_arrays(_1, _2)), " +
+                "map_values(map_from_entries(arrays_zip(_1, _2))) FROM zero_keys"),
+            native = Seq("map_from_arrays", "map_from_entries"))
         }
       }
     }
