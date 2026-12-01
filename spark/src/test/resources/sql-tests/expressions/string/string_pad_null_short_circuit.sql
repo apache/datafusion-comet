@@ -15,17 +15,25 @@
 -- specific language governing permissions and limitations
 -- under the License.
 
+-- lpad and rpad are null-intolerant TernaryExpressions in Spark, which return NULL for a NULL
+-- string without evaluating the length. Comet evaluates the length only where the string is not
+-- NULL, so an ANSI cast of a malformed length cannot raise on a row that Spark skips.
+-- https://github.com/apache/datafusion-comet/issues/7583
+
 -- Config: spark.sql.ansi.enabled=true
 -- Config: spark.sql.subexpressionElimination.enabled=true
 
 statement
 CREATE TABLE pad_null_short_circuit(s STRING, n STRING) USING parquet
 
--- Keep both rows in one Parquet file to exercise a partial batch mask.
+-- `n` is malformed only where `s` is NULL. COALESCE(1) writes a single file, so the NULL strings
+-- share a batch with the others.
 statement
 INSERT INTO pad_null_short_circuit SELECT /*+ COALESCE(1) */ * FROM VALUES
   (CAST(NULL AS STRING), 'bad'),
-  ('x', '3')
+  ('x', '3'),
+  ('y', CAST(NULL AS STRING)),
+  (CAST(NULL AS STRING), 'worse')
   AS v(s, n)
 
 query expect_native(lpad)
@@ -34,19 +42,37 @@ SELECT lpad(s, CAST(n AS INT), '_') FROM pad_null_short_circuit
 query expect_native(rpad)
 SELECT rpad(s, CAST(n AS INT), '_') FROM pad_null_short_circuit
 
-statement
-CREATE TABLE pad_invalid_length(s STRING, n STRING) USING parquet
+-- The two-argument form from the issue
+query expect_native(lpad)
+SELECT lpad(s, CAST(n AS INT)) FROM pad_null_short_circuit
 
-statement
-INSERT INTO pad_invalid_length VALUES ('x', 'bad')
+query expect_native(rpad)
+SELECT rpad(s, CAST(n AS INT)) FROM pad_null_short_circuit
+
+-- `n || 'x'` is malformed on a row whose `s` is not NULL, where Spark evaluates it and raises
+query expect_error_class(CAST_INVALID_INPUT)
+SELECT lpad(s, CAST(n || 'x' AS INT), '_') FROM pad_null_short_circuit
 
 query expect_error_class(CAST_INVALID_INPUT)
-SELECT lpad(s, CAST(n AS INT), '_') FROM pad_invalid_length
+SELECT rpad(s, CAST(n || 'x' AS INT), '_') FROM pad_null_short_circuit
 
-query expect_error_class(CAST_INVALID_INPUT)
-SELECT rpad(s, CAST(n AS INT), '_') FROM pad_invalid_length
-
--- Spark evaluates the shared cast before either padding expression.
+-- Spark evaluates a shared cast for every row before either pad, so it raises on a NULL row too
 query expect_error_class(CAST_INVALID_INPUT)
 SELECT lpad(s, CAST(n AS INT), '_'), rpad(s, CAST(n AS INT), '_')
 FROM pad_null_short_circuit
+
+statement
+CREATE TABLE pad_all_null(s STRING, n STRING) USING parquet
+
+-- Every length is malformed, so evaluating any of them would raise
+statement
+INSERT INTO pad_all_null SELECT /*+ COALESCE(1) */ * FROM VALUES
+  (CAST(NULL AS STRING), 'bad'),
+  (CAST(NULL AS STRING), 'worse')
+  AS v(s, n)
+
+query expect_native(lpad)
+SELECT lpad(s, CAST(n AS INT), '_') FROM pad_all_null
+
+query expect_native(rpad)
+SELECT rpad(s, CAST(n AS INT), '_') FROM pad_all_null
