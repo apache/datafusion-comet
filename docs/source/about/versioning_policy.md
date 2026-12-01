@@ -272,8 +272,8 @@ a major release. Their internal structure, by contrast, carries no guarantee.
 
 The classes in `org.apache.comet.cloud.s3` are a service provider interface. Vendors implement it to
 supply AWS credentials to Comet's native readers for S3, compiling against Comet with `provided`
-scope and shipping their implementation as a separate jar. Both source and binary compatibility matter
-here, because a vendor jar built against one Comet release is loaded by another.
+scope and shipping their implementation as a separate jar. Both source and binary compatibility
+matter here, because a vendor jar built against one Comet release is loaded by another.
 
 The SPI consists of:
 

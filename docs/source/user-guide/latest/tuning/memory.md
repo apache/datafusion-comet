@@ -205,8 +205,9 @@ Comet native memory usage: allocated 5412.3 MiB, reserved 3890.0 MiB (16 native 
   against `spark.memory.offHeap.size`.
 - `JVM Arrow allocated` is the Arrow memory Comet holds on the JVM side, such as batches read from
   Comet's in-memory cache, broadcast data, and batches exchanged with Rust code or Python workers.
-  The `imported from native` part was allocated by Comet's Rust code, so `allocated` already counts
-  it, and the rest the JVM allocated itself. A pool reserves the JVM's part only while a
+  The `imported from native` part is the memory charged to the JVM's Arrow import allocator, and
+  the rest the JVM allocated itself. Rust's `allocated` figure includes imported buffers that Rust
+  allocated, but can miss buffers allocated by PyArrow. A pool reserves the JVM's part only while a
   Rust-implemented operator holds on to one of its batches, such as a sort buffering its input. The
   split follows which allocator a buffer is charged to rather than where it was allocated, so treat
   the JVM's part as an estimate.
