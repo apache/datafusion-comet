@@ -180,7 +180,7 @@ A few things to note:
 The `SupportLevel` sealed trait has three possible values:
 
 - **`Compatible(notes: Option[String] = None)`** - Comet supports this expression with full compatibility with Spark, or may have known differences in specific edge cases unlikely to affect most users. This is the default if you don't override `getSupportLevel`.
-- **`Incompatible(notes: Option[String] = None)`** - Comet supports this expression but results can differ from Spark. The expression will only be used if the expression-specific config `spark.comet.expression.<exprName>.allowIncompatible=true` is set.
+- **`Incompatible(notes: Option[String] = None)`** - Comet supports this expression but results can differ from Spark. With the expression-specific config `spark.comet.expression.<exprName>.allowIncompatible=true`, Comet asks the serde to convert the expression. Without it, Comet tries codegen dispatch for a `CodegenDispatchFallback` serde. If neither route handles the expression, its operator falls back to Spark.
 - **`Unsupported(notes: Option[String] = None)`** - Comet does not support this expression under the current conditions. The operator that contains it falls back to Spark, unless a `CodegenDispatchFallback` serde routes it through codegen dispatch.
 
 All three accept an optional `notes` parameter to provide additional context that is logged for debugging.
@@ -279,7 +279,7 @@ When the query planner encounters an expression:
 2. It then calls `getSupportLevel` on the expression handler
 3. Based on the result:
    - `Compatible()`: Expression proceeds to conversion
-   - `Incompatible()`: Expression converts if `spark.comet.expression.<exprName>.allowIncompatible=true` is set; otherwise Comet tries codegen dispatch for a `CodegenDispatchFallback` serde, or the containing operator falls back to Spark
+   - `Incompatible()`: With `spark.comet.expression.<exprName>.allowIncompatible=true`, Comet asks the serde to convert the expression; without it, Comet tries codegen dispatch for a `CodegenDispatchFallback` serde. If neither route handles the expression, the containing operator falls back to Spark
    - `Unsupported()`: Comet tries codegen dispatch for a `CodegenDispatchFallback` serde; otherwise, or if dispatch is unavailable, the containing operator falls back to Spark
 
 Any notes provided will be logged to help with debugging and understanding why an expression was not used.

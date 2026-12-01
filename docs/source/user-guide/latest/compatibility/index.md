@@ -37,14 +37,17 @@ This guide documents areas where Comet's behavior is known to differ from Spark.
 
 Comet runs a Spark-compatible implementation of every supported expression by default. Some
 expressions also have a native implementation that can differ from Spark for certain
-inputs. These are not used unless you opt in by setting the relevant
+inputs. Comet can select the native implementation automatically for inputs it knows are
+compatible. Using it for inputs where it may differ requires the opt-in: set the relevant
 `spark.comet.expression.<Name>.allowIncompatible=true` config (a few use a dedicated config, noted
 per expression below), after which you accept the documented differences.
 
 You can discover where an opt-in native implementation is available for a specific query in the
-verbose extended explain output. A `[COMET-INFO: ...]` segment points at an available native
-implementation and does not mean the operator falls back to Spark. This is distinct from
-`[COMET: ...]`, which records a reason an operator did fall back.
+verbose extended explain output. Look for a `[COMET-INFO: ...]` message that says a native
+implementation is available and names the config that enables it; it does not mean the operator
+falls back to Spark. Other `[COMET-INFO: ...]` messages, such as the list of expressions that use
+the JVM codegen dispatcher, offer no opt-in. `[COMET: ...]` records a reason an operator did fall
+back.
 
 ## Native and codegen-dispatch implementations
 
@@ -54,7 +57,7 @@ Some Spark expressions have two implementations in Comet:
   expression inside the Comet pipeline (via the Arrow-direct codegen dispatcher). This
   produces byte-exact Spark results at the cost of one JNI round-trip per batch. It is gated
   globally by `spark.comet.exec.scalaUDF.codegen.enabled` (enabled by default); when the
-  dispatcher is disabled, these expressions fall back to Spark.
+  dispatcher is disabled, cases that need it fall back to Spark.
 - A **native** (Rust / DataFusion) implementation that avoids the JNI round-trip but has
   known semantic differences from Spark for some inputs or patterns.
 
