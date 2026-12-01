@@ -18,7 +18,7 @@
 //! Fused wide-decimal binary expression for Decimal128 add/sub/mul that may overflow.
 //!
 //! Instead of building a 4-node expression tree (Cast→BinaryExpr→Cast→Cast), this performs
-//! i256 intermediate arithmetic in a single expression, producing only one output array.
+//! exact intermediate arithmetic in a single expression, producing only one output array.
 
 use crate::error::unwrap_arrow_external_error;
 use crate::math_funcs::utils::get_precision_scale;
@@ -30,6 +30,7 @@ use arrow::record_batch::RecordBatch;
 use datafusion::common::Result;
 use datafusion::logical_expr::ColumnarValue;
 use datafusion::physical_expr::PhysicalExpr;
+use num::{BigInt, Integer, Signed, ToPrimitive};
 use std::cell::Cell;
 use std::fmt::{Display, Formatter};
 use std::hash::Hash;
@@ -53,7 +54,7 @@ impl Display for WideDecimalOp {
     }
 }
 
-/// A fused expression that evaluates Decimal128 add/sub/mul using i256 intermediate arithmetic,
+/// A fused expression that evaluates Decimal128 add/sub/mul using exact intermediate arithmetic,
 /// applies scale adjustment with HALF_UP rounding, checks precision bounds, and outputs
 /// a single Decimal128 array.
 #[derive(Debug, Eq)]
@@ -168,6 +169,74 @@ fn max_for_precision(precision: u8) -> i256 {
     i256_pow10(precision as u32).wrapping_sub(i256::ONE)
 }
 
+// Two aligned coefficients with at most 76 digits each sum to less than 2 * 10^76,
+// which fits in signed i256. A valid Decimal128 result type alone does not bound
+// the intermediate. Include any output scale-up and the power needed to round down.
+fn add_sub_needs_bigint((p1, s1): (u8, i8), (p2, s2): (u8, i8), out: i8) -> bool {
+    let scale = i16::from(s1.max(s2));
+    let widest = scale.max(i16::from(out));
+    i16::from(p1) + widest - i16::from(s1) > 76
+        || i16::from(p2) + widest - i16::from(s2) > 76
+        || scale - i16::from(out) > 76
+}
+
+// Only extreme scale gaps need heap-backed arithmetic. Compute all powers once per batch.
+fn add_sub_bigint(
+    left: &Decimal128Array,
+    right: &Decimal128Array,
+    op: WideDecimalOp,
+    precision: u8,
+    scale: i8,
+    mode: EvalMode,
+    overflowed: &Cell<bool>,
+) -> Result<Decimal128Array, ArrowError> {
+    let (_, ls) = get_precision_scale(left.data_type());
+    let (_, rs) = get_precision_scale(right.data_type());
+    let aligned = ls.max(rs);
+    let shift = i16::from(aligned) - i16::from(scale);
+    let ten = BigInt::from(10);
+    let left_factor = ten.pow((i16::from(aligned) - i16::from(ls)) as u32);
+    let right_factor = ten.pow((i16::from(aligned) - i16::from(rs)) as u32);
+    let factor = ten.pow(u32::from(shift.unsigned_abs()));
+    let bound = 10_i128.pow(u32::from(precision)) - 1;
+    arrow::compute::kernels::arity::try_binary(left, right, |l, r| {
+        let left = BigInt::from(l) * &left_factor;
+        let right = BigInt::from(r) * &right_factor;
+        let raw = if op == WideDecimalOp::Add {
+            left + right
+        } else {
+            left - right
+        };
+        let value = if shift > 0 {
+            let (mut quotient, remainder) = raw.div_rem(&factor);
+            if remainder.abs() * 2 >= factor {
+                quotient += if raw.is_negative() { -1 } else { 1 };
+            }
+            quotient.to_i128()
+        } else if shift < 0 {
+            (&raw * &factor).to_i128()
+        } else {
+            raw.to_i128()
+        };
+        if let Some(v) = value.filter(|v| (-bound..=bound).contains(v)) {
+            return Ok(v);
+        }
+        if mode != EvalMode::Ansi {
+            overflowed.set(true);
+            return Ok(i128::MAX);
+        }
+        let text = raw.to_string();
+        let digits = text.trim_start_matches('-').len();
+        Err(ArrowError::ExternalError(Box::new(
+            SparkError::NumericValueOutOfRange {
+                value: format_decimal_str(&text, digits, aligned),
+                precision,
+                scale,
+            },
+        )))
+    })
+}
+
 impl PhysicalExpr for WideDecimalBinaryExpr {
     fn data_type(&self, _input_schema: &Schema) -> Result<DataType> {
         Ok(DataType::Decimal128(
@@ -208,8 +277,8 @@ impl PhysicalExpr for WideDecimalBinaryExpr {
 
         let left = left_arr.as_primitive::<Decimal128Type>();
         let right = right_arr.as_primitive::<Decimal128Type>();
-        let (_p1, s1) = get_precision_scale(left.data_type());
-        let (_p2, s2) = get_precision_scale(right.data_type());
+        let (p1, s1) = get_precision_scale(left.data_type());
+        let (p2, s2) = get_precision_scale(right.data_type());
 
         let p_out = self.output_precision;
         let s_out = self.output_scale;
@@ -227,10 +296,15 @@ impl PhysicalExpr for WideDecimalBinaryExpr {
         let overflowed = Cell::new(false);
 
         let result: std::result::Result<Decimal128Array, ArrowError> = match op {
+            WideDecimalOp::Add | WideDecimalOp::Subtract
+                if add_sub_needs_bigint((p1, s1), (p2, s2), s_out) =>
+            {
+                add_sub_bigint(left, right, op, p_out, s_out, eval_mode, &overflowed)
+            }
             WideDecimalOp::Add | WideDecimalOp::Subtract => {
                 let max_scale = std::cmp::max(s1, s2);
-                let l_scale_up = i256_pow10((max_scale - s1) as u32);
-                let r_scale_up = i256_pow10((max_scale - s2) as u32);
+                let l_scale_up = i256_pow10((i16::from(max_scale) - i16::from(s1)) as u32);
+                let r_scale_up = i256_pow10((i16::from(max_scale) - i16::from(s2)) as u32);
                 // After add/sub at max_scale, we may need to rescale to s_out
                 let scale_diff = max_scale as i16 - s_out as i16;
                 let (need_scale_down, need_scale_up) = (scale_diff > 0, scale_diff < 0);
@@ -507,6 +581,83 @@ mod tests {
         } else {
             quot
         }
+    }
+
+    #[test]
+    fn extreme_add_sub_alignment_preserves_overflow_nulls_and_zero() {
+        let batch = make_batch(
+            vec![Some(1), Some(0), None, Some(-1)],
+            19,
+            -128,
+            vec![Some(7), Some(7), Some(7), None],
+            3,
+            0,
+        );
+        for (op, zero_result) in [(WideDecimalOp::Add, 7), (WideDecimalOp::Subtract, -7)] {
+            for mode in [EvalMode::Try, EvalMode::Legacy] {
+                let result = eval_expr(&batch, op, 38, 0, mode).unwrap();
+                let values = result.as_primitive::<Decimal128Type>();
+                assert_eq!(values.data_type(), &DataType::Decimal128(38, 0));
+                assert_eq!(
+                    values.iter().collect::<Vec<_>>(),
+                    vec![None, Some(zero_result), None, None]
+                );
+            }
+            let err = eval_expr(&batch, op, 38, 0, EvalMode::Ansi).unwrap_err();
+            let expected = if op == WideDecimalOp::Add {
+                format!("1{}7", "0".repeat(127))
+            } else {
+                format!("{}3", "9".repeat(127))
+            };
+            let DataFusionError::External(error) = err else {
+                panic!("expected external ANSI error");
+            };
+            assert!(matches!(
+                error.downcast_ref::<SparkError>(),
+                Some(SparkError::NumericValueOutOfRange {value, precision: 38, scale: 0})
+                    if value == &expected
+            ));
+        }
+    }
+
+    #[test]
+    fn aligned_precision_selects_bigint_and_rounds_after_addition() {
+        assert!(!add_sub_needs_bigint((38, 0), (38, 38), 6));
+        assert!(add_sub_needs_bigint((38, -1), (38, 38), 6));
+        // A 39-digit shift fits in i256; a 38-digit coefficient shifted by 39 may not.
+        // Small coefficients can still produce a valid answer after reducing to scale 6.
+        let half = 5_i128 * 10_i128.pow(31);
+        let huge = 10_i128.pow(38) - 1;
+        let batch = make_batch(
+            vec![Some(1), Some(-1), Some(huge)],
+            38,
+            -1,
+            vec![Some(half), Some(-half), Some(0)],
+            38,
+            38,
+        );
+        let sum = eval_expr(&batch, WideDecimalOp::Add, 38, 6, EvalMode::Try).unwrap();
+        assert_eq!(
+            sum.as_primitive::<Decimal128Type>()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![Some(10_000_001), Some(-10_000_001), None]
+        );
+        // Reverse the operands to exercise alignment of the subtrahend.
+        let reverse = make_batch(vec![Some(-half)], 38, 38, vec![Some(1)], 38, -1);
+        let diff = eval_expr(&reverse, WideDecimalOp::Subtract, 38, 6, EvalMode::Ansi).unwrap();
+        assert_eq!(diff.as_primitive::<Decimal128Type>().value(0), -10_000_001);
+
+        let overflow = make_batch(vec![Some(huge)], 38, -39, vec![Some(0)], 1, 0);
+        let err = eval_expr(&overflow, WideDecimalOp::Add, 38, 0, EvalMode::Ansi).unwrap_err();
+        let DataFusionError::External(error) = err else {
+            panic!("expected ANSI overflow");
+        };
+        let expected = format!("{huge}{}", "0".repeat(39));
+        assert!(matches!(
+            error.downcast_ref::<SparkError>(),
+            Some(SparkError::NumericValueOutOfRange {value, ..}) if value == &expected
+        ));
     }
 
     #[test]

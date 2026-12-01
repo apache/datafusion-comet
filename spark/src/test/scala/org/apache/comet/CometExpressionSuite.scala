@@ -1782,6 +1782,28 @@ class CometExpressionSuite extends CometTestBase with AdaptiveSparkPlanHelper {
     }
   }
 
+  test("decimal addition and subtraction align extreme negative scales natively") {
+    withSQLConf(
+      "spark.sql.legacy.allowNegativeScaleOfDecimal" -> "true",
+      SQLConf.ANSI_ENABLED.key -> "true",
+      CometConf.COMET_SCALA_UDF_CODEGEN_ENABLED.key -> "false") {
+      withTable("decimal_align") {
+        sql("CREATE TABLE decimal_align(flag BOOLEAN, n INT) USING parquet")
+        sql("INSERT INTO decimal_align VALUES (true, 7), (false, 7), (false, NULL)")
+        val coarseType = DecimalType(19, -128)
+        val nonzero = lit(new java.math.BigDecimal("1E+128")).cast(coarseType)
+        val coarse = when(col("flag"), nonzero).otherwise(lit(0).cast(coarseType))
+        val fine = col("n").cast(DecimalType(3, 0))
+        val input = spark.table("decimal_align")
+        val query = input.select(try_add(coarse, fine), try_subtract(fine, coarse))
+        checkSparkAnswerAndOperator(query, Seq(classOf[CometProjectExec]))
+        checkCometAnswer(
+          query,
+          Seq(Row(null, null), Row(BigDecimal(7), BigDecimal(7)), Row(null, null)))
+      }
+    }
+  }
+
   test("rlike with non-scalar pattern runs via codegen dispatcher") {
     val table = "rlike_non_scalar"
     withTable(table) {
