@@ -247,7 +247,7 @@ format, that is every case. The dispatcher runs Spark's generated code with the 
   [Comet SQL Tests](sql-file-tests.md)). `session_timezone_ids.sql` runs the forms that
   `CometTimeZone.nativeId` rewrites, such as `GMT+8`, `Z` and `PST`.
 - Use the result, rather than only projecting it. Compare it with another timestamp, and feed it to
-  `hour` or a cast to string. A wrong label only shows up there.
+  `hour` or a cast to string.
 - Include timestamps around DST transitions, before the epoch, and before 1900, when many zones
   used local mean time offsets.
 - Avoid dates in zones whose rules changed in recent tzdata releases unless the test needs them. A

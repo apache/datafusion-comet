@@ -197,7 +197,7 @@ spark.sql.catalog.<catalog>.s3.path-style-access = true      (path-style endpoin
 
 ## Writing a bridge
 
-When Comet reads S3 through `object_store` (raw Parquet) or through `opendal` via `iceberg-rust` (Iceberg), the scan bypasses Hadoop S3A. The standard `AWSCredentialsProvider.getCredentials()` has no path argument, so vendors that issue per-path STS credentials cannot expose them through it. The `CometS3CredentialProvider` SPI fills that gap.
+When Comet reads S3 through `object_store` (for example raw Parquet) or through `opendal` via `iceberg-rust` (Iceberg), the scan bypasses Hadoop S3A. The standard `AWSCredentialsProvider.getCredentials()` has no path argument, so vendors that issue per-path STS credentials cannot expose them through it. The `CometS3CredentialProvider` SPI fills that gap.
 
 Implement `org.apache.comet.cloud.s3.CometS3CredentialProvider`:
 

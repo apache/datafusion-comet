@@ -104,11 +104,10 @@ implementation depends on the source of the data:
 The exported `ArrowArrayStream`s are boxed into the `Array[Object]` that `CometExecIterator` / `CometExecRDD` pass
 to `Native.createPlan`, one slot per scan input.
 
-Not every slot is an Arrow stream. When a native plan consumes Comet shuffle output and
-`spark.comet.shuffle.directRead.enabled` is set, that slot carries a `CometShuffleBlockIterator` instead, and the
-compressed shuffle blocks are decoded inside the native plan by `ShuffleScanExec` rather than crossing this FFI
-boundary at all. `CometExecRDD.resolveInputObjects` classifies the slots, driven by which scan slots the serialized
-plan marked as `ShuffleScan`. See [Direct Read](native_shuffle.md#direct-read-shufflescan) for that path.
+Not every slot is an Arrow stream. A slot serialized as `ShuffleScan` carries a `CometShuffleBlockIterator`, and
+`ShuffleScanExec` decodes its compressed shuffle blocks inside the Rust plan without Arrow FFI.
+`CometExecRDD.resolveInputObjects` classifies the slots, driven by which scan slots the serialized plan marked as
+`ShuffleScan`. See [Direct Read](native_shuffle.md#direct-read-shufflescan) for that path.
 
 On the native side, `planner.rs` reads each stream's `memoryAddress` and takes ownership through arrow-rs's
 `ArrowArrayStreamReader::from_raw`, importing the schema once. `ScanExec::get_next_batch` then pulls each batch
@@ -164,7 +163,8 @@ Off-heap Memory:                            │
 └──────────────────┘
 ```
 
-**Key Point**: The C Stream shares compatible Arrow buffers without copying. Comet rebuilds a string column when it needs to repair invalid UTF-8.
+**Key Point**: The C Stream shares compatible Arrow buffers without copying. Comet rebuilds a column that contains
+strings when it needs to repair invalid UTF-8.
 
 ### Ownership and Lifecycle
 
@@ -180,9 +180,9 @@ batch, so it is safe to buffer batches in operators such as `SortExec` or `Shuff
 The whole per-partition stream is exported once, so the JVM allocates one `ArrowArrayStream` per partition rather
 than a per-batch, per-column `ArrowArray`/`ArrowSchema` wrapper object pair. Lifecycle is anchored at the stream: when
 `ScanExec` drops its `ArrowArrayStreamReader`, the stream's release callback fires synchronously back into the JVM
-and closes the `ArrowReader` and its `VectorSchemaRoot`, releasing the off-heap buffers. Because the Rust side holds
-those buffers until the reader drops, an operator that buffers many batches keeps the corresponding JVM-side data
-alive until then.
+and closes the `ArrowReader` and its `VectorSchemaRoot`, releasing the reader's references. Each imported batch retains
+its buffers for as long as it is referenced, so an operator that buffers many batches keeps the corresponding
+JVM-side data alive.
 
 ## Rust → JVM Data Flow (CometExecIterator)
 
@@ -288,9 +288,9 @@ resident until the JVM closes it. See [Crossing the FFI boundary](memory_managem
 
 ### JVM → Rust
 
-| Scenario  | Ownership      | Action Required                                                                                           |
-| --------- | -------------- | --------------------------------------------------------------------------------------------------------- |
-| All cases | Rust side owns | None; the C Stream transfers ownership by reference count. Dropping the reader releases the JVM-side data |
+| Scenario  | Ownership                     | Action Required                                                                                                        |
+| --------- | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| All cases | Rust retains imported buffers | None; the C Stream transfers ownership by reference count. Dropping the stream reader releases the reader's references |
 
 ### Rust → JVM
 

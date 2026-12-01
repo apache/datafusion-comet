@@ -23,7 +23,7 @@ This page captures why the `org.apache.comet.cloud.s3.CometS3CredentialProvider`
 
 ## The gap the SPI fills
 
-When Comet reads S3 through `object_store` (raw Parquet) or through `opendal` via `iceberg-rust` (Iceberg), the scan bypasses Spark's Hadoop S3A code path. That means credentials cannot flow through any of the contracts that vendors typically wire into for S3A:
+When Comet reads S3 through `object_store` (for example raw Parquet) or through `opendal` via `iceberg-rust` (Iceberg), the scan bypasses Spark's Hadoop S3A code path. That means credentials cannot flow through any of the contracts that vendors typically wire into for S3A:
 
 - `org.apache.spark.deploy.security.cloud.CloudCredentialsProvider` yields a single JWT per service name. No path argument, no AWS credential.
 - Hadoop S3A custom signers hide path-aware logic inside `Signer.sign(request, credentials)`. The credential never leaves the signing pipeline, and the underlying secret is an HMAC key that is not present in the signed output, so running the signer against a synthesized request cannot recover it.
