@@ -863,7 +863,8 @@ object CometConf extends ShimCometConf {
           "runs vectorized over all the elements of a batch instead of once per element in the " +
           "JVM. Applies to `filter` and `exists`. The Expression Tuning guide lists the " +
           "restrictions. Lambdas that cannot run in Rust use the JVM codegen dispatcher (see " +
-          "`spark.comet.exec.scalaUDF.codegen.enabled`).")
+          "`spark.comet.exec.scalaUDF.codegen.enabled`), or fall back to Spark when it is " +
+          "disabled or rejects the expression.")
       .booleanConf
       .createWithDefault(true)
 

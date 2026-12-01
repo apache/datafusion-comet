@@ -58,12 +58,14 @@ Some Spark expressions have two implementations in Comet:
 - A **native** (Rust / DataFusion) implementation that avoids the JNI round-trip but has
   known semantic differences from Spark for some inputs or patterns.
 
-Because the codegen-dispatch path matches Spark exactly, Comet uses it by **default**. The
-native implementation is **opt-in per expression** via that expression's
+Because the codegen-dispatch path matches Spark exactly, Comet uses it by **default** for inputs
+where the native implementation could differ. Comet can select the native implementation
+automatically for inputs it knows to be compatible, such as a supported literal `rlike` pattern.
+For other inputs, the native implementation is **opt-in per expression** via that expression's
 `spark.comet.expression.<ExprClassName>.allowIncompatible=true` flag, which declares that you
-accept its differences from Spark. There is no global opt-in. When the native implementation is
-enabled but a specific input or pattern has no native implementation, Comet routes that case back
-through the codegen dispatcher rather than running something incompatible.
+accept its differences from Spark. There is no global opt-in. If the native implementation cannot
+handle a specific input, the serde may route it through the codegen dispatcher or leave the
+operator in Spark, rather than running something incompatible.
 
 This is the model behind the [regular expression](regex.md) and [JSON](json.md) families,
 which document their per-expression configs and the specific differences to expect.

@@ -279,7 +279,7 @@ When the query planner encounters an expression:
 2. It then calls `getSupportLevel` on the expression handler
 3. Based on the result:
    - `Compatible()`: Expression proceeds to conversion
-   - `Incompatible()`: Expression is skipped unless `spark.comet.expression.<exprName>.allowIncompatible=true` is set
+   - `Incompatible()`: Expression converts if `spark.comet.expression.<exprName>.allowIncompatible=true` is set; otherwise Comet tries codegen dispatch for a `CodegenDispatchFallback` serde, or the containing operator falls back to Spark
    - `Unsupported()`: Comet tries codegen dispatch for a `CodegenDispatchFallback` serde; otherwise, or if dispatch is unavailable, the containing operator falls back to Spark
 
 Any notes provided will be logged to help with debugging and understanding why an expression was not used.
