@@ -1805,13 +1805,8 @@ class CometIcebergNativeSuite
         spark.sql(
           s"ALTER TABLE $t SET TBLPROPERTIES ('schema.name-mapping.default' = " +
             """'[{"field-id":1,"names":["ID"]},{"field-id":2,"names":["Val"]}]')""")
-        val icebergTable = spark.sessionState.catalogManager
-          .catalog("case_cat")
-          .asInstanceOf[org.apache.iceberg.spark.SparkCatalog]
-          .loadTable(
-            org.apache.spark.sql.connector.catalog.Identifier.of(Array("db"), "case_mapped"))
-          .asInstanceOf[org.apache.iceberg.spark.source.SparkTable]
-          .table()
+        val icebergTable = loadIcebergTable(spark, "case_cat", "db", "case_mapped")
+          .asInstanceOf[org.apache.iceberg.Table]
         spark.sql(s"CREATE TABLE parquet_case_mapped USING parquet LOCATION '$dataPath'")
         try {
           importParquetInto(icebergTable, "parquet_case_mapped", s"$warehouseDir/staging")
