@@ -174,10 +174,10 @@ The tables below list every Spark built-in expression with its current status.
 | `element_at` | ✅ | Native |  |
 | `flatten` | ✅ | Native | Binary/struct/map elements fall back |
 | `get` | ✅ | — |  |
-| `sequence` | ✅ | Hybrid | Integral types run in Rust; date/timestamp sequences use codegen dispatch |
+| `sequence` | ✅ | Hybrid | Integral sequences whose arguments are literals or columns run in Rust; computed arguments and date/timestamp sequences use codegen dispatch |
 | `shuffle` | ✅ | Native | Binary/struct/map elements fall back |
 | `slice` | ✅ | Native | Runs in Rust ([#4149](https://github.com/apache/datafusion-comet/pull/4149)) |
-| `sort_array` | ✅ | Hybrid | Struct, nested-array, floating-point, and null elements run in Rust; other element types (for example intervals) route through the JVM codegen dispatcher |
+| `sort_array` | ✅ | Hybrid | Supported scalar elements, including floating-point and null elements, and arrays or structs of them run in Rust; other element types (for example intervals) route through the JVM codegen dispatcher |
 
 ---
 
@@ -386,8 +386,8 @@ The type-name conversion functions (`bigint`, `binary`, `boolean`, `date`, `deci
 | --- | --- | --- | --- |
 | `aggregate` | ✅ | Codegen dispatch |  |
 | `array_sort` | ✅ | Native | The default comparator runs in Rust; custom comparators and arrays with non-default string collations use the JVM codegen dispatcher |
-| `exists` | ✅ | Native | A one-parameter lambda whose body has a native implementation and cannot raise runs in Rust; other lambdas, and `exists` with `spark.sql.legacy.followThreeValuedLogicInArrayExists=false`, use the JVM codegen dispatcher. See [Expression Tuning](tuning/expressions.md#lambdas-and-higher-order-functions) |
-| `filter` | ✅ | Native | A one-parameter lambda whose body has a native implementation runs in Rust, as does the `array_compact` form; other lambdas use the JVM codegen dispatcher. See [Expression Tuning](tuning/expressions.md#lambdas-and-higher-order-functions) |
+| `exists` | ✅ | Native | An eligible one-parameter lambda that cannot raise runs in Rust; other lambdas, and `exists` with `spark.sql.legacy.followThreeValuedLogicInArrayExists=false`, use the JVM codegen dispatcher. See [Expression Tuning](tuning/expressions.md#lambdas-and-higher-order-functions) |
+| `filter` | ✅ | Native | An eligible one-parameter lambda runs in Rust, as does the `array_compact` form; other lambdas use the JVM codegen dispatcher. See [Expression Tuning](tuning/expressions.md#lambdas-and-higher-order-functions) |
 | `forall` | ✅ | Codegen dispatch |  |
 | `map_filter` | ✅ | Codegen dispatch |  |
 | `map_zip_with` | ✅ | Codegen dispatch |  |
@@ -473,7 +473,7 @@ The type-name conversion functions (`bigint`, `binary`, `boolean`, `date`, `deci
 | `random` | ✅ | Native | Alias for `rand`; seed must be a literal |
 | `randstr` | ✅ | Native | Random string (Spark 4.0+); length and seed must be literals |
 | `rint` | ✅ | Native |  |
-| `round` | ✅ | Hybrid | Float/double inputs route through the JVM codegen dispatcher; other types run in Rust |
+| `round` | ✅ | Hybrid | Float/double and negative-scale decimal inputs route through the JVM codegen dispatcher; integral and other decimal inputs run in Rust |
 | `sec` | ✅ | Native |  |
 | `shiftleft` | ✅ | Native |  |
 | `sign` | ✅ | Native |  |

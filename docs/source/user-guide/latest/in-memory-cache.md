@@ -298,9 +298,9 @@ records `Dataset.observe` metrics, Comet records a fallback reason on the scan.
 On **Spark 3.5**, a relation cached under AQE (`spark.sql.adaptive.enabled`, on by default) is built
 from rows. Spark builds a cache from the batches of its plan only when the plan supports columnar
 output, and a cached `AdaptiveSparkPlanExec` does not until Spark 4.0. So the cached plan runs
-in the Comet pipeline, then converts its batches to rows, which are written into Arrow again before they are
-compressed, where Spark 4.0 and later, or any version without AQE, write the Arrow batches as they
-are. Comet cannot change this without a hook in Spark. The relation is read the same way once it is
+in the Comet pipeline, then converts its batches to rows, which are written into Arrow again
+before they are compressed, where Spark 4.0 and later, or any version without AQE, write the Arrow
+batches as they are. Comet cannot change this without a hook in Spark. The relation is read the same way once it is
 built, but the build timings above are from Spark 4.1 and do not apply to this case.
 
 Measured by the same benchmark over the same 5M-row relation, with Comet operators off so that

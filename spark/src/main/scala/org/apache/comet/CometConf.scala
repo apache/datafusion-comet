@@ -204,7 +204,7 @@ object CometConf extends ShimCometConf {
     conf("spark.comet.scan.text.v2.enabled")
       .category(CATEGORY_TESTING)
       .doc(
-        "Whether to use the native Comet V2 reader for the text file format (a single " +
+        "Whether to use Comet's native V2 text reader (a single " +
           "'value: string' column). Requires the V2 text source (remove 'text' from " +
           "spark.sql.sources.useV1SourceList). Default: false. " +
           "Experimental: Performance benefits are workload-dependent.")
@@ -764,9 +764,9 @@ object CometConf extends ShimCometConf {
     conf(s"$COMET_EXEC_CONFIG_PREFIX.aggregate.dynamicFilter.enabled")
       .category(CATEGORY_EXEC)
       .doc(
-        "Experimental opt-in: use a partial MIN or MAX's improving bound to prune native " +
-          "Parquet row groups. Supports one unfiltered, non-distinct aggregate over a direct " +
-          "signed integer column, without grouping. Bounds remain local to each task. " +
+        "Experimental opt-in: use a partial MIN or MAX's improving bound to prune row groups " +
+          "in native Parquet scans. Supports one unfiltered, non-distinct aggregate over a " +
+          "direct signed integer column, without grouping. Bounds remain local to each task. " +
           "Expressions, filters, limits, Spark exchanges and JVM/Arrow boundaries stop reader " +
           "attachment. Unsupported plans and encrypted scans retain ordinary aggregation. " +
           "Inspects footers before execution and skips pruning when any file has more than " +
@@ -859,12 +859,11 @@ object CometConf extends ShimCometConf {
     conf("spark.comet.exec.nativeLambda.enabled")
       .category(CATEGORY_EXEC)
       .doc(
-        "Whether to evaluate the lambda of a higher-order function in Rust when its body " +
-          "is made only of expressions that have a native implementation. The lambda then runs " +
+        "Whether to evaluate an eligible lambda of a higher-order function in Rust. The " +
+          "Expression Tuning guide lists the restrictions. The lambda then runs " +
           "vectorized over all the elements of a batch instead of once per element in the JVM. " +
           "Applies to `filter` and `exists`. Lambdas that cannot run in Rust use the JVM " +
-          "codegen dispatcher (see `spark.comet.exec.scalaUDF.codegen.enabled`). The " +
-          "Expression Tuning guide lists which lambdas run in Rust.")
+          "codegen dispatcher (see `spark.comet.exec.scalaUDF.codegen.enabled`).")
       .booleanConf
       .createWithDefault(true)
 

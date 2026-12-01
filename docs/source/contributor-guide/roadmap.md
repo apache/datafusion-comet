@@ -42,13 +42,14 @@ supported functions, frames, and fallback cases.
 ## Rust Lambda Evaluation
 
 Spark supports higher-order functions on arrays and maps that take a lambda, including `transform`, `exists`,
-`forall`, `aggregate`, `zip_with`, `map_filter`, and `map_zip_with`. Comet evaluates these today through a JVM
+`forall`, `aggregate`, `zip_with`, `map_filter`, and `map_zip_with`. Comet evaluates most of these through a JVM
 codegen-dispatch bridge (`CometScalaUDF`, `CometBatchKernelCodegen`) instead of falling back to Spark, but the
-lambda body is still interpreted row-at-a-time on the JVM rather than in DataFusion. DataFusion added
-higher-order function support (`array_transform`, `array_filter`, `array_any_match`, etc.) that Comet
-does not yet use; it's not yet known whether their semantics are Spark-compatible. We'll explore whether
-DataFusion's implementations can replace the JVM codegen-dispatch bridge to remove that round-trip and let
-these expressions benefit from vectorized execution in Rust.
+lambda body is still interpreted row-at-a-time on the JVM rather than in DataFusion. Comet already uses
+DataFusion's `array_filter` and `array_any_match` for eligible one-parameter `filter` and `exists` lambdas
+(see [Expression Tuning](../user-guide/latest/tuning/expressions.md#lambdas-and-higher-order-functions)).
+The remaining work is to extend Rust evaluation to more lambda bodies and to the other higher-order
+functions, such as `transform` through DataFusion's `array_transform`, where their semantics are
+Spark-compatible.
 
 ## Native Coverage for Codegen-Dispatched Expressions
 

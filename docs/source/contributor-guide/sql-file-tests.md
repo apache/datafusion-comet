@@ -417,8 +417,8 @@ operators and needs no additional successful query.
 Reach for `expect_native(...)` / `expect_dispatch(...)` whenever the fixture's own comments
 explain which path an input takes. That comment is a claim about behavior, and these modes are
 what turn it into a test. Expressions worth annotating are the ones whose support level depends
-on argument type or on a config: `round` (float and double dispatch, decimal and integral run in
-Rust), `lower` / `upper` (dispatch by default), and anything mixing in `CodegenDispatchFallback`.
+on argument type or on a config: `round` (float, double and negative-scale decimal dispatch; integral and other decimal inputs
+run in Rust), `lower` / `upper` (dispatch by default), and anything mixing in `CodegenDispatchFallback`.
 
 A query carries a single mode, so a query that mixes both mechanisms has to be split. That split
 is usually worth doing on its own: it forces you to say which argument takes which path.

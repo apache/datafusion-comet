@@ -23,11 +23,11 @@ under the License.
 
 Comet transfers Arrow data across the JVM/native boundary in two directions:
 
-1. **JVM → Native**: Native code pulls batches from the JVM over the
+1. **JVM → Rust**: Native code pulls batches from the JVM over the
    [Arrow C Stream Interface](https://arrow.apache.org/docs/format/CStreamInterface.html). The JVM exports each
    per-partition iterator once as an `ArrowArrayStream`, and the Rust side pulls every batch through a single C
    callback.
-2. **Native → JVM**: JVM pulls batches from native code using `CometExecIterator` (or `LocalQueryIterator` for
+2. **Rust → JVM**: JVM pulls batches from native code using `CometExecIterator` (or `LocalQueryIterator` for
    [local execution](local-execution.md)), via the
    [Arrow C Data Interface](https://arrow.apache.org/docs/format/CDataInterface.html) (one `ArrowArray`/`ArrowSchema`
    pair per column of each batch).
@@ -56,7 +56,7 @@ The Arrow C Stream Interface builds on these with a third structure:
 - **Ownership transfer**: Clear semantics for who owns and must free the data
 - **Release callbacks**: Custom cleanup functions for proper resource management
 
-## JVM → Native Data Flow (ScanExec)
+## JVM → Rust Data Flow (ScanExec)
 
 ### Architecture
 
@@ -184,7 +184,7 @@ and closes the `ArrowReader` and its `VectorSchemaRoot`, releasing the off-heap 
 those buffers until the reader drops, an operator that buffers many batches keeps the corresponding JVM-side data
 alive until then.
 
-## Native → JVM Data Flow (CometExecIterator)
+## Rust → JVM Data Flow (CometExecIterator)
 
 ### Architecture
 
@@ -286,13 +286,13 @@ resident until the JVM closes it. See [Crossing the FFI boundary](memory_managem
 
 ## Memory Ownership Rules
 
-### JVM → Native
+### JVM → Rust
 
 | Scenario  | Ownership      | Action Required                                                                                           |
 | --------- | -------------- | --------------------------------------------------------------------------------------------------------- |
 | All cases | Rust side owns | None; the C Stream transfers ownership by reference count. Dropping the reader releases the JVM-side data |
 
-### Native → JVM
+### Rust → JVM
 
 | Scenario  | Ownership                           | Action Required                                              |
 | --------- | ----------------------------------- | ------------------------------------------------------------ |

@@ -783,7 +783,7 @@ test("your sink operator") {
     sql("CREATE TABLE test_table(col1 INT, col2 STRING) USING parquet")
     sql("INSERT INTO test_table VALUES (1, 'a'), (2, 'b')")
 
-    // Test query that uses your sink operator followed by native operators
+    // Test query that uses your sink operator followed by Comet operators
     checkSparkAnswerAndOperator(
       "SELECT col1 + 1 FROM (/* query that produces YourSinkExec */)"
     )

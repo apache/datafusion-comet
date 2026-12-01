@@ -63,8 +63,8 @@ least one result is `null`, `exists` returns `null` when the config is `true` an
 is `false`. A matching element still returns `true`, while a null input array still returns
 `null`, under either value.
 
-**Comet status.** With the setting `true` (the default), `CometArrayExists` runs a lambda whose body has a
-native implementation in Rust, as DataFusion's `array_any_match`, which has the same three-valued result: NULL when no
+**Comet status.** With the setting `true` (the default), `CometArrayExists` runs an eligible lambda in Rust
+as DataFusion's `array_any_match`, which has the same three-valued result: NULL when no
 element matches but the predicate was NULL for some. With the setting `false`, and for every other lambda,
 `CometArrayExists` routes Spark's `ArrayExists` expression through the JVM codegen dispatcher. The dispatcher
 evaluates the Spark expression carrying the captured `followThreeValuedLogic` value inside the Comet pipeline, so

@@ -102,8 +102,8 @@ when the application uses a local master. See [Local Execution](local-execution.
 
 `CometScanRule` replaces supported scans with Comet operators. There are different paths for Spark v1 and v2 data sources.
 
-When reading from Parquet v1 data sources, Comet replaces `FileSourceScanExec` with a `CometScanExec`, and for CSV
-and Iceberg v2 data sources, `BatchScanExec` is replaced with `CometBatchScanExec`. Operator conversion then turns
+When reading from Parquet v1 data sources, Comet replaces `FileSourceScanExec` with a `CometScanExec`, and for eligible
+CSV, Text, and Iceberg v2 data sources, `BatchScanExec` is replaced with `CometBatchScanExec`. Operator conversion then turns
 these into native scans. The native Parquet scan reads files with DataFusion's Parquet reader, which decodes Parquet
 row groups directly into Arrow format.
 
@@ -170,7 +170,7 @@ only when it is serialized as a `ShuffleScan` leaf: direct shuffle read is enabl
 the Comet shuffle a query stage, and Comet supports its output types. `ShuffleScanExec` pulls compressed Arrow IPC
 blocks from the JVM and decodes them in Rust (see [Shuffle Reads](#shuffle-reads)). Otherwise, including without
 Adaptive Query Execution and for operators that run their own Rust plans such as `CometTakeOrderedAndProjectExec`, the
-shuffle is read as batches through `ScanExec`. The Parquet, Iceberg, and CSV scans read their files in Rust.
+shuffle is read as batches through `ScanExec`. The Parquet, Iceberg, CSV, and Text scans read their files in Rust.
 
 `CometNativeExec` creates a `CometExecIterator` and applies this iterator to the input RDD
 partitions. Each call to `CometExecIterator.next()` will invoke `Native.executePlan`. Once the plan finishes
