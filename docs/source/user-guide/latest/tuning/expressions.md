@@ -68,8 +68,8 @@ To get the most out of Comet when a query uses lambdas:
   under ANSI mode `exists(array(1, 0), x -> 100 / x > 1)` returns true without dividing by zero, but the Rust lambda
   evaluates every element. An `exists` lambda that contains any operation that can raise stays on the dispatcher,
   whether or not it uses `AND`, `OR`, `IN` or `CASE WHEN`.
-- **Keep date and timestamp functions out of the lambda.** Comet's Rust date and timestamp functions support years up to
-  about 262,143, while Spark supports them up to year 294,247. Beyond that, a cast between a date or timestamp and a
+- **Keep date and timestamp functions out of the lambda.** Some Rust date and timestamp functions use chrono, whose
+  calendar range is smaller than Spark's. Outside chrono's range, a cast between a date or timestamp and a
   string, date or timestamp fails in Rust ([#7471](https://github.com/apache/datafusion-comet/issues/7471)), and
   `year`, `month` and the other date fields return `NULL`
   ([#6843](https://github.com/apache/datafusion-comet/issues/6843)). So a lambda that applies a function to a date or
