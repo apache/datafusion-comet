@@ -432,11 +432,12 @@ fn build_sequence<T: Integral>(
     let mut written = 0;
     for (row, len) in lengths.enumerate() {
         if len != 0 {
-            let (s, step) = start_and_step(row);
-            // Fixed bounds and independent arithmetic let LLVM vectorise the stores without
-            // a capacity check for each element. Wrapping intermediates preserve i64 extremes.
-            for (i, slot) in slots[written..written + len].iter_mut().enumerate() {
-                slot.write(T::from_i64(s.wrapping_add(step.wrapping_mul(i as i64))));
+            let (mut value, step) = start_and_step(row);
+            // A wrapping induction variable lets LLVM vectorise even on targets without
+            // packed i64 multiplication when the step is only known at runtime.
+            for slot in &mut slots[written..written + len] {
+                slot.write(T::from_i64(value));
+                value = value.wrapping_add(step);
             }
             written += len;
         }
@@ -871,6 +872,8 @@ mod tests {
                 for (start, stop, step) in [
                     (<$native>::MIN, <$native>::MIN + 3, 1),
                     (<$native>::MAX, <$native>::MAX - 3, -1),
+                    (<$native>::MAX - 36, <$native>::MAX, 1),
+                    (<$native>::MIN + 36, <$native>::MIN, -1),
                     (0, 0, 0),
                     (-3, 4, 2),
                     (<$native>::MIN, -1, <$native>::MAX),
