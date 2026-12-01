@@ -280,9 +280,9 @@ operator reads a relation cached in Comet's format depends on the scan below it:
   Comet can put Spark's `ColumnarToRowExec` between the scan and a whole-stage codegen consumer,
   such as a filter, projection or aggregate. When it does, the generated code reads the cached
   Arrow vectors directly, with no intermediate row. The plan shows this as a `ColumnarToRow` above
-  the `InMemoryTableScan`. It needs Comet and `spark.comet.exec.inMemoryCache.enabled` on,
+  the `InMemoryTableScan`. It needs Comet, `spark.comet.exec.inMemoryCache.enabled`,
   `spark.sql.inMemoryColumnarStorage.enableVectorizedReader` (on by default) and whole-stage
-  code generation, and applies to relations of at most `spark.sql.codegen.maxFields` fields (100 by
+  code generation all enabled, and applies to relations of at most `spark.sql.codegen.maxFields` fields (100 by
   default, counting nested fields), beyond which Spark reads a cached relation only as rows. It is
   not applied in plan-only mode (`spark.comet.explain.planOnly.enabled`), where Spark executes its
   own plan unchanged.

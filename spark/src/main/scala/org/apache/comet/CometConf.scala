@@ -250,25 +250,21 @@ object CometConf extends ShimCometConf {
     conf("spark.comet.convert.parquet.enabled")
       .category(CATEGORY_EXEC)
       .doc(
-        "When enabled, data from Spark (non-Comet) Parquet v1 and v2 scans will be converted to " +
-          "Arrow format.")
+        "Allows Comet to convert the output of eligible Spark V1 and V2 Parquet scans to Arrow.")
       .booleanConf
       .createWithDefault(false)
 
   val COMET_CONVERT_FROM_JSON_ENABLED: ConfigEntry[Boolean] =
     conf("spark.comet.convert.json.enabled")
       .category(CATEGORY_EXEC)
-      .doc(
-        "When enabled, data from Spark (non-Comet) JSON v1 and v2 scans will be converted to " +
-          "Arrow format.")
+      .doc("Allows Comet to convert the output of eligible Spark V1 and V2 JSON scans to Arrow.")
       .booleanConf
       .createWithDefault(false)
 
   val COMET_CONVERT_FROM_CSV_ENABLED: ConfigEntry[Boolean] =
     conf("spark.comet.convert.csv.enabled")
       .category(CATEGORY_EXEC)
-      .doc("When enabled, data from Spark (non-Comet) CSV v1 and v2 scans will be converted to " +
-        "Arrow format.")
+      .doc("Allows Comet to convert the output of eligible Spark V1 and V2 CSV scans to Arrow.")
       .booleanConf
       .createWithDefault(false)
 
@@ -276,8 +272,8 @@ object CometConf extends ShimCometConf {
     conf("spark.comet.convert.text.enabled")
       .category(CATEGORY_EXEC)
       .doc(
-        "When enabled, data from Spark (non-Comet) Text v1 and v2 scans will be converted to " +
-          "Arrow format. Arrow strings must be valid UTF-8, so Comet replaces bytes that are " +
+        "Allows Comet to convert the output of eligible Spark V1 and V2 Text scans to Arrow. " +
+          "Arrow strings must be valid UTF-8, so Comet replaces bytes that are " +
           "not valid UTF-8, for example in a Latin-1 file, with U+FFFD, and results that " +
           "depend on the original bytes can differ from Spark. Enable this only for Text " +
           "sources that are UTF-8. See the compatibility guide.")
@@ -1314,7 +1310,7 @@ object CometConf extends ShimCometConf {
       .category(CATEGORY_TESTING)
       .doc(
         "Test-only. When enabled, Comet throws if it declines to convert an operator that it " +
-          "could otherwise have converted (all children are already Comet operators) without " +
+          "could otherwise have converted (all children are `CometNativeExec` instances) without " +
           "recording a fallback reason on the operator or on any of its expressions. Without " +
           "this check, a serde that returns `None` and forgets to state a reason silently " +
           "produces a generic '<operator> is not supported' message instead of a visible " +
@@ -1461,16 +1457,17 @@ object CometConf extends ShimCometConf {
   val COMET_CONVERT_BROADCAST_BUILD_SIDE_ENABLED: ConfigEntry[Boolean] =
     conf("spark.comet.convert.broadcastBuildSide.enabled")
       .category(CATEGORY_EXEC)
-      .doc("When enabled, Comet converts a file or V2 scan that it has no native scan for (for " +
-        "example an ORC source) to Arrow when that scan feeds a broadcast join's build side and " +
-        "every scan on the probe side is already a native scan, so the broadcast join runs in " +
-        "Comet over the large probe. The build side is usually small (auto-broadcasts are " +
-        "capped by the broadcast threshold), so the row to Arrow copy is usually cheap - " +
-        "though an explicit BROADCAST hint or a selective filter above the scan can make it " +
-        "larger. With dynamic partition pruning the dimension is also read a second time for " +
-        "the pruning subquery. Parquet, JSON, CSV and Text scans are converted only by their " +
-        "own `spark.comet.convert` configs. Set this to false to keep such build sides on " +
-        "Spark.")
+      .doc(
+        "When enabled, Comet can convert a file or V2 scan that it has no native scan for " +
+          "(for example an ORC source) to Arrow for an eligible broadcast join, when that scan " +
+          "feeds the build side and every scan on the probe side is already a native scan. " +
+          "The build side is usually small (auto-broadcasts are " +
+          "capped by the broadcast threshold), so the row to Arrow copy is usually cheap - " +
+          "though an explicit BROADCAST hint or a selective filter above the scan can make it " +
+          "larger. With dynamic partition pruning the dimension is also read a second time for " +
+          "the pruning subquery. Parquet, JSON, CSV and Text scans are converted only by their " +
+          "own `spark.comet.convert` configs. Set this to false to keep such build sides on " +
+          "Spark.")
       .booleanConf
       .createWithDefault(true)
 
