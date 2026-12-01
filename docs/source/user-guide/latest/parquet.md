@@ -301,15 +301,19 @@ for production, so do not turn it off to avoid an entry on this page.
 - **`TIMESTAMP_MILLIS` values that overflow when converted to microseconds.** Spark raises
   `ArithmeticException: long overflow` when its reader decodes such a value. For a V1 Parquet
   query such as `SELECT s.ts FROM t WHERE id <=> match_id`, Spark decodes the timestamps
-  before comparing the columns. When both readers use the same rules to match field names,
-  Comet checks for overflow on `collect()` in classic Spark, including PySpark. For each file
-  where a requested timestamp needs this conversion, Comet applies the filters after decoding.
+  before comparing the columns. For eligible scans, Comet checks for overflow on `collect()`
+  in classic Spark, including PySpark. For each file where a requested timestamp needs this
+  conversion, Comet applies the filters after decoding.
   Those filters cannot prune row groups or pages, even if all the timestamps fit.
   Other filtered reads can still produce NULL on overflow. These include `show()`, writes,
   `toLocalIterator()`, cached reads, Arrow-based `toPandas()` and Spark Connect `collect()`.
-  The check also excludes read schemas with Parquet field IDs, queries with a `LIMIT` and
-  predicates Spark can push into Parquet, such as `WHERE s.k >= 0` with nested filter
-  pushdown enabled ([#5739](https://github.com/apache/datafusion-comet/issues/5739)).
+  Comet skips the check for read schemas with Parquet field IDs, queries with a `LIMIT`, and
+  predicates Spark can push into Parquet, such as `WHERE s.k >= 0` with nested filter pushdown
+  enabled. It also skips the check when the relation's Spark session and the Comet scan disagree
+  on `spark.sql.caseSensitive`, or when the reader ignores corrupt files
+  (`spark.sql.files.ignoreCorruptFiles=true` or the `ignoreCorruptFiles` read option).
+  Enabling this setting before planning normally makes the scan fall back to Spark
+  ([#5739](https://github.com/apache/datafusion-comet/issues/5739)).
   A nested timestamp stored as an Arrow dictionary can also return NULL on overflow
   ([#5553](https://github.com/apache/datafusion-comet/issues/5553)).
 - **Reads that Spark rejects.** Comet returns rows where Spark fails the read for `INT` columns

@@ -741,6 +741,29 @@ abstract class ParquetReadSuite extends CometTestBase {
     }
   }
 
+  test("filtered TIMESTAMP_MILLIS reads honor ignoreCorruptFiles at reader construction") {
+    withFilteredMillisFile { path =>
+      Seq(false, true).foreach { cometEnabled =>
+        withSQLConf(
+          CometConf.COMET_ENABLED.key -> cometEnabled.toString,
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.PARQUET_VECTORIZED_READER_BATCH_SIZE.key -> "1",
+          SQLConf.IGNORE_CORRUPT_FILES.key -> "false") {
+          val filtered = spark.read.parquet(path.toString).where("id <=> match_id").select("ts")
+          // Enabling ignoreCorruptFiles at planning would force a Spark scan.
+          val native = collect(filtered.queryExecution.executedPlan) {
+            case _: CometNativeScanExec => true
+          }
+          assert(native.nonEmpty == cometEnabled)
+          withSQLConf(SQLConf.IGNORE_CORRUPT_FILES.key -> "true") {
+            // Spark returns the first batch, then skips the rest of the file on overflow.
+            assert(filtered.collect().toSeq == Seq(Row(new Timestamp(0L))))
+          }
+        }
+      }
+    }
+  }
+
   test("filtered TIMESTAMP_MILLIS reads retain the pushdown setting from reader construction") {
     assume(isSpark40Plus, "Spark 3.5 can translate filters earlier when displaying scan metadata")
     withFilteredMillisFile { path =>
@@ -771,6 +794,27 @@ abstract class ParquetReadSuite extends CometTestBase {
         withSQLConf(pushdown -> "false") {
           val shared = spark.table("global_temp.millis_overflow")
           val filtered = shared.where("id <=> (SELECT min(id) FROM range(2, 4))").select("s.ts")
+          checkSparkAnswerAndOperator(filtered, Seq(classOf[CometNativeScanExec]))
+        }
+      }
+    }
+  }
+
+  test("filtered TIMESTAMP_MILLIS reads respect different case sensitivity in the reader") {
+    withFilteredMillisFile { path =>
+      val owner = spark.newSession()
+      val caseSensitive = SQLConf.CASE_SENSITIVE.key
+      owner.conf.set(SQLConf.USE_V1_SOURCE_LIST.key, "parquet")
+      owner.conf.set(caseSensitive, "true")
+      withGlobalTempView("millis_case") {
+        owner.read
+          .schema("id long, match_id long, TS timestamp")
+          .parquet(path.toString)
+          .createGlobalTempView("millis_case")
+        withSQLConf(caseSensitive -> "false") {
+          // Spark reads missing TS as null. Comet matches ts, whose selected row overflows.
+          val shared = spark.table("global_temp.millis_case")
+          val filtered = shared.where("NOT (id <=> match_id)").select("TS")
           checkSparkAnswerAndOperator(filtered, Seq(classOf[CometNativeScanExec]))
         }
       }
