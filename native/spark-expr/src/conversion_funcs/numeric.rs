@@ -588,7 +588,6 @@ macro_rules! cast_decimal_to_int32_up {
         $dest_array_type:ty,
         $rust_dest_type:ty,
         $dest_type_str:expr,
-        $max_dest_val:expr,
         $precision:expr,
         $scale:expr
     ) => {{
@@ -604,19 +603,16 @@ macro_rules! cast_decimal_to_int32_up {
         // always returns `Ok`, instead of `unary`, which would divide the slots under nulls.
         let output_array: $dest_array_type = match $eval_mode {
             EvalMode::Ansi => cast_array.try_unary(|value| {
-                let truncated = value / divisor;
-                let is_overflow = truncated.abs() > $max_dest_val.into();
-                if is_overflow {
-                    return Err(cast_overflow(
+                <$rust_dest_type>::try_from(value / divisor).map_err(|_| {
+                    cast_overflow(
                         &format!(
                             "{}BD",
                             format_decimal_str(&value.to_string(), $precision as usize, $scale)
                         ),
                         &format!("DECIMAL({},{})", $precision, $scale),
                         $dest_type_str,
-                    ));
-                }
-                Ok(truncated as $rust_dest_type)
+                    )
+                })
             })?,
             _ => cast_array
                 .try_unary(|value| Ok::<_, SparkError>((value / divisor) as $rust_dest_type))?,
@@ -1310,7 +1306,6 @@ pub(crate) fn spark_cast_nonintegral_numeric_to_integral(
                 Int32Array,
                 i32,
                 "INT",
-                i32::MAX,
                 *precision,
                 *scale
             )
@@ -1322,7 +1317,6 @@ pub(crate) fn spark_cast_nonintegral_numeric_to_integral(
                 Int64Array,
                 i64,
                 "BIGINT",
-                i64::MAX,
                 *precision,
                 *scale
             )
