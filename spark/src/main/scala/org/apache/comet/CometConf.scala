@@ -101,8 +101,7 @@ object CometConf extends ShimCometConf {
     conf("spark.comet.write.parquet.enabled")
       .category(CATEGORY_TESTING)
       .doc(
-        "Whether to enable native Parquet write through Comet. When enabled, " +
-          "Comet will intercept Parquet write operations and execute them in Rust. This " +
+        "Whether to enable native Parquet write through Comet. This " +
           "feature is highly experimental and only partially implemented. It should not " +
           "be used in production.")
       .booleanConf
@@ -452,9 +451,9 @@ object CometConf extends ShimCometConf {
       "range",
       defaultValue = false,
       notes = Some(
-        "When enabled, Comet generates the rows of `spark.range` and SQL `range()` in Rust, " +
-          "so the operators above them can run in Comet. It is off by default because " +
-          "it can be slower than Spark when those operators are only cheap expressions, such " +
+        "When enabled, Comet can generate the rows of eligible `spark.range` and SQL " +
+          "`range()` calls in Rust, so the operators above them can run in Comet. It is off " +
+          "by default because it can be slower than Spark when those operators are only cheap expressions, such " +
           "as a filter, which Spark compiles together with the range into one loop"))
   val COMET_EXEC_EMPTY_RELATION_ENABLED: ConfigEntry[Boolean] =
     createExecEnabledConfig("emptyRelation", defaultValue = true)
