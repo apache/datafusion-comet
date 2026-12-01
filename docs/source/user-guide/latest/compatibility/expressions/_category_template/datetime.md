@@ -20,10 +20,9 @@ under the License.
 # Date/Time Expressions
 
 - **TruncTimestamp (date_trunc)**: In non-UTC sessions the native implementation is marked
-  Incompatible and routes through the JVM codegen dispatcher by default, producing Spark-identical
-  results. The native implementation is itself correct for dates within chrono-tz's DST horizon
-  (approximately year 2100; see "Date and Time Functions" below) and can be enabled by setting
-  `spark.comet.expression.TruncTimestamp.allowIncompatible=true`. TimestampNTZ inputs are handled
+  Incompatible, so Comet uses codegen dispatch by default. To opt in to the Rust implementation,
+  set `spark.comet.expression.TruncTimestamp.allowIncompatible=true`; see "Date and Time Functions"
+  and "Timezone Database Versions" below for where its results can differ. TimestampNTZ inputs are handled
   correctly regardless of session timezone (timezone-independent truncation).
 
 ## Date and Time Functions

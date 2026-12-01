@@ -53,7 +53,7 @@ The **Implementation** column records how Comet executes each expression when it
 | Implementation | Meaning |
 | --- | --- |
 | Native | Comet's Rust engine evaluates the expression end to end. |
-| Codegen dispatch | Spark's own generated JVM code is evaluated inside the Comet pipeline. Used when a byte-exact match to Spark matters more than the speedup of a native implementation, or when no native implementation exists. |
+| Codegen dispatch | Spark's own generated JVM code is evaluated inside the Comet pipeline. Used when matching Spark matters more than the speedup of a native implementation, or when no native implementation exists. |
 | Hybrid | Both paths exist. Comet picks between them based on input, and the user can override with `spark.comet.expression.EXPRNAME.allowIncompatible=true` — see [Native and codegen-dispatch implementations](compatibility/index.md#native-and-codegen-dispatch-implementations). |
 | — | No direct wire-up: the row is either planned, is rewritten to another expression before Comet sees it (for example `to_date` → `Cast`), or is handled at the operator level rather than the expression level (for example `explode`, window functions). |
 

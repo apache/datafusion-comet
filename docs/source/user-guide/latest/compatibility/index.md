@@ -33,7 +33,7 @@ This guide documents areas where Comet's behavior is known to differ from Spark.
 - **JSON**: choosing between the Rust and Spark-compatible engines for JSON expressions.
 - **Spark versions**: version-specific known issues and limitations.
 
-## Compatible by default, opt in to native implementations
+## Default implementations and opt-ins
 
 Some expressions offer an opt-in native implementation that can differ from Spark for certain
 inputs. For the cases that require an opt-in, Comet uses Spark's codegen dispatcher by default or
@@ -59,8 +59,9 @@ Some Spark expressions have two implementations in Comet:
 
 - A **codegen-dispatch** implementation that runs Spark's own generated code for the
   expression inside the Comet pipeline (via the Arrow-direct codegen dispatcher), at the cost of
-  one JNI round-trip per batch. Results are subject to Arrow's representation limits, as for
-  `make_interval`. It is gated
+  one JNI round-trip per batch. Results are subject to Arrow's representation limits; for example,
+  `make_interval` cannot return intervals outside Arrow's nanosecond range
+  ([#5279](https://github.com/apache/datafusion-comet/issues/5279)). It is gated
   globally by `spark.comet.exec.scalaUDF.codegen.enabled` (enabled by default); when the
   dispatcher is disabled, cases that need it fall back to Spark.
 - A **native** (Rust / DataFusion) implementation that avoids the JNI round-trip but has
