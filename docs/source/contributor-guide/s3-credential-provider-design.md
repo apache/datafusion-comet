@@ -59,7 +59,7 @@ A provider implementation might be tempted to probe an existing static populated
 
 - The driver JVM hits `S3AFileSystem.initialize` during analysis (raw `s3a://` paths) or during Hadoop catalog manifest reads (Iceberg with Hadoop catalog), so the static is populated there.
 - The driver may not hit `S3AFileSystem` at all under Iceberg with REST catalog plus `S3FileIO`, because `S3FileIO` calls AWS SDK directly without going through the Hadoop layer. The static stays null.
-- On executors, reads through `object_store` (raw Parquet) or `opendal` via `iceberg-rust` (Iceberg) do not instantiate `S3AFileSystem`, so a provider cannot rely on its static having been populated there.
+- On executors, reads through `object_store` (for example raw Parquet) or `opendal` via `iceberg-rust` (Iceberg) do not instantiate `S3AFileSystem`, so a provider cannot rely on its static having been populated there.
 
 Constructing a fresh provider from `catalogProperties` plus `SparkEnv` is the only strategy that works across all four cases. The trade-off is that on the driver (and any JVM where Hadoop S3A is also active), two credential caches now exist for the same identity: one inside the Hadoop signer's provider, one inside the SPI implementation's. The vendor pays for this with a small number of extra AS round-trips on cold starts and TTL boundaries. A future optional optimization could probe the static first and reuse if non-null, falling back to fresh construction otherwise.
 

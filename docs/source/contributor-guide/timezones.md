@@ -106,9 +106,8 @@ JVM to its declared type, and the shuffle writer's `SchemaAlignExec` does the sa
 partitions, so a wrong label disappears at the next stage boundary. `CASE`, `COALESCE` and `IF`
 cast a branch whose Arrow type differs from the others to a common type (`coerce_branch` in
 `native/spark-expr/src/conditional_funcs/case_when.rs`). For a timestamp that cast only changes the
-label, so a mislabelled branch does not fail there either. A test that only projects the result
-passes. The label only matters when the result is compared or feeds another Rust-implemented
-expression.
+label, so a mislabelled branch does not fail there either. Comparing projected values alone can
+miss a wrong label. Strict timestamp-label checks validate the output batch directly.
 
 ## How the session timezone reaches native code
 
@@ -223,9 +222,8 @@ session, including `date_trunc`, `date_format`, `from_unixtime`, `from_utc_times
 `to_utc_timestamp`, `make_timestamp` and `to_timestamp`. Their serdes route the cases that Comet's
 Rust code cannot handle through the JVM codegen dispatcher, as they do for a session timezone that
 `CometTimeZone.nativeId` cannot express. For `make_timestamp`, and for `to_timestamp` with a
-format, that is every case. The dispatcher runs Spark's generated code with the `timeZoneId`
-stamped on the expression, so the results match Spark, and its Arrow output is labelled `"UTC"`
-like everything else.
+format, that is every case. The dispatcher runs Spark's generated code with the expression's
+`timeZoneId`. Its Arrow output follows the timestamp-labelling rules above.
 
 ## Guidelines
 

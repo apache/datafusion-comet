@@ -164,7 +164,7 @@ Off-heap Memory:                            │
 └──────────────────┘
 ```
 
-**Key Point**: The actual data buffers are shared zero-copy; the Rust side only takes pointers to the off-heap buffers.
+**Key Point**: The C Stream shares compatible Arrow buffers without copying. Comet rebuilds a string column when it needs to repair invalid UTF-8.
 
 ### Ownership and Lifecycle
 
@@ -269,7 +269,7 @@ Python runner rebases the same way before it sends a batch to the worker. All th
 
 ### Ownership and Lifecycle
 
-The Rust side allocates the data, and the JVM references it without copying:
+Rust exports the output buffers, and the JVM retains references to them without copying:
 
 - The `FFI_ArrowArray` that `move_to_spark` writes holds a reference to the column's arrow-rs buffers, and its release
   callback drops that reference.
@@ -294,9 +294,9 @@ resident until the JVM closes it. See [Crossing the FFI boundary](memory_managem
 
 ### Rust → JVM
 
-| Scenario  | Ownership                           | Action Required                                              |
-| --------- | ----------------------------------- | ------------------------------------------------------------ |
-| All cases | Rust side allocates, JVM references | JVM must call `close()` to trigger the Rust release callback |
+| Scenario  | Ownership                 | Action Required                                              |
+| --------- | ------------------------- | ------------------------------------------------------------ |
+| All cases | Rust exports, JVM retains | JVM must call `close()` to trigger the Rust release callback |
 
 ## Further Reading
 
