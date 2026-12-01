@@ -323,11 +323,10 @@ object CometStructsToJson extends CometExpressionSerde[StructsToJson] {
 ##### Example: Unsupported note
 
 ```scala
-object CometSortArray extends CometExpressionSerde[SortArray] {
+object CometAverage extends CometAggregateExpressionSerde[Average] {
 
   override def getUnsupportedReasons(): Seq[String] = Seq(
-    "Nested arrays with `Struct` or `Null` child values are not supported natively and will" +
-      " fall back to Spark.")
+    "YearMonthIntervalType and DayTimeIntervalType inputs are not supported")
 
   // ... convert ...
 }
