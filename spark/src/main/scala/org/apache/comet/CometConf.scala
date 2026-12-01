@@ -1327,8 +1327,9 @@ object CometConf extends ShimCometConf {
           "timestamp with a different timezone than Comet's convention, which is `UTC` for " +
           "`TimestampType` and no timezone for `TimestampNTZType`. Every output batch of such " +
           "a plan is checked against the Spark output types, and the casts that scans and the " +
-          "native shuffle writer would otherwise apply to repair a label fail instead. A label " +
-          "never changes the values, so comparing results cannot detect it, but inside a " +
+          "native shuffle writer would otherwise apply to repair a label fail instead. " +
+          "Relabelling leaves the stored microseconds unchanged, so comparing projected " +
+          "timestamp values alone can miss an incorrect label, but inside a " +
           "Rust-implemented plan a wrong label breaks comparisons and type coercion, and a " +
           "missing one makes kernels read the values as wall-clock time. Enabled for all " +
           "Comet test suites via `CometTestBase`.")

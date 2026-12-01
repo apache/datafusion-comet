@@ -19,7 +19,7 @@ under the License.
 
 # S3 Credential Providers
 
-Comet's native readers and native Iceberg writer normally fetch S3 credentials from the standard AWS credential chain (static keys, instance profiles, environment variables, etc.). Some clusters use a vendor-managed mechanism instead, where credentials are issued per request based on a JWT or per S3 path. For those clusters, Comet supports loading a vendor-supplied bridge class that routes every credential request from the Rust side through the vendor's Java code.
+Comet's native readers and native Iceberg writer normally fetch S3 credentials from the standard AWS credential chain (static keys, instance profiles, environment variables, etc.). Some clusters use a vendor-managed mechanism instead, where credentials are issued per request based on a JWT or per S3 path. For those clusters, Comet can use a vendor-supplied bridge to obtain S3 credentials from Java.
 
 ## Do I need this?
 

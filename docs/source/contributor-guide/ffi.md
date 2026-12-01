@@ -274,7 +274,7 @@ Rust exports the output buffers, and the JVM retains references to them without 
 - The `FFI_ArrowArray` that `move_to_spark` writes holds a reference to the column's arrow-rs buffers, and its release
   callback drops that reference.
 - On import, Arrow Java wraps each arrow-rs buffer in an `ArrowBuf`. Closing the last `ArrowBuf` over an imported
-  column runs its release callback, and the buffers are freed once no Rust reference to them remains.
+  column runs the export's release callback. The buffers remain live while any owner still holds a reference.
 - `CometExecIterator` closes the batch it returned when the consumer next calls `hasNext` or `next`, and on
   `close()`. A batch is therefore valid only until the consumer asks for the next one, and a consumer that keeps the
   data longer has to copy it.

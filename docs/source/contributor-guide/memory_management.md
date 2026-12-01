@@ -564,9 +564,9 @@ out of the share that the task's operators that can spill divide.
 
 ## Crossing the FFI boundary
 
-Batches move between the JVM and Rust over the Arrow C Data and C Stream interfaces, which are
-zero-copy. Nothing is copied, so the _allocator_ that produced a batch and the _runtime_ that
-decides when it dies can be on opposite sides of the boundary. See [Arrow FFI](ffi.md) for the
+Batches move between the JVM and Rust over the Arrow C Data and C Stream interfaces, which let the
+JVM and Rust share compatible buffers without copying. So the _allocator_ that produced a batch and
+the _runtime_ that decides when it dies can be on opposite sides of the boundary. See [Arrow FFI](ffi.md) for the
 mechanics; what matters here is who is charged and who controls the lifetime.
 
 Two things are easy to conflate here. The _allocator_ of a buffer determines which process-level
@@ -576,9 +576,9 @@ which side of the boundary the bytes came from.
 
 **JVM → Rust (`ScanExec`).** The JVM allocates the Arrow buffers from a child of
 `CometArrowAllocator` and exports the whole per-partition iterator once as an `ArrowArrayStream`.
-`ScanExec` imports each batch through arrow-rs's `ArrowArrayStreamReader` and keeps every column as
-an `Arc` clone of the imported buffers; the JVM decodes dictionaries before export, so there is
-nothing to unpack. Those bytes stay where Java Arrow put them and are pinned for as long as any Rust
+`ScanExec` imports each batch through arrow-rs's `ArrowArrayStreamReader` and retains compatible
+imported buffers without copying; the JVM decodes dictionaries before export, so there is nothing
+to unpack. Those shared bytes stay where Java Arrow put them and are pinned for as long as any Rust
 reference survives. They are invisible to Spark's `TaskMemoryManager`, and `CometArrowAllocator` is
 unbounded, so nobody charged for them at allocation time. Whether they are charged _later_ depends
 on who holds them. DataFusion's `ExternalSorter` reserves `get_reserved_bytes_for_record_batch` for
@@ -758,8 +758,7 @@ much they matter:
   resident on either side with no reservation covering it, because reservations are made and
   withdrawn by individual operators while the bytes outlive them.
 - **Spark cannot make Rust-implemented operators spill.** `NativeMemoryConsumer.spill()` returns
-  `0`, so Comet's reservations are released only when such an operator decides to spill on its own
-  failed `try_grow`. JVM consumers in the same task can be starved behind them.
+  `0`, so Spark cannot ask these operators to release reservations by spilling. JVM consumers in the same task can be starved behind them.
 
 [Issue #4576](https://github.com/apache/datafusion-comet/issues/4576) tracks work on the first two.
 
