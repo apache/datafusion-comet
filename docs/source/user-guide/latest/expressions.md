@@ -24,8 +24,6 @@ expression. Comet accelerates expressions either with a native (Rust) implementa
 dispatching to a Spark-compatible codegen path. When an expression is not supported, Comet
 transparently falls back to Spark for that part of the plan; results are unaffected.
 
-Expressions marked ✅ Supported are enabled by default.
-
 Some ✅ Supported expressions have specific incompatible cases that are not run by default.
 Those cases must be opted into per expression with
 `spark.comet.expression.EXPRNAME.allowIncompatible=true` (where `EXPRNAME` is the Spark
@@ -43,7 +41,7 @@ Most expressions can also be disabled with `spark.comet.expression.EXPRNAME.enab
 
 | Status | Meaning |
 | --- | --- |
-| ✅ Supported | Comet supports this expression by default for at least some inputs. Some inputs or forms may fall back to Spark or need an opt-in; see the row and [Default implementations and opt-ins](compatibility/index.md#default-implementations-and-opt-ins) for known differences from Spark. |
+| ✅ Supported | Comet supports this expression for at least some inputs or forms. An opt-in may be required, and some inputs or forms may fall back to Spark; see the row and [Default implementations and opt-ins](compatibility/index.md#default-implementations-and-opt-ins) for known differences from Spark. |
 | 🔜 Planned | Intended; tracked by an open issue or pull request. |
 
 ## Implementation legend
