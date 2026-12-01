@@ -381,6 +381,15 @@ With `spark.comet.write.parquet.enabled=true`:
   `spark.comet.batchSize` so that a batch holds fewer rows
   ([#7254](https://github.com/apache/datafusion-comet/issues/7254)).
 
+### Writes that fail where Spark succeeds
+
+With `spark.comet.write.parquet.enabled=true`:
+
+- **Row groups that outgrow the memory pool.** The native writer cuts row groups by estimated
+  encoded size, not by the memory it holds, and it cannot spill. With wide or nested rows, the
+  open row group can outgrow the off-heap pool and fail the task
+  ([#5304](https://github.com/apache/datafusion-comet/issues/5304)).
+
 ### Differences that are not Comet bugs
 
 - **Field-id reads with a read schema that swaps two nested field names.** With
