@@ -172,6 +172,13 @@ under the License.
 </li>
 
 
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../download.html">
+    Download
+  </a>
+</li>
+
+
 <li class="nav-item current active">
   <a class="nav-link nav-internal" href="index.html">
     Contributor Guide
@@ -284,6 +291,13 @@ under the License.
 <li class="nav-item ">
   <a class="nav-link nav-internal" href="../user-guide/index.html">
     User Guide
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../download.html">
+    Download
   </a>
 </li>
 
@@ -622,6 +636,7 @@ instructions on each step.</p>
 <li class="task-list-item"><p><input class="task-list-item-checkbox" disabled="disabled" type="checkbox"> Once the vote passes:</p>
 <ul class="contains-task-list">
 <li class="task-list-item"><p><input class="task-list-item-checkbox" disabled="disabled" type="checkbox"> Publish source tarball</p></li>
+<li class="task-list-item"><p><input class="task-list-item-checkbox" disabled="disabled" type="checkbox"> Update the download page</p></li>
 <li class="task-list-item"><p><input class="task-list-item-checkbox" disabled="disabled" type="checkbox"> Create GitHub release</p></li>
 <li class="task-list-item"><p><input class="task-list-item-checkbox" disabled="disabled" type="checkbox"> Promote Maven artifacts to production</p></li>
 <li class="task-list-item"><p><input class="task-list-item-checkbox" disabled="disabled" type="checkbox"> Push the release tag</p></li>
@@ -1085,6 +1100,15 @@ released to Maven Central.</p>
 </pre></div>
 </div>
 </section>
+<section id="update-the-download-page">
+<h3>Update the Download Page<a class="headerlink" href="#update-the-download-page" title="Link to this heading">#</a></h3>
+<p>After uploading the tarball, wait at least one hour for it to propagate, as required by the
+<a class="reference external" href="https://www.apache.org/legal/release-policy.html#release-announcements">ASF release policy</a>. Then update
+<code class="docutils literal notranslate"><span class="pre">docs/source/download.md</span></code>: replace the previous version in every file name and link, including the
+<code class="docutils literal notranslate"><span class="pre">user-guide/&lt;major&gt;.&lt;minor&gt;/</span></code> links, with the new one. Open a pull request against the main branch and wait for it
+to merge and the site to deploy. Before sending the announcement, check that the live download page shows the new
+version and that its download links work.</p>
+</section>
 <section id="create-a-release-in-the-github-repository">
 <h3>Create a release in the GitHub repository<a class="headerlink" href="#create-a-release-in-the-github-repository" title="Link to this heading">#</a></h3>
 <p>Go to https://github.com/apache/datafusion-comet/releases and create a release for the release tag, and paste the
@@ -1108,7 +1132,7 @@ git<span class="w"> </span>push<span class="w"> </span>apache<span class="w"> </
 <ul class="simple">
 <li><p>The release version</p></li>
 <li><p>A link to the release notes / changelog</p></li>
-<li><p>A link to the download page or Maven coordinates</p></li>
+<li><p>A link to the <a class="reference internal" href="../download.html"><span class="std std-doc">download page</span></a></p></li>
 <li><p>Thanks to everyone who contributed and voted</p></li>
 </ul>
 </section>
@@ -1262,6 +1286,7 @@ See <a class="reference internal" href="#release-cycle">Release Cycle</a>.</p>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#publishing-binary-releases">Publishing Binary Releases</a><ul class="nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#publishing-source-tarball">Publishing Source Tarball</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#update-the-download-page">Update the Download Page</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#create-a-release-in-the-github-repository">Create a release in the GitHub repository</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#publishing-maven-artifacts">Publishing Maven Artifacts</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#push-a-release-tag-to-the-repo">Push a release tag to the repo</a></li>

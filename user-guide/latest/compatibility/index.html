@@ -173,6 +173,13 @@ under the License.
 
 
 <li class="nav-item ">
+  <a class="nav-link nav-internal" href="../../../download.html">
+    Download
+  </a>
+</li>
+
+
+<li class="nav-item ">
   <a class="nav-link nav-internal" href="../../../contributor-guide/index.html">
     Contributor Guide
   </a>
@@ -284,6 +291,13 @@ under the License.
 <li class="nav-item current active">
   <a class="nav-link nav-internal" href="../../index.html">
     User Guide
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../../../download.html">
+    Download
   </a>
 </li>
 
@@ -1026,14 +1040,18 @@ For example, with a Parquet batch read in the order <code class="docutils litera
 <p>Spark returns <code class="docutils literal notranslate"><span class="pre">'0'</span></code> after the first row matches. Comet can evaluate the filter predicate on the
 second row in the same batch and raise <code class="docutils literal notranslate"><span class="pre">CAST_INVALID_INPUT</span></code>. SQL without <code class="docutils literal notranslate"><span class="pre">ORDER</span> <span class="pre">BY</span></code> does not
 guarantee this input order; the example describes a physical scan order that exposes the difference.</p>
-<p>Comet caps projection input when a collect limit directly consumes the projection. This protects
-that projection’s expressions, but does not bound evaluation inside its child operators. Throwing
-filter predicates and projections beneath non-collect <code class="docutils literal notranslate"><span class="pre">LocalLimit</span></code> / <code class="docutils literal notranslate"><span class="pre">GlobalLimit</span></code> plans, such as
-a <code class="docutils literal notranslate"><span class="pre">LIMIT</span></code> inside a subquery, remain affected. These existing limitations and the investigation of
-already-ordered <code class="docutils literal notranslate"><span class="pre">TakeOrderedAndProject</span></code> inputs are tracked in
+<p>With <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.localLimit.enabled=true</span></code> (the default), Comet caps projection input at the
+limit when <code class="docutils literal notranslate"><span class="pre">CollectLimit</span></code>, <code class="docutils literal notranslate"><span class="pre">LocalLimit</span></code>, or <code class="docutils literal notranslate"><span class="pre">GlobalLimit</span></code> directly consumes the projection. This
+protects the projection’s expressions from evaluating rows beyond the limit, but does not bound
+evaluation inside its child operators. Throwing filter predicates and a second projection below
+the first remain affected. These limitations and the investigation of already-ordered
+<code class="docutils literal notranslate"><span class="pre">TakeOrderedAndProject</span></code> inputs are tracked in
 <a class="reference external" href="https://github.com/apache/datafusion-comet/issues/7147">#7147</a>.</p>
 <p>An error on a row absent from the final result is not always a mismatch: Spark can also need to
-evaluate that row, for example to sort the input or process an <code class="docutils literal notranslate"><span class="pre">OFFSET</span></code> prefix.</p>
+evaluate that row, for example to sort the input or process an <code class="docutils literal notranslate"><span class="pre">OFFSET</span></code> prefix. The projection
+input cap includes that prefix. When <code class="docutils literal notranslate"><span class="pre">GlobalLimit</span></code> and the projection share a whole-stage codegen
+stage, Spark can skip evaluating the prefix, while Comet still evaluates it. Comet can therefore
+raise an error that Spark does not. The input cap does not address this existing difference.</p>
 </section>
 <section id="ansi-mode-error-classes-and-messages">
 <h2>ANSI-mode error classes and messages<a class="headerlink" href="#ansi-mode-error-classes-and-messages" title="Link to this heading">#</a></h2>

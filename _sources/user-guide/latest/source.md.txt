@@ -28,6 +28,8 @@ This documentation is for the current development version of Comet. Published so
 To use this version of Comet, see the following section on building from the GitHub repository.
 
 
+Official source releases, with their signatures and checksums, are listed on the [Download](../../download.md) page.
+
 
 ## Building from the GitHub repository
 
