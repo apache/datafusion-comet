@@ -950,7 +950,10 @@ plain Spark + Iceberg <code class="docutils literal notranslate"><span class="pr
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">number</span> <span class="pre">of</span> <span class="pre">file</span> <span class="pre">splits</span> <span class="pre">processed</span></code></p></td>
 <td><p>File scan tasks (splits) read by this scan.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">scan</span> <span class="pre">time</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">number</span> <span class="pre">of</span> <span class="pre">file</span> <span class="pre">splits</span> <span class="pre">with</span> <span class="pre">filters</span> <span class="pre">not</span> <span class="pre">pushed</span> <span class="pre">for</span> <span class="pre">a</span> <span class="pre">narrower</span> <span class="pre">column</span> <span class="pre">type</span></code></p></td>
+<td><p>File scan tasks whose data file stores a filtered column with a narrower type than the table, so their filter is applied only after the scan (<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/7138">#7138</a>).</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">scan</span> <span class="pre">time</span></code></p></td>
 <td><p>Time spent in the native scan’s record-batch polling, covering the iceberg-rust reader plus Comet’s schema adaptation. It excludes time the stream spends waiting between polls, so it is decode/compute time, not end-to-end scan latency. This differs from the <code class="docutils literal notranslate"><span class="pre">scan</span> <span class="pre">time</span></code> under <code class="docutils literal notranslate"><span class="pre">CometBatchScan</span></code>, which times batch reads from a DataSource V2 reader.</p></td>
 </tr>
 </tbody>
