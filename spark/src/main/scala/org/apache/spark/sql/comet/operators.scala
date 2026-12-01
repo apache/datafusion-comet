@@ -2747,6 +2747,10 @@ abstract class CometBaseAggregateExec
 
   def dynamicFilterEnabled: Boolean = nativeOp.getHashAgg.getDynamicFilterEnabled
 
+  /** The Spark aggregate this operator came from, over `children`, for a fall back to Spark. */
+  def restoreSparkPlan(children: Seq[SparkPlan]): SparkPlan =
+    originalPlan.withNewChildren(children)
+
   // The aggExprs could be empty. For example, if the aggregate functions only have
   // distinct aggregate functions or only have group by, the aggExprs is empty and
   // modes is empty too.
@@ -2844,6 +2848,12 @@ case class CometHashAggregateExec(
     this.copy(child = newChild)
 }
 
+/**
+ * `droppedInputSort` holds the order of the `SortExec` on the grouping keys that Spark planned
+ * below the aggregate, when `CometExecRule` has run the aggregate without it (see
+ * `CometConf.COMET_EXEC_SORT_AGGREGATE_DROP_INPUT_SORT_ENABLED`). A partial aggregate without its
+ * sort no longer orders its output, so `orderedOutput` is false.
+ */
 case class CometSortAggregateExec(
     override val nativeOp: Operator,
     override val originalPlan: SparkPlan,
@@ -2854,8 +2864,21 @@ case class CometSortAggregateExec(
     resultExpressions: Seq[NamedExpression],
     input: Seq[Attribute],
     child: SparkPlan,
-    override val serializedPlanOpt: SerializedPlan)
+    override val serializedPlanOpt: SerializedPlan,
+    droppedInputSort: Option[Seq[SortOrder]] = None,
+    orderedOutput: Boolean = true)
     extends CometBaseAggregateExec {
+
+  override def outputOrdering: Seq[SortOrder] =
+    if (orderedOutput) super.outputOrdering else Nil
+
+  // Spark's sort aggregate reads its input in grouping-key order, so put the sort back.
+  override def restoreSparkPlan(children: Seq[SparkPlan]): SparkPlan =
+    droppedInputSort match {
+      case Some(order) =>
+        originalPlan.withNewChildren(children.map(SortExec(order, global = false, _)))
+      case None => super.restoreSparkPlan(children)
+    }
 
   override protected def withNewChildInternal(newChild: SparkPlan): SparkPlan =
     this.copy(child = newChild)

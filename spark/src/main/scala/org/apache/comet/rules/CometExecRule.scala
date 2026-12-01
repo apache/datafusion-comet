@@ -27,7 +27,7 @@ import scala.jdk.CollectionConverters._
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Expression, SortOrder}
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateMode, Final, Partial, PartialMerge}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateMode, Complete, Final, Partial, PartialMerge}
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -69,6 +69,37 @@ import org.apache.comet.serde.operator._
 import org.apache.comet.shims.{CometTypeShim, ShimCometMergeRows, ShimCometStreaming, ShimCometWindowGroupLimit, ShimSubqueryBroadcast}
 
 object CometExecRule {
+
+  /**
+   * Aggregate functions, by class name, whose result depends on the order of their input within a
+   * group, so that a sort aggregate keeps the sort below it.
+   */
+  private[rules] val ORDER_SENSITIVE_AGGREGATES: Set[String] =
+    Set("First", "Last", "CollectList", "ListAgg")
+
+  /**
+   * `op`, the native plan of an aggregate, with its `HashAggregate` (under the result
+   * `Projection`, if there is one) reading the input of the `Sort` below it and
+   * `ordered_by_grouping_keys` set to `orderedOutput`. None when there is no such `Sort`.
+   */
+  private[rules] def withoutAggregateInputSort(
+      op: Operator,
+      orderedOutput: Boolean): Option[Operator] = {
+    def rewrite(agg: Operator): Option[Operator] = {
+      val sort = if (agg.getChildrenCount == 1) agg.getChildren(0) else return None
+      if (!agg.hasHashAgg || !sort.hasSort || sort.getChildrenCount != 1) return None
+      Some(
+        agg.toBuilder
+          .setChildren(0, sort.getChildren(0))
+          .setHashAgg(agg.getHashAgg.toBuilder.setOrderedByGroupingKeys(orderedOutput))
+          .build())
+    }
+    if (op.hasProjection && op.getChildrenCount == 1) {
+      rewrite(op.getChildren(0)).map(agg => op.toBuilder.setChildren(0, agg).build())
+    } else {
+      rewrite(op)
+    }
+  }
 
   // setLogicalLink promotes an inherited link to a direct link and also rewrites descendants.
   private[rules] def copyLogicalLinks(
@@ -306,6 +337,72 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
     }
   }
 
+  /**
+   * Runs native sort aggregates without the sort on their grouping keys that Spark planned below
+   * them. Spark plans a sort aggregate when its aggregation buffer cannot hold a value, such as a
+   * string `min` or `max`. The native aggregate hashes its groups whatever its input order, so
+   * the sort, which buffers and can spill the whole input, is needed only for the order Spark
+   * expects of the output:
+   *
+   *   - A partial aggregate under a shuffle drops the sort and no longer reports an ordering; the
+   *     shuffle discards it anyway, and Spark sorts again below the final aggregate.
+   *   - A final or complete aggregate drops the sort and keeps `ordered_by_grouping_keys`, so the
+   *     native planner sorts the aggregated rows, one per group, to keep the order Spark reports
+   *     and may have removed a sort above on the strength of.
+   *
+   * This runs after the conversion pass, so it only removes a sort that converted together with
+   * its aggregate; a sort below an aggregate that stays in Spark is never touched. An aggregate
+   * that later falls back to Spark gets its sort back from `restoreSparkPlan`.
+   */
+  private def dropSortAggregateInputSorts(plan: SparkPlan): SparkPlan = {
+    def isFinal(agg: CometSortAggregateExec): Boolean =
+      agg.modes.nonEmpty && agg.modes.forall(m => m == Final || m == Complete)
+    def isPartial(agg: CometSortAggregateExec): Boolean =
+      agg.modes.nonEmpty && agg.modes.forall(m => m == Partial || m == PartialMerge)
+
+    plan.transformUp {
+      case exchange: ShuffleExchangeLike =>
+        exchange.child match {
+          case agg: CometSortAggregateExec if isPartial(agg) =>
+            withoutInputSort(agg, orderedOutput = false)
+              .map(newAgg => exchange.withNewChildren(Seq(newAgg)))
+              .getOrElse(exchange)
+          case _ => exchange
+        }
+      case agg: CometSortAggregateExec if isFinal(agg) =>
+        withoutInputSort(agg, orderedOutput = true).getOrElse(agg)
+    }
+  }
+
+  /**
+   * `agg` reading the input of the `CometSortExec` below it, or None when that sort is not the
+   * one Spark planned for the aggregate, when an aggregate function depends on the order of its
+   * input, or when the native plan was already serialized.
+   */
+  private def withoutInputSort(
+      agg: CometSortAggregateExec,
+      orderedOutput: Boolean): Option[CometSortAggregateExec] = {
+    val sort = agg.child match {
+      case sort: CometSortExec => sort
+      case _ => return None
+    }
+    val required = agg.originalPlan.requiredChildOrdering.headOption.getOrElse(Nil)
+    val isGroupingSort = required.nonEmpty && sort.sortOrder.length == required.length &&
+      SortOrder.orderingSatisfies(sort.sortOrder, required)
+    val orderSensitive = agg.aggregateExpressions.exists { expr =>
+      CometExecRule.ORDER_SENSITIVE_AGGREGATES.contains(
+        expr.aggregateFunction.getClass.getSimpleName)
+    }
+    if (!isGroupingSort || orderSensitive || agg.serializedPlanOpt.isDefined) return None
+    CometExecRule.withoutAggregateInputSort(agg.nativeOp, orderedOutput).map { nativeOp =>
+      agg.copy(
+        nativeOp = nativeOp,
+        child = sort.child,
+        droppedInputSort = Some(sort.sortOrder),
+        orderedOutput = orderedOutput)
+    }
+  }
+
   private def shouldSkipCometShuffle(s: ShuffleExchangeExec): Boolean =
     s.getTagValue(CometExecRule.SKIP_COMET_SHUFFLE_TAG).isDefined
 
@@ -332,7 +429,7 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
    * when AQE replans the exchange without its Final, and records why the Partial stays in Spark.
    */
   private def restoreSparkPartial(agg: CometBaseAggregateExec, reason: String): SparkPlan = {
-    val partial = agg.originalPlan.withNewChildren(agg.children)
+    val partial = agg.restoreSparkPlan(agg.children)
     partial.setTagValue(CometExecRule.COMET_UNSAFE_PARTIAL, reason)
     withFallbackReason(partial, reason)
   }
@@ -371,6 +468,8 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
             // Only the outer TopK owns Spark's original offset and projection. If a future
             // fused input can contain a restored aggregate, remove its inserted local node.
             case _: CometLocalTopKExec => children.head
+            case agg: CometBaseAggregateExec =>
+              withFallbackReason(agg.restoreSparkPlan(children), reason)
             // A native ancestor embeds its old child in nativeOp. Replacing only its SparkPlan
             // child would leave the incompatible native partial in that serialized plan.
             case comet: CometExec =>
@@ -1233,6 +1332,10 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
         newPlan = revertRedundantColumnarShuffle(newPlan)
       }
 
+      if (CometConf.COMET_EXEC_SORT_AGGREGATE_DROP_INPUT_SORT_ENABLED.get(conf)) {
+        newPlan = dropSortAggregateInputSorts(newPlan)
+      }
+
       // Set up logical links
       newPlan = newPlan.transform {
         case op: CometExec =>
@@ -2027,7 +2130,7 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
           if agg.modes.forall(m => m == Partial || m == PartialMerge) =>
         val merges = agg.aggregateExpressions.nonEmpty
         revertChain(agg.child, belowNativeMerge || merges).map { child =>
-          val restored = agg.originalPlan.withNewChildren(Seq(child))
+          val restored = agg.restoreSparkPlan(Seq(child))
           // A native PartialMerge decodes a Spark partial's collect_list / collect_set buffer,
           // so without the tag the transform below would convert the restored merge again.
           if (merges) {
