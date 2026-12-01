@@ -294,9 +294,8 @@ class CometExecIteratorLifecycleSuite extends CometTestBase {
   }
 
   test("a limit met by the first input batch does not pull the next one") {
-    // Native pulls JVM input only when the plan waits for it. An operator above the scan, such as
-    // a batch split, can still hold rows the limit needs, so pulling before each poll would read
-    // the input again, which here throws.
+    // Native pulls JVM input only when the plan waits for it. The first batch already meets the
+    // limit, so pulling before each poll would read the input again, which here throws.
     val allocator = CometArrowAllocator.newChildAllocator("limit-read-ahead", 0, Long.MaxValue)
     try {
       withTaskContext(4650000L) {

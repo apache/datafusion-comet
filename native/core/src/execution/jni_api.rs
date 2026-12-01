@@ -1642,8 +1642,8 @@ fn execute_plan(
         exec_context.root_op = Some(root_op);
     }
     // JVM input is pulled only after a poll returns `Pending`, in `next_batch` below, never before
-    // the first poll. An operator above a scan, such as a `BatchSplitExec`, can still hold rows of
-    // the last batch it took, and a limit can finish on them without the JVM producing another.
+    // the first poll. A plan can finish on the batch it already took: a limit that batch meets
+    // ends the stream without the JVM producing another.
 
     // Wait no later than when metrics are due, so a plan that runs long before its first batch,
     // such as a native shuffle write, still publishes on the interval. A publish while waiting
