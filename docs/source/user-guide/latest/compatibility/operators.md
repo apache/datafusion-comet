@@ -177,8 +177,7 @@ an operator above the join relies on the order.
 An outer join falls back to Spark when Comet cannot check the order Spark reports and that order
 reaches the join through an input from the JVM or through a nested loop join. Spark keeps the rows
 in the order they arrive. One such input is a checkpointed RDD whose rows Comet converts to Arrow.
-Another is a cache written by an
-outer hash join whose own probe input was not a scan
+Another is a cache written by an outer hash join whose own probe input was not a scan
 ([#6922](https://github.com/apache/datafusion-comet/issues/6922)). The output of a nested loop
 join can already be out of order when it reaches the join
 ([#6898](https://github.com/apache/datafusion-comet/issues/6898)).

@@ -143,10 +143,10 @@ timezone and then return the result labelled `"UTC"`. That applies both to the d
 DataFusion's own datetime functions take their timezone from the argument's label, or from
 `datafusion.execution.time_zone`, which Comet leaves unset. Wiring one of them in for a
 timezone-aware Spark expression therefore evaluates it in UTC, unless the session timezone is
-passed explicitly. For example, `to_char` formats in the input's label, which is why Comet uses it
-for `date_format` only in UTC sessions. With
-`spark.comet.expression.DateFormatClass.allowIncompatible=true` it uses `to_char` in other sessions
-too, and the result is formatted in UTC.
+passed explicitly. For example, `to_char` formats in the input's label. Comet uses it for
+whitelisted literal `date_format` patterns in UTC sessions by default. Setting
+`spark.comet.expression.DateFormatClass.allowIncompatible=true` also allows those patterns to use
+`to_char` in non-UTC sessions, where it still formats in UTC.
 
 ### Parsing timezone IDs
 

@@ -329,12 +329,13 @@ object CometConf extends ShimCometConf {
   val COMET_CONVERT_FROM_TYPED_DATASET_ENABLED: ConfigEntry[Boolean] =
     conf("spark.comet.convert.typedDataset.enabled")
       .category(CATEGORY_EXEC)
-      .doc("When enabled, the output of typed Dataset operations, such as `map`, `flatMap`, " +
-        "`mapPartitions` and `groupByKey(...).mapGroups`, will be converted to Arrow format so " +
-        "that the operators above them can run in Comet. The user function still runs in " +
-        "Spark. This pays off when the operators above do enough work, such as an " +
-        "aggregation over many groups, and can be slower when they are cheap, such as an " +
-        "aggregation over a few groups after a selective filter.")
+      .doc(
+        "Allows Comet to convert the eligible output of typed Dataset operations, such as " +
+          "`map`, `flatMap`, `mapPartitions` and `groupByKey(...).mapGroups`, to Arrow so " +
+          "that the operators above them can run in Comet. The user function still runs in " +
+          "Spark. This pays off when the operators above do enough work, such as an " +
+          "aggregation over many groups, and can be slower when they are cheap, such as an " +
+          "aggregation over a few groups after a selective filter.")
       .booleanConf
       .createWithDefault(false)
 
@@ -1464,9 +1465,8 @@ object CometConf extends ShimCometConf {
           "capped by the broadcast threshold), so the row to Arrow copy is usually cheap - " +
           "though an explicit BROADCAST hint or a selective filter above the scan can make it " +
           "larger. With dynamic partition pruning the dimension is also read a second time for " +
-          "the pruning subquery. This setting does not enable conversion of Parquet, JSON, CSV " +
-          "or Text scans. Set this to false to keep such build sides on " +
-          "Spark.")
+          "the pruning subquery. Set this to false to keep such build sides on Spark. This " +
+          "setting does not enable conversion of Spark's Parquet, JSON, CSV or Text scans.")
       .booleanConf
       .createWithDefault(true)
 

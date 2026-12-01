@@ -109,7 +109,7 @@ the scan can make the copied volume larger, and with dynamic partition pruning t
 a second time for the pruning subquery. Set `spark.comet.convert.broadcastBuildSide.enabled=false` to
 keep such build sides on Spark.
 
-This setting does not enable conversion of Parquet, JSON, CSV or Text scans. A Text file
+This setting does not enable conversion of Spark's Parquet, JSON, CSV or Text scans. A Text file
 can hold bytes that are not valid UTF-8 (see [Text](#text)), so a Text lookup table stays on Spark
 unless `spark.comet.convert.text.enabled` is set.
 

@@ -284,9 +284,8 @@ operator reads a relation cached in Comet's format depends on the scan below it:
   `spark.sql.inMemoryColumnarStorage.enableVectorizedReader` (on by default) and whole-stage
   code generation all enabled, and applies to relations of at most `spark.sql.codegen.maxFields`
   fields (100 by default, counting nested fields), beyond which Spark reads a cached relation only
-  as rows. It is
-  not applied in plan-only mode (`spark.comet.explain.planOnly.enabled`), where Spark executes its
-  own plan unchanged.
+  as rows. It is not applied in plan-only mode (`spark.comet.explain.planOnly.enabled`), where
+  Spark executes its own plan unchanged.
 - Otherwise the scan's row reader decodes each batch and writes its rows into one reused
   `UnsafeRow`. That covers Comet or `spark.comet.exec.inMemoryCache.enabled` turned off at runtime,
   and operators that do not take part in code generation, such as exchanges and limits, or a query
