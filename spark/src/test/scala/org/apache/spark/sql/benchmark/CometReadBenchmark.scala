@@ -542,10 +542,6 @@ class CometReadBaseBenchmark extends CometBenchmarkBase {
         sortedLgStrFilterScanBenchmark(v, fractionOfZeros)
       }
     }
-
-    runBenchmarkWithTable("binaryAsString Scan", 1024 * 1024 * 10) { v =>
-      binaryAsStringScanBenchmark(v)
-    }
   }
 }
 
