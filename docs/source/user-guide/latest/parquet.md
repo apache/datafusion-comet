@@ -217,13 +217,13 @@ page-index, and bloom-filter pruning happen regardless of this flag whenever Spa
 `spark.sql.parquet.filterPushdown` is on, except for filters that compare `FLOAT` or `DOUBLE` values,
 which do not prune while this flag is on (see [Floating-point Number Comparison](compatibility/floating-point.md)).
 
-With `spark.sql.parquet.binaryAsString=true`, filters on a top-level string column prune as usual
-when Comet reads it as Arrow `Utf8`, as it does for strings written by Spark. When Comet reads
+With `spark.sql.parquet.binaryAsString=true`, static filters on a top-level string column prune as
+usual when Comet reads it as Arrow `Utf8`, as it does for strings written by Spark. When Comet reads
 the column as Arrow `Binary`, as it normally does for Parquet `ENUM` and unannotated `BINARY`,
 `IS [NOT] NULL` can still prune, as can `=` and `IN` when their literals contain no `U+FFFD`.
 Ranges and `LIKE` compare decoded strings and cannot use the column's statistics to skip row
 groups. A range such as `value < 'two'` on an `ENUM` column can therefore read more row groups
-with the setting on than with it off.
+with the setting on than with it off ([#7783](https://github.com/apache/datafusion-comet/issues/7783)).
 
 ### Row Group Assignment to Splits
 
