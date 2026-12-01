@@ -216,6 +216,16 @@ fn parquet_convert_array(
     parquet_convert_array_impl(array, to_type, parquet_options, None, false).map(|(array, _)| array)
 }
 
+/// Binary sources handled by the Parquet string decoder, including dictionary values.
+pub(crate) fn is_binary_string_source(data_type: &DataType) -> bool {
+    use DataType::*;
+    match data_type {
+        Binary | LargeBinary | BinaryView => true,
+        Dictionary(_, value) => matches!(value.as_ref(), Binary | LargeBinary),
+        _ => false,
+    }
+}
+
 // The boolean records whether any requested leaf exists in the file schema, independent
 // of the values' nullness. Spark propagates missing children through nested containers.
 // `in_map_key` is set below a map's key field, where a BINARY value read as a string keeps its
@@ -358,7 +368,7 @@ fn parquet_convert_array_impl(
         // conversion (#7032). The reader keeps a file's ARROW:schema types, so an Arrow
         // writer's `LargeBinary` or `BinaryView` arrives as is; Spark's cast takes only
         // `Binary`, and converting `LargeBinary` reuses its value buffer.
-        (Binary | LargeBinary | BinaryView, Utf8) => {
+        (_, Utf8) if !matches!(from_type, Dictionary(..)) && is_binary_string_source(from_type) => {
             let array = match from_type {
                 Binary => array,
                 _ => cast_with_options(&array, &Binary, &PARQUET_OPTIONS)?,
@@ -384,12 +394,8 @@ fn parquet_convert_array_impl(
         // the batch into one string array with 32-bit offsets, so a batch whose rows reference
         // wide entries many times can decode past `i32::MAX` bytes and fail where Spark, which
         // keeps the dictionary, succeeds (#7254).
-        (Dictionary(_, value_type), Utf8) if matches!(value_type.as_ref(), Binary | LargeBinary) => {
+        (Dictionary(..), Utf8) if is_binary_string_source(from_type) => {
             let dictionary = array.as_any_dictionary();
-            // An all-null batch can have no dictionary entries.
-            if dictionary.values().is_empty() {
-                return Ok((new_null_array(to_type, array.len()), true));
-            }
             let (values, _) = parquet_convert_array_impl(
                 referenced_dictionary_values(dictionary)?,
                 to_type,

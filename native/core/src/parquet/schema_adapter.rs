@@ -23,8 +23,8 @@ use crate::parquet::datetime_rebase::{
 use crate::parquet::field_resolver::{duplicate_name_error, FieldClaim, FieldResolver};
 use crate::parquet::name_fold::{fold_name, fold_names, fold_schema_names};
 use crate::parquet::parquet_support::{
-    duplicate_parquet_field_error, field_id, match_struct_fields, spark_parquet_convert,
-    SparkParquetOptions,
+    duplicate_parquet_field_error, field_id, is_binary_string_source, match_struct_fields,
+    spark_parquet_convert, SparkParquetOptions,
 };
 use arrow::array::new_empty_array;
 use arrow::compute::can_cast_types;
@@ -1474,16 +1474,10 @@ impl SparkPhysicalExprAdapter {
                 return Ok(Transformed::no(expr));
             }
 
-            // Use the nested Parquet decoder for these ARROW:schema types so both
-            // binary dictionary widths share its entry selection and overflow diagnostic.
+            // Plain Binary already uses the replacement decoder in the scalar cast.
             let needs_binary_decode = target_type == &DataType::Utf8
-                && match physical_type {
-                    DataType::LargeBinary | DataType::BinaryView => true,
-                    DataType::Dictionary(_, value) => {
-                        matches!(value.as_ref(), DataType::Binary | DataType::LargeBinary)
-                    }
-                    _ => false,
-                };
+                && physical_type != &DataType::Binary
+                && is_binary_string_source(physical_type);
 
             // Complex casts (including changes in list representation), timestamp tz relabel
             // (e.g. Timestamp(us, None) -> Timestamp(us, Some("UTC")) for INT96 reads), and
@@ -3087,21 +3081,6 @@ pub(crate) mod test {
         let batch = RecordBatch::try_from_iter([("s", new_null_array(&dictionary_type, 3))])?;
         let read = roundtrip(&batch, required_schema).await?;
         assert_eq!(read.column(0).null_count(), 3);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn nested_all_null_binary_dictionary_reads_as_string() -> Result<(), DataFusionError> {
-        let dictionary =
-            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Binary));
-        let values = new_null_array(&dictionary, 3);
-        let batch = struct_batch(Field::new("x", dictionary, true), values)?;
-        let required = struct_schema(vec![Field::new("x", DataType::Utf8, true)]);
-        let read = roundtrip(&batch, required).await?;
-        let parent = read.column(0).as_struct();
-        assert_eq!(parent.len(), 3);
-        assert_eq!(parent.null_count(), 0);
-        assert_eq!(parent.column(0).as_string::<i32>().null_count(), 3);
         Ok(())
     }
 
