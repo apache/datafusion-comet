@@ -523,7 +523,8 @@ then values after one pass validates and caches every row length. This retains S
 error and the Arrow batch-offset ceiling. If initial admission or fallible scratch allocation
 reports resource exhaustion, an allocation-free validation pass preserves those errors ahead of
 the resource error. Other pool errors propagate immediately without further row validation.
-Scalar and metadata-all-null or empty inputs have cheaply known sizes and use one admission.
+When all arguments are scalars, Comet computes the length once and reserves only values and
+offsets for the batch. Empty batches and inputs known to be all null also use one admission.
 Validity unions allocate one accumulator and apply the remaining masks in place. Its allowance
 of two 64-byte-rounded bitmap sizes covers capacity doubling for a trailing chunk; borrowed sliced
 input bitmap backing allocations are not charged. No additional memory setting is

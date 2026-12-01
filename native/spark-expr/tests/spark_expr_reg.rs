@@ -33,7 +33,7 @@ mod tests {
         use datafusion::prelude::SessionConfig;
         use std::sync::Arc;
         let data_type = DataType::List(Arc::new(Field::new_list_field(DataType::Int64, false)));
-        // One row fits, while eight rows plus offsets and construction scratch do not.
+        // One row fits, while the values and offsets for eight rows exceed the pool.
         let pool = Arc::new(GreedyMemoryPool::new(128));
         let runtime = RuntimeEnvBuilder::new()
             .with_memory_pool(Arc::clone(&pool) as _)

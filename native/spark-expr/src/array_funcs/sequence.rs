@@ -325,46 +325,51 @@ where
             None => -1,
         }
     };
-    let scalar_length = if args
+    if args
         .iter()
         .all(|arg| matches!(arg, ColumnarValue::Scalar(_)))
     {
         let s = start.value(0);
         let e = stop.value(0);
-        Some(sequence_length(s, e, row_step(0, s, e), overflowed)?)
-    } else {
-        None
-    };
-    let scalar_total = scalar_length
-        .map(|len| batch_length(len as u128 * num_rows as u128))
-        .transpose()?;
-    // Columns admit scratch first, then validate and cache each row length once before
-    // growing this same reservation for values. Scalars know their complete size already.
-    let initial = (|| {
-        let bitmap_count = if null_counts.iter().any(|count| *count != 0) {
-            2
-        } else {
-            0
-        };
-        let bytes = construction_scratch(num_rows, true, bitmap_count)?;
-        let bytes = bytes
-            .checked_add(value_bytes::<T>(scalar_total.unwrap_or(0))?)
+        let step = row_step(0, s, e);
+        let len = sequence_length(s, e, step, overflowed)?;
+        let total = batch_length(len as u128 * num_rows as u128)?;
+        let bytes = construction_scratch(num_rows, false, 0)?
+            .checked_add(value_bytes::<T>(total)?)
             .ok_or_else(size_error)?;
-        pool.map(|pool| reserve_construction(pool, bytes))
-            .transpose()
-    })();
+        let _reservation = pool
+            .map(|pool| reserve_construction(pool, bytes))
+            .transpose()?;
+        return build_sequence::<T>(
+            child_field,
+            None,
+            total,
+            std::iter::repeat_n(len, num_rows),
+            |_| (s, step),
+        );
+    }
+
     // Keep error-only typed parsing in the cold helper so it need not borrow hot input locals.
     let scratch_error = move |error| {
         // Only resource exhaustion needs an allocation-free validation pass to keep Spark
         // row errors and the batch element ceiling ahead of it. Propagate other pool errors,
         // such as an interrupted Spark task, immediately without inspecting more input rows.
-        if scalar_length.is_none() && matches!(&error, DataFusionError::ResourcesExhausted(_)) {
+        if matches!(&error, DataFusionError::ResourcesExhausted(_)) {
             validate_before_resource_error::<T>(args, num_rows, overflowed, error)
         } else {
             error
         }
     };
-    let reservation = initial.map_err(scratch_error)?;
+    let bitmap_count = if null_counts.iter().any(|count| *count != 0) {
+        2
+    } else {
+        0
+    };
+    let scratch = construction_scratch(num_rows, true, bitmap_count).map_err(scratch_error)?;
+    let reservation = pool
+        .map(|pool| reserve_construction(pool, scratch))
+        .transpose()
+        .map_err(scratch_error)?;
     // Reuse validity once per batch instead of checking three inputs and rebuilding a
     // bitmap row by row. Arrow unions sliced bitmaps with bulk word operations, allocating
     // one accumulator and applying the remaining masks in place.
@@ -386,40 +391,44 @@ where
     // Validate every row before checking the batch total, preserving the first Spark error.
     // Retain lengths so short sequences do not repeat per-row arithmetic during generation.
     let mut lengths = sequence_vec::<usize>(num_rows).map_err(scratch_error)?;
-    let total = if let Some(len) = scalar_length {
-        lengths.resize(num_rows, len);
-        scalar_total.unwrap()
-    } else {
-        let mut total = 0u128;
-        for row in 0..num_rows {
-            if nulls.as_ref().is_some_and(|nulls| nulls.is_null(row)) {
-                lengths.push(0);
-                continue;
-            }
-            let s = start.value(row);
-            let e = stop.value(row);
-            let len = sequence_length(s, e, row_step(row, s, e), overflowed)?;
-            total += len as u128;
-            lengths.push(len);
+    let mut total = 0u128;
+    for row in 0..num_rows {
+        if nulls.as_ref().is_some_and(|nulls| nulls.is_null(row)) {
+            lengths.push(0);
+            continue;
         }
-        batch_length(total)?
-    };
-    if scalar_length.is_none() {
-        if let Some(reservation) = &reservation {
-            reservation.try_grow(value_bytes::<T>(total)?)?;
-        }
+        let s = start.value(row);
+        let e = stop.value(row);
+        let len = sequence_length(s, e, row_step(row, s, e), overflowed)?;
+        total += len as u128;
+        lengths.push(len);
     }
+    let total = batch_length(total)?;
+    if let Some(reservation) = &reservation {
+        reservation.try_grow(value_bytes::<T>(total)?)?;
+    }
+    build_sequence::<T>(child_field, nulls, total, lengths.into_iter(), |row| {
+        let s = start.value(row);
+        (s, row_step(row, s, stop.value(row)))
+    })
+}
 
+fn build_sequence<T: Integral>(
+    child_field: FieldRef,
+    nulls: Option<NullBuffer>,
+    total: usize,
+    lengths: impl ExactSizeIterator<Item = usize>,
+    start_and_step: impl Fn(usize) -> (i64, i64),
+) -> Result<ArrayRef> {
+    let num_rows = lengths.len();
     let mut values = sequence_vec::<T::Native>(total)?;
     let slots = &mut values.spare_capacity_mut()[..total];
     let mut offsets = sequence_vec::<i32>(num_rows.checked_add(1).ok_or_else(size_error)?)?;
     offsets.push(0);
     let mut written = 0;
-    for (row, &len) in lengths.iter().enumerate() {
+    for (row, len) in lengths.enumerate() {
         if len != 0 {
-            let s = start.value(row);
-            let e = stop.value(row);
-            let step = row_step(row, s, e);
+            let (s, step) = start_and_step(row);
             // Fixed bounds and independent arithmetic let LLVM vectorise the stores without
             // a capacity check for each element. Wrapping intermediates preserve i64 extremes.
             for (i, slot) in slots[written..written + len].iter_mut().enumerate() {
@@ -429,9 +438,9 @@ where
         }
         offsets.push(written as i32);
     }
-    // SAFETY: the sizing pass reserved `total` slots and the loop initialised each exactly
-    // once. No fallible operation exposes the partially initialised vector.
-    unsafe { values.set_len(total) };
+    debug_assert_eq!(written, total);
+    // SAFETY: the loop initialised the first `written` slots of the reserved capacity.
+    unsafe { values.set_len(written) };
     let values = PrimitiveArray::<T>::new(ScalarBuffer::from(values), None);
     Ok(Arc::new(ListArray::try_new(
         child_field,
@@ -1194,13 +1203,18 @@ mod memory_tests {
 
     #[test]
     fn reserves_full_scalar_batch_and_releases_before_retained_output() {
-        // Four rows of four i64 values, five offsets, and four cached lengths.
-        let bytes = 4 * 4 * 8 + 5 * 4 + 4 * std::mem::size_of::<usize>();
+        // Four rows of four i64 values and five offsets.
+        let bytes = 4 * 4 * 8 + 5 * 4;
         let pool = ObservedPool::new(bytes, None);
         let udf = SparkSequence::new(list_type(), Arc::clone(&pool) as _);
         assert_eq!(pool.registrations.load(Ordering::Relaxed), 0);
         let args = scalars(Some(1), Some(4), Some(1));
         let array = invoke(&udf, args.clone(), 4).unwrap();
+        let list = array.as_list::<i32>();
+        assert_eq!(list.value_offsets(), &[0, 4, 8, 12, 16]);
+        let values = list.values().as_primitive::<Int64Type>();
+        assert_eq!(values.values().as_ref(), [1, 2, 3, 4].repeat(4));
+        assert_eq!(pool.growths.load(Ordering::Relaxed), 1);
         assert_eq!(pool.peak.load(Ordering::Relaxed), bytes);
         assert_released(&pool);
         let clone = Arc::clone(&array);
@@ -1217,6 +1231,21 @@ mod memory_tests {
             Err(DataFusionError::ResourcesExhausted(_))
         ));
         assert_released(&refused);
+    }
+
+    #[test]
+    fn scalar_batch_reuses_the_recomputed_length() {
+        let bytes = 2 * 3 * 8 + 3 * 4;
+        let pool = ObservedPool::new(bytes, None);
+        let udf = SparkSequence::new_recomputed(list_type(), Arc::clone(&pool) as _);
+        let args = scalars(Some(i64::MAX), Some(i64::MIN), Some(-i64::MAX));
+        let array = invoke(&udf, args, 2).unwrap();
+        let list = array.as_list::<i32>();
+        assert_eq!(list.value_offsets(), &[0, 3, 6]);
+        let values = list.values().as_primitive::<Int64Type>();
+        assert_eq!(values.values().as_ref(), [i64::MAX, 0, -i64::MAX].repeat(2));
+        assert_eq!(pool.peak.load(Ordering::Relaxed), bytes);
+        assert_released(&pool);
     }
 
     #[test]
@@ -1588,7 +1617,7 @@ mod memory_tests {
 
     #[test]
     fn concurrent_invocations_share_the_supplied_pool() {
-        let bytes = 4 * 4 * 8 + 5 * 4 + 4 * std::mem::size_of::<usize>();
+        let bytes = 4 * 4 * 8 + 5 * 4;
         let pool = ObservedPool::new(2 * bytes, Some(8));
         let udf = SparkSequence::new(list_type(), Arc::clone(&pool) as _);
         let outputs = std::thread::scope(|scope| {
