@@ -658,8 +658,8 @@ object CometConf extends ShimCometConf {
       .withAlternative(s"$COMET_EXEC_CONFIG_PREFIX.shuffle.directRead.enabled")
       .category(CATEGORY_SHUFFLE)
       .doc(
-        "When enabled, Rust-implemented operators that consume shuffle output will read " +
-          "compressed shuffle blocks directly in Rust, bypassing Arrow FFI. " +
+        "Allows eligible Rust-implemented operators to read compressed shuffle blocks " +
+          "directly, bypassing Arrow FFI. " +
           "Applies to both native shuffle and JVM columnar shuffle. " +
           "Requires spark.comet.shuffle.enabled to be true.")
       .booleanConf

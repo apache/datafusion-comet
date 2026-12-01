@@ -20,11 +20,11 @@
 # Spark Operator Support
 
 This page is the complete reference for how Apache Comet handles each Spark physical operator.
-Comet replaces supported operators with Comet operators and runs adjacent Rust-implemented
+Comet replaces supported operators with Comet operators and can run adjacent Rust-implemented
 operators together as one plan. An operator that Comet does not support stays a Spark operator,
 with transitions between Spark and Comet around it. With
-`spark.comet.exec.transitionRevert.enabled=true`, Comet can instead return a whole stage to Spark when
-it would need too many columnar-to-row transitions (see [Transitions](tuning/transitions.md)).
+`spark.comet.exec.transitionRevert.enabled=true`, Comet can instead return a whole stage to Spark
+when it would need too many columnar-to-row transitions (see [Transitions](tuning/transitions.md)).
 Results are unaffected.
 
 Operators marked ✅ Supported are enabled by default, and most have their own setting:

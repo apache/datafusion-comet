@@ -275,13 +275,13 @@ format, because every cached batch is decoded from Arrow before Spark reads it. 
 operator reads a relation cached in Comet's format depends on the scan below it:
 
 - When `CometInMemoryTableScan` scans the cache, a Spark row operator above it reads the batches
-  through `CometColumnarToRow`, as it would above any other Comet operator.
+  through `CometColumnarToRow`.
 - When Spark's `InMemoryTableScanExec` scans the cache, for example with Comet operators disabled,
-  and the operator directly above the scan takes part in whole-stage code generation, as filters,
-  projections and aggregates do, Comet puts Spark's `ColumnarToRowExec`
-  between the two, and the generated code reads the cached Arrow vectors directly, with no
-  intermediate row. The plan shows this as a `ColumnarToRow` above the `InMemoryTableScan`. It
-  needs `spark.sql.inMemoryColumnarStorage.enableVectorizedReader` (on by default) and whole-stage
+  Comet can put Spark's `ColumnarToRowExec` between the scan and a whole-stage codegen consumer,
+  such as a filter, projection or aggregate. When it does, the generated code reads the cached
+  Arrow vectors directly, with no intermediate row. The plan shows this as a `ColumnarToRow` above
+  the `InMemoryTableScan`. It needs Comet and `spark.comet.exec.inMemoryCache.enabled` on,
+  `spark.sql.inMemoryColumnarStorage.enableVectorizedReader` (on by default) and whole-stage
   code generation, and applies to relations of at most `spark.sql.codegen.maxFields` fields (100 by
   default, counting nested fields), beyond which Spark reads a cached relation only as rows. It is
   not applied in plan-only mode (`spark.comet.explain.planOnly.enabled`), where Spark executes its

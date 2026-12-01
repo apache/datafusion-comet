@@ -108,9 +108,9 @@ these into native scans. The native Parquet scan reads files with DataFusion's P
 row groups directly into Arrow format.
 
 Comet only supports a subset of data types and will fall back to Spark's scan if unsupported types
-exist. If Spark reads Parquet instead, Comet can convert a supported output schema to Arrow with
-`CometSparkToColumnarExec` when `spark.comet.exec.enabled` and `spark.comet.convert.parquet.enabled` are both
-enabled.
+exist. If Spark reads Parquet instead, Comet can convert its output to Arrow with
+`CometSparkToColumnarExec` when the schema is supported and `spark.comet.exec.enabled` and
+`spark.comet.convert.parquet.enabled` are both enabled.
 
 Refer to the [Supported Spark Data Types](https://datafusion.apache.org/comet/user-guide/datatypes.html) section
 in the contributor guide to see a list of currently supported data types.
