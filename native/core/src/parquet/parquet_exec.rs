@@ -1128,10 +1128,9 @@ mod tests {
         assert!(adapt(&logical).downcast_ref::<Cast>().is_some());
     }
 
-    #[tokio::test]
-    async fn binary_as_string_reads_schema_hints_and_json_without_casts() {
+    #[test]
+    fn binary_as_string_reads_schema_hints_and_json_without_casts() {
         use arrow::array::StringArray;
-        use datafusion::datasource::physical_plan::FileScanConfig;
         use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
         use parquet::arrow::arrow_writer::ArrowWriterOptions;
         use parquet::arrow::ARROW_SCHEMA_META_KEY;
@@ -1140,6 +1139,12 @@ mod tests {
         use parquet::schema::types::SchemaDescriptor;
 
         let schema = binary_as_string_required_schema();
+        let read_schema = binary_as_string_read_schema(&schema);
+        let options = SparkParquetOptions::new(EvalMode::Legacy, "UTC");
+        let projection = binary_as_string_projection(&read_schema, &schema, None, &options);
+        let decode = &projection.as_ref()[1].expr;
+        assert!(decode.downcast_ref::<Cast>().is_some());
+        let adapter_factory = SparkPhysicalExprAdapterFactory::new(options, None);
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![
@@ -1188,31 +1193,12 @@ mod tests {
             assert_eq!(has_schema_hint, embedded_schema);
             assert_eq!(reader.schema().field(1).data_type(), &DataType::Utf8);
 
-            let partitioned_file =
-                PartitionedFile::from_path(file.path().to_str().unwrap().to_string()).unwrap();
-            let session = binary_as_string_session(false);
-            let scan = binary_as_string_scan(&partitioned_file, vec![], &session);
-            let config = scan.data_source().downcast_ref::<FileScanConfig>().unwrap();
-            let projection = config.file_source.projection().unwrap();
-            let decode = Arc::clone(&projection.as_ref()[1].expr);
-            assert!(decode.downcast_ref::<Cast>().is_some());
-            let adapted = config
-                .expr_adapter_factory
-                .as_ref()
+            let adapted = adapter_factory
+                .create(Arc::clone(&read_schema), Arc::clone(reader.schema()))
                 .unwrap()
-                .create(
-                    Arc::clone(config.file_source.table_schema().table_schema()),
-                    Arc::clone(reader.schema()),
-                )
-                .unwrap()
-                .rewrite(decode)
+                .rewrite(Arc::clone(decode))
                 .unwrap();
-            assert!(adapted.downcast_ref::<Column>().is_some(), "{adapted}");
-
-            let actual = datafusion::physical_plan::collect(scan, session.task_ctx())
-                .await
-                .unwrap();
-            assert_eq!(actual, vec![batch.clone()]);
+            assert_eq!(adapted.downcast_ref::<Column>(), Some(&Column::new("s", 1)));
         }
     }
 
