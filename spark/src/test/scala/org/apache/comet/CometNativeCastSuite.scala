@@ -964,6 +964,33 @@ class CometNativeCastSuite
     castTest(generateDecimalsPrecision15Scale5(), DataTypes.IntegerType)
   }
 
+  test("ANSI decimal to INT dispatches types that can round past the signed minimum") {
+    assert(!CometCast.truncatesDecimalToIntExactly("4.4.0"))
+    assert(CometCast.truncatesDecimalToIntExactly("4.5.0-SNAPSHOT"))
+    assert(CometCast.truncatesDecimalToIntExactly("5.0.0"))
+
+    val affected =
+      if (CometCast.truncatesDecimalToIntExactly(org.apache.spark.SPARK_VERSION)) {
+        Compatible()
+      } else {
+        Incompatible(Some(CometCast.decimalToIntRoundingReason))
+      }
+    val wide = DecimalType(20, 10)
+    val ansi = CometEvalMode.ANSI
+    assert(CometCast.isSupported(wide, IntegerType, None, ansi) == affected)
+    assert(CometCast.isSupported(DecimalType(17, 7), IntegerType, None, ansi) == affected)
+    assert(CometCast.isSupported(ArrayType(wide), ArrayType(IntegerType), None, ansi) == affected)
+
+    // Fewer integral digits cannot reach INT_MIN. A scale of six cannot round past it.
+    Seq(DecimalType(19, 10), DecimalType(20, 6)).foreach { t =>
+      assert(CometCast.isSupported(t, IntegerType, None, ansi) == Compatible())
+    }
+    assert(CometCast.isSupported(wide, LongType, None, ansi) == Compatible())
+    Seq(CometEvalMode.LEGACY, CometEvalMode.TRY).foreach { mode =>
+      assert(CometCast.isSupported(wide, IntegerType, None, mode) == Compatible())
+    }
+  }
+
   test("cast DecimalType(15,5) to LongType") {
     castTest(generateDecimalsPrecision15Scale5(), DataTypes.LongType)
   }
