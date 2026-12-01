@@ -1211,6 +1211,9 @@ mod tests {
         );
         for row_filter in [false, true] {
             let session = binary_as_string_session(row_filter);
+            // Spark cannot push a string equality onto FIXED_LEN_BYTE_ARRAY. Keeping the cast
+            // on FixedSizeBinary prevents `s = 'missing'` from pruning every row group, which
+            // would skip the data read that raises the conversion error.
             for filters in [vec![], vec![compare_s(Operator::Eq, "missing")]] {
                 let scan = binary_as_string_scan(&fixed, filters, &session);
                 let error = scan
