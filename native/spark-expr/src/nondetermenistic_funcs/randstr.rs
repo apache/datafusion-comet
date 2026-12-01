@@ -68,7 +68,6 @@ impl RandStrExpr {
         if num_rows == 0 {
             return Ok(ColumnarValue::Array(new_empty_array(&DataType::Utf8)));
         }
-        checked_output_size("randstr value", Some(self.length), limit)?;
         let capacity =
             checked_output_size("randstr batch", num_rows.checked_mul(self.length), limit)?;
 

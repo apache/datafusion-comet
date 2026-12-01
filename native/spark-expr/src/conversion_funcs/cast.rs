@@ -1047,6 +1047,8 @@ fn cast_binary_to_string_with_limit<O: OffsetSizeTrait>(
         match std::str::from_utf8(&data[start..end]) {
             Ok(valid) => {
                 // An offset splits a code point only if it points at a continuation byte.
+                // The span check only matters for the smaller limits injected by tests;
+                // production binary offsets already enforce the corresponding string limit.
                 if end - start <= limit
                     && offsets.iter().all(|offset| {
                         let offset = offset.as_usize();
