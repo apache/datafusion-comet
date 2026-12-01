@@ -28,8 +28,9 @@ it would need too many columnar-to-row transitions (see [Transitions](tuning/tra
 Results are unaffected.
 
 Operators marked ✅ Supported are enabled by default. Each can be turned off individually with
-`spark.comet.exec.OPERATOR.enabled=false` (for example `spark.comet.exec.sort.enabled=false`), and
-all Comet operators except shuffle can be turned off with `spark.comet.exec.enabled=false`. See the
+`spark.comet.exec.OPERATOR.enabled=false` (for example `spark.comet.exec.sort.enabled=false`).
+`spark.comet.exec.enabled=false` turns off most Comet operators; Comet shuffle and the in-memory
+cache have their own settings. See the
 [Comet Configuration Guide](configs.md) for the full list.
 
 ## Status legend
