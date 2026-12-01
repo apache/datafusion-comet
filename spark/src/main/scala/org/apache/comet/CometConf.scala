@@ -283,9 +283,8 @@ object CometConf extends ShimCometConf {
   val COMET_CONVERT_FROM_RANGE_ENABLED: ConfigEntry[Boolean] =
     conf("spark.comet.convert.range.enabled")
       .category(CATEGORY_EXEC)
-      .doc(
-        "When enabled, the rows of `spark.range` and SQL `range()` that Comet does not generate " +
-          "in Rust (see `spark.comet.exec.range.enabled`) will be converted to Arrow format.")
+      .doc("Allows Comet to convert eligible Spark `range` output to Arrow when Comet does not " +
+        "generate the range in Rust (see `spark.comet.exec.range.enabled`).")
       .booleanConf
       .createWithDefault(false)
 
@@ -293,9 +292,9 @@ object CometConf extends ShimCometConf {
     conf("spark.comet.convert.inMemoryCache.enabled")
       .category(CATEGORY_EXEC)
       .doc(
-        "When enabled, data from in-memory cached tables that Comet's cache scan does " +
-          "not read (see `spark.comet.exec.inMemoryCache.enabled`), such as tables cached in " +
-          "Spark's default format, will be converted to Arrow format.")
+        "Allows Comet to convert the output of eligible Spark cache scans to Arrow, including " +
+          "scans of tables cached in Spark's default format (see " +
+          "`spark.comet.exec.inMemoryCache.enabled`).")
       .booleanConf
       .createWithDefault(false)
 
@@ -1465,8 +1464,8 @@ object CometConf extends ShimCometConf {
           "capped by the broadcast threshold), so the row to Arrow copy is usually cheap - " +
           "though an explicit BROADCAST hint or a selective filter above the scan can make it " +
           "larger. With dynamic partition pruning the dimension is also read a second time for " +
-          "the pruning subquery. Parquet, JSON, CSV and Text scans are converted only by their " +
-          "own `spark.comet.convert` configs. Set this to false to keep such build sides on " +
+          "the pruning subquery. This setting does not enable conversion of Parquet, JSON, CSV " +
+          "or Text scans. Set this to false to keep such build sides on " +
           "Spark.")
       .booleanConf
       .createWithDefault(true)

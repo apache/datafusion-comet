@@ -22,9 +22,9 @@ under the License.
 Comet's Parquet scan offloads decoding to Rust (through DataFusion) and produces Arrow
 batches for the rest of the plan. Comet falls back to Spark when the scan cannot be converted, for
 example because the schema holds an unsupported type or the query uses one of the features listed
-below. When the scan falls back to Spark, enabling `spark.comet.convert.parquet.enabled` converts
-the data into Arrow format immediately, so the Comet pipeline can take over after the scan, although
-the conversion may not be efficient.
+below. When the scan falls back to Spark, `spark.comet.convert.parquet.enabled` allows Comet to
+convert the output of an eligible Spark scan to Arrow, so the Comet pipeline can take over after the
+scan, although the conversion may not be efficient.
 
 This page covers what the scan supports, where its results can differ from Spark, how to tune it,
 and the known issues. Parquet files managed by Apache Iceberg are read by the native Iceberg

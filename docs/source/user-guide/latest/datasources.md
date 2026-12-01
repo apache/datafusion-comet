@@ -41,13 +41,13 @@ default, so also remove `csv` from `spark.sql.sources.useV1SourceList`. Queries 
 `input_file_name()`, `input_file_block_start()` or `input_file_block_length()` fall back to Spark's CSV
 reader, which sets the values these functions read.
 
-Alternatively, when `spark.comet.convert.csv.enabled` is enabled, data from Spark's CSV reader is immediately
-converted into Arrow format, allowing the Comet pipeline to take over after that.
+Alternatively, `spark.comet.convert.csv.enabled` allows Comet to convert the output of eligible Spark CSV scans to
+Arrow, so the Comet pipeline can take over after that.
 
 ### JSON
 
-Comet does not provide a Rust-based JSON scan, but when `spark.comet.convert.json.enabled` is enabled, data is immediately
-converted into Arrow format, allowing the Comet pipeline to take over after that.
+Comet does not provide a Rust-based JSON scan, but `spark.comet.convert.json.enabled` allows Comet to convert the
+output of eligible Spark JSON scans to Arrow, so the Comet pipeline can take over after that.
 
 ### Text
 
@@ -67,8 +67,8 @@ Text files are a common source of ill-formed UTF-8. The native reader replaces i
 Unicode replacement character (U+FFFD), so byte-level comparisons and functions can differ from Spark on those rows;
 see [Strings with non-UTF-8 bytes](compatibility/index.md#strings-with-non-utf-8-bytes) in the compatibility guide.
 
-Separately, `spark.comet.convert.text.enabled` converts data from Spark's own Text reader into Arrow format
-immediately, allowing the Comet pipeline to take over after that. Spark's Text reader keeps the bytes of each line as
+Separately, `spark.comet.convert.text.enabled` allows Comet to convert the output of eligible Spark Text scans to
+Arrow, so the Comet pipeline can take over after that. Spark's Text reader keeps the bytes of each line as
 they are, so a file in an encoding other than UTF-8, such as Latin-1, holds strings that are not valid UTF-8. Arrow
 strings must be valid UTF-8, so the conversion replaces those bytes with `U+FFFD`, and results that depend on the
 original bytes can differ from Spark. Enable it only for Text files that are UTF-8. See
@@ -109,7 +109,7 @@ the scan can make the copied volume larger, and with dynamic partition pruning t
 a second time for the pruning subquery. Set `spark.comet.convert.broadcastBuildSide.enabled=false` to
 keep such build sides on Spark.
 
-Parquet, JSON, CSV and Text build sides are converted only by their own switches above. A Text file
+This setting does not enable conversion of Parquet, JSON, CSV or Text scans. A Text file
 can hold bytes that are not valid UTF-8 (see [Text](#text)), so a Text lookup table stays on Spark
 unless `spark.comet.convert.text.enabled` is set.
 
