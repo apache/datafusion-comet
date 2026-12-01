@@ -33,12 +33,6 @@ class SparkFixesSuite extends AnyFunSuite {
       assert(fixed(version) == expected, s"$name for Spark $version should be $expected")
     }
 
-  test("BigInteger supports the full decimal divisor range from JDK 25") {
-    assert(!JdkFixes.supportsFullDecimalDivisorRange(24))
-    assert(JdkFixes.supportsFullDecimalDivisorRange(25))
-    assert(JdkFixes.supportsFullDecimalDivisorRange(26))
-  }
-
   test("fixes by Spark version") {
     // SPARK-58821, SPARK-60118 and SPARK-60119 are in 4.0.5, 4.1.4 and 4.2.1.
     Seq(

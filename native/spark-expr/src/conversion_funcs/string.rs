@@ -16,7 +16,7 @@
 // under the License.
 
 use crate::conversion_funcs::trim::{trim_all, trim_all_bytes, trim_all_range, trim_java_string};
-use crate::{EvalMode, SparkCastOptions, SparkError, SparkResult};
+use crate::{EvalMode, SparkError, SparkResult};
 use arrow::array::timezone::Tz;
 use arrow::array::{
     Array, ArrayRef, ArrowPrimitiveType, BooleanArray, Decimal128Builder, GenericStringArray,
@@ -330,18 +330,36 @@ fn is_false_string(trimmed: &str) -> bool {
         .any(|v| trimmed.eq_ignore_ascii_case(v))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn cast_string_to_decimal(
     array: &ArrayRef,
     to_type: &DataType,
-    options: &SparkCastOptions,
+    precision: &u8,
+    scale: &i8,
+    eval_mode: EvalMode,
+    zero_any_exponent: bool,
+    tiny_to_zero: bool,
+    skip_integral_digit_limit: bool,
 ) -> SparkResult<ArrayRef> {
     match to_type {
-        DataType::Decimal128(precision, scale) => {
-            cast_string_to_decimal128_impl(array, *precision, *scale, options)
-        }
-        DataType::Decimal256(precision, scale) => {
-            cast_string_to_decimal256_impl(array, *precision, *scale, options)
-        }
+        DataType::Decimal128(_, _) => cast_string_to_decimal128_impl(
+            array,
+            eval_mode,
+            *precision,
+            *scale,
+            zero_any_exponent,
+            tiny_to_zero,
+            skip_integral_digit_limit,
+        ),
+        DataType::Decimal256(_, _) => cast_string_to_decimal256_impl(
+            array,
+            eval_mode,
+            *precision,
+            *scale,
+            zero_any_exponent,
+            tiny_to_zero,
+            skip_integral_digit_limit,
+        ),
         _ => Err(SparkError::Internal(format!(
             "Unexpected type in cast_string_to_decimal: {:?}",
             to_type
@@ -351,9 +369,12 @@ pub(crate) fn cast_string_to_decimal(
 
 fn cast_string_to_decimal128_impl(
     array: &ArrayRef,
+    eval_mode: EvalMode,
     precision: u8,
     scale: i8,
-    options: &SparkCastOptions,
+    zero_any_exponent: bool,
+    tiny_to_zero: bool,
+    skip_integral_digit_limit: bool,
 ) -> SparkResult<ArrayRef> {
     let string_array = array
         .as_any()
@@ -367,12 +388,19 @@ fn cast_string_to_decimal128_impl(
             decimal_builder.append_null();
         } else {
             let str_value = string_array.value(i);
-            match parse_string_to_decimal(str_value, precision, scale, options) {
+            match parse_string_to_decimal(
+                str_value,
+                precision,
+                scale,
+                zero_any_exponent,
+                tiny_to_zero,
+                skip_integral_digit_limit,
+            ) {
                 Ok(Some(decimal_value)) => {
                     decimal_builder.append_value(decimal_value);
                 }
                 Ok(None) => {
-                    if options.eval_mode == EvalMode::Ansi {
+                    if eval_mode == EvalMode::Ansi {
                         return Err(invalid_value(
                             string_array.value(i),
                             "STRING",
@@ -382,7 +410,7 @@ fn cast_string_to_decimal128_impl(
                     decimal_builder.append_null();
                 }
                 Err(e) => {
-                    if options.eval_mode == EvalMode::Ansi {
+                    if eval_mode == EvalMode::Ansi {
                         return Err(e);
                     }
                     decimal_builder.append_null();
@@ -414,9 +442,12 @@ fn cast_string_to_decimal128_impl(
 
 fn cast_string_to_decimal256_impl(
     array: &ArrayRef,
+    eval_mode: EvalMode,
     precision: u8,
     scale: i8,
-    options: &SparkCastOptions,
+    zero_any_exponent: bool,
+    tiny_to_zero: bool,
+    skip_integral_digit_limit: bool,
 ) -> SparkResult<ArrayRef> {
     let string_array = array
         .as_any()
@@ -430,14 +461,21 @@ fn cast_string_to_decimal256_impl(
             decimal_builder.append_null();
         } else {
             let str_value = string_array.value(i);
-            match parse_string_to_decimal(str_value, precision, scale, options) {
+            match parse_string_to_decimal(
+                str_value,
+                precision,
+                scale,
+                zero_any_exponent,
+                tiny_to_zero,
+                skip_integral_digit_limit,
+            ) {
                 Ok(Some(decimal_value)) => {
                     // Convert i128 to i256
                     let i256_value = i256::from_i128(decimal_value);
                     decimal_builder.append_value(i256_value);
                 }
                 Ok(None) => {
-                    if options.eval_mode == EvalMode::Ansi {
+                    if eval_mode == EvalMode::Ansi {
                         return Err(invalid_value(
                             str_value,
                             "STRING",
@@ -447,7 +485,7 @@ fn cast_string_to_decimal256_impl(
                     decimal_builder.append_null();
                 }
                 Err(e) => {
-                    if options.eval_mode == EvalMode::Ansi {
+                    if eval_mode == EvalMode::Ansi {
                         return Err(e);
                     }
                     decimal_builder.append_null();
@@ -665,18 +703,18 @@ fn is_special_value(trimmed: &str) -> bool {
 
 /// Parse a string to decimal following Spark's behavior
 ///
-/// `decimal_zero_any_exponent` selects how a zero with a large exponent ("0e39") is cast. Spark used to
+/// `zero_any_exponent` selects how a zero with a large exponent ("0e39") is cast. Spark used to
 /// apply the integral-digit limit to zero too, so such a string returned NULL (or raised
 /// NUMERIC_OUT_OF_SUPPORTED_RANGE under ANSI). Since SPARK-60118 Spark skips that limit for zero,
 /// which fits any decimal type, and casts it to 0.
 ///
-/// `decimal_tiny_to_zero` selects how a tiny value is cast when `BigDecimal.setScale` would need a
+/// `tiny_to_zero` selects how a tiny value is cast when `BigDecimal.setScale` would need a
 /// divisor beyond the JDK's limit. Since SPARK-60119 Spark rounds it to zero. Earlier releases
 /// throw a raw `ArithmeticException` in every eval mode (see Comet issue #6966).
 ///
 /// Spark rejects a string whose integral part has more than 38 digits as soon as it has parsed it,
 /// with NUMERIC_OUT_OF_SUPPORTED_RANGE under ANSI, whatever the target type. It does not with
-/// `spark.sql.legacy.allowNegativeScaleOfDecimal`, which sets `decimal_skip_integral_digit_limit`.
+/// `spark.sql.legacy.allowNegativeScaleOfDecimal`, and `skip_integral_digit_limit` is set then.
 /// Spark rescales the value like any other, and it fails the target type's precision check if it
 /// is too large, with NUMERIC_VALUE_OUT_OF_RANGE under ANSI. A scale increase over 38 still
 /// reports CAST_INVALID_INPUT under ANSI (https://github.com/apache/datafusion-comet/issues/7576).
@@ -684,7 +722,9 @@ fn parse_string_to_decimal(
     input_str: &str,
     precision: u8,
     scale: i8,
-    options: &SparkCastOptions,
+    zero_any_exponent: bool,
+    tiny_to_zero: bool,
+    skip_integral_digit_limit: bool,
 ) -> SparkResult<Option<i128>> {
     // Spark parses via `new java.math.BigDecimal(str.toString.trim)`, so the trim set is
     // `String.trim`'s: every byte <= 0x20, which includes the null byte ("123\u0000" and
@@ -711,14 +751,12 @@ fn parse_string_to_decimal(
         return Ok(None);
     }
 
-    let limit = if options.decimal_skip_integral_digit_limit {
+    let limit = if skip_integral_digit_limit {
         IntegralDigitLimit::Skipped
     } else {
-        IntegralDigitLimit::Applied {
-            zero_any_exponent: options.decimal_zero_any_exponent,
-        }
+        IntegralDigitLimit::Applied { zero_any_exponent }
     };
-    parse_decimal_str(trimmed, input_str, precision, scale, limit, options)
+    parse_decimal_str(trimmed, input_str, precision, scale, limit, tiny_to_zero)
 }
 
 fn invalid_decimal_cast(value: &str, precision: u8, scale: i8) -> SparkError {
@@ -798,15 +836,9 @@ fn counted_digits_exceed_integral_digit_limit(
     }
 }
 
-fn max_power_of_ten(full_divisor_range: bool) -> i64 {
-    if full_divisor_range {
-        // 10^n fits in BigInteger up to floor(i32::MAX * log10(2)).
-        646_456_992
-    } else {
-        // OpenJDK 17–24 reject (4 * n) / 32 > 2^26 in BigInteger.TEN.pow(n).
-        536_870_919
-    }
-}
+// OpenJDK 17–24 reject (4 * n) / 32 > 2^26 in BigInteger.TEN.pow(n).
+// JDK-8355719 raises this limit on newer JDKs (Comet #6966).
+const MAX_DECIMAL_DIVISOR_EXPONENT: i64 = 536_870_919;
 
 // SPARK-60119 skips the divisor below 0.01 ulp or above the target precision.
 fn needs_decimal_divisor(digits: i64, adjustment: i64, precision: u8, tiny_to_zero: bool) -> bool {
@@ -838,7 +870,7 @@ fn parse_decimal_str(
     precision: u8,
     scale: i8,
     limit: IntegralDigitLimit,
-    options: &SparkCastOptions,
+    tiny_to_zero: bool,
 ) -> SparkResult<Option<i128>> {
     let bytes = s.as_bytes();
 
@@ -927,22 +959,26 @@ fn parse_decimal_str(
     if adjustment > 38 {
         return Ok((digits() == 0).then_some(0));
     }
-    if -adjustment > max_power_of_ten(options.decimal_full_divisor_range)
-        && needs_decimal_divisor(
-            digits(),
-            adjustment,
-            precision,
-            options.decimal_tiny_to_zero,
-        )
+    if -adjustment > MAX_DECIMAL_DIVISOR_EXPONENT
+        && needs_decimal_divisor(digits(), adjustment, precision, tiny_to_zero)
     {
         return Err(invalid_decimal_cast(original_str, precision, scale));
     }
 
-    // Only one slice can contribute a rounding digit. If we discard integral digits,
-    // the fractional slice contributes zero. Otherwise the integral slice is exact.
-    let integral_shift = i64::from(exponent) + i64::from(scale);
-    let magnitude = rescale_digits(integral_part, integral_shift)
-        .and_then(|whole| whole.checked_add(rescale_digits(fractional_part, adjustment)?));
+    let magnitude = if adjustment >= 0 && integral_part.len() + fractional_part.len() <= 19 {
+        // No rounding is needed and every 19-digit coefficient fits in a u64.
+        let coefficient = integral_part
+            .iter()
+            .chain(fractional_part)
+            .fold(0_u64, |n, &digit| n * 10 + u64::from(digit - b'0'));
+        i128::from(coefficient).checked_mul(POW10_I128[adjustment as usize])
+    } else {
+        // Only one slice can contribute a rounding digit. If we discard integral digits,
+        // the fractional slice contributes zero. Otherwise the integral slice is exact.
+        let integral_shift = i64::from(exponent) + i64::from(scale);
+        rescale_digits(integral_part, integral_shift)
+            .and_then(|whole| whole.checked_add(rescale_digits(fractional_part, adjustment)?))
+    };
     match magnitude {
         Some(value) if value == 0 || is_validate_decimal_precision(value, precision) => {
             Ok(Some(if negative { -value } else { value }))
@@ -2437,6 +2473,7 @@ fn date_parser(date_str: &str, eval_mode: EvalMode) -> SparkResult<Option<i32>> 
 mod tests {
     use super::*;
     use crate::cast::cast_array;
+    use crate::SparkCastOptions;
     use arrow::array::{DictionaryArray, Int32Array, StringArray};
     use arrow::datatypes::TimeUnit;
     use datafusion::common::Result as DataFusionResult;
@@ -2602,23 +2639,15 @@ mod tests {
         assert_eq!(digits_to_i128(z38_plus.as_bytes()), Some(42));
     }
 
-    fn parse_string_to_decimal(
-        value: &str,
-        precision: u8,
-        scale: i8,
-        zero_any_exponent: bool,
-        tiny_to_zero: bool,
-        skip_integral_digit_limit: bool,
-    ) -> SparkResult<Option<i128>> {
-        let mut options = SparkCastOptions::new_without_timezone(EvalMode::Legacy);
-        options.decimal_zero_any_exponent = zero_any_exponent;
-        options.decimal_tiny_to_zero = tiny_to_zero;
-        options.decimal_skip_integral_digit_limit = skip_integral_digit_limit;
-        super::parse_string_to_decimal(value, precision, scale, &options)
-    }
-
     #[test]
     fn test_parse_string_to_decimal_boundary() {
+        // The same coefficient on either side of the 19-digit fast path.
+        for s in ["-99999999999999999.99e1", "-099999999999999999.99e1"] {
+            assert_eq!(
+                parse_string_to_decimal(s, 38, 2, false, false, false).unwrap(),
+                Some(-99_999_999_999_999_999_990)
+            );
+        }
         // 38-digit integral parses (fits i128).
         let s38 = "9".repeat(38);
         assert!(parse_string_to_decimal(&s38, 38, 0, false, false, false)
@@ -3042,20 +3071,6 @@ mod tests {
         assert!(needs_divisor(drop - 1));
         assert!(needs_divisor(drop + 10));
         assert!(!needs_divisor(drop + 11));
-    }
-
-    #[test]
-    fn test_decimal_scale_drop_with_full_divisor_range() {
-        let mut options = SparkCastOptions::new_without_timezone(EvalMode::Ansi);
-        options.decimal_full_divisor_range = true;
-        for input in ["1e-536870922", "1e-646456994"] {
-            assert_eq!(
-                super::parse_string_to_decimal(input, 10, 2, &options).unwrap(),
-                Some(0)
-            );
-        }
-        let err = super::parse_string_to_decimal("1e-646456995", 10, 2, &options).unwrap_err();
-        assert!(err.to_string().contains("CAST_INVALID_INPUT"), "{err}");
     }
 
     /// The option reaches both decimal widths from `SparkCastOptions`, and the result is the same

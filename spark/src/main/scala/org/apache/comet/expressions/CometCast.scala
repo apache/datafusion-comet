@@ -28,7 +28,7 @@ import org.apache.spark.sql.types.{ArrayType, DataType, DataTypes, DecimalType, 
 
 import org.apache.comet.CometSparkSessionExtensions.{isSpark40Plus, withFallbackReason}
 import org.apache.comet.DataTypeSupport.{containsDuplicateFieldNames, isComplexType}
-import org.apache.comet.serde.{CodegenDispatchFallback, CometExpressionSerde, CometTimeZone, Compatible, ExprOuterClass, Incompatible, JdkFixes, SparkFixes, SupportLevel, Unsupported}
+import org.apache.comet.serde.{CodegenDispatchFallback, CometExpressionSerde, CometTimeZone, Compatible, ExprOuterClass, Incompatible, SparkFixes, SupportLevel, Unsupported}
 import org.apache.comet.serde.ExprOuterClass.Expr
 import org.apache.comet.serde.QueryPlanSerde.{evalModeToProto, exprToProtoInternal, serializeDataType}
 import org.apache.comet.shims.{CometExprShim, CometTypeShim}
@@ -209,8 +209,6 @@ object CometCast
         // Spark does not apply the 38 integral-digit limit to a string cast to decimal with
         // spark.sql.legacy.allowNegativeScaleOfDecimal.
         castBuilder.setDecimalSkipIntegralDigitLimit(allowNegativeScaleOfDecimal)
-        castBuilder.setDecimalFullDivisorRange(
-          JdkFixes.supportsFullDecimalDivisorRange(Runtime.version().feature()))
         Some(
           ExprOuterClass.Expr
             .newBuilder()

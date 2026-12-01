@@ -21,11 +21,6 @@ package org.apache.comet.serde
 
 import org.apache.spark.sql.comet.util.Utils
 
-private[comet] object JdkFixes {
-  // JDK-8355719 relaxed the overflow check in BigInteger.pow.
-  def supportsFullDecimalDivisorRange(javaFeature: Int): Boolean = javaFeature >= 25
-}
-
 /**
  * The Spark fixes that shipped in patch releases and change results that Comet's Rust code
  * reproduces, and the releases that carry them. A fix leaves nothing in the plan for Comet to
