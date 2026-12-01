@@ -280,7 +280,7 @@ When the query planner encounters an expression:
 3. Based on the result:
    - `Compatible()`: Expression proceeds to conversion
    - `Incompatible()`: Expression is skipped unless `spark.comet.expression.<exprName>.allowIncompatible=true` is set
-   - `Unsupported()`: Expression is skipped and a fallback to Spark occurs
+   - `Unsupported()`: Comet tries codegen dispatch for a `CodegenDispatchFallback` serde; otherwise, or if dispatch is unavailable, the containing operator falls back to Spark
 
 Any notes provided will be logged to help with debugging and understanding why an expression was not used.
 
@@ -397,7 +397,7 @@ query
 SELECT unhex('48656C6C6F'), unhex(''), unhex(NULL)
 ```
 
-Each `query` block automatically runs the SQL through both Spark and Comet, compares results, and checks that every operator in the plan ran in Comet. It does not check that the expression you named survived optimization; see the note on constant folding in [Comet SQL Tests](sql-file-tests.md#cover-all-combinations-of-literal-and-column-arguments).
+Each `query` block automatically runs the SQL through both Spark and Comet, compares results, and checks operator coverage. That check allows Spark wrapper nodes and skips the Spark input below a `CometSparkToColumnarExec` transition, and it does not check that the expression you named survived optimization; see the note on constant folding in [Comet SQL Tests](sql-file-tests.md#cover-all-combinations-of-literal-and-column-arguments).
 
 Run the test with:
 
@@ -444,8 +444,8 @@ test("unhex") {
 `checkSparkAnswerAndOperator` verifies that results match Spark and that Comet did not fall back
 for the operator. It does not distinguish _how_ Comet evaluated the expression. Comet has two
 accelerated paths, a DataFusion expression in Rust and the JVM codegen dispatcher (Spark's own
-`doGenCode` compiled into an Arrow batch kernel), and both produce Spark-matching results by
-construction.
+`doGenCode` compiled into an Arrow batch kernel). Either can return the expected answer for the
+test input, so comparing answers alone does not establish which one ran.
 
 If your serde picks between them, for example by input type with `CodegenDispatchFallback`, or by a
 config as `lower` does with `spark.comet.caseConversion.enabled`, use `checkSparkAnswerAndImpl` so
@@ -584,8 +584,9 @@ downstream kernels that read it via `StringArray::value` (which assumes the UTF-
 Use `datafusion_comet_common::decode_utf8_spark_lossy` (defined in `native/common/src/utils.rs`). It
 replaces each ill-formed sequence with `U+FFFD` exactly as the JVM's `new String(bytes, UTF_8)` does,
 so Comet's rendered output matches Spark (including the surrogate-range cases where
-`str::from_utf8_lossy` would differ). This is the decoder used by `CAST(binary AS string)`, the native Text scan, and
-JVM shuffle's Rust conversion of Spark rows to Arrow. See the
+`str::from_utf8_lossy` would differ). Comet uses it for `CAST(binary AS string)`, the native Text
+scan, JVM shuffle's Rust conversion of Spark rows to Arrow, and the string columns it imports from
+the JVM. See the
 [strings with non-UTF-8 bytes](../user-guide/latest/compatibility/index.md) note in the
 compatibility guide for the user-visible behavior, including the cases where decoding diverges from
 Spark.

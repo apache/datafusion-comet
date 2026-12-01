@@ -859,11 +859,11 @@ object CometConf extends ShimCometConf {
     conf("spark.comet.exec.nativeLambda.enabled")
       .category(CATEGORY_EXEC)
       .doc(
-        "Whether to evaluate an eligible lambda of a higher-order function in Rust. The " +
-          "Expression Tuning guide lists the restrictions. The lambda then runs " +
-          "vectorized over all the elements of a batch instead of once per element in the JVM. " +
-          "Applies to `filter` and `exists`. Lambdas that cannot run in Rust use the JVM " +
-          "codegen dispatcher (see `spark.comet.exec.scalaUDF.codegen.enabled`).")
+        "Whether to evaluate an eligible lambda of a higher-order function in Rust, where it " +
+          "runs vectorized over all the elements of a batch instead of once per element in the " +
+          "JVM. Applies to `filter` and `exists`. The Expression Tuning guide lists the " +
+          "restrictions. Lambdas that cannot run in Rust use the JVM codegen dispatcher (see " +
+          "`spark.comet.exec.scalaUDF.codegen.enabled`).")
       .booleanConf
       .createWithDefault(true)
 

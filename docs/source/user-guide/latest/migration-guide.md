@@ -283,7 +283,7 @@ session's `spark.shuffle.manager`. A session that named `CometShuffleManager` af
 had started with a different shuffle manager used to plan Comet shuffles that failed with a
 `ClassCastException`. Such a session now runs without Comet, with a warning.
 
-### Native Iceberg Reads on EKS with IRSA
+### Native Iceberg Scans on EKS with IRSA
 
 On EKS with IAM Roles for Service Accounts (IRSA), when `AWS_WEB_IDENTITY_TOKEN_FILE`,
 `AWS_ROLE_ARN` and a region are set and the catalog configures no credentials, Comet `1.1.0`'s

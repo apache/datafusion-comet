@@ -286,8 +286,8 @@ Checks results and coverage like a plain `query`, and additionally asserts how C
 the named expressions.
 
 Comet runs an expression either in Rust (a DataFusion expression) or through the JVM codegen
-dispatcher (Spark's own `doGenCode` compiled into an Arrow batch kernel). Both produce
-Spark-matching results, so a plain `query` cannot tell them apart. Use these modes on fixtures
+dispatcher (Spark's own `doGenCode` compiled into an Arrow batch kernel). Either can return the
+expected answer for the test input, so a plain `query` cannot tell them apart. Use these modes on fixtures
 where the mechanism is the point of the test, typically an expression whose support depends on
 its argument type.
 
