@@ -38,18 +38,10 @@ casts involving arrays, structs, and maps.
 
 ## ANSI Mode Support
 
-The [ANSI Mode](#ansi-mode) table uses `DECIMAL(10,2)` for decimal inputs. For wider decimals,
-the support level of an ANSI cast to `INT` also depends on the precision, scale, and Spark version.
-
-On Spark 4.4 and earlier, Spark can round an expanded decimal through `DOUBLE` before checking
-the `INT` range. For example, `-2147483648.9999999999` in a `DECIMAL(20,10)` column rounds to
-`-2147483649` and raises `CAST_OVERFLOW`. Comet uses Spark's generated JVM code by default when
-the input type has at least ten integral digits and a scale of at least seven. These are the
-types that can round past the lower bound. Setting `spark.comet.expression.Cast.allowIncompatible=true`
-selects the Rust cast, which truncates this value to `-2147483648`.
-
-Spark 4.5 and later truncate expanded decimals exactly (SPARK-60843), so Comet uses the Rust
-cast for these inputs. ANSI casts to `BIGINT` already truncate exactly on earlier versions.
+Enabling ANSI mode does not by itself make a cast fall back to Spark or require
+`spark.comet.expression.Cast.allowIncompatible=true`: every cast that Spark permits in ANSI mode has the same support
+level as in legacy mode. See the [ANSI Mode](#ansi-mode) table below for per-pair support, and the
+[Comet Supported Expressions Guide](../../../expressions.md) for more information on the `allowIncompatible` setting.
 
 ## Whitespace Trimming in Casts from String
 

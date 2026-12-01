@@ -603,16 +603,26 @@ macro_rules! cast_decimal_to_int32_up {
         // always returns `Ok`, instead of `unary`, which would divide the slots under nulls.
         let output_array: $dest_array_type = match $eval_mode {
             EvalMode::Ansi => cast_array.try_unary(|value| {
-                <$rust_dest_type>::try_from(value / divisor).map_err(|_| {
-                    cast_overflow(
+                let truncated = value / divisor;
+                // Before SPARK-60843, an expanded decimal can round to INT_MIN - 1
+                // via DOUBLE. Arrow loses Spark's compact/expanded distinction, so
+                // preserve overflow within half an ulp (2^-22, first reachable at scale 7).
+                // The negative remainder plus the divisor is the distance in unscaled units.
+                let rounds_past_min = <$rust_dest_type>::BITS == 32
+                    && truncated == i128::from(i32::MIN)
+                    && $scale >= 7
+                    && divisor + value % divisor <= divisor / (1 << 22);
+                match <$rust_dest_type>::try_from(truncated) {
+                    Ok(result) if !rounds_past_min => Ok(result),
+                    _ => Err(cast_overflow(
                         &format!(
                             "{}BD",
                             format_decimal_str(&value.to_string(), $precision as usize, $scale)
                         ),
                         &format!("DECIMAL({},{})", $precision, $scale),
                         $dest_type_str,
-                    )
-                })
+                    )),
+                }
             })?,
             _ => cast_array
                 .try_unary(|value| Ok::<_, SparkError>((value / divisor) as $rust_dest_type))?,

@@ -23,7 +23,6 @@ import scala.util.Try
 
 import org.apache.spark.SPARK_VERSION
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Cast, Expression, Literal}
-import org.apache.spark.sql.comet.util.Utils
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, DataType, DataTypes, DateType, DecimalType, MapType, NullType, NumericType, StringType, StructType, TimestampNTZType, TimestampType}
 
@@ -52,18 +51,6 @@ object CometCast
   // so the cast is left to Spark. Shared with CometNativeCastSuite like the reason above.
   private[comet] val negativeScaleDecimalToIntegralReason: String =
     "Cast from a negative-scale decimal to an integral type is not supported"
-
-  private[comet] val decimalToIntRoundingReason: String =
-    "Spark can round an expanded decimal through DOUBLE before the ANSI INT range check " +
-      "(SPARK-60843)"
-
-  // SPARK-60843 is on the Spark 4.5 development line. Branch 4.4 still uses DOUBLE.
-  private[comet] def truncatesDecimalToIntExactly(version: String): Boolean =
-    Utils.majorMinorPatchVersion(version).exists { case (major, minor, _) =>
-      major > 4 || (major == 4 && minor >= 5)
-    }
-
-  private val exactDecimalToInt = truncatesDecimalToIntExactly(SPARK_VERSION)
 
   // `cast_decimal_to_timestamp` scale-aligns through 10^|scale| and overflows the same way.
   private[comet] val negativeScaleDecimalToTimestampReason: String =
@@ -310,7 +297,7 @@ object CometCast
       case (DataTypes.TimestampType, _) =>
         canCastFromTimestamp(toType)
       case (d: DecimalType, _) =>
-        canCastFromDecimal(d, toType, evalMode)
+        canCastFromDecimal(d, toType)
       case (DataTypes.BooleanType, _) =>
         canCastFromBoolean(toType, evalMode)
       case (DataTypes.ByteType, _) =>
@@ -545,17 +532,8 @@ object CometCast
     case _ => unsupported(DataTypes.DoubleType, toType)
   }
 
-  private def canCastFromDecimal(
-      fromType: DecimalType,
-      toType: DataType,
-      evalMode: CometEvalMode.Value): SupportLevel =
+  private def canCastFromDecimal(fromType: DecimalType, toType: DataType): SupportLevel =
     toType match {
-      // INT_MIN needs ten integral digits. At INT_MIN - 1, half a DOUBLE ulp is 2^-22
-      // (about 0.000000238), so the first decimal scale that can round across it is seven.
-      case DataTypes.IntegerType
-          if evalMode == CometEvalMode.ANSI && !exactDecimalToInt &&
-            fromType.precision - fromType.scale >= 10 && fromType.scale >= 7 =>
-        Incompatible(Some(decimalToIntRoundingReason))
       // The integral and timestamp kernels scale-align through a power of ten that overflows for
       // a negative scale. Matching each target group once keeps the scale check next to the list
       // it applies to. See issue #5013.

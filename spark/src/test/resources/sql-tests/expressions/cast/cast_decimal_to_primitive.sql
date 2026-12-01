@@ -178,21 +178,28 @@ statement
 SET spark.sql.ansi.enabled=true
 
 statement
-CREATE TABLE test_cast_decimal_min(i decimal(11,1), b decimal(20,1)) USING parquet
+CREATE TABLE test_cast_decimal_min(i decimal(11,1), b decimal(20,1), w decimal(32,22)) USING parquet
 
 statement
 INSERT INTO test_cast_decimal_min VALUES
-  (-2147483648.0, -9223372036854775808.0),
-  (-2147483648.5, -9223372036854775808.5)
+  (-2147483648.0, -9223372036854775808.0, NULL),
+  (-2147483648.5, -9223372036854775808.5, -2147483648.9999997615814208984374)
 
 query expect_native(cast)
-SELECT cast(i as int), cast(b as bigint) FROM test_cast_decimal_min
+SELECT cast(i as int), cast(b as bigint), cast(w as int) FROM test_cast_decimal_min
+
+-- At exactly half a DOUBLE ulp above INT_MIN - 1, Spark rounds to INT_MIN - 1.
+-- The preceding input is one decimal unit above this midpoint and still fits.
 
 statement
-INSERT INTO test_cast_decimal_min VALUES (-2147483649.0, -9223372036854775809.0)
+INSERT INTO test_cast_decimal_min VALUES
+  (-2147483649.0, -9223372036854775809.0, -2147483648.9999997615814208984375)
 
 query expect_error_class(CAST_OVERFLOW)
 SELECT cast(i as int) FROM test_cast_decimal_min
 
 query expect_error_class(CAST_OVERFLOW)
 SELECT cast(b as bigint) FROM test_cast_decimal_min
+
+query expect_error_class(CAST_OVERFLOW)
+SELECT cast(w as int) FROM test_cast_decimal_min
