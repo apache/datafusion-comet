@@ -62,8 +62,7 @@ enum OverflowedLength {
     Recompute,
 }
 
-/// Native sequence holds a task-pool reservation only while constructing its output. Keeping
-/// the consumer invocation-scoped avoids idle UDFs reducing other consumers' fair shares.
+/// Each invocation holds a task-pool reservation only while constructing its output.
 #[derive(Debug)]
 pub struct SparkSequence {
     data_type: DataType,
@@ -215,6 +214,7 @@ fn sequence(
         }
         other => exec_err!("spark_sequence does not support element type {other:?}"),
     }
+    .map_err(with_batch_size_hint)
 }
 
 trait Integral: ArrowPrimitiveType {
@@ -350,11 +350,11 @@ where
     }
 
     // Keep error-only typed parsing in the cold helper so it need not borrow hot input locals.
-    let scratch_error = move |error| {
+    let scratch_error = move |error: DataFusionError| {
         // Only resource exhaustion needs an allocation-free validation pass to keep Spark
         // row errors and the batch element ceiling ahead of it. Propagate other pool errors,
         // such as an interrupted Spark task, immediately without inspecting more input rows.
-        if matches!(&error, DataFusionError::ResourcesExhausted(_)) {
+        if matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)) {
             validate_before_resource_error::<T>(args, num_rows, overflowed, error)
         } else {
             error
@@ -421,7 +421,11 @@ fn build_sequence<T: Integral>(
     start_and_step: impl Fn(usize) -> (i64, i64),
 ) -> Result<ArrayRef> {
     let num_rows = lengths.len();
-    let mut values = sequence_vec::<T::Native>(total)?;
+    let mut values = Vec::<T::Native>::new();
+    values.try_reserve_exact(total).map_err(|error| {
+        batch_too_large(total as u128)
+            .context(format!("Sequence values allocation failed: {error}"))
+    })?;
     let slots = &mut values.spare_capacity_mut()[..total];
     let mut offsets = sequence_vec::<i32>(num_rows.checked_add(1).ok_or_else(size_error)?)?;
     offsets.push(0);
@@ -461,6 +465,20 @@ fn size_error() -> DataFusionError {
     DataFusionError::ResourcesExhausted("Sequence construction size overflow".to_string())
 }
 
+#[cold]
+fn with_batch_size_hint(error: DataFusionError) -> DataFusionError {
+    const HINT: &str = "Sequence construction failed. Lower `spark.comet.batchSize` so fewer rows are grouped per batch.";
+    match error {
+        DataFusionError::ResourcesExhausted(reason) => {
+            DataFusionError::ResourcesExhausted(format!("{HINT}\n{reason}"))
+        }
+        wrapped if matches!(wrapped.find_root(), DataFusionError::ResourcesExhausted(_)) => {
+            wrapped.context(HINT)
+        }
+        other => other,
+    }
+}
+
 fn bitmap_capacity(rows: usize) -> Result<usize> {
     // Round bitmap bytes to Arrow's 64-byte allocation boundary.
     Ok(rows.div_ceil(8).checked_add(63).ok_or_else(size_error)? & !63)
@@ -468,13 +486,16 @@ fn bitmap_capacity(rows: usize) -> Result<usize> {
 
 fn batch_length(total: u128) -> Result<usize> {
     if total > i32::MAX as u128 {
-        return Err(DataFusionError::External(Box::new(
-            SparkError::SequenceBatchTooLarge {
-                total_elements: total.to_string(),
-            },
-        )));
+        return Err(batch_too_large(total));
     }
     Ok(total as usize)
+}
+
+#[cold]
+fn batch_too_large(total: u128) -> DataFusionError {
+    DataFusionError::External(Box::new(SparkError::SequenceBatchTooLarge {
+        total_elements: total.to_string(),
+    }))
 }
 
 fn value_bytes<T: Integral>(total: usize) -> Result<usize> {
@@ -1445,10 +1466,17 @@ mod memory_tests {
         for (limit, growths, peak) in [(scratch - 1, 1, 0), (scratch + 32, 2, scratch)] {
             let pool = ObservedPool::new(limit, None);
             let udf = SparkSequence::new(list_type(), Arc::clone(&pool) as _);
-            assert!(matches!(
-                invoke(&udf, args.clone(), rows),
-                Err(DataFusionError::ResourcesExhausted(_))
-            ));
+            let error = invoke(&udf, args.clone(), rows).unwrap_err();
+            assert!(matches!(error, DataFusionError::ResourcesExhausted(_)));
+            let message = error.to_string();
+            assert!(
+                message.contains("Lower `spark.comet.batchSize`"),
+                "{message}"
+            );
+            assert!(
+                message.contains("Failed to allocate additional"),
+                "{message}"
+            );
             assert_eq!(pool.growths.load(Ordering::Relaxed), growths);
             assert_eq!(pool.peak.load(Ordering::Relaxed), peak);
             assert_eq!(pool.registrations.load(Ordering::Relaxed), 1);
@@ -1586,6 +1614,53 @@ mod memory_tests {
             // Each column invocation registers once; the scalar ceiling is known beforehand.
             assert_eq!(pool.registrations.load(Ordering::Relaxed), 2);
         }
+    }
+
+    #[test]
+    fn values_allocation_failure_keeps_the_structured_batch_error() {
+        // A capacity larger than isize::MAX fails deterministically without exhausting memory.
+        let error = build_sequence::<Int64Type>(
+            Arc::new(Field::new_list_field(DataType::Int64, false)),
+            None,
+            usize::MAX,
+            std::iter::once(usize::MAX),
+            |_| (0, 1),
+        )
+        .unwrap_err();
+        let DataFusionError::External(cause) = error.find_root() else {
+            panic!("expected the structured sequence batch error: {error}");
+        };
+        assert!(matches!(
+            cause.downcast_ref::<SparkError>(),
+            Some(SparkError::SequenceBatchTooLarge { total_elements })
+                if total_elements == &usize::MAX.to_string()
+        ));
+        let message = error.to_string();
+        assert!(
+            message.contains("Sequence values allocation failed"),
+            "{message}"
+        );
+        assert!(
+            message.contains("Lower `spark.comet.batchSize`"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn offsets_allocation_failure_keeps_the_allocator_diagnostic_and_batch_hint() {
+        // The offset buffer's byte count fits usize but exceeds Vec's isize::MAX limit.
+        let rows = isize::MAX as usize / std::mem::size_of::<i32>() + 1;
+        let pool = Arc::new(UnboundedMemoryPool::default());
+        let udf = SparkSequence::new(list_type(), Arc::clone(&pool) as _);
+        let error = invoke(&udf, scalars(None, None, None), rows).unwrap_err();
+        assert!(matches!(error, DataFusionError::ResourcesExhausted(_)));
+        let message = error.to_string();
+        assert!(message.contains("Sequence allocation failed"), "{message}");
+        assert!(
+            message.contains("Lower `spark.comet.batchSize`"),
+            "{message}"
+        );
+        assert_eq!(pool.reserved(), 0);
     }
 
     #[test]

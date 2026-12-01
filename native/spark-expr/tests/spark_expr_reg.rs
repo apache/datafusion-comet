@@ -28,13 +28,19 @@ mod tests {
     #[tokio::test]
     async fn sequence_reserves_the_complete_scalar_batch_without_folding() -> Result<()> {
         use arrow::datatypes::Field;
-        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use datafusion::execution::memory_pool::{
+            GreedyMemoryPool, MemoryPool, TrackConsumersPool,
+        };
         use datafusion::execution::runtime_env::RuntimeEnvBuilder;
         use datafusion::prelude::SessionConfig;
+        use std::num::NonZeroUsize;
         use std::sync::Arc;
         let data_type = DataType::List(Arc::new(Field::new_list_field(DataType::Int64, false)));
         // One row fits, while the values and offsets for eight rows exceed the pool.
-        let pool = Arc::new(GreedyMemoryPool::new(128));
+        let pool = Arc::new(TrackConsumersPool::new(
+            GreedyMemoryPool::new(128),
+            NonZeroUsize::new(10).unwrap(),
+        ));
         let runtime = RuntimeEnvBuilder::new()
             .with_memory_pool(Arc::clone(&pool) as _)
             .build_arc()?;
@@ -55,12 +61,13 @@ mod tests {
                 .to_string()
                 .contains(name));
             assert_eq!(pool.reserved(), 0);
-            assert!(frame
-                .collect()
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("Sequence"));
+            let message = frame.collect().await.unwrap_err().to_string();
+            assert!(message.contains("Sequence"), "{message}");
+            assert!(message.contains("top memory consumers"), "{message}");
+            assert!(
+                message.contains("Lower `spark.comet.batchSize`"),
+                "{message}"
+            );
             assert_eq!(pool.reserved(), 0);
             let output = ctx.sql(&query).await?.collect().await?;
             assert_eq!(output[0].num_rows(), 1);

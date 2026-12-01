@@ -1839,6 +1839,7 @@ class CometArrayExpressionSuite extends CometTestBase with AdaptiveSparkPlanHelp
         CometConf.COMET_BATCH_SIZE.key -> "8192") {
         val error = intercept[SparkException](sql(query).collect())
         assert(error.getMessage.contains("Sequence"), error.getMessage)
+        assert(error.getMessage.contains("Lower `spark.comet.batchSize`"), error.getMessage)
         withSQLConf(CometConf.COMET_BATCH_SIZE.key -> "16") {
           checkSparkAnswerAndImpl(sql(query), native = Seq("sequence"))
         }

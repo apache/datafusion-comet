@@ -516,15 +516,16 @@ An operator that never calls `try_grow` is invisible to the pool no matter how m
 
 ### Integral sequence construction
 
-Native integral `sequence` registers a temporary non-spillable consumer with the executing
-session's memory pool, including its per-plan tracking and task-shared policy wrappers. Column
-inputs use staged `try_grow` admission: first offsets, the length cache and validity-union capacity;
-then values after one pass validates and caches every row length. This retains Spark's first row
-error and the Arrow batch-offset ceiling. If initial admission or fallible scratch allocation
-reports resource exhaustion, an allocation-free validation pass preserves those errors ahead of
-the resource error. Other pool errors propagate immediately without further row validation.
-When all arguments are scalars, Comet computes the length once and reserves only values and
-offsets for the batch. Empty batches and inputs known to be all null also use one admission.
+Both `spark_sequence` and `spark_sequence_recomputed` register a temporary non-spillable consumer
+with the executing session's memory pool, including its per-plan tracking and task-shared policy
+wrappers. For column inputs, Comet calls `try_grow` first for offsets, the length cache and
+validity-union capacity. It validates and caches every row length before growing the reservation
+for values. If the initial request or scratch allocation reports resource exhaustion, Comet
+validates the rows without allocating. This preserves the first Spark error for the selected
+overflow mode and the Arrow batch-offset ceiling. Other pool errors propagate immediately.
+
+When all arguments are non-null scalars, Comet computes the length once and reserves only values
+and offsets for the batch. Empty batches and inputs known to be all null also use one admission.
 Validity unions allocate one accumulator and apply the remaining masks in place. Its allowance
 of two 64-byte-rounded bitmap sizes covers capacity doubling for a trailing chunk; borrowed sliced
 input bitmap backing allocations are not charged. No additional memory setting is
@@ -534,7 +535,13 @@ complete UDF invocation against a real bounded pool, including scalar batch expa
 The reservation and consumer registration end when construction returns, including allocation
 errors and unwinding. The returned array, its clones, and FFI exports do not keep this reservation.
 A downstream buffering operator is responsible for its own reservation. Creating an expression
-without evaluating it registers no consumer, so idle expressions do not reduce fair-pool shares.
+without evaluating it registers no consumer.
+
+Lower `spark.comet.batchSize` to group fewer rows in each batch if the task pool refuses memory,
+an allocation fails, or the total number of elements exceeds the `i32` offset limit. The error
+includes this advice. A rejected values allocation and an offset-limit error use
+`SparkError::SequenceBatchTooLarge` with the element count. Other allocation failures and pool
+refusals keep the resource error and its diagnostic.
 
 A refusal fails the expression. It does not trigger native reclamation: a sort or aggregate that
 already holds memory may not receive this next batch, and therefore may fail before reaching its
