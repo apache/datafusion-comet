@@ -331,8 +331,11 @@ impl Grouper {
         match size.filter(|size| size.held.max(size.copy) <= self.max_bytes) {
             Some(size) => {
                 // A batch with another schema starts a new group, since the concat needs one.
+                // The cap applies to what the group keeps alive as well as to its copy, since
+                // small slices of separate large buffers hold far more than they copy.
                 let fits = rows <= self.target_rows - self.rows
                     && size.copy <= self.max_bytes - self.copy
+                    && size.held <= self.max_bytes - self.held
                     && self
                         .pending
                         .first()
@@ -361,7 +364,10 @@ impl Grouper {
         self.rows += rows;
         self.held += size.held;
         self.copy += size.copy;
-        if self.rows == self.target_rows || self.copy == self.max_bytes {
+        if self.rows == self.target_rows
+            || self.copy == self.max_bytes
+            || self.held == self.max_bytes
+        {
             return Ok([self.flush()?, None]);
         }
         Ok([None, None])
@@ -725,6 +731,20 @@ mod tests {
         expected.extend([20, 10]);
         assert_eq!(row_counts(&output), expected);
         same_rows(&output, &input);
+    }
+
+    #[test]
+    fn slices_of_separate_buffers_are_capped_by_what_they_hold() {
+        // Each one-row slice copies 4 bytes but keeps its own 256 KiB buffer alive, so two fill
+        // the 512 KiB cap and the next starts a new group.
+        let slice = || {
+            let column = Arc::new(Int32Array::from_iter_values(0..64 * 1024)) as ArrayRef;
+            RecordBatch::try_from_iter([("k", column.slice(0, 1))]).unwrap()
+        };
+        let input: Vec<_> = (0..16).map(|_| slice()).collect();
+        assert_eq!(get_record_batch_memory_size(&input[0]), 256 * 1024);
+        let (output, _) = run(input, 8192, 0, 512 * 1024);
+        assert_eq!(row_counts(&output), [2; 8]);
     }
 
     #[test]
