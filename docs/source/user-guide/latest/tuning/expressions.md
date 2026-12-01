@@ -51,10 +51,11 @@ To get the most out of Comet when a query uses lambdas:
   not analyze. Comet recognizes exactly this form, with either operand first, and runs it as `array_compact`, which
   never casts. A variation, such as another default value or an extra condition, runs as a general lambda and does
   cast every element. Write `x IS NOT NULL`, or call `array_compact`.
-- **Keep the lambda body deterministic, and limit it to expressions with a native implementation.** A body that
-  calls a nondeterministic function, a JVM UDF, another lambda, or an expression that Comet runs through the
-  dispatcher (by default, for example `regexp_replace`, `regexp_extract`, `split`, or an `rlike` pattern outside the
-  subset Comet runs in Rust) cannot be split from the dispatcher, so the whole lambda runs there. Use
+- **Keep the lambda body deterministic, and limit it to expressions with a native implementation.** A
+  nondeterministic body, or one containing another higher-order function, takes the dispatcher route. So does a body
+  in which a JVM UDF or another dispatched expression reads the lambda parameter, for example
+  `regexp_extract(x, pattern, 0)`, `regexp_replace`, `split`, or an `rlike` pattern outside the subset Comet runs in
+  Rust, with the default settings. Use
   [`spark.comet.explain.codegen.enabled`](../understanding-comet-plans.md#sparkcometexplaincodegenenabled) to see which
   expressions of a query went through the dispatcher.
 - **Keep `IN` away from operations that can raise.** Spark evaluates `IN` lazily: it stops at the first candidate

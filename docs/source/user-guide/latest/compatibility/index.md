@@ -36,9 +36,10 @@ This guide documents areas where Comet's behavior is known to differ from Spark.
 ## Compatible by default, opt in to native implementations
 
 Some expressions offer an opt-in native implementation that can differ from Spark for certain
-inputs. For these expressions, Comet uses the Spark-compatible implementation by default, but can
-select the native implementation automatically for inputs it knows are compatible. Using it for
-inputs where it may differ requires the opt-in: set the relevant
+inputs. For these expressions, the default result matches Spark, because Comet uses a
+Spark-compatible implementation or leaves the expression to Spark, but Comet can select the native
+implementation automatically for inputs it knows are compatible. Using it for inputs where it may
+differ requires the opt-in: set the relevant
 `spark.comet.expression.<Name>.allowIncompatible=true` config (a few use a dedicated config, noted
 per expression below), after which you accept the documented differences.
 
@@ -46,9 +47,9 @@ You can discover where an opt-in native implementation is available for a specif
 verbose extended explain output. Look for a `[COMET-INFO: ...]` message that says a native
 implementation is available and names the config that enables it; it does not mean the operator
 falls back to Spark. Other `[COMET-INFO: ...]` messages, such as the list of expressions that use
-the JVM codegen dispatcher, offer no opt-in. `[COMET: ...]` records a reason an operator did fall
-back; for an expression with no codegen-dispatch path, that reason names the `allowIncompatible`
-config.
+the JVM codegen dispatcher, offer no opt-in. `[COMET: ...]` records why an operator fell back. If
+it fell back because an incompatible implementation was not enabled, the reason names the
+`allowIncompatible` config.
 
 ## Native and codegen-dispatch implementations
 
@@ -67,9 +68,9 @@ where the native implementation could differ. Comet can select the native implem
 automatically for inputs it knows to be compatible, such as a supported literal `rlike` pattern.
 For other eligible inputs, the native implementation is **opt-in per expression**: set the config
 named for the expression, usually `spark.comet.expression.<ExprClassName>.allowIncompatible=true`,
-which declares that you accept its differences from Spark. There is no global opt-in. If the native implementation cannot
-handle a specific input, the serde may route it through the codegen dispatcher or leave the
-operator in Spark, rather than running something incompatible.
+which declares that you accept its differences from Spark. There is no global opt-in. If the
+native implementation cannot handle a specific input, the serde may route it through the codegen
+dispatcher or leave the operator in Spark, rather than running something incompatible.
 
 This is the model behind the [regular expression](regex.md) and [JSON](json.md) families,
 which document their per-expression configs and the specific differences to expect.
