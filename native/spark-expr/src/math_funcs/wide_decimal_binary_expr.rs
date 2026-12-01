@@ -628,11 +628,12 @@ mod tests {
         // Small coefficients can still produce a valid answer after reducing to scale 6.
         let half = 5_i128 * 10_i128.pow(31);
         let huge = 10_i128.pow(38) - 1;
+        // 10 + (-0.0000005) rounds to 10.000000. Rounding the second operand first gives 9.999999.
         let batch = make_batch(
-            vec![Some(1), Some(-1), Some(huge)],
+            vec![Some(1), Some(-1), Some(1), Some(huge)],
             38,
             -1,
-            vec![Some(half), Some(-half), Some(0)],
+            vec![Some(half), Some(-half), Some(-half), Some(0)],
             38,
             38,
         );
@@ -641,7 +642,7 @@ mod tests {
             sum.as_primitive::<Decimal128Type>()
                 .iter()
                 .collect::<Vec<_>>(),
-            vec![Some(10_000_001), Some(-10_000_001), None]
+            vec![Some(10_000_001), Some(-10_000_001), Some(10_000_000), None]
         );
         // Reverse the operands to exercise alignment of the subtrahend.
         let reverse = make_batch(vec![Some(-half)], 38, 38, vec![Some(1)], 38, -1);
