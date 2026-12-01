@@ -54,7 +54,7 @@ const MAX_ROUNDED_ARRAY_LENGTH: i64 = (i32::MAX - 15) as i64;
 
 /// What `Sequence.sequenceLength` does when `stop - start` overflows a long but the exact length
 /// is within Spark's array limit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum OverflowedLength {
     /// Released Spark raises INTERNAL_ERROR("Unreachable code reached.").
     InternalError,
@@ -69,6 +69,7 @@ pub struct SparkSequence {
     data_type: DataType,
     signature: Signature,
     pool: Arc<dyn MemoryPool>,
+    overflowed: OverflowedLength,
 }
 
 impl SparkSequence {
@@ -79,26 +80,40 @@ impl SparkSequence {
             // let the caller expand it to an unreserved batch after this function returns.
             signature: Signature::variadic_any(Volatility::Volatile),
             pool,
+            overflowed: OverflowedLength::InternalError,
+        }
+    }
+
+    pub(crate) fn new_recomputed(data_type: DataType, pool: Arc<dyn MemoryPool>) -> Self {
+        Self {
+            overflowed: OverflowedLength::Recompute,
+            ..Self::new(data_type, pool)
         }
     }
 }
 
 impl PartialEq for SparkSequence {
     fn eq(&self, other: &Self) -> bool {
-        self.data_type == other.data_type && Arc::ptr_eq(&self.pool, &other.pool)
+        self.data_type == other.data_type
+            && self.overflowed == other.overflowed
+            && Arc::ptr_eq(&self.pool, &other.pool)
     }
 }
 impl Eq for SparkSequence {}
 impl Hash for SparkSequence {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.data_type.hash(state);
+        self.overflowed.hash(state);
         (Arc::as_ptr(&self.pool) as *const ()).hash(state);
     }
 }
 
 impl ScalarUDFImpl for SparkSequence {
     fn name(&self) -> &str {
-        "spark_sequence"
+        match self.overflowed {
+            OverflowedLength::InternalError => "spark_sequence",
+            OverflowedLength::Recompute => "spark_sequence_recomputed",
+        }
     }
     fn signature(&self) -> &Signature {
         &self.signature
@@ -112,7 +127,7 @@ impl ScalarUDFImpl for SparkSequence {
             &self.data_type,
             args.number_rows,
             Some(&self.pool),
-            OverflowedLength::InternalError,
+            self.overflowed,
         )
         .map(ColumnarValue::Array)
     }
@@ -1032,7 +1047,7 @@ mod tests {
 #[cfg(test)]
 mod memory_tests {
     use super::*;
-    use arrow::array::Int64Array;
+    use arrow::array::{AsArray, Int64Array};
     use arrow::datatypes::Field;
     use arrow::ffi::FFI_ArrowArray;
     use datafusion::common::config::ConfigOptions;
@@ -1142,6 +1157,39 @@ mod memory_tests {
     fn assert_released(pool: &ObservedPool) {
         assert_eq!(pool.reserved(), 0);
         assert_eq!(pool.active.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn overflow_mode_applies_with_and_without_scratch_admission() {
+        let args = vec![
+            ColumnarValue::Array(Arc::new(Int64Array::from(vec![i64::MIN]))),
+            ColumnarValue::Scalar(ScalarValue::Int64(Some(i64::MAX))),
+            ColumnarValue::Scalar(ScalarValue::Int64(Some(i64::MAX))),
+        ];
+        for limit in [0, 128] {
+            let pool = ObservedPool::new(limit, None);
+            let original = SparkSequence::new(list_type(), Arc::clone(&pool) as _);
+            let recomputed = SparkSequence::new_recomputed(list_type(), Arc::clone(&pool) as _);
+            assert_ne!(original, recomputed);
+            assert!(matches!(
+                invoke(&original, args.clone(), 1),
+                Err(DataFusionError::External(error))
+                    if matches!(error.downcast_ref::<SparkError>(), Some(SparkError::Internal(_)))
+            ));
+            assert_released(&pool);
+            let result = invoke(&recomputed, args.clone(), 1);
+            if limit == 0 {
+                assert!(matches!(
+                    result,
+                    Err(DataFusionError::ResourcesExhausted(_))
+                ));
+            } else {
+                let array = result.unwrap();
+                let values = array.as_list::<i32>().values().as_primitive::<Int64Type>();
+                assert_eq!(values.values().as_ref(), &[i64::MIN, -1, i64::MAX - 1]);
+            }
+            assert_released(&pool);
+        }
     }
 
     #[test]

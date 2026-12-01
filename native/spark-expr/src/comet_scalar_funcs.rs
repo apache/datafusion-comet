@@ -32,14 +32,13 @@ use crate::math_funcs::SparkGreatestLeast;
 use crate::{
     spark_ceil, spark_day_name, spark_decimal_div, spark_decimal_integral_div, spark_floor,
     spark_isnan, spark_lpad, spark_make_decimal, spark_month_name, spark_read_side_padding,
-    spark_round, spark_rpad, spark_sequence_recomputed, spark_to_time, spark_unhex,
-    spark_unscaled_value, EvalMode, SparkArrayExtrema, SparkArrayPositionFunc, SparkArrayRemove,
-    SparkArraySetOp, SparkArraySlice, SparkArraySort, SparkArraysOverlap, SparkContains,
-    SparkDateDiff, SparkDateFromUnixDate, SparkDateTrunc, SparkDayOfWeek, SparkFlatten,
-    SparkFloatArrayContains, SparkIcebergBucket, SparkIcebergTemporalTransform,
-    SparkIcebergTruncate, SparkMakeDate, SparkMakeInterval, SparkMakeTime, SparkMapExtract,
-    SparkNextDay, SparkSecondsToTimestamp, SparkSequence, SparkSizeFunc, SparkSortArray,
-    SparkWeekDay,
+    spark_round, spark_rpad, spark_to_time, spark_unhex, spark_unscaled_value, EvalMode,
+    SparkArrayExtrema, SparkArrayPositionFunc, SparkArrayRemove, SparkArraySetOp, SparkArraySlice,
+    SparkArraySort, SparkArraysOverlap, SparkContains, SparkDateDiff, SparkDateFromUnixDate,
+    SparkDateTrunc, SparkDayOfWeek, SparkFlatten, SparkFloatArrayContains, SparkIcebergBucket,
+    SparkIcebergTemporalTransform, SparkIcebergTruncate, SparkMakeDate, SparkMakeInterval,
+    SparkMakeTime, SparkMapExtract, SparkNextDay, SparkSecondsToTimestamp, SparkSequence,
+    SparkSizeFunc, SparkSortArray, SparkWeekDay,
 };
 use arrow::datatypes::DataType;
 use datafusion::common::{DataFusionError, Result as DataFusionResult};
@@ -139,13 +138,12 @@ pub fn create_comet_physical_fun_with_eval_mode(
                 Arc::clone(&session_state.runtime_env().memory_pool),
             ))))
         }
-        "spark_sequence_recomputed" => {
-            make_comet_scalar_udf!(
-                "spark_sequence_recomputed",
-                spark_sequence_recomputed,
-                data_type
-            )
-        }
+        "spark_sequence_recomputed" => Ok(Arc::new(ScalarUDF::new_from_impl(
+            SparkSequence::new_recomputed(
+                data_type,
+                Arc::clone(&session_state.runtime_env().memory_pool),
+            ),
+        ))),
         "floor" => {
             make_comet_scalar_udf!("floor", spark_floor, data_type)
         }
