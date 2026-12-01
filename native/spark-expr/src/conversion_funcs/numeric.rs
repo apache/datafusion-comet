@@ -604,6 +604,13 @@ macro_rules! cast_decimal_to_int32_up {
         let output_array: $dest_array_type = match $eval_mode {
             EvalMode::Ansi => cast_array.try_unary(|value| {
                 let truncated = value / divisor;
+                // Keep ordinary INT values off the rounding path. INT_MIN needs the check below.
+                if <$rust_dest_type>::BITS == 32
+                    && truncated >= -i128::from(<$rust_dest_type>::MAX)
+                    && truncated <= i128::from(<$rust_dest_type>::MAX)
+                {
+                    return Ok(truncated as $rust_dest_type);
+                }
                 // Before SPARK-60843, an expanded decimal can round to INT_MIN - 1
                 // via DOUBLE. Arrow loses Spark's compact/expanded distinction, so
                 // preserve overflow within half an ulp (2^-22, first reachable at scale 7).
