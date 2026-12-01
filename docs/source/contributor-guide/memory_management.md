@@ -537,11 +537,12 @@ errors and unwinding. The returned array, its clones, and FFI exports do not kee
 A downstream buffering operator is responsible for its own reservation. Creating an expression
 without evaluating it registers no consumer.
 
-Lower `spark.comet.batchSize` to group fewer rows in each batch if the task pool refuses memory,
-an allocation fails, or the total number of elements exceeds the `i32` offset limit. The error
-includes this advice. A rejected values allocation and an offset-limit error use
-`SparkError::SequenceBatchTooLarge` with the element count. Other allocation failures and pool
-refusals keep the resource error and its diagnostic.
+If the total element count exceeds the `i32` offset limit or `try_reserve_exact` fails for the
+values buffer, Comet reports `SparkError::SequenceBatchTooLarge` with the element count. Task-pool
+refusals and failed `try_reserve_exact` calls for offsets, cached lengths or the all-null bitmap
+keep their resource diagnostics. These errors suggest lowering `spark.comet.batchSize` to group
+fewer rows in each batch. Arrow allocates the validity-union accumulator internally and cannot
+return an allocation error to Comet for that buffer.
 
 A refusal fails the expression. It does not trigger native reclamation: a sort or aggregate that
 already holds memory may not receive this next batch, and therefore may fail before reaching its
