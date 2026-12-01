@@ -315,6 +315,20 @@ class CometCodegenSuite
     }
   }
 
+  test("a ScalaUDF later sort key runs a TopK on Spark with ANSI off") {
+    // Spark's TopK ordering evaluates a later sort key only for the rows whose earlier keys
+    // tie, and a user-defined function can raise in any mode, so Comet must not evaluate it for
+    // every row (https://github.com/apache/datafusion-comet/issues/7246).
+    spark.udf.register("strictLen", (s: String) => s.length)
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+      withSubjects("a", "bb", "ccc") {
+        checkSparkAnswerAndFallbackReason(
+          sql("SELECT s FROM t ORDER BY s, strictLen(s) LIMIT 2"),
+          "can fail on rows that Spark's ordering skips")
+      }
+    }
+  }
+
   test("disabled mode bypasses the dispatcher") {
     // When the per-feature config is off, `CometScalaUDF.convert` returns None and the enclosing
     // operator falls back to Spark. The dispatcher's counters must not move.
@@ -1356,6 +1370,30 @@ class CometCodegenSuite
       checkSparkAnswerAndImpl(
         sql("SELECT countCalls(c) FROM t"),
         dispatched = Seq("countcalls", "if", "isnull"))
+    }
+  }
+
+  test("math domain checks evaluate a nondeterministic operand once per row (#7671)") {
+    import org.apache.spark.sql.functions.udf
+    val calls = spark.sparkContext.longAccumulator
+    val counted = udf { (x: Long) =>
+      calls.add(1L)
+      x
+    }
+    spark.udf.register("counted", counted.asNondeterministic())
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+      withTypedCol("BIGINT", "-1", "0", "1") {
+        val df = sql("""SELECT c / counted(c), c DIV counted(c), c % counted(c),
+            |       ln(counted(c)), log10(counted(c)), log2(counted(c))
+            |FROM t""".stripMargin)
+        val rows = df.collect()
+        assertExpressionImpl(
+          df.queryExecution.executedPlan,
+          native = Seq("divide", "integraldivide", "remainder", "ln", "log10", "log2"),
+          dispatched = Seq("counted"))
+        assert(rows.length == 3)
+        assert(calls.value.longValue() == 6L * rows.length.toLong)
+      }
     }
   }
 
