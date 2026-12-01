@@ -424,9 +424,8 @@ object CometConf extends ShimCometConf {
   val COMET_EXEC_SORT_MERGE_JOIN_RIGHT_KEY_REDUCTION_ENABLED: ConfigEntry[Boolean] =
     conf(s"$COMET_EXEC_CONFIG_PREFIX.sortMergeJoin.rightKeyReduction.enabled")
       .category(CATEGORY_EXEC)
-      .doc(
-        "Reduce duplicate keys when an unfiltered left-semi sort-merge join reads its single " +
-          s"integer equality key directly from a Comet shuffle. $TUNING_GUIDE.")
+      .doc("Reduce repeated integer keys before the right sort of an unfiltered left-semi join " +
+        s"over a Comet shuffle. Supports a single column or coalesce expression. $TUNING_GUIDE.")
       .booleanConf
       .createWithDefault(false)
   val COMET_EXEC_EXISTENCE_JOIN_ENABLED: ConfigEntry[Boolean] =
@@ -761,6 +760,20 @@ object CometConf extends ShimCometConf {
       .booleanConf
       .createWithDefault(false)
 
+  val COMET_EXEC_AGGREGATE_DYNAMIC_FILTER_ENABLED: ConfigEntry[Boolean] =
+    conf(s"$COMET_EXEC_CONFIG_PREFIX.aggregate.dynamicFilter.enabled")
+      .category(CATEGORY_EXEC)
+      .doc(
+        "Experimental opt-in: use a partial MIN or MAX's improving bound to prune native " +
+          "Parquet row groups. Supports one unfiltered, non-distinct aggregate over a direct " +
+          "signed integer column, without grouping. Bounds remain local to each task. " +
+          "Expressions, filters, limits, Spark exchanges and JVM/Arrow boundaries stop reader " +
+          "attachment. Unsupported plans and encrypted scans retain ordinary aggregation. " +
+          "Inspects footers before execution and skips pruning when any file has more than " +
+          "64 row groups or when retained footer metadata exceeds 8 MiB.")
+      .booleanConf
+      .createWithDefault(false)
+
   val COMET_EXEC_JOIN_DYNAMIC_FILTER_ENABLED: ConfigEntry[Boolean] =
     conf(s"$COMET_EXEC_CONFIG_PREFIX.join.dynamicFilter.enabled")
       .category(CATEGORY_EXEC)
@@ -841,6 +854,19 @@ object CometConf extends ShimCometConf {
       .stringConf
       .toSequence
       .createWithDefault(Nil)
+
+  val COMET_NATIVE_LAMBDA_ENABLED: ConfigEntry[Boolean] =
+    conf("spark.comet.exec.nativeLambda.enabled")
+      .category(CATEGORY_EXEC)
+      .doc(
+        "Whether to evaluate the lambda of a higher-order function in Rust when its body " +
+          "is made only of expressions that have a native implementation. The lambda then runs " +
+          "vectorized over all the elements of a batch instead of once per element in the JVM. " +
+          "Applies to `filter` and `exists`. Lambdas that cannot run in Rust use the JVM " +
+          "codegen dispatcher (see `spark.comet.exec.scalaUDF.codegen.enabled`). The " +
+          "Expression Tuning guide lists which lambdas run in Rust.")
+      .booleanConf
+      .createWithDefault(true)
 
   val COMET_SCALA_UDF_CODEGEN_ENABLED: ConfigEntry[Boolean] =
     conf("spark.comet.exec.scalaUDF.codegen.enabled")

@@ -61,7 +61,7 @@ into byte ranges, unsupported filesystem schemes, and `input_file_name()` or
 `ignoreCorruptFiles`/`ignoreMissingFiles` usage. It also falls back for local files that have a Hadoop checksum
 (`.crc`) file, such as data Spark itself wrote to the local filesystem, because Hadoop verifies the checksum on read and
 the native reader does not. It targets small lookup tables such as a broadcast join's build side.
-Reading a partition column from a partitioned directory falls back to Spark, but selecting only `value` stays native.
+Reading a partition column from a partitioned directory falls back to Spark, but selecting only `value` stays in the Comet pipeline.
 
 Text files are a common source of ill-formed UTF-8. The native reader replaces invalid byte sequences with the
 Unicode replacement character (U+FFFD), so byte-level comparisons and functions can differ from Spark on those rows;
@@ -115,12 +115,17 @@ unless `spark.comet.convert.text.enabled` is set.
 
 ### Spark-to-Comet conversion types
 
-Spark-to-Comet conversion supports `ARRAY<STRING>` and `MAP<STRING,STRING>` with binary
-string semantics, both as top-level fields and inside supported structs. Arrays and maps may
-be null; array elements and map values may also be null. Map keys must be non-null.
-This applies to Spark row and columnar inputs when conversion is enabled for the source.
-Other array element types, other map key/value types, nested collections, and non-binary
-string collations remain unsupported at this conversion boundary. Source defaults are unchanged.
+Spark-to-Comet conversion supports booleans, integers, floats, decimals, strings, binary, dates
+and timestamps, and arrays, maps and structs of them, nested to any depth. Arrays and maps may be
+null; array elements and map values may also be null. Map keys must be non-null. This applies to
+Spark row and columnar inputs when conversion is enabled for the source. A column with any other
+type is not converted, and neither is one with a string that has a non-binary collation, or a
+struct that has duplicate field names or no fields, anywhere inside it. The operators above such a
+column stay on Spark. Source defaults are unchanged.
+
+Calendar intervals are not converted, at the top level or inside an array, map or struct. Arrow
+holds the time part of an interval in nanoseconds, so it cannot hold one of more than about 292
+years, which Spark can ([#5279](https://github.com/apache/datafusion-comet/issues/5279)).
 
 This includes row-backed `ExistingRDD` inputs when `spark.comet.convert.rdd.enabled=true`. Spark
 still produces the RDD rows; conversion lets eligible downstream operators execute in Comet.
