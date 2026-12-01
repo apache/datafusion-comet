@@ -109,6 +109,11 @@ pub struct SparkParquetOptions {
     /// an absent file id never falls back to a name match. Requested fields without ids
     /// still resolve by name (mirrors Spark's `spark.sql.parquet.fieldId.read.enabled`).
     pub use_field_id: bool,
+    /// When true, two requested fields of one group that select the same file field fail the
+    /// read with `PARQUET_FIELD_REQUESTED_MORE_THAN_ONCE`, as Spark releases with SPARK-60262
+    /// do. When false, the strongest claim reads the file field and the other requested field
+    /// reads NULL, as earlier releases' parquet-mr reader does.
+    pub fail_on_field_requested_more_than_once: bool,
     /// Whether type promotion (schema evolution) is allowed, e.g. INT32 -> INT64,
     /// FLOAT -> DOUBLE. Mirrors spark.comet.schemaEvolution.enabled.
     pub allow_type_promotion: bool,
@@ -151,6 +156,7 @@ impl SparkParquetOptions {
             case_sensitive: false,
             return_null_struct_if_all_fields_missing: true,
             use_field_id: false,
+            fail_on_field_requested_more_than_once: false,
             allow_type_promotion: false,
             allow_timestamp_ltz_to_ntz: false,
             checked_timestamp_overflow: true,
@@ -169,6 +175,7 @@ impl SparkParquetOptions {
             case_sensitive: false,
             return_null_struct_if_all_fields_missing: true,
             use_field_id: false,
+            fail_on_field_requested_more_than_once: false,
             allow_type_promotion: false,
             allow_timestamp_ltz_to_ntz: false,
             checked_timestamp_overflow: true,
@@ -539,6 +546,7 @@ pub(crate) fn match_struct_fields(
         from_folded,
         parquet_options.case_sensitive,
         parquet_options.use_field_id,
+        parquet_options.fail_on_field_requested_more_than_once,
     );
     resolver.resolve_all()
 }
@@ -555,8 +563,11 @@ fn parquet_convert_struct_to_struct(
 ) -> DataFusionResult<(ArrayRef, bool)> {
     match (from_type, to_type) {
         (DataType::Struct(from_fields), DataType::Struct(to_fields)) => {
-            let from_indices =
-                match_struct_fields(from_fields, to_fields, parquet_options)?.into_owned();
+            let matches = match_struct_fields(from_fields, to_fields, parquet_options)?;
+            // The plan-time check raises this first. Raise it here too, before converting any
+            // value, as Spark does before it reads any.
+            matches.check_requested_once()?;
+            let from_indices = matches.into_owned();
 
             let mut field_overlap = false;
             let mut cast_fields: Vec<ArrayRef> = Vec::with_capacity(to_fields.len());

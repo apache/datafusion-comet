@@ -23,6 +23,7 @@ import scala.collection.mutable.ListBuffer
 import scala.jdk.CollectionConverters._
 
 import org.apache.hadoop.conf.Configuration
+import org.apache.spark.SPARK_VERSION
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.analysis.Resolver
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, Literal}
@@ -38,7 +39,7 @@ import org.apache.comet.CometConf.COMET_EXEC_ENABLED
 import org.apache.comet.CometSparkSessionExtensions.{hasFallbackReason, isSpark41Plus, withFallbackReason}
 import org.apache.comet.objectstore.NativeConfig
 import org.apache.comet.parquet.CometParquetUtils
-import org.apache.comet.serde.{CometOperatorSerde, CometTimeZone, Compatible, OperatorOuterClass, SupportLevel}
+import org.apache.comet.serde.{CometOperatorSerde, CometTimeZone, Compatible, OperatorOuterClass, SparkFixes, SupportLevel}
 import org.apache.comet.serde.ExprOuterClass.Expr
 import org.apache.comet.serde.OperatorOuterClass.Operator
 import org.apache.comet.serde.QueryPlanSerde.{exprToProto, serializeDataType}
@@ -438,6 +439,11 @@ object CometNativeScan extends CometOperatorSerde[CometScanExec] with CometTypeS
     val hasFieldIds = ParquetUtils.hasFieldIds(requiredSchema)
     val useFieldId = conf.getConf(SQLConf.PARQUET_FIELD_ID_READ_ENABLED) && hasFieldIds
     commonBuilder.setUseFieldId(useFieldId)
+    // SPARK-60262: a Spark that has it fails a read where two requested fields select one file
+    // column. Whether they do depends on the file's own schema, so only the native reader can
+    // tell. Earlier releases read the column for the id match and give the other field NULL.
+    commonBuilder.setFailOnFieldRequestedMoreThanOnce(
+      useFieldId && SparkFixes.failsOnFieldRequestedMoreThanOnce(SPARK_VERSION))
     // Spark's ParquetReadSupport refuses a file without field ids whenever the requested
     // schema carries one, whatever the read flag says, unless ignoreMissing is set.
     commonBuilder.setRequireFieldIds(

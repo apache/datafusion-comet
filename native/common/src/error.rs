@@ -249,6 +249,17 @@ pub enum SparkError {
         matched_fields: String,
     },
 
+    /// Two or more requested fields of one group, the root or a struct, resolve to the same
+    /// Parquet field. Mirrors Spark's `PARQUET_FIELD_REQUESTED_MORE_THAN_ONCE` (SPARK-60262,
+    /// `parquetFieldRequestedMoreThanOnceError`), which `ParquetReadSupport` raises while it clips
+    /// the requested schema to the file's. Both parameters arrive quoted the way Spark's
+    /// `toSQLId` quotes them, with the requested fields in request order.
+    #[error("[PARQUET_FIELD_REQUESTED_MORE_THAN_ONCE] Requested fields {requested_fields} resolve to the same Parquet field {parquet_field}, which can be read only once. When \"spark.sql.parquet.fieldId.read.enabled\" is enabled, a requested field with a field ID is resolved by ID and any other requested field by name. Request the Parquet field only once, and refer to the resulting column more than once in the query instead.")]
+    ParquetFieldRequestedMoreThanOnce {
+        requested_fields: String,
+        parquet_field: String,
+    },
+
     /// The read schema carries Parquet field ids but the file carries none. Mirrors the runtime
     /// error raised in Spark's `ParquetReadSupport` when
     /// `spark.sql.parquet.fieldId.read.ignoreMissing` is false. Spark's message names no file,
@@ -401,6 +412,9 @@ impl SparkError {
             SparkError::FileNotFound { .. } => "FileNotFound",
             SparkError::DuplicateFieldCaseInsensitive { .. } => "DuplicateFieldCaseInsensitive",
             SparkError::DuplicateFieldByFieldId { .. } => "DuplicateFieldByFieldId",
+            SparkError::ParquetFieldRequestedMoreThanOnce { .. } => {
+                "ParquetFieldRequestedMoreThanOnce"
+            }
             SparkError::ParquetMissingFieldIds { .. } => "ParquetMissingFieldIds",
             SparkError::ParquetSchemaConvert { .. } => "ParquetSchemaConvert",
             SparkError::ParquetTimestampOverflow { .. } => "ParquetTimestampOverflow",
@@ -664,6 +678,15 @@ impl SparkError {
                     "matchedFields": matched_fields,
                 })
             }
+            SparkError::ParquetFieldRequestedMoreThanOnce {
+                requested_fields,
+                parquet_field,
+            } => {
+                serde_json::json!({
+                    "requestedFields": requested_fields,
+                    "parquetField": parquet_field,
+                })
+            }
             SparkError::ParquetMissingFieldIds { file_path } => {
                 serde_json::json!({
                     "filePath": file_path,
@@ -792,6 +815,12 @@ impl SparkError {
             // (Spark's `foundDuplicateFieldInFieldIdLookupModeError` returns SparkRuntimeException)
             SparkError::DuplicateFieldByFieldId { .. } => "org/apache/spark/SparkRuntimeException",
 
+            // ParquetFieldRequestedMoreThanOnce - converted to SparkRuntimeException by the shim
+            // (Spark's `parquetFieldRequestedMoreThanOnceError` returns SparkRuntimeException)
+            SparkError::ParquetFieldRequestedMoreThanOnce { .. } => {
+                "org/apache/spark/SparkRuntimeException"
+            }
+
             // ParquetMissingFieldIds - converted to the plain RuntimeException Spark's
             // ParquetReadSupport throws when the file lacks field ids and
             // `spark.sql.parquet.fieldId.read.ignoreMissing=false`. The 4.x shim wraps it in
@@ -910,6 +939,11 @@ impl SparkError {
 
             // Duplicate field id in id-lookup mode
             SparkError::DuplicateFieldByFieldId { .. } => Some("_LEGACY_ERROR_TEMP_2094"),
+
+            // Two requested fields select one Parquet field (SPARK-60262)
+            SparkError::ParquetFieldRequestedMoreThanOnce { .. } => {
+                Some("PARQUET_FIELD_REQUESTED_MORE_THAN_ONCE")
+            }
 
             // ParquetMissingFieldIds is a plain RuntimeException with no error class. The 4.x
             // shim supplies FAILED_READ_FILE itself, so none is exposed here.
@@ -1276,6 +1310,38 @@ mod tests {
         );
         assert_eq!(error.exception_class(), "org/apache/spark/SparkException");
         assert_eq!(error.to_string(), "long overflow");
+    }
+
+    /// The message is Spark's `PARQUET_FIELD_REQUESTED_MORE_THAN_ONCE` text with its three
+    /// parameters filled in, and the JSON carries the two the JVM needs to rebuild the error.
+    #[test]
+    fn test_parquet_field_requested_more_than_once_json() {
+        let error = SparkError::ParquetFieldRequestedMoreThanOnce {
+            requested_fields: "`x`, `a`".to_string(),
+            parquet_field: "`A`".to_string(),
+        };
+        let parsed: serde_json::Value = serde_json::from_str(&error.to_json()).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "errorType": "ParquetFieldRequestedMoreThanOnce",
+                "errorClass": "PARQUET_FIELD_REQUESTED_MORE_THAN_ONCE",
+                "params": { "requestedFields": "`x`, `a`", "parquetField": "`A`" },
+            })
+        );
+        assert_eq!(
+            error.exception_class(),
+            "org/apache/spark/SparkRuntimeException"
+        );
+        assert_eq!(
+            error.to_string(),
+            "[PARQUET_FIELD_REQUESTED_MORE_THAN_ONCE] Requested fields `x`, `a` resolve to the \
+             same Parquet field `A`, which can be read only once. When \
+             \"spark.sql.parquet.fieldId.read.enabled\" is enabled, a requested field with a \
+             field ID is resolved by ID and any other requested field by name. Request the \
+             Parquet field only once, and refer to the resulting column more than once in the \
+             query instead."
+        );
     }
 
     #[test]

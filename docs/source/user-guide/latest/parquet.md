@@ -390,11 +390,15 @@ With `spark.comet.write.parquet.enabled=true`:
 ### Differences that are not Comet bugs
 
 - **Field-id reads where one file column matches a field by id and a sibling by name.** With
-  `spark.sql.parquet.fieldId.read.enabled=true`, when both siblings are requested and their types
-  are compatible with the file column, Comet's native reader gives the value to the id match and
-  returns NULL for the name match, both at the top level and inside structs. Spark's parquet-mr
-  reader does the same. Spark's vectorized reader can return zeros for the losing sibling with
-  on-heap column vectors, or uninitialized memory values with off-heap column vectors
+  `spark.sql.parquet.fieldId.read.enabled=true`, Spark 4.0.5, 4.1.4, 4.2.1, 4.3.0 and later fail a
+  read in which two requested fields select the same file column, with
+  `PARQUET_FIELD_REQUESTED_MORE_THAN_ONCE` (SPARK-60262), and Comet's native reader fails it with
+  the same error, both at the top level and inside structs. On earlier releases, when both
+  siblings are requested and their types are compatible with the file column, Comet's native
+  reader gives the value to the id match and returns NULL for the name match, both at the top
+  level and inside structs. Spark's parquet-mr reader does the same. Spark's vectorized reader can
+  return zeros for the losing sibling with on-heap column vectors, or uninitialized memory values
+  with off-heap column vectors
   ([#6994](https://github.com/apache/datafusion-comet/issues/6994)).
 - **Field-id reads with a read schema that swaps two nested field names.** With
   `spark.sql.parquet.fieldId.read.enabled=true`, Spark's vectorized reader pairs the file's columns

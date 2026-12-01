@@ -34,7 +34,7 @@ class SparkFixesSuite extends AnyFunSuite {
     }
 
   test("fixes by Spark version") {
-    // SPARK-58821, SPARK-60118 and SPARK-60119 are in 4.0.5, 4.1.4 and 4.2.1.
+    // SPARK-58821, SPARK-60118, SPARK-60119 and SPARK-60262 are in 4.0.5, 4.1.4 and 4.2.1.
     Seq(
       "3.5.9" -> false,
       "4.0.4" -> false,
@@ -49,9 +49,35 @@ class SparkFixesSuite extends AnyFunSuite {
       assert(SparkFixes.sequenceRecomputesOverflowedLength(version) == fixed, version)
       assert(SparkFixes.castsZeroWithAnyExponentToDecimal(version) == fixed, version)
       assert(SparkFixes.castsTinyStringToDecimalZero(version) == fixed, version)
+      assert(SparkFixes.failsOnFieldRequestedMoreThanOnce(version) == fixed, version)
       val sequence = if (fixed) "spark_sequence_recomputed" else "spark_sequence"
       assert(CometSequence.nativeFunction(version) == sequence, version)
     }
+  }
+
+  test("a field requested more than once fails the read from the Spark release that raises it") {
+    // SPARK-60262 is in 4.0.5, 4.1.4, 4.2.1 and 4.3.0. The 3.5 line never gets it.
+    checkVersions(
+      "PARQUET_FIELD_REQUESTED_MORE_THAN_ONCE",
+      SparkFixes.failsOnFieldRequestedMoreThanOnce)(
+      "3.5.9" -> false,
+      "3.5.10" -> false,
+      "4.0.0" -> false,
+      "4.0.4" -> false,
+      "4.0.4-SNAPSHOT" -> false,
+      "4.1.0" -> false,
+      "4.1.3" -> false,
+      "4.2.0" -> false,
+      "4.0.5" -> true,
+      "4.0.10" -> true,
+      "4.1.4" -> true,
+      "4.1.10" -> true,
+      "4.2.0-SNAPSHOT" -> false,
+      "4.2.1" -> true,
+      "4.2.10" -> true,
+      "4.3.0" -> true,
+      "4.4.0-SNAPSHOT" -> true,
+      "5.0.0" -> true)
   }
 
   test("array set functions normalize floats by Spark version") {

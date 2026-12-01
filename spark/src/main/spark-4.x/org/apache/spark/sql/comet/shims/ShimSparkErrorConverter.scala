@@ -23,10 +23,11 @@ import java.io.FileNotFoundException
 
 import scala.util.matching.Regex
 
-import org.apache.spark.{QueryContext, SparkException, SparkIllegalArgumentException}
+import org.apache.spark.{QueryContext, SparkException, SparkIllegalArgumentException, SparkRuntimeException}
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.datasources.{DataSourceUtils, SchemaColumnConvertNotSupportedException}
 import org.apache.spark.sql.execution.python.CometPythonException
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
 
@@ -373,6 +374,23 @@ trait ShimSparkErrorConverter {
           params("matchedFields").toString)
         val filePath = params.get("filePath").map(_.toString).getOrElse("")
         Some(QueryExecutionErrors.cannotReadFilesError(dupCause, filePath))
+
+      case "ParquetFieldRequestedMoreThanOnce" =>
+        // Mirror Spark's `ParquetReadSupport.checkNoFieldRequestedMoreThanOnce` (SPARK-60262).
+        // The native reader raises this only for a Spark that has it, but
+        // `QueryExecutionErrors.parquetFieldRequestedMoreThanOnceError` is not on the Spark
+        // versions Comet compiles against, so build the same SparkRuntimeException from its
+        // error class. Wrap it in FAILED_READ_FILE.NO_HINT like the other Parquet read errors
+        // here, as Spark's file scan does at the task boundary. The SparkRuntimeException stays
+        // as `getCause`.
+        val requestedCause = new SparkRuntimeException(
+          errorClass = "PARQUET_FIELD_REQUESTED_MORE_THAN_ONCE",
+          messageParameters = Map(
+            "requestedFields" -> params("requestedFields").toString,
+            "parquetField" -> params("parquetField").toString,
+            "fieldIdReadConf" -> ("\"" + SQLConf.PARQUET_FIELD_ID_READ_ENABLED.key + "\"")))
+        val requestedPath = params.get("filePath").map(_.toString).getOrElse("")
+        Some(QueryExecutionErrors.cannotReadFilesError(requestedCause, requestedPath))
 
       case "ParquetMissingFieldIds" =>
         // Mirror Spark's `ParquetReadSupport.inferSchema`. Same wrapping rationale as
