@@ -69,9 +69,8 @@ To get the most out of Comet when a query uses lambdas:
   evaluates every element. An `exists` lambda that contains any operation that can raise stays on the dispatcher,
   whether or not it uses `AND`, `OR`, `IN` or `CASE WHEN`.
 - **Keep date and timestamp functions out of the lambda.** Some Rust date and timestamp functions use chrono, whose
-  calendar range is smaller than Spark's. Outside chrono's range, a cast between a date or timestamp and a
-  string, date or timestamp fails in Rust ([#7471](https://github.com/apache/datafusion-comet/issues/7471)), and
-  `year`, `month` and the other date fields return `NULL`
+  calendar range is smaller than Spark's. Outside chrono's range, some Rust casts can fail
+  ([#7471](https://github.com/apache/datafusion-comet/issues/7471)) and some date-field functions can return `NULL`
   ([#6843](https://github.com/apache/datafusion-comet/issues/6843)). So a lambda that applies a function to a date or
   timestamp stays on the dispatcher. Comparing one, testing it for `NULL`, choosing it with `CASE WHEN`, `IF` or
   `COALESCE`, and casting it to a number still run in Rust. A lambda with a `try_cast` that can make a `NULL` map key
