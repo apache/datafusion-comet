@@ -453,8 +453,9 @@ object CometConf extends ShimCometConf {
       notes = Some(
         "When enabled, Comet can generate the rows of eligible `spark.range` and SQL " +
           "`range()` calls in Rust, so the operators above them can run in Comet. It is off " +
-          "by default because it can be slower than Spark when those operators are only cheap expressions, such " +
-          "as a filter, which Spark compiles together with the range into one loop"))
+          "by default because it can be slower than Spark when those operators are only " +
+          "cheap expressions, such as a filter, which Spark compiles together with the range " +
+          "into one loop"))
   val COMET_EXEC_EMPTY_RELATION_ENABLED: ConfigEntry[Boolean] =
     createExecEnabledConfig("emptyRelation", defaultValue = true)
   val COMET_EXEC_SAMPLE_ENABLED: ConfigEntry[Boolean] =
