@@ -86,10 +86,8 @@ object CometConf extends ShimCometConf {
 
   val COMET_ENABLED: ConfigEntry[Boolean] = conf("spark.comet.enabled")
     .category(CATEGORY_EXEC)
-    .doc(
-      "Whether to enable Comet extension for Spark. When this is turned on, Spark will use " +
-        "Comet to read Parquet data source. Note that to run queries in Comet, " +
-        "both this config and `spark.comet.exec.enabled` need to be enabled.")
+    .doc("Whether to enable Comet extension for Spark. When this is turned on, Spark will use " +
+      "Comet to read Parquet data source.")
     .booleanConf
     .createWithEnvVarOrDefault("ENABLE_COMET", true)
 
@@ -361,14 +359,8 @@ object CometConf extends ShimCometConf {
 
   val COMET_EXEC_ENABLED: ConfigEntry[Boolean] = conf(s"$COMET_EXEC_CONFIG_PREFIX.enabled")
     .category(CATEGORY_EXEC)
-    .doc(
-      "Whether to enable most Comet operators for Spark. Comet shuffle and the in-memory " +
-        "cache have their own settings. This controls whether " +
-        "Spark should convert operators into their Comet counterparts and run them in " +
-        "Comet. Note: each operator is associated with a separate config in the " +
-        "format of `spark.comet.exec.<operator_name>.enabled` at the moment, and both the " +
-        "config and this need to be turned on, in order for the operator to run in " +
-        "Comet.")
+    .doc("Whether to enable most Comet operators for Spark. Comet shuffle and the in-memory " +
+      "cache have their own settings.")
     .booleanConf
     .createWithDefault(true)
 
