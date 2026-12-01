@@ -16,6 +16,7 @@
 // under the License.
 
 use crate::codec_context::ShuffleCodecContext;
+use crate::lz4_frame;
 use crate::offsets_as_lengths::{
     buffer_ranges, buffer_roles, has_offsets, offsets_to_lengths, BufferRole, LENGTHS_TAG_FLAG,
 };
@@ -352,7 +353,8 @@ impl ShuffleBlockWriter {
         // write header
         output.write_all(&self.header_bytes)?;
 
-        let encode_result = self.compress_ipc_stream(batch, output, codec_context);
+        let encode_result =
+            self.compress_ipc_stream(batch, output, codec_context, bounded_rss_codec);
         if bounded_rss_codec {
             // RSS charges the codec workspace (rss_codec_workspace) to each admitted encode
             // and releases the charge when it ends, success or not. Free the workspace inside
@@ -386,16 +388,37 @@ impl ShuffleBlockWriter {
         Ok((end_pos - start_pos) as usize)
     }
 
+    /// Whether every block starts with a pre-encoded schema message larger than one block of
+    /// [`Lz4FrameEncoder`](crate::lz4_frame::Lz4FrameEncoder).
+    fn has_wide_schema_message(&self) -> bool {
+        matches!(
+            &self.schema_encoding,
+            SchemaEncoding::Precoded { message, .. } if message.len() > lz4_frame::BLOCK_SIZE
+        )
+    }
+
     /// Encode `batch` through the configured outer compression codec into `output`.
     fn compress_ipc_stream<W: Write>(
         &self,
         batch: &RecordBatch,
         output: &mut W,
         codec_context: &mut ShuffleCodecContext,
+        bounded_rss_codec: bool,
     ) -> Result<()> {
         match &self.codec {
             CompressionCodec::None => {
                 self.encode_ipc_stream(batch, output, &mut codec_context.arrow_ipc)?;
+            }
+            CompressionCodec::Lz4Frame if !bounded_rss_codec && self.has_wide_schema_message() => {
+                // lz4_flex sizes the frame's blocks from its first write, the schema message, so
+                // a very wide schema gets 256 KiB or 4 MiB blocks. More matches between
+                // neighbouring columns then fall within one block, so the frame can be far
+                // smaller than with 64 KiB blocks.
+                let mut wtr = lz4_flex::frame::FrameEncoder::new(&mut *output);
+                self.encode_ipc_stream(batch, &mut wtr, &mut codec_context.arrow_ipc)?;
+                wtr.finish().map_err(|e| {
+                    DataFusionError::Execution(format!("lz4 compression error: {e}"))
+                })?;
             }
             CompressionCodec::Lz4Frame => {
                 let (encoder, arrow_ipc) = codec_context.lz4();
@@ -764,23 +787,66 @@ mod tests {
         }
     }
 
-    /// LZ4 frames use 64 KiB blocks for every batch, whatever the size of its schema message.
+    /// A batch whose schema message fits in 64 KiB: a 175 KiB IPC stream in 64 KiB blocks.
     #[test]
     fn lz4_frames_use_64_kib_blocks() {
+        let batch = test_batch(7, 8192);
+        let writer =
+            ShuffleBlockWriter::try_new(&batch.schema(), CompressionCodec::Lz4Frame).unwrap();
+        let block = write_block(&writer, &batch);
+        assert_eq!(block[20..27], LZ4_64_KIB_FRAME_HEADER);
+        assert_eq!(read_ipc_compressed(&block[16..]).unwrap(), batch);
+    }
+
+    /// A local block whose schema message is over 64 KiB is the frame lz4_flex's `FrameEncoder`
+    /// writes, with the block size it picks from the schema message. A remote block keeps
+    /// 64 KiB blocks.
+    #[test]
+    fn lz4_frames_of_wide_schemas_keep_lz4_flex_block_sizes_locally() {
         let wide = RecordBatch::try_from_iter(
             (0..3000).map(|i| (format!("c{i}"), Arc::new(Int32Array::from(vec![i; 3])) as _)),
         )
         .unwrap();
-        // a 175 KiB IPC stream, and a schema message over 64 KiB
-        for batch in [test_batch(7, 8192), wide] {
-            let writer =
-                ShuffleBlockWriter::try_new(&batch.schema(), CompressionCodec::Lz4Frame).unwrap();
-            let block = write_block(&writer, &batch);
-            // magic number, FLG: independent blocks, BD: 64 KiB blocks, header checksum
-            assert_eq!(block[20..27], [0x04, 0x22, 0x4d, 0x18, 0x60, 0x40, 0x82]);
-            assert_eq!(read_ipc_compressed(&block[16..]).unwrap(), batch);
-        }
+        let writer =
+            ShuffleBlockWriter::try_new(&wide.schema(), CompressionCodec::Lz4Frame).unwrap();
+        let SchemaEncoding::Precoded { message, .. } = &writer.schema_encoding else {
+            panic!("a dictionary-free local schema is pre-encoded");
+        };
+        assert!(message.len() > 64 * 1024);
+
+        let ipc_stream = write_block(
+            &ShuffleBlockWriter::try_new(&wide.schema(), CompressionCodec::None).unwrap(),
+            &wide,
+        )[20..]
+            .to_vec();
+        let mut expected = lz4_flex::frame::FrameEncoder::new(vec![]);
+        expected.write_all(&ipc_stream[..message.len()]).unwrap();
+        expected.write_all(&ipc_stream[message.len()..]).unwrap();
+        let expected = expected.finish().unwrap();
+        // BD: 256 KiB blocks
+        assert_eq!(expected[5], 0x50);
+
+        let block = write_block(&writer, &wide);
+        assert_eq!(block[20..], expected[..]);
+        assert_eq!(read_ipc_compressed(&block[16..]).unwrap(), wide);
+
+        let rss_writer =
+            ShuffleBlockWriter::try_new_rss(wide.schema(), CompressionCodec::Lz4Frame).unwrap();
+        let mut rss_block = vec![];
+        rss_writer
+            .write_rss_batch(
+                &wide,
+                &mut Cursor::new(&mut rss_block),
+                &mut ShuffleCodecContext::default(),
+                &Time::default(),
+            )
+            .unwrap();
+        assert_eq!(rss_block[20..27], LZ4_64_KIB_FRAME_HEADER);
+        assert_eq!(read_ipc_compressed(&rss_block[16..]).unwrap(), wide);
     }
+
+    /// Magic number, FLG: independent blocks, BD: 64 KiB blocks, header checksum.
+    const LZ4_64_KIB_FRAME_HEADER: [u8; 7] = [0x04, 0x22, 0x4d, 0x18, 0x60, 0x40, 0x82];
 
     #[test]
     fn rss_zstd_workspace_accounts_for_compression_level_without_unbounded_estimator_loops() {

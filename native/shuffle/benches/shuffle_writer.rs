@@ -554,7 +554,11 @@ fn ipc_context_reuse_benchmark(c: &mut Criterion) {
 
 /// A wide flat schema of primitive columns.
 fn flat_schema_batch(num_rows: usize) -> RecordBatch {
-    let num_cols = 50;
+    flat_int32_batch(num_rows, 50)
+}
+
+/// `num_cols` `Int32` columns with `c_i[row] = row + i`.
+fn flat_int32_batch(num_rows: usize, num_cols: i32) -> RecordBatch {
     let fields: Vec<Field> = (0..num_cols)
         .map(|i| Field::new(format!("c{i}"), DataType::Int32, false))
         .collect();
@@ -678,6 +682,50 @@ fn nested_struct_array(
     array
 }
 
+/// Local LZ4 shuffle blocks of very wide flat schemas, 8192 rows. The schema message of 512
+/// `Int32` columns fits in one 64 KiB LZ4 block; that of 1,600 columns does not, so lz4_flex
+/// sizes those LZ4 blocks from it. The LZ4 block size changes the compressed size as well as
+/// the time, so each case prints the bytes of its shuffle block.
+fn lz4_wide_schema_benchmark(c: &mut Criterion) {
+    let mut group = c.benchmark_group("shuffle_lz4_wide_schema");
+    group.sample_size(10);
+    for num_cols in [512, 1600] {
+        let batch = flat_int32_batch(8192, num_cols);
+        let writer =
+            ShuffleBlockWriter::try_new(&batch.schema(), CompressionCodec::Lz4Frame).unwrap();
+        let ipc_time = Time::default();
+        let mut context = ShuffleCodecContext::default();
+        let mut buffer = Vec::new();
+        writer
+            .write_batch(
+                &batch,
+                &mut Cursor::new(&mut buffer),
+                &mut context,
+                &ipc_time,
+            )
+            .unwrap();
+        println!(
+            "shuffle_lz4_wide_schema/{num_cols} columns: {} bytes per block",
+            buffer.len()
+        );
+        group.bench_function(format!("{num_cols} columns"), |b| {
+            b.iter(|| {
+                buffer.clear();
+                writer
+                    .write_batch(
+                        &batch,
+                        &mut Cursor::new(&mut buffer),
+                        &mut context,
+                        &ipc_time,
+                    )
+                    .unwrap();
+                std::hint::black_box(&buffer);
+            });
+        });
+    }
+    group.finish();
+}
+
 fn config() -> Criterion {
     Criterion::default()
 }
@@ -685,6 +733,6 @@ fn config() -> Criterion {
 criterion_group! {
     name = benches;
     config = config();
-    targets = criterion_benchmark, boolean_state_benchmark, partitioning_benchmark, schema_encoding_benchmark, ipc_context_reuse_benchmark
+    targets = criterion_benchmark, boolean_state_benchmark, partitioning_benchmark, schema_encoding_benchmark, ipc_context_reuse_benchmark, lz4_wide_schema_benchmark
 }
 criterion_main!(benches);

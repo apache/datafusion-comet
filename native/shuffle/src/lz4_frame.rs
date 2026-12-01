@@ -33,7 +33,7 @@ use std::io::{self, Write};
 
 /// Uncompressed bytes per block: the frame format's smallest block maximum, which every LZ4
 /// reader decodes with the least memory.
-const BLOCK_SIZE: usize = 64 * 1024;
+pub(crate) const BLOCK_SIZE: usize = 64 * 1024;
 
 /// The magic number, then FLG 0x60 (version 01, independent blocks, no block checksums, no
 /// content size, no content checksum), BD 0x40 (64 KiB block maximum), and the header checksum:
