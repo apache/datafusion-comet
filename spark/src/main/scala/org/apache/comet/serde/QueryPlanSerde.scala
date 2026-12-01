@@ -1434,14 +1434,19 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
    * project, a shuffle's keys and a TakeOrderedAndProject's list. A filter's condition, which
    * whole-stage code evaluates without elimination through Spark 4.1, a sort's keys, a top-k
    * ordering and a join are uncertain, as is an aggregation, whose expressions hold both its
-   * functions' inputs and its results.
+   * functions' inputs and its results. Nothing is certain in the NO_CODEGEN factory mode, whose
+   * interpreted projections evaluate a shared subexpression only when an expression asks for it.
    */
   def withSharedSubexpressions[T](
       expressions: Seq[Expression],
       alwaysShared: Boolean = false,
-      certain: Boolean)(f: => T): T =
+      certain: Boolean)(f: => T): T = {
+    val interpreted = SQLConf.get
+      .getConfString(SQLConf.CODEGEN_FACTORY_MODE.key)
+      .equalsIgnoreCase(CodegenObjectFactoryMode.NO_CODEGEN.toString)
     sharedSubexpressions.withValue(
-      Some(new SharedSubexpressions(expressions, alwaysShared, certain)))(f)
+      Some(new SharedSubexpressions(expressions, alwaysShared, certain && !interpreted)))(f)
+  }
 
   /**
    * Whether native execution may skip the arguments of `expr` after the first on the rows where
