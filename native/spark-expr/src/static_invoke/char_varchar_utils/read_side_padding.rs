@@ -314,7 +314,7 @@ fn pad_strings_with_limit<
     I: ExactSizeIterator<Item = Option<&'a str>> + Clone,
 >(
     strings: I,
-    padder: Padder<'_>,
+    mut padder: Padder<'_>,
     pad_type: ColumnarValue,
     input_bytes: Option<usize>,
     limit: usize,
@@ -322,49 +322,71 @@ fn pad_strings_with_limit<
     match pad_type {
         ColumnarValue::Array(array_int) => {
             let lengths = array_int.as_primitive::<Int32Type>();
-            let (total_length, max_length) =
-                lengths
-                    .iter()
-                    .flatten()
-                    .fold((Some(0usize), 0usize), |(total, max), length| {
-                        let length = length.max(0) as usize;
-                        (total.and_then(|n| n.checked_add(length)), max.max(length))
+            let mut total_length = 0usize;
+            let mut max_length = 0usize;
+            for length in lengths.iter().flatten() {
+                let length = length.max(0) as usize;
+                total_length = total_length.saturating_add(length);
+                max_length = max_length.max(length);
+            }
+            let capacity = padder.capacity(input_bytes, Some(total_length));
+            let rows =
+                strings
+                    .clone()
+                    .zip(lengths)
+                    .map(|(string, length)| match (string, length) {
+                        (Some(_), Some(length)) if length < 0 => Some(("", 0)),
+                        (Some(string), Some(length)) => Some((string, length as usize)),
+                        _ => None,
                     });
-            let capacity = padder.capacity(input_bytes, total_length);
-            let rows = strings
-                .zip(lengths)
-                .map(|(string, length)| match (string, length) {
-                    (Some(_), Some(length)) if length < 0 => Some(("", 0)),
-                    (Some(string), Some(length)) => Some((string, length as usize)),
-                    _ => None,
-                });
-            pad_rows::<T, _>(rows, padder, capacity, max_length, limit)
+            let mut builder =
+                padding_builder::<T, _>(rows, &mut padder, capacity, max_length, limit)?;
+            for (string, length) in strings.zip(lengths) {
+                match (string, length) {
+                    (Some(string), Some(length)) => {
+                        if length >= 0 {
+                            padder.append(&mut builder, string, length as usize);
+                        } else {
+                            builder.append_value("");
+                        }
+                    }
+                    _ => builder.append_null(),
+                }
+            }
+            Ok(Arc::new(builder.finish()))
         }
         ColumnarValue::Scalar(length) => {
             let length = i32::try_from(length)?.max(0) as usize;
             let capacity = padder.capacity(input_bytes, strings.len().checked_mul(length));
-            pad_rows::<T, _>(
-                strings.map(|s| s.map(|s| (s, length))),
-                padder,
+            let mut builder = padding_builder::<T, _>(
+                strings.clone().map(|s| s.map(|s| (s, length))),
+                &mut padder,
                 capacity,
                 length,
                 limit,
-            )
+            )?;
+            for string in strings {
+                match string {
+                    Some(string) => padder.append(&mut builder, string, length),
+                    None => builder.append_null(),
+                }
+            }
+            Ok(Arc::new(builder.finish()))
         }
     }
 }
 
-fn pad_rows<
+fn padding_builder<
     'a,
     T: OffsetSizeTrait,
-    I: ExactSizeIterator<Item = Option<(&'a str, usize)>> + Clone,
+    I: ExactSizeIterator<Item = Option<(&'a str, usize)>>,
 >(
     rows: I,
-    mut padder: Padder<'_>,
+    padder: &mut Padder<'_>,
     capacity: Option<usize>,
     mut max_padding: usize,
     limit: usize,
-) -> Result<ArrayRef, DataFusionError> {
+) -> Result<GenericStringBuilder<T>, DataFusionError> {
     let function = if !padder.truncate {
         "read_side_padding"
     } else if padder.is_left_pad {
@@ -374,12 +396,13 @@ fn pad_rows<
     };
     // The common path uses byte offsets and target lengths without decoding any strings.
     // Only a bound that might exceed the offset limit needs an exact preflight.
+    let num_rows = rows.len();
     let capacity = match capacity.filter(|&n| n <= limit) {
         Some(capacity) => capacity,
         None => {
             let mut capacity = 0usize;
             max_padding = 0;
-            for (string, length) in rows.clone().flatten() {
+            for (string, length) in rows.flatten() {
                 let (string, padding) = padder.parts(string, length);
                 let bytes = padder
                     .pad
@@ -395,14 +418,7 @@ fn pad_rows<
     if capacity > 0 {
         padder.pad.prepare(max_padding);
     }
-    let mut builder = GenericStringBuilder::<T>::with_capacity(rows.len(), capacity);
-    for row in rows {
-        match row {
-            Some((string, length)) => padder.append(&mut builder, string, length),
-            None => builder.append_null(),
-        }
-    }
-    Ok(Arc::new(builder.finish()))
+    Ok(GenericStringBuilder::<T>::with_capacity(num_rows, capacity))
 }
 
 /// The padding pattern, materialized as a repeating buffer so that padding a row
