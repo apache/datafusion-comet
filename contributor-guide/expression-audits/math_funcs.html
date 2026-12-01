@@ -595,7 +595,7 @@ under the License.
 <section id="id5">
 <h2><code class="docutils literal notranslate"><span class="pre">/</span></code><a class="headerlink" href="#id5" title="Link to this heading">#</a></h2>
 <ul class="simple">
-<li><p>Spark 3.4.3, 3.5.8, 4.0.1, 4.1.1 (audited 2026-05-27): <code class="docutils literal notranslate"><span class="pre">Divide(left,</span> <span class="pre">right,</span> <span class="pre">evalMode)</span></code>. Non-ANSI mode wraps the divisor in <code class="docutils literal notranslate"><span class="pre">If(EqualTo(right,</span> <span class="pre">0),</span> <span class="pre">null,</span> <span class="pre">right)</span></code> so DataFusion never throws. Decimal output is wrapped in <code class="docutils literal notranslate"><span class="pre">CheckOverflow(failOnError</span> <span class="pre">=</span> <span class="pre">ANSI)</span></code>; ANSI surfaces <code class="docutils literal notranslate"><span class="pre">NUMERIC_VALUE_OUT_OF_RANGE</span></code>, non-ANSI returns NULL.</p></li>
+<li><p>Spark 3.4.3, 3.5.8, 4.0.1, 4.1.1 (audited 2026-05-27): <code class="docutils literal notranslate"><span class="pre">Divide(left,</span> <span class="pre">right,</span> <span class="pre">evalMode)</span></code>. In non-ANSI mode, Comet evaluates the divisor once and replaces zero with NULL before division. For decimal results, <code class="docutils literal notranslate"><span class="pre">CheckOverflow(failOnError</span> <span class="pre">=</span> <span class="pre">ANSI)</span></code> raises <code class="docutils literal notranslate"><span class="pre">NUMERIC_VALUE_OUT_OF_RANGE</span></code> on overflow in ANSI mode and returns NULL otherwise.</p></li>
 </ul>
 </section>
 <section id="checkoverflow-internal">
@@ -773,7 +773,7 @@ under the License.
 <section id="ln">
 <h2>ln<a class="headerlink" href="#ln" title="Link to this heading">#</a></h2>
 <ul class="simple">
-<li><p>Spark 3.4.3, 3.5.8, 4.0.1, 4.1.1 (audited 2026-05-27): registry alias for <code class="docutils literal notranslate"><span class="pre">Log</span></code>. Comet wires through <code class="docutils literal notranslate"><span class="pre">CometLog</span></code> to DataFusion <code class="docutils literal notranslate"><span class="pre">ln</span></code> with a <code class="docutils literal notranslate"><span class="pre">nullIfNegative</span></code> rewrite to match Spark’s NULL behaviour for <code class="docutils literal notranslate"><span class="pre">x</span> <span class="pre">&lt;=</span> <span class="pre">0</span></code>.</p></li>
+<li><p>Spark 3.4.3, 3.5.8, 4.0.1, 4.1.1 (audited 2026-05-27): registry alias for <code class="docutils literal notranslate"><span class="pre">Log</span></code>. For <code class="docutils literal notranslate"><span class="pre">ln</span></code>, <code class="docutils literal notranslate"><span class="pre">log10</span></code> and <code class="docutils literal notranslate"><span class="pre">log2</span></code>, Comet evaluates the argument once and replaces non-positive values with NULL before calling the corresponding DataFusion function.</p></li>
 </ul>
 </section>
 <section id="log">
@@ -925,7 +925,7 @@ under the License.
 <section id="try-divide">
 <h2>try_divide<a class="headerlink" href="#try-divide" title="Link to this heading">#</a></h2>
 <ul class="simple">
-<li><p>Spark 3.4.3, 3.5.8, 4.0.1, 4.1.1 (audited 2026-05-27): <code class="docutils literal notranslate"><span class="pre">TryDivide</span></code> rewrites to <code class="docutils literal notranslate"><span class="pre">Divide(..,</span> <span class="pre">EvalMode.TRY)</span></code>. The <code class="docutils literal notranslate"><span class="pre">nullIfWhenPrimitive</span></code> wrapper swaps zero divisors to NULL; integer / float divide uses <code class="docutils literal notranslate"><span class="pre">checked_div</span></code>; decimal uses <code class="docutils literal notranslate"><span class="pre">decimal_div</span></code> + <code class="docutils literal notranslate"><span class="pre">CheckOverflow(failOnError</span> <span class="pre">=</span> <span class="pre">false)</span></code> returning NULL.</p></li>
+<li><p>Spark 3.4.3, 3.5.8, 4.0.1, 4.1.1 (audited 2026-05-27): <code class="docutils literal notranslate"><span class="pre">TryDivide</span></code> rewrites to <code class="docutils literal notranslate"><span class="pre">Divide(..,</span> <span class="pre">EvalMode.TRY)</span></code>. Comet evaluates the divisor once and returns NULL when it is zero. Integer and floating-point division use <code class="docutils literal notranslate"><span class="pre">checked_div</span></code>. Decimal division uses <code class="docutils literal notranslate"><span class="pre">decimal_div</span></code> and <code class="docutils literal notranslate"><span class="pre">CheckOverflow(failOnError</span> <span class="pre">=</span> <span class="pre">false)</span></code> to return NULL on overflow.</p></li>
 </ul>
 </section>
 <section id="try-multiply">
