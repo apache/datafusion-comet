@@ -164,8 +164,7 @@ is a zero of opposite sign, where Spark returns `true`.
 
 `array_contains` compares `FLOAT` and `DOUBLE` elements as Spark does: `-0.0` equals `0.0`, and all
 NaN representations are equal, inside nested arrays and structs too. The result keeps Spark's
-three-valued form: null when nothing matches and the array holds a null element. Flat arrays run a
-Rust kernel; nested float elements go through the codegen dispatcher.
+three-valued form: null when nothing matches and the array holds a null element.
 
 `array_remove` compares `FLOAT` and `DOUBLE` elements as Spark does: `-0.0` equals `0.0`, and all
 NaN representations are equal, inside nested arrays too. The elements it keeps retain their

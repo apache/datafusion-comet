@@ -86,8 +86,7 @@ object CometConf extends ShimCometConf {
 
   val COMET_ENABLED: ConfigEntry[Boolean] = conf("spark.comet.enabled")
     .category(CATEGORY_EXEC)
-    .doc("Whether to enable Comet extension for Spark. When this is turned on, Spark will use " +
-      "Comet to read Parquet data source.")
+    .doc("Whether to enable Comet extension for Spark.")
     .booleanConf
     .createWithEnvVarOrDefault("ENABLE_COMET", true)
 
@@ -359,8 +358,7 @@ object CometConf extends ShimCometConf {
 
   val COMET_EXEC_ENABLED: ConfigEntry[Boolean] = conf(s"$COMET_EXEC_CONFIG_PREFIX.enabled")
     .category(CATEGORY_EXEC)
-    .doc("Whether to enable most Comet operators for Spark. Comet shuffle and the in-memory " +
-      "cache have their own settings.")
+    .doc("Whether to enable most Comet operators for Spark. Comet shuffle has its own settings.")
     .booleanConf
     .createWithDefault(true)
 

@@ -154,7 +154,7 @@ The tables below list every Spark built-in expression with its current status.
 | `array` | ✅ | Native |  |
 | `array_append` | ✅ | Native |  |
 | `array_compact` | ✅ | — |  |
-| `array_contains` | ✅ | Hybrid | Flat float/double element arrays use a Rust kernel with Spark's equality; nested float elements, non-default string collations, and a value that is not a literal or column over a nullable `ARRAY<FLOAT>` or `ARRAY<DOUBLE>`, route through the JVM codegen dispatcher |
+| `array_contains` | ✅ | Hybrid | Flat float/double element arrays use a Rust kernel with Spark's equality; nested float elements, non-default string collations, and a value that is not a literal or column over a nullable `ARRAY<FLOAT>` or `ARRAY<DOUBLE>` route through the JVM codegen dispatcher |
 | `array_distinct` | ✅ | Native | Floating-point elements fall back on Spark versions before 4.0.5, 4.1.4, and 4.2; signed-zero results may differ if you opt in to the native implementation ([details](compatibility/floating-point.md)). Non-default string collations fall back |
 | `array_except` | ✅ | Hybrid | Routes through the JVM codegen dispatcher by default; the incompatible native implementation is opt-in via allowIncompatible ([details](compatibility/expressions/array.md)) |
 | `array_insert` | ✅ | Native |  |

@@ -27,10 +27,10 @@ with transitions between Spark and Comet around it. With
 it would need too many columnar-to-row transitions (see [Transitions](tuning/transitions.md)).
 Results are unaffected.
 
-Operators marked ✅ Supported are enabled by default. For example,
-`spark.comet.exec.sort.enabled=false` turns off Comet sorting. `spark.comet.exec.enabled=false`
-turns off most Comet operators; Comet shuffle and the in-memory cache have their own settings. See
-the [Comet Configuration Guide](configs.md) for the full list.
+Operators marked ✅ Supported are enabled by default, and most have their own setting:
+`spark.comet.exec.sort.enabled=false`, for example, keeps Spark's `SortExec` in Spark.
+`spark.comet.exec.enabled=false` turns off most Comet operators; Comet shuffle has its own
+settings. See the [Comet Configuration Guide](configs.md) for the full list.
 
 ## Status legend
 
