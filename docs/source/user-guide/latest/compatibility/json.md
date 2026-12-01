@@ -29,8 +29,9 @@ Comet can evaluate JSON expressions (`get_json_object`, `from_json`, `to_json`,
   dispatcher is disabled, the operator falls back to Spark.
 - **Rust path:** Comet's Rust implementation. Faster, but has
   known compatibility gaps with Spark on certain inputs, so it is **opt-in per
-  expression** via the expression's `allowIncompatible` config. Any expression or
-  input case with no native implementation routes through the codegen dispatcher.
+  expression** via the expression's `allowIncompatible` config. When the Rust
+  implementation cannot handle a case, Comet may use codegen dispatch or leave the
+  operator in Spark.
 
 ## Expression coverage
 
@@ -41,15 +42,9 @@ Comet can evaluate JSON expressions (`get_json_object`, `from_json`, `to_json`,
 | `to_json`           | Supported for struct inputs only, no options                                                   | `spark.comet.expression.StructsToJson.allowIncompatible`     |
 | `json_array_length` | Supported, with gaps on single-quoted JSON, unescaped control characters, and trailing content | `spark.comet.expression.LengthOfJsonArray.allowIncompatible` |
 
-When the Rust path is enabled but an expression or input case has no native
-implementation (for example `to_json` with map or array inputs, or `from_json`
-with an unsupported schema), Comet routes that case through the codegen
-dispatcher.
-
 ## When to use the Rust path
 
 - You want the faster Rust path and your inputs avoid the known compatibility
   gaps above.
 - Enable it per expression, for example
-  `spark.comet.expression.GetJsonObject.allowIncompatible=true`. Cases the Rust path
-  does not cover still run through the codegen dispatcher.
+  `spark.comet.expression.GetJsonObject.allowIncompatible=true`.

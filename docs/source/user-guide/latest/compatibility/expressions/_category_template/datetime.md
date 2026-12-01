@@ -21,9 +21,9 @@ under the License.
 
 - **TruncTimestamp (date_trunc)**: In non-UTC sessions, `date_trunc` uses codegen dispatch by
   default. For supported inputs, set `spark.comet.expression.TruncTimestamp.allowIncompatible=true`
-  to opt in to the Rust implementation; see "Date and Time Functions"
-  and "Timezone Database Versions" below for where its results can differ. TimestampNTZ inputs are handled
-  correctly regardless of session timezone (timezone-independent truncation).
+  to opt in to the Rust implementation; see "Date and Time Functions" and "Timezone Database
+  Versions" below for where its results can differ. TimestampNTZ inputs are handled correctly
+  regardless of session timezone (timezone-independent truncation).
 
 ## Date and Time Functions
 

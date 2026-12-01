@@ -24,7 +24,7 @@ expression. Comet accelerates expressions either with a native (Rust) implementa
 dispatching to a Spark-compatible codegen path. When an expression is not supported, Comet
 transparently falls back to Spark for that part of the plan; results are unaffected.
 
-Expressions marked ✅ Supported are enabled by default and produce Spark-compatible results.
+Expressions marked ✅ Supported are enabled by default.
 
 Some ✅ Supported expressions have specific incompatible cases that are not run by default.
 Those cases must be opted into per expression with
@@ -43,7 +43,7 @@ Most expressions can also be disabled with `spark.comet.expression.EXPRNAME.enab
 
 | Status | Meaning |
 | --- | --- |
-| ✅ Supported | Comet produces Spark-compatible results by default. Some inputs or forms may fall back to Spark, and any incompatible behavior is opt-in (off by default). |
+| ✅ Supported | Comet supports this expression by default for at least some inputs. Some inputs or forms may fall back to Spark or need an opt-in; see the row and [Default implementations and opt-ins](compatibility/index.md#default-implementations-and-opt-ins) for known differences from Spark. |
 | 🔜 Planned | Intended; tracked by an open issue or pull request. |
 
 ## Implementation legend
@@ -283,7 +283,7 @@ The type-name conversion functions (`bigint`, `binary`, `boolean`, `date`, `deci
 | `localtimestamp` | ✅ | — |  |
 | `make_date` | ✅ | Native | Computed arguments preserve year → month → day NULL checks. Expressions fall back when shared subexpressions that can raise, or a parent, could change which arguments Spark evaluates. IN probes stay in the Comet pipeline for literal/column candidates and array/struct constructors of those values; other computed candidates require Spark evaluation. Operator-level safeguards and their opt-out are described in [make_date evaluation](#make_date-evaluation). |
 | `make_dt_interval` | ✅ | Codegen dispatch |  |
-| `make_interval` | ✅ | Hybrid | Routes through the JVM codegen dispatcher by default; intervals outside Arrow's nanosecond range are tracked by [#5279](https://github.com/apache/datafusion-comet/issues/5279); the native implementation is opt-in via allowIncompatible ([details](compatibility/expressions/datetime.md)) |
+| `make_interval` | ✅ | Hybrid | Routes through the JVM codegen dispatcher by default; an interval whose time component overflows Arrow's 64-bit nanosecond field is tracked by [#5279](https://github.com/apache/datafusion-comet/issues/5279); the native implementation is opt-in via allowIncompatible ([details](compatibility/expressions/datetime.md)) |
 | `make_time` | ✅ | — | Spark 4.1+; requires `spark.sql.timeType.enabled=true`, which Spark leaves off by default. Runs in Rust; remaining TIME type work is tracked by [#4288](https://github.com/apache/datafusion-comet/issues/4288) |
 | `make_timestamp` | ✅ | Hybrid |  |
 | `make_timestamp_ltz` | ✅ | — | The 2-argument `(date, time)` form (Spark 4.1+) runs through codegen dispatch |
