@@ -43,6 +43,42 @@ object CometWindowExec extends CometOperatorSerde[WindowExec] {
   override def enabledConfig: Option[ConfigEntry[Boolean]] = Some(
     CometConf.COMET_EXEC_WINDOW_ENABLED)
 
+  // The sign Spark encodes the direction of a frame bound in: negative for PRECEDING, positive
+  // for FOLLOWING. 0 for CURRENT ROW, and for a bound this serde cannot evaluate, which it
+  // rejects when it serializes the bound.
+  private def boundSignum(bound: Expression): Int = bound match {
+    case _: SpecialFrameBoundary => 0
+    case e =>
+      try {
+        e.eval() match {
+          case b: java.lang.Byte => Integer.signum(b.intValue())
+          case s: java.lang.Short => Integer.signum(s.intValue())
+          case i: java.lang.Integer => Integer.signum(i.intValue())
+          case l: java.lang.Long => java.lang.Long.signum(l.longValue())
+          case f: java.lang.Float => Math.signum(f.doubleValue()).toInt
+          case d: java.lang.Double => Math.signum(d.doubleValue()).toInt
+          case d: Decimal => d.toBigDecimal.signum
+          case _ => 0
+        }
+      } catch {
+        case _: Exception => 0
+      }
+  }
+
+  private def isNaNBound(bound: Expression): Boolean = bound match {
+    case _: SpecialFrameBoundary => false
+    case e =>
+      try {
+        e.eval() match {
+          case f: java.lang.Float => f.isNaN
+          case d: java.lang.Double => d.isNaN
+          case _ => false
+        }
+      } catch {
+        case _: Exception => false
+      }
+  }
+
   override def convert(
       op: WindowExec,
       builder: Operator.Builder,
@@ -542,6 +578,29 @@ object CometWindowExec extends CometOperatorSerde[WindowExec] {
             return None
           case None =>
         }
+      case _ =>
+    }
+
+    // Spark accepts a frame whose lower bound lies after its upper bound when one of them is
+    // CURRENT ROW, such as `2 FOLLOWING AND CURRENT ROW`, and evaluates every frame as empty.
+    // DataFusion computes a range whose start is past its end for it, and its sliding
+    // accumulator fails on that range. A NaN RANGE offset gives a bound Spark compares as the
+    // largest value, so a NaN lower bound also makes every frame empty, while the native frame
+    // computes a NaN bound and reaches the same reversed range.
+    f match {
+      case SpecifiedWindowFrame(_, lb, ub) if Seq(lb, ub).exists(isNaNBound) =>
+        withFallbackReason(
+          windowExpr,
+          s"Window frame with a NaN offset is not supported: ${lb.sql} AND ${ub.sql}")
+        return None
+      case SpecifiedWindowFrame(_, lb, ub)
+          if (ub == CurrentRow && boundSignum(lb) > 0) ||
+            (lb == CurrentRow && boundSignum(ub) < 0) =>
+        withFallbackReason(
+          windowExpr,
+          "Window frame with a lower bound after its upper bound is not supported: " +
+            s"${lb.sql} AND ${ub.sql}")
+        return None
       case _ =>
     }
 

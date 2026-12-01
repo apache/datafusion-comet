@@ -304,6 +304,37 @@ impl OperatorBuilder for WindowGroupLimitBuilder {
     }
 }
 
+/// Whether a frame bound is a NaN offset, which gives the frame a bound no
+/// row compares against the way Spark does.
+fn bound_is_nan(bound: &WindowFrameBound) -> bool {
+    match bound {
+        WindowFrameBound::Preceding(value) | WindowFrameBound::Following(value) => {
+            matches!(
+                value,
+                ScalarValue::Float32(Some(f)) if f.is_nan()
+            ) || matches!(value, ScalarValue::Float64(Some(f)) if f.is_nan())
+        }
+        WindowFrameBound::CurrentRow => false,
+    }
+}
+
+/// Whether `lower` lies after `upper`, which Spark allows only when one of them
+/// is CURRENT ROW. The bounds carry magnitudes, so a `Following` lower bound or
+/// a `Preceding` upper bound of any value above zero is after CURRENT ROW.
+fn lower_bound_after_upper_bound(lower: &WindowFrameBound, upper: &WindowFrameBound) -> bool {
+    fn is_positive(value: &ScalarValue) -> bool {
+        !value.is_null()
+            && ScalarValue::new_zero(&value.data_type())
+                .map(|zero| value > &zero)
+                .unwrap_or(true)
+    }
+    match (lower, upper) {
+        (WindowFrameBound::Following(value), WindowFrameBound::CurrentRow)
+        | (WindowFrameBound::CurrentRow, WindowFrameBound::Preceding(value)) => is_positive(value),
+        _ => false,
+    }
+}
+
 impl PhysicalPlanner {
     /// Create a DataFusion windows physical expression from Spark physical expression
     fn create_window_expr<'a>(
@@ -524,6 +555,23 @@ impl PhysicalPlanner {
         };
 
         let window_frame = WindowFrame::new_bounds(units, lower_bound, upper_bound);
+        // Spark accepts a frame whose lower bound lies after its upper bound when one of them
+        // is CURRENT ROW, such as `2 FOLLOWING AND CURRENT ROW`, and evaluates every frame as
+        // empty. DataFusion computes a range whose start is past its end for it, and its
+        // sliding accumulator fails on that range, so refuse the frame here; the JVM side falls
+        // back to Spark before it gets this far.
+        if bound_is_nan(&window_frame.start_bound) || bound_is_nan(&window_frame.end_bound) {
+            return Err(GeneralError(format!(
+                "Window frame with a NaN offset is not supported: {} AND {}",
+                window_frame.start_bound, window_frame.end_bound
+            )));
+        }
+        if lower_bound_after_upper_bound(&window_frame.start_bound, &window_frame.end_bound) {
+            return Err(GeneralError(format!(
+                "Window frame lower bound {} lies after its upper bound {}",
+                window_frame.start_bound, window_frame.end_bound
+            )));
+        }
         let lex_orderings = LexOrdering::new(sort_exprs.to_vec());
         let sort_phy_exprs = lex_orderings.as_deref().unwrap_or(&[]);
 

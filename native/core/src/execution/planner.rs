@@ -4580,6 +4580,154 @@ mod tests {
         }
     }
 
+    /// A frame whose lower bound lies after its upper bound, which Spark accepts when one of them is
+    /// CURRENT ROW and evaluates as empty: `2 FOLLOWING AND CURRENT ROW` and `CURRENT ROW AND 2
+    /// PRECEDING` (ROWS encodes the direction in the sign of `offset`), and a frame with a NaN
+    /// offset. DataFusion's sliding accumulator panics on the reversed range, so the planner
+    /// refuses the frame. `ROWS BETWEEN 0 FOLLOWING AND CURRENT ROW` is not reversed and still runs.
+    #[tokio::test]
+    async fn window_frame_with_lower_bound_after_upper_bound() {
+        use spark_operator::{
+            lower_window_frame_bound::LowerFrameBoundStruct,
+            upper_window_frame_bound::UpperFrameBoundStruct, CurrentRow, Following,
+            LowerWindowFrameBound, Preceding, UpperWindowFrameBound, WindowExpr, WindowFrame,
+            WindowFrameType, WindowSpecDefinition,
+        };
+
+        let nan = || spark_expression::Literal {
+            value: Some(literal::Value::DoubleVal(f64::NAN)),
+            datatype: Some(spark_expression::DataType {
+                type_id: 6,
+                type_info: None,
+            }),
+            is_null: false,
+        };
+        let reversed = "lies after its upper bound";
+        let nan_offset = "NaN offset";
+        let frames = vec![
+            (
+                WindowFrameType::Rows,
+                LowerFrameBoundStruct::Preceding(Preceding {
+                    offset: 0,
+                    range_offset: None,
+                }),
+                UpperFrameBoundStruct::CurrentRow(CurrentRow {}),
+                None,
+            ),
+            (
+                WindowFrameType::Rows,
+                LowerFrameBoundStruct::Preceding(Preceding {
+                    offset: 2,
+                    range_offset: None,
+                }),
+                UpperFrameBoundStruct::CurrentRow(CurrentRow {}),
+                Some(reversed),
+            ),
+            (
+                WindowFrameType::Rows,
+                LowerFrameBoundStruct::CurrentRow(CurrentRow {}),
+                UpperFrameBoundStruct::Following(Following {
+                    offset: -2,
+                    range_offset: None,
+                }),
+                Some(reversed),
+            ),
+            (
+                WindowFrameType::Range,
+                LowerFrameBoundStruct::Preceding(Preceding {
+                    offset: 0,
+                    range_offset: Some(nan()),
+                }),
+                UpperFrameBoundStruct::CurrentRow(CurrentRow {}),
+                Some(nan_offset),
+            ),
+            (
+                WindowFrameType::Range,
+                LowerFrameBoundStruct::CurrentRow(CurrentRow {}),
+                UpperFrameBoundStruct::Following(Following {
+                    offset: 0,
+                    range_offset: Some(nan()),
+                }),
+                Some(nan_offset),
+            ),
+        ];
+        for (frame_type, lower, upper, expected_error) in frames {
+            let count = WindowExpr {
+                agg_func: Some(spark_expression::AggExpr {
+                    expr_struct: Some(spark_expression::agg_expr::ExprStruct::Count(
+                        spark_expression::Count {
+                            children: vec![Expr {
+                                expr_struct: Some(Bound(spark_expression::BoundReference {
+                                    index: 0,
+                                    datatype: Some(create_int64_datatype()),
+                                })),
+                                ..Default::default()
+                            }],
+                        },
+                    )),
+                    ..Default::default()
+                }),
+                spec: Some(WindowSpecDefinition {
+                    frame_specification: Some(WindowFrame {
+                        frame_type: frame_type as i32,
+                        lower_bound: Some(LowerWindowFrameBound {
+                            lower_frame_bound_struct: Some(lower.clone()),
+                        }),
+                        upper_bound: Some(UpperWindowFrameBound {
+                            upper_frame_bound_struct: Some(upper.clone()),
+                        }),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let operator = Operator {
+                children: vec![Operator {
+                    op_struct: Some(OpStruct::Scan(spark_operator::Scan {
+                        fields: vec![create_int64_datatype()],
+                        source: "".to_string(),
+                    })),
+                    ..Default::default()
+                }],
+                op_struct: Some(OpStruct::Window(Box::new(spark_operator::Window {
+                    window_expr: vec![count],
+                    order_by_list: vec![create_sort_order(0, 4, false, true)],
+                    ..Default::default()
+                }))),
+                ..Default::default()
+            };
+            let session = Arc::new(SessionContext::new());
+            let planner = PhysicalPlanner::new(Arc::clone(&session), 0);
+            let planned = planner.create_plan(&operator, &mut vec![], 1);
+            if let Some(expected_error) = expected_error {
+                let err = planned.err().map(|e| e.to_string()).unwrap_or_default();
+                assert!(
+                    err.contains(expected_error),
+                    "{frame_type:?} {lower:?} {upper:?}: {err}"
+                );
+                continue;
+            }
+            let (mut scans, _, planned) = planned.unwrap();
+            let values = arrow::array::Int64Array::from(vec![1_i64, 2, 3]);
+            let mut inputs = [vec![
+                InputBatch::Batch(vec![Arc::new(values) as ArrayRef], 3),
+                InputBatch::EOF,
+            ]
+            .into_iter()];
+            let stream = planned.native_plan.execute(0, session.task_ctx()).unwrap();
+            let batches = collect_with_inputs(stream, &mut scans, &mut inputs).await;
+            let batch = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
+            let counts = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<arrow::array::Int64Array>()
+                .unwrap()
+                .values()
+                .to_vec();
+            assert_eq!(counts, vec![1, 1, 1]);
+        }
+    }
+
     #[test]
     fn projection_rolls_up_same_plan_id_child_metrics() {
         let op_scan = Operator {
