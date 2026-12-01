@@ -195,10 +195,14 @@ so a range such as `value < 'two'` can skip fewer row groups with the configurat
 it off.
 
 Where arrow-rs reads the column as `Utf8`, the expression adapter replaces the decoded
-value with the column and compares the column with a string literal directly, so every filter
-prunes as it does with the configuration off. Spark's `Filter` above the scan re-evaluates every
-data filter, so results don't depend on what is pushed. Join and TopK dynamic filters accept only
-integer keys, so they never reach these columns.
+value with the column and compares the column with a string literal directly, so static filters
+prune as they do with the configuration off. Spark's `Filter` above the scan re-evaluates every
+data filter, so results don't depend on what is pushed.
+
+Join and TopK dynamic filters use integer keys. Before applying one to a file, Comet also checks
+every projected file column. With this configuration enabled, a projected column that arrow-rs
+reads as `Utf8` needs a cast to the scan's `Binary` read type. That cast disables dynamic-filter
+pruning for the file, even when the filter key is a different column.
 
 Compared with Spark, Comet prunes more on unannotated columns. Spark pushes a filter only when the
 literal's type matches the column's Parquet type, so it doesn't push `=` or `IN` on an unannotated
