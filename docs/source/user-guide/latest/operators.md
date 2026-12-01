@@ -23,7 +23,7 @@ This page is the complete reference for how Apache Comet handles each Spark phys
 Comet replaces supported operators with Comet operators and runs adjacent Rust-implemented
 operators together as one plan. An operator that Comet does not support stays a Spark operator,
 with transitions between Spark and Comet around it. With
-`spark.comet.exec.transitionRevert.enabled=true`, Comet instead returns a whole stage to Spark when
+`spark.comet.exec.transitionRevert.enabled=true`, Comet can instead return a whole stage to Spark when
 it would need too many columnar-to-row transitions (see [Transitions](tuning/transitions.md)).
 Results are unaffected.
 

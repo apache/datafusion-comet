@@ -274,12 +274,11 @@ Reads that feed **Spark** operators rather than Comet ones can be slower than Sp
 format, because every cached batch is decoded from Arrow before Spark reads it. How a Spark
 operator reads a relation cached in Comet's format depends on the scan below it:
 
-- With Comet operators enabled (`spark.comet.exec.enabled=true`), the cache is scanned by
-  `CometInMemoryTableScan`, and a Spark operator above it reads the scan's batches through
-  `CometColumnarToRow`, as it would above any other Comet operator.
-- With Comet enabled but Comet operators disabled, the cache is scanned by Spark's
-  `InMemoryTableScanExec`. When the operator directly above the scan takes part in whole-stage code
-  generation, as filters, projections and aggregates do, Comet puts Spark's `ColumnarToRowExec`
+- When `CometInMemoryTableScan` scans the cache, a Spark row operator above it reads the batches
+  through `CometColumnarToRow`, as it would above any other Comet operator.
+- When Spark's `InMemoryTableScanExec` scans the cache, for example with Comet operators disabled,
+  and the operator directly above the scan takes part in whole-stage code generation, as filters,
+  projections and aggregates do, Comet puts Spark's `ColumnarToRowExec`
   between the two, and the generated code reads the cached Arrow vectors directly, with no
   intermediate row. The plan shows this as a `ColumnarToRow` above the `InMemoryTableScan`. It
   needs `spark.sql.inMemoryColumnarStorage.enableVectorizedReader` (on by default) and whole-stage

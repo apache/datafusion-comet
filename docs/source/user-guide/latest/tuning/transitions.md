@@ -34,10 +34,7 @@ The cost of each conversion also grows sharply with schema shape: for wide or de
 columnar-to-row conversion is especially expensive because the conversion work scales with the number of
 columns and nested fields. If profiling shows these conversions dominating a query over such a schema, set
 `spark.comet.exec.transitionRevert.enabled=true` and lower
-`spark.comet.exec.transitionRevert.maxTransitions` (default `2`) to `1`. Note that this reverts every stage that
-exceeds the threshold to Spark row-based execution — Comet removes the stage's Comet operators rather than running a
-mix of Comet and fallback operators joined by repeated conversions — which can be cheaper than paying the
-expensive conversions again and again.
+`spark.comet.exec.transitionRevert.maxTransitions` (default `2`) to `1`.
 
 ## Experimental: Direct Columnar-to-Row Conversion
 
