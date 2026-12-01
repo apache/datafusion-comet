@@ -230,7 +230,7 @@ they cannot handle negative scales. See
 
 The following casts involving negative-scale decimals run in Rust: `FloatType` and
 `DoubleType`, `StringType` in both directions (subject to the config gate described above),
-casts from a negative-scale decimal to `BooleanType`, and widening to another `DecimalType`.
+casts from a negative-scale decimal to `BooleanType`, and casts to another `DecimalType`.
 Casts from `BooleanType` to a `DecimalType` route through the dispatcher at any scale, which is
 not specific to a negative one.
 

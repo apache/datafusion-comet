@@ -60,8 +60,8 @@ Some Spark expressions have two implementations in Comet:
 - A **codegen-dispatch** implementation that runs Spark's own generated code for the
   expression inside the Comet pipeline (via the Arrow-direct codegen dispatcher), at the cost of
   one JNI round-trip per batch. Results are subject to Arrow's representation limits; for example,
-  `make_interval` cannot return intervals outside Arrow's nanosecond range
-  ([#5279](https://github.com/apache/datafusion-comet/issues/5279)). It is gated
+  `make_interval` cannot return an interval whose time component overflows Arrow's 64-bit
+  nanosecond field ([#5279](https://github.com/apache/datafusion-comet/issues/5279)). It is gated
   globally by `spark.comet.exec.scalaUDF.codegen.enabled` (enabled by default); when the
   dispatcher is disabled, cases that need it fall back to Spark.
 - A **native** (Rust / DataFusion) implementation that avoids the JNI round-trip but has

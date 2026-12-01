@@ -24,8 +24,7 @@ Comet can evaluate JSON expressions (`get_json_object`, `from_json`, `to_json`,
 
 - **Codegen dispatcher (default):** Spark's own `doGenCode` for the expression
   runs inside the Comet pipeline (via Comet's Arrow-direct codegen dispatcher),
-  giving byte-exact compatibility with Spark at the cost of a JNI roundtrip per
-  batch. This rides the codegen dispatcher
+  at the cost of a JNI roundtrip per batch. This rides the codegen dispatcher
   (`spark.comet.exec.scalaUDF.codegen.enabled`, enabled by default); if the
   dispatcher is disabled, the operator falls back to Spark.
 - **Rust path:** Comet's Rust implementation. Faster, but has
