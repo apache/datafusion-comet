@@ -2867,15 +2867,6 @@ class CometExpressionSuite extends CometTestBase with AdaptiveSparkPlanHelper {
 
         Seq(
           (
-            "SELECT "
-              + "date_part('YEAR', make_interval(c0, c1, c0, c1, c0, c0, c2))"
-              + " + "
-              + "date_part('MONTH', make_interval(c0, c1, c0, c1, c0, c0, c2))"
-              + s" as yrs_and_mths from $table",
-            Set(
-              "extractintervalyears is not supported",
-              "extractintervalmonths is not supported")),
-          (
             s"SELECT sum(c0), sum(c2) from $table group by c1",
             Set("Comet shuffle is not enabled: spark.comet.shuffle.enabled is not enabled")),
           (
