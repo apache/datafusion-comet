@@ -17,7 +17,7 @@
 
 -- Config: spark.sql.legacy.allowHashOnMapType=true
 
--- Primitive arrays read from Parquet, including empty arrays, NULL arrays and NULL elements.
+-- Primitive arrays, including empty, NULL, and NULL-element rows.
 statement
 CREATE TABLE test_hash_array_int(c ARRAY<INT>) USING parquet
 
@@ -53,7 +53,7 @@ AS v(c)
 query expect_native(hash, xxhash64)
 SELECT c, hash(c), xxhash64(c) FROM test_hash_array_string
 
--- Repeated string elements written to one file with Parquet dictionary encoding on and off.
+-- Repeated string elements with Parquet dictionary encoding on and off.
 statement
 SET parquet.enable.dictionary=true
 
@@ -72,7 +72,7 @@ AS v(c)
 query expect_native(hash, xxhash64)
 SELECT c, hash(c), xxhash64(c) FROM test_hash_array_string_dict
 
--- Filtering out the NULL array row leaves no NULL lists or elements, hitting the fast string-list loop.
+-- Drop the NULL row to cover the null-free string array path.
 query expect_native(hash, xxhash64)
 SELECT c, hash(c), xxhash64(c) FROM test_hash_array_string_dict WHERE c IS NOT NULL
 
@@ -109,7 +109,7 @@ AS v(c)
 query expect_native(hash, xxhash64)
 SELECT c, hash(c), xxhash64(c) FROM test_hash_array_double
 
--- Nested arrays (array of arrays), including empty inner arrays and NULL inner elements.
+-- Nested arrays with empty and NULL inner elements.
 statement
 CREATE TABLE test_hash_nested_array(c ARRAY<ARRAY<INT>>) USING parquet
 
@@ -127,7 +127,7 @@ AS v(c)
 query expect_native(hash, xxhash64)
 SELECT c, hash(c), xxhash64(c) FROM test_hash_nested_array
 
--- Flat, nested, array-containing and deeply nested structs.
+-- Structs, from flat to deeply nested.
 statement
 CREATE TABLE test_hash_struct(c STRUCT<a: INT, b: STRING>) USING parquet
 
@@ -204,7 +204,7 @@ AS v(c)
 query expect_native(hash, xxhash64)
 SELECT c, hash(c), xxhash64(c) FROM test_hash_map
 
--- Maps with array values take the recursive per-entry map path.
+-- Maps with array values take the recursive map path.
 statement
 CREATE TABLE test_hash_map_complex(c MAP<STRING, ARRAY<INT>>) USING parquet
 
@@ -221,11 +221,11 @@ AS v(c)
 query expect_native(hash, xxhash64)
 SELECT c, hash(c), xxhash64(c) FROM test_hash_map_complex
 
--- Filtering out the NULL map row exercises the null-free outer map loop on the recursive path.
+-- Drop the NULL map row to cover the null-free recursive map loop.
 query expect_native(hash, xxhash64)
 SELECT c, hash(c), xxhash64(c) FROM test_hash_map_complex WHERE c IS NOT NULL
 
--- Multi-column chaining with arrays and structs in both child orders.
+-- Multi-column hashes with arrays and structs.
 statement
 CREATE TABLE test_hash_multi_array(a INT, b ARRAY<INT>, c STRING) USING parquet
 
@@ -256,7 +256,7 @@ AS v(a, b)
 query expect_native(hash, xxhash64)
 SELECT hash(a, b), xxhash64(a, b), hash(b, a), xxhash64(b, a), hash(b), xxhash64(b) FROM test_hash_multi_struct
 
--- Non-null rows with empty string and empty array exercise the null-free paths and chaining.
+-- Non-null empty string and empty array rows.
 statement
 CREATE TABLE test_hash_empty_strings_arrays(s STRING, a ARRAY<INT>) USING parquet
 
@@ -270,7 +270,7 @@ AS v(s, a)
 query expect_native(hash, xxhash64)
 SELECT hash(s), xxhash64(s), hash(a), xxhash64(a), hash(s, a), xxhash64(s, a) FROM test_hash_empty_strings_arrays
 
--- Single-row all-NULL file: every column leaves the initial hash seed unchanged.
+-- Single-row all-NULL file.
 statement
 CREATE TABLE test_hash_all_nulls(a INT, b STRING, c ARRAY<INT>) USING parquet
 
@@ -280,7 +280,7 @@ INSERT INTO test_hash_all_nulls VALUES (NULL, NULL, NULL)
 query expect_native(hash, xxhash64)
 SELECT hash(a), xxhash64(a), hash(b), xxhash64(b), hash(c), xxhash64(c), hash(a, b, c), xxhash64(a, b, c) FROM test_hash_all_nulls
 
--- 1000-element array read from Parquet.
+-- 1000-element array.
 statement
 CREATE TABLE test_hash_large_array(c ARRAY<INT>) USING parquet
 
