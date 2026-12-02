@@ -98,8 +98,9 @@ reads that fail where Spark succeeds are listed in
   query, or cast the column to `BINARY` before persisting, if you need to preserve non-UTF-8 bytes.
   By contrast, Comet decodes non-UTF-8 bytes at the JVM-to-native Arrow FFI boundaries using
   JVM-compatible replacement semantics. This covers native query input from the JVM-exported Arrow
-  stream (including JVM scans, shuffle reads, and `mapInArrow`), columnar-to-row conversion, and JVM
-  UDF results. It does not change the native Parquet reader: rejecting invalid UTF-8 there remains
+  stream (including JVM scans, shuffle reads, and `mapInArrow`), columnar-to-row conversion, JVM
+  UDF results, and the native text scan (which replaces invalid bytes in each line's `value` with
+  U+FFFD). It does not change the native Parquet reader: rejecting invalid UTF-8 there remains
   Gap A of [#4764](https://github.com/apache/datafusion-comet/issues/4764). See
   [Strings with non-UTF-8 bytes](compatibility/index.md#strings-with-non-utf-8-bytes),
   [#4121](https://github.com/apache/datafusion-comet/issues/4121), and the tracking issue above.
@@ -297,10 +298,6 @@ for production, so do not turn it off to avoid an entry on this page.
   differ only in such bytes distinct: they match Spark in a release build, and a debug build
   panics on top-level values ([#7032](https://github.com/apache/datafusion-comet/issues/7032), part of
   [#4764](https://github.com/apache/datafusion-comet/issues/4764)).
-- **Field-id reads where one file column matches a field by id and a sibling by name.** With
-  `spark.sql.parquet.fieldId.read.enabled=true`, Comet returns NULL for the sibling at the top
-  level. Inside a struct, it returns the values of the field matched by id. Spark's own readers
-  disagree here ([#6994](https://github.com/apache/datafusion-comet/issues/6994)).
 - **`TIMESTAMP_MILLIS` values that overflow when converted to microseconds.** In nested fields, and
   in every column of a scan that has data filters, Comet returns NULL where Spark fails with
   `ArithmeticException: long overflow`
@@ -392,6 +389,13 @@ With `spark.comet.write.parquet.enabled=true`:
 
 ### Differences that are not Comet bugs
 
+- **Field-id reads where one file column matches a field by id and a sibling by name.** With
+  `spark.sql.parquet.fieldId.read.enabled=true`, when both siblings are requested and their types
+  are compatible with the file column, Comet's native reader gives the value to the id match and
+  returns NULL for the name match, both at the top level and inside structs. Spark's parquet-mr
+  reader does the same. Spark's vectorized reader can return zeros for the losing sibling with
+  on-heap column vectors, or uninitialized memory values with off-heap column vectors
+  ([#6994](https://github.com/apache/datafusion-comet/issues/6994)).
 - **Field-id reads with a read schema that swaps two nested field names.** With
   `spark.sql.parquet.fieldId.read.enabled=true`, Spark's vectorized reader pairs the file's columns
   with the read fields by the file's names, so it fails with a type mismatch or returns no rows.
