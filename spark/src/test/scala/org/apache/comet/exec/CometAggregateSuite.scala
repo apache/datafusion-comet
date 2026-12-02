@@ -4704,6 +4704,12 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
   private def sortAggregates(plan: SparkPlan): Seq[CometSortAggregateExec] =
     collect(plan) { case agg: CometSortAggregateExec => agg }
 
+  private def hasSortBelowHashAgg(
+      op: org.apache.comet.serde.OperatorOuterClass.Operator): Boolean = {
+    val agg = if (op.hasProjection && op.getChildrenCount == 1) op.getChildren(0) else op
+    agg.hasHashAgg && agg.getChildrenCount == 1 && agg.getChildren(0).hasSort
+  }
+
   test("SortAggregate drops the sort on its grouping keys when enabled") {
     // The second query reorders the result, which puts a Projection above the native aggregate.
     Seq(
@@ -4715,15 +4721,18 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
             val (_, plan) = checkSparkAnswerAndOperator(sql(query))
             val aggs = sortAggregates(plan)
             assert(aggs.map(_.modes).toSet == Set(Seq(Partial), Seq(Final)), plan)
-            assert(aggs.forall(_.droppedInputSort.isDefined), plan)
-            assert(!aggs.exists(_.child.isInstanceOf[CometSortExec]), plan)
-            // The final aggregate sorts its aggregated rows instead, and keeps its ordering.
             val (partial, finalAgg) =
               (aggs.find(_.modes == Seq(Partial)).get, aggs.find(_.modes == Seq(Final)).get)
-            assert(!partial.orderedOutput && partial.outputOrdering.isEmpty, plan)
-            assert(finalAgg.orderedOutput && finalAgg.outputOrdering.nonEmpty, plan)
-            // Falling back to Spark puts the sort back below the aggregate.
-            val restored = partial.restoreSparkPlan(partial.children)
+            assert(partial.droppedInputSort.isDefined, plan)
+            assert(!partial.child.isInstanceOf[CometSortExec], plan)
+            assert(!hasSortBelowHashAgg(partial.nativeOp), partial.nativeOp)
+            assert(partial.outputOrdering.isEmpty, plan)
+            // Only the partial under a shuffle drops its sort; the final keeps its sort and order.
+            assert(finalAgg.droppedInputSort.isEmpty, plan)
+            assert(finalAgg.child.isInstanceOf[CometSortExec], plan)
+            assert(finalAgg.outputOrdering.nonEmpty, plan)
+            // Falling back to Spark via sparkFallback puts the sort back below the aggregate.
+            val restored = partial.sparkFallback(partial.children)
             assert(restored.children.head.isInstanceOf[SortExec], restored)
           }
           withSortAggregateTables(dropInputSort = false) {
@@ -4745,9 +4754,8 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
     }
   }
 
-  test("SortAggregate without its input sort still feeds a sort-merge join in key order") {
-    // The final aggregate reports its output as ordered by _1, so Spark puts no sort between it
-    // and the join. The native planner sorts the aggregated rows to keep that promise.
+  test(
+    "SortAggregate without its partial input sort still feeds a sort-merge join in key order") {
     Seq("false", "true").foreach { aqe =>
       withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe) {
         withSortAggregateTables(dropInputSort = true) {
@@ -4755,8 +4763,10 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
             "SELECT a._1, a.m, b._2 FROM (SELECT _1, max(_2) AS m FROM sa GROUP BY _1) a " +
               "JOIN sa_keys b ON a._1 = b._1")
           val (_, plan) = checkSparkAnswer(df)
-          val finalAgg = sortAggregates(plan).find(_.modes == Seq(Final))
-          assert(finalAgg.exists(_.droppedInputSort.isDefined), plan)
+          val partial = sortAggregates(plan).find(_.modes == Seq(Partial))
+          assert(
+            partial.exists(p => p.droppedInputSort.isDefined && !hasSortBelowHashAgg(p.nativeOp)),
+            plan)
         }
       }
     }
@@ -4768,15 +4778,15 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
     withSortAggregateTables(dropInputSort = true) {
       val (_, plan) = checkSparkAnswer(
         sql("SELECT _1, max(_2) FROM (SELECT /*+ REPARTITION(_1) */ * FROM sa) GROUP BY _1"))
-      sortAggregates(plan).filter(_.modes == Seq(Partial)).foreach { partial =>
+      val partials = sortAggregates(plan).filter(_.modes == Seq(Partial))
+      assert(partials.nonEmpty, plan)
+      partials.foreach { partial =>
         assert(partial.droppedInputSort.isEmpty, plan)
       }
     }
   }
 
-  test("SortAggregate without its input sort orders null, float and multi-column keys") {
-    // The final aggregate sorts its aggregated rows on every grouping key, nulls first, with
-    // Spark's normalized NaN and -0.0, so a sort-merge join above it still reads them in order.
+  test("SortAggregate without its partial input sort handles null, float and multi-column keys") {
     val keys = Seq[(Integer, java.lang.Double, String)](
       (null, 1.0, "a"),
       (1, Double.NaN, "b"),
@@ -4799,7 +4809,11 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
           withParquetTable(keys.map { case (a, b, c) => (a, b, c, s"u$a") }, "sa_keys_u") {
             val (_, plan) = checkSparkAnswerAndOperator(
               sql("SELECT _1, _2, _3, max(_4), min(_4) FROM sa_keys_t GROUP BY _1, _2, _3"))
-            assert(sortAggregates(plan).forall(_.droppedInputSort.isDefined), plan)
+            val partials = sortAggregates(plan).filter(_.modes == Seq(Partial))
+            assert(
+              partials.nonEmpty && partials.forall(p =>
+                p.droppedInputSort.isDefined && !hasSortBelowHashAgg(p.nativeOp)),
+              plan)
             checkSparkAnswer(sql("""
               SELECT a._1, a._2, a._3, a.m, b._4
               FROM (SELECT _1, _2, _3, max(_4) AS m FROM sa_keys_t GROUP BY _1, _2, _3) a
@@ -4810,11 +4824,11 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
     }
   }
 
-  test("SortAggregate drops the input sorts of a distinct aggregate's first and last stages") {
+  test("SortAggregate drops the input sort of a distinct aggregate's bottom partial") {
     // The distinct rewrite runs a partial and a partial-merge on (_1, _3), shuffles, and then a
-    // partial-merge and a final on _1. The bottom partial and the final drop their sorts. The
-    // partial-merge on (_1, _3) feeds the aggregate on _1, which relies on its order rather than
-    // a shuffle, so it keeps its sort.
+    // partial-merge and a final on _1. The bottom partial under the shuffle drops its sort; the
+    // partial-merge on (_1, _3) feeds the aggregate on _1 directly and keeps its sort, and the
+    // final keeps its sort.
     Seq("false", "true").foreach { aqe =>
       withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe) {
         withSortAggregateTables(dropInputSort = true) {
@@ -4823,11 +4837,24 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
           val aggs = sortAggregates(plan)
           val bottom = aggs.filter(_.modes == Seq(Partial))
           val finals = aggs.filter(_.modes == Seq(Final))
-          assert(bottom.nonEmpty && bottom.forall(_.droppedInputSort.isDefined), plan)
-          assert(finals.nonEmpty && finals.forall(_.droppedInputSort.isDefined), plan)
+          assert(
+            bottom.nonEmpty && bottom.forall(p =>
+              p.droppedInputSort.isDefined && !hasSortBelowHashAgg(p.nativeOp)),
+            plan)
+          assert(finals.nonEmpty && finals.forall(_.droppedInputSort.isEmpty), plan)
           val merges = aggs.filter(_.modes == Seq(PartialMerge))
           assert(merges.nonEmpty && merges.forall(_.child.isInstanceOf[CometSortExec]), plan)
         }
+      }
+    }
+  }
+
+  test("SortAggregate with dropped input sort stays correct when transition revert is enabled") {
+    withSQLConf(
+      CometConf.COMET_EXEC_TRANSITION_REVERT_ENABLED.key -> "true",
+      CometConf.COMET_EXEC_SORT_AGGREGATE_DROP_INPUT_SORT_ENABLED.key -> "true") {
+      withSortAggregateTables(dropInputSort = true) {
+        checkSparkAnswer(sql("SELECT _1, max(_2), min(_2) FROM sa GROUP BY _1"))
       }
     }
   }
