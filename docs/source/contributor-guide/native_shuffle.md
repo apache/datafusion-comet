@@ -89,6 +89,16 @@ Native shuffle (`CometExchange`) is selected when all of the following condition
      depth still disqualifies the key. The config defaults to `false` pending measurement of the
      nested hashing paths, so by default a complex hash key falls back to JVM shuffle.
 
+5. **Partition key expressions convert to protobuf**: native shuffle serializes the partitioning
+   into its protobuf plan, so every `HashPartitioning` expression and every `RangePartitioning`
+   sort order has to convert through `QueryPlanSerde.exprToProto`. An expression Comet has no
+   serde for, or whose serde reports it incompatible, disqualifies native shuffle even when the
+   key's type is supported. One example is the `mapsort(...)` wrapper Spark 4.0 and later adds
+   around a map used as a shuffle key: `CometMapSort` supports scalar map keys only, so a map with
+   array or struct keys fails this check and the exchange falls back to JVM shuffle even with
+   nested hash keys enabled. JVM shuffle has no such requirement because it evaluates the key on
+   the JVM; see [When JVM Shuffle is Used](jvm_shuffle.md#when-jvm-shuffle-is-used).
+
 ## Architecture
 
 ```
@@ -260,6 +270,11 @@ of a two-phase aggregate, comes back from re-planning as the node already planne
 serialized as a `Scan` before the stage existed. `CometExecRule` refreshes such a node: once its input
 is a sink that emits a `ShuffleScan`, that `ShuffleScan` replaces the stale `Scan` leaf.
 
+The native Iceberg writer builds its own native plan rather than joining its child's block, and it
+follows the same decision: when its child is a sink that emits a `ShuffleScan`,
+`CometIcebergNativeWrite` takes that `ShuffleScan` as the leaf of the write's plan. See
+[Iceberg Writes](iceberg-writes.md).
+
 The two are not alternatives on failure. If any output type fails `QueryPlanSerde.supportedDataType`,
 `convertToShuffleScan` records the fallback reason `Unsupported data type for shuffle direct read`
 and returns `None`. It does not retry as a regular `Scan`, and retrying would not help, because
@@ -322,6 +337,14 @@ Native shuffle implements Spark-compatible hash partitioning:
 - Computes hash of partition key columns
 - Applies modulo by partition count: `partition_id = hash % num_partitions`
 
+The partitioner writes each partition's rows out of the buffered batches in chunks of up to
+`batch_size` rows. When a chunk's rows sit in contiguous runs that average at least 64 rows
+(`MIN_AVG_RUN_ROWS`), as when every row of a batch hashes to one partition, it slices the runs out
+and concatenates them, and it hands a chunk that is a single run to the IPC writer as a slice of
+the buffered batch. It gathers any other chunk a row at a time with `interleave_record_batch`, as it
+does every chunk when the schema has a view type or a dictionary anywhere, since the IPC writer
+would write a slice of either with data its rows do not use.
+
 ### Range Partitioning
 
 For range partitioning:
@@ -330,6 +353,10 @@ For range partitioning:
 2. Boundaries are serialized to the native plan.
 3. Native code converts sort key columns to comparable row format.
 4. Binary search (`partition_point`) determines which partition each row belongs to.
+
+The partitioner then writes each partition's rows as described in
+[Hash Partitioning](#hash-partitioning), so input that is already clustered on the sort key is
+sliced rather than gathered.
 
 ### Single Partition
 
@@ -431,11 +458,13 @@ one `(batch, row)` pair per row, so the index list charged against the spill res
 smaller, and `RunIterator` builds each output chunk by slicing and concatenating runs. A run that
 covers an entire `batch_size` buffered batch is passed through without copying.
 
-One schema-level restriction is applied in `create_repartitioner`: positional placement is the only
-strategy that hands a sliced array to the IPC writer, and while the writer truncates a slice's
-buffers for every other type, for `Utf8View` and `BinaryView` it serializes every shared data
-buffer in full. A schema containing a view type anywhere therefore falls back to `HashAll`, with
-the same `maxHashColumns`.
+One schema-level restriction is applied in `create_repartitioner`. The IPC writer truncates a
+slice's buffers for every type except `Utf8View` and `BinaryView`, where it serializes every shared
+data buffer in full, and dictionaries, where it writes the whole values array. Positional placement
+always hands the writer slices, so a schema containing a view type anywhere falls back to
+`HashAll`, with the same `maxHashColumns`. The other strategies also slice chunks that sit in long
+contiguous runs (see [Hash Partitioning](#hash-partitioning)), and on a schema with a view type or a
+dictionary they gather those rows instead.
 
 #### Retry safety under `RowGroups`
 
