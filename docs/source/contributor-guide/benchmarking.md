@@ -79,6 +79,62 @@ Comet revision, build flags, Spark/JDK versions, machine, master, arguments, and
 with any reported results. See [MIN/MAX reader filtering](../user-guide/latest/tuning/operators.md#minmax-reader-filtering)
 for supported plans and fallback limits.
 
+## Nested Take Compaction
+
+The native benchmark evaluates Comet's map or array extraction in a DataFusion projection.
+A full sort on the ID column retains the projected nested payload. It uses one partition,
+8,192 rows per batch, a 16 MiB spill-merge reservation, and uncompressed Arrow IPC spill files.
+Batches use distinct IDs and reuse the nested input buffers.
+
+From `native/`, run the diagnostic before collecting timings:
+
+```shell
+cargo bench --locked -p datafusion-comet-spark-expr --bench nested_compaction_query -- map-75 128 10 12 --check
+cargo bench --locked -p datafusion-comet-spark-expr --bench nested_compaction_query -- map-75 128 10 12
+```
+
+The arguments are the fixture, DataFusion memory budget in MiB, measured samples, and batches.
+`map-75` looks up key 1 in non-null maps with two 128-element array values and about 75% missing
+keys. Use `map-0`, `map-25`, or another percentage to vary the hit rate. The array fixtures are
+`list-short`, `list-empty`, `list-deep`, `list-string`, `list-boolean`, `list-uniform`, and
+`list-flat`. Additional fixed-seed (`7145`) cases cover randomized keys (`map-random-75`),
+randomized selected lengths around the 4× boundary (`map-random-boundary`), randomized short
+lengths (`list-random-length`), parent nulls (`map-parent-null`, `list-parent-null`), child nulls
+(`list-child-null`), and struct/list payloads (`list-struct`). Each policy receives the same
+input for a given case. Set `COMET_BENCH_SPILL_DIR` to an existing directory on the filesystem
+you want to measure, or use the system temporary directory.
+
+The diagnostic compares the projection to an independent selection of fixture positions with
+Arrow take, reports raw and retained payload buffer capacities (excluding ID, deduplicating
+shared buffers across batches), and checks every sorted row. For timing,
+each sample creates a new sort and pool, drains the output, and shuts down that query's runtime.
+The first three runs warm up the process. CSV output includes wall time, whole-process CPU time,
+pool reservation peak, spill files, and serialized IPC bytes written.
+
+To measure peak live bytes requested through Rust's allocator, rebuild and rerun with
+`COMET_BENCH_TRACK_ALLOCATIONS=1`. The allocation baseline includes the open fixture. Compute
+the query's incremental peak as the peak minus that baseline. Keep these instrumented runs
+separate from timing runs. Allocation accounting excludes RSS, direct C allocations, allocator
+rounding, and any transient copies internal to a system realloc. The disabled build uses
+zeros in the allocation columns and marks `allocation_tracking=false`.
+
+First find a budget with no spills and one with spills that still completes. Include the
+transition between them when comparing threshold builds. Hold each case's size and budgets
+fixed across builds, use alternating process order, and record every sample. Change the shared
+threshold in a separate local build for each policy.
+
+For the corresponding Spark queries, run one off-heap budget per process:
+
+```shell
+COMET_BENCHMARK_OFFHEAP=128m make benchmark-org.apache.spark.sql.benchmark.CometNestedCompactionBenchmark -- map-75 12 10
+```
+
+The Spark runner also supports `map-0`, `list-short`, and `list-empty`. It compares ordered
+results with Spark and checks that Comet uses native extraction below a full sort in one
+partition without a shuffle. The Spark timings include the Parquet scan, query execution and
+the noop write sink. Spark and DataFusion enforce different memory budgets, so calibrate
+Spark's budgets from its own spill counters.
+
 ```{toctree}
 :hidden:
 
