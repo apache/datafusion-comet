@@ -82,24 +82,6 @@ private[comet] object SparkFixes {
     }
 
   /**
-   * SPARK-60262: a Parquet read fails with PARQUET_FIELD_REQUESTED_MORE_THAN_ONCE when two
-   * requested fields of a struct, or of the top-level schema, resolve to the same Parquet field.
-   * That happens when `spark.sql.parquet.fieldId.read.enabled` is on and one field is matched by
-   * id and another by name, or two fields have the same id. Earlier releases read without an
-   * error: the parquet-mr reader gives one of the two fields NULL, and the vectorized reader
-   * leaves one of the two vectors unwritten.
-   */
-  def failsOnFieldRequestedMoreThanOnce(sparkVersion: String): Boolean =
-    // On branch-4.0, branch-4.1, branch-4.2, branch-4.3 and master, and in the 4.0.5, 4.1.4, 4.2.1
-    // and 4.3.0 releases, the same releases as the three fixes above.
-    Utils.majorMinorPatchVersion(sparkVersion).exists {
-      case (4, 0, patch) => patch >= 5
-      case (4, 1, patch) => patch >= 4
-      case (4, 2, patch) => patch >= 1
-      case (major, minor, _) => major > 4 || (major == 4 && minor >= 3)
-    }
-
-  /**
    * SPARK-54918 and SPARK-59602: Spark 4.2.0 normalizes the arguments of the array set functions
    * in the plan (SPARK-54918), and 4.0.5, 4.1.4 and 4.2.1 normalize while evaluating them
    * (SPARK-59602). Either way, Spark treats -0.0 and 0.0, and every NaN, as one value at any

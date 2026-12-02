@@ -191,7 +191,7 @@ message NativeScanCommon {
   // the same file field (SPARK-60262, PARQUET_FIELD_REQUESTED_MORE_THAN_ONCE). The native
   // scan then raises the same error. When false it keeps the strongest claim and reads
   // NULL for the other field, as earlier Spark releases' parquet-mr reader does. Set from
-  // SparkFixes; only meaningful when use_field_id is true.
+  // ShimParquetErrors; only meaningful when use_field_id is true.
   bool fail_on_field_requested_more_than_once = 20;
 }
 
