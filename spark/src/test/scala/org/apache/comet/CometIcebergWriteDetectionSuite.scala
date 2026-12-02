@@ -615,15 +615,33 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
     }
   }
 
-  test("fall-back: parquet.columnindex.truncate.length table property") {
+  test("Compatible when parquet.columnindex.truncate.length is a positive table property") {
     // iceberg-java copies table properties into its Parquet writer's Hadoop configuration, where
-    // Iceberg's ParquetWriter reads the column index truncation length.
+    // Iceberg's ParquetWriter reads the column index truncation length. The native writer
+    // translates it.
     withDetectionCatalog { _ =>
       createTable(
         "pq_mr_prop",
         partitionSpec = "",
         properties = Some("'parquet.columnindex.truncate.length'='32'"))
-      assertUnsupportedContains("pq_mr_prop", "parquet.columnindex.truncate.length")
+      assertSupportLevelIs[Compatible]("pq_mr_prop")
+    }
+  }
+
+  test("fall-back: parquet.columnindex.truncate.length the native writer cannot read") {
+    // parquet-rs has no zero length, and Hadoop's Configuration.getInt reads hex, which the
+    // native translation does not.
+    withDetectionCatalog { _ =>
+      Seq("zero" -> "0", "hex" -> "0x20").foreach { case (suffix, value) =>
+        createTable(
+          s"pq_mr_bad_$suffix",
+          partitionSpec = "",
+          properties = Some(s"'parquet.columnindex.truncate.length'='$value'"))
+        assertUnsupportedContains(
+          s"pq_mr_bad_$suffix",
+          "parquet.columnindex.truncate.length",
+          "not a positive decimal int")
+      }
     }
   }
 
@@ -681,6 +699,21 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
         assertUnsupportedContains(
           "hadoop_conf_read",
           "Hadoop configuration sets parquet.columnindex.truncate.length")
+      }
+    }
+  }
+
+  test(
+    "Compatible when a table property overrides parquet.columnindex.truncate.length " +
+      "in the session Hadoop configuration") {
+    // iceberg-java sets the table and write properties over its writer's Hadoop configuration.
+    withDetectionCatalog { _ =>
+      createTable(
+        "hadoop_conf_overridden",
+        partitionSpec = "",
+        properties = Some("'parquet.columnindex.truncate.length'='32'"))
+      withSQLConf("parquet.columnindex.truncate.length" -> "16") {
+        assertSupportLevelIs[Compatible]("hadoop_conf_overridden")
       }
     }
   }
