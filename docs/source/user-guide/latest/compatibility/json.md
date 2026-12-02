@@ -24,14 +24,14 @@ Comet can evaluate JSON expressions (`get_json_object`, `from_json`, `to_json`,
 
 - **Codegen dispatcher (default):** Spark's own `doGenCode` for the expression
   runs inside the Comet pipeline (via Comet's Arrow-direct codegen dispatcher),
-  at the cost of a JNI roundtrip per batch. This rides the codegen dispatcher
+  giving byte-exact compatibility with Spark at the cost of a JNI roundtrip per
+  batch. This rides the codegen dispatcher
   (`spark.comet.exec.scalaUDF.codegen.enabled`, enabled by default); if the
   dispatcher is disabled, the operator falls back to Spark.
 - **Rust path:** Comet's Rust implementation. Faster, but has
   known compatibility gaps with Spark on certain inputs, so it is **opt-in per
-  expression** via the expression's `allowIncompatible` config. When the Rust
-  implementation cannot handle a case, Comet may use codegen dispatch or leave the
-  operator in Spark.
+  expression** via the expression's `allowIncompatible` config. Any expression or
+  input case with no native implementation routes through the codegen dispatcher.
 
 ## Expression coverage
 
@@ -42,9 +42,15 @@ Comet can evaluate JSON expressions (`get_json_object`, `from_json`, `to_json`,
 | `to_json`           | Supported for struct inputs only, no options                                                   | `spark.comet.expression.StructsToJson.allowIncompatible`     |
 | `json_array_length` | Supported, with gaps on single-quoted JSON, unescaped control characters, and trailing content | `spark.comet.expression.LengthOfJsonArray.allowIncompatible` |
 
+When the Rust path is enabled but an expression or input case has no native
+implementation (for example `to_json` with map or array inputs, or `from_json`
+with an unsupported schema), Comet routes that case through the codegen
+dispatcher.
+
 ## When to use the Rust path
 
 - You want the faster Rust path and your inputs avoid the known compatibility
   gaps above.
 - Enable it per expression, for example
-  `spark.comet.expression.GetJsonObject.allowIncompatible=true`.
+  `spark.comet.expression.GetJsonObject.allowIncompatible=true`. Cases the Rust path
+  does not cover still run through the codegen dispatcher.

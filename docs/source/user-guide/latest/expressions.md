@@ -24,6 +24,8 @@ expression. Comet accelerates expressions either with a native (Rust) implementa
 dispatching to a Spark-compatible codegen path. When an expression is not supported, Comet
 transparently falls back to Spark for that part of the plan; results are unaffected.
 
+Expressions marked ✅ Supported are enabled by default and produce Spark-compatible results.
+
 Some ✅ Supported expressions have specific incompatible cases that are not run by default.
 Those cases must be opted into per expression with
 `spark.comet.expression.EXPRNAME.allowIncompatible=true` (where `EXPRNAME` is the Spark
@@ -41,7 +43,7 @@ Most expressions can also be disabled with `spark.comet.expression.EXPRNAME.enab
 
 | Status | Meaning |
 | --- | --- |
-| ✅ Supported | Comet supports this expression for at least some inputs or forms. An opt-in may be required, and some inputs or forms may fall back to Spark; see the row and [Default implementations and opt-ins](compatibility/index.md#default-implementations-and-opt-ins) for known differences from Spark. |
+| ✅ Supported | Comet produces Spark-compatible results by default. Some inputs or forms may fall back to Spark, and any incompatible behavior is opt-in (off by default). |
 | 🔜 Planned | Intended; tracked by an open issue or pull request. |
 
 ## Implementation legend
@@ -51,7 +53,7 @@ The **Implementation** column records how Comet executes each expression when it
 | Implementation | Meaning |
 | --- | --- |
 | Native | Comet's Rust engine evaluates the expression end to end. |
-| Codegen dispatch | Spark's own generated JVM code is evaluated inside the Comet pipeline. Used when matching Spark matters more than the speedup of a native implementation, or when no native implementation exists. |
+| Codegen dispatch | Spark's own generated JVM code is evaluated inside the Comet pipeline. Used when a byte-exact match to Spark matters more than the speedup of a native implementation, or when no native implementation exists. |
 | Hybrid | Both paths exist. Comet picks between them based on input, and the user can override with `spark.comet.expression.EXPRNAME.allowIncompatible=true` — see [Native and codegen-dispatch implementations](compatibility/index.md#native-and-codegen-dispatch-implementations). |
 | — | No direct wire-up: the row is either planned, is rewritten to another expression before Comet sees it (for example `to_date` → `Cast`), or is handled at the operator level rather than the expression level (for example `explode`, window functions). |
 
