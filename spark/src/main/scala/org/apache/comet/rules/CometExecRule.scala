@@ -998,11 +998,11 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
   }
 
   /**
-   * A scan inside a `CometScanWrapper` (a scan bridged into Arrow, or a V2 scan Comet wraps) sits
-   * in `CometScanWrapper.originalPlan`, which is not a child, so its DPP subqueries are rewritten
-   * there. Left as they are, Spark's PlanAdaptiveDynamicPruningFilters finds no Spark broadcast
-   * join for the scan's SubqueryAdaptiveBroadcastExec and replaces the pruning with true, so the
-   * scan reads every partition. See issue #4145.
+   * A scan that `CometSparkToColumnarExec` bridges into Arrow sits in
+   * `CometScanWrapper.originalPlan`, which is not a child, so its DPP subqueries are rewritten
+   * there. Left as they are, when the join goes native, Spark's PlanAdaptiveDynamicPruningFilters
+   * finds no Spark broadcast join for the scan's SubqueryAdaptiveBroadcastExec and replaces the
+   * pruning with true, so the scan reads every partition. See issue #4145.
    */
   private def convertWrappedSubqueryBroadcasts(plan: SparkPlan): SparkPlan = plan match {
     case wrapper: CometScanWrapper =>
