@@ -74,19 +74,23 @@ use arrow::record_batch::RecordBatch;
 // which does not have `arrow_ord` as a direct dependency.
 use arrow::compute::kernels::cmp::{eq, lt};
 use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::utils::memory::RecordBatchMemoryCounter;
 use datafusion::common::{
     exec_datafusion_err, exec_err, internal_err, Constraints, HashMap, HashSet, Result,
     UnnestOptions,
 };
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::equivalence::ProjectionMapping;
 use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::projection::Projector;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::metrics::{
     BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet, RecordOutput,
     SplitMetrics,
 };
-use datafusion::physical_plan::stream::BatchSplitStream;
+use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::stream::{BatchSplitStream, RecordBatchStreamAdapter};
 // `ListUnnest` is the one item the copied region below does NOT need to duplicate: unlike the
 // kernels, upstream exports it publicly.
 use datafusion::physical_plan::unnest::ListUnnest;
@@ -94,8 +98,9 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, EmptyRecordBatchStream, ExecutionPlan, ExecutionPlanProperties,
     PlanProperties, RecordBatchStream, SendableRecordBatchStream,
 };
-use futures::{Stream, StreamExt};
+use futures::{stream, Stream, StreamExt, TryStreamExt};
 use std::cmp::{self, Ordering};
+use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{ready, Context, Poll};
@@ -109,6 +114,7 @@ pub struct ExplodeExec {
     list_column_indices: Vec<ListUnnest>,
     struct_column_indices: Vec<usize>,
     options: UnnestOptions,
+    source_row_fetch: Option<usize>,
     metrics: ExecutionPlanMetricsSet,
     cache: Arc<PlanProperties>,
 }
@@ -134,9 +140,30 @@ impl ExplodeExec {
             list_column_indices,
             struct_column_indices,
             options,
+            source_row_fetch: None,
             metrics: ExecutionPlanMetricsSet::new(),
             cache: Arc::new(cache),
         })
+    }
+
+    pub fn with_source_row_fetch(mut self, fetch: Option<usize>) -> Result<Self> {
+        if fetch.is_some()
+            && (self.list_column_indices.is_empty()
+                || self.list_column_indices.iter().any(|list| {
+                    list.depth != 1
+                        || !matches!(
+                            self.child
+                                .schema()
+                                .field(list.index_in_input_schema)
+                                .data_type(),
+                            DataType::List(_)
+                        )
+                }))
+        {
+            return internal_err!("An explode fetch requires depth-one lists");
+        }
+        self.source_row_fetch = fetch;
+        Ok(self)
     }
 
     fn explode_stream(&self, partition: usize, context: Arc<TaskContext>) -> Result<ExplodeStream> {
@@ -153,6 +180,7 @@ impl ExplodeExec {
             input_batches: MetricBuilder::new(&self.metrics).counter("input_batches", partition),
             input_rows: MetricBuilder::new(&self.metrics).counter("input_rows", partition),
             batch_size,
+            remaining: self.source_row_fetch,
             offset_limit: i32::MAX as usize,
             pending_input: None,
         })
@@ -270,13 +298,14 @@ impl ExecutionPlan for ExplodeExec {
         if children.len() != 1 {
             return internal_err!("ExplodeExec expects exactly one child");
         }
-        Ok(Arc::new(ExplodeExec::new(
+        let exec = ExplodeExec::new(
             Arc::clone(&children[0]),
             self.list_column_indices.clone(),
             self.struct_column_indices.clone(),
             Arc::clone(&self.schema),
             self.options.clone(),
-        )?))
+        )?;
+        Ok(Arc::new(exec.with_source_row_fetch(self.source_row_fetch)?))
     }
 
     fn execute(
@@ -305,6 +334,199 @@ impl ExecutionPlan for ExplodeExec {
     }
 }
 
+/// Evaluate a projection through the end of the fetched explode row, even if it spans batches.
+#[derive(Debug)]
+pub struct ExplodeProjectionExec {
+    project: ProjectionExec,
+    fetch: usize,
+    metrics: ExecutionPlanMetricsSet,
+}
+
+impl ExplodeProjectionExec {
+    pub fn wrap(project: ProjectionExec) -> Arc<dyn ExecutionPlan> {
+        match project
+            .input()
+            .downcast_ref::<ExplodeExec>()
+            .and_then(|e| e.source_row_fetch)
+        {
+            Some(fetch) => Arc::new(Self {
+                project,
+                fetch,
+                metrics: ExecutionPlanMetricsSet::new(),
+            }),
+            None => Arc::new(project),
+        }
+    }
+}
+
+impl DisplayAs for ExplodeProjectionExec {
+    fn fmt_as(&self, t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "FinishExplodeRow(fetch={}): ", self.fetch)?;
+        self.project.fmt_as(t, f)
+    }
+}
+
+impl ExecutionPlan for ExplodeProjectionExec {
+    fn name(&self) -> &str {
+        "ExplodeProjectionExec"
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        self.project.children()
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        self.project.properties()
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
+    }
+
+    fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        self.project.apply_expressions(f)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let [child] = children.as_slice() else {
+            return internal_err!("ExplodeProjectionExec expects one child");
+        };
+        if child
+            .downcast_ref::<ExplodeExec>()
+            .and_then(|e| e.source_row_fetch)
+            != Some(self.fetch)
+        {
+            return internal_err!("ExplodeProjectionExec lost its bounded explode input");
+        }
+        Ok(Self::wrap(ProjectionExec::try_new(
+            self.project.expr().iter().cloned(),
+            Arc::clone(child),
+        )?))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let Some(explode) = self.project.input().downcast_ref::<ExplodeExec>() else {
+            return internal_err!("Expected an explode below the projection");
+        };
+        let projector = self
+            .project
+            .projection_expr()
+            .make_projector(&explode.schema())?
+            .with_metrics(&self.metrics, partition);
+        let reservation = MemoryConsumer::new(format!("ExplodeProjectionExec[{partition}]"))
+            .register(context.memory_pool());
+        let state = ExplodeProjectionStream {
+            input: explode.explode_stream(partition, context)?,
+            projector,
+            remaining: self.fetch,
+            buffered: VecDeque::new(),
+            buffered_memory: RecordBatchMemoryCounter::new(),
+            reservation,
+            metrics: BaselineMetrics::new(&self.metrics, partition),
+        };
+        let output = stream::try_unfold(state, |mut state| async move {
+            let batch = state.next_batch().await?;
+            if let Some(batch) = &batch {
+                batch.record_output(&state.metrics);
+            }
+            Ok(batch.map(|batch| (batch, state)))
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            self.schema(),
+            output,
+        )))
+    }
+}
+
+struct ExplodeProjectionStream {
+    input: ExplodeStream,
+    projector: Projector,
+    remaining: usize,
+    buffered: VecDeque<RecordBatch>,
+    /// The batches in `buffered` can be slices of the same buffers, so each buffer is counted
+    /// once, and the reservation is freed when `buffered` empties.
+    buffered_memory: RecordBatchMemoryCounter,
+    reservation: MemoryReservation,
+    metrics: BaselineMetrics,
+}
+
+impl ExplodeProjectionStream {
+    /// Projects `chunk`. When that raises, returns the error of the first row that raises,
+    /// since Spark projects one row at a time: a later row's error from one expression must not
+    /// win over an earlier row's error from another. A prefix of the chunk raises once it holds
+    /// that row, so a binary search over prefix lengths finds it.
+    fn project(&self, chunk: &RecordBatch) -> Result<RecordBatch> {
+        let error = match self.projector.project_batch(chunk) {
+            Ok(projected) => return Ok(projected),
+            Err(error) => error,
+        };
+        // The prefix of length `clean` projects without an error, and the prefix of length
+        // `raising` raises.
+        let mut clean = 0;
+        let mut raising = chunk.num_rows();
+        while raising - clean > 1 {
+            let length = clean + (raising - clean) / 2;
+            match self.projector.project_batch(&chunk.slice(0, length)) {
+                Ok(_) => clean = length,
+                Err(_) => raising = length,
+            }
+        }
+        match self.projector.project_batch(&chunk.slice(clean, 1)) {
+            Err(row_error) => Err(row_error),
+            // The chunk raised, but the row after the clean prefix doesn't raise alone.
+            Ok(_) => Err(error),
+        }
+    }
+
+    async fn next_batch(&mut self) -> Result<Option<RecordBatch>> {
+        if self.buffered.is_empty() && self.remaining > 0 {
+            loop {
+                let Some(chunk) = self.input.try_next().await? else {
+                    return Ok(None);
+                };
+                let timer = self.metrics.elapsed_compute().timer();
+                let projected = self.project(&chunk)?;
+                timer.done();
+                let continued = self.input.inside_source_row();
+                let keep = self.remaining.min(projected.num_rows());
+                self.remaining -= keep;
+                if keep > 0 {
+                    let batch = if keep == projected.num_rows() {
+                        projected
+                    } else {
+                        projected.slice(0, keep)
+                    };
+                    if !continued && self.buffered.is_empty() {
+                        return Ok(Some(batch));
+                    }
+                    self.reservation
+                        .try_grow(self.buffered_memory.count_batch(&batch))?;
+                    self.buffered.push_back(batch);
+                }
+                if !continued {
+                    break;
+                }
+            }
+        }
+        let batch = self.buffered.pop_front();
+        if self.buffered.is_empty() {
+            self.reservation.free();
+            self.buffered_memory = RecordBatchMemoryCounter::new();
+        }
+        Ok(batch)
+    }
+}
+
 /// An input batch being unnested incrementally, a chunk of rows at a time.
 struct PendingInput {
     /// The full input batch. Rows before `row_offset` have already been unnested.
@@ -329,22 +551,26 @@ impl PendingInput {
     }
 
     /// How many input rows to unnest next so the resulting batch holds at most `batch_size`
-    /// rows.
+    /// rows. With a `fetch`, the chunk also ends with the row that reaches that many outputs.
     ///
     /// Oversized List rows are handled separately by `next_chunk`.
-    fn next_chunk_rows(&self, batch_size: usize) -> usize {
+    fn next_chunk_rows(&self, batch_size: usize, fetch: Option<usize>) -> usize {
         let Some(output_lens) = &self.output_lens else {
             return self.remaining_rows();
         };
 
         let lens = &output_lens.values()[self.row_offset..];
         let batch_size = batch_size as i64;
+        let fetch = fetch.map(|fetch| fetch as i64);
         let mut output_rows = 0i64;
         for (rows, len) in lens.iter().enumerate() {
             if rows > 0 && output_rows + len > batch_size {
                 return rows;
             }
             output_rows += len;
+            if fetch.is_some_and(|fetch| output_rows >= fetch) {
+                return rows + 1;
+            }
         }
         lens.len()
     }
@@ -362,8 +588,9 @@ impl PendingInput {
         batch_size: usize,
         list_columns: &[ListUnnest],
         offset_limit: usize,
+        fetch: Option<usize>,
     ) -> Result<(RecordBatch, Option<Int64Array>)> {
-        let mut rows = self.next_chunk_rows(batch_size);
+        let mut rows = self.next_chunk_rows(batch_size, fetch);
         let mut chunk = self.batch.slice(self.row_offset, rows);
         let mut lengths = self.chunk_lengths(rows);
         if let Some(safe_repetitions) = self.safe_repetitions {
@@ -579,6 +806,8 @@ struct ExplodeStream {
     input_rows: Count,
     /// Target number of rows per output batch, from `datafusion.execution.batch_size`.
     batch_size: usize,
+    /// Finish the current input row even if this reaches zero midway through it.
+    remaining: Option<usize>,
     /// Maximum carried offset span, in bytes or child elements.
     offset_limit: usize,
     /// Rows of the current input batch that have not been unnested yet. Unnesting one input
@@ -605,6 +834,12 @@ impl Stream for ExplodeStream {
 }
 
 impl ExplodeStream {
+    fn inside_source_row(&self) -> bool {
+        self.pending_input
+            .as_ref()
+            .is_some_and(|p| p.element_offset != 0)
+    }
+
     fn poll_next_impl(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<RecordBatch>>> {
         loop {
             // Unnest the next chunk of the input batch already in hand.
@@ -616,6 +851,7 @@ impl ExplodeStream {
                     self.batch_size,
                     &self.list_type_columns,
                     self.offset_limit,
+                    self.remaining,
                 )?;
                 let drained = pending.remaining_rows() == 0;
 
@@ -643,10 +879,21 @@ impl ExplodeStream {
                 // so this cannot happen there.
                 if let Some(batch) = result? {
                     debug_assert!(batch.num_rows() > 0);
+                    if let Some(remaining) = &mut self.remaining {
+                        *remaining = remaining.saturating_sub(batch.num_rows());
+                        if *remaining == 0 && !self.inside_source_row() {
+                            self.pending_input = None;
+                            self.input = Box::pin(EmptyRecordBatchStream::new(self.input.schema()));
+                        }
+                    }
                     (&batch).record_output(&self.baseline_metrics);
                     return Poll::Ready(Some(Ok(batch)));
                 }
                 continue;
+            }
+
+            if self.remaining == Some(0) {
+                return Poll::Ready(None);
             }
 
             // Otherwise pull the next input batch.
@@ -1643,7 +1890,6 @@ mod tests {
     use datafusion::datasource::source::DataSourceExec;
     use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
     use datafusion::prelude::SessionConfig;
-    use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
     /// Build a single-column `List<Int32>` batch where row `i` holds `lens[i]` elements,
@@ -1735,6 +1981,120 @@ mod tests {
 
     fn sizes(batches: &[RecordBatch]) -> Vec<usize> {
         batches.iter().map(|b| b.num_rows()).collect()
+    }
+
+    #[tokio::test]
+    async fn fetch_finishes_the_last_source_row() -> Result<()> {
+        use NullHandling::{Drop, PreserveAndExpandEmpty};
+        let input = list_batch(&[None, Some(0), Some(3), Some(2)]);
+        for (mode, fetch, expected) in [
+            (Drop, 1, seq(3)),
+            (Drop, 3, seq(3)),
+            (Drop, 4, seq(5)),
+            (Drop, 9, seq(5)),
+            (Drop, 0, vec![]),
+            (PreserveAndExpandEmpty, 2, vec![None, None]),
+            (
+                PreserveAndExpandEmpty,
+                3,
+                vec![None, None, Some(0), Some(1), Some(2)],
+            ),
+        ] {
+            let child =
+                MemorySourceConfig::try_new_exec(&[vec![input.clone()]], input.schema(), None)?;
+            let plan = explode_plan(child, mode)?.with_source_row_fetch(Some(fetch))?;
+            let ctx = Arc::new(
+                TaskContext::default().with_session_config(SessionConfig::new().with_batch_size(2)),
+            );
+            let batches = plan.execute(0, ctx)?.try_collect::<Vec<_>>().await?;
+            assert_eq!(values(&batches), expected);
+            assert!(sizes(&batches).iter().all(|&n| n <= 2));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn split_row_counts_shared_buffers_once() -> Result<()> {
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::expressions::{binary, col, lit};
+        // One array of a million elements, in 1024-row chunks. The projection holds the chunks
+        // the limit keeps until the array ends, and their `l` columns share buffers.
+        let batch = list_batch(&[Some(1_000_000)]);
+        let child = MemorySourceConfig::try_new_exec(&[vec![batch.clone()]], batch.schema(), None)?;
+        let explode =
+            explode_plan(child, NullHandling::Drop)?.with_source_row_fetch(Some(100_000))?;
+        let schema = explode.schema();
+        let plus_one = binary(col("l", &schema)?, Operator::Plus, lit(1i32), &schema)?;
+        let project = ProjectionExec::try_new(
+            [
+                (col("l", &schema)?, String::from("l")),
+                (plus_one, String::from("x")),
+            ],
+            Arc::new(explode),
+        )?;
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(16 * 1024 * 1024, 1.0)
+            .build_arc()?;
+        let ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_batch_size(1024))
+                .with_runtime(runtime),
+        );
+        let batches = ExplodeProjectionExec::wrap(project)
+            .execute(0, ctx)?
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(sizes(&batches).iter().sum::<usize>(), 100_000);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fetch_keeps_short_rows_in_one_batch() -> Result<()> {
+        let input = list_batch(&[Some(1); 6]);
+        let child = MemorySourceConfig::try_new_exec(&[vec![input.clone()]], input.schema(), None)?;
+        let plan = explode_plan(child, NullHandling::Drop)?.with_source_row_fetch(Some(4))?;
+        let ctx = Arc::new(
+            TaskContext::default().with_session_config(SessionConfig::new().with_batch_size(8)),
+        );
+        let batches = plan.execute(0, ctx)?.try_collect::<Vec<_>>().await?;
+        assert_eq!(sizes(&batches), [4]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fetch_does_not_poll_the_child_again() -> Result<()> {
+        let batch = list_batch(&[Some(3)]);
+        let schema = batch.schema();
+        let child =
+            MemorySourceConfig::try_new_exec(&[vec![batch.clone()]], Arc::clone(&schema), None)?;
+        let plan = explode_plan(child, NullHandling::Drop)?.with_source_row_fetch(Some(1))?;
+        let mut stream = plan.explode_stream(0, Arc::new(TaskContext::default()))?;
+        let input =
+            stream::iter([Ok(batch)]).chain(stream::poll_fn(|_| panic!("extra child poll")));
+        stream.input = Box::pin(RecordBatchStreamAdapter::new(schema, input));
+        assert_eq!(values(&stream.try_collect::<Vec<_>>().await?), seq(3));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn projection_checks_a_split_row_before_yielding() -> Result<()> {
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::expressions::{binary, col, lit};
+        let batch = list_batch(&[Some(3), Some(2)]);
+        let child = MemorySourceConfig::try_new_exec(&[vec![batch.clone()]], batch.schema(), None)?;
+        let explode = explode_plan(child, NullHandling::Drop)?.with_source_row_fetch(Some(4))?;
+        let schema = explode.schema();
+        let divisor = binary(lit(2i32), Operator::Minus, col("l", &schema)?, &schema)?;
+        let division = binary(lit(1i32), Operator::Divide, divisor, &schema)?;
+        let project = ProjectionExec::try_new([(division, String::from("x"))], Arc::new(explode))?;
+        let ctx = Arc::new(
+            TaskContext::default().with_session_config(SessionConfig::new().with_batch_size(2)),
+        );
+        let mut output = ExplodeProjectionExec::wrap(project).execute(0, ctx)?;
+        assert!(output.next().await.unwrap().is_err());
+        assert!(output.next().await.is_none());
+        Ok(())
     }
 
     fn seq(n: i32) -> Vec<Option<i32>> {
@@ -2225,7 +2585,7 @@ mod tests {
         // Each row can repeat twice, but their combined child offsets would overflow.
         for _ in 0..2 {
             let (chunk, lengths) = pending
-                .next_chunk(4, &list_columns, i32::MAX as usize)
+                .next_chunk(4, &list_columns, i32::MAX as usize, None)
                 .unwrap();
             assert_eq!(chunk.num_rows(), 1);
             assert_eq!(lengths.unwrap().values(), &[2]);
@@ -2665,6 +3025,7 @@ mod tests {
             input_batches: MetricBuilder::new(&metrics).counter("input_batches", 0),
             input_rows: MetricBuilder::new(&metrics).counter("input_rows", 0),
             batch_size: 4,
+            remaining: None,
             offset_limit: i32::MAX as usize,
             pending_input: None,
         };

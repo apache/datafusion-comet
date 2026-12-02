@@ -5465,6 +5465,7 @@ mod tests {
                             outer,
                             position,
                             project_list: vec![bound],
+                            fetch: None,
                         })),
                         ..Default::default()
                     };

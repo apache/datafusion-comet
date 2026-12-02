@@ -1458,6 +1458,45 @@ class CometExecRuleSuite extends CometTestBase {
     }
   }
 
+  test("collect limit completes a fused explode row below a computing projection") {
+    val codegenOff = Seq(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false")
+    val noCodegen = Seq(SQLConf.CODEGEN_FACTORY_MODE.key -> "NO_CODEGEN")
+    for ((confs, expr, fused) <- Seq(
+        (Nil, "e + 1L", true),
+        (codegenOff, "e + 1L", false),
+        (noCodegen, "e + 1L", false),
+        // Spark doesn't fuse a CodegenFallback expression into the stage.
+        (Nil, "exists(array(e), x -> x > 0L)", false),
+        (Nil, "e + CAST(rand(1) * 10 AS BIGINT)", false),
+        // A projection that raises is evaluated again, which user code must not see.
+        (Nil, "limit_explode_udf(e)", false))) {
+      spark.udf.register("limit_explode_udf", (x: Long) => x + 1)
+      withSQLConf(
+        Seq(
+          SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          CometConf.COMET_EXEC_RANGE_ENABLED.key -> "true") ++ confs: _*) {
+        val sqlText =
+          s"SELECT $expr FROM (SELECT explode(array(id, id)) AS e FROM range(4)) LIMIT 2"
+        val original = spark.sql(sqlText).queryExecution.sparkPlan
+        val result = applyCometExecRule(original)
+        val project = result.collectFirst { case p: CometProjectExec => p }.get
+        val explode = project.collectFirst { case e: CometExplodeExec => e }.get
+        assert(explode.nativeOp.getExplode.hasFetch == fused, result.treeString)
+        val input = project.nativeOp.getChildren(0)
+        if (fused) {
+          assert(project.child == explode && input.getExplode.getFetch == 2)
+          assert(!explode.fastEquals(explode.withSourceRowFetch(None)))
+          val block = OperatorOuterClass.Operator.parseFrom(project.serializedPlanOpt.plan.get)
+          assert(block.getChildren(0).getExplode.getFetch == 2)
+        } else {
+          assert(project.child.isInstanceOf[CometLocalLimitExec] && input.getLimit.getLimit == 2)
+          assert(!input.getChildren(0).getExplode.hasFetch)
+        }
+      }
+    }
+  }
+
   test("projection input caps leave tail and offset-only limits unchanged") {
     withSQLConf(
       SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
