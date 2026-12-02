@@ -1300,21 +1300,34 @@ unsafe fn export_batch(
     Ok(num_rows as i64)
 }
 
-/// Pulls the next batch from the JVM into every JVM-fed scan whose slot is empty. `next_batch`
-/// calls it only after a poll of the stream returns `Pending`. It cannot run inside
-/// `ScanStream.poll_next`, because the input source can be another native execution stream
-/// running on another tokio blocking thread, and calling into it from there makes JNI throw.
-/// With two JVM inputs, a poll waiting on one also refills the other if its slot is empty.
+/// Pulls the next batch from the JVM into the JVM-fed scans the plan is waiting on: those whose
+/// last poll found no batch. `next_batch` calls it only after a poll of the stream returns
+/// `Pending`. It cannot run inside `ScanStream.poll_next`, because the input source can be
+/// another native execution stream running on another tokio blocking thread, and calling into it
+/// from there makes JNI throw.
+///
+/// With two JVM inputs, a join waiting on its build side does not read the probe side ahead, so
+/// a join that an empty build side completes never reads it at all. When no scan is waiting, the
+/// `Pending` came from elsewhere in the plan, and every empty scan is refilled as before, so a
+/// scan polled later cannot be left waiting on a pull that never comes.
 #[inline]
 fn pull_input_batches(exec_context: &mut ExecutionContext) -> Result<(), CometError> {
-    exec_context.scans.iter_mut().try_for_each(|scan| {
-        scan.get_next_batch()?;
-        Ok::<(), CometError>(())
-    })?;
-    exec_context.shuffle_scans.iter_mut().try_for_each(|scan| {
-        scan.get_next_batch()?;
-        Ok::<(), CometError>(())
-    })
+    let any_waiting = exec_context.scans.iter().any(|scan| scan.wants_input())
+        || exec_context
+            .shuffle_scans
+            .iter()
+            .any(|scan| scan.wants_input());
+    for scan in exec_context.scans.iter_mut() {
+        if !any_waiting || scan.wants_input() {
+            scan.get_next_batch()?;
+        }
+    }
+    for scan in exec_context.shuffle_scans.iter_mut() {
+        if !any_waiting || scan.wants_input() {
+            scan.get_next_batch()?;
+        }
+    }
+    Ok(())
 }
 
 /// Forwards a wake-up to the `block_on` task and records that it happened, so `next_batch` can
