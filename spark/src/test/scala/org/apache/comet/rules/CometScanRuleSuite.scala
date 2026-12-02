@@ -143,10 +143,11 @@ class CometScanRuleSuite extends CometTestBase {
       // A temp view's output schema is fixed at creation time (here [id, name]), so
       // `_metadata` cannot resolve through one; query the relation directly.
       val df = spark.read.parquet(path.toString).select("id", "_metadata")
-      val sparkPlan = withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
-        df.queryExecution.executedPlan
+      var sparkPlan: SparkPlan = null
+      withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+        sparkPlan = df.queryExecution.executedPlan
       }
-      val transformedPlan = applyCometScanRule(stripAQEPlan(sparkPlan))
+      val transformedPlan = applyCometScanRule(sparkPlan)
       assert(countOperators(transformedPlan, classOf[FileSourceScanExec]) == 1)
       assert(countOperators(transformedPlan, classOf[CometScanExec]) == 0)
     }
