@@ -19,11 +19,12 @@
 -- in `hash_fixed_width_with_nulls`.
 -- Config: parquet.enable.dictionary=false
 
--- One file of 1300 rows, so each block of 256 rows is four aligned 64-row chunks and the last 20
+-- One file of 1812 rows, so each block of 256 rows is four aligned 64-row chunks and the last 20
 -- rows are a partial chunk. Each block has its own validity pattern. Blocks 1 and 2 have 16 and
--- 15 valid rows per chunk, one at and one below `MIN_VALID_FOR_DENSE`, so they choose different
--- branches. Update them if that constant changes. Each column is a type that reaches the loop
--- through its own instantiation of `hash_array_primitive` or `hash_array_primitive_float`.
+-- 15 valid rows per chunk, and blocks 5 and 6 have 32 and 31, one at and one below each value of
+-- `min_valid_for_dense`, so they choose different branches. Update them if those values change.
+-- Each column is a type that reaches the loop through its own instantiation of
+-- `hash_array_primitive` or `hash_array_primitive_float`.
 statement
 CREATE TABLE test_hash_fixed_width_nulls USING parquet AS
 SELECT /*+ COALESCE(1) */ id, IF(is_null, NULL, CAST(id * 7919 - 5000000 AS INT)) AS i,
@@ -43,11 +44,13 @@ FROM (
     WHEN 2 THEN id % 64 <= 48
     WHEN 3 THEN id % 3 = 0
     WHEN 4 THEN id % 256 BETWEEN 1 AND 69
+    WHEN 5 THEN id % 64 < 32
+    WHEN 6 THEN id % 64 <= 32
     ELSE id % 2 = 0
   END AS is_null,
   CASE id % 97 WHEN 0 THEN double('-0.0') WHEN 1 THEN double('NaN')
     WHEN 2 THEN double('Infinity') WHEN 3 THEN double('-Infinity') ELSE id / 7.0 - 50 END AS dv
-  FROM range(0, 1300, 1, 1)
+  FROM range(0, 1812, 1, 1)
 )
 
 -- A float argument keeps xxhash64 on Comet's kernel at the default seed. Negating a column sets

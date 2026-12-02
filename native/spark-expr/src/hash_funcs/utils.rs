@@ -33,14 +33,24 @@ fn set_bits(mut bits: u64) -> impl Iterator<Item = usize> {
     })
 }
 
-/// The fewest valid rows in a 64-row chunk for which hashing every row of the chunk and restoring
-/// its null rows costs less than hashing only its valid rows one at a time.
-/// The null rates from 25% to 85% in the `hash_nulls` benchmark put random chunks around this
-/// count, so rerun them when changing the value.
-const MIN_VALID_FOR_DENSE: u32 = 16;
+/// The fewest valid rows in a 64-row chunk for which the whole chunk is hashed and its null rows
+/// restored, instead of hashing only its valid rows. Hashing a full chunk costs several times more
+/// once the value or the hash is 8 bytes wide, while hashing one valid row costs about the same, so
+/// wide types need more valid rows to come out ahead. The values come from a sweep of 8, 16, 32,
+/// and 48 on Zen 4 (<https://github.com/apache/datafusion-comet/pull/7691#issuecomment-7353603573>),
+/// which measured xxhash64 only on 8-byte values. The null rates from 25% to 85% in the
+/// `hash_nulls` benchmark put random chunks around these counts, so rerun them when changing the
+/// values.
+const fn min_valid_for_dense<T, H>() -> u32 {
+    if size_of::<T>() <= 4 && size_of::<H>() <= 4 {
+        16
+    } else {
+        32
+    }
+}
 
 /// Hashes the valid rows of a fixed-width column that has nulls, 64 rows at a time. Null rows keep
-/// their previous hash. A chunk with at least [`MIN_VALID_FOR_DENSE`] valid rows is hashed in
+/// their previous hash. A chunk with at least [`min_valid_for_dense`] valid rows is hashed in
 /// full, which vectorizes, and its null rows then get their previous hashes back from a copy of the
 /// chunk. Hashing a null slot is harmless because `hash` can't fail. A sparser chunk, and the last
 /// `len % 64` rows, hash only their valid rows.
@@ -65,7 +75,7 @@ pub(crate) fn hash_fixed_width_with_nulls<T: Copy, H: Copy>(
     let (hash_chunks, hash_tail) = hashes.as_chunks_mut::<64>();
     let rows = value_chunks.iter().zip(hash_chunks.iter_mut());
     for ((values, hashes), valid) in rows.zip(chunks.iter()) {
-        if valid.count_ones() < MIN_VALID_FOR_DENSE {
+        if valid.count_ones() < min_valid_for_dense::<T, H>() {
             for i in set_bits(valid) {
                 hashes[i] = hash(values[i], hashes[i]);
             }
@@ -1362,12 +1372,13 @@ pub(crate) mod test_utils {
 #[cfg(test)]
 mod tests {
     use super::super::{spark_murmur3_hash, spark_xxhash64};
-    use super::{hash_fixed_width_with_nulls, MIN_VALID_FOR_DENSE};
+    use super::{hash_fixed_width_with_nulls, min_valid_for_dense};
     use arrow::array::{Array, ArrayRef, BinaryArray, Decimal128Array, Int32Array};
     use arrow::buffer::NullBuffer;
     use datafusion::common::{Result, ScalarValue};
     use datafusion::logical_expr::ColumnarValue;
     use num::BigInt;
+    use std::fmt::Debug;
     use std::sync::Arc;
 
     type HashFunction = fn(&[ColumnarValue]) -> Result<ColumnarValue>;
@@ -1569,13 +1580,13 @@ mod tests {
 
     type Pattern = Box<dyn Fn(usize) -> bool>;
 
-    /// Validity by row index, chosen to reach every path through the chunk loop.
-    fn patterns(len: usize) -> Vec<(&'static str, Pattern)> {
-        let min_valid = MIN_VALID_FOR_DENSE as usize;
+    /// Validity by row index, chosen to reach every path through the chunk loop for a chunk that
+    /// needs `min_valid` valid rows to be hashed in full.
+    fn patterns(len: usize, min_valid: usize) -> Vec<(&'static str, Pattern)> {
         vec![
             ("one null", Box::new(move |i| i != len / 2)),
             (
-                "MIN_VALID_FOR_DENSE valid rows per chunk",
+                "min_valid_for_dense valid rows per chunk",
                 Box::new(move |i| i % 64 >= 64 - min_valid),
             ),
             (
@@ -1591,19 +1602,24 @@ mod tests {
         ]
     }
 
-    #[test]
-    fn hash_fixed_width_with_nulls_matches_per_row() {
-        let hash = |value: u64, previous: u64| previous.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ value;
+    /// Checks the chunk loop against hashing row by row, for `T` values and `H` hashes built from
+    /// the row index.
+    fn check_matches_per_row<T: Copy, H: Copy + PartialEq + Debug>(
+        value: impl Fn(u64) -> T,
+        previous: impl Fn(u64) -> H,
+        hash: impl Fn(T, H) -> H + Copy,
+    ) {
+        let min_valid = min_valid_for_dense::<T, H>() as usize;
         for len in [1, 63, 64, 65, 127, 128, 129, 200] {
-            for (name, valid) in patterns(len) {
+            for (name, valid) in patterns(len, min_valid) {
                 // Offset 5 puts the validity bits off a byte boundary.
                 for offset in [0, 5] {
                     let nulls = NullBuffer::from((0..offset + len).map(&valid).collect::<Vec<_>>())
                         .slice(offset, len);
-                    let values: Vec<u64> = (0..len as u64).map(|i| i * 7919 + 3).collect();
+                    let values: Vec<T> = (0..len as u64).map(&value).collect();
                     // Distinct previous hashes, so a null row that loses its hash shows up.
-                    let previous: Vec<u64> = (0..len as u64).map(|i| i * 31 + 1).collect();
-                    let expected: Vec<u64> = (0..len)
+                    let previous: Vec<H> = (0..len as u64).map(&previous).collect();
+                    let expected: Vec<H> = (0..len)
                         .map(|i| {
                             if nulls.is_valid(i) {
                                 hash(values[i], previous[i])
@@ -1614,10 +1630,50 @@ mod tests {
                         .collect();
                     let mut hashes = previous.clone();
                     hash_fixed_width_with_nulls(&values, &nulls, &mut hashes, hash).unwrap();
-                    assert_eq!(hashes, expected, "{name}, len {len}, offset {offset}");
+                    assert_eq!(
+                        hashes, expected,
+                        "{name}, min_valid {min_valid}, len {len}, offset {offset}"
+                    );
                 }
             }
         }
+    }
+
+    #[test]
+    fn hash_fixed_width_with_nulls_matches_per_row() {
+        // Each pair of value and hash widths, as murmur3 (u32 hashes) and xxhash64 (u64 hashes)
+        // see them, including a value narrower than its hash input.
+        let value8 = |i: u64| (i * 31) as u8;
+        let value32 = |i: u64| (i * 7919 + 3) as u32;
+        let value64 = |i: u64| i * 7919 + 3;
+        let previous32 = |i: u64| (i * 31 + 1) as u32;
+        let previous64 = |i: u64| i * 31 + 1;
+        check_matches_per_row(value8, previous32, |v, h: u32| {
+            h.wrapping_mul(0x9e37_79b9) ^ u32::from(v)
+        });
+        check_matches_per_row(value32, previous32, |v, h: u32| {
+            h.wrapping_mul(0x9e37_79b9) ^ v
+        });
+        check_matches_per_row(value64, previous32, |v, h: u32| {
+            h.wrapping_mul(0x9e37_79b9) ^ v as u32 ^ (v >> 32) as u32
+        });
+        check_matches_per_row(value32, previous64, |v, h: u64| {
+            h.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(v)
+        });
+        check_matches_per_row(value64, previous64, |v, h: u64| {
+            h.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ v
+        });
+    }
+
+    #[test]
+    fn min_valid_for_dense_by_width() {
+        assert_eq!(min_valid_for_dense::<i8, u32>(), 16);
+        assert_eq!(min_valid_for_dense::<i32, u32>(), 16);
+        assert_eq!(min_valid_for_dense::<f32, u32>(), 16);
+        assert_eq!(min_valid_for_dense::<i64, u32>(), 32);
+        assert_eq!(min_valid_for_dense::<f64, u32>(), 32);
+        assert_eq!(min_valid_for_dense::<i32, u64>(), 32);
+        assert_eq!(min_valid_for_dense::<i64, u64>(), 32);
     }
 
     #[test]

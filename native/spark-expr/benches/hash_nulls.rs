@@ -100,30 +100,32 @@ fn criterion_benchmark(c: &mut Criterion) {
         common::i32_array(NUM_ROWS, 0.1, |i| i as i32),
     );
     // The rates from 25% to 85% leave about 48 down to 10 valid rows in a 64-row chunk, around
-    // `MIN_VALID_FOR_DENSE`. Rerun them when changing it.
+    // `min_valid_for_dense` for each width. Rerun them when changing it.
     for percent in SWEEP {
         let nulls = random_nulls(percent as f64 / 100.0);
-        murmur3(&format!("int32/random_{percent}%"), int32(Some(nulls)));
+        murmur3(
+            &format!("int32/random_{percent}%"),
+            int32(Some(nulls.clone())),
+        );
+        murmur3(&format!("int64/random_{percent}%"), int64(Some(nulls)));
     }
     for percent in [3, 50, 75] {
         let nulls = random_nulls(percent as f64 / 100.0);
-        murmur3(
-            &format!("int64/random_{percent}%"),
-            int64(Some(nulls.clone())),
-        );
         murmur3(&format!("float64/random_{percent}%"), float64(Some(nulls)));
     }
 
     // A seed other than 42 keeps xxhash64 on Comet's implementation.
-    for percent in SWEEP {
-        let nulls = random_nulls(percent as f64 / 100.0);
-        let args = vec![
-            ColumnarValue::Array(int64(Some(nulls))),
-            ColumnarValue::Scalar(ScalarValue::Int64(Some(7))),
-        ];
-        c.bench_function(&format!("xxhash64/int64/random_{percent}%"), |b| {
-            b.iter(|| black_box(spark_xxhash64(black_box(&args)).unwrap()))
-        });
+    for (name, array) in [("int32", int32 as fn(_) -> _), ("int64", int64)] {
+        for percent in SWEEP {
+            let nulls = random_nulls(percent as f64 / 100.0);
+            let args = vec![
+                ColumnarValue::Array(array(Some(nulls))),
+                ColumnarValue::Scalar(ScalarValue::Int64(Some(7))),
+            ];
+            c.bench_function(&format!("xxhash64/{name}/random_{percent}%"), |b| {
+                b.iter(|| black_box(spark_xxhash64(black_box(&args)).unwrap()))
+            });
+        }
     }
 }
 
