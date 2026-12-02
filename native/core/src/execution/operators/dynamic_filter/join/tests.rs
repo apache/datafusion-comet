@@ -652,6 +652,7 @@ fn parquet_probe(
         required_schema,
         Some(file_schema),
         None,
+        vec![],
         ObjectStoreUrl::local_filesystem(),
         ObjectStoreBackend::Local,
         vec![vec![PartitionedFile::from_path(
@@ -806,6 +807,7 @@ async fn reader_filter_crosses_null_check_conjunction_and_retains_residual() {
             Arc::clone(&required_schema),
             Some(Arc::clone(&file_schema)),
             None,
+            vec![],
             ObjectStoreUrl::local_filesystem(),
             ObjectStoreBackend::Local,
             vec![vec![PartitionedFile::from_path(

@@ -34,7 +34,9 @@ import org.scalatest.Tag
 import org.apache.arrow.vector.types.pojo.{ArrowType, DictionaryEncoding, Field => ArrowField, FieldType, Schema => ArrowSchema}
 import org.apache.hadoop.fs.Path
 import org.apache.parquet.example.data.simple.SimpleGroup
+import org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.parquet.hadoop.example.ExampleParquetWriter
+import org.apache.parquet.hadoop.util.HadoopInputFile
 import org.apache.parquet.io.api.Binary
 import org.apache.parquet.schema.MessageTypeParser
 import org.apache.spark.SparkException
@@ -993,9 +995,6 @@ abstract class ParquetReadSuite extends CometTestBase {
   }
 
   test("read _metadata constant columns via native scan") {
-    // TODO(https://github.com/apache/datafusion-comet/issues/3432): `_metadata.row_index` is
-    // generated per row by the reader, not constant per file, so it needs DataFusion's
-    // virtual-column mechanism rather than the partition-value path used here. Not covered.
     // file_block_start and file_block_length fall back; see the test below.
     withTempPath { dir =>
       (1 to 100).toDF("id").repartition(1).write.parquet(dir.getCanonicalPath)
@@ -1008,6 +1007,58 @@ abstract class ParquetReadSuite extends CometTestBase {
           $"_metadata.file_size",
           $"_metadata.file_modification_time")
       checkSparkAnswerAndOperator(df)
+    }
+  }
+
+  test("read _metadata.row_index via native scan across files and row groups") {
+    withTempDir { dir =>
+      for ((part, base) <- Seq("a" -> 0L, "b" -> 1000L)) {
+        val partitionDir = new File(dir, s"pcol=$part")
+        spark
+          .range(base, base + 300, 1, 1)
+          .selectExpr("id", "repeat(sha2(cast(id as string), 256), 4) as payload")
+          .write
+          .option("compression", "uncompressed")
+          .option("parquet.block.size", "4096")
+          .option("parquet.enable.dictionary", "false")
+          .parquet(partitionDir.toString)
+        val files = partitionDir.listFiles().filter(_.getName.endsWith(".parquet"))
+        assert(files.length == 1)
+        val reader = ParquetFileReader.open(
+          HadoopInputFile
+            .fromPath(new Path(files.head.toURI), spark.sessionState.newHadoopConf()))
+        try {
+          assert(reader.getRowGroups.size() > 1)
+        } finally {
+          reader.close()
+        }
+      }
+
+      val scanClass = Seq(classOf[CometNativeScanExec])
+      val expected = for {
+        (part, base) <- Seq("a" -> 0L, "b" -> 1000L)
+        index <- Seq(137L, 271L)
+      } yield Row(base + index, index, part)
+      for (pushdown <- Seq(false, true)) {
+        withSQLConf(
+          CometConf.COMET_PARQUET_ROW_FILTER_PUSHDOWN_ENABLED.key -> pushdown.toString) {
+          val df = spark.read.parquet(dir.toString)
+          val filtered = df.where($"id".isin(137L, 271L, 1137L, 1271L))
+          val indexed = filtered.select($"id", $"_metadata.row_index", $"pcol")
+          checkSparkAnswerAndOperator(indexed, scanClass)
+          checkAnswer(indexed, expected)
+          checkSparkAnswerAndOperator(
+            filtered.select($"id", $"_metadata.row_index", $"pcol", $"_metadata.file_name"),
+            scanClass)
+
+          val indexOnly = df.select($"_metadata.row_index")
+          checkSparkAnswerAndOperator(indexOnly, scanClass)
+
+          val indexPredicate = df.where($"_metadata.row_index" === 271L).select($"id")
+          checkSparkAnswerAndOperator(indexPredicate, scanClass)
+          checkAnswer(indexPredicate, Seq(Row(271L), Row(1271L)))
+        }
+      }
     }
   }
 

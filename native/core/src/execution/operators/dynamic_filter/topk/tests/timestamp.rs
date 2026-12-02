@@ -77,6 +77,7 @@ fn timestamp_input(
         required_schema,
         Some(data_schema),
         None,
+        vec![],
         ObjectStoreUrl::local_filesystem(),
         ObjectStoreBackend::Local,
         vec![vec![PartitionedFile::from_path(

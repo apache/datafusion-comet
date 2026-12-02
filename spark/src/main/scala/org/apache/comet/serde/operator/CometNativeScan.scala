@@ -25,11 +25,11 @@ import scala.jdk.CollectionConverters._
 import org.apache.hadoop.conf.Configuration
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.analysis.Resolver
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, Literal}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, FileSourceGeneratedMetadataAttribute, Literal}
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns.getExistenceDefaultValues
 import org.apache.spark.sql.comet.{CometNativeExec, CometNativeScanExec, CometScanExec, CometScanUtils}
 import org.apache.spark.sql.execution.FileSourceScanExec
-import org.apache.spark.sql.execution.datasources.parquet.ParquetUtils
+import org.apache.spark.sql.execution.datasources.parquet.{ParquetFileFormat, ParquetUtils}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{StructField, StructType}
 
@@ -121,6 +121,14 @@ object CometNativeScan extends CometOperatorSerde[CometScanExec] with CometTypeS
         Some(field)
       }
     })
+  }
+
+  private[comet] def rowIndexAttribute(output: Seq[Attribute]): Option[AttributeReference] = {
+    output.collectFirst {
+      case FileSourceGeneratedMetadataAttribute(attr, internalName)
+          if internalName == ParquetFileFormat.ROW_INDEX_TEMPORARY_COLUMN_NAME =>
+        attr
+    }
   }
 
   /** Determine whether the scan is supported and tag the Spark plan with any fallback reasons */
@@ -354,7 +362,10 @@ object CometNativeScan extends CometOperatorSerde[CometScanExec] with CometTypeS
       commonBuilder.addAllDataFilters(filterProtos.asJava)
     }
 
-    serializeExistenceDefaultValues(requiredSchema, output) match {
+    val rowIndex = rowIndexAttribute(output)
+    val requiredFileSchema =
+      StructType(requiredSchema.filterNot(field => rowIndex.exists(_.name == field.name)))
+    serializeExistenceDefaultValues(requiredFileSchema, output) match {
       case Some((defaultValues, indexes)) =>
         commonBuilder.addAllDefaultValues(defaultValues.asJava)
         commonBuilder.addAllDefaultValuesIndexes(indexes.asJava)
@@ -375,20 +386,29 @@ object CometNativeScan extends CometOperatorSerde[CometScanExec] with CometTypeS
       dataSchema.fields.map(_.name).toSet ++ partitionSchema.fields.map(_.name).toSet)
     val partitionSchemaFields = partitionSchema.fields.toSeq ++ constantMetadataFields
     val partitionSchemaProto = schema2Proto(partitionSchemaFields)
-    val requiredSchemaProto = schema2Proto(requiredSchema)
+    val requiredSchemaProto = schema2Proto(requiredFileSchema)
 
-    // Serialize the same pruned schema `isSupported` validated; see `nativeDataSchema`.
-    val prunedDataSchema = nativeDataSchema(dataSchema, requiredSchema, conf.resolver)
+    val prunedDataSchema = nativeDataSchema(dataSchema, requiredFileSchema, conf.resolver)
     val dataSchemaProto = schema2Proto(prunedDataSchema)
 
-    val dataSchemaIndexes = requiredSchema.map(field => {
-      prunedDataSchema.fieldIndex(field.name)
-    })
-    val partitionSchemaIndexes = prunedDataSchema.fields.length until
-      (prunedDataSchema.length + partitionSchemaFields.length)
+    val dataSchemaIndexes =
+      requiredFileSchema.map(field => prunedDataSchema.fieldIndex(field.name))
+    val virtualIndex = prunedDataSchema.length + partitionSchemaFields.length
+    val partitionSchemaIndexes = prunedDataSchema.length until virtualIndex
+    val rowIndexProjection = rowIndex.map { attr =>
+      var name = attr.name
+      val reservedNames = dataSchema.fieldNames.toSeq ++ partitionSchemaFields.map(_.name)
+      while (reservedNames.exists(conf.resolver(_, name))) {
+        name = name + "_"
+      }
+      commonBuilder.setRowIndexColumn(name)
+      virtualIndex
+    }
 
-    val projectionVector = (dataSchemaIndexes ++ partitionSchemaIndexes).map(idx =>
-      idx.toLong.asInstanceOf[java.lang.Long])
+    // DataFusion puts virtual columns last, but Spark puts generated metadata before partitions.
+    val projectionVector =
+      (dataSchemaIndexes ++ rowIndexProjection ++ partitionSchemaIndexes)
+        .map(idx => java.lang.Long.valueOf(idx.toLong))
 
     commonBuilder.addAllProjectionVector(projectionVector.asJava)
 
@@ -400,7 +420,7 @@ object CometNativeScan extends CometOperatorSerde[CometScanExec] with CometTypeS
     commonBuilder.addAllRequiredSchema(requiredSchemaProto.asJava)
     commonBuilder.addAllPartitionSchema(partitionSchemaProto.asJava)
 
-    populateScanConfFlags(commonBuilder, requiredSchema, objectStoreOptions, hadoopConf, conf)
+    populateScanConfFlags(commonBuilder, requiredFileSchema, objectStoreOptions, hadoopConf, conf)
 
     Some(commonBuilder)
   }
