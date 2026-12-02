@@ -522,3 +522,7 @@ harness = false
 [[bench]]
 name = "lazy_logical"
 harness = false
+
+[[bench]]
+name = "decimal_groups"
+harness = false
