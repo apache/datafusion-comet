@@ -66,7 +66,7 @@ pub fn spark_modulo(args: &[ColumnarValue], fail_on_error: bool) -> Result<Colum
         && left_data_type == right_data_type
         && matches!(right_data_type, DataType::Float32 | DataType::Float64)
     {
-        return checked_float_modulo(lhs, rhs, &right_data_type);
+        return checked_float_modulo(args, &right_data_type);
     }
 
     match apply(lhs, rhs, rem) {
@@ -83,12 +83,8 @@ pub fn spark_modulo(args: &[ColumnarValue], fail_on_error: bool) -> Result<Colum
 /// `DivideByZero` when the divisor is zero. `-0.0` triggers the error too, since
 /// `mod_checked` compares the divisor against zero with IEEE 754 equality — matching
 /// Spark, which also treats `-0.0` as a zero divisor.
-fn checked_float_modulo(
-    lhs: &ColumnarValue,
-    rhs: &ColumnarValue,
-    data_type: &DataType,
-) -> Result<ColumnarValue> {
-    let arrays = ColumnarValue::values_to_arrays(&[lhs.clone(), rhs.clone()])?;
+fn checked_float_modulo(args: &[ColumnarValue], data_type: &DataType) -> Result<ColumnarValue> {
+    let arrays = ColumnarValue::values_to_arrays(args)?;
     let (left, right) = (&arrays[0], &arrays[1]);
 
     let result: ArrayRef = match data_type {
@@ -98,7 +94,7 @@ fn checked_float_modulo(
     };
 
     if matches!(
-        (lhs, rhs),
+        (&args[0], &args[1]),
         (ColumnarValue::Scalar(_), ColumnarValue::Scalar(_))
     ) {
         // Preserve `apply`'s behavior of returning a scalar when both operands are scalars.
