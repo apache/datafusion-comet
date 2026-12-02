@@ -378,14 +378,6 @@ fn parquet_convert_array_impl(
             let len = array.len();
             spark_cast(ColumnarValue::Array(array), to_type, &cast_options)?.into_array(len)
         }
-        // An all-null binary dictionary can have no entries. normalized_keys() requires
-        // at least one entry, and this leaf is present even though all its values are null.
-        (Dictionary(_, value_type), Utf8)
-            if matches!(value_type.as_ref(), Binary | LargeBinary)
-                && array.as_any_dictionary().values().is_empty() =>
-        {
-            return Ok((new_null_array(to_type, array.len()), true));
-        }
         // The same schema can dictionary-encode such a value. Decode each dictionary value once
         // through the arm above, then expand the keys, as Arrow's cast would. Expanding flattens
         // the batch into one string array with 32-bit offsets, so a batch whose rows reference
@@ -393,6 +385,11 @@ fn parquet_convert_array_impl(
         // keeps the dictionary, succeeds (#7254).
         (Dictionary(_, value_type), Utf8) if matches!(value_type.as_ref(), Binary | LargeBinary) => {
             let dictionary = array.as_any_dictionary();
+            // normalized_keys() requires an entry. An empty dictionary still represents
+            // a present field with all null values.
+            if dictionary.values().is_empty() {
+                return Ok((new_null_array(to_type, array.len()), true));
+            }
             let keys = dictionary.normalized_keys();
             let key_nulls = dictionary.keys().nulls();
             let (values, _) = parquet_convert_array_impl(
