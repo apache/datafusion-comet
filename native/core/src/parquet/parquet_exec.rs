@@ -792,9 +792,9 @@ mod tests {
         Arc::new(SessionContext::new_with_config(config))
     }
 
-    /// A scan of `file` with `binaryAsString` on, reading `s` as a string.
+    /// A scan of `files` with `binaryAsString` on, reading `s` as a string.
     fn binary_as_string_scan(
-        file: &PartitionedFile,
+        files: Vec<PartitionedFile>,
         filters: Vec<Arc<dyn PhysicalExpr>>,
         session_ctx: &Arc<SessionContext>,
     ) -> Arc<DataSourceExec> {
@@ -805,7 +805,7 @@ mod tests {
             None,
             ObjectStoreUrl::local_filesystem(),
             ObjectStoreBackend::Local,
-            vec![vec![file.clone()]],
+            vec![files],
             Some(vec![0, 1]),
             Some(filters),
             None,
@@ -856,7 +856,7 @@ mod tests {
     ) -> DecodedCounts {
         let session_ctx = binary_as_string_session(row_filter);
         decoded_counts(
-            &binary_as_string_scan(file, filters, &session_ctx),
+            &binary_as_string_scan(vec![file.clone()], filters, &session_ctx),
             &session_ctx,
         )
         .await
@@ -894,6 +894,8 @@ mod tests {
     /// it builds the same plan as with the setting off, with the projection as indices.
     #[test]
     fn binary_as_string_leaves_scan_without_string_columns_unchanged() {
+        use datafusion_datasource::file_scan_config::FileScanConfig;
+
         let file = write_binary_as_string_fixture(DataType::Binary, [Some(b"one"), None, None]);
         let required_schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
         let session_ctx = binary_as_string_session(false);
@@ -928,6 +930,12 @@ mod tests {
                 "",
             )
             .unwrap();
+            let config = scan.data_source().downcast_ref::<FileScanConfig>().unwrap();
+            let schema = config.file_source.table_schema().table_schema();
+            assert_eq!(
+                schema.field_with_name("s").unwrap().data_type(),
+                &DataType::Utf8
+            );
             let plan = displayable(scan.as_ref()).indent(true).to_string();
             plan
         };
@@ -1053,7 +1061,7 @@ mod tests {
             [Some(b"a\x80".as_slice()), Some(b"a"), None],
         );
         let session_ctx = binary_as_string_session(true);
-        let scan = binary_as_string_scan(&file, vec![], &session_ctx);
+        let scan = binary_as_string_scan(vec![file], vec![], &session_ctx);
         let config = session_ctx.copied_config();
         let pushed = scan
             .data_source()
@@ -1102,31 +1110,36 @@ mod tests {
         assert_binary_as_string_filters(&file, cases).await;
     }
 
-    /// For a file that annotates the column as a string, the scan outputs the column as arrow-rs
-    /// decoded it, without the cast to Binary and back.
     #[tokio::test]
-    async fn binary_as_string_reads_annotated_strings_without_casts() {
-        let physical = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]));
-        let logical = binary_as_string_read_schema(&physical);
-        let options = SparkParquetOptions::new(EvalMode::Legacy, "UTC");
-        let projection = binary_as_string_projection(&logical, &physical, None, &options);
-        let decode = Arc::clone(&projection.as_ref()[0].expr);
-        assert!(decode.downcast_ref::<Cast>().is_some());
+    async fn binary_as_string_prunes_mixed_files() {
+        let annotated =
+            write_binary_as_string_fixture(DataType::Utf8, [Some(b"a"), Some(b"z"), None]);
+        let binary =
+            write_binary_as_string_fixture(DataType::Binary, [Some(b"b"), Some(b"b\x80"), None]);
 
-        let adapt = |physical: &SchemaRef| {
-            SparkPhysicalExprAdapterFactory::new(options.clone(), None)
-                .create(Arc::clone(&logical), Arc::clone(physical))
-                .unwrap()
-                .rewrite(Arc::clone(&decode))
-                .unwrap()
-        };
-        assert!(adapt(&physical).downcast_ref::<Column>().is_some());
-        // An unannotated file still decodes.
-        assert!(adapt(&logical).downcast_ref::<Cast>().is_some());
+        // Only the annotated file can prune on this range. The raw bytes b\x80 sort below bé,
+        // but their decoded string sorts above it.
+        for (row_filter, expected) in [
+            (
+                false,
+                groups(&[Some("a"), Some("b"), Some("b\u{fffd}"), None]),
+            ),
+            (true, groups(&[Some("a"), Some("b")])),
+        ] {
+            let session = binary_as_string_session(row_filter);
+            for files in [
+                vec![annotated.clone(), binary.clone()],
+                vec![binary.clone(), annotated.clone()],
+            ] {
+                let scan =
+                    binary_as_string_scan(files, vec![compare_s(Operator::Lt, "bé")], &session);
+                assert_eq!(decoded_counts(&scan, &session).await, expected);
+            }
+        }
     }
 
     #[test]
-    fn binary_as_string_reads_schema_hints_and_json_without_casts() {
+    fn binary_as_string_keeps_decode_only_for_binary_file_columns() {
         use arrow::array::StringArray;
         use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
         use parquet::arrow::arrow_writer::ArrowWriterOptions;
@@ -1150,9 +1163,11 @@ mod tests {
             ],
         )
         .unwrap();
-        for (annotation, embedded_schema, converted_type) in [
-            ("", true, ConvertedType::NONE),
-            ("(JSON)", false, ConvertedType::JSON),
+        for (annotation, embedded_schema, converted_type, file_type) in [
+            ("(UTF8)", false, ConvertedType::UTF8, DataType::Utf8),
+            ("(JSON)", false, ConvertedType::JSON, DataType::Utf8),
+            ("", true, ConvertedType::NONE, DataType::Utf8),
+            ("", false, ConvertedType::NONE, DataType::Binary),
         ] {
             let parquet_schema = SchemaDescriptor::new(Arc::new(
                 parse_message_type(&format!(
@@ -1188,14 +1203,18 @@ mod tests {
                         .any(|entry| entry.key == ARROW_SCHEMA_META_KEY)
                 });
             assert_eq!(has_schema_hint, embedded_schema);
-            assert_eq!(reader.schema().field(1).data_type(), &DataType::Utf8);
+            assert_eq!(reader.schema().field(1).data_type(), &file_type);
 
             let adapted = adapter_factory
                 .create(Arc::clone(&read_schema), Arc::clone(reader.schema()))
                 .unwrap()
                 .rewrite(Arc::clone(decode))
                 .unwrap();
-            assert_eq!(adapted.downcast_ref::<Column>(), Some(&Column::new("s", 1)));
+            if file_type == DataType::Binary {
+                assert!(adapted.downcast_ref::<Cast>().is_some());
+            } else {
+                assert_eq!(adapted.downcast_ref::<Column>(), Some(&Column::new("s", 1)));
+            }
         }
     }
 
@@ -1212,7 +1231,7 @@ mod tests {
             // on FixedSizeBinary prevents `s = 'missing'` from pruning every row group, which
             // would skip the data read that raises the conversion error.
             for filters in [vec![], vec![compare_s(Operator::Eq, "missing")]] {
-                let scan = binary_as_string_scan(&fixed, filters, &session);
+                let scan = binary_as_string_scan(vec![fixed.clone()], filters, &session);
                 let error = scan
                     .execute(0, session.task_ctx())
                     .unwrap()
