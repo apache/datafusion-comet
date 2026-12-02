@@ -21,8 +21,7 @@ under the License.
 
 Cast operations in Comet fall into three levels of support:
 
-- **C (Compatible)**: Comet supports this cast without an opt-in. See the per-cast notes below for known differences
-  from Spark.
+- **C (Compatible)**: The results match Apache Spark
 - **I (Incompatible)**: Comet's Rust cast may produce different results from Apache Spark for some inputs. By
   default, Comet instead runs Spark's own code-generated cast inside the Comet pipeline, so the results match Spark.
   Setting `spark.comet.expression.Cast.allowIncompatible=true` selects the Rust cast, but this is not recommended
@@ -127,7 +126,8 @@ Supported input formats match Spark exactly:
 Comet's native implementation of `CAST(date AS TIMESTAMP)` interprets each date as midnight in the
 session timezone and converts it to a UTC epoch value. At an ambiguous midnight, Comet picks the
 earlier occurrence, as Spark's `LocalDate.atStartOfDay(zoneId)` does. When a spring-forward gap
-starts before midnight and ends after it, Comet can return a later instant than Spark. The
+starts before midnight and ends after it, Comet can return a later instant than Spark
+([#7821](https://github.com/apache/datafusion-comet/issues/7821)). The
 UTC offset can differ from Spark's when the timezone databases disagree, including for dates beyond
 chrono-tz's last DST transition (see "Date and Time Functions" on the
 [datetime page](datetime.md)). Outside chrono's date range, the cast can fail in Rust even when

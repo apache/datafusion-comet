@@ -223,7 +223,8 @@ session, including `date_trunc`, `date_format`, `from_unixtime`, `from_utc_times
 Rust code cannot handle through the JVM codegen dispatcher, as they do for a session timezone that
 `CometTimeZone.nativeId` cannot express. For `make_timestamp`, and for `to_timestamp` with a
 format, that is every case. The dispatcher runs Spark's generated code with the expression's
-`timeZoneId`. Its Arrow output follows the timestamp-labelling rules above.
+`timeZoneId`, so the results match Spark. Its Arrow output follows the timestamp-labelling rules
+above.
 
 ## Guidelines
 
