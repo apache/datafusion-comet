@@ -21,7 +21,7 @@ package org.apache.comet.serde
 
 import java.util.Locale
 
-import org.apache.spark.sql.catalyst.expressions.{Add, AddMonths, Attribute, BinaryComparison, CaseWhen, Cast, Coalesce, ConvertTimezone, CreateArray, CreateNamedStruct, DateAdd, DateDiff, DateFormatClass, DateFromUnixDate, DateSub, DayOfMonth, DayOfWeek, DayOfYear, Days, DivideDTInterval, EqualNullSafe, Expression, FromUTCTimestamp, GetDateField, GetTimestamp, Greatest, HashExpression, Hour, Hours, If, In, InSet, LastDay, LeafExpression, Least, Literal, MakeDate, MakeDTInterval, MakeInterval, MakeTimestamp, MakeYMInterval, MicrosToTimestamp, MillisToTimestamp, Minute, Month, MonthsBetween, Multiply, MultiplyDTInterval, MultiplyYMInterval, NextDay, PreciseTimestampConversion, Quarter, Second, SecondsToTimestamp, SortOrder, Subtract, TimestampAdd, TimestampDiff, ToUnixTimestamp, ToUTCTimestamp, TruncDate, TruncTimestamp, UnixDate, UnixMicros, UnixMillis, UnixSeconds, UnixTimestamp, WeekDay, WeekOfYear, Year}
+import org.apache.spark.sql.catalyst.expressions.{Add, AddMonths, Attribute, BinaryComparison, CaseWhen, Cast, Coalesce, ConvertTimezone, CreateArray, CreateNamedStruct, DateAdd, DateDiff, DateFormatClass, DateFromUnixDate, DateSub, DayOfMonth, DayOfWeek, DayOfYear, Days, DivideDTInterval, EqualNullSafe, Expression, ExtractANSIIntervalDays, ExtractANSIIntervalHours, ExtractANSIIntervalMinutes, ExtractANSIIntervalMonths, ExtractANSIIntervalSeconds, ExtractANSIIntervalYears, ExtractIntervalDays, ExtractIntervalHours, ExtractIntervalMinutes, ExtractIntervalMonths, ExtractIntervalSeconds, ExtractIntervalYears, FromUTCTimestamp, GetDateField, GetTimestamp, Greatest, HashExpression, Hour, Hours, If, In, InSet, LastDay, LeafExpression, Least, Literal, MakeDate, MakeDTInterval, MakeInterval, MakeTimestamp, MakeYMInterval, MicrosToTimestamp, MillisToTimestamp, Minute, Month, MonthsBetween, Multiply, MultiplyDTInterval, MultiplyYMInterval, NextDay, PreciseTimestampConversion, Quarter, Second, SecondsToTimestamp, SortOrder, Subtract, TimestampAdd, TimestampDiff, ToUnixTimestamp, ToUTCTimestamp, TruncDate, TruncTimestamp, UnixDate, UnixMicros, UnixMillis, UnixSeconds, UnixTimestamp, WeekDay, WeekOfYear, Year}
 import org.apache.spark.sql.comet.util.Utils.equalsIgnoreCompatibleNullability
 import org.apache.spark.sql.types.{CalendarIntervalType, DataType, DateType, DoubleType, FloatType, IntegerType, LongType, StringType, TimestampNTZType, TimestampType}
 import org.apache.spark.unsafe.types.UTF8String
@@ -995,6 +995,30 @@ object CometMakeYMInterval extends CometCodegenDispatch[MakeYMInterval]
 object CometMultiplyYMInterval extends CometCodegenDispatch[MultiplyYMInterval]
 
 object CometMakeDTInterval extends CometCodegenDispatch[MakeDTInterval]
+
+object CometExtractANSIIntervalDays extends CometCodegenDispatch[ExtractANSIIntervalDays]
+
+object CometExtractANSIIntervalHours extends CometCodegenDispatch[ExtractANSIIntervalHours]
+
+object CometExtractANSIIntervalMinutes extends CometCodegenDispatch[ExtractANSIIntervalMinutes]
+
+object CometExtractANSIIntervalMonths extends CometCodegenDispatch[ExtractANSIIntervalMonths]
+
+object CometExtractANSIIntervalSeconds extends CometCodegenDispatch[ExtractANSIIntervalSeconds]
+
+object CometExtractANSIIntervalYears extends CometCodegenDispatch[ExtractANSIIntervalYears]
+
+object CometExtractIntervalDays extends CometCodegenDispatch[ExtractIntervalDays]
+
+object CometExtractIntervalHours extends CometCodegenDispatch[ExtractIntervalHours]
+
+object CometExtractIntervalMinutes extends CometCodegenDispatch[ExtractIntervalMinutes]
+
+object CometExtractIntervalMonths extends CometCodegenDispatch[ExtractIntervalMonths]
+
+object CometExtractIntervalSeconds extends CometCodegenDispatch[ExtractIntervalSeconds]
+
+object CometExtractIntervalYears extends CometCodegenDispatch[ExtractIntervalYears]
 
 object CometDivideDTInterval extends CometCodegenDispatch[DivideDTInterval]
 
