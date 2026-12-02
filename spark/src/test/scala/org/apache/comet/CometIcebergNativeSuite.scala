@@ -8159,17 +8159,19 @@ class CometIcebergNativeSuite
             s"SELECT id FROM $table WHERE " +
               "try_variant_get(data, '$.num', 'int') > 20 ORDER BY id")
 
+          // Checked against fixed answers rather than a Spark read, which hits the Iceberg 1.10
+          // bug above.
           withSQLConf("spark.sql.iceberg.aggregate-push-down.enabled" -> "false") {
             val emptyProjection = spark.sql(s"SELECT COUNT(*) FROM $table")
-            assert(
-              collectIcebergNativeScans(emptyProjection.queryExecution.executedPlan).isEmpty,
-              "An empty projection must not read every field from a VARIANT-bearing table")
+            checkCometAnswer(emptyProjection, Seq(Row(4L)))
+            assertSingleNativeScan(emptyProjection.queryExecution.executedPlan)
           }
 
-          val metadataOnly = spark.sql(s"SELECT _file FROM $table")
-          assert(
-            collectIcebergNativeScans(metadataOnly.queryExecution.executedPlan).isEmpty,
-            "A metadata-only projection must not read a VARIANT-bearing data schema")
+          val files =
+            spark.sql(s"SELECT file_path FROM $table.files").collect().map(_.getString(0))
+          val metadataOnly = spark.sql(s"SELECT DISTINCT _file FROM $table")
+          checkCometAnswer(metadataOnly, files.map(Row(_)).toSeq)
+          assertSingleNativeScan(metadataOnly.queryExecution.executedPlan)
         } finally {
           spark.sql(s"DROP TABLE IF EXISTS $table PURGE")
         }
@@ -8324,7 +8326,8 @@ class CometIcebergNativeSuite
         CometConf.COMET_ENABLED.key -> "true",
         CometConf.COMET_EXEC_ENABLED.key -> "true",
         CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "true",
-        // Iceberg's writer shreds. Comet's native writer would write the variants unshredded.
+        // The test needs Iceberg's shredding writer. Comet's native writer declines VARIANT
+        // today, and this keeps the test valid if it learns to write it.
         CometConf.COMET_ICEBERG_NATIVE_WRITE_ENABLED.key -> "false") {
         val table = "test_cat.db.shredded_variant"
         try {

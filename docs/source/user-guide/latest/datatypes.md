@@ -112,9 +112,9 @@ Direct projection requires explicit configuration on every supported Spark versi
 `spark.sql.variant.pushVariantIntoScan=false` (defaults to true in Spark 4.1+), with the default
 Parquet timestamp inference settings. Support for Spark's whole-value pushdown rewrite is tracked
 by [#5519](https://github.com/apache/datafusion-comet/issues/5519). Nested Variant columns, pushed-down
-Variant field extraction, expressions, writes, shuffle and spill, Python operators, encrypted
-files, and Iceberg scans that read a Variant column fall back to Spark. Iceberg scans of tables
-whose Variant columns the query does not read run natively. Spark also handles columnar-to-row
+Variant field extraction, expressions, writes, shuffle and spill, Python operators, and encrypted
+files fall back to Spark. Native Iceberg scans read Variant columns at any depth, shredded or not,
+except in tables with equality deletes keyed on a Variant column. Spark also handles columnar-to-row
 conversion of the native scan output and strict reads with `allowReadingShredded=false`. Broader
 support is tracked by [#4295](https://github.com/apache/datafusion-comet/issues/4295) and
 [#3983](https://github.com/apache/datafusion-comet/issues/3983).
