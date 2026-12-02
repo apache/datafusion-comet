@@ -151,6 +151,8 @@ A minor release may:
 - Deprecate configuration keys and public API members, ahead of removal in a later major release.
 - Add or remove support for an Apache Spark version. See
   [Apache Spark Version Support](#apache-spark-version-support).
+- Add support for a Java version, or raise the minimum Java version. See
+  [Java Version Support](#java-version-support).
 
 ### Patch Releases
 
@@ -397,6 +399,33 @@ Each Comet release supports the **latest patch version** of every Apache Spark m
 that Comet targets at the time of release. When the upstream Spark project publishes a new patch
 within a supported minor (for example, `3.5.8` → `3.5.9`), the next Comet release will pick it
 up. Older Spark patches within the same minor are not separately supported.
+
+## Java Version Support
+
+The Java versions that Comet supports for each Spark version are listed under
+[Supported Spark Versions](../user-guide/latest/installation.md#supported-spark-versions) in the
+installation guide.
+
+Java versions are treated the same way as Spark versions. **Adding support for a new Java version
+is a minor release, and so is raising the minimum Java version.** Neither is by itself grounds for
+a major version bump.
+
+Removing support for a Java version takes two steps:
+
+1. **Deprecation.** An earlier Comet release announces that the Java version is deprecated, in its
+   release notes and in the installation guide.
+2. **Removal.** A later Comet minor release removes it. The
+   [Upgrade Guide](../user-guide/latest/migration-guide.md) entry for that release states the new
+   minimum Java version.
+
+For example, Comet 1.0.0 deprecated JDK 11, and Comet 1.1.0 removed it and requires JDK 17 or
+later.
+
+The minimum Java version follows what Comet and its dependencies require, not the oldest Java
+version that a supported Spark version can run on. Spark 4.x and Apache Arrow Java 20 both require
+JDK 17, so Comet requires JDK 17 for every Spark version it supports, including Spark 3.5, which
+itself still runs on Java 8 and 11. Users who cannot move to the minimum Java version should stay
+on an earlier Comet release until they can.
 
 ## Release Cadence
 
