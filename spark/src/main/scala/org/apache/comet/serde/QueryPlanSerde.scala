@@ -1351,7 +1351,12 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
   private final class SharedSubexpressions(
       expressions: Seq[Expression],
       alwaysShared: Boolean,
-      val certain: Boolean) {
+      sharingCertain: Boolean) {
+    private val interpreted = SQLConf.get
+      .getConfString(SQLConf.CODEGEN_FACTORY_MODE.key)
+      .equalsIgnoreCase(CodegenObjectFactoryMode.NO_CODEGEN.toString)
+    val certain: Boolean = sharingCertain && !interpreted
+
     // Find shared nodes in Spark's original trees, then compare them after decimal promotion.
     lazy val common: Seq[Expression] =
       if (alwaysShared || SQLConf.get.subexpressionEliminationEnabled) {
@@ -1362,7 +1367,8 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
 
     // The shared subexpressions that can raise. Promotion wraps decimal arithmetic in
     // CheckOverflow, which `cannotRaise` does not list, so that arithmetic is always kept.
-    lazy val raising: Seq[Expression] = common.filterNot(cannotRaise)
+    lazy val raising: Seq[Expression] =
+      if (interpreted) Nil else common.filterNot(cannotRaise)
   }
 
   /**
@@ -1429,23 +1435,20 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
    * with the expressions Spark evaluates together, or no argument is skipped. `alwaysShared` is
    * for an aggregation, whose shared subexpressions Spark's generated code evaluates for every
    * row whatever `spark.sql.subexpressionElimination.enabled` says. An aggregation that Spark
-   * runs without generated code shares none when it is off, and stays eager in Comet. `certain`
-   * says whether Spark shares among `expressions` however it runs the operator. It does for a
-   * project, a shuffle's keys and a TakeOrderedAndProject's list. A filter's condition, which
-   * whole-stage code evaluates without elimination through Spark 4.1, a sort's keys, a top-k
-   * ordering and a join are uncertain, as is an aggregation, whose expressions hold both its
-   * functions' inputs and its results. Nothing is certain in the NO_CODEGEN factory mode, whose
-   * interpreted projections evaluate a shared subexpression only when an expression asks for it.
+   * runs under NO_CODEGEN evaluates shared subexpressions only on first use. `certain` says
+   * whether Spark shares among `expressions` however it runs the operator. It does for a project,
+   * a shuffle's keys and a TakeOrderedAndProject's list. A filter's condition, which whole-stage
+   * code evaluates without elimination through Spark 4.1, a sort's keys, a top-k ordering and a
+   * join are uncertain, as is an aggregation, whose expressions hold both its functions' inputs
+   * and its results. Nothing is certain in the NO_CODEGEN factory mode, whose interpreted
+   * projections evaluate a shared subexpression only when an expression asks for it.
    */
   def withSharedSubexpressions[T](
       expressions: Seq[Expression],
       alwaysShared: Boolean = false,
       certain: Boolean)(f: => T): T = {
-    val interpreted = SQLConf.get
-      .getConfString(SQLConf.CODEGEN_FACTORY_MODE.key)
-      .equalsIgnoreCase(CodegenObjectFactoryMode.NO_CODEGEN.toString)
     sharedSubexpressions.withValue(
-      Some(new SharedSubexpressions(expressions, alwaysShared, certain && !interpreted)))(f)
+      Some(new SharedSubexpressions(expressions, alwaysShared, certain)))(f)
   }
 
   /**
