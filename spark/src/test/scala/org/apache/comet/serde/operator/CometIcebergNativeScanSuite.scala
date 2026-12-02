@@ -25,16 +25,13 @@ import java.net.URI
 import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicInteger
 
-import scala.jdk.CollectionConverters._
-
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileStatus, Path, RawLocalFileSystem}
-import org.apache.iceberg.{DeleteFile, FileContent, Schema}
+import org.apache.iceberg.{DeleteFile, FileContent}
 import org.apache.iceberg.expressions.{Expression, Expressions}
-import org.apache.iceberg.types.Types
 import org.apache.spark.sql.catalyst.expressions.AttributeReference
 import org.apache.spark.sql.types.{ArrayType, DoubleType, FloatType, IntegerType, MapType, StringType, StructType}
 
@@ -52,11 +49,7 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
       predicate <- Seq(Expressions.isNull("value"), Expressions.notNull("value"))) {
       withClue(s"$dataType: $predicate") {
         CometIcebergNativeScan
-          .icebergExprToProto(
-            predicate,
-            Seq(AttributeReference("value", dataType)()),
-            Set.empty,
-            Set.empty)
+          .icebergExprToProto(predicate, Seq(AttributeReference("value", dataType)()), Set.empty)
           .isEmpty shouldBe true
       }
     }
@@ -64,7 +57,6 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
       .icebergExprToProto(
         Expressions.notNull("value"),
         Seq(AttributeReference("value", IntegerType)()),
-        Set.empty,
         Set.empty)
       .nonEmpty shouldBe true
   }
@@ -73,7 +65,7 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
   private val intColumn = Seq(AttributeReference("value", IntegerType)())
 
   private def serialize(residual: Any) =
-    CometIcebergNativeScan.serializeResidual(residual, intColumn, Set.empty, Set.empty)
+    CometIcebergNativeScan.serializeResidual(residual, intColumn, Set.empty)
 
   private def causes(t: Throwable): Iterator[Throwable] =
     Iterator.iterate(t)(_.getCause).takeWhile(_ != null)
@@ -127,11 +119,7 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
     }
     // iceberg-rust cannot use these columns in the page index; the post-scan filter has them.
     CometIcebergNativeScan
-      .serializeResidual(
-        Expressions.equal("value", Integer.valueOf(1)),
-        intColumn,
-        Set("value"),
-        Set.empty)
+      .serializeResidual(Expressions.equal("value", Integer.valueOf(1)), intColumn, Set("value"))
       .isEmpty shouldBe true
     // The same predicate converts when nothing declines it, so the cases above are not vacuous.
     serialize(Expressions.equal("value", Integer.valueOf(1))).nonEmpty shouldBe true
@@ -142,7 +130,7 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
     for (dataType <- Seq(FloatType, DoubleType)) {
       val output = intColumn :+ AttributeReference("floating", dataType)()
       def convert(expr: Any) =
-        CometIcebergNativeScan.serializeResidual(expr, output, Set.empty, Set.empty)
+        CometIcebergNativeScan.serializeResidual(expr, output, Set.empty)
       def declined(predicate: Expression): Unit =
         withClue(s"$dataType: $predicate: ") {
           convert(predicate).isEmpty shouldBe true
@@ -201,7 +189,7 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
       predicate <- Seq(Expressions.isNaN("floating"), Expressions.notNaN("floating"))) {
       val output = intColumn :+ AttributeReference("floating", dataType)()
       def convert(expr: Any) =
-        CometIcebergNativeScan.serializeResidual(expr, output, Set.empty, Set.empty)
+        CometIcebergNativeScan.serializeResidual(expr, output, Set.empty)
       withClue(s"$dataType: $predicate: ") {
         convert(predicate).isEmpty shouldBe true
         convert(Expressions.not(predicate)).isEmpty shouldBe true
@@ -216,88 +204,12 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
       CometIcebergNativeScan.serializeResidual(
         Expressions.equal("floating", value),
         output,
-        Set.empty,
         Set.empty)
     convert(Float.box(0.1f)).nonEmpty shouldBe true
     convert(Double.box(0.5)).nonEmpty shouldBe true
     // 0.1 is not a float, and 1e-50 narrows to 0.0f.
     convert(Double.box(0.1)).isEmpty shouldBe true
     convert(Double.box(1e-50)).isEmpty shouldBe true
-  }
-
-  test("promoted columns push only null checks and equality outside NOT") {
-    // Required, so that NOT keeps equality for any reason other than the promotion.
-    val required = Seq(AttributeReference("value", IntegerType, nullable = false)())
-    def unpromoted(expr: Any) =
-      CometIcebergNativeScan.serializeResidual(expr, required, Set.empty, Set.empty)
-    def promoted(expr: Any) =
-      CometIcebergNativeScan.serializeResidual(expr, required, Set.empty, Set("value"))
-    val equal = Expressions.equal("value", Integer.valueOf(1))
-    for (predicate <- Seq(equal, Expressions.isNull("value"), Expressions.notNull("value"))) {
-      withClue(s"$predicate: ") {
-        promoted(predicate).nonEmpty shouldBe true
-        promoted(predicate) shouldBe unpromoted(predicate)
-      }
-    }
-    for (predicate <- Seq(
-        Expressions.not(equal),
-        Expressions.notEqual("value", Integer.valueOf(1)),
-        Expressions.lessThan("value", Integer.valueOf(1)),
-        Expressions.greaterThanOrEqual("value", Integer.valueOf(1)),
-        Expressions.in("value", Integer.valueOf(1), Integer.valueOf(2)))) {
-      withClue(s"$predicate: ") {
-        unpromoted(predicate).nonEmpty shouldBe true
-        promoted(predicate).isEmpty shouldBe true
-      }
-    }
-  }
-
-  /** Stands in for an Iceberg `Table`, of which promotedColumns reads only `schemas()`. */
-  class SchemaHistory(history: (Int, Schema)*) {
-    def schemas(): java.util.Map[Integer, Schema] =
-      history.map { case (id, schema) => Integer.valueOf(id) -> schema }.toMap.asJava
-  }
-
-  test("promoted columns are found by field id across the schema history") {
-    val original = new Schema(
-      Types.NestedField.optional(1, "id", Types.IntegerType.get()),
-      Types.NestedField.optional(2, "f", Types.FloatType.get()),
-      Types.NestedField.optional(3, "s", Types.StringType.get()),
-      Types.NestedField.optional(4, "dropped", Types.IntegerType.get()))
-    val current = new Schema(
-      Types.NestedField.optional(1, "id", Types.LongType.get()),
-      Types.NestedField.optional(2, "f", Types.DoubleType.get()),
-      Types.NestedField.optional(3, "renamed", Types.StringType.get()),
-      Types.NestedField.optional(5, "added", Types.IntegerType.get()))
-    val table = new SchemaHistory(0 -> original, 1 -> current)
-    IcebergReflection.promotedColumns(table, current) shouldBe Set("id", "f")
-    IcebergReflection.promotedColumns(table, original) shouldBe Set("id", "f")
-    IcebergReflection.promotedColumns(new SchemaHistory(0 -> current), current) shouldBe empty
-  }
-
-  test("an incomplete schema history treats every promotable column as promoted") {
-    // Without schema 0, as after expiring snapshots with cleanExpiredMetadata, a long, double,
-    // decimal or timestamp column may still hold files written as a narrower type. A date can be
-    // promoted to a timestamp without a time zone (format v3), but not to timestamptz.
-    val schema = new Schema(
-      Types.NestedField.optional(1, "id", Types.LongType.get()),
-      Types.NestedField.optional(2, "f", Types.DoubleType.get()),
-      Types.NestedField.optional(3, "amount", Types.DecimalType.of(10, 2)),
-      Types.NestedField.optional(4, "i", Types.IntegerType.get()),
-      Types.NestedField.optional(5, "s", Types.StringType.get()),
-      Types.NestedField.optional(6, "ts", Types.TimestampType.withoutZone()),
-      Types.NestedField.optional(7, "tstz", Types.TimestampType.withZone()),
-      Types.NestedField.optional(8, "d", Types.DateType.get()))
-    IcebergReflection.promotedColumns(new SchemaHistory(1 -> schema), schema) shouldBe
-      Set("id", "f", "amount", "ts")
-    IcebergReflection.promotedColumns(
-      new SchemaHistory(0 -> schema, 2 -> schema),
-      schema) shouldBe
-      Set("id", "f", "amount", "ts")
-    IcebergReflection.promotedColumns(
-      new SchemaHistory(0 -> schema, 1 -> schema),
-      schema) shouldBe
-      empty
   }
 
   test("NOT declines equality on a nullable column, which may be a null-safe comparison") {
@@ -321,7 +233,7 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
     // A required column holds no NULLs.
     val required = Seq(AttributeReference("value", IntegerType, nullable = false)())
     CometIcebergNativeScan
-      .serializeResidual(Expressions.not(eq), required, Set.empty, Set.empty)
+      .serializeResidual(Expressions.not(eq), required, Set.empty)
       .nonEmpty shouldBe true
   }
 
@@ -354,7 +266,7 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
         Expressions.and(Expressions.notNull("other"), Expressions.not(eq)))) {
       withClue(s"$residual: ") {
         CometIcebergNativeScan
-          .serializeResidual(residual, twoColumns, Set.empty, Set.empty)
+          .serializeResidual(residual, twoColumns, Set.empty)
           .isEmpty shouldBe true
       }
     }

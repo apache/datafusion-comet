@@ -911,21 +911,15 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
    *   - An exception means reflection over Iceberg's expression API did something unexpected, so
    *     no such decision was reached. It propagates instead of folding into `None`, which would
    *     make the two indistinguishable; see [[serializeResidual]].
-   *
-   * @param promotedColumns
-   *   columns whose older data files may hold a narrower type; see
-   *   [[IcebergReflection.promotedColumns]]
    */
   def icebergExprToProto(
       icebergExpr: Any,
       output: Seq[Attribute],
-      pageIndexUnsupportedColumns: Set[String],
-      promotedColumns: Set[String]): Option[OperatorOuterClass.IcebergPredicate] =
+      pageIndexUnsupportedColumns: Set[String]): Option[OperatorOuterClass.IcebergPredicate] =
     icebergExprToProto(
       icebergExpr,
       output.map(attr => attr.name -> attr).toMap,
       pageIndexUnsupportedColumns,
-      promotedColumns,
       underNot = false,
       parentIsAnd = false)
 
@@ -939,7 +933,6 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
       icebergExpr: Any,
       attributes: Map[String, Attribute],
       pageIndexUnsupportedColumns: Set[String],
-      promotedColumns: Set[String],
       underNot: Boolean,
       parentIsAnd: Boolean): Option[OperatorOuterClass.IcebergPredicate] = {
     val exprClass = icebergExpr.getClass
@@ -954,7 +947,6 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
         child,
         childAttributes,
         pageIndexUnsupportedColumns,
-        promotedColumns,
         underNot,
         parentIsAnd)
 
@@ -979,12 +971,6 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
               case IS_NULL => Some(unaryPredicate(columnName, IcebergPredicateOperator.IsNull))
               case IS_NOT_NULL | NOT_NULL =>
                 Some(unaryPredicate(columnName, IcebergPredicateOperator.NotNull))
-              // Files written before the promotion still hold the older type, which iceberg-rust
-              // compares with a literal incorrectly (see IcebergReflection.promotedColumns),
-              // except for equality outside NOT: pruning keeps every row group and page for it,
-              // and a literal the older type cannot hold matches no row there anyway.
-              case op if promotedColumns.contains(columnName) && (op != EQ || underNot) =>
-                None
               // Iceberg converts Spark's null-safe `id <=> 1` to `id = 1`, which Spark evaluates
               // to false for a NULL id and the native reader to NULL. Both reject the row, but
               // for `NOT (id <=> 1)` Spark keeps it while the native reader still drops it. A
@@ -1096,10 +1082,9 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
   private[operator] def serializeResidual(
       residual: Any,
       output: Seq[Attribute],
-      pageIndexUnsupportedColumns: Set[String],
-      promotedColumns: Set[String]): Option[OperatorOuterClass.IcebergPredicate] =
+      pageIndexUnsupportedColumns: Set[String]): Option[OperatorOuterClass.IcebergPredicate] =
     try {
-      icebergExprToProto(residual, output, pageIndexUnsupportedColumns, promotedColumns)
+      icebergExprToProto(residual, output, pageIndexUnsupportedColumns)
     } catch {
       case e: Exception =>
         val msg = "Iceberg reflection failure: Failed to convert residual expression " +
@@ -1399,13 +1384,6 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
     // schema so a filter column projected out of the scan output is still recognized.
     val pageIndexUnsupportedColumns =
       IcebergReflection.pageIndexUnsupportedColumns(metadata.tableSchema)
-    // Columns whose type changed over the table's history; residual predicates comparing them
-    // with a literal are dropped, except equality outside NOT. The scan schema covers
-    // VERSION AS OF reads, where a name can still mean a column the table has since replaced
-    // with a new one.
-    val promotedColumns = Seq(metadata.tableSchema, metadata.scanSchema)
-      .flatMap(IcebergReflection.promotedColumns(metadata.table, _))
-      .toSet
 
     // iceberg-rust reads every leaf of a projected column that the task schema holds. Reading with
     // the pruned task schema skips the nested fields Spark's schema pruning removed, which the
@@ -1569,8 +1547,7 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
                   serializeResidual(
                     residualMethod.invoke(task),
                     output,
-                    pageIndexUnsupportedColumns,
-                    promotedColumns)
+                    pageIndexUnsupportedColumns)
 
                 residualExprOpt.foreach { residual =>
                   taskBuilder.setResidualIdx(pools.internResidual(residual))

@@ -361,8 +361,8 @@ class CometIcebergNativeSuite
     }
   }
 
-  // #7138: predicates that drop rows from a file storing a narrower type, unless the scan stops
-  // pushing that file's residual.
+  // #7138: predicates that reach the native scan and drop rows from a file storing a narrower
+  // type, unless the scan stops pushing that file's residual.
   private val narrowFilePredicates = Seq(
     "id > 0",
     "id < 3",
@@ -372,12 +372,16 @@ class CometIcebergNativeSuite
     "id < 3000000000",
     "id != 3000000000",
     "NOT (id = 2)",
-    "d > 0.1",
-    "d < 2.0",
     "d IN (1.5, 4.0)",
     "d != 1.5",
-    "id > 0 OR d < 2.0",
-    "id > 0 AND d >= 0")
+    "id > 0 OR d IN (1.5, 4.0)",
+    "id > 0 AND d != 1.5")
+
+  // DOUBLE range predicates (#7136, #7588) and `!=` inside an OR without an enclosing IS NOT NULL
+  // (#7137) stay above the scan, so they still return Spark's rows without hitting the native
+  // narrow-type check.
+  private val narrowFileUnpushedPredicates =
+    Seq("d > 0.1", "d < 2.0", "id > 0 OR d < 2.0", "id > 0 AND d >= 0", "id > 0 OR d != 1.5")
 
   // Equality is safe on a narrower file, so it stays pushed.
   private val equalityPredicates = Seq("id = 2", "d = 1.5")
@@ -445,13 +449,13 @@ class CometIcebergNativeSuite
         (1, 0.1), (2, 1.5), (3, 2.5), (NULL, NULL) AS v(id, d)
       """)
       // Before the promotion, the file stores the table's types.
-      checkNarrowFileScans(table, Seq("id > 1 AND d < 2.0"), splits = 0)
+      checkNarrowFileScans(table, Seq("id > 1 AND d != 2.0"), splits = 0)
 
       spark.sql(s"ALTER TABLE $table ALTER COLUMN id TYPE BIGINT")
       spark.sql(s"ALTER TABLE $table ALTER COLUMN d TYPE DOUBLE")
       spark.sql(s"INSERT INTO $table VALUES (4, 4.0), (5, 5.0)")
       checkNarrowFileScans(table, narrowFilePredicates, splits = 1)
-      checkNarrowFileScans(table, equalityPredicates, splits = 0)
+      checkNarrowFileScans(table, equalityPredicates ++ narrowFileUnpushedPredicates, splits = 0)
 
       // With the check off, the scan pushes the residual to every file.
       withSQLConf(CometConf.COMET_ICEBERG_NARROW_TYPE_CHECK_ENABLED.key -> "false") {
@@ -491,8 +495,9 @@ class CometIcebergNativeSuite
       // Every literal fits the file's types, so only the page index could drop these rows.
       checkNarrowFileScans(
         table,
-        Seq("id > 100", "id IN (50, 250, 450)", "d >= 100.0 AND d <= 300.0"),
+        Seq("id > 100", "id IN (50, 250, 450)", "d IN (50.0, 250.0, 450.0)"),
         splits = 1)
+      checkNarrowFileScans(table, Seq("d >= 100.0 AND d <= 300.0"), splits = 0)
     }
   }
 
@@ -532,7 +537,10 @@ class CometIcebergNativeSuite
         "s IN (2, 40000)",
         "t = 2 AND s > 1")
       checkNarrowFileScans(table, narrowFilePredicates ++ narrowIntPredicates, splits = 1)
-      checkNarrowFileScans(table, equalityPredicates ++ Seq("t = 200"), splits = 0)
+      checkNarrowFileScans(
+        table,
+        equalityPredicates ++ narrowFileUnpushedPredicates ++ Seq("t = 200"),
+        splits = 0)
     }
   }
 
@@ -571,7 +579,10 @@ class CometIcebergNativeSuite
         table,
         narrowFilePredicates ++ Seq("t < 200", "t IN (1, 200)"),
         splits = 1)
-      checkNarrowFileScans(table, equalityPredicates ++ Seq("t = 2"), splits = 0)
+      checkNarrowFileScans(
+        table,
+        equalityPredicates ++ narrowFileUnpushedPredicates ++ Seq("t = 2"),
+        splits = 0)
     }
   }
 
@@ -5232,9 +5243,10 @@ class CometIcebergNativeSuite
             "NOT (id = 1)",
             "id != 1")
           checkResidualPredicates(table, predicates)
-          // `id != 1` reaches Iceberg as a not-equal, and `b = false` as `b IS NOT NULL AND NOT b`,
-          // whose null check covers the negated equality, so both are still pushed. A negated
-          // `<=>` has no such check and stays out.
+          // Spark pushes `id != 1` as `id IS NOT NULL AND NOT (id = 1)` and `b = false` as
+          // `b IS NOT NULL AND NOT (b = true)`. The inferred null check covers the negated
+          // equality in both, so they stay pushed. A negated `<=>` (or `!=` under OR without a
+          // null check) has no such check and stays out.
           // Planning commonData leaks manifest streams on Iceberg versions before 1.8.0.
           if (icebergVersionAtLeast(1, 8)) {
             for ((predicate, pushed) <- Seq(
@@ -5242,95 +5254,14 @@ class CometIcebergNativeSuite
                 "id != 1" -> true,
                 "id IS NOT NULL AND NOT (id <=> 1)" -> true,
                 "NOT (id <=> 1)" -> false,
-                "b IS NOT TRUE" -> false)) {
+                "b IS NOT TRUE" -> false,
+                "id != 1 OR id = 2" -> false)) {
               val (_, cometPlan) = checkSparkAnswer(s"SELECT id FROM $table WHERE $predicate")
               val scans = collectIcebergNativeScans(cometPlan)
               assert(scans.length == 1, s"$cometPlan")
               assert(distinctResiduals(scans.head).size == (if (pushed) 1 else 0), s"$predicate")
             }
           }
-        } finally {
-          spark.sql(s"DROP TABLE $table")
-        }
-      }
-    }
-  }
-
-  test("literal residuals on promoted columns keep rows from older files") {
-    assume(icebergAvailable, "Iceberg not available in classpath")
-
-    withHadoopCatalog("test_cat") {
-      withSQLConf(
-        CometConf.COMET_ENABLED.key -> "true",
-        CometConf.COMET_EXEC_ENABLED.key -> "true",
-        CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "true") {
-        val table = "test_cat.db.promoted_residual_test"
-        spark.sql(s"CREATE TABLE $table (id INT, f FLOAT) USING iceberg")
-        try {
-          withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
-            // One file, so that its FLOAT bounds keep it for f = 0.1D below.
-            spark.sql(s"""INSERT INTO $table SELECT /*+ COALESCE(1) */ * FROM VALUES
-              (1, 0.5), (2, 2.5), (3, 0.1), (6, 0.05)
-              AS v(id, f)""")
-            spark.sql(s"ALTER TABLE $table ALTER COLUMN id TYPE BIGINT")
-            spark.sql(s"ALTER TABLE $table ALTER COLUMN f TYPE DOUBLE")
-            spark.sql(s"INSERT INTO $table VALUES (4, 0.5D), (5, 4.5D)")
-          }
-          // The first file still stores INT and FLOAT. iceberg-rust skips its pages for range and
-          // IN predicates on the promoted types, and casts 3000000000 to a NULL INT.
-          val predicates = Seq(
-            "id > 0",
-            "id < 3",
-            "id IN (1, 2)",
-            "id < 3000000000",
-            "id = 2",
-            "id = 2 OR id = 3000000000",
-            "f IN (0.5D, 4.5D)",
-            "f = 0.5D",
-            "f = 0.1D")
-          checkResidualPredicates(table, predicates)
-
-          // The native reader narrows 0.1D to the FLOAT 0.1, which Spark does not consider equal
-          // to it. The first file's bounds, 0.05 to 2.5, keep it in the scan for that.
-          val narrowed = s"SELECT id FROM $table WHERE f = 0.1D"
-          val df = spark.sql(narrowed)
-          df.collect()
-          val scanned =
-            collectIcebergNativeScans(df.queryExecution.executedPlan).head
-              .metrics("resultDataFiles")
-              .value
-          assert(scanned == 1, s"Expected the first file to be scanned, scanned $scanned files")
-
-          // Expiring the first snapshot with cleanExpiredMetadata (Iceberg 1.9+) drops the original
-          // schema, while the file that snapshot wrote stays in the table.
-          if (icebergVersionAtLeast(1, 9)) {
-            val icebergTable =
-              loadIcebergTable(spark, "test_cat", "db", "promoted_residual_test")
-                .asInstanceOf[org.apache.iceberg.Table]
-            val expire = icebergTable
-              .expireSnapshots()
-              .expireOlderThan(System.currentTimeMillis())
-              .retainLast(1)
-            classOf[org.apache.iceberg.ExpireSnapshots]
-              .getMethod("cleanExpiredMetadata", classOf[Boolean])
-              .invoke(expire, java.lang.Boolean.TRUE)
-            expire.commit()
-            spark.sql(s"REFRESH TABLE $table")
-            val schemas = loadIcebergTable(spark, "test_cat", "db", "promoted_residual_test")
-              .asInstanceOf[org.apache.iceberg.Table]
-              .schemas()
-            assert(schemas.size == 1 && !schemas.containsKey(0))
-            assert(spark.sql(s"SELECT * FROM $table").count() == 6)
-            checkResidualPredicates(table, predicates)
-          }
-
-          // VERSION AS OF reads with the snapshot's schema. Iceberg's planning cannot bind a filter
-          // on a dropped column, so id is dropped and added back as a new INT column. Only the
-          // snapshot's schema then shows that the id this read filters on was promoted.
-          val snapshot = latestSnapshotId(table)
-          spark.sql(s"ALTER TABLE $table DROP COLUMN id")
-          spark.sql(s"ALTER TABLE $table ADD COLUMN id INT")
-          checkResidualPredicates(s"$table VERSION AS OF $snapshot", predicates)
         } finally {
           spark.sql(s"DROP TABLE $table")
         }

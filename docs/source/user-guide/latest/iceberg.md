@@ -130,11 +130,9 @@ different rows than Spark:
 
 - Range comparisons on `FLOAT` and `DOUBLE` columns, and comparisons with `0.0`, `-0.0` or NaN.
 - `NOT` over equality on a nullable column, as in `NOT (id <=> 1)`, unless it is ANDed with an
-  `IS NOT NULL` check on that column, written in the query or inferred by Spark as for `b = false`.
-  `!=` reaches iceberg-rust as a separate comparison and is not affected.
-- Comparisons other than `=`, and `=` under `NOT`, on a column whose type was promoted. This
-  applies to every `BIGINT`, `DOUBLE`, `DECIMAL` and `TIMESTAMP_NTZ` column when expiring
-  snapshots removed older schemas.
+  `IS NOT NULL` check on that column, written in the query or inferred by Spark as for `id != 1`
+  or `b = false`. Spark also sends `!=` inside an `OR` in that form without an `IS NOT NULL`
+  check, so it is declined too.
 
 Iceberg still skips data files by their column bounds for these predicates, but the native scan
 does not prune row groups for them or for conjunctions containing them. Restoring range pruning
@@ -143,8 +141,9 @@ on `FLOAT` and `DOUBLE` columns is tracked in
 
 A data file can store a narrower type than its column: `INT` values in a `BIGINT` column or `FLOAT`
 values in a `DOUBLE` column written before a type promotion, or `TINYINT`, `SMALLINT`, or `FLOAT`
-values in a file added by `add_files`, `migrate`, `snapshot`, or the Java API. When a filter compares an `INT`, `BIGINT`, or `DOUBLE` column
-with a range, `IN`, or `!=` predicate, the native scan reads each data file's Parquet footer first.
+values in a file added by `add_files`, `migrate`, `snapshot`, or the Java API. When a pushed filter
+compares an `INT` or `BIGINT` column with a range, `IN`, or `!=` predicate, or a `DOUBLE` column
+with an `IN` or `!=` predicate, the native scan reads each data file's Parquet footer first.
 For a file that stores such a column with a narrower type, it does not push the filter into
 iceberg-rust, and the filter above the scan applies it
 ([#7138](https://github.com/apache/datafusion-comet/issues/7138)). Other files keep their row-group
@@ -1028,13 +1027,6 @@ Which entries apply depends on which native paths are enabled:
   returns a struct of NULL fields, and an empty list for a list of structs, where the native scan
   returns the list with each element's fields NULL
   ([#6794](https://github.com/apache/datafusion-comet/issues/6794)).
-- **Data files that store a narrower type than their column.** Files written before a type
-  promotion, such as `INT` to `BIGINT`, keep the older type, and files imported by `add_files`,
-  `migrate` or `snapshot` can store any narrower type. iceberg-rust compares such a file with a
-  filter literal incorrectly, so comparisons other than `=`, and `=` under `NOT`, pushed to the
-  native scan can drop matching rows. Comet avoids this for promotions that the schema history
-  records, but not for imported files or promotions made before Iceberg 0.12
-  ([#7138](https://github.com/apache/datafusion-comet/issues/7138)).
 - **`VERSION AS OF` reads of a column renamed after the snapshot.** The renamed column reads as
   NULL, and two columns that swapped names return each other's values
   ([#6822](https://github.com/apache/datafusion-comet/issues/6822)).
