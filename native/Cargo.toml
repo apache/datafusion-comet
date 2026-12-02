@@ -102,24 +102,24 @@ reqsign-core = "3"
 # One DataFusion for the whole graph. datafusion-spark depends on DataFusion branch-56, and Comet
 # and the contrib crates on DataFusion main. These entries replace every DataFusion crate that any
 # of them names directly with the head of apache/datafusion#27928 (sort-merge join pairs kept
-# as runs, outer join pairs filtered first), three commits on DataFusion main 5184bdd, for
+# as runs, outer join pairs filtered first), four commits on DataFusion main 5184bdd, for
 # benchmarking TPC-DS q72. Cargo rejects a patch that points at the URL it patches, so the
 # entries use the pull request's fork. Remove this section once datafusion-spark builds against
 # the same DataFusion.
 [patch."https://github.com/apache/datafusion"]
-datafusion = { git = "https://github.com/comphead/arrow-datafusion", rev = "9602b34e8d55f570d66d2a26ded470d3d0e1a365" }
-datafusion-common = { git = "https://github.com/comphead/arrow-datafusion", rev = "9602b34e8d55f570d66d2a26ded470d3d0e1a365" }
-datafusion-datasource = { git = "https://github.com/comphead/arrow-datafusion", rev = "9602b34e8d55f570d66d2a26ded470d3d0e1a365" }
-datafusion-doc = { git = "https://github.com/comphead/arrow-datafusion", rev = "9602b34e8d55f570d66d2a26ded470d3d0e1a365" }
-datafusion-expr = { git = "https://github.com/comphead/arrow-datafusion", rev = "9602b34e8d55f570d66d2a26ded470d3d0e1a365" }
-datafusion-functions = { git = "https://github.com/comphead/arrow-datafusion", rev = "9602b34e8d55f570d66d2a26ded470d3d0e1a365" }
-datafusion-functions-aggregate = { git = "https://github.com/comphead/arrow-datafusion", rev = "9602b34e8d55f570d66d2a26ded470d3d0e1a365" }
-datafusion-functions-aggregate-common = { git = "https://github.com/comphead/arrow-datafusion", rev = "9602b34e8d55f570d66d2a26ded470d3d0e1a365" }
-datafusion-functions-nested = { git = "https://github.com/comphead/arrow-datafusion", rev = "9602b34e8d55f570d66d2a26ded470d3d0e1a365" }
-datafusion-macros = { git = "https://github.com/comphead/arrow-datafusion", rev = "9602b34e8d55f570d66d2a26ded470d3d0e1a365" }
-datafusion-physical-expr-adapter = { git = "https://github.com/comphead/arrow-datafusion", rev = "9602b34e8d55f570d66d2a26ded470d3d0e1a365" }
-datafusion-physical-expr-common = { git = "https://github.com/comphead/arrow-datafusion", rev = "9602b34e8d55f570d66d2a26ded470d3d0e1a365" }
-datafusion-session = { git = "https://github.com/comphead/arrow-datafusion", rev = "9602b34e8d55f570d66d2a26ded470d3d0e1a365" }
+datafusion = { git = "https://github.com/comphead/arrow-datafusion", rev = "b255dd53f3ba54044a40ae340b4315a03dee39f0" }
+datafusion-common = { git = "https://github.com/comphead/arrow-datafusion", rev = "b255dd53f3ba54044a40ae340b4315a03dee39f0" }
+datafusion-datasource = { git = "https://github.com/comphead/arrow-datafusion", rev = "b255dd53f3ba54044a40ae340b4315a03dee39f0" }
+datafusion-doc = { git = "https://github.com/comphead/arrow-datafusion", rev = "b255dd53f3ba54044a40ae340b4315a03dee39f0" }
+datafusion-expr = { git = "https://github.com/comphead/arrow-datafusion", rev = "b255dd53f3ba54044a40ae340b4315a03dee39f0" }
+datafusion-functions = { git = "https://github.com/comphead/arrow-datafusion", rev = "b255dd53f3ba54044a40ae340b4315a03dee39f0" }
+datafusion-functions-aggregate = { git = "https://github.com/comphead/arrow-datafusion", rev = "b255dd53f3ba54044a40ae340b4315a03dee39f0" }
+datafusion-functions-aggregate-common = { git = "https://github.com/comphead/arrow-datafusion", rev = "b255dd53f3ba54044a40ae340b4315a03dee39f0" }
+datafusion-functions-nested = { git = "https://github.com/comphead/arrow-datafusion", rev = "b255dd53f3ba54044a40ae340b4315a03dee39f0" }
+datafusion-macros = { git = "https://github.com/comphead/arrow-datafusion", rev = "b255dd53f3ba54044a40ae340b4315a03dee39f0" }
+datafusion-physical-expr-adapter = { git = "https://github.com/comphead/arrow-datafusion", rev = "b255dd53f3ba54044a40ae340b4315a03dee39f0" }
+datafusion-physical-expr-common = { git = "https://github.com/comphead/arrow-datafusion", rev = "b255dd53f3ba54044a40ae340b4315a03dee39f0" }
+datafusion-session = { git = "https://github.com/comphead/arrow-datafusion", rev = "b255dd53f3ba54044a40ae340b4315a03dee39f0" }
 
 [profile.release]
 debug = true
