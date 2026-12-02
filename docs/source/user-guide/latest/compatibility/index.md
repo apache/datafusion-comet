@@ -172,10 +172,11 @@ the first remain affected. These limitations and the investigation of already-or
 Spark can also evaluate rows that a `LIMIT` doesn't return. Under a root `LIMIT`, when Spark runs
 `explode` or `posexplode` and the projection above it in one codegen stage, it finishes the current
 array, so a later element of that array can raise an error even after the array supplied enough
-rows. Comet does the same for a projection directly over `explode` or `posexplode`. Other plans
-can still return a result where Spark raises, such as a filter over a generator, a join with
-several matches for one input row, and a `LIMIT` below an aggregate or sort in the same codegen
-stage. These are tracked in [#7818](https://github.com/apache/datafusion-comet/issues/7818).
+rows. Comet does the same for a deterministic projection without user-defined functions directly
+over `explode` or `posexplode`. Other plans can still return a result where Spark raises, such as a
+filter over a generator, a join with several matches for one input row, and a `LIMIT` below an
+aggregate or sort in the same codegen stage. These are tracked in
+[#7818](https://github.com/apache/datafusion-comet/issues/7818).
 
 An error on a row absent from the final result is not always a mismatch: Spark can also need to
 evaluate that row, for example to sort the input or process an `OFFSET` prefix. The projection

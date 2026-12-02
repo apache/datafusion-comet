@@ -26,7 +26,7 @@ import scala.collection.mutable.ListBuffer
 import scala.jdk.CollectionConverters._
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Explode, Expression, LeafExpression, PosExplode, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Explode, Expression, LeafExpression, NamedExpression, PosExplode, SortOrder}
 import org.apache.spark.sql.catalyst.expressions.UserDefinedExpression
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateMode, Final, Partial, PartialMerge}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
@@ -837,6 +837,12 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
         case e => e.stateful
       })
 
+    // A projection that cannot raise needs only the rows the limit returns.
+    def canRaise(exprs: Seq[NamedExpression]): Boolean = exprs.exists {
+      case a: Alias => !QueryPlanSerde.cannotFail(a.child)
+      case e => !QueryPlanSerde.cannotFail(e)
+    }
+
     def canFuse(p: CodegenSupport): Boolean =
       p.supportCodegen && !WholeStageCodegenExec.isTooManyFields(conf, p.schema) &&
         !p.children.exists(c => WholeStageCodegenExec.isTooManyFields(conf, c.schema)) &&
@@ -852,7 +858,10 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
             !conf
               .getConfString(SQLConf.CODEGEN_FACTORY_MODE.key)
               .equalsIgnoreCase("NO_CODEGEN") &&
-            replayable(p.projectList) && canFuse(p) =>
+            // Spark runs a stage without codegen when its generated method is too large. A
+            // lower limit makes that likely, so only the default or higher is trusted.
+            conf.hugeMethodLimit >= SQLConf.WHOLESTAGE_HUGE_METHOD_LIMIT.defaultValue.get &&
+            canRaise(p.projectList) && replayable(p.projectList) && canFuse(p) =>
         original(p.child) match {
           case g: GenerateExec =>
             g.generator match {

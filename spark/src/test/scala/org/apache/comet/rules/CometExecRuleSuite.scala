@@ -1465,6 +1465,10 @@ class CometExecRuleSuite extends CometTestBase {
         (Nil, "e + 1L", true),
         (codegenOff, "e + 1L", false),
         (noCodegen, "e + 1L", false),
+        // Spark runs a stage without codegen when its method is over the limit.
+        (Seq(SQLConf.WHOLESTAGE_HUGE_METHOD_LIMIT.key -> "1"), "e + 1L", false),
+        // A projection that cannot raise needs only the rows the limit returns.
+        (Nil, "length(CAST(e AS STRING))", false),
         // Spark doesn't fuse a CodegenFallback expression into the stage.
         (Nil, "exists(array(e), x -> x > 0L)", false),
         (Nil, "e + CAST(rand(1) * 10 AS BIGINT)", false),

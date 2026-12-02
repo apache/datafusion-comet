@@ -1161,7 +1161,7 @@ message Explode {
   // Whether to emit a position column alongside the exploded values (posexplode)
   bool position = 4;
   // Stop after the complete input row containing this output position (one-based).
-  optional uint32 fetch = 5;
+  optional uint32 fetch = 6;
 }
 
 message HashJoin {

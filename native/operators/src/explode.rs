@@ -452,6 +452,8 @@ struct ExplodeProjectionStream {
     input: ExplodeStream,
     projector: Projector,
     remaining: usize,
+    /// Exploded rows the limit takes from an array that spans chunks, held until the whole array
+    /// has been projected without an error.
     buffered: VecDeque<RecordBatch>,
     /// The batches in `buffered` can be slices of the same buffers, so each buffer is counted
     /// once, and the reservation is freed when `buffered` empties.
@@ -501,24 +503,30 @@ impl ExplodeProjectionStream {
                 let keep = self.remaining.min(projected.num_rows());
                 self.remaining -= keep;
                 if keep > 0 {
-                    let batch = if keep == projected.num_rows() {
-                        projected
-                    } else {
-                        projected.slice(0, keep)
-                    };
                     if !continued && self.buffered.is_empty() {
-                        return Ok(Some(batch));
+                        return Ok(Some(projected.slice(0, keep)));
                     }
+                    // Hold the exploded rows rather than their projection, which can be much
+                    // larger, and project them again once the rest of the array has passed.
+                    let rows = chunk.slice(0, keep);
                     self.reservation
-                        .try_grow(self.buffered_memory.count_batch(&batch))?;
-                    self.buffered.push_back(batch);
+                        .try_grow(self.buffered_memory.count_batch(&rows))?;
+                    self.buffered.push_back(rows);
                 }
                 if !continued {
                     break;
                 }
             }
         }
-        let batch = self.buffered.pop_front();
+        let batch = match self.buffered.pop_front() {
+            Some(rows) => {
+                let timer = self.metrics.elapsed_compute().timer();
+                let projected = self.projector.project_batch(&rows)?;
+                timer.done();
+                Some(projected)
+            }
+            None => None,
+        };
         if self.buffered.is_empty() {
             self.reservation.free();
             self.buffered_memory = RecordBatchMemoryCounter::new();
@@ -2046,6 +2054,42 @@ mod tests {
             .try_collect::<Vec<_>>()
             .await?;
         assert_eq!(sizes(&batches).iter().sum::<usize>(), 100_000);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn split_row_holds_exploded_rows_not_their_projection() -> Result<()> {
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::expressions::{binary, col, lit};
+        // One array of 32768 elements in 256-row chunks, and a limit that takes half of it. Each
+        // projected chunk has 64 new columns, 64 KiB, so holding the projected half would take
+        // 4 MiB. The exploded rows share the array's 128 KiB of values.
+        let batch = list_batch(&[Some(32_768)]);
+        let child = MemorySourceConfig::try_new_exec(&[vec![batch.clone()]], batch.schema(), None)?;
+        let explode =
+            explode_plan(child, NullHandling::Drop)?.with_source_row_fetch(Some(16_384))?;
+        let schema = explode.schema();
+        let columns = (0..64)
+            .map(|k| {
+                let column = binary(col("l", &schema)?, Operator::Plus, lit(k), &schema)?;
+                Ok((column, format!("c{k}")))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let project = ProjectionExec::try_new(columns, Arc::new(explode))?;
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(1024 * 1024, 1.0)
+            .build_arc()?;
+        let ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_batch_size(256))
+                .with_runtime(runtime),
+        );
+        let batches = ExplodeProjectionExec::wrap(project)
+            .execute(0, ctx)?
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(sizes(&batches).iter().sum::<usize>(), 16_384);
         Ok(())
     }
 
