@@ -786,9 +786,37 @@ jobs:
           path: ./tpch
           key: tpch-${{ hashFiles('.github/workflows/pr_build_linux.yml') }}
 
+      # Match the download-error retry in `lint-java`. In cache-refresh-only
+      # mode, the TPC-H and TPC-DS jobs are the only Maven builds, so a
+      # Maven Central hiccup here skips saving the Maven cache. Non-download
+      # failures (such as compile errors) still fail on the first attempt, and
+      # retries pass -U because Maven caches 404s in the local repository.
       - name: Build project
+        # Bash rather than the container default `sh`: the retry below needs
+        # pipefail, $RANDOM, and shell arithmetic.
+        shell: bash
         run: |
-          ./mvnw -B -Prelease install -DskipTests
+          set -o pipefail
+          log=$(mktemp)
+          trap 'rm -f "$log"' EXIT
+          update=
+          for attempt in 1 2 3 4; do
+            if ./mvnw -B $update -Prelease install -DskipTests 2>&1 | tee "$log"; then
+              exit 0
+            fi
+            if ! grep -qE '^\[(ERROR|FATAL)\] .*(No plugin found for prefix|could not be resolved|Could not transfer|Could not find artifact|ClassNotFoundException: scala\.tools\.nsc\.Main)' "$log"; then
+              echo "::error::Maven failed for a reason other than a download, such as a compile error; not retrying."
+              exit 1
+            fi
+            if [ "$attempt" -eq 4 ]; then
+              echo "::error::Maven could not download a plugin or dependency after $attempt attempts."
+              exit 1
+            fi
+            delay=$((10 * (1 << (attempt - 1)) + RANDOM % 5))
+            echo "::warning::Maven failed to download a plugin or dependency (attempt $attempt of 4); retrying in ${delay}s with -U."
+            sleep "$delay"
+            update=-U
+          done
 
       - name: Generate TPC-H data (SF=1)
         if: steps.cache-tpch.outputs.cache-hit != 'true'
@@ -861,9 +889,34 @@ jobs:
           path: ./tpcds-sf-1
           key: tpcds-${{ hashFiles('.github/workflows/pr_build_linux.yml') }}
 
+      # Same download-error retry as `verify-benchmark-results-tpch` and
+      # `lint-java`; see the comment there.
       - name: Build project
+        # Bash rather than the container default `sh`: the retry below needs
+        # pipefail, $RANDOM, and shell arithmetic.
+        shell: bash
         run: |
-          ./mvnw -B -Prelease install -DskipTests
+          set -o pipefail
+          log=$(mktemp)
+          trap 'rm -f "$log"' EXIT
+          update=
+          for attempt in 1 2 3 4; do
+            if ./mvnw -B $update -Prelease install -DskipTests 2>&1 | tee "$log"; then
+              exit 0
+            fi
+            if ! grep -qE '^\[(ERROR|FATAL)\] .*(No plugin found for prefix|could not be resolved|Could not transfer|Could not find artifact|ClassNotFoundException: scala\.tools\.nsc\.Main)' "$log"; then
+              echo "::error::Maven failed for a reason other than a download, such as a compile error; not retrying."
+              exit 1
+            fi
+            if [ "$attempt" -eq 4 ]; then
+              echo "::error::Maven could not download a plugin or dependency after $attempt attempts."
+              exit 1
+            fi
+            delay=$((10 * (1 << (attempt - 1)) + RANDOM % 5))
+            echo "::warning::Maven failed to download a plugin or dependency (attempt $attempt of 4); retrying in ${delay}s with -U."
+            sleep "$delay"
+            update=-U
+          done
 
       - name: Checkout tpcds-kit
         if: steps.cache-tpcds.outputs.cache-hit != 'true'
