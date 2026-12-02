@@ -34,7 +34,7 @@ import org.apache.spark.sql.comet.execution.arrow.{CometArrowStream, CometNative
 import org.apache.spark.sql.comet.util.Utils
 import org.apache.spark.sql.execution.{CoalesceExec, CollectLimitExec, ColumnarToRowTransition, FilterExec, GlobalLimitExec, LocalLimitExec, ProjectExec, RowToColumnarTransition, SortExec, SparkPlan}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
-import org.apache.spark.sql.types.{CalendarIntervalType, DataType, StringType, StructType}
+import org.apache.spark.sql.types.{CalendarIntervalType, DataType, StringType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.unsafe.types.UTF8String
 
@@ -132,13 +132,10 @@ case class CometSparkToColumnarExec(child: SparkPlan, batchSize: Option[Int] = N
 
 }
 
-object CometSparkToColumnarExec extends CometSink[SparkPlan] with DataTypeSupport {
-
-  private object RowTypeSupport extends DataTypeSupport with CometTypeShim
-
-  // RowArrowReader recursively writes the collection types supported by DataTypeSupport.
-  def isRowSchemaSupported(schema: StructType, fallbackReasons: ListBuffer[String]): Boolean =
-    RowTypeSupport.isSchemaSupported(schema, fallbackReasons)
+object CometSparkToColumnarExec
+    extends CometSink[SparkPlan]
+    with DataTypeSupport
+    with CometTypeShim {
 
   /**
    * Whether the Iceberg writer may convert this Spark row subtree to Arrow. Native import
@@ -146,7 +143,7 @@ object CometSparkToColumnarExec extends CometSink[SparkPlan] with DataTypeSuppor
    * only when its string outputs preserve already valid strings or contain validated literals.
    */
   def isRowConversionSupported(plan: SparkPlan, fallbackReasons: ListBuffer[String]): Boolean = {
-    if (!isRowSchemaSupported(plan.schema, fallbackReasons)) {
+    if (!isSchemaSupported(plan.schema, fallbackReasons)) {
       false
     } else if (hasValidStrings(plan)) {
       true
@@ -198,7 +195,7 @@ object CometSparkToColumnarExec extends CometSink[SparkPlan] with DataTypeSuppor
           preservesValidStrings(conditional.trueValue, input) &&
           preservesValidStrings(conditional.falseValue, input)
         case Literal(null, _) => true
-        case Literal(value: UTF8String, _: StringType) => RowTypeSupport.isValidUtf8(value)
+        case Literal(value: UTF8String, _: StringType) => isValidUtf8(value)
         // String-bearing collection transforms and other producers need their own proof.
         case _ => false
       }

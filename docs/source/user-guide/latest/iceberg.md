@@ -787,6 +787,14 @@ Waiting on work in another project:
 
 Not planned:
 
+- Row input to a partitioned clustered writer without a Spark sort that fully consumes each
+  writer partition. Converting Spark rows to Arrow batches reads ahead and can surface a later
+  expression error before an earlier partition-order error.
+- `fixed(N)` fields when the writer needs to convert Spark rows to Arrow batches. The Java
+  writer reports an invalid width before a later row's assertion or conversion error.
+  Writes that already get Arrow batches from Comet operators retain their eligibility.
+- Row conversion when Comet cannot prove that the string output contains valid UTF-8. Falling
+  back preserves the original string bytes.
 - Avro and ORC data files. The native writer writes Parquet only, and iceberg-rust has no Avro or
   ORC data file writer.
 - Any other data location scheme, which no iceberg-rust storage backend serves.
