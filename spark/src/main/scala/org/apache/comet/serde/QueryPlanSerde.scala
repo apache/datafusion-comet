@@ -1341,7 +1341,9 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
    * every row where Spark does not. They are found on the first `canShortCircuitNulls` call for
    * the operator, so an operator without an argument to skip never runs `EquivalentExpressions`.
    * `None` outside `withSharedSubexpressions`, where they are unknown. Only those that can raise
-   * are kept, see `cannotRaise`.
+   * are kept, see `cannotRaise`. With `spark.sql.codegen.factoryMode=NO_CODEGEN` Spark runs
+   * interpreted projections, whose `SubExprEvaluationRuntime` evaluates an eliminated
+   * subexpression only when an expression asks for it, so none counts as shared.
    */
   private val sharedSubexpressions = new DynamicVariable[Option[SharedSubexpressions]](None)
 
@@ -1350,13 +1352,20 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
     // compare them after decimal promotion. Promotion wraps decimal arithmetic in CheckOverflow,
     // which `cannotRaise` does not list, so that arithmetic is always kept.
     lazy val raising: Seq[Expression] =
-      if (alwaysShared || SQLConf.get.subexpressionEliminationEnabled) {
+      if (interpreted) {
+        Nil
+      } else if (alwaysShared || SQLConf.get.subexpressionEliminationEnabled) {
         val equivalence = new EquivalentExpressions
         expressions.foreach(equivalence.addExprTree(_))
         equivalence.getCommonSubexpressions.map(DecimalPrecision.promote).filterNot(cannotRaise)
       } else {
         Nil
       }
+
+    private def interpreted: Boolean =
+      SQLConf.get
+        .getConfString(SQLConf.CODEGEN_FACTORY_MODE.key)
+        .equalsIgnoreCase(CodegenObjectFactoryMode.NO_CODEGEN.toString)
   }
 
   /**
