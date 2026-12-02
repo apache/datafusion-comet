@@ -1745,6 +1745,45 @@ class CometIcebergNativeSuite
     }
   }
 
+  // A delete file that mixes values that fit the pre-promotion type with values that do not drops a
+  // row that no delete value matches (apache/iceberg-rust#3122).
+  test("equality delete keyed on a promoted column falls back to Spark") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+
+    Seq(Seq(3000000000L), Seq(2L, 3000000000L), Seq(3000000000L, 2L)).foreach { deleteValues =>
+      withTempIcebergDir { warehouseDir =>
+        withSQLConf(
+          "spark.sql.catalog.test_cat" -> "org.apache.iceberg.spark.SparkCatalog",
+          "spark.sql.catalog.test_cat.type" -> "hadoop",
+          "spark.sql.catalog.test_cat.warehouse" -> warehouseDir.getAbsolutePath,
+          CometConf.COMET_ENABLED.key -> "true",
+          CometConf.COMET_EXEC_ENABLED.key -> "true",
+          CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "true") {
+          val table = "test_cat.db.promoted_eq_delete_key"
+          spark.sql(
+            s"CREATE TABLE $table (id INT, v STRING) USING iceberg " +
+              "TBLPROPERTIES ('format-version' = '2')")
+          withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+            spark.sql(s"INSERT INTO $table VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+            spark.sql(s"ALTER TABLE $table ALTER COLUMN id TYPE BIGINT")
+            spark.sql(s"INSERT INTO $table VALUES (4, 'd'), (3000000000, 'e')")
+          }
+          commitEqualityDeletes(
+            "test_cat",
+            "db",
+            "promoted_eq_delete_key",
+            "id",
+            deleteValues,
+            warehouseDir)
+          checkIcebergNativeScanFallback(
+            s"SELECT * FROM $table ORDER BY id",
+            s"an equality delete of $deleteValues keyed on a promoted column")
+          spark.sql(s"DROP TABLE $table")
+        }
+      }
+    }
+  }
+
   // iceberg-rust fails to read a nested field that has a default value and that a data file lacks.
   // While nested schema pruning is off, the scan reads every nested field of a projected column,
   // including one the query prunes away, so the check on defaults must cover the task schema.
