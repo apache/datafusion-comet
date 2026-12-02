@@ -2229,6 +2229,7 @@ dependencies = [
  "datasketches",
  "futures",
  "jni",
+ "libc",
  "memchr",
  "num",
  "paste",
