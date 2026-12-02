@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-# Guards nine CI invariants that are silent when broken:
+# Guards ten CI invariants that are silent when broken:
 #
 #   1. Change-filter routing. dev/ci/compute-changes.py decides which heavy
 #      jobs run. A file that a job depends on but that no filter lists makes
@@ -80,6 +80,12 @@
 #
 #   9. Scheduled workflows. A fork that enables scheduled workflows runs them on
 #      its owner's minutes, so each one needs a guard on the repository.
+#
+#  10. Concurrency groups. `github.head_ref` is the source branch name without
+#      the fork repository or pull request number, so two open pull requests
+#      from different forks sharing a branch name land in one group and cancel
+#      each other's runs. Pull request workflows must key on the pull request
+#      number instead, while keeping label runs and non-PR events distinct.
 #
 # Run from the repository root: python3 dev/ci/check-ci-config.py
 
@@ -1234,16 +1240,26 @@ def check_required_checks():
     return not failures
 
 
-def ci_triggers():
-    """Return {event: its `types:` list, or None} from ci.yml's top-level `on:`."""
-    lines = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8").splitlines()
-    event_key = re.compile(r"^  ([a-z_]+):\s*$")
+def workflow_triggers(path):
+    """Return {event: its `types:` list, or None} from a workflow's top-level `on:`."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    event_key = re.compile(r"^  ([a-z_]+):\s*(?:#.*)?$")
     types_key = re.compile(r"^    types:\s*\[(.*)\]\s*$")
     triggers = {}
     in_on = False
     current = None
     for line in lines:
         if line.startswith("on:"):
+            rest = line[3:].strip()
+            if rest and not rest.startswith("#"):
+                if rest.startswith("[") and rest.endswith("]"):
+                    for item in rest[1:-1].split(","):
+                        name = _unquote_yaml_scalar(item)
+                        if name:
+                            triggers[name] = None
+                else:
+                    triggers[_unquote_yaml_scalar(rest)] = None
+                break
             in_on = True
             continue
         if not in_on:
@@ -1259,6 +1275,11 @@ def ci_triggers():
         if match and current:
             triggers[current] = [t.strip() for t in match.group(1).split(",")]
     return triggers
+
+
+def ci_triggers():
+    """Return {event: its `types:` list, or None} from ci.yml's top-level `on:`."""
+    return workflow_triggers(CI_WORKFLOW)
 
 
 # A job that calls ci.yml as a reusable workflow.
@@ -1654,9 +1675,16 @@ FORK_PUSH_SCRIPT = Path("dev/ci/fork-push-changed-files.sh")
 FORK_PUSH_TEST = Path("dev/ci/test-fork-push-changed-files.py")
 
 
+def _unquote_yaml_scalar(value):
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        return value[1:-1]
+    return value
+
+
 def workflow_name(path):
     match = re.search(r"^name:\s*(.+?)\s*$", path.read_text(encoding="utf-8"), re.M)
-    return match.group(1) if match else None
+    return _unquote_yaml_scalar(match.group(1)) if match else None
 
 
 def check_fork_runs():
@@ -1828,12 +1856,12 @@ class _Comparisons(ast.NodeTransformer):
         return ast.copy_location(call, node)
 
 
-def evaluate_condition(text, context):
-    """Evaluate an `if:` made of ==, !=, &&, ||, parentheses, string literals and
-    context properties. A property absent from `context` is the empty string, and
-    strings compare without regard to case, as in Actions: `Main` equals `main`.
-    Anything else, a function call say, is an error: better to say a condition
-    cannot be checked than to pass it."""
+def evaluate_expression(text, context):
+    """Evaluate a GitHub Actions expression made of ==, !=, &&, ||, parentheses,
+    literals and context properties. A property absent from `context` is the
+    empty string, and strings compare without regard to case, as in Actions:
+    `Main` equals `main`. Anything else, a function call say, is an error:
+    better to say an expression cannot be checked than to pass it."""
     expression = " ".join(text.split())
     expression = re.sub(r"^\$\{\{\s*|\s*\}\}$", "", expression)
     expression = CONTEXT_PROPERTY.sub(lambda m: f"_v('{m.group(0)}')", expression)
@@ -1856,7 +1884,24 @@ def evaluate_condition(text, context):
         "_eq": lambda a, b: str(a).lower() == str(b).lower(),
         "_ne": lambda a, b: str(a).lower() != str(b).lower(),
     }
-    return bool(eval(compile(tree, "<if>", "eval"), {"__builtins__": {}}, values))  # noqa: S307
+    return eval(compile(tree, "<expr>", "eval"), {"__builtins__": {}}, values)  # noqa: S307
+
+
+def evaluate_condition(text, context):
+    return bool(evaluate_expression(text, context))
+
+
+def evaluate_template(template, context):
+    """Expand `${{ ... }}` expressions inside a workflow string."""
+    def render(match):
+        value = evaluate_expression(match.group(1), context)
+        if value is None:
+            return ""
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        return str(value)
+
+    return re.sub(r"\$\{\{(.*?)\}\}", render, template)
 
 
 def actions_context(event_name, repository, workflow="", ref_name="feature"):
@@ -1910,6 +1955,326 @@ def check_scheduled_workflows_stay_upstream():
             )
     for failure in failures:
         print(f"scheduled workflows: {failure}")
+    return not failures
+
+
+CONCURRENCY_KEY = re.compile(r"^(\s*)concurrency:\s*(.*)$")
+CONCURRENCY_FIELD = re.compile(r"^(\s*)(group|cancel-in-progress):\s*(.*)$")
+LABEL_WORKFLOW = WORKFLOWS / "ci_label.yml"
+
+
+def concurrency_blocks(path):
+    """Every `concurrency:` block in a workflow, as [(scope, group, cancel)].
+
+    `scope` is `"workflow"` for a top-level block and the job id for a job-level
+    block. Supports both the mapping form and the scalar shorthand.
+    """
+    lines = path.read_text(encoding="utf-8").splitlines()
+    blocks = []
+    in_jobs = False
+    current_job = None
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if line.startswith("jobs:"):
+            in_jobs = True
+            current_job = None
+            index += 1
+            continue
+        if in_jobs:
+            if line and not line.startswith((" ", "#")):
+                in_jobs = False
+                current_job = None
+            else:
+                job_match = JOB_START.match(line)
+                if job_match:
+                    current_job = job_match.group(1)
+                    index += 1
+                    continue
+        match = CONCURRENCY_KEY.match(line)
+        if not match:
+            index += 1
+            continue
+        indent = len(match.group(1))
+        if indent == 0:
+            scope = "workflow"
+        elif in_jobs and indent == 4 and current_job:
+            scope = current_job
+        else:
+            index += 1
+            continue
+        inline = match.group(2).strip()
+        if inline and not inline.startswith("#"):
+            blocks.append((scope, _unquote_yaml_scalar(inline), None))
+            index += 1
+            continue
+        group = None
+        cancel = None
+        index += 1
+        while index < len(lines):
+            entry = lines[index]
+            if not entry.strip() or entry.lstrip().startswith("#"):
+                index += 1
+                continue
+            entry_indent = len(entry) - len(entry.lstrip(" "))
+            if entry_indent <= indent:
+                break
+            field = CONCURRENCY_FIELD.match(entry)
+            if field and len(field.group(1)) > indent:
+                key, raw_value = field.group(2), field.group(3).strip()
+                if raw_value in (">", ">-", ">+", "|", "|-", "|+"):
+                    parts = []
+                    field_indent = len(field.group(1))
+                    index += 1
+                    while index < len(lines):
+                        cont = lines[index]
+                        if not cont.strip():
+                            index += 1
+                            continue
+                        if len(cont) - len(cont.lstrip(" ")) <= field_indent:
+                            break
+                        parts.append(cont.strip())
+                        index += 1
+                    value = " ".join(parts)
+                else:
+                    if key == "cancel-in-progress":
+                        raw_value = re.sub(r"\s+#.*$", "", raw_value)
+                    value = _unquote_yaml_scalar(raw_value)
+                    index += 1
+                if key == "group":
+                    group = value
+                else:
+                    cancel = value
+                continue
+            index += 1
+        blocks.append((scope, group, cancel))
+    return blocks
+
+
+def _cancel_in_progress(cancel, context):
+    if cancel is None:
+        return False
+    lowered = cancel.lower()
+    if lowered == "true":
+        return True
+    if lowered == "false":
+        return False
+    if cancel.startswith("${{") and cancel.endswith("}}"):
+        return evaluate_condition(cancel, context)
+    raise ValueError(f"unsupported cancel-in-progress value `{cancel}`")
+
+
+def pr_context(
+    number,
+    *,
+    workflow,
+    head_ref="patch-1",
+    head_repo=FORK,
+    sha="a" * 40,
+    action="synchronize",
+    label="",
+    repository=UPSTREAM,
+    run_id=1,
+):
+    return {
+        "github.repository": repository,
+        "github.event_name": "pull_request",
+        "github.workflow": workflow,
+        "github.head_ref": head_ref,
+        "github.ref": f"refs/pull/{number}/merge",
+        "github.ref_name": f"{number}/merge",
+        "github.sha": sha,
+        "github.run_id": run_id,
+        "github.event.action": action,
+        "github.event.label.name": label,
+        "github.event.pull_request.number": number,
+        "github.event.pull_request.head.ref": head_ref,
+        "github.event.pull_request.head.repo.full_name": head_repo,
+    }
+
+
+def check_concurrency_groups():
+    """Concurrency groups must never collide across same-named fork branches."""
+    failures = []
+    for path in sorted(WORKFLOWS.glob("*.y*ml")):
+        blocks = concurrency_blocks(path)
+        if not blocks:
+            continue
+        triggers = workflow_triggers(path)
+        wf_name = workflow_name(path) or path.name
+        for scope, group, cancel in blocks:
+            if not group:
+                failures.append(f"{path} ({scope}) declares `concurrency` with no `group`")
+                continue
+            if re.search(r"\bgithub\.head_ref\b", group):
+                failures.append(
+                    f"{path} ({scope}) keys its concurrency group on `github.head_ref`, "
+                    f"which is the bare branch name without the fork or pull request number; "
+                    f"key on `github.event.pull_request.number` instead"
+                )
+            try:
+                if "pull_request" in triggers or "pull_request_target" in triggers:
+                    pr_types = triggers.get("pull_request") or triggers.get("pull_request_target") or []
+                    pr_action = "synchronize" if not pr_types or "synchronize" in pr_types else pr_types[0]
+                    pr_label = "run-iceberg-tests" if pr_action == "labeled" else ""
+                    pr_a = pr_context(
+                        7, workflow=wf_name, head_ref="patch-1",
+                        head_repo="alice/datafusion-comet", action=pr_action, label=pr_label,
+                    )
+                    pr_b = pr_context(
+                        8, workflow=wf_name, head_ref="patch-1",
+                        head_repo="bob/datafusion-comet", action=pr_action, label=pr_label,
+                    )
+                    group_a = evaluate_template(group, pr_a)
+                    group_b = evaluate_template(group, pr_b)
+                    if group_a.lower() == group_b.lower():
+                        failures.append(
+                            f"{path} ({scope}) gives two pull requests from different forks with "
+                            f"the same branch name the same concurrency group ({group_a!r})"
+                        )
+                    pr_lower = pr_context(
+                        7, workflow=wf_name, head_ref="feature",
+                        head_repo="alice/datafusion-comet", action=pr_action, label=pr_label,
+                    )
+                    pr_upper = pr_context(
+                        8, workflow=wf_name, head_ref="Feature",
+                        head_repo="alice/datafusion-comet", action=pr_action, label=pr_label,
+                    )
+                    group_lower = evaluate_template(group, pr_lower)
+                    group_upper = evaluate_template(group, pr_upper)
+                    if group_lower.lower() == group_upper.lower():
+                        failures.append(
+                            f"{path} ({scope}) gives two pull requests whose branch names differ "
+                            f"only by case the same concurrency group ({group_lower!r})"
+                        )
+                    if _cancel_in_progress(cancel, pr_a):
+                        pr_next = pr_context(
+                            7, workflow=wf_name, head_ref="patch-1",
+                            head_repo="alice/datafusion-comet", sha="b" * 40,
+                            action=pr_action, label=pr_label, run_id=2,
+                        )
+                        group_next = evaluate_template(group, pr_next)
+                        if group_a.lower() != group_next.lower():
+                            failures.append(
+                                f"{path} ({scope}) puts a new commit on the same pull request in a "
+                                f"different concurrency group ({group_a!r} vs {group_next!r})"
+                            )
+
+                if "workflow_run" in triggers:
+                    run_a = {
+                        "github.repository": UPSTREAM,
+                        "github.event_name": "workflow_run",
+                        "github.workflow": wf_name,
+                        "github.sha": "a" * 40,
+                        "github.run_id": 1,
+                        "github.event.workflow_run.head_repository.full_name": "alice/datafusion-comet",
+                        "github.event.workflow_run.head_branch": "patch-1",
+                    }
+                    run_b = {
+                        **run_a,
+                        "github.run_id": 2,
+                        "github.event.workflow_run.head_repository.full_name": "bob/datafusion-comet",
+                    }
+                    if _cancel_in_progress(cancel, run_a):
+                        group_a = evaluate_template(group, run_a)
+                        group_b = evaluate_template(group, run_b)
+                        if group_a.lower() == group_b.lower():
+                            failures.append(
+                                f"{path} ({scope}) gives two workflow_run events from different "
+                                f"forks with the same branch name the same concurrency group ({group_a!r})"
+                            )
+
+                for event_name in ("push", "merge_group", "schedule", "workflow_dispatch"):
+                    if event_name not in triggers:
+                        continue
+                    ctx_a = {
+                        **actions_context(event_name, UPSTREAM, wf_name, "main"),
+                        "github.sha": "a" * 40,
+                        "github.run_id": 1,
+                    }
+                    ctx_b = {
+                        **ctx_a,
+                        "github.sha": "b" * 40,
+                        "github.run_id": 2,
+                    }
+                    if _cancel_in_progress(cancel, ctx_a):
+                        group_a = evaluate_template(group, ctx_a)
+                        group_b = evaluate_template(group, ctx_b)
+                        if group_a.lower() == group_b.lower():
+                            failures.append(
+                                f"{path} ({scope}) collapses different commits on `{event_name}` "
+                                f"into the same concurrency group ({group_a!r})"
+                            )
+            except (ValueError, SyntaxError) as error:
+                failures.append(f"{path} ({scope}): cannot check concurrency group: {error}")
+
+    # ci_label.yml calls ci.yml on `labeled`; ci.yml owns the concurrency group
+    # and shares the caller's pull_request context.
+    if LABEL_WORKFLOW.exists():
+        if concurrency_blocks(LABEL_WORKFLOW):
+            failures.append(
+                f"{LABEL_WORKFLOW} declares `concurrency`; ci.yml has its own group, and a "
+                f"second group on the caller deadlocks the pair"
+            )
+        ci_blocks = [group for scope, group, _ in concurrency_blocks(CI_WORKFLOW) if scope == "workflow" and group]
+        if not ci_blocks:
+            failures.append(f"{CI_WORKFLOW} has no top-level concurrency group")
+        else:
+            ci_group = ci_blocks[0]
+            ci_wf = workflow_name(CI_WORKFLOW) or CI_WORKFLOW.name
+            label_wf = workflow_name(LABEL_WORKFLOW) or LABEL_WORKFLOW.name
+            try:
+                labeled_a = pr_context(
+                    7, workflow=label_wf, head_ref="patch-1",
+                    head_repo="alice/datafusion-comet", action="labeled", label="run-iceberg-tests",
+                )
+                labeled_b = pr_context(
+                    8, workflow=label_wf, head_ref="patch-1",
+                    head_repo="bob/datafusion-comet", action="labeled", label="run-iceberg-tests",
+                )
+                labeled_other = pr_context(
+                    7, workflow=label_wf, head_ref="patch-1",
+                    head_repo="alice/datafusion-comet", action="labeled", label="run-delta-tests",
+                )
+                labeled_next = pr_context(
+                    7, workflow=label_wf, head_ref="patch-1",
+                    head_repo="alice/datafusion-comet", sha="b" * 40,
+                    action="labeled", label="run-iceberg-tests", run_id=2,
+                )
+                commit_a = pr_context(
+                    7, workflow=ci_wf, head_ref="patch-1",
+                    head_repo="alice/datafusion-comet", action="synchronize",
+                )
+                g_a = evaluate_template(ci_group, labeled_a).lower()
+                g_b = evaluate_template(ci_group, labeled_b).lower()
+                g_other = evaluate_template(ci_group, labeled_other).lower()
+                g_next = evaluate_template(ci_group, labeled_next).lower()
+                g_commit = evaluate_template(ci_group, commit_a).lower()
+                if g_a == g_b:
+                    failures.append(
+                        f"{CI_WORKFLOW} gives two labeled pull requests with the same branch name "
+                        f"the same concurrency group ({g_a!r})"
+                    )
+                if g_a == g_commit:
+                    failures.append(
+                        f"{CI_WORKFLOW} puts a ci_label.yml run in the same concurrency group as "
+                        f"the commit run ({g_a!r})"
+                    )
+                if g_a == g_other:
+                    failures.append(
+                        f"{CI_WORKFLOW} puts two different labels on the same pull request in the "
+                        f"same concurrency group ({g_a!r})"
+                    )
+                if g_a != g_next:
+                    failures.append(
+                        f"{CI_WORKFLOW} does not keep a stable concurrency group for repeated "
+                        f"label runs on the same pull request ({g_a!r} vs {g_next!r})"
+                    )
+            except (ValueError, SyntaxError) as error:
+                failures.append(f"{CI_WORKFLOW}: cannot check label concurrency group: {error}")
+
+    for failure in failures:
+        print(f"concurrency: {failure}")
     return not failures
 
 
@@ -2003,6 +2368,7 @@ if __name__ == "__main__":
     ok = check_label_runs_separate() and ok
     ok = check_fork_runs() and ok
     ok = check_scheduled_workflows_stay_upstream() and ok
+    ok = check_concurrency_groups() and ok
     ok = check_cache_refresh_scope() and ok
     ok = check_nightly_scope() and ok
     ok = check_nightly_base_fallback() and ok
