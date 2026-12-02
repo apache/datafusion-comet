@@ -494,27 +494,56 @@ mod query {
 
     pub fn run() -> Result<()> {
         let args: Vec<_> = std::env::args().skip(1).collect();
-        let check = args.iter().any(|arg| arg == "--check" || arg == "--test");
+        if args.iter().any(|arg| arg == "--list") {
+            return Ok(());
+        }
+        let explicit_check = args.iter().any(|arg| arg == "--check");
+        let check = explicit_check || args.iter().any(|arg| arg == "--test");
         let positional: Vec<_> = args
             .iter()
             .filter(|arg| !matches!(arg.as_str(), "--bench" | "--check" | "--test"))
             .map(String::as_str)
             .collect();
-        let (name, mib, samples, batches) = match positional.as_slice() {
-            [] => ("map-75", "128", "10", "12"),
-            [case] => (*case, "128", "10", "12"),
-            [case, mib] => (*case, *mib, "10", "12"),
-            [case, mib, samples] => (*case, *mib, *samples, "12"),
-            [case, mib, samples, batches] => (*case, *mib, *samples, *batches),
-            _ => return Err("expected CASE [MiB [SAMPLES [BATCHES]]] [--check]".into()),
+        let explicit_case = positional.strip_prefix(&["--case"]);
+        if explicit_case.is_none() && positional.contains(&"--case") {
+            return Err("--case must precede the fixture and other positional arguments".into());
+        }
+        let (name, values) = match explicit_case.unwrap_or(&positional).split_first() {
+            Some((&name, values)) => (name, values),
+            None if explicit_case.is_some() => return Err("expected CASE after --case".into()),
+            None => ("map-75", &[][..]),
         };
-        let shape = Shape::parse(name)?;
-        let mib: usize = mib.parse()?;
+        let shape = match Shape::parse(name) {
+            Ok(shape) => shape,
+            Err(error) if explicit_case.is_some() || explicit_check => return Err(error),
+            // Cargo passes the same argv for explicit and wildcard target selection.
+            Err(_) => return Ok(()),
+        };
+        if let Some(option) = values.iter().find(|arg| arg.starts_with("--")) {
+            return Err(format!("Unsupported option {option}").into());
+        }
+        let (mib, samples, batches) = match values {
+            [] => ("128", "10", "12"),
+            [mib] => (*mib, "10", "12"),
+            [mib, samples] => (*mib, *samples, "12"),
+            [mib, samples, batches] => (*mib, *samples, *batches),
+            _ => return Err("expected [--case] CASE [MiB [SAMPLES [BATCHES]]] [--check]".into()),
+        };
+        let mib: usize = mib
+            .parse()
+            .map_err(|error| format!("Invalid MiB {mib}: {error}"))?;
+        if mib == 0 {
+            return Err("memory budget must be positive".into());
+        }
         let budget = mib
             .checked_mul(1024 * 1024)
             .ok_or("memory budget overflow")?;
-        let samples: usize = samples.parse()?;
-        let batches: usize = batches.parse()?;
+        let samples: usize = samples
+            .parse()
+            .map_err(|error| format!("Invalid sample count {samples}: {error}"))?;
+        let batches: usize = batches
+            .parse()
+            .map_err(|error| format!("Invalid batch count {batches}: {error}"))?;
         if batches == 0 || batches > i32::MAX as usize / ROWS || samples == 0 {
             return Err("invalid batch or sample count".into());
         }

@@ -24,7 +24,7 @@ import java.lang.management.ManagementFactory
 import scala.jdk.CollectionConverters._
 
 import org.apache.spark.{CometListenerBusUtils, SparkConf}
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.sql.comet.{CometNativeScanExec, CometSortExec}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeLike
@@ -163,8 +163,9 @@ object CometNestedCompactionBenchmark extends CometBenchmarkBase {
               s"SELECT id, $lookup AS payload FROM parquetV1Table " +
                 "SORT BY payload NULLS FIRST, id")
           reportPhase("Spark baseline collect")
-          val expected = withSQLConf(sparkOnly) {
-            query.collect().toSeq
+          var expected = Seq.empty[Row]
+          withSQLConf(sparkOnly) {
+            expected = query.collect().toSeq
           }
           require(expected.size == rows)
           withSQLConf(comet: _*) {

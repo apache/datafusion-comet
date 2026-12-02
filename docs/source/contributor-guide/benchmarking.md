@@ -81,19 +81,24 @@ for supported plans and fallback limits.
 
 ## Nested Take Compaction
 
-The native benchmark evaluates Comet's map or array extraction in a DataFusion projection.
-A full sort on the ID column retains the projected nested payload. It uses one partition,
+The Rust benchmark evaluates Comet's map or array extraction in a DataFusion projection.
+A full sort by `id DESC` retains the projected nested payload. It uses one partition,
 8,192 rows per batch, a 16 MiB spill-merge reservation, and uncompressed Arrow IPC spill files.
 Batches use distinct IDs and reuse the nested input buffers.
 
 From `native/`, run the diagnostic before collecting timings:
 
 ```shell
-cargo bench --locked -p datafusion-comet-spark-expr --bench nested_compaction_query -- map-75 128 10 12 --check
-cargo bench --locked -p datafusion-comet-spark-expr --bench nested_compaction_query -- map-75 128 10 12
+cargo bench --locked -p datafusion-comet-spark-expr --bench nested_compaction_query -- --case map-75 128 10 12 --check
+cargo bench --locked -p datafusion-comet-spark-expr --bench nested_compaction_query -- --case map-75 128 10 12
 ```
 
-The arguments are the fixture, DataFusion memory budget in MiB, measured samples, and batches.
+`--case` makes fixture selection explicit and rejects unknown names. The legacy positional form
+still works. Cargo's default bench selection skips this runner, but wildcard selection can include
+it. Without `--case` or `--check`, an unknown filter skips the runner; a filter matching a fixture
+runs that fixture, and no filter runs the default `map-75` case. `--list` exits without querying.
+
+The values after `--case` are the fixture, DataFusion memory budget in MiB, measured samples, and batches.
 `map-75` looks up key 1 in non-null maps with two 128-element array values and about 75% missing
 keys. Use `map-0`, `map-25`, or another percentage to vary the hit rate. The array fixtures are
 `list-short`, `list-empty`, `list-deep`, `list-string`, `list-boolean`, `list-uniform`, and
@@ -123,17 +128,22 @@ transition between them when comparing threshold builds. Hold each case's size a
 fixed across builds, use alternating process order, and record every sample. Change the shared
 threshold in a separate local build for each policy.
 
-For the corresponding Spark queries, run one off-heap budget per process:
+For Spark SQL measurements, run one off-heap budget per process:
 
 ```shell
 COMET_BENCHMARK_OFFHEAP=128m make benchmark-org.apache.spark.sql.benchmark.CometNestedCompactionBenchmark -- map-75 12 10
 ```
 
 The Spark runner also supports `map-0`, `list-short`, and `list-empty`. It compares ordered
-results with Spark and checks that Comet uses native extraction below a full sort in one
-partition without a shuffle. The Spark timings include the Parquet scan, query execution and
-the noop write sink. Spark and DataFusion enforce different memory budgets, so calibrate
-Spark's budgets from its own spill counters.
+results with Spark and checks that Comet evaluates extraction in Rust below a full sort in one
+partition without a shuffle.
+
+The Spark query sorts by `payload NULLS FIRST, id` to keep extraction below the sort, so it
+compares the extracted arrays. The Rust benchmark sorts by `id DESC` and carries the payload
+without comparing it. These workloads differ, so do not directly compare their CPU or spill
+results. The Spark timings include the Parquet scan, query execution and the noop write sink.
+Spark and DataFusion enforce different memory budgets, so calibrate Spark's budgets from its
+own spill counters.
 
 ```{toctree}
 :hidden:

@@ -261,6 +261,7 @@ harness = false
 [[bench]]
 name = "nested_compaction_query"
 harness = false
+bench = false
 
 [[bench]]
 name = "to_time"
