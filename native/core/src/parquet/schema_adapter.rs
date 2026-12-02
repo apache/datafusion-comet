@@ -20,7 +20,9 @@ use crate::parquet::datetime_rebase::{
     resolve_file_rebase_policies, wrap_datetime_rebase, FileRebasePolicies, RebaseReadMode,
     SessionRebaseModes,
 };
-use crate::parquet::field_resolver::{duplicate_name_error, FieldClaim, FieldResolver};
+use crate::parquet::field_resolver::{
+    check_requested_once, duplicate_name_error, FieldClaim, FieldResolver,
+};
 use crate::parquet::name_fold::{fold_name, fold_names, fold_schema_names};
 use crate::parquet::parquet_support::{
     duplicate_parquet_field_error, field_id, match_struct_fields, spark_parquet_convert,
@@ -750,7 +752,9 @@ fn check_nested_conversion(
             // rejections that `combine_checks` raises at open, as errors, are raised by Spark
             // while it decodes, after this check. For those, and only when the group also holds
             // a field requested twice, the error differs.
-            physical_indices.check_requested_once()?;
+            if options.fail_on_field_requested_more_than_once {
+                check_requested_once(target_fields, physical_fields, physical_indices.selected())?;
+            }
             Ok(verdict)
         }
         (
@@ -973,11 +977,6 @@ impl PhysicalExprAdapterFactory for SparkPhysicalExprAdapterFactory {
             &original_folded,
             case_sensitive,
             self.parquet_options.use_field_id,
-            // The logical file schema holds every root of the data schema, not only the roots
-            // the query requests, so it cannot tell which file field is requested twice. Spark
-            // checks its pruned requested schema. `check_file_conversions` checks the required
-            // roots.
-            false,
         );
         let should_match_by_id = resolver.matches_by_id();
 
@@ -1630,15 +1629,10 @@ pub(crate) fn check_file_conversions(
     physical: SchemaRef,
     options: SparkParquetOptions,
 ) -> DataFusionResult<Option<RejectOnNonEmpty>> {
-    let roots = options.fail_on_field_requested_more_than_once.then(|| {
-        (
-            Arc::clone(&physical),
-            options.case_sensitive,
-            options.use_field_id,
-        )
-    });
+    let fail_on_requested_more_than_once = options.fail_on_field_requested_more_than_once;
+    let (case_sensitive, use_field_id) = (options.case_sensitive, options.use_field_id);
     let adapter = SparkPhysicalExprAdapterFactory::new(options, None)
-        .create(Arc::clone(&required), physical)?;
+        .create(Arc::clone(&required), Arc::clone(&physical))?;
     let mut deferred = None;
     for (index, field) in required.fields().iter().enumerate() {
         let expr = adapter.rewrite(Arc::new(Column::new(field.name(), index)))?;
@@ -1651,19 +1645,21 @@ pub(crate) fn check_file_conversions(
             Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
         })?;
     }
-    if let Some((physical, case_sensitive, use_field_id)) = roots {
+    if fail_on_requested_more_than_once {
         let required_folded = fold_schema_names(&required, case_sensitive)?;
         let physical_folded = fold_schema_names(&physical, case_sensitive)?;
-        FieldResolver::new(
+        let resolver = FieldResolver::new(
             required.fields(),
             &required_folded,
             physical.fields(),
             &physical_folded,
             case_sensitive,
             use_field_id,
-            true,
-        )
-        .file_claims()?;
+        );
+        let selected = (0..required.fields().len())
+            .map(|requested| resolver.select(requested).map(|selection| selection.file()))
+            .collect::<DataFusionResult<Vec<_>>>()?;
+        check_requested_once(required.fields(), physical.fields(), &selected)?;
     }
     Ok(deferred)
 }
@@ -5055,7 +5051,6 @@ pub(crate) mod test {
             &physical_folded,
             case_sensitive,
             use_field_id,
-            false,
         );
         super::remap_physical_schema(&resolver).unwrap()
     }

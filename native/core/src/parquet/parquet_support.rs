@@ -546,7 +546,6 @@ pub(crate) fn match_struct_fields(
         from_folded,
         parquet_options.case_sensitive,
         parquet_options.use_field_id,
-        parquet_options.fail_on_field_requested_more_than_once,
     );
     resolver.resolve_all()
 }
@@ -564,9 +563,6 @@ fn parquet_convert_struct_to_struct(
     match (from_type, to_type) {
         (DataType::Struct(from_fields), DataType::Struct(to_fields)) => {
             let matches = match_struct_fields(from_fields, to_fields, parquet_options)?;
-            // The plan-time check raises this first. Raise it here too, before converting any
-            // value, as Spark does before it reads any.
-            matches.check_requested_once()?;
             let from_indices = matches.into_owned();
 
             let mut field_overlap = false;
