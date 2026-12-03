@@ -33,10 +33,10 @@ SELECT lpad(s, 5, pad) FROM test_lpad
 query expect_dispatch(lpad)
 SELECT lpad('hi', len, pad) FROM test_lpad
 
-query expect_dispatch(lpad)
+query expect_native(lpad)
 SELECT lpad('hi', len, 'xy') FROM test_lpad
 
-query expect_dispatch(lpad)
+query expect_native(lpad)
 SELECT lpad('hi', len) FROM test_lpad
 
 query expect_native(lpad)
@@ -54,10 +54,10 @@ query expect_native(lpad)
 SELECT lpad(s, 5, 'x') FROM test_lpad
 
 -- literal + literal + literal
-query expect_dispatch(lpad)
+query expect_native(lpad)
 SELECT lpad('hi', 5, 'x'), lpad('hello', 3, 'x'), lpad('', 3, 'a'), lpad(NULL, 5, 'x')
 
-query expect_dispatch(lpad)
+query expect_native(lpad)
 SELECT lpad('hi', 5, 'xy') FROM test_lpad
 
 -- The string argument references a column but is a scalar for the whole batch when

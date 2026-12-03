@@ -33,10 +33,10 @@ SELECT rpad(s, 5, pad) FROM test_rpad
 query expect_dispatch(rpad)
 SELECT rpad('hi', len, pad) FROM test_rpad
 
-query expect_dispatch(rpad)
+query expect_native(rpad)
 SELECT rpad('hi', len, 'xy') FROM test_rpad
 
-query expect_dispatch(rpad)
+query expect_native(rpad)
 SELECT rpad('hi', len) FROM test_rpad
 
 query expect_native(rpad)
@@ -54,10 +54,10 @@ query expect_native(rpad)
 SELECT rpad(s, 5, 'x') FROM test_rpad
 
 -- literal + literal + literal
-query expect_dispatch(rpad)
+query expect_native(rpad)
 SELECT rpad('hi', 5, 'x'), rpad('hello', 3, 'x'), rpad('', 3, 'a'), rpad(NULL, 5, 'x')
 
-query expect_dispatch(rpad)
+query expect_native(rpad)
 SELECT rpad('hi', 5, 'xy') FROM test_rpad
 
 -- The string argument references a column but is a scalar for the whole batch when
