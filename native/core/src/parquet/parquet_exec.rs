@@ -271,6 +271,7 @@ pub(crate) fn init_datasource_exec(
                 .get_extension::<CometParquetScanOptions>()
                 .filter(|options| options.account_page_memory)
                 .map(|_| &runtime_env.memory_pool),
+            session_config.batch_size(),
         )
         .with_spark_variant_schema(projects_variant)
         .with_require_field_ids(require_field_ids)
@@ -1612,9 +1613,12 @@ mod tests {
         let registered_metrics = metrics.clone_inner();
         let scan_io_metrics = registered_metrics
             .iter()
-            .filter(|metric| metric.value().name().starts_with("scan_io_"))
+            .filter(|metric| {
+                let name = metric.value().name();
+                name.starts_with("scan_io_") || name.starts_with("scan_decode_")
+            })
             .collect::<Vec<_>>();
-        assert_eq!(scan_io_metrics.len(), 13);
+        assert_eq!(scan_io_metrics.len(), 15);
         for metric in scan_io_metrics {
             assert!(metric.labels().is_empty());
             assert_eq!(metric.partition(), None);
@@ -1785,7 +1789,7 @@ mod tests {
             ScanIoSource::ObjectStore,
             &metrics,
         )
-        .with_page_memory(Some(&pool));
+        .with_page_memory(Some(&pool), 8192);
         let mut reader = factory
             .create_reader(
                 0,

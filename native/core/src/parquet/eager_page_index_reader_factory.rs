@@ -95,6 +95,7 @@
 
 use crate::parquet::datetime_rebase::stamp_int96_leaves;
 use crate::parquet::parquet_support::SparkParquetOptions;
+use crate::parquet::scan_decode_memory::{DecodeFiles, DecodeMemory};
 use crate::parquet::schema_adapter::{
     check_file_conversions, RejectOnNonEmpty, NANOS_TIMESTAMP_KEY, REPEATED_PRIMITIVE_KEY,
 };
@@ -157,6 +158,8 @@ struct ScanIoMetrics {
     http_retries: Count,
     data_bytes: Count,
     unreserved_page_bytes: Count,
+    decode_reserved: Count,
+    decode_unreserved: Count,
     metadata_bytes: Count,
     footer_reads: Count,
     footer_bytes: Count,
@@ -175,6 +178,8 @@ impl ScanIoMetrics {
             http_retries: count_counter(metrics, "scan_io_http_retries"),
             data_bytes: byte_counter(metrics, "scan_io_data_bytes"),
             unreserved_page_bytes: byte_counter(metrics, "scan_io_unreserved_page_bytes_total"),
+            decode_reserved: byte_counter(metrics, "scan_decode_reserved_bytes_total"),
+            decode_unreserved: byte_counter(metrics, "scan_decode_unreserved_bytes_total"),
             metadata_bytes: byte_counter(metrics, "scan_io_metadata_bytes"),
             footer_reads: count_counter(metrics, "scan_io_footer_reads"),
             footer_bytes: byte_counter(metrics, "scan_io_footer_bytes"),
@@ -279,6 +284,8 @@ impl ScanPageMemory {
 
 #[derive(Debug)]
 pub struct EagerPageIndexReaderFactory {
+    decode_files: DecodeFiles,
+    batch_size: usize,
     page_memory: Option<Arc<ScanPageMemory>>,
     source: ScanIoSource,
     store: Arc<dyn ObjectStore>,
@@ -319,6 +326,8 @@ impl EagerPageIndexReaderFactory {
             store
         };
         Self {
+            decode_files: DecodeFiles::default(),
+            batch_size: 0,
             page_memory: None,
             source,
             store,
@@ -333,7 +342,12 @@ impl EagerPageIndexReaderFactory {
         }
     }
 
-    pub(crate) fn with_page_memory(mut self, pool: Option<&Arc<dyn MemoryPool>>) -> Self {
+    pub(crate) fn with_page_memory(
+        mut self,
+        pool: Option<&Arc<dyn MemoryPool>>,
+        batch_size: usize,
+    ) -> Self {
+        self.batch_size = batch_size;
         self.page_memory = pool.map(|pool| {
             Arc::new(ScanPageMemory {
                 reservation: MemoryConsumer::new("ParquetScanPages").register(pool),
@@ -434,7 +448,15 @@ impl ParquetFileReaderFactory for EagerPageIndexReaderFactory {
             .get(&partitioned_file.object_meta.location)
             .filter(|(meta, _)| meta == &partitioned_file.object_meta)
             .map(|(_, rejection)| rejection.clone());
+        let decode_memory = self.page_memory.as_ref().map(|memory| {
+            self.decode_files.open(
+                &partitioned_file.object_meta,
+                memory.reservation.new_empty(),
+                self.batch_size,
+            )
+        });
         Ok(Box::new(EagerPageIndexReader {
+            decode_memory,
             page_memory: self.page_memory.clone(),
             file_metrics,
             scan_io_metrics: Arc::clone(&self.scan_io_metrics),
@@ -457,6 +479,7 @@ impl ParquetFileReaderFactory for EagerPageIndexReaderFactory {
 /// does, while instrumenting ranges and overriding metadata fetching. `ParquetFileReader::new`
 /// is crate-private, so the byte-range plumbing is duplicated here rather than delegated.
 struct EagerPageIndexReader {
+    decode_memory: Option<DecodeMemory>,
     page_memory: Option<Arc<ScanPageMemory>>,
     file_metrics: ParquetFileMetrics,
     scan_io_metrics: Arc<ScanIoMetrics>,
@@ -751,6 +774,13 @@ impl AsyncFileReader for EagerPageIndexReader {
                     }
                 }
             };
+            if let Some(decode) = &mut self.decode_memory {
+                decode.observe(
+                    &ranges,
+                    &scan_io_metrics.decode_reserved,
+                    &scan_io_metrics.decode_unreserved,
+                )?;
+            }
             scan_io_metrics
                 .data_bytes
                 .add(bytes.iter().map(Bytes::len).sum());
@@ -824,6 +854,9 @@ impl AsyncFileReader for EagerPageIndexReader {
                     .await?
                 }
             };
+            if let Some(decode) = &self.decode_memory {
+                decode.loaded(&metadata);
+            }
             if cache_enabled {
                 scan_io_metrics.record_metadata_cache_result(storage_reads);
             }

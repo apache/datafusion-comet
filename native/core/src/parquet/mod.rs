@@ -29,3 +29,4 @@ mod field_resolver;
 pub(crate) mod file_error_context;
 mod name_fold;
 pub(crate) mod objectstore;
+mod scan_decode_memory;

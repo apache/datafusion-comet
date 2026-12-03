@@ -256,11 +256,11 @@ object CometConf extends ShimCometConf {
     conf("spark.comet.parquet.pageMemory.enabled")
       .category(CATEGORY_PARQUET)
       .doc(
-        "Reserve task memory for compressed data pages held by Comet's Parquet scan. " +
-          "A cloud read includes the gaps between ranges fetched together. " +
+        "Reserve task memory for compressed Parquet pages and estimate the working memory for " +
+          "decoding fetched columns and building one batch. Cloud reads include fetched gaps. " +
           "A refused reservation allows the scan to continue.")
       .booleanConf
-      .createWithDefault(false)
+      .createWithDefault(true)
 
   val COMET_PARQUET_PREFETCH_NEXT_FILE_METADATA_ENABLED: ConfigEntry[Boolean] =
     conf("spark.comet.parquet.prefetchNextFileMetadata.enabled")

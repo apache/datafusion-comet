@@ -617,8 +617,14 @@ diverge for several structural reasons:
   to reserve show up in the pool.
   With `spark.comet.parquet.pageMemory.enabled`, the Parquet scan also reserves compressed
   page buffers. For cloud stores it charges the merged range before splitting it into pages.
-  For local and custom stores it charges each range the store returns. Footer, page index,
-  Bloom filter, decode, and output allocations are outside this reservation.
+  For local and custom stores it charges each range the store returns. A separate reservation
+  estimates decoder memory on the first data fetch. For each fetched leaf in the current row
+  group it includes up to 1 MiB of uncompressed pages and one batch of values, scaled to the
+  smaller of the configured batch size and the group's row count. Nested estimates use the leaf
+  value count and repetition and definition levels. Later fetches of other leaves, including
+  predicate columns, can raise this estimate. The reader retains its highest granted estimate
+  until close. The estimate excludes footer, page index, and Bloom filter allocations.
+  Set `spark.comet.parquet.pageMemory.enabled=false` to disable both reservations.
 - **Rounding and padding.** Arrow buffers are padded to 64-byte boundaries and builders grow by
   doubling, so a reservation of exactly `n` bytes routinely corresponds to more than `n` bytes of
   heap.
@@ -704,7 +710,7 @@ flowchart TB
       HEAP["JVM heap<br>execution and storage<br>spark.executor.memory"]
       TUNG["Spark Tungsten off-heap<br>TaskMemoryManager"]
       SHUFP["Comet JVM shuffle pages<br>CometUnifiedShuffleMemoryAllocator"]
-      NATRES["Comet native heap, reserved<br>operators that call try_grow<br>includes granted Parquet page bytes when enabled"]
+      NATRES["Comet native heap, reserved<br>operators that call try_grow<br>includes granted Parquet page and decode estimates"]
     end
     subgraph NONE["accounted by nobody"]
       NATUND["Comet native heap, undeclared<br>kernels, array builders, decompression<br>Parquet metadata, unreserved I/O buffers, tokio"]
