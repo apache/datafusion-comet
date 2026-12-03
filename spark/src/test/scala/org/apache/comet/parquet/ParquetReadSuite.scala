@@ -371,6 +371,54 @@ abstract class ParquetReadSuite extends CometTestBase {
     }
   }
 
+  test("binaryAsString reads stored bytes from a decimal-annotated BINARY column") {
+    def checkFile(magic: String): Unit = withTempDir { dir =>
+      val path = new Path(dir.toURI.toString, "decimal.parquet")
+      val schema = MessageTypeParser.parseMessageType("""
+          |message root {
+          |  optional binary s (DECIMAL(4,0));
+          |  optional binary amount (DECIMAL(20,0));
+          |}
+          |""".stripMargin)
+      val writer = createParquetWriter(schema, path)
+      try {
+        Seq(Array[Byte](0x41), Array[Byte](0x00, 0x41), Array[Byte](0x01, 0x42)).foreach {
+          bytes =>
+            val record = new SimpleGroup(schema)
+            val value = Binary.fromConstantByteArray(bytes)
+            record.add(0, value)
+            record.add(1, value)
+            writer.write(record)
+        }
+        writer.write(new SimpleGroup(schema))
+      } finally {
+        writer.close()
+      }
+      val bytes = java.nio.file.Files.readAllBytes(new File(path.toUri).toPath)
+      assert(new String(bytes.take(4), java.nio.charset.StandardCharsets.US_ASCII) == magic)
+      Seq("false", "true").foreach { rowFilter =>
+        withSQLConf(CometConf.COMET_PARQUET_ROW_FILTER_PUSHDOWN_ENABLED.key -> rowFilter) {
+          def df = spark.read.schema("s STRING, amount DECIMAL(20,0)").parquet(path.toString)
+          checkSparkAnswerAndOperator(df, Seq(classOf[CometNativeScanExec]))
+          checkSparkAnswerAndOperator(df.filter("s = 'A'"))
+          checkSparkAnswerAndOperator(df.selectExpr("count(s)"))
+        }
+      }
+    }
+    withSQLConf(SQLConf.PARQUET_BINARY_AS_STRING.key -> "true") {
+      checkFile("PAR1")
+      withSQLConf(
+        "parquet.crypto.factory.class" ->
+          "org.apache.parquet.crypto.keytools.PropertiesDrivenCryptoFactory",
+        "parquet.encryption.kms.client.class" ->
+          "org.apache.parquet.crypto.keytools.mocks.InMemoryKMS",
+        "parquet.encryption.key.list" -> "decimalKey: MDEyMzQ1Njc4OTAxMjM0NQ==",
+        "parquet.encryption.uniform.key" -> "decimalKey") {
+        checkFile("PARE")
+      }
+    }
+  }
+
   test("binaryAsString preserves fixed-length binary conversion errors") {
     withTempDir { dir =>
       val path = new Path(dir.toURI.toString, "fixed.parquet")

@@ -182,6 +182,12 @@ that an embedded `ARROW:schema` types as `Utf8`. Both are read without UTF-8 val
 with the configuration off. The default `false` value continues to return unannotated
 `BINARY` columns as `BinaryType`.
 
+With `binaryAsString` enabled, an explicit top-level `STRING` request for a variable-length Parquet
+`BINARY` column annotated as `DECIMAL` reads the stored bytes, including any leading zero bytes.
+The scan skips the column's decimal min/max statistics because numeric order can differ from byte order.
+For an encrypted file, the scan rereads the footer with the byte schema. A conflicting embedded
+Arrow string type for that decimal column raises a read error on encrypted files.
+
 **Filter pushdown.** While the configuration is enabled, the scan rewrites `=`, `IN` and
 `IS [NOT] NULL` on a top-level string column to compare raw bytes, so `value = 'one'` becomes
 `value = X'6F6E65'`. A valid value decodes to itself, and a malformed one to a string containing

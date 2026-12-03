@@ -483,7 +483,7 @@ fn spark_has_updater(
 ) -> bool {
     // FIXED_LEN_BYTE_ARRAY has a Binary/Decimal updater, but no String updater. Validate the
     // original requested type even when binaryAsString later reads through an intermediate Binary.
-    if options.reject_fixed_binary_as_string
+    if options.binary_as_string
         && matches!(physical_type, DataType::FixedSizeBinary(_))
         && matches!(
             target_type,
