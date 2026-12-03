@@ -77,13 +77,15 @@ FROM reversed_frame
 -- ROWS, offset of 1 or 0: empty or one-row frames, native
 query
 SELECT id,
-  COUNT(*) OVER w AS c, SUM(id) OVER w AS s, MIN(id) OVER w AS mn, MAX(id) OVER w AS mx
+  COUNT(*) OVER w AS c, SUM(id) OVER w AS s, AVG(id) OVER w AS a, MIN(id) OVER w AS mn,
+  MAX(id) OVER w AS mx, FIRST_VALUE(id) OVER w AS fv, LAST_VALUE(id) OVER w AS lv
 FROM reversed_frame
 WINDOW w AS (PARTITION BY p ORDER BY i, id ROWS BETWEEN 1 FOLLOWING AND CURRENT ROW)
 
 query
 SELECT id,
-  COUNT(*) OVER w AS c, SUM(id) OVER w AS s, MIN(id) OVER w AS mn, MAX(id) OVER w AS mx
+  COUNT(*) OVER w AS c, SUM(id) OVER w AS s, AVG(id) OVER w AS a, MIN(id) OVER w AS mn,
+  MAX(id) OVER w AS mx, FIRST_VALUE(id) OVER w AS fv, LAST_VALUE(id) OVER w AS lv
 FROM reversed_frame
 WINDOW w AS (PARTITION BY p ORDER BY i DESC, id ROWS BETWEEN CURRENT ROW AND 1 PRECEDING)
 
@@ -115,38 +117,38 @@ SELECT id, COUNT(*) OVER (ORDER BY i RANGE BETWEEN 0 FOLLOWING AND CURRENT ROW) 
 FROM reversed_frame
 
 -- RANGE with a NaN offset, both sort directions
-query expect_fallback(RANGE frame with a non-finite offset is not supported)
+query expect_fallback(Unsupported RANGE frame lower offset)
 SELECT id, COUNT(*) OVER w AS c, SUM(id) OVER w AS s
 FROM non_finite_frame
 WINDOW w AS (ORDER BY x RANGE BETWEEN CAST('NaN' AS DOUBLE) PRECEDING AND CURRENT ROW)
 
-query expect_fallback(RANGE frame with a non-finite offset is not supported)
+query expect_fallback(Unsupported RANGE frame lower offset)
 SELECT id, COUNT(*) OVER w AS c, SUM(id) OVER w AS s
 FROM non_finite_frame
 WINDOW w AS (ORDER BY x DESC RANGE BETWEEN CAST('NaN' AS DOUBLE) PRECEDING AND CURRENT ROW)
 
-query expect_fallback(RANGE frame with a non-finite offset is not supported)
+query expect_fallback(Unsupported RANGE frame lower offset)
 SELECT id, COUNT(*) OVER w AS c, SUM(id) OVER w AS s
 FROM non_finite_frame
 WINDOW w AS (ORDER BY x RANGE BETWEEN CAST('NaN' AS DOUBLE) FOLLOWING AND CURRENT ROW)
 
-query expect_fallback(RANGE frame with a non-finite offset is not supported)
+query expect_fallback(Unsupported RANGE frame upper offset)
 SELECT id, COUNT(*) OVER w AS c, SUM(id) OVER w AS s
 FROM non_finite_frame
 WINDOW w AS (ORDER BY x DESC RANGE BETWEEN 1 PRECEDING AND CAST('NaN' AS DOUBLE) FOLLOWING)
 
 -- RANGE with an infinite offset over infinite keys (Infinity - Infinity is NaN)
-query expect_fallback(RANGE frame with a non-finite offset is not supported)
+query expect_fallback(Unsupported RANGE frame lower offset)
 SELECT id, COUNT(*) OVER w AS c, SUM(id) OVER w AS s
 FROM non_finite_frame
 WINDOW w AS (ORDER BY x RANGE BETWEEN CAST('Infinity' AS DOUBLE) PRECEDING AND CURRENT ROW)
 
-query expect_fallback(RANGE frame with a non-finite offset is not supported)
+query expect_fallback(Unsupported RANGE frame upper offset)
 SELECT id, COUNT(*) OVER w AS c, SUM(id) OVER w AS s
 FROM non_finite_frame
 WINDOW w AS (ORDER BY x DESC RANGE BETWEEN CURRENT ROW AND CAST('Infinity' AS DOUBLE) FOLLOWING)
 
-query expect_fallback(RANGE frame with a non-finite offset is not supported)
+query expect_fallback(Unsupported RANGE frame lower offset)
 SELECT id, COUNT(*) OVER w AS c, SUM(id) OVER w AS s
 FROM non_finite_frame
 WINDOW w AS (ORDER BY x RANGE BETWEEN CAST('-Infinity' AS DOUBLE) FOLLOWING AND CURRENT ROW)

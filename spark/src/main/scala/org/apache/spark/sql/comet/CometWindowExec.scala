@@ -43,59 +43,6 @@ object CometWindowExec extends CometOperatorSerde[WindowExec] {
   override def enabledConfig: Option[ConfigEntry[Boolean]] = Some(
     CometConf.COMET_EXEC_WINDOW_ENABLED)
 
-  // The offset of a ROWS frame bound: negative for PRECEDING, positive for FOLLOWING. None for
-  // CURRENT ROW, an unbounded side, and an offset this serde rejects when it serializes the bound.
-  private def rowsOffset(bound: Expression): Option[Long] = bound match {
-    case _: SpecialFrameBoundary => None
-    case e =>
-      try {
-        e.eval() match {
-          case i: java.lang.Integer => Some(i.longValue())
-          case l: java.lang.Long => Some(l.longValue())
-          case _ => None
-        }
-      } catch {
-        case _: Exception => None
-      }
-  }
-
-  private def isNonFiniteBound(bound: Expression): Boolean = bound match {
-    case _: SpecialFrameBoundary => false
-    case e =>
-      try {
-        e.eval() match {
-          case f: java.lang.Float => f.isNaN || f.isInfinite
-          case d: java.lang.Double => d.isNaN || d.isInfinite
-          case _ => false
-        }
-      } catch {
-        case _: Exception => false
-      }
-  }
-
-  // A frame bound in Spark's SQL wording for a fallback reason. Spark folds `2 PRECEDING` into
-  // the literal -2, which `sql` would print as is.
-  private def boundDescription(bound: Expression): String = bound match {
-    case CurrentRow => "CURRENT ROW"
-    case UnboundedPreceding => "UNBOUNDED PRECEDING"
-    case UnboundedFollowing => "UNBOUNDED FOLLOWING"
-    case e =>
-      val value =
-        try {
-          Option(e.eval())
-        } catch {
-          case _: Exception => None
-        }
-      value match {
-        case Some(f: java.lang.Float) if f.isNaN => "NaN"
-        case Some(d: java.lang.Double) if d.isNaN => "NaN"
-        case Some(v) =>
-          val text = v.toString
-          if (text.startsWith("-")) s"${text.substring(1)} PRECEDING" else s"$text FOLLOWING"
-        case None => e.sql
-      }
-  }
-
   override def convert(
       op: WindowExec,
       builder: Operator.Builder,
@@ -598,31 +545,6 @@ object CometWindowExec extends CometOperatorSerde[WindowExec] {
       case _ =>
     }
 
-    // Spark accepts a ROWS frame whose lower bound lies after its upper bound when one of them is
-    // CURRENT ROW, such as `2 FOLLOWING AND CURRENT ROW`, and evaluates every frame as empty. For
-    // an offset of 2 or more DataFusion computes a range whose start is past its end, and its
-    // sliding accumulator fails on that range; an offset of 1 gives an empty range, as in Spark.
-    // RANGE frames in this order are rejected by rangeBoundLiteral. A NaN RANGE offset, or an
-    // infinite one applied to an infinite key, gives a NaN bound that DataFusion's range search
-    // does not compare the way Spark does, in either sort direction.
-    f match {
-      case SpecifiedWindowFrame(RangeFrame, lb, ub) if Seq(lb, ub).exists(isNonFiniteBound) =>
-        withFallbackReason(
-          windowExpr,
-          "RANGE frame with a non-finite offset is not supported: " +
-            s"${boundDescription(lb)} AND ${boundDescription(ub)}")
-        return None
-      case SpecifiedWindowFrame(RowFrame, lb, ub)
-          if (ub == CurrentRow && rowsOffset(lb).exists(_ >= 2)) ||
-            (lb == CurrentRow && rowsOffset(ub).exists(_ <= -2)) =>
-        withFallbackReason(
-          windowExpr,
-          s"ROWS frame with lower bound ${boundDescription(lb)} after upper bound " +
-            s"${boundDescription(ub)} is not supported")
-        return None
-      case _ =>
-    }
-
     val (frameType, lowerBound, upperBound) = f match {
       case SpecifiedWindowFrame(frameType, lBound, uBound) =>
         val frameProto = frameType match {
@@ -643,6 +565,17 @@ object CometWindowExec extends CometOperatorSerde[WindowExec] {
               .build()
           case e =>
             val preceding = boundOffset(e, frameType, isLower = true, output) match {
+              // Spark accepts a ROWS frame whose lower bound lies after its upper bound when the
+              // other bound is CURRENT ROW, such as `2 FOLLOWING AND CURRENT ROW`, and evaluates
+              // every frame as empty. For an offset of 2 or more DataFusion computes a range whose
+              // start is past its end, and its sliding accumulator fails on that range; an offset
+              // of 1 gives an empty range, as in Spark. RANGE frames in this order are rejected by
+              // rangeBoundLiteral.
+              case Right(RowOffset(offset)) if uBound == CurrentRow && offset >= 2 =>
+                withFallbackReason(
+                  windowExpr,
+                  reversedRowsFrame(s"$offset FOLLOWING", "CURRENT ROW"))
+                return None
               case Right(RowOffset(offset)) =>
                 OperatorOuterClass.Preceding
                   .newBuilder()
@@ -676,6 +609,11 @@ object CometWindowExec extends CometOperatorSerde[WindowExec] {
               .build()
           case e =>
             val following = boundOffset(e, frameType, isLower = false, output) match {
+              case Right(RowOffset(offset)) if lBound == CurrentRow && offset <= -2 =>
+                withFallbackReason(
+                  windowExpr,
+                  reversedRowsFrame("CURRENT ROW", s"${-offset} PRECEDING"))
+                return None
               case Right(RowOffset(offset)) =>
                 OperatorOuterClass.Following
                   .newBuilder()
@@ -794,6 +732,9 @@ object CometWindowExec extends CometOperatorSerde[WindowExec] {
       }
   }
 
+  private def reversedRowsFrame(lower: String, upper: String): String =
+    s"ROWS frame with lower bound $lower after upper bound $upper is not supported"
+
   private sealed trait BoundOffset
   private case class RowOffset(offset: Long) extends BoundOffset
   private case class RangeOffset(literal: LiteralOuterClass.Literal) extends BoundOffset
@@ -859,9 +800,13 @@ object CometWindowExec extends CometOperatorSerde[WindowExec] {
       case l: java.lang.Long =>
         if (l.longValue() == Long.MinValue) return None
         (java.lang.Long.signum(l.longValue()), java.lang.Long.valueOf(Math.abs(l.longValue())))
+      // A NaN offset, or an infinite one applied to an infinite key, gives a NaN bound that
+      // DataFusion's range search does not compare the way Spark does, in either sort direction.
       case f: java.lang.Float =>
+        if (f.isNaN || f.isInfinite) return None
         (Math.signum(f.doubleValue()).toInt, java.lang.Float.valueOf(Math.abs(f.floatValue())))
       case d: java.lang.Double =>
+        if (d.isNaN || d.isInfinite) return None
         (Math.signum(d.doubleValue()).toInt, java.lang.Double.valueOf(Math.abs(d.doubleValue())))
       case d: Decimal =>
         (d.toBigDecimal.signum, d.abs)
