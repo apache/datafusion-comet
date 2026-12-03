@@ -609,7 +609,7 @@ mod tests {
         // valid values or raise an ANSI error, and the scan must still find a value that doesn't
         // fit in a valid slot after it, next to it or at the end.
         let n = 70;
-        for i in 0..n - 1 {
+        for i in 0..n {
             let mut values = vec![5_i128; n];
             let mut valid = vec![true; n];
             values[i] = 1000;
@@ -621,7 +621,8 @@ mod tests {
                 let out = eval_array(&array_check_overflow(3, 0, fail_on_error), &batch);
                 assert_eq!(out.iter().collect::<Vec<_>>(), expected, "null slot {i}");
             }
-            for j in [i + 1, n - 1] {
+            // A null slot in the last row has no valid slot after it.
+            for j in [i + 1, n - 1].into_iter().filter(|&j| i < j && j < n) {
                 let mut values = values.clone();
                 values[j] = -1000;
                 let batch = array_batch_with_null_slots(values, valid.clone());

@@ -132,6 +132,43 @@ fn criterion_benchmark(c: &mut Criterion) {
     c.bench_function("check_overflow: no overflow, null slot out of range", |b| {
         b.iter(|| black_box(legacy.evaluate(black_box(&null_slot_overflow)).unwrap()))
     });
+
+    // The `with nulls` and `dense nulls` shapes with a value that doesn't fit in every null slot.
+    // A scan over every slot meets one at each null slot, so these are the costliest inputs for
+    // a scan that reads the null bitmap only at a value that doesn't fit.
+    let null_slots_overflow = overflow_in_null_slots(&no_overflow_nulls);
+    let dense_null_slots_overflow = overflow_in_null_slots(&no_overflow_dense_nulls);
+    c.bench_function(
+        "check_overflow: no overflow, null slots out of range",
+        |b| b.iter(|| black_box(legacy.evaluate(black_box(&null_slots_overflow)).unwrap())),
+    );
+    c.bench_function(
+        "check_overflow: no overflow, dense null slots out of range",
+        |b| {
+            b.iter(|| {
+                black_box(
+                    legacy
+                        .evaluate(black_box(&dense_null_slots_overflow))
+                        .unwrap(),
+                )
+            })
+        },
+    );
+}
+
+/// `batch` with `OVERFLOW_VALUE` in every null slot. The slots stay null, so nothing overflows.
+fn overflow_in_null_slots(batch: &RecordBatch) -> RecordBatch {
+    let array = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .unwrap();
+    let values: Vec<i128> = array.iter().map(|v| v.unwrap_or(OVERFLOW_VALUE)).collect();
+    let array = Decimal128Array::new(values.into(), array.nulls().cloned())
+        .with_precision_and_scale(IN_PRECISION, SCALE)
+        .unwrap();
+    let schema = Schema::new(vec![Field::new("d", array.data_type().clone(), true)]);
+    RecordBatch::try_new(Arc::new(schema), vec![Arc::new(array)]).unwrap()
 }
 
 criterion_group!(benches, criterion_benchmark);
