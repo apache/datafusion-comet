@@ -5595,7 +5595,7 @@ class CometIcebergWriteActionSuite
               }
             }
             assert(successful.snapshotDelta == 1)
-            val _ = assertJvmRequiredWrite(successful.plans)
+            assertJvmRequiredWrite(successful.plans)
             assert(
               successful.plans.forall(p =>
                 collectWithSubqueries(p) {
@@ -5627,7 +5627,7 @@ class CometIcebergWriteActionSuite
             withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
               referenceFailure = intercept[Exception](appendInvalid(reference))
             }
-            val _ = assertJvmRequiredWrite(candidatePlans)
+            assertJvmRequiredWrite(candidatePlans)
             Seq(candidate, reference).foreach(assertEmptyWriteAborted)
             val expected = causeChain(referenceFailure).last
             assert(expected.isInstanceOf[IllegalArgumentException], expected.toString)
