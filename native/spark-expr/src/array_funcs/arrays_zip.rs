@@ -43,23 +43,26 @@ impl SparkArraysZipFunc {
     pub fn new(values: Vec<Arc<dyn PhysicalExpr>>, names: Vec<String>) -> Self {
         Self { values, names }
     }
-    fn fields(&self, schema: &Schema) -> Result<Vec<Field>> {
-        let mut fields: Vec<Field> = Vec::with_capacity(self.values.len());
-        for (i, v) in self.values.iter().enumerate() {
-            let element_type = match (*v).as_ref().data_type(schema)? {
-                List(field) | LargeList(field) | FixedSizeList(field, _) => {
-                    field.data_type().clone()
-                }
-                Null => Null,
-                dt => {
-                    return exec_err!("arrays_zip expects array arguments, got {dt}");
-                }
-            };
-            fields.push(Field::new(self.names[i].to_string(), element_type, true));
-        }
-
-        Ok(fields)
+    fn fields(&self, schema: &Schema) -> Result<Fields> {
+        self.values
+            .iter()
+            .zip(&self.names)
+            .map(
+                |(value, name)| match value.return_field(schema)?.data_type() {
+                    List(item) | LargeList(item) | FixedSizeList(item, _) => {
+                        Ok(zipped_field(item, name))
+                    }
+                    Null => Ok(Field::new(name, Null, true)),
+                    dt => exec_err!("arrays_zip expects array arguments, got {dt}"),
+                },
+            )
+            .collect()
     }
+}
+
+/// The input's item field under its Spark name, nullable because shorter arrays are padded with nulls.
+fn zipped_field(item: &Field, name: &str) -> Field {
+    item.clone().with_name(name).with_nullable(true)
 }
 
 impl Display for SparkArraysZipFunc {
@@ -74,9 +77,8 @@ impl Display for SparkArraysZipFunc {
 
 impl PhysicalExpr for SparkArraysZipFunc {
     fn data_type(&self, input_schema: &Schema) -> Result<DataType> {
-        let fields = self.fields(input_schema)?;
         Ok(List(Arc::new(Field::new_list_field(
-            DataType::Struct(Fields::from(fields)),
+            DataType::Struct(self.fields(input_schema)?),
             false,
         ))))
     }
@@ -168,7 +170,7 @@ pub fn arrays_zip_inner(args: &[ArrayRef], names: Vec<String>) -> Result<ArrayRe
     // Build a type-erased ListColumnView for each argument.
     // None means the argument is Null-typed (all nulls, no backing data).
     let mut views: Vec<Option<ListColumnView>> = Vec::with_capacity(args.len());
-    let mut element_types: Vec<DataType> = Vec::with_capacity(args.len());
+    let mut struct_fields: Vec<Field> = Vec::with_capacity(args.len());
 
     for (i, arg) in args.iter().enumerate() {
         match arg.data_type() {
@@ -177,7 +179,7 @@ pub fn arrays_zip_inner(args: &[ArrayRef], names: Vec<String>) -> Result<ArrayRe
                 let raw_offsets = arr.value_offsets();
                 let offsets: Vec<usize> = raw_offsets.iter().map(|&o| o as usize).collect();
                 let is_null = (0..num_rows).map(|row| arr.is_null(row)).collect();
-                element_types.push(field.data_type().clone());
+                struct_fields.push(zipped_field(field, &names[i]));
                 views.push(Some(ListColumnView {
                     values: Arc::clone(arr.values()),
                     offsets,
@@ -189,7 +191,7 @@ pub fn arrays_zip_inner(args: &[ArrayRef], names: Vec<String>) -> Result<ArrayRe
                 let raw_offsets = arr.value_offsets();
                 let offsets: Vec<usize> = raw_offsets.iter().map(|&o| o as usize).collect();
                 let is_null = (0..num_rows).map(|row| arr.is_null(row)).collect();
-                element_types.push(field.data_type().clone());
+                struct_fields.push(zipped_field(field, &names[i]));
                 views.push(Some(ListColumnView {
                     values: Arc::clone(arr.values()),
                     offsets,
@@ -201,7 +203,7 @@ pub fn arrays_zip_inner(args: &[ArrayRef], names: Vec<String>) -> Result<ArrayRe
                 let size = *size as usize;
                 let offsets: Vec<usize> = (0..=num_rows).map(|row| row * size).collect();
                 let is_null = (0..num_rows).map(|row| arr.is_null(row)).collect();
-                element_types.push(field.data_type().clone());
+                struct_fields.push(zipped_field(field, &names[i]));
                 views.push(Some(ListColumnView {
                     values: Arc::clone(arr.values()),
                     offsets,
@@ -209,7 +211,7 @@ pub fn arrays_zip_inner(args: &[ArrayRef], names: Vec<String>) -> Result<ArrayRe
                 }));
             }
             Null => {
-                element_types.push(Null);
+                struct_fields.push(Field::new(&names[i], Null, true));
                 views.push(None);
             }
             dt => {
@@ -224,12 +226,7 @@ pub fn arrays_zip_inner(args: &[ArrayRef], names: Vec<String>) -> Result<ArrayRe
         .map(|v| v.as_ref().map(|view| view.values.to_data()))
         .collect();
 
-    let struct_fields: Fields = element_types
-        .iter()
-        .enumerate()
-        .map(|(i, dt)| Field::new(names[i].to_string(), dt.clone(), true))
-        .collect::<Vec<_>>()
-        .into();
+    let struct_fields = Fields::from(struct_fields);
 
     // Create a MutableArrayData builder per column. For None (Null-typed)
     // args we only need extend_nulls, so we track them separately.
@@ -298,17 +295,10 @@ pub fn arrays_zip_inner(args: &[ArrayRef], names: Vec<String>) -> Result<ArrayRe
     // Assemble struct columns from builders.
     let struct_columns: Vec<ArrayRef> = builders
         .into_iter()
-        .zip(element_types.iter())
-        .map(|(builder, elem_type)| match builder {
+        .zip(struct_fields.iter())
+        .map(|(builder, field)| match builder {
             Some(b) => arrow::array::make_array(b.freeze()),
-            None => new_null_array(
-                if elem_type.is_null() {
-                    &Null
-                } else {
-                    elem_type
-                },
-                total_values,
-            ),
+            None => new_null_array(field.data_type(), total_values),
         })
         .collect();
 
@@ -333,4 +323,69 @@ pub fn arrays_zip_inner(args: &[ArrayRef], names: Vec<String>) -> Result<ArrayRe
     )?;
 
     Ok(Arc::new(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::BinaryArray;
+    use datafusion::physical_expr::expressions::Column;
+    use std::collections::HashMap;
+
+    #[test]
+    fn zipped_struct_keeps_the_item_fields() -> Result<()> {
+        let tagged_item =
+            |extension: &str| {
+                Arc::new(Field::new("element", DataType::Binary, true).with_metadata(
+                    HashMap::from([("ARROW:extension:name".to_string(), extension.to_string())]),
+                ))
+            };
+        let geometries = ListArray::try_new(
+            tagged_item("geoarrow.wkb"),
+            OffsetBuffer::from_lengths([2, 1]),
+            Arc::new(BinaryArray::from_vec(vec![b"g1", b"g2", b"g3"])),
+            None,
+        )?;
+        let documents = ListArray::try_new(
+            tagged_item("arrow.json"),
+            OffsetBuffer::from_lengths([1, 2]),
+            Arc::new(BinaryArray::from_vec(vec![b"{}", b"[]", b"42"])),
+            None,
+        )?;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("g", geometries.data_type().clone(), true),
+            Field::new("j", documents.data_type().clone(), true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(geometries), Arc::new(documents)],
+        )?;
+        let expr = SparkArraysZipFunc::new(
+            vec![Arc::new(Column::new("g", 0)), Arc::new(Column::new("j", 1))],
+            vec!["g".to_string(), "j".to_string()],
+        );
+
+        let field = expr.return_field(&schema)?;
+        let List(item) = field.data_type() else {
+            panic!("expected a list, got {}", field.data_type());
+        };
+        let DataType::Struct(children) = item.data_type() else {
+            panic!("expected a struct, got {}", item.data_type());
+        };
+        assert_eq!(children[0].name(), "g");
+        assert_eq!(
+            children[0].metadata()["ARROW:extension:name"],
+            "geoarrow.wkb"
+        );
+        assert_eq!(children[1].name(), "j");
+        assert_eq!(children[1].metadata()["ARROW:extension:name"], "arrow.json");
+        assert!(children.iter().all(|child| child.is_nullable()));
+
+        let zipped = expr.evaluate(&batch)?.into_array(batch.num_rows())?;
+        assert_eq!(zipped.data_type(), field.data_type());
+        let zipped = as_list_array(&zipped)?;
+        assert_eq!(zipped.value_length(0), 2);
+        assert_eq!(zipped.value_length(1), 2);
+        Ok(())
+    }
 }
