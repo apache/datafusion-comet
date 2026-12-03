@@ -79,8 +79,8 @@ because the codegen dispatcher covers only scalar expressions; see the
 Spark's `StringType` can hold arbitrary bytes, including sequences that are not valid UTF-8 (for
 example `CAST(X'FF' AS STRING)`). Arrow's string type requires valid UTF-8, so Comet cannot store
 the raw bytes in an Arrow string. When Comet produces a string from arbitrary bytes (such as
-`CAST(binary AS string)`, a columnar shuffle, or a nested Parquet BINARY value read as a string),
-it decodes them the same way the JVM does
+`CAST(binary AS string)`, a columnar shuffle, or the top-level and nested Parquet BINARY reads
+described below), it decodes them the same way the JVM does
 (`new String(bytes, UTF_8)`), replacing each ill-formed sequence with the Unicode replacement
 character `U+FFFD`. Spark itself applies the identical replacement whenever such a string is
 materialized (collected, printed, or passed to most string functions), so the rendered result
@@ -109,8 +109,9 @@ a result:
   or map value. It also decodes top-level columns that reach its schema adapter as binary, including
   unannotated columns read as Arrow `Binary` with the setting on. If a `JSON` annotation or an
   embedded `ARROW:schema` identifies a top-level column as `Utf8`, Comet reads it without UTF-8
-  validation even with the setting on. Top-level values read through the read schema and map keys
-  can also reach Arrow unchecked. See
+  validation even with the setting on. With the setting off, top-level values read through an
+  explicit string schema can reach Arrow unchecked. Map keys can reach Arrow unchecked with
+  either setting. See
   [Parquet](../parquet.md#reads-that-differ-from-spark).
 - **Text files.** Spark's Text reader keeps the bytes of each line as they are, so a Text file in an
   encoding other than UTF-8, such as Latin-1, holds strings that are not valid UTF-8. Comet decodes
