@@ -1442,13 +1442,12 @@ class CometExecSuite extends CometTestBase {
   }
 
   // The V2 form of the test above (#4145): a DSv2 scan bridged by CometSparkToColumnarExec keeps
-  // its AQE DPP subquery in runtimeFilters, which the rule must rewrite inside the bridge too.
-  test("AQE DPP: V2 BatchScan bridged by CometSparkToColumnarExec keeps DPP") {
+  // its DPP subquery in runtimeFilters, which the rule must rewrite inside the bridge too.
+  test("DPP: V2 BatchScan bridged by CometSparkToColumnarExec keeps DPP") {
     import testImplicits._
     withSQLConf(
       "spark.sql.catalog.testcat" -> classOf[InMemoryTableCatalog].getName,
       "spark.sql.defaultCatalog" -> "testcat",
-      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
       SQLConf.DYNAMIC_PARTITION_PRUNING_REUSE_BROADCAST_ONLY.key -> "true",
       CometConf.COMET_SPARK_TO_ARROW_ENABLED.key -> "true",
       CometConf.COMET_SPARK_TO_ARROW_SUPPORTED_OPERATOR_LIST.key -> "BatchScan") {
@@ -1464,27 +1463,46 @@ class CometExecSuite extends CometTestBase {
         .write
         .saveAsTable("dpp_bridged_dim_v2")
       try {
-        val df = sql("""SELECT f.amount, f.store_id
-            |FROM dpp_bridged_fact_v2 f JOIN dpp_bridged_dim_v2 d ON f.store_id = d.store_id
-            |WHERE d.country = '3'""".stripMargin)
-        val (_, cometPlan) = checkSparkAnswer(df)
+        for (aqe <- Seq(true, false)) {
+          withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
+            val df = sql("""SELECT f.amount, f.store_id
+                |FROM dpp_bridged_fact_v2 f JOIN dpp_bridged_dim_v2 d ON f.store_id = d.store_id
+                |WHERE d.country = '3'""".stripMargin)
+            val (_, cometPlan) = checkSparkAnswer(df)
 
-        val bridged = collect(cometPlan) { case c: CometSparkToColumnarExec =>
-          c.child
-        }.collect {
-          case s: BatchScanExec
-              if s.runtimeFilters.exists(_.isInstanceOf[DynamicPruningExpression]) =>
-            s
+            val bridged = collect(cometPlan) { case c: CometSparkToColumnarExec =>
+              c.child
+            }.collect {
+              case s: BatchScanExec
+                  if s.runtimeFilters.exists(_.isInstanceOf[DynamicPruningExpression]) =>
+                s
+            }
+            assert(
+              bridged.size == 1,
+              s"aqe=$aqe: expected one bridged DPP scan:\n${cometPlan.treeString}")
+            assert(
+              collect(cometPlan) { case j: CometBroadcastHashJoinExec => j }.nonEmpty,
+              s"aqe=$aqe: expected a Comet broadcast hash join:\n${cometPlan.treeString}")
+            if (aqe) {
+              assertAqeDppShape(cometPlan, expectedCometSubqueryBroadcasts = Some(1))
+            } else {
+              val subqueries = collectWithSubqueries(cometPlan) {
+                case s: CometSubqueryBroadcastExec => s
+              }
+              assert(
+                subqueries.size == 1,
+                s"aqe=$aqe: expected one CometSubqueryBroadcastExec:\n${cometPlan.treeString}")
+              val reused = collectWithSubqueries(cometPlan) { case e: ReusedExchangeExec => e }
+              assert(
+                reused.size == 1,
+                s"aqe=$aqe: expected the join's broadcast to be reused:\n${cometPlan.treeString}")
+            }
+            // The dimension filter keeps store 3 only, so DPP reads 10 of the 100 fact rows.
+            assert(
+              bridged.head.metrics("numOutputRows").value == 10,
+              s"aqe=$aqe: expected DPP to prune to 10 rows:\n${cometPlan.treeString}")
+          }
         }
-        assert(bridged.size == 1, s"Expected one bridged DPP scan:\n${cometPlan.treeString}")
-        assert(
-          collect(cometPlan) { case j: CometBroadcastHashJoinExec => j }.nonEmpty,
-          s"Expected a Comet broadcast hash join:\n${cometPlan.treeString}")
-        assertAqeDppShape(cometPlan, expectedCometSubqueryBroadcasts = Some(1))
-        // The dimension filter keeps store 3 only, so DPP reads 10 of the 100 fact rows.
-        assert(
-          bridged.head.metrics("numOutputRows").value == 10,
-          s"Expected DPP to prune to 10 rows:\n${cometPlan.treeString}")
       } finally {
         sql("DROP TABLE IF EXISTS testcat.dpp_bridged_fact_v2")
         sql("DROP TABLE IF EXISTS testcat.dpp_bridged_dim_v2")
@@ -2036,7 +2054,7 @@ class CometExecSuite extends CometTestBase {
     // Comet BHJ, CometPlanAdaptiveDynamicPruningFilters falls into its Spark-native
     // branch and produces SubqueryBroadcastExec instead of CometSubqueryBroadcastExec.
     // DPP is still correct and broadcast reuse still fires, so we branch the
-    // assertion by version rather than skipping the whole test. "AQE DPP: V2 BatchScan bridged by
+    // assertion by version rather than skipping the whole test. "DPP: V2 BatchScan bridged by
     // CometSparkToColumnarExec keeps DPP" covers the V2 scan bridged to Arrow.
     val factData = Seq(
       (1000, 1, 1, 10),
