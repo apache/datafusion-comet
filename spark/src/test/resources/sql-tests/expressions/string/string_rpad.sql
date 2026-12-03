@@ -40,6 +40,9 @@ query expect_native(rpad)
 SELECT rpad('hi', len) FROM test_rpad
 
 query expect_native(rpad)
+SELECT rpad('hi', len, '中文'), rpad('é', len, '🙂'), rpad('hi', len, ''), rpad('café中文', len, '') FROM test_rpad
+
+query expect_native(rpad)
 SELECT rpad(s, len) FROM test_rpad
 
 -- column + column + literal
