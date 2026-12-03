@@ -8098,6 +8098,50 @@ class CometIcebergNativeSuite
     }
   }
 
+  test("variant columns added after files were written read natively") {
+    assume(isSpark40Plus, "VARIANT type requires Spark 4.0+")
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    assume(icebergVersionAtLeast(1, 10), "VARIANT type requires Iceberg 1.10+")
+    withTempIcebergDir { warehouseDir =>
+      withSQLConf(
+        "spark.sql.catalog.test_cat" -> "org.apache.iceberg.spark.SparkCatalog",
+        "spark.sql.catalog.test_cat.type" -> "hadoop",
+        "spark.sql.catalog.test_cat.warehouse" -> warehouseDir.getAbsolutePath,
+        CometConf.COMET_ENABLED.key -> "true",
+        CometConf.COMET_EXEC_ENABLED.key -> "true",
+        CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "true") {
+        val table = "test_cat.db.variant_added_column"
+        try {
+          spark.sql(
+            s"CREATE TABLE $table (id BIGINT, nested STRUCT<label: STRING>) USING iceberg " +
+              "TBLPROPERTIES ('format-version' = '3')")
+          spark.sql(s"""
+            INSERT INTO $table VALUES
+              (1, named_struct('label', 'old')),
+              (2, NULL)
+          """)
+          spark.sql(s"ALTER TABLE $table ADD COLUMN data VARIANT")
+          spark.sql(s"ALTER TABLE $table ADD COLUMN nested.data VARIANT")
+          spark.sql(s"""
+            INSERT INTO $table VALUES
+              (3, named_struct('label', 'new', 'data', parse_json('{"num": 3}')),
+               parse_json('{"num": 30}')),
+              (4, named_struct('label', NULL, 'data', NULL), NULL)
+          """)
+
+          checkIcebergNativeScan(s"SELECT id, to_json(data) FROM $table ORDER BY id")
+          checkIcebergNativeScan(
+            s"SELECT id, nested.label, to_json(nested.data) FROM $table ORDER BY id")
+          checkIcebergNativeScanFallback(
+            s"SELECT id, to_json(nested.data) FROM $table ORDER BY id",
+            "Structs whose fields were all added by Iceberg schema evolution")
+        } finally {
+          spark.sql(s"DROP TABLE IF EXISTS $table PURGE")
+        }
+      }
+    }
+  }
+
   test("unprojected variant columns do not disable native Iceberg scans") {
     assume(isSpark40Plus, "VARIANT type requires Spark 4.0+")
     assume(icebergAvailable, "Iceberg not available in classpath")

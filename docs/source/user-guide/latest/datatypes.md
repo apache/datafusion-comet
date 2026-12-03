@@ -114,7 +114,11 @@ Parquet timestamp inference settings. Support for Spark's whole-value pushdown r
 by [#5519](https://github.com/apache/datafusion-comet/issues/5519). Nested Variant columns, pushed-down
 Variant field extraction, expressions, writes, shuffle and spill, Python operators, and encrypted
 files fall back to Spark. Native Iceberg scans read Variant columns at any depth, shredded or not,
-except in tables with equality deletes keyed on a Variant column. Spark also handles columnar-to-row
+except in tables with equality deletes keyed on a Variant column. A native Iceberg scan fails a
+query that reads a Variant column from a data file with neither Parquet field ids nor a name
+mapping, because the planner cannot see this case before the files are opened (see
+[Reads that differ from Spark](iceberg.md#reads-that-differ-from-spark) and
+[apache/iceberg-rust#3808](https://github.com/apache/iceberg-rust/issues/3808)). Spark also handles columnar-to-row
 conversion of the native scan output and strict reads with `allowReadingShredded=false`. Broader
 support is tracked by [#4295](https://github.com/apache/datafusion-comet/issues/4295) and
 [#3983](https://github.com/apache/datafusion-comet/issues/3983).

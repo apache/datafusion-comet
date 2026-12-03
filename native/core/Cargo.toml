@@ -90,6 +90,9 @@ object_store_opendal = { version = "0.60.5", optional = true }
 hdfs-sys = {version = "0.3.1", optional = true, features = ["hdfs_3_3"]}
 # Not optional: the location-scoped Iceberg storage recognizes opendal's permission errors, and
 # iceberg-storage-opendal builds the crate anyway. `hdfs-opendal` adds its HDFS service.
+# Keep this on the opendal version that iceberg-storage-opendal uses. The permission check
+# downcasts to this crate's `opendal::Error`, so a second opendal version still builds and passes
+# its tests but stops recognizing denied reads.
 opendal = { version = "0.59.5" }
 iceberg = { workspace = true }
 iceberg-storage-opendal = { workspace = true }
