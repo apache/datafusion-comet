@@ -1053,6 +1053,67 @@ input cap includes that prefix. When <code class="docutils literal notranslate">
 stage, Spark can skip evaluating the prefix, while Comet still evaluates it. Comet can therefore
 raise an error that Spark does not. The input cap does not address this existing difference.</p>
 </section>
+<section id="ansi-errors-skipped-by-filters-and-projections">
+<h2>ANSI errors skipped by filters and projections<a class="headerlink" href="#ansi-errors-skipped-by-filters-and-projections" title="Link to this heading">#</a></h2>
+<p>With <code class="docutils literal notranslate"><span class="pre">spark.sql.ansi.enabled=true</span></code>, Spark can raise an error on an expression that
+Comet skips. The examples below show <code class="docutils literal notranslate"><span class="pre">DIVIDE_BY_ZERO</span></code>. The same difference can occur
+with other ANSI errors, such as <code class="docutils literal notranslate"><span class="pre">CAST_INVALID_INPUT</span></code> when casting a malformed string
+to an integer.</p>
+<p>The examples use Spark’s default code generation settings and a Parquet table <code class="docutils literal notranslate"><span class="pre">t</span></code>
+with these two rows in the same row group.</p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>x</p></th>
+<th class="head"><p>y</p></th>
+<th class="head"><p>p</p></th>
+<th class="head"><p>q</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>1</p></td>
+<td><p>1</p></td>
+<td><p>true</p></td>
+<td><p>true</p></td>
+</tr>
+<tr class="row-odd"><td><p>0</p></td>
+<td><p>NULL</p></td>
+<td><p>false</p></td>
+<td><p>false</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<div class="highlight-sql notranslate"><div class="highlight"><pre><span></span><span class="k">SELECT</span><span class="w"> </span><span class="n">x</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">t</span><span class="w"> </span><span class="k">WHERE</span><span class="w"> </span><span class="n">y</span><span class="w"> </span><span class="k">IS</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">NULL</span><span class="w"> </span><span class="k">AND</span><span class="w"> </span><span class="k">abs</span><span class="p">(</span><span class="mi">10</span><span class="w"> </span><span class="n">DIV</span><span class="w"> </span><span class="n">x</span><span class="p">)</span><span class="w"> </span><span class="o">&gt;</span><span class="w"> </span><span class="mi">0</span>
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">CometFilter</span></code> skips the row with <code class="docutils literal notranslate"><span class="pre">y</span> <span class="pre">=</span> <span class="pre">NULL</span></code> and returns <code class="docutils literal notranslate"><span class="pre">1</span></code>. Spark’s whole-stage filter
+checks a column for NULL when a predicate first needs it. The comparison needs only
+<code class="docutils literal notranslate"><span class="pre">x</span></code>, so Spark divides by zero before checking <code class="docutils literal notranslate"><span class="pre">y</span></code>. With <code class="docutils literal notranslate"><span class="pre">spark.sql.codegen.wholeStage=false</span></code>,
+Spark checks <code class="docutils literal notranslate"><span class="pre">y</span></code> first. Lowering <code class="docutils literal notranslate"><span class="pre">spark.sql.codegen.hugeMethodLimit</span></code> disables whole-stage
+code generation for the stage only when a compiled method exceeds the limit.</p>
+<p>With <code class="docutils literal notranslate"><span class="pre">spark.comet.parquet.rowFilterPushdown.enabled=true</span></code>, the Comet Parquet scan can
+evaluate both predicates during decoding and reorder them. If the scan checks
+<code class="docutils literal notranslate"><span class="pre">y</span> <span class="pre">IS</span> <span class="pre">NOT</span> <span class="pre">NULL</span></code> first, it skips the row. If it divides first, the scan itself raises
+<code class="docutils literal notranslate"><span class="pre">DIVIDE_BY_ZERO</span></code>. See <a class="reference internal" href="../parquet.html#filter-pushdown-late-materialization"><span class="std std-ref">Parquet filter pushdown</span></a>.</p>
+<div class="highlight-sql notranslate"><div class="highlight"><pre><span></span><span class="k">SELECT</span><span class="w"> </span><span class="n">x</span><span class="w"> </span><span class="o">&lt;&gt;</span><span class="w"> </span><span class="mi">0</span><span class="w"> </span><span class="k">AND</span><span class="w"> </span><span class="k">abs</span><span class="p">(</span><span class="mi">10</span><span class="w"> </span><span class="n">DIV</span><span class="w"> </span><span class="n">x</span><span class="p">)</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="k">abs</span><span class="p">(</span><span class="mi">10</span><span class="w"> </span><span class="n">DIV</span><span class="w"> </span><span class="n">x</span><span class="p">)</span><span class="w"> </span><span class="o">&gt;</span><span class="w"> </span><span class="mi">1</span><span class="w"> </span><span class="k">AS</span><span class="w"> </span><span class="n">b</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">t</span>
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">CometProject</span></code> returns <code class="docutils literal notranslate"><span class="pre">false</span></code> for <code class="docutils literal notranslate"><span class="pre">x</span> <span class="pre">=</span> <span class="pre">0</span></code>. With subexpression elimination enabled,
+Spark’s generated projection computes the repeated <code class="docutils literal notranslate"><span class="pre">abs(10</span> <span class="pre">DIV</span> <span class="pre">x)</span></code> before testing
+<code class="docutils literal notranslate"><span class="pre">x</span> <span class="pre">&lt;&gt;</span> <span class="pre">0</span></code> and raises. This can happen even with whole-stage code generation disabled.</p>
+<div class="highlight-sql notranslate"><div class="highlight"><pre><span></span><span class="k">SELECT</span><span class="w"> </span><span class="n">x</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">t</span><span class="w"> </span><span class="k">WHERE</span><span class="w"> </span><span class="p">(</span><span class="n">p</span><span class="w"> </span><span class="k">OR</span><span class="w"> </span><span class="p">(</span><span class="n">q</span><span class="w"> </span><span class="k">AND</span><span class="w"> </span><span class="mi">10</span><span class="w"> </span><span class="n">DIV</span><span class="w"> </span><span class="n">x</span><span class="w"> </span><span class="o">&gt;</span><span class="w"> </span><span class="mi">0</span><span class="p">))</span><span class="w"> </span><span class="k">AND</span><span class="w"> </span><span class="mi">10</span><span class="w"> </span><span class="n">DIV</span><span class="w"> </span><span class="n">x</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="mi">100</span>
+</pre></div>
+</div>
+<p>With subexpression elimination enabled for filters, Spark 4.2’s whole-stage filter
+computes the shared <code class="docutils literal notranslate"><span class="pre">10</span> <span class="pre">DIV</span> <span class="pre">x</span></code> before testing <code class="docutils literal notranslate"><span class="pre">p</span></code> or <code class="docutils literal notranslate"><span class="pre">q</span></code>. Both are false on the
+second row, so <code class="docutils literal notranslate"><span class="pre">CometFilter</span></code> rejects it without dividing, while Spark raises.</p>
+<p>To run filters in Spark, set <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.filter.enabled=false</span></code>. For Parquet,
+also set <code class="docutils literal notranslate"><span class="pre">spark.comet.parquet.rowFilterPushdown.enabled=false</span></code> (the default) so the
+scan does not evaluate the predicates first. To run projections in Spark, set
+<code class="docutils literal notranslate"><span class="pre">spark.comet.exec.project.enabled=false</span></code>. To run the whole query in Spark, set
+<code class="docutils literal notranslate"><span class="pre">spark.comet.enabled=false</span></code>. See
+<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/7480">#7480</a>.</p>
+</section>
 <section id="ansi-mode-error-classes-and-messages">
 <h2>ANSI-mode error classes and messages<a class="headerlink" href="#ansi-mode-error-classes-and-messages" title="Link to this heading">#</a></h2>
 <p>Under <code class="docutils literal notranslate"><span class="pre">spark.sql.ansi.enabled=true</span></code>, several native error paths raise the error at the correct
@@ -1148,6 +1209,7 @@ returns <code class="docutils literal notranslate"><span class="pre">NULL</span>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#native-and-codegen-dispatch-implementations">Native and codegen-dispatch implementations</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#strings-with-non-utf-8-bytes">Strings with non-UTF-8 bytes</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#ansi-errors-from-rows-skipped-by-limit">ANSI errors from rows skipped by LIMIT</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#ansi-errors-skipped-by-filters-and-projections">ANSI errors skipped by filters and projections</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#ansi-mode-error-classes-and-messages">ANSI-mode error classes and messages</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#known-result-value-divergences">Known result-value divergences</a></li>
 </ul>
