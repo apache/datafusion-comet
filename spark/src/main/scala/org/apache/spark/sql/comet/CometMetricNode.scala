@@ -468,6 +468,8 @@ object CometMetricNode {
         SQLMetrics.createMetric(sc, "Number of row groups matched by limit pruning (not pruned)"),
       "bytes_scanned" ->
         SQLMetrics.createSizeMetric(sc, "Number of bytes scanned"),
+      "scan_io_unreserved_page_bytes_total" ->
+        SQLMetrics.createSizeMetric(sc, "Cumulative page bytes skipped after memory refusal"),
       "scan_io_data_bytes" ->
         SQLMetrics.createSizeMetric(
           sc,

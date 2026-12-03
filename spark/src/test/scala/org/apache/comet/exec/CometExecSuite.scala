@@ -2773,6 +2773,7 @@ class CometExecSuite extends CometTestBase {
           assert(metrics.contains("time_elapsed_processing"))
           assert(metrics.contains("time_elapsed_scanning_until_data"))
           Seq(
+            "scan_io_unreserved_page_bytes_total",
             "scan_io_data_bytes",
             "scan_io_metadata_bytes",
             "scan_io_footer_reads",

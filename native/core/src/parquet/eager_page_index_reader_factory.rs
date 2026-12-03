@@ -110,6 +110,7 @@ use datafusion::datasource::physical_plan::parquet::{
     ParquetFileMetrics, ParquetFileReaderFactory,
 };
 use datafusion::execution::cache::cache_manager::{CachedFileMetadataEntry, FileMetadataCache};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::physical_plan::metrics::{
     Count, ExecutionPlanMetricsSet, MetricBuilder, MetricCategory, MetricType,
 };
@@ -155,6 +156,7 @@ struct ScanIoMetrics {
     http_observed_gets: Count,
     http_retries: Count,
     data_bytes: Count,
+    unreserved_page_bytes: Count,
     metadata_bytes: Count,
     footer_reads: Count,
     footer_bytes: Count,
@@ -172,6 +174,7 @@ impl ScanIoMetrics {
             http_observed_gets: count_counter(metrics, "scan_io_http_observed_gets"),
             http_retries: count_counter(metrics, "scan_io_http_retries"),
             data_bytes: byte_counter(metrics, "scan_io_data_bytes"),
+            unreserved_page_bytes: byte_counter(metrics, "scan_io_unreserved_page_bytes_total"),
             metadata_bytes: byte_counter(metrics, "scan_io_metadata_bytes"),
             footer_reads: count_counter(metrics, "scan_io_footer_reads"),
             footer_bytes: byte_counter(metrics, "scan_io_footer_bytes"),
@@ -220,8 +223,64 @@ fn ranges_bytes(ranges: &[Range<u64>]) -> usize {
     ranges.iter().map(range_bytes).sum()
 }
 
+// The owner is installed before the cloud store splits a response into logical pages.
+// A single surviving slice pins the complete response, including the coalesced gaps.
+struct ReservedPageBytes {
+    bytes: Bytes,
+    _reservation: MemoryReservation,
+}
+
+impl AsRef<[u8]> for ReservedPageBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+#[derive(Debug)]
+struct ScanPageMemory {
+    reservation: MemoryReservation,
+    source: ScanIoSource,
+    skip_after_refusal: AtomicUsize,
+}
+
+impl ScanPageMemory {
+    fn hold(&self, bytes: Bytes, unreserved: &Count) -> ParquetResult<Bytes> {
+        if bytes.is_empty() {
+            return Ok(bytes);
+        }
+        // A refusal can spill unrelated Spark consumers. Let several responses pass before
+        // asking again. Independent readers of this scan share the backoff.
+        const RESPONSES_BEFORE_RETRY: usize = 8;
+        let skip =
+            self.skip_after_refusal
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+                    remaining.checked_sub(1)
+                });
+        if skip.is_err() {
+            let reservation = self.reservation.new_empty();
+            match reservation.try_grow(bytes.len()) {
+                Ok(()) => {
+                    return Ok(Bytes::from_owner(ReservedPageBytes {
+                        bytes,
+                        _reservation: reservation,
+                    }))
+                }
+                Err(DataFusionError::ResourcesExhausted(_)) => {
+                    self.skip_after_refusal
+                        .store(RESPONSES_BEFORE_RETRY, Ordering::Relaxed);
+                }
+                Err(error) => return Err(ParquetError::External(Box::new(error))),
+            }
+        }
+        unreserved.add(bytes.len());
+        Ok(bytes)
+    }
+}
+
 #[derive(Debug)]
 pub struct EagerPageIndexReaderFactory {
+    page_memory: Option<Arc<ScanPageMemory>>,
+    source: ScanIoSource,
     store: Arc<dyn ObjectStore>,
     metadata_cache: Arc<FileMetadataCache>,
     scan_io_metrics: Arc<ScanIoMetrics>,
@@ -260,6 +319,8 @@ impl EagerPageIndexReaderFactory {
             store
         };
         Self {
+            page_memory: None,
+            source,
             store,
             metadata_cache,
             scan_io_metrics,
@@ -270,6 +331,17 @@ impl EagerPageIndexReaderFactory {
             deferred_rejections: Arc::new(Mutex::new(HashMap::new())),
             next_file_prefetch: None,
         }
+    }
+
+    pub(crate) fn with_page_memory(mut self, pool: Option<&Arc<dyn MemoryPool>>) -> Self {
+        self.page_memory = pool.map(|pool| {
+            Arc::new(ScanPageMemory {
+                reservation: MemoryConsumer::new("ParquetScanPages").register(pool),
+                source: self.source,
+                skip_after_refusal: AtomicUsize::new(0),
+            })
+        });
+        self
     }
 
     /// Retain raw LIST encoding and `TIMESTAMP(NANOS)` leaves for open-time validation. When row
@@ -363,6 +435,7 @@ impl ParquetFileReaderFactory for EagerPageIndexReaderFactory {
             .filter(|(meta, _)| meta == &partitioned_file.object_meta)
             .map(|(_, rejection)| rejection.clone());
         Ok(Box::new(EagerPageIndexReader {
+            page_memory: self.page_memory.clone(),
             file_metrics,
             scan_io_metrics: Arc::clone(&self.scan_io_metrics),
             store: Arc::clone(&self.store),
@@ -384,6 +457,7 @@ impl ParquetFileReaderFactory for EagerPageIndexReaderFactory {
 /// does, while instrumenting ranges and overriding metadata fetching. `ParquetFileReader::new`
 /// is crate-private, so the byte-range plumbing is duplicated here rather than delegated.
 struct EagerPageIndexReader {
+    page_memory: Option<Arc<ScanPageMemory>>,
     file_metrics: ParquetFileMetrics,
     scan_io_metrics: Arc<ScanIoMetrics>,
     store: Arc<dyn ObjectStore>,
@@ -645,11 +719,38 @@ impl AsyncFileReader for EagerPageIndexReader {
         self.file_metrics.bytes_scanned.add(requested);
         let scan_io_metrics = Arc::clone(&self.scan_io_metrics);
         async move {
-            let bytes = self
-                .store
-                .get_ranges(&self.partitioned_file.object_meta.location, &ranges)
-                .await
-                .map_err(|e| ParquetError::External(Box::new(e)))?;
+            let location = &self.partitioned_file.object_meta.location;
+            let store = &self.store;
+            let unreserved = &scan_io_metrics.unreserved_page_bytes;
+            let bytes = match self.page_memory.as_deref() {
+                Some(memory) if memory.source == ScanIoSource::ObjectStore => {
+                    coalesce_ranges(
+                        &ranges,
+                        |range| async move {
+                            let response = store
+                                .get_range(location, range)
+                                .await
+                                .map_err(|e| ParquetError::External(Box::new(e)))?;
+                            memory.hold(response, unreserved)
+                        },
+                        OBJECT_STORE_COALESCE_DEFAULT,
+                    )
+                    .await?
+                }
+                memory => {
+                    let responses = store
+                        .get_ranges(location, &ranges)
+                        .await
+                        .map_err(|e| ParquetError::External(Box::new(e)))?;
+                    match memory {
+                        Some(memory) => responses
+                            .into_iter()
+                            .map(|response| memory.hold(response, unreserved))
+                            .collect::<ParquetResult<Vec<_>>>()?,
+                        None => responses,
+                    }
+                }
+            };
             scan_io_metrics
                 .data_bytes
                 .add(bytes.iter().map(Bytes::len).sum());
@@ -1325,6 +1426,80 @@ mod tests {
             serialized_reader::{ReadOptionsBuilder, SerializedFileReader},
         },
     };
+
+    #[test]
+    fn page_memory_retries_after_pool_pressure_subsides() {
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1));
+        let memory = ScanPageMemory {
+            reservation: MemoryConsumer::new("scan").register(&pool),
+            source: ScanIoSource::Local,
+            skip_after_refusal: AtomicUsize::new(0),
+        };
+        let unreserved = Count::new();
+        let first = memory.hold(Bytes::from_static(b"x"), &unreserved).unwrap();
+        let refused = memory.hold(Bytes::from_static(b"y"), &unreserved).unwrap();
+        assert_eq!(refused.as_ref(), b"y");
+        drop(first);
+        assert_eq!(pool.reserved(), 0);
+        for _ in 0..8 {
+            let skipped = memory.hold(Bytes::from_static(b"z"), &unreserved).unwrap();
+            assert_eq!(skipped.as_ref(), b"z");
+            assert_eq!(pool.reserved(), 0);
+        }
+        let retry = memory.hold(Bytes::from_static(b"r"), &unreserved).unwrap();
+        assert_eq!(pool.reserved(), 1);
+        assert_eq!(unreserved.value(), 9);
+        drop(retry);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[test]
+    fn page_memory_propagates_pool_errors() {
+        #[derive(Debug)]
+        struct InterruptedPool;
+        impl Display for InterruptedPool {
+            fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+                f.write_str("InterruptedPool")
+            }
+        }
+        impl MemoryPool for InterruptedPool {
+            fn name(&self) -> &str {
+                "InterruptedPool"
+            }
+            fn grow(&self, _: &MemoryReservation, _: usize) {
+                unreachable!()
+            }
+            fn shrink(&self, _: &MemoryReservation, _: usize) {}
+            fn try_grow(&self, _: &MemoryReservation, _: usize) -> DFResult<()> {
+                Err(DataFusionError::External(Box::new(std::io::Error::from(
+                    std::io::ErrorKind::Interrupted,
+                ))))
+            }
+            fn reserved(&self) -> usize {
+                0
+            }
+        }
+        let pool: Arc<dyn MemoryPool> = Arc::new(InterruptedPool);
+        let memory = ScanPageMemory {
+            reservation: MemoryConsumer::new("scan").register(&pool),
+            source: ScanIoSource::Local,
+            skip_after_refusal: AtomicUsize::new(0),
+        };
+        let unreserved = Count::new();
+        let Err(ParquetError::External(error)) = memory.hold(Bytes::from_static(b"x"), &unreserved)
+        else {
+            panic!("expected a pool error");
+        };
+        let Some(DataFusionError::External(cause)) = error.downcast_ref::<DataFusionError>() else {
+            panic!("expected the original DataFusion error");
+        };
+        assert_eq!(
+            cause.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::Interrupted
+        );
+        assert_eq!(unreserved.value(), 0);
+    }
 
     /// An `InMemory` store that counts the gets and range calls of each path. Reads of the path
     /// set by `with_gate` wait until `release` is called, and each held read keeps a receiver of

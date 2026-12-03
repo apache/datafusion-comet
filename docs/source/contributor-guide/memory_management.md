@@ -615,6 +615,10 @@ diverge for several structural reasons:
   its estimate misses (see [Native writers](#native-writers)), `object_store` request buffers, and
   tokio's own machinery all allocate without reserving. Only operators that were explicitly written
   to reserve show up in the pool.
+  With `spark.comet.parquet.pageMemory.enabled`, the Parquet scan also reserves compressed
+  page buffers. For cloud stores it charges the merged range before splitting it into pages.
+  For local and custom stores it charges each range the store returns. Footer, page index,
+  Bloom filter, decode, and output allocations are outside this reservation.
 - **Rounding and padding.** Arrow buffers are padded to 64-byte boundaries and builders grow by
   doubling, so a reservation of exactly `n` bytes routinely corresponds to more than `n` bytes of
   heap.
@@ -700,10 +704,10 @@ flowchart TB
       HEAP["JVM heap<br>execution and storage<br>spark.executor.memory"]
       TUNG["Spark Tungsten off-heap<br>TaskMemoryManager"]
       SHUFP["Comet JVM shuffle pages<br>CometUnifiedShuffleMemoryAllocator"]
-      NATRES["Comet native heap, reserved<br>operators that call try_grow<br>declared to Spark over JNI, never measured"]
+      NATRES["Comet native heap, reserved<br>operators that call try_grow<br>includes granted Parquet page bytes when enabled"]
     end
     subgraph NONE["accounted by nobody"]
-      NATUND["Comet native heap, undeclared<br>kernels, array builders, decompression<br>Parquet metadata, object_store, tokio"]
+      NATUND["Comet native heap, undeclared<br>kernels, array builders, decompression<br>Parquet metadata, unreserved I/O buffers, tokio"]
       ARROWR["Comet JVM Arrow<br>CometArrowAllocator, unbounded"]
       NONHEAP["JVM non-heap<br>metaspace, code cache, thread stacks<br>GC structures, Netty direct buffers"]
       PAGEC["page cache charged to the cgroup<br>file I/O, including spill files"]
@@ -714,10 +718,11 @@ flowchart TB
 
 Spark's accounting covers the first group, though not in the same sense throughout it. The JVM
 heap, Tungsten pages and Comet's shuffle pages are allocated by JVM code that reports what it
-allocated. A native reservation is a number an operator declared before allocating: `try_grow`
+allocated. Most native operators declare a reservation before allocating. Parquet scans with
+page accounting enabled request the length of a buffer after storage returns it. A `try_grow`
 succeeds only once `CometTaskMemoryManager` has charged Spark's off-heap execution pool over JNI, so
-the budget really is spent, but nothing measured the bytes and the reservation is only a lower bound
-on them. The second group is outside every accounting layer.
+the budget is spent. A reservation measures neither allocator overhead nor unreserved buffers.
+The second group is outside every accounting layer.
 
 When the total crosses `memory.max`, the kernel OOM killer kills the process. The failure mode is
 significantly worse than a task-level OOM: every task running on that executor dies, every cached

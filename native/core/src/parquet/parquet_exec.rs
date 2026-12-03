@@ -62,6 +62,7 @@ pub(crate) struct CometParquetScanOptions {
     /// Load the next file's footer and page index while the current file is read
     /// (`spark.comet.parquet.prefetchNextFileMetadata.enabled`).
     pub prefetch_next_file_metadata: bool,
+    pub account_page_memory: bool,
 }
 
 /// Initializes a DataSourceExec plan with a ParquetSource for Comet's native Parquet scan.
@@ -264,6 +265,12 @@ pub(crate) fn init_datasource_exec(
             metadata_cache,
             scan_io_source,
             parquet_source.metrics(),
+        )
+        .with_page_memory(
+            session_config
+                .get_extension::<CometParquetScanOptions>()
+                .filter(|options| options.account_page_memory)
+                .map(|_| &runtime_env.memory_pool),
         )
         .with_spark_variant_schema(projects_variant)
         .with_require_field_ids(require_field_ids)
@@ -1607,11 +1614,87 @@ mod tests {
             .iter()
             .filter(|metric| metric.value().name().starts_with("scan_io_"))
             .collect::<Vec<_>>();
-        assert_eq!(scan_io_metrics.len(), 12);
+        assert_eq!(scan_io_metrics.len(), 13);
         for metric in scan_io_metrics {
             assert!(metric.labels().is_empty());
             assert_eq!(metric.partition(), None);
         }
+    }
+
+    #[tokio::test]
+    async fn exported_string_batch_does_not_pin_page_memory() {
+        use crate::execution::utils::SparkArrowConvert;
+        use arrow::array::{StringArray, StringViewArray};
+        use arrow::ffi::{from_ffi, FFI_ArrowArray, FFI_ArrowSchema};
+        use datafusion::execution::memory_pool::{
+            MemoryPool, PeakRecordingPool, UnboundedMemoryPool,
+        };
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::prelude::SessionConfig;
+
+        let value = "long enough to reference a Parquet page outside an inline StringView";
+        let file_schema = Arc::new(Schema::new(vec![Field::new(
+            "s",
+            DataType::Utf8View,
+            false,
+        )]));
+        let input = RecordBatch::try_new(
+            Arc::clone(&file_schema),
+            vec![Arc::new(StringViewArray::from(vec![value]))],
+        )
+        .unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let properties = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(file.reopen().unwrap(), file_schema, Some(properties)).unwrap();
+        writer.write(&input).unwrap();
+        writer.close().unwrap();
+
+        let pool = Arc::new(PeakRecordingPool::new(Arc::new(
+            UnboundedMemoryPool::default(),
+        )));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(pool.clone())
+            .build_arc()
+            .unwrap();
+        let config = SessionConfig::new().with_extension(Arc::new(CometParquetScanOptions {
+            prefetch_next_file_metadata: false,
+            account_page_memory: true,
+        }));
+        let ctx = Arc::new(SessionContext::new_with_config_rt(config, runtime));
+        let output = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+        let scan = init_test_scan(
+            output.clone(),
+            output.clone(),
+            PartitionedFile::from_path(file.path().to_string_lossy().into_owned()).unwrap(),
+            None,
+            None,
+            &ctx,
+        );
+        let mut stream = scan.execute(0, ctx.task_ctx()).unwrap();
+        let batch = stream.next().await.unwrap().unwrap();
+        let mut array = FFI_ArrowArray::empty();
+        let mut schema = FFI_ArrowSchema::empty();
+        batch
+            .column(0)
+            .to_data()
+            .move_to_spark(
+                output.field(0),
+                &mut array as *mut _ as i64,
+                &mut schema as *mut _ as i64,
+            )
+            .unwrap();
+        drop(batch);
+        assert!(stream.next().await.is_none());
+        drop(stream);
+        drop(scan);
+        assert!(pool.peak_reserved() > 0);
+        assert_eq!(pool.reserved(), 0, "Spark still owns the exported array");
+        // SAFETY: move_to_spark initialized both C data objects from this batch.
+        let imported = unsafe { from_ffi(array, &schema) }.unwrap();
+        assert_eq!(StringArray::from(imported).value(0), value);
     }
 
     #[tokio::test]
@@ -1630,12 +1713,14 @@ mod tests {
             .cache_manager
             .get_file_metadata_cache();
         let metrics = ExecutionPlanMetricsSet::new();
+        let pool = Arc::clone(&session_ctx.runtime_env().memory_pool);
         let factory = EagerPageIndexReaderFactory::new(
             store,
             metadata_cache,
             ScanIoSource::ObjectStore,
             &metrics,
-        );
+        )
+        .with_page_memory(Some(&pool));
         let mut reader = factory
             .create_reader(
                 0,
@@ -1650,6 +1735,14 @@ mod tests {
             .unwrap();
 
         assert_eq!(buffers.iter().map(Bytes::len).sum::<usize>(), 128);
+        assert_eq!(pool.reserved(), file_size);
+        let last_byte = buffers[1].slice(1..2);
+        drop(buffers);
+        drop(reader);
+        drop(factory);
+        assert_eq!(pool.reserved(), file_size);
+        drop(last_byte);
+        assert_eq!(pool.reserved(), 0);
         assert_eq!(reader_metric(&metrics, "bytes_scanned"), 128);
         assert_eq!(reader_metric(&metrics, "scan_io_data_bytes"), 128);
         assert_eq!(reader_metric(&metrics, "scan_io_metadata_bytes"), 0);
