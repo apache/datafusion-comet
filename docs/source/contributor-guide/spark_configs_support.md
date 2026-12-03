@@ -201,8 +201,8 @@ data filter, so results don't depend on what is pushed.
 
 Join and TopK dynamic filters use integer keys. Before applying one to a file, Comet also checks
 every projected file column. With this configuration enabled, a projected column that arrow-rs
-reads as `Utf8` needs a cast to the scan's `Binary` read type. That cast disables dynamic-filter
-pruning for the file, even when the filter key is a different column.
+reads as `Utf8` can still be projected while the integer key prunes row groups. Its cast to
+the scan's `Binary` read type preserves the bytes and nulls.
 
 Compared with Spark, Comet prunes more on unannotated columns. Spark pushes a filter only when the
 literal's type matches the column's Parquet type, so it doesn't push `=` or `IN` on an unannotated
