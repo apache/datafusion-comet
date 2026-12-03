@@ -311,9 +311,10 @@ for production, so do not turn it off to avoid an entry on this page.
   `spark.sql.parquet.binaryAsString=true`, Comet also replaces these sequences in top-level columns
   it reads as Arrow `Binary`. A top-level `BINARY` column with a `JSON` annotation or an embedded
   `ARROW:schema` that declares it `Utf8` reaches Arrow without UTF-8 validation even with the
-  setting on. Through a read schema, top-level values reach an Arrow string array unchecked, as
-  do map keys at any depth, which keeps keys that differ only in such bytes distinct: they match
-  Spark in a release build, and a debug build panics on top-level values
+  setting on. With the setting off, top-level values read through an explicit string schema can
+  reach an Arrow string array unchecked. Map keys at any depth keep their bytes with either setting,
+  so keys that differ only in malformed bytes stay distinct. Unchecked values match Spark in a
+  release build, and a debug build panics on unchecked top-level values
   ([#7032](https://github.com/apache/datafusion-comet/issues/7032), part of
   [#4764](https://github.com/apache/datafusion-comet/issues/4764)).
   An exception is a top-level column that reaches Comet's schema adapter as binary. This can happen

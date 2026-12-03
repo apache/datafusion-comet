@@ -1060,6 +1060,10 @@ impl PhysicalExprAdapterFactory for SparkPhysicalExprAdapterFactory {
         );
 
         Ok(Arc::new(SparkPhysicalExprAdapter {
+            has_binary_field: logical_file_schema
+                .fields()
+                .iter()
+                .any(|field| field.data_type() == &DataType::Binary),
             logical_file_schema,
             physical_file_schema: adapted_physical_schema,
             parquet_options: self.parquet_options.clone(),
@@ -1086,6 +1090,7 @@ impl PhysicalExprAdapterFactory for SparkPhysicalExprAdapterFactory {
 struct SparkPhysicalExprAdapter {
     /// The logical schema expected by the query
     logical_file_schema: SchemaRef,
+    has_binary_field: bool,
     /// The physical schema of the actual file being read
     physical_file_schema: SchemaRef,
     /// Spark-specific options for type conversions
@@ -1153,11 +1158,14 @@ impl PhysicalExprAdapter for SparkPhysicalExprAdapter {
                 // Replace DataFusion's CastColumnExpr with either:
                 // - CometCastColumnExpr (for Struct/List/Map, uses spark_parquet_convert)
                 // - Spark Cast (for simple scalar types)
+                let rewritten = if self.has_binary_field {
+                    rewritten
+                        .transform(|e| self.unwrap_binary_read_casts(e))
+                        .data()?
+                } else {
+                    rewritten
+                };
                 rewritten
-                    .transform(|e| self.unwrap_binary_round_trip(e))
-                    .data()?
-                    .transform(|e| self.unwrap_cast_to_binary_comparison(e))
-                    .data()?
                     .transform(|e| self.replace_with_spark_cast(e))
                     .data()?
             }
@@ -1388,30 +1396,19 @@ impl SparkPhysicalExprAdapter {
     /// Use the column itself to skip both casts and let filters prune. This preserves the
     /// setting-off behavior: arrow-rs validates UTF8-annotated columns, but JSON annotations and
     /// Utf8 `ARROW:schema` hints can still yield unchecked string arrays.
-    fn unwrap_binary_round_trip(
+    /// Equality, IN and null checks can also compare the file column directly because casting
+    /// it to Binary preserves its bytes and nulls.
+    fn unwrap_binary_read_casts(
         &self,
         expr: Arc<dyn PhysicalExpr>,
     ) -> DataFusionResult<Transformed<Arc<dyn PhysicalExpr>>> {
         if let Some(cast) = expr.downcast_ref::<Cast>() {
-            if cast.data_type == DataType::Utf8 {
+            if cast.cast_options.is_adapting_schema && cast.data_type == DataType::Utf8 {
                 if let Some((column, DataType::Utf8)) = self.column_cast_to_binary(&cast.child) {
                     return Ok(Transformed::yes(column));
                 }
             }
-        }
-        Ok(Transformed::no(expr))
-    }
-
-    /// A `binaryAsString` scan reads string columns as Binary, so for a file that annotates one
-    /// as a string, the default adapter compares `CAST(s AS BINARY)` in the pushed filters, and
-    /// pruning can't see through the cast. The cast keeps the bytes, so `CAST(s AS BINARY) = X'..'`
-    /// holds exactly when `s` equals the same bytes in its own type, and likewise for `IN` and
-    /// `IS [NOT] NULL`. Compare the column directly so the file can still prune.
-    fn unwrap_cast_to_binary_comparison(
-        &self,
-        expr: Arc<dyn PhysicalExpr>,
-    ) -> DataFusionResult<Transformed<Arc<dyn PhysicalExpr>>> {
-        if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
+        } else if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
             if binary.op() == &Operator::Eq {
                 let (left, right) = (binary.left(), binary.right());
                 if let Some((column, data_type)) = self.column_cast_to_binary(left) {
@@ -1459,7 +1456,7 @@ impl SparkPhysicalExprAdapter {
         expr: &Arc<dyn PhysicalExpr>,
     ) -> Option<(Arc<dyn PhysicalExpr>, DataType)> {
         let cast = expr.downcast_ref::<CastExpr>()?;
-        if cast.target_field().data_type() != &DataType::Binary {
+        if !cast.has_explicit_metadata() || cast.target_field().data_type() != &DataType::Binary {
             return None;
         }
         let column = cast.expr();
@@ -5936,6 +5933,56 @@ pub(crate) mod test {
             msg.contains("_LEGACY_ERROR_TEMP_2094") && msg.contains("id=1 matches [x, y]"),
             "expected duplicate field id error, got: {msg}"
         );
+    }
+
+    #[test]
+    fn binary_as_string_preserves_predicate_casts() {
+        use datafusion::physical_expr::expressions::{CastExpr, IsNotNullExpr};
+        use datafusion_comet_spark_expr::{BinaryOutputStyle, Cast, SparkCastOptions};
+
+        let physical = Arc::new(Schema::new(vec![
+            Field::new("s", DataType::Utf8, true),
+            Field::new("t", DataType::Utf8, true),
+        ]));
+        let logical = Arc::new(Schema::new(vec![
+            Field::new("s", DataType::Binary, true),
+            physical.field(1).clone(),
+        ]));
+        let adapter = SparkPhysicalExprAdapterFactory::new(
+            SparkParquetOptions::new(EvalMode::Legacy, "UTC"),
+            None,
+        )
+        .create(logical, Arc::clone(&physical))
+        .unwrap();
+
+        let mut options = SparkCastOptions::new(EvalMode::Try, "UTC");
+        options.binary_output_style = Some(BinaryOutputStyle::Hex);
+        let pretty = Cast::new(
+            Arc::new(Column::new("s", 0)),
+            DataType::Utf8,
+            options,
+            None,
+            None,
+        );
+        let values: ArrayRef = Arc::new(StringArray::from(vec!["AB"]));
+        let batch = RecordBatch::try_new(physical, vec![Arc::clone(&values), values]).unwrap();
+        let formatted = adapter
+            .rewrite(Arc::new(pretty))
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(1)
+            .unwrap();
+        assert_eq!(formatted.as_string::<i32>().value(0), "4142");
+
+        let cast = CastExpr::new(Arc::new(Column::new("t", 1)), DataType::Binary, None);
+        let predicate = IsNotNullExpr::new(Arc::new(cast));
+        let adapted = adapter.rewrite(Arc::new(predicate)).unwrap();
+        assert!(adapted
+            .downcast_ref::<IsNotNullExpr>()
+            .unwrap()
+            .arg()
+            .is::<CastExpr>());
     }
 
     /// A `binaryAsString` scan reads a column the file annotates as a string as Binary, so the

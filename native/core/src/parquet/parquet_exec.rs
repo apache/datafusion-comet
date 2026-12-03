@@ -1050,6 +1050,39 @@ mod tests {
         assert_binary_as_string_filters(&file, cases).await;
     }
 
+    #[tokio::test]
+    async fn binary_as_string_topk_prunes_with_a_projected_annotated_string() {
+        use crate::execution::operators::TopKReaderFilterExec;
+        use arrow::datatypes::Int32Type;
+        use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+        use datafusion::physical_plan::{collect, sorts::sort::SortExec};
+
+        let session = Arc::new(SessionContext::new_with_config(
+            SessionConfig::new().with_batch_size(100),
+        ));
+        let file =
+            write_binary_as_string_fixture(DataType::Utf8, [Some(b"one"), Some(b"two"), None]);
+        let scan = binary_as_string_scan(vec![file], vec![], &session);
+        let key = Arc::new(Column::new("a", 0));
+        let order = LexOrdering::new(vec![PhysicalSortExpr::new_default(key)]).unwrap();
+        let sort = SortExec::new(order, Arc::clone(&scan) as _).with_fetch(Some(1));
+        let topk = TopKReaderFilterExec::try_new(&sort, session.copied_config().options())
+            .unwrap()
+            .unwrap();
+        let batches = collect(Arc::new(topk), session.task_ctx()).await.unwrap();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        assert_eq!(batches[0].column(0).as_primitive::<Int32Type>().value(0), 0);
+        assert_eq!(batches[0].column(1).as_string::<i32>().value(0), "one");
+        assert_eq!(
+            scan.metrics()
+                .unwrap()
+                .sum_by_name("row_groups_pruned_dynamic_filter")
+                .unwrap()
+                .as_usize(),
+            2
+        );
+    }
+
     /// A join or TopK dynamic filter is pushed onto the scan's output, which holds the decoded
     /// strings, so the scan maps it through its decoding projection and it compares decoded
     /// values rather than bytes. `"a\x80"` sorts below `"aé"` as bytes, but it decodes to
