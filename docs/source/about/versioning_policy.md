@@ -421,11 +421,11 @@ Removing support for a Java version takes two steps:
 For example, Comet 1.0.0 deprecated JDK 11, and Comet 1.1.0 removed it and requires JDK 17 or
 later.
 
-The minimum Java version follows what Comet and its dependencies require, not the oldest Java
-version that a supported Spark version can run on. Spark 4.x and Apache Arrow Java 20 both require
-JDK 17, so Comet requires JDK 17 for every Spark version it supports, including Spark 3.5, which
-itself still runs on Java 8 and 11. Users who cannot move to the minimum Java version should stay
-on an earlier Comet release until they can.
+The minimum Java version follows what Comet and its dependencies require. A supported Spark
+version that can run on an older Java version does not keep that Java version supported. The
+current minimum is listed in the [installation guide](../user-guide/latest/installation.md). Users
+who cannot move to the minimum Java version should stay on an earlier Comet release until they
+can.
 
 ## Release Cadence
 
