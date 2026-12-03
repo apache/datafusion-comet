@@ -946,9 +946,10 @@ object CometIcebergNativeScan
           import Constants.Operations._
           import OperatorOuterClass.IcebergPredicateOperator
           // iceberg-rust binds accessors only for primitive fields, which excludes containers and
-          // Variant. Neither can be a partition column, so exact partition selection cannot remove
-          // their null checks from the post-scan filter. That filter also enforces predicates
-          // unsupported by the page index.
+          // Variant (https://github.com/apache/iceberg-rust/issues/3809). Neither can be a
+          // partition column, so exact partition selection cannot remove their null checks from
+          // the post-scan filter. That filter also enforces predicates unsupported by the page
+          // index. https://github.com/apache/datafusion-comet/issues/7838 tracks pushing them.
           if (pageIndexUnsupportedColumns.contains(columnName) ||
             isComplexType(attribute.dataType) || isVariantType(attribute.dataType)) {
             None
