@@ -64,28 +64,17 @@ public class CometPlainVector extends CometDecodedVector {
 
   public CometPlainVector(ValueVector vector, boolean isUuid) {
     super(vector, vector.getField(), isUuid);
-    if (vector instanceof NullVector) {
-      // NullType doesn't have a data buffer.
-      this.vectorKind = VectorKind.NULL;
-      this.valueBufferAddress = -1L;
-      this.offsetBufferAddress = -1L;
-    } else if (vector instanceof BaseFixedWidthVector) {
-      this.vectorKind = VectorKind.FIXED_WIDTH;
-      this.valueBufferAddress = vector.getDataBuffer().memoryAddress();
-      this.offsetBufferAddress = -1L;
-    } else if (vector instanceof BaseVariableWidthVector) {
-      this.vectorKind = VectorKind.VARIABLE_WIDTH;
-      this.valueBufferAddress = vector.getDataBuffer().memoryAddress();
+    this.vectorKind = vectorKindOf(vector);
+    // NullType doesn't have a data buffer.
+    this.valueBufferAddress =
+        vectorKind == VectorKind.NULL ? -1L : vector.getDataBuffer().memoryAddress();
+    if (vectorKind == VectorKind.VARIABLE_WIDTH) {
       this.offsetBufferAddress =
           ((BaseVariableWidthVector) vector).getOffsetBuffer().memoryAddress();
-    } else if (vector instanceof BaseLargeVariableWidthVector) {
-      this.vectorKind = VectorKind.LARGE_VARIABLE_WIDTH;
-      this.valueBufferAddress = vector.getDataBuffer().memoryAddress();
+    } else if (vectorKind == VectorKind.LARGE_VARIABLE_WIDTH) {
       this.offsetBufferAddress =
           ((BaseLargeVariableWidthVector) vector).getOffsetBuffer().memoryAddress();
     } else {
-      this.vectorKind = VectorKind.OTHER;
-      this.valueBufferAddress = vector.getDataBuffer().memoryAddress();
       this.offsetBufferAddress = -1L;
     }
     if (vector instanceof IntervalMonthDayNanoVector) {
@@ -148,37 +137,29 @@ public class CometPlainVector extends CometDecodedVector {
   @Override
   public UTF8String getUTF8String(int rowId) {
     if (isNullAt(rowId)) return null;
-    switch (vectorKind) {
-      case VARIABLE_WIDTH:
-        {
-          int offset = Platform.getInt(null, offsetBufferAddress + rowId * 4L);
-          int length = Platform.getInt(null, offsetBufferAddress + (rowId + 1L) * 4L) - offset;
-          return UTF8String.fromAddress(null, valueBufferAddress + offset, length);
-        }
-      case LARGE_VARIABLE_WIDTH:
-        {
-          long offset = Platform.getLong(null, offsetBufferAddress + rowId * 8L);
-          int length =
-              (int) (Platform.getLong(null, offsetBufferAddress + (rowId + 1L) * 8L) - offset);
-          return UTF8String.fromAddress(null, valueBufferAddress + offset, length);
-        }
-      case FIXED_WIDTH:
-        {
-          BaseFixedWidthVector fixedWidthVector = (BaseFixedWidthVector) valueVector;
-          int length = fixedWidthVector.getTypeWidth();
-          long offset = (long) rowId * length;
-          byte[] result = new byte[length];
-          Platform.copyMemory(
-              null, valueBufferAddress + offset, result, Platform.BYTE_ARRAY_OFFSET, length);
+    if (vectorKind == VectorKind.VARIABLE_WIDTH) {
+      int offset = Platform.getInt(null, offsetBufferAddress + rowId * 4L);
+      int length = Platform.getInt(null, offsetBufferAddress + (rowId + 1L) * 4L) - offset;
+      return UTF8String.fromAddress(null, valueBufferAddress + offset, length);
+    } else if (vectorKind == VectorKind.LARGE_VARIABLE_WIDTH) {
+      long offset = Platform.getLong(null, offsetBufferAddress + rowId * 8L);
+      int length = (int) (Platform.getLong(null, offsetBufferAddress + (rowId + 1L) * 8L) - offset);
+      return UTF8String.fromAddress(null, valueBufferAddress + offset, length);
+    } else if (vectorKind == VectorKind.FIXED_WIDTH) {
+      BaseFixedWidthVector fixedWidthVector = (BaseFixedWidthVector) valueVector;
+      int length = fixedWidthVector.getTypeWidth();
+      long offset = (long) rowId * length;
+      byte[] result = new byte[length];
+      Platform.copyMemory(
+          null, valueBufferAddress + offset, result, Platform.BYTE_ARRAY_OFFSET, length);
 
-          if (!isUuid) {
-            return UTF8String.fromBytes(result);
-          } else {
-            return UTF8String.fromString(convertToUuid(result).toString());
-          }
-        }
-      default:
-        throw new IllegalStateException("Unsupported UTF8 vector type: " + valueVector.getName());
+      if (!isUuid) {
+        return UTF8String.fromBytes(result);
+      } else {
+        return UTF8String.fromString(convertToUuid(result).toString());
+      }
+    } else {
+      throw new IllegalStateException("Unsupported UTF8 vector type: " + valueVector.getName());
     }
   }
 
@@ -187,23 +168,19 @@ public class CometPlainVector extends CometDecodedVector {
     if (isNullAt(rowId)) return null;
     long offset;
     int length;
-    switch (vectorKind) {
-      case VARIABLE_WIDTH:
-        int intOffset = Platform.getInt(null, offsetBufferAddress + rowId * 4L);
-        offset = intOffset;
-        length = Platform.getInt(null, offsetBufferAddress + (rowId + 1L) * 4L) - intOffset;
-        break;
-      case LARGE_VARIABLE_WIDTH:
-        offset = Platform.getLong(null, offsetBufferAddress + rowId * 8L);
-        length = (int) (Platform.getLong(null, offsetBufferAddress + (rowId + 1L) * 8L) - offset);
-        break;
-      case FIXED_WIDTH:
-        BaseFixedWidthVector fixedWidthVector = (BaseFixedWidthVector) valueVector;
-        length = fixedWidthVector.getTypeWidth();
-        offset = (long) rowId * length;
-        break;
-      default:
-        throw new IllegalStateException("Unsupported binary vector type: " + valueVector.getName());
+    if (vectorKind == VectorKind.VARIABLE_WIDTH) {
+      int intOffset = Platform.getInt(null, offsetBufferAddress + rowId * 4L);
+      offset = intOffset;
+      length = Platform.getInt(null, offsetBufferAddress + (rowId + 1L) * 4L) - intOffset;
+    } else if (vectorKind == VectorKind.LARGE_VARIABLE_WIDTH) {
+      offset = Platform.getLong(null, offsetBufferAddress + rowId * 8L);
+      length = (int) (Platform.getLong(null, offsetBufferAddress + (rowId + 1L) * 8L) - offset);
+    } else if (vectorKind == VectorKind.FIXED_WIDTH) {
+      BaseFixedWidthVector fixedWidthVector = (BaseFixedWidthVector) valueVector;
+      length = fixedWidthVector.getTypeWidth();
+      offset = (long) rowId * length;
+    } else {
+      throw new IllegalStateException("Unsupported binary vector type: " + valueVector.getName());
     }
     byte[] result = new byte[length];
     Platform.copyMemory(
@@ -235,6 +212,20 @@ public class CometPlainVector extends CometDecodedVector {
     tp.splitAndTransfer(offset, length);
 
     return new CometPlainVector(tp.getTo());
+  }
+
+  private static VectorKind vectorKindOf(ValueVector vector) {
+    if (vector instanceof NullVector) {
+      return VectorKind.NULL;
+    } else if (vector instanceof BaseFixedWidthVector) {
+      return VectorKind.FIXED_WIDTH;
+    } else if (vector instanceof BaseVariableWidthVector) {
+      return VectorKind.VARIABLE_WIDTH;
+    } else if (vector instanceof BaseLargeVariableWidthVector) {
+      return VectorKind.LARGE_VARIABLE_WIDTH;
+    } else {
+      return VectorKind.OTHER;
+    }
   }
 
   private static UUID convertToUuid(byte[] buf) {
