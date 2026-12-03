@@ -538,7 +538,11 @@ not guarantee identical errors for every existing native write: writes that alre
 batches retain their eligibility and can report an Arrow cast error instead of iceberg-java's
 Parquet error.
 
-This conversion requires proof that string values, including nested strings, contain valid UTF-8.
+This conversion requires input from Comet operators or an upstream conversion selected by the
+planner. Spark row sources still follow their existing conversion settings, even for schemas
+without string fields.
+
+The conversion also requires proof that string values, including nested strings, contain valid UTF-8.
 For example, it accepts input from Comet operators through recognized Spark projections that
 preserve those strings or use validated literals. Extracting existing map keys and rebuilding a map
 from arrays whose strings are already proven valid also qualify. Unproven sources or
@@ -795,6 +799,8 @@ Not planned:
   Arrow batches from Comet operators retain their eligibility.
 - Row conversion when Comet cannot prove that the string output contains valid UTF-8. Falling
   back preserves the original string bytes.
+- Spark row input without a qualifying Comet producer or upstream conversion. Falling back
+  respects the existing source conversion settings.
 - Avro and ORC data files. The native writer writes Parquet only, and iceberg-rust has no Avro or
   ORC data file writer.
 - Any other data location scheme, which no iceberg-rust storage backend serves.

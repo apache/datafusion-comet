@@ -31,8 +31,11 @@ import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeSet
 import org.apache.spark.sql.catalyst.expressions.objects.AssertNotNull
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.comet.execution.arrow.{CometArrowStream, CometNativeArrowSource, RowArrowReader, SparkColumnarArrowReader}
+import org.apache.spark.sql.comet.execution.shuffle.{CometNativeShuffle, CometShuffleExchangeExec}
 import org.apache.spark.sql.comet.util.Utils
 import org.apache.spark.sql.execution.{CoalesceExec, CollectLimitExec, ColumnarToRowTransition, FilterExec, GlobalLimitExec, LocalLimitExec, ProjectExec, RowToColumnarTransition, SortExec, SparkPlan}
+import org.apache.spark.sql.execution.adaptive.{AQEShuffleReadExec, ShuffleQueryStageExec}
+import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.types.{CalendarIntervalType, DataType, StringType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -145,7 +148,10 @@ object CometSparkToColumnarExec
   def isRowConversionSupported(plan: SparkPlan, fallbackReasons: ListBuffer[String]): Boolean = {
     if (!isSchemaSupported(plan.schema, fallbackReasons)) {
       false
-    } else if (hasValidStrings(plan)) {
+    } else if (!supportsRowInput(plan, checkStrings = false)) {
+      fallbackReasons += "Iceberg writer row conversion requires input from Comet operators"
+      false
+    } else if (supportsRowInput(plan, checkStrings = true)) {
       true
     } else {
       fallbackReasons += "Iceberg writer row conversion cannot prove that string outputs contain " +
@@ -157,21 +163,38 @@ object CometSparkToColumnarExec
   private def containsString(dt: DataType): Boolean =
     dt.existsRecursively(_.isInstanceOf[StringType])
 
-  private def hasValidStrings(plan: SparkPlan): Boolean = {
-    if (!containsString(plan.schema)) {
+  private def supportsRowInput(plan: SparkPlan, checkStrings: Boolean): Boolean = {
+    if (checkStrings && !containsString(plan.schema)) {
       true
     } else {
       plan match {
         // These planning placeholders disappear without running a native import.
-        case CometScanWrapper(_, source) => hasValidStrings(source)
-        case CometSinkPlaceHolder(_, _, child) => hasValidStrings(child)
+        case CometScanWrapper(_, source) => supportsRowInput(source, checkStrings)
+        case CometSinkPlaceHolder(_, _, child) => supportsRowInput(child, checkStrings)
+        case stage: ShuffleQueryStageExec => supportsRowInput(stage.plan, checkStrings)
+        case ReusedExchangeExec(_, shuffle: CometShuffleExchangeExec) =>
+          supportsRowInput(shuffle, checkStrings)
+        case read: AQEShuffleReadExec => supportsRowInput(read.child, checkStrings)
+        case shuffle: CometShuffleExchangeExec =>
+          // A Rust shuffle has already imported its batches. A JVM columnar shuffle can
+          // serialize raw Spark string bytes, so its input still needs the UTF-8 proof.
+          (checkStrings && shuffle.shuffleType == CometNativeShuffle) ||
+          supportsRowInput(shuffle.child, checkStrings)
+        case conversion: CometSparkToColumnarExec =>
+          // The upstream planner already selected this conversion. Creating Arrow batches
+          // on the JVM does not itself prove that their strings have valid bytes.
+          !checkStrings || supportsRowInput(conversion.child, checkStrings)
+        case _: CometLocalTableScanExec | _: CometBatchScanExec | _: CometInMemoryTableScanExec =>
+          !checkStrings
         case _: CometNativeExec => true
         case project: ProjectExec =>
-          hasValidStrings(project.child) && project.projectList.forall(
-            preservesValidStrings(_, project.child.outputSet))
+          supportsRowInput(project.child, checkStrings) &&
+          (!checkStrings || project.projectList.forall(
+            preservesValidStrings(_, project.child.outputSet)))
         case _: SortExec | _: LocalLimitExec | _: GlobalLimitExec | _: CollectLimitExec |
-            _: FilterExec | _: CoalesceExec | _: ColumnarToRowTransition =>
-          plan.children.forall(hasValidStrings)
+            _: FilterExec | _: CoalesceExec | _: CometCoalesceExec | _: CometUnionExec |
+            _: ColumnarToRowTransition =>
+          plan.children.forall(supportsRowInput(_, checkStrings))
         case _ => false
       }
     }

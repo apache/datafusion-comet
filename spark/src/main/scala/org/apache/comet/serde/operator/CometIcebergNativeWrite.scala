@@ -27,7 +27,7 @@ import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
 
 import org.apache.hadoop.conf.Configuration
-import org.apache.spark.sql.comet.{CometIcebergWriteExec, CometNativeExec, CometScanWrapper, CometSinkPlaceHolder, IcebergWriteExec}
+import org.apache.spark.sql.comet.{CometIcebergWriteExec, CometNativeExec, IcebergWriteExec}
 import org.apache.spark.sql.execution.{GlobalLimitExec, LocalLimitExec, SortExec, SparkPlan}
 import org.apache.spark.sql.types.NullType
 
@@ -483,9 +483,6 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
   }
 
   private def hasMaterializedRowInput(plan: SparkPlan): Boolean = plan match {
-    // Planning placeholders disappear without evaluating their source.
-    case CometScanWrapper(_, source) => hasMaterializedRowInput(source)
-    case CometSinkPlaceHolder(_, _, child) => hasMaterializedRowInput(child)
     case _: SortExec => true
     case limit: LocalLimitExec => hasMaterializedRowInput(limit.child)
     case limit: GlobalLimitExec => hasMaterializedRowInput(limit.child)

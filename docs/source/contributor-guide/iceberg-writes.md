@@ -117,8 +117,11 @@ serializer requires that tag on Spark 4.1+, leaving stock writers on Spark throu
 
 `CometExecRule` converts an `IcebergWriteExec` with the `CometIcebergNativeWrite` operator serde
 when `spark.comet.write.iceberg.enabled` is on. A single arm in `CometExecRule` handles the
-conversion by calling `convertToComet`. The converted node keeps the `IcebergWriteExec` as its
-`originalPlan`, so AQE re-plans the write from that node.
+conversion. It checks the original writer's eligibility before preparing an input conversion.
+A position-delta write stays with iceberg-java's DeltaWriter and retains that fallback reason.
+Conversion can still fail after preparation. Comet reports those reasons on the original
+`IcebergWriteExec`. A converted node keeps an `IcebergWriteExec` as its `originalPlan`, so AQE
+re-plans the write from that node.
 
 `CometIcebergNativeWrite.requiresNativeChildren` is `true`. The native writer consumes Arrow
 batches from its child over FFI. If Spark has inserted an `AssertNotNull` projection for required
@@ -128,7 +131,7 @@ below that conversion, and Spark evaluates the assertions and their child expres
 
 For partitioned clustered writers, `isRowInputEvaluationSupported` also requires Spark to
 materialize each writer partition before conversion. It accepts `SortExec`, optionally wrapped
-only in `LocalLimitExec` or `GlobalLimitExec` (and planning placeholders). Unsorted or otherwise
+only in `LocalLimitExec` or `GlobalLimitExec`. Unsorted or otherwise
 deferred row input keeps the JVM writer: if one row violates partition order and a later row
 violates a required-field assertion, batch read-ahead must not report the assertion first. This
 condition does not apply to unpartitioned or fanout writers.
@@ -142,9 +145,13 @@ and meaningful message. They do not promise identical errors for every existing 
 inputs that already supply Arrow batches remain eligible for fixed fields and can report an Arrow
 cast error instead of iceberg-java's Parquet error.
 
-The conversion accepts the recursive types supported by `RowArrowReader` and requires proof that
-string outputs, including nested strings, contain valid UTF-8. `isRowConversionSupported` traces
-inputs from Comet operators through Spark operators and projections that preserve strings. It
+The conversion requires a Comet producer or an upstream conversion already selected by the
+planner, and the recursive types supported by `RowArrowReader`. The source requirement also
+applies to schemas without strings. For string outputs, including nested strings,
+`isRowConversionSupported` traces inputs through supported Spark operators and projections
+that preserve strings. It checks each union input and follows AQE shuffle stages to their
+exchange. A Rust-implemented shuffle has already imported its batches. A JVM columnar shuffle
+requires proof that its input strings are valid UTF-8. The projection check
 supports attributes, struct fields and construction, `If` branches, assertions, and validated
 string literals. It also accepts `MapKeys` over proven map input and `MapFromArrays` when both
 arrays preserve valid strings. Spark uses these to rebuild maps whose struct values need field
