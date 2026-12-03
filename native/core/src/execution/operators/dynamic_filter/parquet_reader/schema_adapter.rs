@@ -19,12 +19,13 @@
 
 use std::sync::Arc;
 
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, SchemaRef};
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::common::Result;
 use datafusion::physical_expr::expressions::{lit, Column, DynamicFilterPhysicalExpr, Literal};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr_adapter::{PhysicalExprAdapter, PhysicalExprAdapterFactory};
+use datafusion_comet_spark_expr::Cast;
 
 /// Wrap one execution's scan adapter factory, checking conversions separately for each file.
 #[derive(Debug)]
@@ -73,16 +74,23 @@ impl PhysicalExprAdapterFactory for RuntimeFilterSchemaAdapterFactory {
             if let Some(literal) = expr.downcast_ref::<Literal>() {
                 return logical_field.is_nullable() || !literal.value().is_null();
             }
-            expr.downcast_ref::<Column>()
-                .is_some_and(|physical_column| {
-                    physical_schema
-                        .field_with_name(physical_column.name())
-                        .is_ok_and(|physical_field| {
-                            // The adapter can erase a same-type nullability cast.
-                            // Pruning must not skip the decoder's required-field check.
-                            logical_field.is_nullable() || !physical_field.is_nullable()
-                        })
-                })
+            let cast = expr.downcast_ref::<Cast>();
+            let source = cast.map_or(&expr, |cast| &cast.child);
+            let Some(column) = source.downcast_ref::<Column>() else {
+                return false;
+            };
+            let Ok(physical_field) = physical_schema.field_with_name(column.name()) else {
+                return false;
+            };
+            // A projected Utf8 column read as Binary keeps every byte and null.
+            let preserves_values = cast.is_none_or(|cast| {
+                cast.cast_options.is_adapting_schema
+                    && cast.data_type == DataType::Binary
+                    && logical_field.data_type() == &DataType::Binary
+                    && physical_field.data_type() == &DataType::Utf8
+            });
+            // Pruning must not skip the decoder's required-field check.
+            preserves_values && (logical_field.is_nullable() || !physical_field.is_nullable())
         });
         Ok(Arc::new(RuntimeFilterSchemaAdapter {
             inner,
