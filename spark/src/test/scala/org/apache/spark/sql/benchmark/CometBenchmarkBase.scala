@@ -40,7 +40,7 @@ import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, Exp
 import org.apache.spark.sql.catalyst.optimizer.ConstantFolding
 import org.apache.spark.sql.comet.CometPlanChecker
 import org.apache.spark.sql.comet.util.Utils
-import org.apache.spark.sql.execution.{ColumnarToRowExec, InputAdapter, LeafExecNode, ProjectExec, QueryExecution, SparkPlan, WholeStageCodegenExec}
+import org.apache.spark.sql.execution.{ColumnarToRowExec, InputAdapter, LeafExecNode, ProjectExec, QueryExecution, SparkPlan, SQLExecution, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.benchmark.SqlBasedBenchmark
 import org.apache.spark.sql.execution.metric.SQLMetric
@@ -190,19 +190,7 @@ trait CometBenchmarkBase
     // Check that the plan is fully Comet native before running the benchmark. Unlike the check
     // above this one does execute the query, because AQE can re-plan a join after the first
     // stage completes and the Comet operators are what we are checking for.
-    withSQLConf(cometConfigs: _*) {
-      val df = spark.sql(query)
-      df.noop()
-      val plan = stripAQEPlan(df.queryExecution.executedPlan)
-      findFirstNonCometOperator(plan).foreach { op =>
-        warn(
-          benchmark,
-          s"""WARNING: the Comet plan is NOT fully Comet native, so the Comet case below is
-             |partly or wholly measuring Spark.
-             |First non-Comet operator: ${op.nodeName}
-             |Comet plan:""".stripMargin + "\n" + plan.treeString)
-      }
-    }
+    checkCometPlan(benchmark, query, cometConfigs)
 
     benchmark.addCase("Spark") { _ =>
       withSQLConf(sparkConfigs: _*) {
@@ -217,6 +205,32 @@ trait CometBenchmarkBase
     }
 
     benchmark.run()
+  }
+
+  private[benchmark] def checkCometPlan(
+      benchmark: Benchmark,
+      query: String,
+      cometConfigs: Seq[(String, String)]): SparkPlan = {
+    var executedPlan: SparkPlan = null
+    withSQLConf(cometConfigs: _*) {
+      val df = spark.sql(query)
+      // Execute df's own plan rather than df.noop(), which runs a separate write query and leaves
+      // df's AdaptiveSparkPlanExec unfinalized (isFinalPlan=false).
+      SQLExecution.withNewExecutionId(df.queryExecution) {
+        df.queryExecution.executedPlan.execute().foreach(_ => ())
+      }
+      executedPlan = df.queryExecution.executedPlan
+      val plan = stripAQEPlan(executedPlan)
+      findFirstNonCometOperator(plan).foreach { op =>
+        warn(
+          benchmark,
+          s"""WARNING: the Comet plan is NOT fully Comet native, so the Comet case below is
+             |partly or wholly measuring Spark.
+             |First non-Comet operator: ${op.nodeName}
+             |Comet plan:""".stripMargin + "\n" + plan.treeString)
+      }
+    }
+    executedPlan
   }
 
   /**
