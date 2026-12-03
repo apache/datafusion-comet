@@ -608,7 +608,7 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
           _: DoubleType | _: BinaryType | _: TimestampType | _: TimestampNTZType | _: DateType |
           _: BooleanType | _: NullType =>
         true
-      case decimal: DecimalType => DataTypeSupport.isArrowDecimalScaleSupported(decimal)
+      case decimal: DecimalType => serializeDataType(decimal).isDefined
       case CalendarIntervalType if allowCalendarInterval =>
         true
       case st: StringType if allowAnyStringType || st == StringType =>
@@ -650,6 +650,15 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
       parentField: Option[StructField],
       fieldPath: Seq[String],
       includeFieldIds: Boolean): Option[Types.DataType] = {
+    // Arrow stores Decimal128 scales as signed bytes. Reject invalid scales here so every caller,
+    // including recursive collection serialization, gets the same unsupported-type result.
+    dt match {
+      case decimal: DecimalType if !decimal.scale.isValidByte =>
+        logWarning(s"Cannot serialize decimal data type with unsupported Arrow scale: $decimal")
+        return None
+      case _ =>
+    }
+
     val typeId = dt match {
       case _: BooleanType => 0
       case _: ByteType => 1

@@ -50,8 +50,7 @@ object CometLiteral extends CometExpressionSerde[Literal] with CometTypeShim wit
           allowComplex = true,
           allowDuplicateStructFieldNames = false)
       case arrayType: ArrayType =>
-        listLiteralElementSupported(arrayType.elementType) &&
-        supportedDataType(arrayType, allowComplex = true, allowIntervals = true)
+        listLiteralElementSupported(arrayType.elementType)
       case dt => supportedDataType(dt)
     }
 
@@ -250,7 +249,7 @@ object CometLiteral extends CometExpressionSerde[Literal] with CometTypeShim wit
     case NullType | BooleanType | ByteType | ShortType | IntegerType | DateType | LongType |
         TimestampType | TimestampNTZType | FloatType | DoubleType | StringType | BinaryType =>
       true
-    case _: DecimalType => true
+    case decimal: DecimalType => serializeDataType(decimal).isDefined
     // Matched as a type rather than a stable identifier: the start/end fields participate in
     // `equals`, and every (start, end) pair is carried as the same month count.
     case _: YearMonthIntervalType => true
@@ -343,7 +342,8 @@ object CometLiteral extends CometExpressionSerde[Literal] with CometTypeShim wit
    * immediately rebuild. See [[expandComplexLiteral]] for the shapes this declines.
    */
   private def canExpandComplexLiteral(expr: Literal): Boolean = {
-    if (expr.value == null || !mapKeyTypesExpandable(expr.dataType)) return false
+    if (expr.value == null || serializeDataType(expr.dataType).isEmpty ||
+      !mapKeyTypesExpandable(expr.dataType)) return false
     val expandableShape = expr.dataType match {
       case ArrayType(et, _) => needsExpansion(et)
       case MapType(kt, _, _) =>

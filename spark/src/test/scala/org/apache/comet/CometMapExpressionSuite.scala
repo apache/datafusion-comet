@@ -27,6 +27,7 @@ import org.apache.spark.sql.catalyst.expressions.ArrayContains
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.BinaryType
+import org.apache.spark.sql.types.DecimalType
 
 import org.apache.comet.CometSparkSessionExtensions.isSpark40Plus
 import org.apache.comet.testing.{DataGenOptions, ParquetGenerator, SchemaGenOptions}
@@ -425,6 +426,17 @@ class CometMapExpressionSuite extends CometTestBase {
       checkSparkAnswerAndFallbackReason(
         "SELECT _1 AS id, map(make_interval(1), 1, make_interval(2), 2) AS m FROM tbl",
         "Unsupported data type MapType")
+    }
+  }
+
+  test("folded map literal with an unsupported decimal scale falls back (multirow)") {
+    withSQLConf("spark.sql.legacy.allowNegativeScaleOfDecimal" -> "true") {
+      val decimalType = DecimalType(10, -256)
+      val df =
+        spark
+          .range(3)
+          .select(col("id"), map(lit(1), lit("1e256").cast(decimalType)).as("m"))
+      checkSparkAnswerAndFallbackReason(df, "Unsupported data type MapType")
     }
   }
 

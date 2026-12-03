@@ -28,6 +28,7 @@ import org.apache.spark.sql.execution.datasources.parquet.ParquetUtils
 import org.apache.spark.sql.types._
 
 import org.apache.comet.DataTypeSupport.{hasDuplicateFieldNames, ARRAY_ELEMENT, MAP_KEY, MAP_VALUE}
+import org.apache.comet.serde.QueryPlanSerde.serializeDataType
 
 trait DataTypeSupport {
 
@@ -53,7 +54,7 @@ trait DataTypeSupport {
       fallbackReasons: ListBuffer[String]): Boolean = {
 
     dt match {
-      case decimal: DecimalType if !DataTypeSupport.isArrowDecimalScaleSupported(decimal) =>
+      case decimal: DecimalType if serializeDataType(decimal).isEmpty =>
         fallbackReasons +=
           s"Unsupported $name of type $dt: decimal scale is outside Arrow's supported range " +
             "[-128, 127]"
@@ -88,10 +89,6 @@ object DataTypeSupport {
   val ARRAY_ELEMENT = "array element"
   val MAP_KEY = "map key"
   val MAP_VALUE = "map value"
-
-  /** Arrow's Decimal128 scale is a signed 8-bit integer. */
-  def isArrowDecimalScaleSupported(dataType: DecimalType): Boolean =
-    dataType.scale >= Byte.MinValue && dataType.scale <= Byte.MaxValue
 
   def isComplexType(dt: DataType): Boolean = dt match {
     case _: StructType | _: ArrayType | _: MapType => true
