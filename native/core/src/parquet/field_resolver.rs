@@ -420,6 +420,7 @@ pub(crate) fn check_requested_once(
             return Err(SparkError::ParquetFieldRequestedMoreThanOnce {
                 requested_fields,
                 parquet_field: quote_identifier(file[index].name()),
+                file_path: String::new(),
             }
             .into());
         }

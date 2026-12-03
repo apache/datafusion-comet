@@ -253,11 +253,15 @@ pub enum SparkError {
     /// Parquet field. Mirrors Spark's `PARQUET_FIELD_REQUESTED_MORE_THAN_ONCE` (SPARK-60262,
     /// `parquetFieldRequestedMoreThanOnceError`), which `ParquetReadSupport` raises while it clips
     /// the requested schema to the file's. Both parameters arrive quoted the way Spark's
-    /// `toSQLId` quotes them, with the requested fields in request order.
+    /// `toSQLId` quotes them, with the requested fields in request order. Spark's message names no
+    /// file, so `file_path` travels as a parameter for the 4.x shim's `FAILED_READ_FILE` wrapper.
+    /// The schema adapter that finds the conflict knows no file, so it leaves `file_path` empty
+    /// and the footer check, which does, fills it in.
     #[error("[PARQUET_FIELD_REQUESTED_MORE_THAN_ONCE] Requested fields {requested_fields} resolve to the same Parquet field {parquet_field}, which can be read only once. When \"spark.sql.parquet.fieldId.read.enabled\" is enabled, a requested field with a field ID is resolved by ID and any other requested field by name. Request the Parquet field only once, and refer to the resulting column more than once in the query instead.")]
     ParquetFieldRequestedMoreThanOnce {
         requested_fields: String,
         parquet_field: String,
+        file_path: String,
     },
 
     /// The read schema carries Parquet field ids but the file carries none. Mirrors the runtime
@@ -681,10 +685,12 @@ impl SparkError {
             SparkError::ParquetFieldRequestedMoreThanOnce {
                 requested_fields,
                 parquet_field,
+                file_path,
             } => {
                 serde_json::json!({
                     "requestedFields": requested_fields,
                     "parquetField": parquet_field,
+                    "filePath": file_path,
                 })
             }
             SparkError::ParquetMissingFieldIds { file_path } => {
@@ -1313,12 +1319,14 @@ mod tests {
     }
 
     /// The message is Spark's `PARQUET_FIELD_REQUESTED_MORE_THAN_ONCE` text with its three
-    /// parameters filled in, and the JSON carries the two the JVM needs to rebuild the error.
+    /// parameters filled in, and the JSON carries the two the JVM needs to rebuild the error and
+    /// the file it wraps the error with.
     #[test]
     fn test_parquet_field_requested_more_than_once_json() {
         let error = SparkError::ParquetFieldRequestedMoreThanOnce {
             requested_fields: "`x`, `a`".to_string(),
             parquet_field: "`A`".to_string(),
+            file_path: "file:///data/part-0.parquet".to_string(),
         };
         let parsed: serde_json::Value = serde_json::from_str(&error.to_json()).unwrap();
         assert_eq!(
@@ -1326,7 +1334,11 @@ mod tests {
             serde_json::json!({
                 "errorType": "ParquetFieldRequestedMoreThanOnce",
                 "errorClass": "PARQUET_FIELD_REQUESTED_MORE_THAN_ONCE",
-                "params": { "requestedFields": "`x`, `a`", "parquetField": "`A`" },
+                "params": {
+                    "requestedFields": "`x`, `a`",
+                    "parquetField": "`A`",
+                    "filePath": "file:///data/part-0.parquet",
+                },
             })
         );
         assert_eq!(

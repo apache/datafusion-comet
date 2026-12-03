@@ -1605,6 +1605,71 @@ class CometNativeReaderSuite extends CometTestBase with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Parquet field claims - the error names the file that holds the conflict") {
+    // A read that spans two files fails on the one where a requested id and a requested name
+    // select the same file field. `x` reads field id 1 and `a` reads the field named `a` in any
+    // case, which is one field of `conflict` and two of `clean`. Spark names the file that
+    // failed in FAILED_READ_FILE, and the native reader has to as well.
+    withSQLConf(
+      SQLConf.CASE_SENSITIVE.key -> "false",
+      SQLConf.PARQUET_FIELD_ID_WRITE_ENABLED.key -> "true",
+      SQLConf.PARQUET_FIELD_ID_READ_ENABLED.key -> "true") {
+      withTempPath { dir =>
+        def write(name: String, schema: StructType): java.io.File = {
+          val path = new java.io.File(dir, name)
+          withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+            spark
+              .createDataFrame(spark.sparkContext.parallelize((1L to 3L).map(Row(_)), 1), schema)
+              .write
+              .parquet(path.getCanonicalPath)
+          }
+          path
+        }
+        def dataFile(directory: java.io.File): String =
+          directory
+            .listFiles()
+            .map(_.getName)
+            .filter(name => name.endsWith(".parquet") && !name.startsWith("."))
+            .head
+        val clean = write("clean", StructType(Seq(withFieldId("x", 1))))
+        val conflict = write("conflict", StructType(Seq(withFieldId("A", 1))))
+        val readSchema =
+          StructType(Seq(withFieldId("x", 1), StructField("a", LongType, nullable = true)))
+        def query: DataFrame =
+          spark.read.schema(readSchema).parquet(clean.getCanonicalPath, conflict.getCanonicalPath)
+        def readFailure(error: Throwable): String =
+          causeChain(error)
+            .flatMap(e => Option(e.getMessage))
+            .find(_.contains("FAILED_READ_FILE"))
+            .getOrElse(fail(s"no FAILED_READ_FILE error:\n${causeMessages(error)}"))
+
+        var sparkError: Option[Throwable] = None
+        withSQLConf(
+          CometConf.COMET_ENABLED.key -> "false",
+          SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "false",
+          SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "false") {
+          sparkError = Try(query.collect()).failed.toOption
+        }
+        // Spark fails the read only from 4.0.5, 4.1.4 and 4.2.1.
+        assume(sparkError.exists(fieldRequestedMoreThanOnce(_).isDefined))
+
+        val failing = dataFile(conflict)
+        assert(readFailure(sparkError.get).contains(failing), causeMessages(sparkError.get))
+
+        val df = query
+        val scans = collect(df.queryExecution.executedPlan) { case scan: CometNativeScanExec =>
+          scan
+        }
+        assert(scans.nonEmpty, s"expected a native scan:\n${df.queryExecution.executedPlan}")
+        val actual = intercept[Exception](df.collect())
+        assert(fieldRequestedMoreThanOnce(actual).isDefined, causeMessages(actual))
+        assert(
+          readFailure(actual).contains(failing),
+          s"the error does not name $failing:\n${causeMessages(actual)}")
+      }
+    }
+  }
+
   test("Parquet field claims - pruned losing container does not add a schema error") {
     withFieldClaimFile(nested = true) { (path, _) =>
       val fields = StructType(

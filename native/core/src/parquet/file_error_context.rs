@@ -47,6 +47,15 @@ use std::{fmt, sync::Arc};
 #[derive(Debug, Clone)]
 pub(crate) struct SparkFilePath(pub Arc<str>);
 
+/// The path Spark knows `file` by: the original URL-encoded one when the scan kept it, and
+/// otherwise the object-store location.
+pub(crate) fn spark_file_path(file: &PartitionedFile) -> Arc<str> {
+    file.extensions
+        .get::<SparkFilePath>()
+        .map(|path| Arc::clone(&path.0))
+        .unwrap_or_else(|| Arc::from(file.object_meta.location.as_ref()))
+}
+
 /// Delegate scan planning and pushdown to ParquetSource, wrapping only its per-file work.
 pub(crate) struct ParquetErrorContext(Arc<dyn FileSource>);
 
@@ -167,11 +176,7 @@ struct FileContextMorselizer(Box<dyn Morselizer>);
 
 impl Morselizer for FileContextMorselizer {
     fn plan_file(&self, file: PartitionedFile) -> Result<Box<dyn MorselPlanner>> {
-        let path = file
-            .extensions
-            .get::<SparkFilePath>()
-            .map(|path| Arc::clone(&path.0))
-            .unwrap_or_else(|| Arc::from(file.object_meta.location.as_ref()));
+        let path = spark_file_path(&file);
         Ok(Box::new(FileContext {
             inner: self.0.plan_file(file)?,
             path,
