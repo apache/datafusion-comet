@@ -1426,10 +1426,11 @@ object IcebergReflection extends Logging {
       .flatMap { schema =>
         getMethod(schema.getClass, "columns")
           .invoke(schema)
-          .asInstanceOf[java.util.List[_]]
+          .asInstanceOf[java.util.List[Any]]
           .asScala
       }
-      .groupMap(fieldIdOf)(column => fieldTypeOf(column).toString)
+      .groupBy(fieldIdOf)
+      .map { case (id, columns) => id -> columns.map(fieldTypeOf(_).toString) }
       .collect {
         case (id, types)
             if types.toSet.size > 1 || (assumeNarrower && types.exists(mayBeNarrower)) =>
