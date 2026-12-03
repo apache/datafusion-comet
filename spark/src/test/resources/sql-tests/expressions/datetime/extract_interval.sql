@@ -32,7 +32,8 @@ INSERT INTO test_extract_interval VALUES
 
 -- year-month interval
 query expect_dispatch(extractansiintervalyears)
-SELECT n, extract(YEAR FROM make_ym_interval(n, mo)), date_part('YEAR', make_ym_interval(n, mo))
+SELECT n, extract(YEAR FROM make_ym_interval(n, mo)), date_part('YEAR', make_ym_interval(n, mo)),
+  datepart('YEAR', make_ym_interval(n, mo))
 FROM test_extract_interval
 
 query expect_dispatch(extractansiintervalmonths)
