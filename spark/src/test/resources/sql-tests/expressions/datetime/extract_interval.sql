@@ -173,3 +173,24 @@ SELECT d, n, d + CAST(n AS INTERVAL DAY), d - CAST(n AS INTERVAL DAY) FROM test_
 -- literal DAY interval
 query expect_dispatch(extractansiintervaldays)
 SELECT d, d + INTERVAL '30' DAY, d - INTERVAL '30' DAY FROM test_date_day_interval
+
+-- a NULL date skips the DAY interval, so its out-of-range cast is never evaluated
+statement
+SET spark.sql.ansi.enabled=true
+
+statement
+CREATE TABLE test_date_day_overflow(d date, n int) USING parquet
+
+statement
+INSERT INTO test_date_day_overflow VALUES (NULL, 106751992), (date'2024-01-01', 1)
+
+query expect_dispatch(extractansiintervaldays)
+SELECT d + CAST(n AS INTERVAL DAY) FROM test_date_day_overflow
+
+query expect_dispatch(extractansiintervaldays)
+SELECT d - CAST(n AS INTERVAL DAY) FROM test_date_day_overflow
+
+-- with both signs in one projection, Spark computes the shared interval for every row before
+-- checking the date, so the NULL row still overflows
+query expect_error_class(CAST_OVERFLOW)
+SELECT d + CAST(n AS INTERVAL DAY), d - CAST(n AS INTERVAL DAY) FROM test_date_day_overflow

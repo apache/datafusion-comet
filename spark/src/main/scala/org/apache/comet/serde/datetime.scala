@@ -312,7 +312,11 @@ object CometUnixTimestamp
   }
 }
 
-object CometDateAdd extends CometScalarFunction[DateAdd]("date_add")
+object CometDateAdd extends CometScalarFunction[DateAdd]("date_add") {
+  override def convert(expr: DateAdd, inputs: Seq[Attribute], binding: Boolean): Option[Expr] = {
+    withNullShortCircuit(expr, super.convert(expr, inputs, binding))
+  }
+}
 
 object CometDateSub extends CometScalarFunction[DateSub]("date_sub")
 
