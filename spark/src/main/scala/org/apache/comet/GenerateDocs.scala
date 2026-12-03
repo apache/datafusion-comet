@@ -455,31 +455,40 @@ object GenerateDocs {
   }
 
   private def writeCastMatrixForMode(w: BufferedOutputStream, mode: CometEvalMode.Value): Unit = {
-    val sortedTypes = CometCast.supportedTypes.sortBy(_.typeName)
-    val typeNames = sortedTypes.map(_.typeName.replace("(10,2)", ""))
+    w.write(renderCastMatrixForMode(mode).getBytes)
+  }
+
+  /** Render the cast compatibility matrix for `mode` as Markdown. Visible to package tests. */
+  private[comet] def renderCastMatrixForMode(mode: CometEvalMode.Value): String = {
+    val sortedTypes = (CometCast.supportedTypes ++ CometCast.timeType.toSeq).sortBy(_.typeName)
+    val typeNames = sortedTypes.map { dt =>
+      if (CometCast.isTimeType(dt)) "time"
+      else dt.typeName.replace("(10,2)", "")
+    }
 
     // Collect annotations for meaningful notes
     val annotations = mutable.ListBuffer[(String, String, String)]()
+    val output = new StringBuilder
 
-    w.write("<!-- prettier-ignore-start -->\n".getBytes)
+    output.append("<!-- prettier-ignore-start -->\n")
 
     // Write header row
-    w.write("| |".getBytes)
+    output.append("| |")
     for (toTypeName <- typeNames) {
-      w.write(s" $toTypeName |".getBytes)
+      output.append(s" $toTypeName |")
     }
-    w.write("\n".getBytes)
+    output.append("\n")
 
     // Write separator row
-    w.write("|---|".getBytes)
+    output.append("|---|")
     for (_ <- typeNames) {
-      w.write("---|".getBytes)
+      output.append("---|")
     }
-    w.write("\n".getBytes)
+    output.append("\n")
 
     // Write data rows
     for ((fromType, fromTypeName) <- sortedTypes.zip(typeNames)) {
-      w.write(s"| $fromTypeName |".getBytes)
+      output.append(s"| $fromTypeName |")
       for ((toType, toTypeName) <- sortedTypes.zip(typeNames)) {
         val cell = if (fromType == toType) {
           "-"
@@ -502,20 +511,21 @@ object GenerateDocs {
               "U"
           }
         }
-        w.write(s" $cell |".getBytes)
+        output.append(s" $cell |")
       }
-      w.write("\n".getBytes)
+      output.append("\n")
     }
 
     // Write annotations if any
     if (annotations.nonEmpty) {
-      w.write("\n**Notes:**\n".getBytes)
+      output.append("\n**Notes:**\n")
       for ((from, to, note) <- annotations.distinct) {
-        w.write(s"- **$from -> $to**: $note\n".getBytes)
+        output.append(s"- **$from -> $to**: $note\n")
       }
     }
 
-    w.write("<!-- prettier-ignore-end -->\n".getBytes)
+    output.append("<!-- prettier-ignore-end -->\n")
+    output.result()
   }
 
   /** Read file into memory */

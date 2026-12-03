@@ -55,6 +55,12 @@ trait CometTypeShim {
   // Spark 4.1 feature; TimeType doesn't exist in Spark 3.x.
   def isTimeType(dt: DataType): Boolean = false
 
+  // Spark 4.1 feature; TimeType doesn't exist in Spark 3.x.
+  def containsTimeType(dt: DataType): Boolean = false
+
+  // Spark 4.1 feature; TimeType doesn't exist in Spark 3.x.
+  def timeType: Option[DataType] = None
+
   /**
    * `UTF8String.isValid` (which memoizes on the instance) only exists from Spark 4.0, so decode
    * here instead. Rejects the same sequences as Rust's `str::from_utf8`: overlong forms,
