@@ -127,7 +127,9 @@ use object_store::{
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::arrow::{encode_arrow_schema, parquet_to_arrow_schema, ARROW_SCHEMA_META_KEY};
-use parquet::basic::{ConvertedType, LogicalType, TimeUnit as ParquetTimeUnit, TimestampType};
+use parquet::basic::{
+    ConvertedType, LogicalType, TimeUnit as ParquetTimeUnit, TimestampType, Type as PhysicalType,
+};
 use parquet::encryption::decrypt::FileDecryptionProperties;
 use parquet::errors::{ParquetError, Result as ParquetResult};
 use parquet::file::metadata::{FileMetaData, KeyValue, ParquetMetaDataBuilder};
@@ -142,6 +144,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::parquet::objectstore::http_metrics::HttpRequestMetrics;
+
+mod binary_as_string;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScanIoSource {
@@ -717,7 +721,7 @@ impl AsyncFileReader for EagerPageIndexReader {
                         Arc::clone(&metadata_cache),
                         &object_meta,
                         metadata_size_hint,
-                        file_decryption_properties,
+                        file_decryption_properties.clone(),
                         page_index_policy,
                     )
                     .await?
@@ -764,6 +768,13 @@ impl AsyncFileReader for EagerPageIndexReader {
             } else {
                 metadata
             };
+            let metadata = match &self.conversion_check {
+                Some((required, options, _)) if options.binary_as_string => {
+                    self.read_decimal_bytes(metadata, required, options, file_decryption_properties)
+                        .await?
+                }
+                _ => metadata,
+            };
             let metadata = if spark_variant_schema {
                 with_spark_arrow_schema(metadata)?
             } else {
@@ -777,8 +788,12 @@ impl AsyncFileReader for EagerPageIndexReader {
                 // Only this check sees the Parquet type of a nanosecond timestamp leaf, so a
                 // `TIMESTAMP(NANOS)` rejection is deferred from here even without row filters.
                 let has_nanos = columns.iter().any(is_nanos_timestamp);
+                let check_fixed_binary = conversion_options.binary_as_string
+                    && columns
+                        .iter()
+                        .any(|column| column.physical_type() == PhysicalType::FIXED_LEN_BYTE_ARRAY);
                 let needs_check = *row_filters
-                    || conversion_options.reject_fixed_binary_as_string
+                    || check_fixed_binary
                     || has_nanos
                     || columns.iter().any(|column| {
                         column.self_type().get_basic_info().repetition()
@@ -795,13 +810,8 @@ impl AsyncFileReader for EagerPageIndexReader {
                     Arc::new(schema),
                     conversion_options.clone(),
                 )
-                .map_err(|e| match e {
-                    // Keep structured Spark errors directly inside the Parquet wrapper so
-                    // the JNI error converter preserves Spark's exception type and class.
-                    DataFusionError::External(source) => ParquetError::External(source),
-                    other => ParquetError::External(Box::new(other)),
-                })?;
-                if *row_filters || conversion_options.reject_fixed_binary_as_string || has_nanos {
+                .map_err(to_parquet_error)?;
+                if *row_filters || check_fixed_binary || has_nanos {
                     if let Some(rejection) = &rejection {
                         self.deferred_rejections.lock().unwrap().insert(
                             object_meta.location.clone(),
@@ -814,6 +824,14 @@ impl AsyncFileReader for EagerPageIndexReader {
             Ok(metadata)
         }
         .boxed()
+    }
+}
+
+// JNI unwraps the external error to recover Spark's exception type and error class.
+fn to_parquet_error(error: DataFusionError) -> ParquetError {
+    match error {
+        DataFusionError::External(source) => ParquetError::External(source),
+        other => ParquetError::External(Box::new(other)),
     }
 }
 
@@ -831,20 +849,8 @@ async fn load_metadata(
     page_index_policy: Option<PageIndexPolicy>,
 ) -> ParquetResult<(Arc<ParquetMetaData>, usize)> {
     let cache_enabled = file_decryption_properties.is_none();
-    let storage_reads = Arc::new(AtomicUsize::new(0));
-    let footer_payload_bytes = Arc::new(AtomicUsize::new(0));
-    let metadata_store = ScanIoObjectStore {
-        inner: store,
-        scan_io_metrics,
-        role: ScanIoStoreRole::Metadata {
-            storage_reads: Arc::clone(&storage_reads),
-            footer_payload_bytes: Arc::clone(&footer_payload_bytes),
-            footer_payload: OnceLock::new(),
-            footer_recorded: AtomicBool::new(false),
-            file_size: object_meta.size,
-            record_footer_immediately: !cache_enabled,
-        },
-    };
+    let (metadata_store, storage_reads, footer_payload_bytes) =
+        ScanIoObjectStore::for_metadata(store, scan_io_metrics, object_meta.size, !cache_enabled);
 
     let metadata = DFParquetMetadata::new(&metadata_store, object_meta)
         .with_decryption_properties(file_decryption_properties)
@@ -1004,6 +1010,29 @@ struct ScanIoObjectStore {
 }
 
 impl ScanIoObjectStore {
+    fn for_metadata(
+        inner: Arc<dyn ObjectStore>,
+        scan_io_metrics: Arc<ScanIoMetrics>,
+        file_size: u64,
+        record_footer_immediately: bool,
+    ) -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let storage_reads = Arc::<AtomicUsize>::default();
+        let footer_payload_bytes = Arc::<AtomicUsize>::default();
+        let store = Self {
+            inner,
+            scan_io_metrics,
+            role: ScanIoStoreRole::Metadata {
+                storage_reads: Arc::clone(&storage_reads),
+                footer_payload_bytes: Arc::clone(&footer_payload_bytes),
+                footer_payload: OnceLock::new(),
+                footer_recorded: AtomicBool::new(false),
+                file_size,
+                record_footer_immediately,
+            },
+        };
+        (store, storage_reads, footer_payload_bytes)
+    }
+
     fn record_valid_footer(&self) {
         if let ScanIoStoreRole::Metadata {
             footer_payload_bytes,
