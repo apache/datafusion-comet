@@ -110,6 +110,9 @@ pub struct SparkParquetOptions {
     /// an absent file id never falls back to a name match. Requested fields without ids
     /// still resolve by name (mirrors Spark's `spark.sql.parquet.fieldId.read.enabled`).
     pub use_field_id: bool,
+    /// Spark's Parquet reader rejects fixed-length bytes requested as a string.
+    /// Iceberg uses the same adapter to render UUIDs stored as 16-byte values.
+    pub reject_fixed_binary_as_string: bool,
     /// Whether type promotion (schema evolution) is allowed, e.g. INT32 -> INT64,
     /// FLOAT -> DOUBLE. Mirrors spark.comet.schemaEvolution.enabled.
     pub allow_type_promotion: bool,
@@ -152,6 +155,7 @@ impl SparkParquetOptions {
             case_sensitive: false,
             return_null_struct_if_all_fields_missing: true,
             use_field_id: false,
+            reject_fixed_binary_as_string: false,
             allow_type_promotion: false,
             allow_timestamp_ltz_to_ntz: false,
             checked_timestamp_overflow: true,
@@ -170,6 +174,7 @@ impl SparkParquetOptions {
             case_sensitive: false,
             return_null_struct_if_all_fields_missing: true,
             use_field_id: false,
+            reject_fixed_binary_as_string: false,
             allow_type_promotion: false,
             allow_timestamp_ltz_to_ntz: false,
             checked_timestamp_overflow: true,
