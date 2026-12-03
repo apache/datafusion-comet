@@ -1011,9 +1011,9 @@ Which entries apply depends on which native paths are enabled:
   returns a struct of NULL fields, and an empty list for a list of structs, where the native scan
   returns the list with each element's fields NULL
   ([#6794](https://github.com/apache/datafusion-comet/issues/6794)). A query that reads a
-  `variant` column from such a file fails in the native scan with `Reading variant columns from
-  Parquet files without field ids is not supported yet`. The planner does not open data files, so
-  it cannot fall back to Spark. Iceberg's `add_files` procedure sets a name mapping, so this
+  `variant` column from such a file fails in the native scan with
+  `Reading variant columns from Parquet files without field ids is not supported yet`. The
+  planner does not open data files, so it cannot fall back to Spark. Iceberg's `add_files` procedure sets a name mapping, so this
   affects files that other tools added without one
   ([apache/iceberg-rust#3808](https://github.com/apache/iceberg-rust/issues/3808)).
 - **`VERSION AS OF` reads of a column renamed after the snapshot.** The renamed column reads as
