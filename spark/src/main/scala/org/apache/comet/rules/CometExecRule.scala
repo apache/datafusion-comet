@@ -632,7 +632,7 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
                 ApplyColumnarRulesAndInsertTransitions(Seq.empty, outputsColumnar = false)
                   .apply(op.child)
               convertToComet(rows, CometSparkToColumnarExec)
-                .map(child => op.withNewChildren(Seq(child)))
+                .map(child => op.withNewChildren(Seq(child)).asInstanceOf[IcebergWriteExec])
                 .getOrElse(op)
             } else {
               rowConversionReasons.foreach(reason => withFallbackReason(op, reason))

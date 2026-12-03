@@ -176,9 +176,10 @@ object CometSparkToColumnarExec
           supportsRowInput(shuffle, checkStrings)
         case read: AQEShuffleReadExec => supportsRowInput(read.child, checkStrings)
         case shuffle: CometShuffleExchangeExec =>
-          // A Rust shuffle has already imported its batches. A JVM columnar shuffle can
-          // serialize raw Spark string bytes, so its input still needs the UTF-8 proof.
-          (checkStrings && shuffle.shuffleType == CometNativeShuffle) ||
+          // The upstream planner selected this producer under the shuffle settings, independently
+          // of row-source conversion. Native shuffle has already imported its batches. For JVM
+          // shuffle, prove the input strings without relying on any normalization during encoding.
+          !checkStrings || shuffle.shuffleType == CometNativeShuffle ||
           supportsRowInput(shuffle.child, checkStrings)
         case conversion: CometSparkToColumnarExec =>
           // The upstream planner already selected this conversion. Creating Arrow batches

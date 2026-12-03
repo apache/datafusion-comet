@@ -150,8 +150,11 @@ planner, and the recursive types supported by `RowArrowReader`. The source requi
 applies to schemas without strings. For string outputs, including nested strings,
 `isRowConversionSupported` traces inputs through supported Spark operators and projections
 that preserve strings. It checks each union input and follows AQE shuffle stages to their
-exchange. A Rust-implemented shuffle has already imported its batches. A JVM columnar shuffle
-requires proof that its input strings are valid UTF-8. The projection check
+exchange. A Comet shuffle selected by the planner qualifies as a source under the shuffle
+settings, independently of the conversion settings for its input. A Rust-implemented shuffle
+has already imported its batches. A JVM columnar shuffle still requires proof that its input
+strings are valid UTF-8. Its UnsafeRow encoding can normalize invalid strings. The bridge checks
+the strings without relying on that normalization. The projection check
 supports attributes, struct fields and construction, `If` branches, assertions, and validated
 string literals. It also accepts `MapKeys` over proven map input and `MapFromArrays` when both
 arrays preserve valid strings. Spark uses these to rebuild maps whose struct values need field
