@@ -465,7 +465,7 @@ pub(crate) fn init_datasource_exec(
         .with_conversion_check(
             Arc::clone(&required_schema),
             SparkParquetOptions {
-                reject_fixed_binary_as_string: binary_as_string,
+                binary_as_string,
                 ..spark_parquet_options.clone()
             },
             session_config.options().execution.parquet.pushdown_filters
