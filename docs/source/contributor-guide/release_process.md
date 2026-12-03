@@ -71,6 +71,7 @@ instructions on each step.
   - [ ] Start the email voting thread
 - [ ] Once the vote passes:
   - [ ] Publish source tarball
+  - [ ] Update the download page
   - [ ] Create GitHub release
   - [ ] Promote Maven artifacts to production
   - [ ] Push the release tag
@@ -203,9 +204,7 @@ Create a PR against the main branch to prepare for developing the next release:
 
 - Update the Rust crate version to `0.14.0` in `native/Cargo.toml` and in each `contrib/*/native/Cargo.toml`.
   The contrib crates sit outside the `native/` workspace, so they do not inherit its version. Then run
-  `cargo update --workspace` in `native/`, in `native/native-executors/` (a workspace with its own `Cargo.lock`,
-  which records the versions of the `native/` crates it uses) and in each contrib crate that has its own
-  `Cargo.lock`.
+  `cargo update --workspace` in `native/` and in each contrib crate that has its own `Cargo.lock`.
 - Update the Maven version to `0.14.0-SNAPSHOT` in the same set of files listed above (the `pom.xml` files,
   the Spark test diffs under `dev/diffs`, and the Iceberg test diffs under `dev/diffs/iceberg`).
 
@@ -586,6 +585,15 @@ Run the release-tarball script to move the tarball to the release subversion rep
 ./dev/release/release-tarball.sh 0.13.0 1
 ```
 
+### Update the Download Page
+
+After uploading the tarball, wait at least one hour for it to propagate, as required by the
+[ASF release policy](https://www.apache.org/legal/release-policy.html#release-announcements). Then update
+`docs/source/download.md`: replace the previous version in every file name and link, including the
+`user-guide/<major>.<minor>/` links, with the new one. Open a pull request against the main branch and wait for it
+to merge and the site to deploy. Before sending the announcement, check that the live download page shows the new
+version and that its download links work.
+
 ### Create a release in the GitHub repository
 
 Go to https://github.com/apache/datafusion-comet/releases and create a release for the release tag, and paste the
@@ -611,7 +619,7 @@ Reply to the vote thread to close the vote and announce the release. The announc
 
 - The release version
 - A link to the release notes / changelog
-- A link to the download page or Maven coordinates
+- A link to the [download page](../download.md)
 - Thanks to everyone who contributed and voted
 
 ## Post Release
