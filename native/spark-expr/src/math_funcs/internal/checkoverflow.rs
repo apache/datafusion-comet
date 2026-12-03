@@ -124,9 +124,9 @@ impl PhysicalExpr for CheckOverflow {
 
                 // Fast path shared by both ANSI and non-ANSI. When nothing overflows (the common
                 // shape for decimal arithmetic in TPC-DS) we reuse the input buffers via
-                // `to_data()`, which only clones cheap Arc metadata. This avoids the heavier
-                // per-value `validate_decimal_precision` scan (ANSI) or the allocating
-                // `null_if_overflow_precision` (non-ANSI) below.
+                // `to_data()`, which only clones cheap Arc metadata. This skips the scan below
+                // that finds the offending value (ANSI) and the allocating
+                // `null_if_overflow_precision` (non-ANSI).
                 let no_overflow = fits_precision(decimal_array, *precision);
 
                 let casted_array = if no_overflow {
