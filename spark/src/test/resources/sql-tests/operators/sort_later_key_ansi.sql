@@ -80,6 +80,43 @@ SELECT a, b FROM ps_safe ORDER BY a, b + 1
 query expect_error(ARITHMETIC_OVERFLOW)
 SELECT a, b FROM ps ORDER BY a, b + 1
 
+-- A hash exchange that partitions by the later key computed it for every row, so the sort stays
+-- in Comet. One that partitions by another expression does not.
+query
+SELECT a, b FROM ps_safe DISTRIBUTE BY b + 1 SORT BY a, b + 1
+
+query expect_fallback(can fail on rows that Spark's ordering skips)
+SELECT a, b FROM ps_safe DISTRIBUTE BY a SORT BY a, b + 1
+
+-- An inner sort-merge join on b + 1 reports a PartitioningCollection of both sides' hash
+-- partitionings, and the left one holds the later key. Selecting both join columns keeps both.
+statement
+SET spark.sql.autoBroadcastJoinThreshold=-1
+
+statement
+CREATE TABLE ps_safe_r(a int, b int) USING parquet
+
+statement
+INSERT INTO ps_safe_r SELECT /*+ REPARTITION(1) */ * FROM VALUES
+  (10, 3), (20, 5), (30, 9) AS t(a, b)
+
+query
+SELECT l.a, l.b, r.b FROM ps_safe l JOIN ps_safe_r r ON l.b + 1 = r.b + 1 SORT BY l.a, l.b + 1
+
+-- With adaptive execution, Comet converts the plan before AQE coalesces the shuffle partitions,
+-- so the sort still sees the exchange's hash partitioning
+statement
+SET spark.sql.adaptive.enabled=true
+
+query
+SELECT a, b FROM ps_safe DISTRIBUTE BY b + 1 SORT BY a, b + 1
+
+query expect_fallback(can fail on rows that Spark's ordering skips)
+SELECT a, b FROM ps_safe DISTRIBUTE BY a SORT BY a, b + 1
+
+query
+SELECT a, b FROM ps_safe ORDER BY a, b + 1
+
 -- Without ANSI mode the key cannot fail and stays in Comet
 statement
 SET spark.sql.ansi.enabled=false
