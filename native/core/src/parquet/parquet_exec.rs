@@ -1623,8 +1623,61 @@ mod tests {
 
     #[tokio::test]
     async fn exported_string_batch_does_not_pin_page_memory() {
-        use crate::execution::utils::SparkArrowConvert;
         use arrow::array::{StringArray, StringViewArray};
+
+        let values = vec![
+            "skipped",
+            "long enough to reference an uncompressed Parquet page",
+        ];
+        check_export_releases_pages(
+            Arc::new(StringViewArray::from(values.clone())),
+            Arc::new(StringArray::from(values)),
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn exported_nested_strings_do_not_pin_plain_or_dictionary_pages() {
+        use arrow::array::{ArrayRef, ListArray, StringArray};
+        use arrow::buffer::{NullBuffer, OffsetBuffer};
+
+        let first = "first string stored outside an inline view";
+        let second = "second string stored outside an inline view";
+        let values = StringArray::from(vec![Some(first), Some(second), None, Some(first)]);
+        // After skipping the first row the fixture has a null list, an empty list,
+        // and a three-element list containing a null and a repeated dictionary value.
+        let make_list = |values: ArrayRef| {
+            Arc::new(ListArray::new(
+                Arc::new(Field::new("element", values.data_type().clone(), true)),
+                OffsetBuffer::new(vec![0, 1, 1, 1, 4].into()),
+                values,
+                Some(NullBuffer::from(vec![true, false, true, true])),
+            )) as ArrayRef
+        };
+        for (element, dictionary_encoded) in [
+            (DataType::Utf8View, false),
+            (
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                true,
+            ),
+        ] {
+            let physical = arrow::compute::cast(&values, &element).unwrap();
+            check_export_releases_pages(
+                make_list(physical),
+                make_list(Arc::new(values.clone())),
+                dictionary_encoded,
+            )
+            .await;
+        }
+    }
+
+    async fn check_export_releases_pages(
+        physical: arrow::array::ArrayRef,
+        expected: arrow::array::ArrayRef,
+        dictionary_encoded: bool,
+    ) {
+        use crate::execution::utils::SparkArrowConvert;
         use arrow::ffi::{from_ffi, FFI_ArrowArray, FFI_ArrowSchema};
         use datafusion::execution::memory_pool::{
             MemoryPool, PeakRecordingPool, UnboundedMemoryPool,
@@ -1632,25 +1685,28 @@ mod tests {
         use datafusion::execution::runtime_env::RuntimeEnvBuilder;
         use datafusion::prelude::SessionConfig;
 
-        let value = "long enough to reference a Parquet page outside an inline StringView";
         let file_schema = Arc::new(Schema::new(vec![Field::new(
             "s",
-            DataType::Utf8View,
-            false,
+            physical.data_type().clone(),
+            true,
         )]));
-        let input = RecordBatch::try_new(
-            Arc::clone(&file_schema),
-            vec![Arc::new(StringViewArray::from(vec![value]))],
-        )
-        .unwrap();
+        let input = RecordBatch::try_new(Arc::clone(&file_schema), vec![physical]).unwrap();
         let file = tempfile::NamedTempFile::new().unwrap();
         let properties = WriterProperties::builder()
-            .set_dictionary_enabled(false)
+            .set_dictionary_enabled(dictionary_encoded)
             .build();
         let mut writer =
             ArrowWriter::try_new(file.reopen().unwrap(), file_schema, Some(properties)).unwrap();
         writer.write(&input).unwrap();
-        writer.close().unwrap();
+        let metadata = writer.close().unwrap();
+        assert_eq!(
+            metadata
+                .row_group(0)
+                .column(0)
+                .dictionary_page_offset()
+                .is_some(),
+            dictionary_encoded
+        );
 
         let pool = Arc::new(PeakRecordingPool::new(Arc::new(
             UnboundedMemoryPool::default(),
@@ -1664,7 +1720,11 @@ mod tests {
             account_page_memory: true,
         }));
         let ctx = Arc::new(SessionContext::new_with_config_rt(config, runtime));
-        let output = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+        let output = Arc::new(Schema::new(vec![Field::new(
+            "s",
+            expected.data_type().clone(),
+            true,
+        )]));
         let scan = init_test_scan(
             output.clone(),
             output.clone(),
@@ -1679,6 +1739,7 @@ mod tests {
         let mut schema = FFI_ArrowSchema::empty();
         batch
             .column(0)
+            .slice(1, expected.len() - 1)
             .to_data()
             .move_to_spark(
                 output.field(0),
@@ -1692,9 +1753,13 @@ mod tests {
         drop(scan);
         assert!(pool.peak_reserved() > 0);
         assert_eq!(pool.reserved(), 0, "Spark still owns the exported array");
+        assert_eq!(array.offset(), 0);
+        for i in 0..array.num_children() {
+            assert_eq!(array.child(i).offset(), 0);
+        }
         // SAFETY: move_to_spark initialized both C data objects from this batch.
         let imported = unsafe { from_ffi(array, &schema) }.unwrap();
-        assert_eq!(StringArray::from(imported).value(0), value);
+        assert_eq!(imported, expected.slice(1, expected.len() - 1).to_data());
     }
 
     #[tokio::test]
