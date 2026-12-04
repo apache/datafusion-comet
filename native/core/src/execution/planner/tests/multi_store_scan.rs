@@ -21,20 +21,18 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, RecordBatch, TimestampMillisecondArray};
 use datafusion::datasource::physical_plan::CsvSource;
 use datafusion::physical_plan::collect;
 use datafusion::prelude::SessionContext;
-use datafusion_comet_common::{error_chain, SparkError};
 use datafusion_comet_proto::spark_expression::{data_type::DataTypeId, DataType as SparkDataType};
 use datafusion_comet_proto::spark_operator::{
-    operator::OpStruct, CsvOptions, CsvScan, NativeScan, NativeScanCommon, Operator,
-    SparkFilePartition, SparkPartitionedFile, SparkStructField,
+    operator::OpStruct, CsvOptions, CsvScan, Operator, SparkFilePartition, SparkPartitionedFile,
+    SparkStructField,
 };
 use datafusion_datasource::source::DataSourceExec;
-use parquet::arrow::ArrowWriter;
 
 use crate::execution::planner::PhysicalPlanner;
+use crate::parquet::file_error_context::SparkFilePath;
 
 /// S3 options that build a store without network access: anonymous credentials and a region.
 fn offline_s3_options() -> HashMap<String, String> {
@@ -127,11 +125,36 @@ fn partition_mixing_libhdfs_and_native_reads_of_one_bucket_is_rejected() {
     );
 }
 
-fn field(name: &str, type_id: DataTypeId) -> SparkStructField {
+#[test]
+fn scan_keeps_a_credential_free_path_for_timestamp_overflow() {
+    let planner = PhysicalPlanner::default();
+    for (original, expected) in [
+        ("file:/café@1%3Fsig%3D1%23f", "file:/café@1%3Fsig%3D1%23f"),
+        ("abfss://data@host/file", "abfss://data@host/file"),
+        (
+            "abfss://data:password@host/file?sig=example",
+            "abfss://data@host/file",
+        ),
+        ("s3a:/reader:password@bucket/part@1", "s3a://bucket/part@1"),
+        (
+            "s3a:/reader@old/%2e%2e/bucket/part@1",
+            "s3a://bucket/part@1",
+        ),
+        ("file:/part%23one?sig=example#fragment", "file:/part%23one"),
+    ] {
+        let files = planner
+            .get_partitioned_files(&partition(&[original]), &HashMap::new())
+            .unwrap();
+        let path = files[0].extensions.get::<SparkFilePath>().unwrap();
+        assert_eq!(path.0.as_ref(), expected, "{original}");
+    }
+}
+
+fn string_field(name: &str) -> SparkStructField {
     SparkStructField {
         name: name.to_string(),
         data_type: Some(SparkDataType {
-            type_id: type_id as i32,
+            type_id: DataTypeId::String as i32,
             type_info: None,
         }),
         nullable: true,
@@ -139,61 +162,10 @@ fn field(name: &str, type_id: DataTypeId) -> SparkStructField {
     }
 }
 
-#[tokio::test]
-async fn timestamp_overflow_preserves_encoded_file_path_without_query_or_fragment() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("bad timestamp.parquet");
-    let millis: ArrayRef = Arc::new(TimestampMillisecondArray::from(vec![i64::MAX]));
-    let batch = RecordBatch::try_from_iter([("ts", millis)]).unwrap();
-    let mut writer =
-        ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), batch.schema(), None).unwrap();
-    writer.write(&batch).unwrap();
-    writer.close().unwrap();
-
-    let expected = url::Url::from_file_path(&path).unwrap();
-    let file_size = path.metadata().unwrap().len() as i64;
-    let timestamp = field("ts", DataTypeId::TimestampNtz);
-    let operator = Operator {
-        op_struct: Some(OpStruct::NativeScan(NativeScan {
-            common: Some(NativeScanCommon {
-                data_schema: vec![timestamp.clone()],
-                required_schema: vec![timestamp],
-                projection_vector: vec![0],
-                session_timezone: "UTC".to_string(),
-                ..Default::default()
-            }),
-            file_partition: Some(SparkFilePartition {
-                partitioned_file: vec![SparkPartitionedFile {
-                    file_path: format!("{expected}?sig=example#fragment"),
-                    length: file_size,
-                    file_size,
-                    ..Default::default()
-                }],
-            }),
-            ..Default::default()
-        })),
-        ..Default::default()
-    };
-    let planner = PhysicalPlanner::default();
-    let (_, _, plan) = planner.create_plan(&operator, &mut vec![], 1).unwrap();
-    let error = collect(
-        Arc::clone(&plan.native_plan),
-        planner.session_ctx().task_ctx(),
-    )
-    .await
-    .unwrap_err();
-    let Some(SparkError::ParquetTimestampOverflow { file_path }) =
-        error_chain(&error).find_map(|e| e.downcast_ref::<SparkError>())
-    else {
-        panic!("expected structured timestamp overflow, got {error:?}");
-    };
-    assert_eq!(file_path, expected.as_str());
-}
-
 fn csv_scan(file_partitions: Vec<SparkFilePartition>) -> Operator {
     Operator {
         op_struct: Some(OpStruct::CsvScan(CsvScan {
-            data_schema: vec![field("c", DataTypeId::String)],
+            data_schema: vec![string_field("c")],
             partition_schema: vec![],
             projection_vector: vec![0],
             file_partitions,

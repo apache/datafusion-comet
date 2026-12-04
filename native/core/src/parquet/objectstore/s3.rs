@@ -25,6 +25,7 @@ use crate::execution::jni_api::get_runtime;
 use crate::parquet::objectstore::location_scoped::{
     LocationScopedObjectStore, LocationSource, LocationStoreFactory,
 };
+use crate::parquet::objectstore::url_redaction::without_credentials;
 use async_trait::async_trait;
 use aws_config::{
     ecs::EcsCredentialsProvider, environment::EnvironmentVariableCredentialsProvider,
@@ -154,8 +155,8 @@ impl S3StoreTemplate {
     ) -> Result<Self, object_store::Error> {
         let s3_configs = extract_s3_config_options(configs, bucket);
         debug!(
-            "S3 config keys for bucket {bucket}: {:?}",
-            s3_configs.keys()
+            "S3 configs for bucket {bucket}: {:?}",
+            s3_configs_for_log(&s3_configs)
         );
 
         // When using the default AWS S3 endpoint (no custom endpoint configured), a valid region
@@ -385,6 +386,21 @@ fn extract_s3_config_options(
     }
 
     s3_configs
+}
+
+fn s3_configs_for_log(
+    configs: &HashMap<AmazonS3ConfigKey, String>,
+) -> HashMap<AmazonS3ConfigKey, String> {
+    let mut shown = configs.clone();
+    if let Some(endpoint) = shown.get_mut(&AmazonS3ConfigKey::Endpoint) {
+        *endpoint = Url::parse(endpoint)
+            .ok()
+            // A malformed endpoint can put userinfo in the path after the HTTPS prefix is added.
+            .filter(|url| !url.path().contains('@'))
+            .map(|url| without_credentials(&url).to_string())
+            .unwrap_or_else(|| "<redacted>".to_string());
+    }
+    shown
 }
 
 fn normalize_endpoint(
@@ -2358,6 +2374,43 @@ mod tests {
             s3_configs.get(&AmazonS3ConfigKey::RequestPayer),
             Some(&"true".to_string())
         );
+    }
+
+    #[test]
+    fn s3_debug_config_preserves_settings_and_strips_endpoint_credentials() {
+        let configs = HashMap::from([
+            ("fs.s3a.endpoint.region".into(), "us-east-1".into()),
+            ("fs.s3a.path.style.access".into(), "true".into()),
+            (
+                "fs.s3a.bucket.example.endpoint".into(),
+                "reader:password@store.example:9000/base?sig=example#fragment".into(),
+            ),
+        ]);
+        let mut resolved = extract_s3_config_options(&configs, "example");
+        let shown = s3_configs_for_log(&resolved);
+        assert_eq!(shown[&AmazonS3ConfigKey::Region], "us-east-1");
+        assert_eq!(
+            shown[&AmazonS3ConfigKey::VirtualHostedStyleRequest],
+            "false"
+        );
+        assert_eq!(
+            shown[&AmazonS3ConfigKey::Endpoint],
+            "https://store.example:9000/base"
+        );
+        assert_eq!(
+            resolved[&AmazonS3ConfigKey::Endpoint],
+            "https://reader:password@store.example:9000/base?sig=example#fragment"
+        );
+        for invalid in [
+            "https://reader:password@store:bad",
+            "https://HTTPS://reader:password@store",
+        ] {
+            resolved.insert(AmazonS3ConfigKey::Endpoint, invalid.into());
+            assert_eq!(
+                s3_configs_for_log(&resolved)[&AmazonS3ConfigKey::Endpoint],
+                "<redacted>"
+            );
+        }
     }
 
     #[test]

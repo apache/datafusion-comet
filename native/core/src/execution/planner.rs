@@ -95,6 +95,7 @@ use crate::execution::operators::ExecutionError::GeneralError;
 use crate::execution::spark_plan::SparkPlan;
 use crate::parquet::file_error_context::SparkFilePath;
 use crate::parquet::objectstore::s3_blob_fs_support::normalize_object_store_url;
+use crate::parquet::objectstore::url_redaction::display_file_path;
 use crate::parquet::parquet_support::{
     object_store_url_key, prepare_object_store_with_configs, ObjectStoreBackend,
 };
@@ -771,9 +772,9 @@ impl PhysicalPlanner {
             let url = normalized.url;
             let path = Path::from_url_path(url.path()).map_err(|e| GeneralError(e.to_string()))?;
             partitioned_file.object_meta.location = path;
-            partitioned_file
-                .extensions
-                .insert(SparkFilePath::new(&file.file_path, &url));
+            partitioned_file.extensions.insert(SparkFilePath(
+                display_file_path(&file.file_path, &url).into(),
+            ));
 
             // Process partition values
             let partition_values: Result<Vec<_>, _> = file
