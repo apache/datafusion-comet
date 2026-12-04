@@ -48,7 +48,7 @@ import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.Attribute
-import org.apache.spark.sql.comet.{CometExec, CometIcebergWriteExec, CometMergeRowsExec, IcebergCommitExec, IcebergSchedulerTestProbe, IcebergWriteExec}
+import org.apache.spark.sql.comet.{CometExec, CometIcebergNativeScanExec, CometIcebergWriteExec, CometMergeRowsExec, IcebergCommitExec, IcebergSchedulerTestProbe, IcebergWriteExec}
 import org.apache.spark.sql.connector.catalog.InMemoryTableCatalog
 import org.apache.spark.sql.connector.write.{BatchWrite, DataWriterFactory, PhysicalWriteInfo, Write, WriterCommitMessage}
 import org.apache.spark.sql.execution.{ColumnarToRowTransition, LeafExecNode, SparkPlan}
@@ -1303,6 +1303,89 @@ class CometIcebergWriteActionSuite
           s"$name: data file record counts differ between direct read on and off: " +
             fileRecordCounts)
       }
+    }
+  }
+
+  test("native acceleration: a write over a native Iceberg scan reads the scan's files itself") {
+    assumeNativeAcceleration()
+    withIcebergCatalog { _ =>
+      val columns = "id BIGINT, s STRING, d DOUBLE, st STRUCT<a: INT, b: STRING>, " +
+        "arr ARRAY<INT>, m MAP<STRING, INT>, dt DATE, ts TIMESTAMP, dec DECIMAL(12, 3), " +
+        "bin BINARY, b BOOLEAN"
+      // A split per file, so the scan has a partition per file and every write task gets its own
+      // file tasks.
+      spark.sql(
+        s"CREATE TABLE $catalog.$ns.scan_src ($columns) USING iceberg " +
+          "TBLPROPERTIES ('read.split.target-size'='1')")
+      spark.sql(s"""
+        INSERT INTO $catalog.$ns.scan_src
+        SELECT /*+ REPARTITION(4) */ id,
+          CASE WHEN id % 7 = 0 THEN NULL
+            WHEN id % 5 = 0 THEN CONCAT('日本語-', CAST(id AS STRING))
+            WHEN id % 3 = 0 THEN CONCAT('é😀-', CAST(id AS STRING))
+            ELSE CONCAT('s', CAST(id AS STRING)) END,
+          CASE id % 11 WHEN 0 THEN NULL WHEN 1 THEN CAST('NaN' AS DOUBLE) WHEN 2 THEN -0.0D
+            ELSE id / 3.0 END,
+          IF(id % 13 = 0, NULL,
+            NAMED_STRUCT('a', CAST(id AS INT), 'b', IF(id % 2 = 0, NULL, CAST(id AS STRING)))),
+          IF(id % 17 = 0, NULL, ARRAY(CAST(id AS INT), NULL)),
+          IF(id % 19 = 0, NULL, MAP(CAST(id AS STRING), CAST(id AS INT))),
+          IF(id % 23 = 0, NULL, DATE_ADD(DATE '1970-01-01', CAST(id * 7 AS INT))),
+          IF(id % 29 = 0, NULL, TIMESTAMP_MICROS(id * 1000003)),
+          IF(id % 37 = 0, NULL, CAST(CAST(id AS DECIMAL(12, 3)) / 7 AS DECIMAL(12, 3))),
+          IF(id % 41 = 0, NULL, CAST(CONCAT('b', CAST(id AS STRING)) AS BINARY)),
+          IF(id % 43 = 0, NULL, id % 2 = 0)
+        FROM range(0, 2000)""")
+      val expected = spark.sql(s"SELECT * FROM $catalog.$ns.scan_src").collect().toSeq
+
+      // (case, filter, the write's leaf). Spark puts a projection that only selects the columns
+      // between the scan and the write, which the write's plan runs along with the scan. The filter
+      // adds a `CometFilter`, so that write still reads its input through an FFI `Scan`.
+      val cases = Seq(("direct", "", "ICEBERG_SCAN"), ("filtered", "WHERE id >= 0", "SCAN"))
+      val fileRecordCounts = for {
+        adaptive <- Seq(true, false)
+        (name, filter, expectedLeaf) <- cases
+      } yield {
+        val table = s"scan_${name}_$adaptive"
+        spark.sql(
+          s"CREATE TABLE $catalog.$ns.$table ($columns) USING iceberg " +
+            "TBLPROPERTIES ('write.distribution-mode'='none')")
+        val snapshot = withNativeEnabled {
+          captureWrite(table) {
+            withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString) {
+              spark.sql(
+                s"INSERT INTO $catalog.$ns.$table SELECT * FROM $catalog.$ns.scan_src $filter")
+            }
+          }
+        }
+        assert(
+          snapshot.snapshotDelta == 1L,
+          s"$table: expected 1 commit, got ${snapshot.snapshotDelta}")
+        val writes = snapshot.plans.flatMap { plan =>
+          collectWithSubqueries(plan) { case write: CometIcebergWriteExec => write }
+        }
+        val leaves =
+          writes.map(write => CometExec.nativeLeaves(write.nativeOp).map(_.getOpStructCase.name))
+        assert(
+          leaves == Seq(Seq(expectedLeaf)),
+          s"$table: expected the write to read its input with $expectedLeaf, got $leaves. " +
+            s"Plans:\n${snapshot.plans.mkString("\n--\n")}")
+        // The scan's metrics still arrive when the write's plan reads the scan's files.
+        val scanRows = writes.flatMap(_.collect { case scan: CometIcebergNativeScanExec =>
+          scan.metrics("output_rows").value
+        })
+        assert(scanRows == Seq(expected.length.toLong), s"$table: scan output rows $scanRows")
+        checkAnswer(spark.table(s"$catalog.$ns.$table"), expected)
+        spark
+          .sql(s"SELECT record_count FROM $catalog.$ns.$table.files ORDER BY record_count")
+          .collect()
+          .map(_.getLong(0))
+          .toSeq
+      }
+      // One file per source file, whichever way the write read them.
+      assert(
+        fileRecordCounts.distinct.length == 1 && fileRecordCounts.head.length == 4,
+        s"data file record counts differ between the cases: $fileRecordCounts")
     }
   }
 
