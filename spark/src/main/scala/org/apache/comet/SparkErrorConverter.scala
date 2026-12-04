@@ -86,16 +86,15 @@ object SparkErrorConverter extends ShimSparkErrorConverter {
     val json = parse(e.getMessage)
     val errorJson = json.extract[ErrorJson]
     val rawParams = errorJson.params.getOrElse(Map.empty)
-    // Only CannotReadFile falls back to the per-task file list from CometExecIterator. The native
-    // Parquet scan names the failing file itself, so the fallback serves read failures raised
-    // outside a per-file scan, such as from other native readers. Errors that name their file,
-    // like ParquetTimestampOverflow, stay out of it: the joined list would name every file of a
-    // multi-file task.
+    // The native Parquet scan names the failing file itself. A CannotReadFile raised outside
+    // that scan carries no path, and it takes the task's file only when the task reads exactly
+    // one: in a multi-file task, any one file would be a guess and the joined list names files
+    // that did not fail.
     val params =
       if (errorJson.errorType == "CannotReadFile"
         && rawParams.get("filePath").forall(p => p == null || p.toString.isEmpty)
-        && taskFilePaths.nonEmpty) {
-        rawParams + ("filePath" -> taskFilePaths.mkString(","))
+        && taskFilePaths.size == 1) {
+        rawParams + ("filePath" -> taskFilePaths.head)
       } else {
         rawParams
       }
