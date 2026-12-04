@@ -43,7 +43,7 @@ pub(crate) fn store_metadata_cache(
 ) -> Arc<FileMetadataCache> {
     Arc::new(StoreMetadataCache {
         inner: runtime_env.cache_manager.get_file_metadata_cache(),
-        store: store.as_str().to_string(),
+        prefix: Path::from_iter([PathPart::from(store.as_str())]),
     })
 }
 
@@ -51,21 +51,20 @@ pub(crate) fn store_metadata_cache(
 /// The memory budget, the entry count and `clear` are those of the whole cache.
 struct StoreMetadataCache {
     inner: Arc<FileMetadataCache>,
-    /// The store's URL, which is encoded into one path segment of the key.
-    store: String,
+    /// The store's URL, encoded into one path segment.
+    prefix: Path,
 }
 
 impl StoreMetadataCache {
     fn key(&self, location: &Path) -> Path {
-        Path::from_iter(
-            std::iter::once(PathPart::from(self.store.as_str())).chain(location.parts()),
-        )
+        let mut key = self.prefix.clone();
+        key.extend(location);
+        key
     }
 
     /// The location within the store of an entry of the whole cache, if it is of this store.
     fn location(&self, key: &Path) -> Option<Path> {
-        let mut parts = key.parts();
-        (parts.next()? == PathPart::from(self.store.as_str())).then(|| Path::from_iter(parts))
+        key.prefix_match(&self.prefix).map(Path::from_iter)
     }
 }
 
