@@ -139,29 +139,36 @@ mod tests {
         assert_eq!(result.len(), expected.len());
         for (i, value) in input.iter().enumerate() {
             let value = scalar(*value);
-            let expected = scalar(expected[i]);
+            let expected_value = scalar(expected[i]);
             let actual = ScalarValue::try_from_array(result.as_ref(), i)?;
-            assert_eq!(actual, expected, "{guard:?} array input {value:?}");
+            assert_eq!(actual, expected_value, "{guard:?} array input {value:?}");
             assert_eq!(
                 guard.scalar(&value)?,
-                expected,
+                expected_value,
                 "{guard:?} scalar input {value:?}"
             );
         }
         Ok(())
     }
 
+    fn assert_float_guards<T: num::Float>(scalar: fn(Option<T>) -> ScalarValue) -> Result<()> {
+        let neg_one = Some(-T::one());
+        let neg_zero = Some(-T::zero());
+        let zero = Some(T::zero());
+        let one = Some(T::one());
+        let nan = Some(T::nan().abs());
+        let neg_nan = Some(-T::nan().abs());
+        let input = [neg_one, neg_zero, zero, one, nan, neg_nan, None];
+        let divisors = [neg_one, None, None, one, nan, neg_nan, None];
+        let log_args = [None, None, None, one, nan, neg_nan, None];
+        assert_guard(NullIfZero, scalar, &input, &divisors)?;
+        assert_guard(NullIfNonPositive, scalar, &input, &log_args)
+    }
+
     #[test]
     fn float_guards_mask_both_zeros_and_preserve_nan() -> Result<()> {
-        let nan = Some(f64::NAN);
-        let input = [Some(-1.0), Some(-0.0), Some(0.0), Some(1.0), nan, None];
-        let divisors = [Some(-1.0), None, None, Some(1.0), nan, None];
-        let log_args = [None, None, None, Some(1.0), nan, None];
-        let float32 = |x: Option<f64>| ScalarValue::Float32(x.map(|v| v as f32));
-        assert_guard(NullIfZero, float32, &input, &divisors)?;
-        assert_guard(NullIfZero, ScalarValue::Float64, &input, &divisors)?;
-        assert_guard(NullIfNonPositive, float32, &input, &log_args)?;
-        assert_guard(NullIfNonPositive, ScalarValue::Float64, &input, &log_args)
+        assert_float_guards(ScalarValue::Float32)?;
+        assert_float_guards(ScalarValue::Float64)
     }
 
     #[test]
