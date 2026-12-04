@@ -24,6 +24,7 @@ use crate::math_funcs::abs::abs;
 use crate::math_funcs::checked_arithmetic::{checked_add, checked_div, checked_mul, checked_sub};
 use crate::math_funcs::log::spark_log;
 use crate::math_funcs::modulo_expr::spark_modulo;
+use crate::math_funcs::numeric_guard::NumericGuard;
 use crate::math_funcs::pow::spark_pow;
 use crate::math_funcs::signum::spark_signum;
 use crate::math_funcs::sqrt::spark_sqrt;
@@ -31,13 +32,13 @@ use crate::math_funcs::SparkGreatestLeast;
 use crate::{
     spark_ceil, spark_day_name, spark_decimal_div, spark_decimal_integral_div, spark_floor,
     spark_isnan, spark_lpad, spark_make_decimal, spark_month_name, spark_read_side_padding,
-    spark_round, spark_rpad, spark_sequence, spark_to_time, spark_unhex, spark_unscaled_value,
-    EvalMode, SparkArrayExtrema, SparkArrayPositionFunc, SparkArrayRemove, SparkArraySetOp,
-    SparkArraySlice, SparkArraySort, SparkArraysOverlap, SparkContains, SparkDateDiff,
-    SparkDateFromUnixDate, SparkDateTrunc, SparkDayOfWeek, SparkFlatten, SparkFloatArrayContains,
-    SparkIcebergBucket, SparkIcebergTemporalTransform, SparkIcebergTruncate, SparkMakeDate,
-    SparkMakeInterval, SparkMakeTime, SparkMapExtract, SparkNextDay, SparkSecondsToTimestamp,
-    SparkSizeFunc, SparkSortArray, SparkWeekDay,
+    spark_round, spark_rpad, spark_sequence, spark_sequence_recomputed, spark_to_time, spark_unhex,
+    spark_unscaled_value, EvalMode, SparkArrayExtrema, SparkArrayPositionFunc, SparkArrayRemove,
+    SparkArraySetOp, SparkArraySlice, SparkArraySort, SparkArraysOverlap, SparkContains,
+    SparkDateDiff, SparkDateFromUnixDate, SparkDateTrunc, SparkDayOfWeek, SparkFlatten,
+    SparkFloatArrayContains, SparkIcebergBucket, SparkIcebergTemporalTransform,
+    SparkIcebergTruncate, SparkMakeDate, SparkMakeInterval, SparkMakeTime, SparkMapExtract,
+    SparkNextDay, SparkSecondsToTimestamp, SparkSizeFunc, SparkSortArray, SparkWeekDay,
 };
 use arrow::datatypes::DataType;
 use datafusion::common::{DataFusionError, Result as DataFusionResult};
@@ -133,6 +134,13 @@ pub fn create_comet_physical_fun_with_eval_mode(
         "spark_sequence" => {
             make_comet_scalar_udf!("spark_sequence", spark_sequence, data_type)
         }
+        "spark_sequence_recomputed" => {
+            make_comet_scalar_udf!(
+                "spark_sequence_recomputed",
+                spark_sequence_recomputed,
+                data_type
+            )
+        }
         "floor" => {
             make_comet_scalar_udf!("floor", spark_floor, data_type)
         }
@@ -215,6 +223,9 @@ pub fn create_comet_physical_fun_with_eval_mode(
             let func = Arc::new(spark_modulo);
             make_comet_scalar_udf!("spark_modulo", func, without data_type, fail_on_error)
         }
+        "spark_null_if_non_positive" => Ok(Arc::new(ScalarUDF::new_from_impl(
+            NumericGuard::NullIfNonPositive,
+        ))),
         "abs" => {
             let func = Arc::new(abs);
             make_comet_scalar_udf!("abs", func, without data_type)
@@ -270,10 +281,6 @@ pub fn create_comet_physical_fun_with_eval_mode(
         "get_json_object" => {
             let func = Arc::new(crate::string_funcs::spark_get_json_object);
             make_comet_scalar_udf!("get_json_object", func, without data_type)
-        }
-        "get_json_object_spark34" => {
-            let func = Arc::new(crate::string_funcs::spark_get_json_object_spark34);
-            make_comet_scalar_udf!("get_json_object_spark34", func, without data_type)
         }
         "map" => Ok(Arc::new(ScalarUDF::new_from_impl(
             SparkMapFromArrays::default(),

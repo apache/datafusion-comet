@@ -25,9 +25,11 @@
 //! `createPlan`, `setShufflePartitionPusher`, `executePlan` and `releasePlan` also depend on
 //! upcalls into the JVM (input iterators, the task memory manager, metrics, UDFs and scalar
 //! subqueries). Their core functions (`create_execution_context`,
-//! `register_shuffle_partition_pusher`, `execute_plan` and `release_plan`) take the JVM objects
-//! as JNI global references held by the `ExecutionContext` (`PlanJvmRefs`), and the steps that
-//! need an `Env` as callbacks: the memory pool factory, the pusher factory, and `PublishMetrics`.
+//! `register_shuffle_partition_pusher`, `execute_plan` and `release_plan`) take the JVM objects as
+//! JNI global references held by the `ExecutionContext` (`PlanJvmRefs`), and the steps that need
+//! an `Env` as callbacks: the memory pool factory, the pusher factory, and `PublishMetrics`.
+//! `setOutputStream` registers a native write's output stream through the same
+//! `register_before_execution` check as the pusher.
 
 use super::{serde, utils::SparkArrowConvert};
 use crate::{
@@ -35,11 +37,14 @@ use crate::{
     execution::{
         metrics::utils::update_comet_metric,
         planner::PhysicalPlanner,
+        row_partition_sort::sort_row_partitions,
         serde::to_arrow_datatype,
         shuffle::spark_unsafe::row::{process_sorted_partitions, process_sorted_row_partition},
-        sort::RdxSort,
     },
-    jvm_bridge::{JVMClasses, JavaShufflePartitionPusher, ShufflePartitionPusher},
+    jvm_bridge::{
+        JVMClasses, JavaOutputStreamSink, JavaShufflePartitionPusher, OutputStreamSink,
+        ShufflePartitionPusher,
+    },
 };
 use std::collections::HashSet;
 
@@ -54,9 +59,9 @@ use datafusion::{
     physical_plan::{display::DisplayableExecutionPlan, SendableRecordBatchStream},
     prelude::{SessionConfig, SessionContext},
 };
-use datafusion_comet_common::decode_string_arrays;
 use datafusion_comet_proto::spark_expression::agg_expr::ExprStruct as AggExprStruct;
 use datafusion_comet_proto::spark_operator::{AggregateMode, Operator, ShuffleScan};
+use datafusion_comet_shuffle::decoded_batch_coalescer::DecodedBatchCoalescer;
 use datafusion_comet_spark_expr::url_funcs::{CometParseUrl, CometTryParseUrl};
 use datafusion_spark::function::array::array_contains::SparkArrayContains;
 use datafusion_spark::function::array::repeat::SparkArrayRepeat;
@@ -74,6 +79,7 @@ use datafusion_spark::function::hash::sha1::SparkSha1;
 use datafusion_spark::function::hash::sha2::SparkSha2;
 use datafusion_spark::function::map::map_from_entries::MapFromEntries;
 use datafusion_spark::function::map::str_to_map::SparkStrToMap;
+use datafusion_spark::function::math::bin::SparkBin;
 use datafusion_spark::function::math::expm1::SparkExpm1;
 use datafusion_spark::function::math::factorial::SparkFactorial;
 use datafusion_spark::function::math::hex::SparkHex;
@@ -85,6 +91,7 @@ use datafusion_spark::function::string::char::CharFunc;
 use datafusion_spark::function::string::concat::SparkConcat;
 use datafusion_spark::function::string::length::SparkLengthFunc;
 use datafusion_spark::function::string::luhn_check::SparkLuhnCheck;
+use datafusion_spark::function::string::soundex::SparkSoundex;
 use datafusion_spark::function::string::space::SparkSpace;
 use datafusion_spark::function::string::substring::SparkSubstring;
 use datafusion_spark::function::url::try_url_decode::TryUrlDecode as SparkTryUrlDecode;
@@ -95,7 +102,6 @@ use futures::FutureExt;
 use jni::objects::JByteBuffer;
 use jni::sys::{jlongArray, JNI_FALSE};
 use jni::{
-    errors::Result as JNIResult,
     objects::{
         Global, JByteArray, JClass, JIntArray, JLongArray, JObject, JObjectArray, JString,
         ReleaseMode,
@@ -118,8 +124,10 @@ use tokio::runtime::{Handle, Runtime};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+// Re-exported for local execution, whose memory pool is the one `createPlan` creates.
+pub(crate) use crate::execution::memory_pools::{create_memory_pool, running_native_tasks};
 use crate::execution::memory_pools::{
-    create_memory_pool, overcommit, parse_memory_pool_config, MemoryPoolConfig, PlanMemoryPool,
+    overcommit, parse_memory_pool_config, MemoryPoolConfig, PlanMemoryPool,
 };
 use crate::execution::operators::{ScanExec, ShuffleScanExec};
 use crate::execution::shuffle::{
@@ -137,10 +145,11 @@ use crate::execution::spark_config::{
     SparkConfig, COMET_DEBUG_ENABLED, COMET_DEBUG_MEMORY,
     COMET_EXEC_AGGREGATE_SKIP_PARTIAL_ENABLED, COMET_EXEC_SPILL_COMPRESSION_CODEC,
     COMET_EXPLAIN_NATIVE_ENABLED, COMET_MAX_TEMP_DIRECTORY_SIZE,
-    COMET_PARQUET_ROW_FILTER_PUSHDOWN_ENABLED, COMET_STRICT_TIMESTAMP_LABELS,
-    COMET_TRACING_ENABLED, SPARK_EXECUTOR_CORES,
+    COMET_PARQUET_PREFETCH_NEXT_FILE_METADATA_ENABLED, COMET_PARQUET_ROW_FILTER_PUSHDOWN_ENABLED,
+    COMET_STRICT_TIMESTAMP_LABELS, COMET_TRACING_ENABLED, SPARK_EXECUTOR_CORES,
 };
 use crate::parquet::encryption_support::{CometEncryptionFactory, ENCRYPTION_FACTORY_ID};
+use crate::parquet::parquet_exec::CometParquetScanOptions;
 use crate::parquet::parquet_support::CometObjectStoreRegistry;
 use datafusion_comet_proto::spark_operator::operator::OpStruct;
 use log::{info, warn};
@@ -490,13 +499,16 @@ fn op_name(op: &OpStruct) -> &'static str {
         OpStruct::ParquetWriter(_) => "ParquetWriter",
         OpStruct::Explode(_) => "Explode",
         OpStruct::CsvScan(_) => "CsvScan",
+        OpStruct::TextScan(_) => "TextScan",
         OpStruct::ShuffleScan(_) => "ShuffleScan",
         OpStruct::BroadcastNestedLoopJoin(_) => "BroadcastNestedLoopJoin",
+        OpStruct::CrossJoin(_) => "CrossJoin",
         OpStruct::Sample(_) => "Sample",
         OpStruct::MergeRows(_) => "MergeRows",
         OpStruct::RangeScan(_) => "RangeScan",
         OpStruct::ContribScan(_) => "ContribScan",
         OpStruct::WindowGroupLimit(_) => "WindowGroupLimit",
+        OpStruct::ArrowPythonUdf(_) => "ArrowPythonUdf",
     }
 }
 
@@ -524,7 +536,7 @@ fn collect_op_names<'a>(op: &'a Operator, names: &mut std::collections::BTreeSet
 }
 
 /// Comet native execution context. Kept alive across JNI calls.
-struct ExecutionContext {
+pub(crate) struct ExecutionContext {
     /// The id of the execution context.
     pub id: i64,
     /// The deserialized Spark plan
@@ -585,6 +597,10 @@ struct ExecutionContext {
     /// Task-owned remote shuffle callback, registered before native planning starts.
     /// The callback owns a JNI global reference and can safely run on Tokio workers.
     pub shuffle_partition_pusher: Option<Arc<dyn ShufflePartitionPusher>>,
+    /// The output stream of the file this plan's Parquet writer writes, registered before native
+    /// planning starts when the JVM created that file through Hadoop's FileSystem API. Like the
+    /// shuffle callback, it owns a JNI global reference and can run on any native thread.
+    pub output_stream: Option<Arc<dyn OutputStreamSink>>,
     /// Removes this context's tracing memory-pool entry on every exit path.
     memory_pool_registration: Option<ThreadMemoryPoolRegistration>,
 }
@@ -609,6 +625,7 @@ pub unsafe extern "system" fn Java_org_apache_comet_Native_createPlan(
     off_heap_mode: jboolean,
     memory_pool_type: JString,
     memory_limit: jlong,
+    off_heap_size: jlong,
     task_attempt_id: jlong,
     task_cpus: jlong,
     key_unwrapper_obj: JObject,
@@ -684,6 +701,7 @@ pub unsafe extern "system" fn Java_org_apache_comet_Native_createPlan(
                 off_heap_mode: off_heap_mode != JNI_FALSE,
                 memory_pool_type,
                 memory_limit,
+                off_heap_size,
                 task_attempt_id,
                 task_cpus: task_cpus as usize,
                 local_dirs: local_dirs_vec,
@@ -707,9 +725,23 @@ pub unsafe extern "system" fn Java_org_apache_comet_Native_createPlan(
     })
 }
 
+impl ExecutionContext {
+    /// The planner that creates this plan's operators for `partition`.
+    pub(crate) fn planner(&self, partition: i32) -> PhysicalPlanner {
+        PhysicalPlanner::new(Arc::clone(&self.session_ctx), partition)
+            .with_exec_id(self.id)
+            .with_strict_timestamp_labels(self.strict_timestamp_labels)
+            .with_sql_text_pool(&self.spark_plan)
+            .with_task_context(self.task_context.clone())
+            .with_class_loader(self.class_loader.clone())
+            .with_shuffle_partition_pusher(self.shuffle_partition_pusher.clone())
+            .with_output_stream(self.output_stream.clone())
+    }
+}
+
 /// What `createPlan` takes from the Spark configs.
-struct PlanSettings {
-    spark_config: HashMap<String, String>,
+pub(crate) struct PlanSettings {
+    pub(crate) spark_config: HashMap<String, String>,
     debug_native: bool,
     strict_timestamp_labels: bool,
     explain_native: bool,
@@ -720,7 +752,7 @@ struct PlanSettings {
 
 /// Deserializes the Spark configs of a plan and initializes the Tokio runtime from them. The
 /// first step of `Native.createPlan`, before its trace span opens.
-fn prepare_plan_settings(serialized_spark_configs: &[u8]) -> CometResult<PlanSettings> {
+pub(crate) fn prepare_plan_settings(serialized_spark_configs: &[u8]) -> CometResult<PlanSettings> {
     let spark_configs = serde::deserialize_config(serialized_spark_configs)?;
     let spark_config: HashMap<String, String> = spark_configs.entries.into_iter().collect();
 
@@ -743,33 +775,35 @@ fn prepare_plan_settings(serialized_spark_configs: &[u8]) -> CometResult<PlanSet
 }
 
 /// The arguments of `Native.createPlan`, converted from JNI.
-struct PlanInputs {
-    id: i64,
-    settings: PlanSettings,
-    serialized_plan: Vec<u8>,
-    partition_count: usize,
-    batch_size: usize,
-    off_heap_mode: bool,
-    memory_pool_type: String,
-    memory_limit: i64,
-    task_attempt_id: i64,
-    task_cpus: usize,
-    local_dirs: Vec<String>,
+pub(crate) struct PlanInputs {
+    pub(crate) id: i64,
+    pub(crate) settings: PlanSettings,
+    pub(crate) serialized_plan: Vec<u8>,
+    pub(crate) partition_count: usize,
+    pub(crate) batch_size: usize,
+    pub(crate) off_heap_mode: bool,
+    pub(crate) memory_pool_type: String,
+    pub(crate) memory_limit: i64,
+    pub(crate) off_heap_size: i64,
+    pub(crate) task_attempt_id: i64,
+    pub(crate) task_cpus: usize,
+    pub(crate) local_dirs: Vec<String>,
     /// In milliseconds; zero or less publishes metrics only when the plan is released.
-    metrics_update_interval: i64,
+    pub(crate) metrics_update_interval: i64,
     /// When plan creation started, the start of `ExecutionContext::plan_creation_time`.
-    start: Instant,
-    jvm: PlanJvmRefs,
+    pub(crate) start: Instant,
+    pub(crate) jvm: PlanJvmRefs,
 }
 
 /// The JVM objects a plan calls back into, as JNI global references. Each is `None` or empty
 /// only without a JVM (unit tests) or when Spark passes none.
-struct PlanJvmRefs {
-    metrics: Option<Arc<Global<JObject<'static>>>>,
-    input_sources: Vec<Arc<Global<JObject<'static>>>>,
-    key_unwrapper: Option<Arc<Global<JObject<'static>>>>,
-    task_context: Option<Arc<Global<JObject<'static>>>>,
-    class_loader: Option<Arc<Global<JObject<'static>>>>,
+#[derive(Default)]
+pub(crate) struct PlanJvmRefs {
+    pub(crate) metrics: Option<Arc<Global<JObject<'static>>>>,
+    pub(crate) input_sources: Vec<Arc<Global<JObject<'static>>>>,
+    pub(crate) key_unwrapper: Option<Arc<Global<JObject<'static>>>>,
+    pub(crate) task_context: Option<Arc<Global<JObject<'static>>>>,
+    pub(crate) class_loader: Option<Arc<Global<JObject<'static>>>>,
 }
 
 /// Creates the execution context of a native plan: deserializes the plan, sets up its memory
@@ -778,7 +812,7 @@ struct PlanJvmRefs {
 ///
 /// `memory_pool_for` builds the pool every reservation of the plan goes through from its
 /// config; `Native.createPlan` builds one that acquires memory from Spark.
-fn create_execution_context(
+pub(crate) fn create_execution_context(
     inputs: PlanInputs,
     memory_pool_for: impl FnOnce(&MemoryPoolConfig) -> Arc<dyn MemoryPool>,
 ) -> CometResult<Box<ExecutionContext>> {
@@ -791,6 +825,7 @@ fn create_execution_context(
         off_heap_mode,
         memory_pool_type,
         memory_limit,
+        off_heap_size,
         task_attempt_id,
         task_cpus,
         local_dirs,
@@ -804,7 +839,7 @@ fn create_execution_context(
 
     // Create DataFusion memory pool
     let memory_pool_config =
-        parse_memory_pool_config(off_heap_mode, memory_pool_type, memory_limit)?;
+        parse_memory_pool_config(off_heap_mode, memory_pool_type, memory_limit, off_heap_size)?;
     let memory_pool = memory_pool_for(&memory_pool_config);
 
     // Register the shared base pool before wrapping it for per-plan debug logging. The
@@ -893,6 +928,7 @@ fn create_execution_context(
         task_context: jvm.task_context,
         class_loader: jvm.class_loader,
         shuffle_partition_pusher: None,
+        output_stream: None,
         memory_pool_registration,
     }))
 }
@@ -915,7 +951,7 @@ pub extern "system" fn Java_org_apache_comet_Native_setShufflePartitionPusher(
             ));
         }
 
-        let exec_context = get_execution_context(exec_context);
+        let exec_context = get_execution_context(exec_context)?;
         register_shuffle_partition_pusher(exec_context, || {
             Ok(Arc::new(JavaShufflePartitionPusher::try_new(
                 env, &callback,
@@ -931,21 +967,70 @@ fn register_shuffle_partition_pusher(
     exec_context: &mut ExecutionContext,
     make_pusher: impl FnOnce() -> CometResult<Arc<dyn ShufflePartitionPusher>>,
 ) -> CometResult<()> {
-    if exec_context.root_op.is_some() {
-        return Err(CometError::Internal(
-            "Remote shuffle callback cannot be registered after native execution starts"
-                .to_string(),
-        ));
+    register_before_execution(
+        exec_context.root_op.is_some(),
+        &mut exec_context.shuffle_partition_pusher,
+        "Remote shuffle callback",
+        make_pusher,
+    )
+}
+
+/// Registers one of a plan's task-owned JVM callbacks in `slot`, built by `make` only once the
+/// plan is known to accept it: before execution has `started`, and once. `what` names the callback
+/// in the errors.
+fn register_before_execution<T: ?Sized>(
+    started: bool,
+    slot: &mut Option<Arc<T>>,
+    what: &str,
+    make: impl FnOnce() -> CometResult<Arc<T>>,
+) -> CometResult<()> {
+    if started {
+        return Err(CometError::Internal(format!(
+            "{what} cannot be registered after native execution starts"
+        )));
     }
 
-    if exec_context.shuffle_partition_pusher.is_some() {
-        return Err(CometError::Internal(
-            "Remote shuffle callback has already been registered for this task".to_string(),
-        ));
+    if slot.is_some() {
+        return Err(CometError::Internal(format!(
+            "{what} has already been registered for this task"
+        )));
     }
 
-    exec_context.shuffle_partition_pusher = Some(make_pusher()?);
+    *slot = Some(make()?);
     Ok(())
+}
+
+/// Binds the output stream of the file the plan's Parquet writer writes, for a file the JVM
+/// created itself, before native execution is initialized.
+///
+/// Separate from `createPlan` for the same reason as `setShufflePartitionPusher`: only native
+/// writes the JVM creates the file for need it, so every other caller keeps the existing ABI.
+#[no_mangle]
+pub extern "system" fn Java_org_apache_comet_Native_setOutputStream(
+    e: EnvUnowned,
+    _class: JClass,
+    exec_context: jlong,
+    output: JObject,
+) {
+    try_unwrap_or_throw(&e, |env| {
+        if exec_context == 0 {
+            return Err(CometError::NullPointer(
+                "A native write's output stream requires a valid native execution plan".to_string(),
+            ));
+        }
+
+        let exec_context = get_execution_context(exec_context)?;
+        register_before_execution(
+            exec_context.root_op.is_some(),
+            &mut exec_context.output_stream,
+            "A native write's output stream",
+            || {
+                let sink: Arc<dyn OutputStreamSink> =
+                    Arc::new(JavaOutputStreamSink::try_new(env, &output)?);
+                Ok(sink)
+            },
+        )
+    })
 }
 
 /// Skipping is opt-in (`spark.comet.exec.aggregate.skipPartial.enabled`): once DataFusion's probe
@@ -1028,6 +1113,13 @@ fn prepare_datafusion_session_context(
         session_config =
             session_config.set_str("datafusion.execution.parquet.reorder_filters", "true");
     }
+
+    // Native Parquet scan options that DataFusion has no setting for travel as a session config
+    // extension, which every scan in the plan reads.
+    session_config = session_config.with_extension(Arc::new(CometParquetScanOptions {
+        prefetch_next_file_metadata: spark_config
+            .get_bool(COMET_PARQUET_PREFETCH_NEXT_FILE_METADATA_ENABLED),
+    }));
 
     // Translate Comet's spill codec into DataFusion's spill compression, which DataFusion
     // otherwise leaves uncompressed. Set before the pass-through below for the same reason,
@@ -1126,7 +1218,7 @@ fn register_datafusion_spark_function(session_ctx: &SessionContext) {
 }
 
 /// Prepares arrow arrays for output.
-fn prepare_output(
+pub(crate) fn prepare_output(
     env: &mut Env,
     array_addrs: JLongArray,
     schema_addrs: JLongArray,
@@ -1285,6 +1377,15 @@ struct BatchProducer {
     task: JoinHandle<()>,
 }
 
+/// Wakes the thread waiting in [`BatchProducer::next_batch_until`].
+struct Unparker(std::thread::Thread);
+
+impl Wake for Unparker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark()
+    }
+}
+
 impl BatchProducer {
     fn spawn(runtime: &Handle, stream: SendableRecordBatchStream) -> Self {
         // Channel capacity of 2 allows the producer to work one batch
@@ -1345,7 +1446,37 @@ impl BatchProducer {
     /// plan's output is incomplete. That is an error, or the Spark task would end successfully
     /// with only the batches it has read so far.
     fn next_batch(&mut self) -> CometResult<Option<RecordBatch>> {
-        match self.batches.blocking_recv() {
+        let item = self.batches.blocking_recv();
+        self.received(item)
+    }
+
+    /// Like [`Self::next_batch`], but waits no later than `deadline`, and is `Pending` if neither
+    /// a batch nor the end of the stream arrived by then.
+    ///
+    /// It parks the thread rather than using a Tokio timer, which fires only once a runtime
+    /// worker is free. Every worker can be busy for a long time, such as with a shuffle writer
+    /// spilling or writing its output.
+    fn next_batch_until(&mut self, deadline: Instant) -> CometResult<Poll<Option<RecordBatch>>> {
+        let waker = Waker::from(Arc::new(Unparker(std::thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        loop {
+            if let Poll::Ready(item) = self.batches.poll_recv(&mut cx) {
+                return self.received(item).map(Poll::Ready);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(Poll::Pending);
+            }
+            std::thread::park_timeout(deadline - now);
+        }
+    }
+
+    /// What an item taken from the channel, or its closing, means for the plan's output.
+    fn received(
+        &self,
+        item: Option<DataFusionResult<RecordBatch>>,
+    ) -> CometResult<Option<RecordBatch>> {
+        match item {
             Some(batch) => Ok(Some(batch?)),
             None if self.stream_ended.load(Ordering::Acquire) => Ok(None),
             None => Err(CometError::Internal(
@@ -1395,7 +1526,7 @@ pub unsafe extern "system" fn Java_org_apache_comet_Native_executePlan(
 ) -> jlong {
     try_unwrap_or_throw(&e, |env| {
         // Retrieve the query
-        let exec_context = get_execution_context(exec_context);
+        let exec_context = get_execution_context(exec_context)?;
 
         let tracing_enabled = exec_context.tracing_enabled;
         // Clone the label only when tracing is enabled. The clone is needed
@@ -1458,20 +1589,12 @@ fn execute_plan(
     partition: i32,
     publish_metrics: &mut PublishMetrics,
 ) -> CometResult<Option<RecordBatch>> {
-    let exec_context_id = exec_context.id;
-
     // Initialize the execution stream.
     // Because we don't know if input arrays are dictionary-encoded when we create
     // query plan, we need to defer stream initialization to first time execution.
     if exec_context.root_op.is_none() {
         let start = Instant::now();
-        let planner = PhysicalPlanner::new(Arc::clone(&exec_context.session_ctx), partition)
-            .with_exec_id(exec_context_id)
-            .with_strict_timestamp_labels(exec_context.strict_timestamp_labels)
-            .with_sql_text_pool(&exec_context.spark_plan)
-            .with_task_context(exec_context.task_context.clone())
-            .with_class_loader(exec_context.class_loader.clone())
-            .with_shuffle_partition_pusher(exec_context.shuffle_partition_pusher.clone());
+        let planner = exec_context.planner(partition);
         let (scans, shuffle_scans, root_op) = planner.create_plan(
             &exec_context.spark_plan,
             &mut exec_context.input_sources.clone(),
@@ -1507,20 +1630,33 @@ fn execute_plan(
         pull_input_batches(exec_context)?;
     }
 
-    if let Some(producer) = &mut exec_context.batch_producer {
-        return match producer.next_batch()? {
-            Some(batch) => {
+    // Wait no later than when metrics are due, so a plan that runs long before its first batch,
+    // such as a native shuffle write, still publishes on the interval. A publish while waiting
+    // does not restart the interval, so the batch that ends the wait is published too.
+    let interval = exec_context.metrics_update_interval;
+    let mut wait_until = interval.map(|interval| exec_context.metrics_last_update_time + interval);
+    while let Some(producer) = exec_context.batch_producer.as_mut() {
+        let next = match wait_until {
+            Some(deadline) => producer.next_batch_until(deadline)?,
+            None => Poll::Ready(producer.next_batch()?),
+        };
+        match next {
+            Poll::Ready(Some(batch)) => {
                 // Publish on the configured interval, as the ScanExec path below does,
                 // since each publish walks the whole metric tree and calls into the JVM.
                 // `releasePlan` publishes the final values.
                 update_metrics_on_interval(exec_context, publish_metrics)?;
-                Ok(Some(batch))
+                return Ok(Some(batch));
             }
-            None => {
+            Poll::Ready(None) => {
                 log_plan_metrics(exec_context, stage_id, partition);
-                Ok(None)
+                return Ok(None);
             }
-        };
+            Poll::Pending => {
+                publish_and_sample_memory(exec_context, publish_metrics)?;
+                wait_until = interval.map(|interval| Instant::now() + interval);
+            }
+        }
     }
 
     // ScanExec path: JVM-fed scans return `Pending` until `pull_input_batches` refills
@@ -1570,7 +1706,7 @@ pub extern "system" fn Java_org_apache_comet_Native_releasePlan(
 /// Releases a plan: stops it, publishes its final metrics through `publish_metrics`, drops it,
 /// and waits briefly for its memory reservations to be returned. The context is freed even if a
 /// step fails. Core of `Native.releasePlan`.
-fn release_plan(
+pub(crate) fn release_plan(
     mut execution_context: Box<ExecutionContext>,
     publish_metrics: &mut PublishMetrics,
 ) -> CometResult<()> {
@@ -1633,8 +1769,17 @@ fn update_metrics_on_interval(
     if now - exec_context.metrics_last_update_time < interval {
         return Ok(());
     }
-    publish_metrics(exec_context)?;
+    publish_and_sample_memory(exec_context, publish_metrics)?;
     exec_context.metrics_last_update_time = now;
+    Ok(())
+}
+
+/// Runs `publish_metrics` and, with tracing on, samples this thread's pool reservation.
+fn publish_and_sample_memory(
+    exec_context: &ExecutionContext,
+    publish_metrics: &mut PublishMetrics,
+) -> CometResult<()> {
+    publish_metrics(exec_context)?;
     if exec_context.tracing_enabled {
         log_memory_usage(
             &exec_context.tracing_memory_metric_name,
@@ -1672,7 +1817,7 @@ fn log_plan_metrics(exec_context: &ExecutionContext, stage_id: jint, partition: 
 fn convert_datatype_arrays(
     env: &mut Env,
     serialized_datatypes: JObjectArray,
-) -> JNIResult<Vec<ArrowDataType>> {
+) -> CometResult<Vec<ArrowDataType>> {
     let array_len = serialized_datatypes.len(env)?;
     let mut res: Vec<ArrowDataType> = Vec::new();
 
@@ -1680,20 +1825,32 @@ fn convert_datatype_arrays(
         let inner_array = serialized_datatypes.get_element(env, i)?;
         let inner_array = unsafe { JByteArray::from_raw(&*env, inner_array.into_raw()) };
         let bytes = env.convert_byte_array(inner_array)?;
-        let data_type = serde::deserialize_data_type(bytes.as_slice()).unwrap();
-        let arrow_dt = to_arrow_datatype(&data_type);
-        res.push(arrow_dt);
+        res.push(deserialize_arrow_datatype(bytes.as_slice(), i)?);
     }
 
     Ok(res)
 }
 
-fn get_execution_context<'a>(id: i64) -> &'a mut ExecutionContext {
-    unsafe {
-        (id as *mut ExecutionContext)
-            .as_mut()
-            .expect("Comet execution context shouldn't be null!")
-    }
+/// Decodes the serialized Spark data type of column `index` into its Arrow data type.
+fn deserialize_arrow_datatype(bytes: &[u8], index: usize) -> CometResult<ArrowDataType> {
+    let data_type = serde::deserialize_data_type(bytes).map_err(|e| {
+        CometError::Internal(format!(
+            "Cannot deserialize the data type of column {index}: {e}"
+        ))
+    })?;
+    Ok(to_arrow_datatype(&data_type))
+}
+
+/// Reads the string argument `arg` of the JNI export `export`.
+fn string_arg(env: &Env, value: &JString, export: &str, arg: &str) -> CometResult<String> {
+    value
+        .try_to_string(env)
+        .map_err(|e| CometError::Internal(format!("Cannot read argument '{arg}' of {export}: {e}")))
+}
+
+fn get_execution_context<'a>(id: i64) -> CometResult<&'a mut ExecutionContext> {
+    unsafe { (id as *mut ExecutionContext).as_mut() }
+        .ok_or_else(|| CometError::Internal("Native execution context handle is null".to_string()))
 }
 
 /// Returns the partition offsets published by a finished native shuffle write.
@@ -1707,7 +1864,7 @@ pub extern "system" fn Java_org_apache_comet_Native_getShufflePartitionOffsets(
     exec_context: jlong,
 ) -> jlongArray {
     try_unwrap_or_throw(&e, |env| {
-        let context = get_execution_context(exec_context);
+        let context = get_execution_context(exec_context)?;
         let root_plan = context.root_op.as_ref().map(|op| op.native_plan.as_ref());
         let offsets = shuffle_partition_offsets(root_plan)?;
 
@@ -1788,8 +1945,14 @@ pub unsafe extern "system" fn Java_org_apache_comet_Native_writeSortedFileNative
                 let data_types = convert_datatype_arrays(env, serialized_datatypes)?;
                 let row_addresses = row_addresses.get_elements(env, ReleaseMode::NoCopyBack)?;
                 let row_sizes = row_sizes.get_elements(env, ReleaseMode::NoCopyBack)?;
-                let output_path: String = file_path.try_to_string(env).unwrap();
-                let compression_codec: String = compression_codec.try_to_string(env).unwrap();
+                let output_path =
+                    string_arg(env, &file_path, "writeSortedFileNative", "file_path")?;
+                let compression_codec = string_arg(
+                    env,
+                    &compression_codec,
+                    "writeSortedFileNative",
+                    "compression_codec",
+                )?;
 
                 let results = write_sorted_file(
                     &row_addresses,
@@ -2018,6 +2181,7 @@ pub extern "system" fn Java_org_apache_comet_Native_sortRowPartitionsNative(
     _class: JClass,
     address: jlong,
     size: jlong,
+    capacity: jlong,
     tracing_enabled: jboolean,
 ) {
     try_unwrap_or_throw(&e, |_| {
@@ -2025,27 +2189,33 @@ pub extern "system" fn Java_org_apache_comet_Native_sortRowPartitionsNative(
             "sortRowPartitionsNative",
             tracing_enabled != JNI_FALSE,
             || {
+                let size = usize::try_from(size).map_err(|_| {
+                    CometError::Internal(format!("sortRowPartitionsNative: negative size {size}"))
+                })?;
+                // The sort uses the `size` longs after the records as scratch space.
+                let capacity = usize::try_from(capacity)
+                    .ok()
+                    .filter(|capacity| capacity / 2 >= size)
+                    .ok_or_else(|| {
+                        CometError::Internal(format!(
+                            "sortRowPartitionsNative: an array of {capacity} longs has no room \
+                             for {size} longs of scratch space after {size} records"
+                        ))
+                    })?;
                 // SAFETY: JVM unsafe memory allocation is aligned with long.
                 debug_assert!(address != 0, "sortRowPartitionsNative: null address");
-                debug_assert!(size >= 0, "sortRowPartitionsNative: negative size {size}");
                 debug_assert_eq!(
                     (address as usize) % std::mem::align_of::<i64>(),
                     0,
                     "sortRowPartitionsNative: address not aligned to i64"
                 );
                 let array =
-                    unsafe { std::slice::from_raw_parts_mut(address as *mut i64, size as usize) };
-                sort_row_partitions(array);
+                    unsafe { std::slice::from_raw_parts_mut(address as *mut i64, capacity) };
+                sort_row_partitions(array, size);
                 Ok(())
             },
         )
     })
-}
-
-/// Sorts packed shuffle record pointers in place by the partition id in their upper 24 bits,
-/// keeping the order of the pointers within a partition. Core of `Native.sortRowPartitionsNative`.
-fn sort_row_partitions(packed_pointers: &mut [i64]) {
-    packed_pointers.rdxsort();
 }
 
 #[no_mangle]
@@ -2065,6 +2235,137 @@ pub unsafe extern "system" fn Java_org_apache_comet_Native_decodeShuffleBlock(
         with_trace("decodeShuffleBlock", tracing_enabled != JNI_FALSE, || {
             decode_shuffle_block_jni(env, byte_buffer, length, array_addrs, schema_addrs, None)
         })
+    })
+}
+
+/// Decode a local frame into owned arrays. The direct buffer can be reused after this call.
+fn append_shuffle_batch(
+    coalescer: &mut DecodedBatchCoalescer,
+    block: &[u8],
+    num_columns: usize,
+) -> CometResult<()> {
+    let batch = read_ipc_compressed(block)?;
+    if batch.num_columns() != num_columns {
+        return Err(CometError::Internal(
+            "Shuffle frame column count mismatch".into(),
+        ));
+    }
+    coalescer.push(batch)?;
+    Ok(())
+}
+
+/// The reader owns this handle and serializes native calls with cleanup.
+/// # Safety
+/// A nonzero handle must refer to a live coalescer exclusively borrowed for this call.
+unsafe fn shuffle_batch_coalescer<'a>(handle: jlong) -> CometResult<&'a mut DecodedBatchCoalescer> {
+    unsafe { (handle as *mut DecodedBatchCoalescer).as_mut() }
+        .ok_or_else(|| CometError::Internal("Closed shuffle batch coalescer".into()))
+}
+
+fn shuffle_batch_ready_columns(coalescer: &DecodedBatchCoalescer) -> jint {
+    coalescer
+        .peek_ready()
+        .map_or(-1, |batch| batch.num_columns() as jint)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_apache_comet_Native_createShuffleBatchCoalescer(
+    e: EnvUnowned,
+    _class: JClass,
+    max_rows: jint,
+) -> jlong {
+    try_unwrap_or_throw(&e, |_| {
+        let coalescer = DecodedBatchCoalescer::try_new(max_rows.max(0) as usize)?;
+        Ok(Box::into_raw(Box::new(coalescer)) as jlong)
+    })
+}
+
+#[no_mangle]
+/// Decode and retain one local frame, returning ready columns or -1 for more input.
+/// # Safety
+/// The handle must be live and exclusively owned by this reader. On error, close the reader.
+pub unsafe extern "system" fn Java_org_apache_comet_Native_appendShuffleBatch(
+    e: EnvUnowned,
+    _class: JClass,
+    handle: jlong,
+    byte_buffer: JByteBuffer,
+    length: jint,
+    num_columns: jint,
+    tracing_enabled: jboolean,
+) -> jint {
+    try_unwrap_or_throw(&e, |env| {
+        with_trace("appendShuffleBatch", tracing_enabled != JNI_FALSE, || {
+            if num_columns < 0 {
+                return Err(CometError::Internal("Invalid shuffle frame bounds".into()));
+            }
+            let block = unsafe { shuffle_frame_bytes(env, &byte_buffer, length)? };
+            let coalescer = unsafe { shuffle_batch_coalescer(handle)? };
+            append_shuffle_batch(coalescer, block, num_columns as usize)?;
+            Ok(shuffle_batch_ready_columns(coalescer))
+        })
+    })
+}
+
+#[no_mangle]
+/// Report ready output, flushing the pending group at EOF.
+/// # Safety
+/// The handle must be live and exclusively owned by this reader.
+pub unsafe extern "system" fn Java_org_apache_comet_Native_peekShuffleBatch(
+    e: EnvUnowned,
+    _class: JClass,
+    handle: jlong,
+    end_of_input: jboolean,
+    tracing_enabled: jboolean,
+) -> jint {
+    try_unwrap_or_throw(&e, |_| {
+        let coalescer = unsafe { shuffle_batch_coalescer(handle)? };
+        if end_of_input != JNI_FALSE {
+            with_trace(
+                "coalesceShuffleBatches",
+                tracing_enabled != JNI_FALSE,
+                || coalescer.finish(),
+            )?;
+        }
+        Ok(shuffle_batch_ready_columns(coalescer))
+    })
+}
+
+#[no_mangle]
+/// Transfer one ready output using the ordinary export path, including offset repair.
+/// # Safety
+/// The handle and Arrow FFI output addresses must be live and exclusively owned by this reader.
+/// Both address arrays must have the column count reported by `peekShuffleBatch`.
+pub unsafe extern "system" fn Java_org_apache_comet_Native_takeShuffleBatch(
+    e: EnvUnowned,
+    _class: JClass,
+    handle: jlong,
+    array_addrs: JLongArray,
+    schema_addrs: JLongArray,
+    tracing_enabled: jboolean,
+) -> jlong {
+    try_unwrap_or_throw(&e, |env| {
+        with_trace("exportShuffleBatch", tracing_enabled != JNI_FALSE, || {
+            let batch = unsafe { shuffle_batch_coalescer(handle)? }
+                .take_ready()
+                .ok_or_else(|| CometError::Internal("No decoded shuffle batch is ready".into()))?;
+            prepare_output(env, array_addrs, schema_addrs, batch, false)
+        })
+    })
+}
+
+#[no_mangle]
+/// # Safety
+/// A nonzero handle must be live, must not be in use, and must be released exactly once.
+pub unsafe extern "system" fn Java_org_apache_comet_Native_closeShuffleBatchCoalescer(
+    e: EnvUnowned,
+    _class: JClass,
+    handle: jlong,
+) {
+    try_unwrap_or_throw(&e, |_| {
+        if handle != 0 {
+            drop(unsafe { Box::from_raw(handle as *mut DecodedBatchCoalescer) });
+        }
+        Ok(())
     })
 }
 
@@ -2154,6 +2455,22 @@ pub unsafe extern "system" fn Java_org_apache_comet_Native_decodeShuffleBlockWit
     })
 }
 
+/// Borrows a codec header and IPC payload from a direct buffer.
+/// # Safety
+/// The buffer's backing memory must remain valid and unmodified for the borrow.
+unsafe fn shuffle_frame_bytes<'a>(
+    env: &mut Env,
+    byte_buffer: &'a JByteBuffer<'_>,
+    length: jint,
+) -> CometResult<&'a [u8]> {
+    let capacity = env.get_direct_buffer_capacity(byte_buffer)?;
+    if length < 4 || length as usize > capacity {
+        return Err(CometError::Internal("Invalid shuffle frame bounds".into()));
+    }
+    let pointer = env.get_direct_buffer_address(byte_buffer)?;
+    Ok(unsafe { std::slice::from_raw_parts(pointer, length as usize) })
+}
+
 /// Converts the JNI arguments of the `decodeShuffleBlock` entry points for
 /// [`decode_shuffle_block`].
 fn decode_shuffle_block_jni(
@@ -2164,9 +2481,7 @@ fn decode_shuffle_block_jni(
     schema_addrs: JLongArray,
     expected_types: Option<&[ArrowDataType]>,
 ) -> CometResult<jlong> {
-    let raw_pointer = env.get_direct_buffer_address(&byte_buffer)?;
-    let length = length as usize;
-    let block: &[u8] = unsafe { std::slice::from_raw_parts(raw_pointer, length) };
+    let block = unsafe { shuffle_frame_bytes(env, &byte_buffer, length)? };
     let array_addrs = unsafe { array_addrs.get_elements(env, ReleaseMode::NoCopyBack)? };
     let schema_addrs = unsafe { schema_addrs.get_elements(env, ReleaseMode::NoCopyBack)? };
     unsafe { decode_shuffle_block(block, &array_addrs, &schema_addrs, expected_types) }
@@ -2204,7 +2519,7 @@ pub unsafe extern "system" fn Java_org_apache_comet_Native_traceBegin(
     event: JString,
 ) {
     try_unwrap_or_throw(&e, |env| {
-        let name: String = event.try_to_string(env).unwrap();
+        let name = string_arg(env, &event, "traceBegin", "event")?;
         trace_begin(&name);
         Ok(())
     })
@@ -2219,7 +2534,7 @@ pub unsafe extern "system" fn Java_org_apache_comet_Native_traceEnd(
     event: JString,
 ) {
     try_unwrap_or_throw(&e, |env| {
-        let name: String = event.try_to_string(env).unwrap();
+        let name = string_arg(env, &event, "traceEnd", "event")?;
         trace_end(&name);
         Ok(())
     })
@@ -2235,7 +2550,7 @@ pub unsafe extern "system" fn Java_org_apache_comet_Native_logMemoryUsage(
     value: jlong,
 ) {
     try_unwrap_or_throw(&e, |env| {
-        let name: String = name.try_to_string(env).unwrap();
+        let name = string_arg(env, &name, "logMemoryUsage", "name")?;
         log_memory_usage(&name, value as u64);
         Ok(())
     })
@@ -2273,170 +2588,6 @@ pub extern "system" fn Java_org_apache_comet_Native_getMemoryUsage(
     })
 }
 
-// ============================================================================
-// Native Columnar to Row Conversion
-// ============================================================================
-
-use crate::execution::columnar_to_row::ColumnarToRowContext;
-use arrow::ffi::{from_ffi, FFI_ArrowArray, FFI_ArrowSchema};
-use datafusion_spark::function::math::bin::SparkBin;
-use datafusion_spark::function::string::soundex::SparkSoundex;
-
-/// Initialize a native columnar to row converter.
-///
-/// # Safety
-/// This function is inherently unsafe since it deals with raw pointers passed from JNI.
-#[no_mangle]
-pub unsafe extern "system" fn Java_org_apache_comet_Native_columnarToRowInit(
-    e: EnvUnowned,
-    _class: JClass,
-    serialized_schema: JObjectArray,
-    batch_size: jint,
-) -> jlong {
-    try_unwrap_or_throw(&e, |env| {
-        // Deserialize the schema
-        let schema = convert_datatype_arrays(env, serialized_schema)?;
-
-        // Create the context
-        let ctx = Box::new(ColumnarToRowContext::new(schema, batch_size as usize));
-
-        Ok(Box::into_raw(ctx) as jlong)
-    })
-}
-
-/// Convert Arrow columnar data to Spark UnsafeRow format.
-///
-/// # Safety
-/// This function is inherently unsafe since it deals with raw pointers passed from JNI.
-#[no_mangle]
-pub unsafe extern "system" fn Java_org_apache_comet_Native_columnarToRowConvert(
-    e: EnvUnowned,
-    _class: JClass,
-    c2r_handle: jlong,
-    array_addrs: JLongArray,
-    schema_addrs: JLongArray,
-    num_rows: jint,
-) -> jni::sys::jobject {
-    try_unwrap_or_throw(&e, |env| {
-        // Get the context
-        debug_assert!(c2r_handle != 0, "columnarToRowConvert: c2r_handle is null");
-        let ctx = (c2r_handle as *mut ColumnarToRowContext)
-            .as_mut()
-            .ok_or_else(|| CometError::Internal("Null columnar to row context".to_string()))?;
-
-        // Get array and schema addresses
-        let array_addrs = unsafe { array_addrs.get_elements(env, ReleaseMode::NoCopyBack)? };
-        let schema_addrs = unsafe { schema_addrs.get_elements(env, ReleaseMode::NoCopyBack)? };
-
-        let (buffer_ptr, offsets, lengths) =
-            unsafe { columnar_to_row_convert(ctx, &array_addrs, &schema_addrs, num_rows)? };
-
-        // Create Java int arrays for offsets and lengths
-        let offsets_array = env.new_int_array(offsets.len())?;
-        offsets_array.set_region(env, 0, offsets)?;
-
-        let lengths_array = env.new_int_array(lengths.len())?;
-        lengths_array.set_region(env, 0, lengths)?;
-
-        // Create the NativeColumnarToRowInfo object
-        let info_class =
-            env.find_class(jni::jni_str!("org/apache/comet/NativeColumnarToRowInfo"))?;
-        let info_obj = env.new_object(
-            info_class,
-            jni::jni_sig!("(J[I[I)V"),
-            &[
-                jni::objects::JValue::Long(buffer_ptr as jlong),
-                jni::objects::JValue::Object(&offsets_array),
-                jni::objects::JValue::Object(&lengths_array),
-            ],
-        )?;
-
-        Ok(info_obj.into_raw())
-    })
-}
-
-/// Imports the columns at `array_addrs` and `schema_addrs` and converts their first `num_rows`
-/// rows to Spark `UnsafeRow`s in `ctx`'s buffer. Returns the buffer address and the offset and
-/// length of each row in it, valid until the next conversion. Core of
-/// `Native.columnarToRowConvert`.
-///
-/// # Safety
-/// Each address must point to an exported `FFI_ArrowArray` / `FFI_ArrowSchema`, whose ownership
-/// moves to this call.
-unsafe fn columnar_to_row_convert<'a>(
-    ctx: &'a mut ColumnarToRowContext,
-    array_addrs: &[i64],
-    schema_addrs: &[i64],
-    num_rows: i32,
-) -> CometResult<(*const u8, &'a [i32], &'a [i32])> {
-    if schema_addrs.len() != array_addrs.len() {
-        return Err(CometError::Internal(format!(
-            "{} schema addresses for {} array addresses",
-            schema_addrs.len(),
-            array_addrs.len()
-        )));
-    }
-    let num_cols = array_addrs.len();
-
-    // Import Arrow arrays from FFI
-    let mut arrays = Vec::with_capacity(num_cols);
-    for i in 0..num_cols {
-        let array_ptr = array_addrs[i] as *mut FFI_ArrowArray;
-        let schema_ptr = schema_addrs[i] as *mut FFI_ArrowSchema;
-
-        debug_assert!(
-            !array_ptr.is_null(),
-            "columnarToRowConvert: null array pointer at index {}",
-            i
-        );
-        debug_assert!(
-            !schema_ptr.is_null(),
-            "columnarToRowConvert: null schema pointer at index {}",
-            i
-        );
-
-        // Take ownership of the FFI structures
-        let ffi_array = unsafe { std::ptr::read(array_ptr) };
-        let ffi_schema = unsafe { std::ptr::read(schema_ptr) };
-
-        // Convert to Arrow ArrayData
-        let array_data = from_ffi(ffi_array, &ffi_schema)
-            .map_err(|e| CometError::Internal(format!("Failed to import array: {}", e)))?;
-
-        let imported = arrow::array::make_array(array_data);
-        arrays.push(decode_string_arrays(&imported)?);
-    }
-
-    // Convert columnar to row
-    debug_assert!(
-        num_rows >= 0,
-        "columnarToRowConvert: num_rows is negative: {}",
-        num_rows
-    );
-    ctx.convert(&arrays, num_rows as usize)
-}
-
-/// Close and release the native columnar to row converter.
-///
-/// # Safety
-/// This function is inherently unsafe since it deals with raw pointers passed from JNI.
-#[no_mangle]
-pub unsafe extern "system" fn Java_org_apache_comet_Native_columnarToRowClose(
-    e: EnvUnowned,
-    _class: JClass,
-    c2r_handle: jlong,
-) {
-    try_unwrap_or_throw(&e, |_env| {
-        debug_assert!(c2r_handle != 0, "columnarToRowClose: c2r_handle is null");
-        if c2r_handle != 0 {
-            let _ctx: Box<ColumnarToRowContext> =
-                Box::from_raw(c2r_handle as *mut ColumnarToRowContext);
-            // ctx is dropped here, freeing the buffer
-        }
-        Ok(())
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2444,6 +2595,7 @@ mod tests {
     use crate::execution::planner::TEST_EXEC_CONTEXT_ID;
     use arrow::array::{ArrayRef, Int32Array};
     use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::ffi::{from_ffi, FFI_ArrowArray, FFI_ArrowSchema};
     use datafusion::execution::memory_pool::{
         MemoryConsumer, MemoryReservation, UnboundedMemoryPool,
     };
@@ -3302,6 +3454,36 @@ mod tests {
     }
 
     #[test]
+    fn append_shuffle_batches_owns_decoded_input_and_preserves_values() {
+        let input = int_batch();
+        let mut block = shuffle_block(&input);
+        let mut coalescer = DecodedBatchCoalescer::try_new(16).unwrap();
+        append_shuffle_batch(&mut coalescer, &block, 1).unwrap();
+        assert_eq!(shuffle_batch_ready_columns(&coalescer), -1);
+        // The JVM reuses its direct input buffer before the pending group is exported.
+        block.fill(0);
+        append_shuffle_batch(&mut coalescer, &shuffle_block(&input), 1).unwrap();
+        coalescer.finish().unwrap();
+        assert_eq!(shuffle_batch_ready_columns(&coalescer), 1);
+        let output = coalescer.take_ready().unwrap();
+        assert_eq!(output.num_rows(), 6);
+        assert_eq!(output.slice(0, 3), input);
+        assert_eq!(output.slice(3, 3), input);
+    }
+
+    #[test]
+    fn append_shuffle_batch_rejects_frame_count_mismatch() {
+        let mut coalescer = DecodedBatchCoalescer::try_new(16).unwrap();
+        let error =
+            append_shuffle_batch(&mut coalescer, &shuffle_block(&int_batch()), 2).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Shuffle frame column count mismatch"));
+        coalescer.finish().unwrap();
+        assert!(coalescer.take_ready().is_none());
+    }
+
+    #[test]
     fn decode_shuffle_block_exports_columns() {
         let batch = int_batch();
         let block = shuffle_block(&batch);
@@ -3384,21 +3566,43 @@ mod tests {
     }
 
     #[test]
-    fn sort_row_partitions_sorts_in_place() {
-        let mut pointers = vec![
-            5_i64 << 40 | 3,
-            1,
-            2_i64 << 40,
-            1_i64 << 40 | 7,
-            0,
-            5_i64 << 40,
-        ];
-        let mut expected = pointers.clone();
-        // Stable, so the lower 40 bits keep their input order within a partition.
-        expected.sort_by_key(|pointer| (*pointer as u64) >> 40);
-        sort_row_partitions(&mut pointers);
-        assert_eq!(pointers, expected);
-        assert_eq!(&pointers[..2], &[1, 0]);
+    fn deserialize_arrow_datatype_decodes_a_serialized_type() {
+        use datafusion_comet_proto::spark_expression::data_type::DataTypeId;
+
+        let bytes = spark_expression::DataType {
+            type_id: DataTypeId::Int64 as i32,
+            type_info: None,
+        }
+        .encode_to_vec();
+        assert_eq!(
+            deserialize_arrow_datatype(&bytes, 0).unwrap(),
+            DataType::Int64
+        );
+    }
+
+    #[test]
+    fn deserialize_arrow_datatype_rejects_malformed_bytes() {
+        // Field 31 with the unused wire type 7, which protobuf cannot decode.
+        let error = deserialize_arrow_datatype(&[0xff], 2).unwrap_err();
+        assert!(matches!(error, CometError::Internal(_)), "{error:?}");
+        assert!(
+            error
+                .to_string()
+                .contains("Cannot deserialize the data type of column 2"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn get_execution_context_rejects_a_null_handle() {
+        let error = get_execution_context(0).map(|_| ()).unwrap_err();
+        assert!(matches!(error, CometError::Internal(_)), "{error:?}");
+        assert!(
+            error
+                .to_string()
+                .contains("Native execution context handle is null"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -3640,7 +3844,10 @@ mod tests {
                         | offset as i64,
                 );
             }
-            sort_row_partitions(&mut pointers);
+            let num_records = pointers.len();
+            pointers.resize(2 * num_records, 0);
+            sort_row_partitions(&mut pointers, num_records);
+            pointers.truncate(num_records);
 
             // `u64` elements keep the rows 8-byte aligned, as in a Spark page.
             let pages: Vec<Vec<u64>> = page_bytes
@@ -3992,90 +4199,6 @@ mod tests {
         assert!(error.contains("record length size 2"), "{error}");
     }
 
-    /// Exports `columns` as Arrow C Data structs and converts them with `columnar_to_row_convert`,
-    /// returning the offsets, the lengths, and the row bytes.
-    fn convert_exported(
-        columns: &[ArrayRef],
-        num_rows: i32,
-    ) -> CometResult<(Vec<i32>, Vec<i32>, Vec<u8>)> {
-        let mut ffi_arrays: Vec<Box<FFI_ArrowArray>> = columns
-            .iter()
-            .map(|column| Box::new(FFI_ArrowArray::new(&column.to_data())))
-            .collect();
-        let mut ffi_schemas: Vec<Box<FFI_ArrowSchema>> = columns
-            .iter()
-            .map(|column| Box::new(FFI_ArrowSchema::try_from(column.data_type()).unwrap()))
-            .collect();
-        let array_addrs: Vec<i64> = ffi_arrays
-            .iter_mut()
-            .map(|array| array.as_mut() as *mut FFI_ArrowArray as i64)
-            .collect();
-        let schema_addrs: Vec<i64> = ffi_schemas
-            .iter_mut()
-            .map(|schema| schema.as_mut() as *mut FFI_ArrowSchema as i64)
-            .collect();
-        let types = columns.iter().map(|c| c.data_type().clone()).collect();
-
-        let mut ctx = ColumnarToRowContext::new(types, 8);
-        let converted =
-            unsafe { columnar_to_row_convert(&mut ctx, &array_addrs, &schema_addrs, num_rows) };
-        // The call takes ownership of the exported structs, so they must not be released again.
-        ffi_arrays.into_iter().for_each(std::mem::forget);
-        ffi_schemas.into_iter().for_each(std::mem::forget);
-
-        let (buffer, offsets, lengths) = converted?;
-        let total = offsets
-            .iter()
-            .zip(lengths)
-            .map(|(offset, length)| (offset + length) as usize)
-            .max()
-            .unwrap_or(0);
-        let rows = unsafe { std::slice::from_raw_parts(buffer, total) }.to_vec();
-        Ok((offsets.to_vec(), lengths.to_vec(), rows))
-    }
-
-    #[test]
-    fn columnar_to_row_convert_imports_and_converts() {
-        let columns: Vec<ArrayRef> = vec![
-            Arc::new(Int32Array::from(vec![Some(1), None, Some(3)])),
-            Arc::new(arrow::array::StringArray::from(vec![
-                Some("a"),
-                Some("a longer string"),
-                None,
-            ])),
-        ];
-        let (offsets, lengths, rows) = convert_exported(&columns, 3).unwrap();
-
-        let types = columns.iter().map(|c| c.data_type().clone()).collect();
-        let mut expected_ctx = ColumnarToRowContext::new(types, 8);
-        let (expected_buffer, expected_offsets, expected_lengths) =
-            expected_ctx.convert(&columns, 3).unwrap();
-        assert_eq!(offsets, expected_offsets);
-        assert_eq!(lengths, expected_lengths);
-        assert_eq!(rows, unsafe {
-            std::slice::from_raw_parts(expected_buffer, rows.len())
-        });
-        // The string column makes the rows variable-length.
-        assert_ne!(lengths[0], lengths[1]);
-    }
-
-    #[test]
-    fn columnar_to_row_convert_rejects_mismatched_addresses() {
-        let column: ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
-        let mut ffi_array = Box::new(FFI_ArrowArray::new(&column.to_data()));
-        let array_addrs = [ffi_array.as_mut() as *mut FFI_ArrowArray as i64];
-        let mut ctx = ColumnarToRowContext::new(vec![DataType::Int32], 8);
-        // Rejected before any struct is imported, so the export is still released on drop.
-        let error = unsafe { columnar_to_row_convert(&mut ctx, &array_addrs, &[], 2) }
-            .expect_err("mismatched addresses are rejected");
-        assert!(
-            error
-                .to_string()
-                .contains("0 schema addresses for 1 array addresses"),
-            "{error}"
-        );
-    }
-
     /// A range of `num_elements` longs from 0, which needs no JVM input and reserves no memory.
     fn range_operator(num_elements: i64) -> Operator {
         use datafusion_comet_proto::spark_operator::RangeScan;
@@ -4164,6 +4287,7 @@ mod tests {
             off_heap_mode: true,
             memory_pool_type: "greedy_unified".to_string(),
             memory_limit: 1 << 30,
+            off_heap_size: 1 << 30,
             task_attempt_id: -6201,
             task_cpus: 1,
             local_dirs: vec![std::env::temp_dir().to_str().unwrap().to_string()],
@@ -4204,6 +4328,65 @@ mod tests {
             exec_context.batch_producer.is_some(),
             "a plan without JVM input runs on a Tokio task"
         );
+        release_plan(exec_context, &mut |_| Ok(())).unwrap();
+    }
+
+    /// See issue #7582. A plan ending in a native shuffle write returns nothing until it has
+    /// written all of its input, and its metrics have to reach the JVM while it runs, even with
+    /// every Tokio worker busy, as with the shuffle writers spilling or writing their output.
+    #[test]
+    fn execute_plan_publishes_metrics_while_it_waits_for_a_batch() {
+        let _guard = serial();
+        let mut exec_context = create_test_plan(range_plan(1)).unwrap();
+        // Creates the plan's operators, so that only its stream is replaced below.
+        while execute_plan(&mut exec_context, 0, 0, &mut |_| Ok(()))
+            .unwrap()
+            .is_some()
+        {}
+        let handle = get_runtime();
+        let (batches, stream) = futures::channel::mpsc::unbounded();
+        exec_context.batch_producer = Some(BatchProducer::spawn(&handle, plan_stream(stream)));
+        exec_context.metrics_update_interval = Some(Duration::from_millis(1));
+
+        // Holds every worker until two publishes have happened. It gives up eventually so a
+        // failure cannot hang the suite.
+        let publishes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let workers = handle.metrics().num_workers();
+        let (holding_tx, holding_rx) = std::sync::mpsc::channel();
+        let (released_tx, released_rx) = std::sync::mpsc::channel();
+        for _ in 0..workers {
+            let (holding, released) = (holding_tx.clone(), released_tx.clone());
+            let seen = Arc::clone(&publishes);
+            handle.spawn(async move {
+                holding.send(()).unwrap();
+                let give_up = Instant::now() + Duration::from_secs(10);
+                while seen.load(Ordering::Relaxed) < 2 && Instant::now() < give_up {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                released.send(seen.load(Ordering::Relaxed)).unwrap();
+            });
+        }
+        for _ in 0..workers {
+            holding_rx.recv().unwrap();
+        }
+        // The producer cannot take the batch until a worker is free.
+        batches.unbounded_send(Ok(empty_batch())).unwrap();
+
+        let batch = execute_plan(&mut exec_context, 0, 0, &mut |_| {
+            publishes.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })
+        .unwrap();
+        assert!(batch.is_some());
+        for _ in 0..workers {
+            // The first deadline has passed when the wait starts. Publishing only once the batch
+            // arrives would make this 0, and waiting on a Tokio timer would make it 1.
+            let while_held = released_rx.recv().unwrap();
+            assert!(
+                while_held >= 2,
+                "{while_held} publishes while every worker was busy"
+            );
+        }
         release_plan(exec_context, &mut |_| Ok(())).unwrap();
     }
 

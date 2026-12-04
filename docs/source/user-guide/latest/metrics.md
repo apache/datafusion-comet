@@ -39,12 +39,13 @@ during execution; the planning metrics are Iceberg's own scan-report counters, c
 Iceberg's Java planner on the driver and surfaced here so they show in the UI as they do for a
 plain Spark + Iceberg `BatchScan`.
 
-| Metric                            | Description                                                                                                                                                                                                                                                                                                                                                |
-| --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `number of output rows`           | Rows produced by the scan.                                                                                                                                                                                                                                                                                                                                 |
-| `number of bytes scanned`         | Bytes read from storage, including data and delete files.                                                                                                                                                                                                                                                                                                  |
-| `number of file splits processed` | File scan tasks (splits) read by this scan.                                                                                                                                                                                                                                                                                                                |
-| `scan time`                       | Time spent in the native scan's record-batch polling, covering the iceberg-rust reader plus Comet's schema adaptation. It excludes time the stream spends waiting between polls, so it is decode/compute time, not end-to-end scan latency. This differs from the `scan time` under `CometBatchScan`, which times batch reads from a DataSource V2 reader. |
+| Metric                                                                     | Description                                                                                                                                                                                                                                                                                                                                                |
+| -------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `number of output rows`                                                    | Rows produced by the scan.                                                                                                                                                                                                                                                                                                                                 |
+| `number of bytes scanned`                                                  | Bytes read from storage, including data and delete files.                                                                                                                                                                                                                                                                                                  |
+| `number of file splits processed`                                          | File scan tasks (splits) read by this scan.                                                                                                                                                                                                                                                                                                                |
+| `number of file splits with filters not pushed for a narrower column type` | File scan tasks whose data file stores a filtered column with a narrower type than the table, so their filter is applied only after the scan ([#7138](https://github.com/apache/datafusion-comet/issues/7138)).                                                                                                                                            |
+| `scan time`                                                                | Time spent in the native scan's record-batch polling, covering the iceberg-rust reader plus Comet's schema adaptation. It excludes time the stream spends waiting between polls, so it is decode/compute time, not end-to-end scan latency. This differs from the `scan time` under `CometBatchScan`, which times batch reads from a DataSource V2 reader. |
 
 The planning metrics below mirror Iceberg's `ScanReport`. They are driver-side values known after
 scan planning and do not change during execution.
@@ -86,6 +87,30 @@ Native aggregates with grouping keys report these additional metrics:
 
 Spill bytes from native sorts, aggregates, and sort-merge joins are also added to Spark's task-level
 `diskBytesSpilled` metric in every stage, not only in shuffle stages.
+
+#### MIN/MAX Reader Filtering
+
+When `spark.comet.exec.aggregate.dynamicFilter.enabled=true` is captured in an ungrouped partial
+aggregate's plan, its metric map includes these counters. See
+[MIN/MAX reader filtering](tuning/operators.md#minmax-reader-filtering) for eligibility and limits.
+
+| Metric                                   | Description                                                                                                                               |
+| ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `dynamic_filter_minmax_filters_attached` | Executions that attach their improving MIN/MAX bound to a native Parquet reader.                                                          |
+| `dynamic_filter_minmax_filters_skipped`  | Executions of an eligible MIN/MAX aggregate that skip reader attachment, including those exceeding the footer limits or using encryption. |
+
+Plans rejected before reader attachment is attempted do not increment either counter. An attached
+filter can still prune nothing, including when a file's schema adaptation disables pruning.
+
+Reader work remains on the scan. Compare `output_rows`, `bytes_scanned`,
+`row_groups_pruned_dynamic_filter`, and `row_groups_pruned_statistics` with filtering disabled.
+`bytes_scanned` measures requested data/Bloom-filter ranges, excluding footer and page-index reads;
+use `scan_io_metadata_bytes` to include the metadata work of inspecting footers. Row groups pruned
+while reading a file increment `row_groups_pruned_dynamic_filter`; pruning when later files open
+can instead increment `row_groups_pruned_statistics`. The statistics counter also includes other
+predicates, so neither counter alone measures MIN/MAX savings. Page-index and decoder filtering
+retain their existing `page_index_rows_pruned` and `pushdown_rows_pruned` counters. There are no
+separate evaluated/pruned row counters on the aggregate.
 
 ### Hash Joins
 
@@ -245,12 +270,17 @@ execution metrics. Counters accumulate per scan operator; they do not instrument
 | `scan_io_object_store_response_bytes_read` | Response bytes actually consumed at that API, including bytes fetched between coalesced ranges. Not HTTP wire bytes.                                                                                                         |
 | `scan_io_metadata_cache_hits`              | Successful, cache-eligible metadata opens requiring no storage reads.                                                                                                                                                        |
 | `scan_io_metadata_cache_misses`            | Successful, cache-eligible metadata opens requiring storage reads. Failed opens and encrypted opens, which bypass this shared cache, increment neither cache counter.                                                        |
-| `row_groups_pruned_dynamic_filter`         | Row groups skipped by a runtime predicate whose value changes during execution, such as a local TopK threshold.                                                                                                              |
+| `scan_io_metadata_prefetches`              | Opens that used a load which read storage ahead of them, started when the previous file opened (`spark.comet.parquet.prefetchNextFileMetadata.enabled`). Each also counts as a cache miss.                                   |
+| `row_groups_pruned_dynamic_filter`         | Row groups skipped by a runtime predicate whose value changes during execution, such as a local TopK threshold or MIN/MAX bound.                                                                                             |
 
 Reader-level and object-store bytes are two views of the same reads; do not add them together.
 Likewise, footer bytes are a subset of metadata bytes, not a third reader-level category. A warm
-metadata-cache hit contributes no new metadata or footer I/O. A valid plaintext footer followed by
-a page-index failure still contributes footer bytes; an invalid plaintext footer does not.
+metadata-cache hit contributes no new metadata or footer I/O. A prefetched load's footer and
+metadata bytes count when the prefetch reads them, so a prefetch that no open uses, because the
+scan stopped early or pruned the file before opening it, adds bytes with no matching cache miss and
+no `scan_io_metadata_prefetches`.
+A valid plaintext footer followed by a page-index failure still contributes footer bytes; an
+invalid plaintext footer does not.
 
 Remote counters follow the backend selected during object-store construction, including native
 S3 (`s3`/`s3a`), GCS (`gs`), Azure (`az`, `adl`, `azure`, `abfs`, `abfss`), and HTTP(S) stores.

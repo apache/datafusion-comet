@@ -152,6 +152,10 @@ abstract class CometTestBase
     conf.set(CometConf.COMET_PARQUET_UNSIGNED_SMALL_INT_CHECK.key, "false")
     conf.set(CometConf.COMET_SCAN_ALLOW_DISABLED_PARQUET_VECTORIZED_READER.key, "true")
     conf.set(CometConf.COMET_EXEC_SORT_MERGE_JOIN_WITH_JOIN_FILTER_ENABLED.key, "true")
+    // Free a shared broadcast decode as soon as no task holds it. Suites that compare the Arrow
+    // allocator's memory before and after a step would otherwise see the kept decode of an
+    // earlier test's broadcast freed in between, whenever Spark cleans up that broadcast.
+    conf.set(CometConf.COMET_EXEC_BROADCAST_SHARE_DECODED_MAX_IDLE_SIZE.key, "0")
     // Fail loudly if a serde declines an operator without stating why, rather than letting the
     // generic "<operator> is not supported" message mask the missing reason.
     // See https://github.com/apache/datafusion-comet/issues/5230.
@@ -612,7 +616,7 @@ abstract class CometTestBase
     // differs across architectures, so a native kernel and Spark can return NaNs that print
     // identically but compare unequal. Spark fixed this in `compare` itself for 4.1.2 and 4.2.0
     // ("in some hardware NaN can be represented with different bits, so first check for it"), but
-    // 3.4, 3.5, 4.0 and 4.1.1 still compare raw bits. Canonicalize NaN here so every supported
+    // 3.5, 4.0 and 4.1.1 still compare raw bits. Canonicalize NaN here so every supported
     // version asserts NaN-ness without asserting the payload. Signed zero is deliberately left
     // alone: distinguishing it is the reason the raw-bit comparison exists.
     case f: java.lang.Float => if (f.isNaN) Float.NaN else f.floatValue
@@ -700,7 +704,7 @@ abstract class CometTestBase
     (stripAQEPlan(plan) +: stagePlans).foreach(checkCometOperators(_, excluded: _*))
   }
 
-  // Matched by name because Spark 3.4 has no TableCacheQueryStageExec.
+  // Matched by name so this shared helper does not bind to a minor-version implementation class.
   protected def isTableCacheStage(plan: SparkPlan): Boolean =
     plan.getClass.getSimpleName == "TableCacheQueryStageExec"
 

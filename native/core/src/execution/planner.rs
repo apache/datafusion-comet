@@ -21,6 +21,7 @@ mod aggregate;
 mod explode;
 pub mod expression_registry;
 mod join;
+mod literal;
 pub mod macros;
 mod merge_rows;
 pub mod operator_registry;
@@ -43,16 +44,19 @@ mod delta_spark_scan;
 mod lance_scan;
 
 use crate::execution::operators::init_csv_datasource_exec;
+use crate::execution::operators::init_text_datasource_exec;
 use crate::execution::operators::IcebergScanExec;
 use crate::execution::operators::SortedInputExec;
 use crate::execution::operators::TopKReaderFilterExec;
+#[cfg(feature = "python-udf")]
+use crate::execution::operators::{ArrowPythonUdfExec, ArrowPythonUdfSpec};
 use crate::execution::{
     operators::{ExecutionError, ScanExec, ShuffleScanExec},
     planner::expression_registry::ExpressionRegistry,
     planner::operator_registry::OperatorRegistry,
     serde::{to_arrow_datatype, to_arrow_field},
 };
-use crate::jvm_bridge::{jni_call, JVMClasses, ShufflePartitionPusher};
+use crate::jvm_bridge::{jni_call, JVMClasses, OutputStreamSink, ShufflePartitionPusher};
 use arrow::compute::CastOptions;
 use arrow::datatypes::{
     DataType, Field, FieldRef, Fields, IntervalUnit, Schema, TimeUnit, DECIMAL128_MAX_PRECISION,
@@ -64,8 +68,11 @@ use datafusion::{
     execution::FunctionRegistry,
     logical_expr::Operator as DataFusionOperator,
     physical_expr::{
-        expressions::{BinaryExpr, CastExpr, Column, IsNullExpr, Literal as DataFusionLiteral},
-        PhysicalExpr, PhysicalSortExpr, ScalarFunctionExpr,
+        expressions::{
+            BinaryExpr, CastExpr, Column, IsNullExpr, LambdaExpr, LambdaVariable,
+            Literal as DataFusionLiteral,
+        },
+        HigherOrderFunctionExpr, PhysicalExpr, PhysicalSortExpr, ScalarFunctionExpr,
     },
     physical_plan::{
         empty::EmptyExec, limit::LocalLimitExec, sorts::sort::SortExec, ExecutionPlan,
@@ -87,7 +94,6 @@ use crate::parquet::objectstore::s3_blob_fs_support::normalize_object_store_url;
 use crate::parquet::parquet_support::{
     object_store_url_key, prepare_object_store_with_configs, ObjectStoreBackend,
 };
-use datafusion::common::scalar::ScalarStructBuilder;
 use datafusion::common::ScalarValue;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::object_store::ObjectStoreUrl;
@@ -95,6 +101,7 @@ use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::{ReturnFieldArgs, ScalarUDF, TypeSignature};
 use datafusion::physical_expr::expressions::Literal;
 use datafusion::physical_expr::LexOrdering;
+use literal::literal_to_scalar;
 
 use crate::parquet::parquet_exec::init_datasource_exec;
 use arrow::array::{
@@ -103,28 +110,27 @@ use arrow::array::{
     NullArray, StringBuilder, TimestampMicrosecondArray,
 };
 use arrow::buffer::{BooleanBuffer, NullBuffer, OffsetBuffer};
-use datafusion::common::utils::SingleRowListArrayBuilder;
-use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::filter::FilterExecBuilder;
 use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion_comet_proto::spark_expression::ListLiteral;
 use datafusion_comet_proto::spark_operator::SparkFilePartition;
 use datafusion_comet_proto::{
-    spark_expression::{self, expr::ExprStruct, literal::Value, Expr, ScalarFunc},
+    spark_expression::{self, expr::ExprStruct, Expr, ScalarFunc},
     spark_operator::{self, operator::OpStruct, Operator},
 };
 use datafusion_comet_spark_expr::{
-    coerce_to_common_type, create_case_when, create_if_expr, jvm_udf::JvmScalarUdfExpr,
-    spark_in_list, ArrayInsert, Cast, CheckOverflow, CreateNamedStruct,
-    DecimalRescaleCheckOverflow, FloatOperands, GetArrayStructFields, GetStructField, IfExpr,
-    ListExtract, NormalizeNaNAndZero, NormalizeNestedFloats, NullShortCircuit, SparkCastOptions,
-    ToJson, UnboundColumn, WideDecimalBinaryExpr, WideDecimalOp,
+    coerce_to_common_type, create_case_when, create_if_expr, create_null_if_zero_expr,
+    decimal128_add_sub_width, jvm_udf::JvmScalarUdfExpr, spark_in_list, ArrayInsert,
+    AtLeastNNonNulls, Cast, CheckOverflow, CreateNamedStruct, DecimalRescaleCheckOverflow,
+    FloatOperands, GetArrayStructFields, GetStructField, IfExpr, ListExtract, MakeDateExpr,
+    NormalizeNaNAndZero, NormalizeNestedFloats, NullShortCircuit, SparkCastOptions, ToJson,
+    UnboundColumn, WideDecimalBinaryExpr, WideDecimalOp,
 };
 use itertools::Itertools;
 use jni::objects::{Global, JObject};
 use log::warn;
 use num::{BigInt, ToPrimitive};
 use object_store::path::Path;
-use std::cmp::max;
 use std::{collections::HashMap, sync::Arc};
 
 pub type PlanCreationResult =
@@ -195,6 +201,10 @@ pub struct PhysicalPlanner {
     /// Task-owned destination for remote shuffle blocks, registered on the driving Spark task
     /// thread before native planning. Only explicit RSS destinations may use it.
     shuffle_partition_pusher: Option<Arc<dyn ShufflePartitionPusher>>,
+    /// The output stream of the file the plan's Parquet writer writes, when the JVM created that
+    /// file, registered on the driving Spark task thread before native planning. Only a writer
+    /// planned to write through the JVM may use it.
+    output_stream: Option<Arc<dyn OutputStreamSink>>,
     /// How comparisons treat floating-point operands. `Raw` only while planning a scan's data
     /// filters; see [`Self::create_data_filter`].
     float_operands: FloatOperands,
@@ -220,8 +230,19 @@ impl PhysicalPlanner {
             task_context: None,
             class_loader: None,
             shuffle_partition_pusher: None,
+            output_stream: None,
             float_operands: FloatOperands::Normalize,
             strict_timestamp_labels: false,
+        }
+    }
+
+    /// This planner's settings for `partition`, with its own query context registry, as
+    /// `ExecutionContext::planner` would create it. The SQL text pool is shared.
+    pub(crate) fn for_partition(&self, partition: i32) -> Self {
+        Self {
+            partition,
+            query_context_registry: datafusion_comet_spark_expr::create_query_context_map(),
+            ..self.clone()
         }
     }
 
@@ -249,6 +270,15 @@ impl PhysicalPlanner {
             self.query_context_registry
                 .register(expr_id, self.build_query_context(ctx_proto));
         }
+    }
+
+    /// Look up the `QueryContext` registered for an expression by `register_query_context`, if
+    /// the expression carries an id and a context.
+    fn query_context_for(
+        &self,
+        expr_id: Option<u64>,
+    ) -> Option<Arc<datafusion_comet_spark_expr::QueryContext>> {
+        expr_id.and_then(|expr_id| self.query_context_registry.get(expr_id))
     }
 
     /// Resolve a serialized `QueryContext` into a `QueryContext`, sharing the pooled SQL text
@@ -305,6 +335,39 @@ impl PhysicalPlanner {
         self
     }
 
+    /// The object store and file group one CSV or Text scan task reads: this task's own partition,
+    /// with the store taken from its first file, because partitions can differ in store.
+    fn scan_task_files(
+        &self,
+        scan_name: &str,
+        file_partitions: &[SparkFilePartition],
+        object_store_options: &HashMap<String, String>,
+    ) -> Result<(ObjectStoreUrl, Vec<Vec<PartitionedFile>>), ExecutionError> {
+        let partition = usize::try_from(self.partition)
+            .ok()
+            .and_then(|p| file_partitions.get(p))
+            .ok_or_else(|| {
+                GeneralError(format!(
+                    "{scan_name} has no file partition {} ({} partitions)",
+                    self.partition,
+                    file_partitions.len()
+                ))
+            })?;
+        let object_store_url = match partition.partitioned_file.first() {
+            Some(file) => {
+                prepare_object_store_with_configs(
+                    self.session_ctx.runtime_env(),
+                    file.file_path.clone(),
+                    object_store_options,
+                )?
+                .0
+            }
+            None => ObjectStoreUrl::local_filesystem(),
+        };
+        let files = self.get_partitioned_files(partition, object_store_options)?;
+        Ok((object_store_url, vec![files]))
+    }
+
     pub(crate) fn strict_timestamp_labels(&self) -> bool {
         self.strict_timestamp_labels
     }
@@ -340,6 +403,15 @@ impl PhysicalPlanner {
         shuffle_partition_pusher: Option<Arc<dyn ShufflePartitionPusher>>,
     ) -> Self {
         self.shuffle_partition_pusher = shuffle_partition_pusher;
+        self
+    }
+
+    /// Attach the output stream of the file the plan's Parquet writer writes, for a file the
+    /// Spark task that created this plan created through the JVM.
+    ///
+    /// Only a writer planned to write through the JVM takes it, and such a writer requires it.
+    pub fn with_output_stream(mut self, output_stream: Option<Arc<dyn OutputStreamSink>>) -> Self {
+        self.output_stream = output_stream;
         self
     }
 
@@ -588,6 +660,11 @@ impl PhysicalPlanner {
             let url = normalized.url;
             let path = Path::from_url_path(url.path()).map_err(|e| GeneralError(e.to_string()))?;
             partitioned_file.object_meta.location = path;
+            partitioned_file
+                .extensions
+                .insert(crate::parquet::file_error_context::SparkFilePath(
+                    Arc::from(file.file_path.as_str()),
+                ));
 
             // Process partition values
             let partition_values: Result<Vec<_>, _> = file
@@ -647,136 +724,29 @@ impl PhysicalPlanner {
                     data_type,
                 )))
             }
-            ExprStruct::Literal(literal) => {
-                let data_type = to_arrow_datatype(literal.datatype.as_ref().unwrap());
-                let scalar_value = if literal.is_null {
-                    match data_type {
-                        DataType::Boolean => ScalarValue::Boolean(None),
-                        DataType::Int8 => ScalarValue::Int8(None),
-                        DataType::Int16 => ScalarValue::Int16(None),
-                        DataType::Int32 => ScalarValue::Int32(None),
-                        DataType::Int64 => ScalarValue::Int64(None),
-                        DataType::Float32 => ScalarValue::Float32(None),
-                        DataType::Float64 => ScalarValue::Float64(None),
-                        DataType::Utf8 => ScalarValue::Utf8(None),
-                        DataType::Date32 => ScalarValue::Date32(None),
-                        DataType::Timestamp(TimeUnit::Microsecond, timezone) => {
-                            ScalarValue::TimestampMicrosecond(None, timezone)
-                        }
-                        DataType::Binary => ScalarValue::Binary(None),
-                        DataType::Decimal128(p, s) => ScalarValue::Decimal128(None, p, s),
-                        DataType::Struct(fields) => ScalarStructBuilder::new_null(fields),
-                        DataType::Map(f, s) => DataType::Map(f, s).try_into()?,
-                        DataType::List(f) => DataType::List(f).try_into()?,
-                        DataType::Null => ScalarValue::Null,
-                        DataType::Time64(TimeUnit::Nanosecond) => {
-                            ScalarValue::Time64Nanosecond(None)
-                        }
-                        DataType::Interval(IntervalUnit::YearMonth) => {
-                            ScalarValue::IntervalYearMonth(None)
-                        }
-                        DataType::Duration(TimeUnit::Microsecond) => {
-                            ScalarValue::DurationMicrosecond(None)
-                        }
-                        DataType::Interval(arrow::datatypes::IntervalUnit::MonthDayNano) => {
-                            ScalarValue::IntervalMonthDayNano(None)
-                        }
-                        dt => {
-                            return Err(GeneralError(format!("{dt:?} is not supported in Comet")))
-                        }
-                    }
-                } else {
-                    match literal.value.as_ref().unwrap() {
-                        Value::BoolVal(value) => ScalarValue::Boolean(Some(*value)),
-                        Value::ByteVal(value) => ScalarValue::Int8(Some(*value as i8)),
-                        Value::ShortVal(value) => ScalarValue::Int16(Some(*value as i16)),
-                        Value::IntVal(value) => match data_type {
-                            DataType::Int32 => ScalarValue::Int32(Some(*value)),
-                            DataType::Date32 => ScalarValue::Date32(Some(*value)),
-                            DataType::Interval(IntervalUnit::YearMonth) => {
-                                ScalarValue::IntervalYearMonth(Some(*value))
-                            }
-                            dt => {
-                                return Err(GeneralError(format!(
-                                    "Expected either 'Int32', 'Date32', or 'Interval(YearMonth)' for IntVal, but found {dt:?}"
-                                )))
-                            }
-                        },
-                        Value::LongVal(value) => match data_type {
-                            DataType::Int64 => ScalarValue::Int64(Some(*value)),
-                            DataType::Timestamp(TimeUnit::Microsecond, None) => {
-                                ScalarValue::TimestampMicrosecond(Some(*value), None)
-                            }
-                            DataType::Timestamp(TimeUnit::Microsecond, Some(tz)) => {
-                                ScalarValue::TimestampMicrosecond(Some(*value), Some(tz))
-                            }
-                            DataType::Duration(TimeUnit::Microsecond) => {
-                                ScalarValue::DurationMicrosecond(Some(*value))
-                            }
-                            DataType::Time64(TimeUnit::Nanosecond) => {
-                                ScalarValue::Time64Nanosecond(Some(*value))
-                            }
-                            dt => {
-                                return Err(GeneralError(format!(
-                                    "Expected 'Int64', 'Timestamp', 'Duration(Microsecond)', or 'Time64(Nanosecond)' for LongVal, but found {dt:?}"
-                                )))
-                            }
-                        },
-                        Value::FloatVal(value) => ScalarValue::Float32(Some(*value)),
-                        Value::DoubleVal(value) => ScalarValue::Float64(Some(*value)),
-                        Value::StringVal(value) => ScalarValue::Utf8(Some(value.clone())),
-                        Value::BytesVal(value) => ScalarValue::Binary(Some(value.clone())),
-                        Value::DecimalVal(value) => {
-                            let big_integer = BigInt::from_signed_bytes_be(value);
-                            let integer = big_integer.to_i128().ok_or_else(|| {
-                                GeneralError(format!(
-                                    "Cannot parse {big_integer:?} as i128 for Decimal literal"
-                                ))
-                            })?;
-
-                            match data_type {
-                                DataType::Decimal128(p, s) => {
-                                    ScalarValue::Decimal128(Some(integer), p, s)
-                                }
-                                dt => {
-                                    return Err(GeneralError(format!(
-                                        "Decimal literal's data type should be Decimal128 but got {dt:?}"
-                                    )))
-                                }
-                            }
-                        }
-                        Value::ListVal(values) => {
-                            if let DataType::List(_) = data_type {
-                                SingleRowListArrayBuilder::new(literal_to_array_ref(data_type, values.clone())?).build_list_scalar()
-                            } else {
-                                return Err(GeneralError(format!(
-                                    "Expected DataType::List but got {data_type:?}"
-                                )));
-                            }
-                        }
-                    }
-                };
-                Ok(Arc::new(DataFusionLiteral::new(scalar_value)))
-            }
+            ExprStruct::Literal(literal) => Ok(Arc::new(DataFusionLiteral::new(
+                literal_to_scalar(literal)?,
+            ))),
             ExprStruct::Cast(expr) => {
                 let child = self.create_expr(expr.child.as_ref().unwrap(), input_schema)?;
                 let datatype = to_arrow_datatype(expr.datatype.as_ref().unwrap());
                 let eval_mode = from_protobuf_eval_mode(expr.eval_mode)?;
 
-                // Look up query context from registry if expr_id is present
-                let query_context = spark_expr.expr_id.and_then(|expr_id| {
-                    let registry = &self.query_context_registry;
-                    registry.get(expr_id)
-                });
+                let query_context = self.query_context_for(spark_expr.expr_id);
 
+                let mut cast_options = SparkCastOptions::new_with_version(
+                    eval_mode,
+                    &expr.timezone,
+                    expr.is_spark4_plus,
+                );
+                cast_options.decimal_zero_any_exponent = expr.decimal_zero_any_exponent;
+                cast_options.decimal_tiny_to_zero = expr.decimal_tiny_to_zero;
+                cast_options.decimal_skip_integral_digit_limit =
+                    expr.decimal_skip_integral_digit_limit;
                 Ok(Arc::new(Cast::new(
                     child,
                     datatype,
-                    SparkCastOptions::new_with_version(
-                        eval_mode,
-                        &expr.timezone,
-                        expr.is_spark4_plus,
-                    ),
+                    cast_options,
                     spark_expr.expr_id,
                     query_context,
                 )))
@@ -786,10 +756,7 @@ impl PhysicalPlanner {
                     self.create_expr(expr.child.as_ref().unwrap(), Arc::clone(&input_schema))?;
                 let data_type = to_arrow_datatype(expr.datatype.as_ref().unwrap());
                 let fail_on_error = expr.fail_on_error;
-                let query_context = spark_expr.expr_id.and_then(|expr_id| {
-                    let registry = &self.query_context_registry;
-                    registry.get(expr_id)
-                });
+                let query_context = self.query_context_for(spark_expr.expr_id);
 
                 // WideDecimalBinaryExpr already handles overflow — skip redundant check
                 // but only if its output type matches CheckOverflow's declared type. A binary
@@ -813,7 +780,7 @@ impl PhysicalPlanner {
 
                 // Fuse Cast(Decimal128→Decimal128) + CheckOverflow into single rescale+check
                 // Only fuse when the Cast target type matches the CheckOverflow output type.
-                // Spark 3.4+ does not currently emit this shape, but keep its errors typed and
+                // Spark 3.5+ does not currently emit this shape, but keep its errors typed and
                 // contextualized in case a future serializer makes the fusion reachable.
                 if let Some(cast) = child.downcast_ref::<Cast>() {
                     if let (
@@ -1079,6 +1046,14 @@ impl PhysicalPlanner {
                     csv_write_options,
                 )))
             }
+            ExprStruct::AtLeastNNonNulls(expr) => {
+                let children = expr
+                    .children
+                    .iter()
+                    .map(|child| self.create_expr(child, Arc::clone(&input_schema)))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(Arc::new(AtLeastNNonNulls::new(expr.n, children)))
+            }
             ExprStruct::ArraysZip(expr) => {
                 if expr.values.is_empty() {
                     return Err(GeneralError(
@@ -1217,6 +1192,54 @@ impl PhysicalPlanner {
                 ));
                 Ok(expr)
             }
+            ExprStruct::HigherOrderFunc(hof) => {
+                let array =
+                    self.create_expr(hof.array.as_ref().unwrap(), Arc::clone(&input_schema))?;
+                // The lambda parameter takes the element field of the array as planned, since
+                // DataFusion checks it against the field of the list it evaluates.
+                let array_field = array.return_field(input_schema.as_ref())?;
+                let element_field = match array_field.data_type() {
+                    DataType::List(f) | DataType::LargeList(f) => f,
+                    other => {
+                        return Err(GeneralError(format!(
+                            "{} expects an array argument, got {other}",
+                            hof.func
+                        )))
+                    }
+                };
+                // The lambda body sees the enclosing schema with the parameter appended, so
+                // `BoundReference`s keep their indexes and a `LambdaVariable` is found by name.
+                let mut fields: Vec<FieldRef> = input_schema.fields().to_vec();
+                fields.push(Arc::new(
+                    element_field.as_ref().clone().with_name(&hof.param_name),
+                ));
+                let lambda_schema = Arc::new(Schema::new_with_metadata(
+                    fields,
+                    input_schema.metadata().clone(),
+                ));
+                let body = self.create_expr(hof.body.as_ref().unwrap(), lambda_schema)?;
+                let lambda: Arc<dyn PhysicalExpr> =
+                    Arc::new(LambdaExpr::try_new(vec![hof.param_name.clone()], body)?);
+                let func = self.session_ctx.higher_order_function(&hof.func)?;
+                Ok(Arc::new(HigherOrderFunctionExpr::try_new_with_schema(
+                    func,
+                    vec![array, lambda],
+                    input_schema.as_ref(),
+                    Arc::new(ConfigOptions::default()),
+                )?))
+            }
+            ExprStruct::LambdaVariable(var) => {
+                let idx = input_schema.index_of(&var.name).map_err(|_| {
+                    GeneralError(format!(
+                        "Lambda variable '{}' is not in scope. Schema: {input_schema}",
+                        var.name
+                    ))
+                })?;
+                Ok(Arc::new(LambdaVariable::new(
+                    idx,
+                    Arc::clone(&input_schema.fields()[idx]),
+                )))
+            }
             expr => Err(GeneralError(format!("Not implemented: {expr:?}"))),
         }
     }
@@ -1352,14 +1375,15 @@ impl PhysicalPlanner {
         options: BinaryExprOptions,
         eval_mode: EvalMode,
     ) -> Result<Arc<dyn PhysicalExpr>, ExecutionError> {
-        // Look up query context from registry if expr_id is present
-        let query_context = spark_expr.expr_id.and_then(|expr_id| {
-            let registry = &self.query_context_registry;
-            registry.get(expr_id)
-        });
+        let query_context = self.query_context_for(spark_expr.expr_id);
 
         let left = self.create_expr(left, Arc::clone(&input_schema))?;
         let right = self.create_expr(right, Arc::clone(&input_schema))?;
+        let right = if op == DataFusionOperator::Divide && eval_mode != EvalMode::Ansi {
+            create_null_if_zero_expr(right, &input_schema)?
+        } else {
+            right
+        };
         let required_return_type = || {
             return_type
                 .map(to_arrow_datatype)
@@ -1370,14 +1394,16 @@ impl PhysicalPlanner {
             left.data_type(&input_schema),
             right.data_type(&input_schema),
         ) {
+            // `decimal128_add_sub_width` computes the width in `i16`; see its doc comment for
+            // why a `u8` computation panicked on a negative scale in a debug build.
             (
                 DataFusionOperator::Plus | DataFusionOperator::Minus | DataFusionOperator::Multiply,
                 Ok(DataType::Decimal128(p1, s1)),
                 Ok(DataType::Decimal128(p2, s2)),
             ) if ((op == DataFusionOperator::Plus || op == DataFusionOperator::Minus)
-                && max(s1, s2) as u8 + max(p1 - s1 as u8, p2 - s2 as u8)
-                    >= DECIMAL128_MAX_PRECISION)
-                || (op == DataFusionOperator::Multiply && p1 + p2 >= DECIMAL128_MAX_PRECISION) =>
+                && decimal128_add_sub_width(p1, s1, p2, s2) >= DECIMAL128_MAX_PRECISION as i16)
+                || (op == DataFusionOperator::Multiply
+                    && p1 as i16 + p2 as i16 >= DECIMAL128_MAX_PRECISION as i16) =>
             {
                 let data_type = required_return_type()?;
                 let (p_out, s_out) = match &data_type {
@@ -1614,6 +1640,57 @@ impl PhysicalPlanner {
         // Fall back to the original monolithic match for other operators
         let children = &spark_plan.children;
         match spark_plan.op_struct.as_ref().unwrap() {
+            #[cfg(feature = "python-udf")]
+            OpStruct::ArrowPythonUdf(udf) => {
+                if children.len() != 1 {
+                    return Err(ExecutionError::GeneralError(
+                        "ArrowPythonUdf requires one child".to_string(),
+                    ));
+                }
+                let (scans, shuffle_scans, child) =
+                    self.create_plan(&children[0], inputs, partition_count)?;
+                let specs = udf
+                    .functions
+                    .iter()
+                    .map(|function| {
+                        let args = function
+                            .args
+                            .iter()
+                            .map(|arg| self.create_expr(arg, child.schema()))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let return_type = to_arrow_datatype(function.return_type.as_ref().ok_or_else(|| {
+                            ExecutionError::GeneralError(
+                                "ArrowPythonUdf missing return type".to_string(),
+                            )
+                        })?);
+                        Ok(ArrowPythonUdfSpec {
+                            command: function.command.clone(),
+                            args,
+                            arg_names: function.arg_names.clone(),
+                            return_type,
+                            return_name: function.return_name.clone(),
+                            python_version: function.python_version.clone(),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, ExecutionError>>()?;
+                let native_plan = Arc::new(ArrowPythonUdfExec::try_new(
+                    Arc::clone(&child.native_plan),
+                    specs,
+                    udf.max_records_per_batch,
+                    udf.max_bytes_per_batch,
+                    udf.accept_array_like_results,
+                )?);
+                Ok((
+                    scans,
+                    shuffle_scans,
+                    Arc::new(SparkPlan::new(spark_plan.plan_id, native_plan, vec![child])),
+                ))
+            }
+            #[cfg(not(feature = "python-udf"))]
+            OpStruct::ArrowPythonUdf(_) => Err(ExecutionError::GeneralError(
+                "Native Arrow Python UDF support was not compiled in; rebuild with --features python-udf"
+                    .to_string(),
+            )),
             OpStruct::Filter(filter) => {
                 assert_eq!(children.len(), 1);
                 let (scans, shuffle_scans, child) =
@@ -1621,10 +1698,13 @@ impl PhysicalPlanner {
                 let predicate =
                     self.create_expr(filter.predicate.as_ref().unwrap(), child.schema())?;
 
-                let filter: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(
-                    predicate,
-                    Arc::clone(&child.native_plan),
-                )?);
+                // FilterExec merges its output up to its own batch size, 8192 rows by default.
+                // Use the session batch size so it doesn't build batches bigger than that.
+                let filter: Arc<dyn ExecutionPlan> = Arc::new(
+                    FilterExecBuilder::new(predicate, Arc::clone(&child.native_plan))
+                        .with_batch_size(self.session_ctx.copied_config().batch_size())
+                        .build()?,
+                );
 
                 Ok((
                     scans,
@@ -1789,31 +1869,11 @@ impl PhysicalPlanner {
                     .iter()
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
-                let partition = usize::try_from(self.partition)
-                    .ok()
-                    .and_then(|p| scan.file_partitions.get(p))
-                    .ok_or_else(|| {
-                        GeneralError(format!(
-                            "CsvScan has no file partition {} ({} partitions)",
-                            self.partition,
-                            scan.file_partitions.len()
-                        ))
-                    })?;
-                // Build the store from this partition's files; other partitions may read
-                // from a different one.
-                let object_store_url = match partition.partitioned_file.first() {
-                    Some(file) => {
-                        prepare_object_store_with_configs(
-                            self.session_ctx.runtime_env(),
-                            file.file_path.clone(),
-                            &object_store_options,
-                        )?
-                        .0
-                    }
-                    None => ObjectStoreUrl::local_filesystem(),
-                };
-                let files = self.get_partitioned_files(partition, &object_store_options)?;
-                let file_groups: Vec<Vec<PartitionedFile>> = vec![files];
+                let (object_store_url, file_groups) = self.scan_task_files(
+                    "CsvScan",
+                    &scan.file_partitions,
+                    &object_store_options,
+                )?;
                 let scan = init_csv_datasource_exec(
                     object_store_url,
                     file_groups,
@@ -1821,6 +1881,32 @@ impl PhysicalPlanner {
                     partition_schema,
                     projection_vector,
                     &scan.csv_options.clone().unwrap(),
+                )?;
+                Ok((
+                    vec![],
+                    vec![],
+                    Arc::new(SparkPlan::new(spark_plan.plan_id, scan, vec![])),
+                ))
+            }
+            OpStruct::TextScan(scan) => {
+                let data_schema = convert_spark_types_to_arrow_schema(scan.data_schema.as_slice());
+                let projection_vector: Vec<usize> =
+                    scan.projection_vector.iter().map(|i| *i as usize).collect();
+                let object_store_options: HashMap<String, String> =
+                    scan.object_store_options.clone();
+                let (object_store_url, file_groups) = self.scan_task_files(
+                    "TextScan",
+                    &scan.file_partitions,
+                    &object_store_options,
+                )?;
+                let scan = init_text_datasource_exec(
+                    object_store_url,
+                    file_groups,
+                    data_schema,
+                    projection_vector,
+                    scan.text_options
+                        .as_ref()
+                        .ok_or_else(|| GeneralError("TextScan missing text_options".to_string()))?,
                 )?;
                 Ok((
                     vec![],
@@ -1900,6 +1986,7 @@ impl PhysicalPlanner {
                     catalog_name,
                     tasks,
                     data_file_concurrency_limit,
+                    common.narrow_type_check,
                 )?;
 
                 Ok((
@@ -2119,6 +2206,11 @@ impl PhysicalPlanner {
         ));
         let scalar_expr = if expr.null_short_circuit {
             NullShortCircuit::wrap(scalar_expr, &input_schema)?
+        } else {
+            scalar_expr
+        };
+        let scalar_expr = if fun_name == "make_date" {
+            Arc::new(MakeDateExpr::new(scalar_expr)) as Arc<dyn PhysicalExpr>
         } else {
             scalar_expr
         };
@@ -2669,7 +2761,11 @@ fn parse_file_scan_tasks_from_common(
                 .with_partition_spec(partition_spec)
                 .with_name_mapping(name_mapping)
                 .with_unified_partition_type(unified_partition_type_for_task)
-                .with_case_sensitive(false)
+                // The only consumer is the binding of an equality delete's predicate, whose
+                // column names iceberg-rust takes from the task schema. They match it exactly,
+                // and a case-insensitive binding rejects a schema with two names that differ
+                // only by case.
+                .with_case_sensitive(true)
                 // Plaintext StandardKeyMetadata forwarded verbatim from the JVM; decoded by
                 // iceberg-rust with no KMS unwrap. None for unencrypted data files.
                 .with_key_metadata(proto_task.key_metadata.clone().map(Vec::into_boxed_slice))
@@ -3025,7 +3121,9 @@ fn needs_fields_coercion(sig: &TypeSignature) -> bool {
 #[cfg(test)]
 mod tests {
     mod empty_native_scan;
+    mod min_max_reader_filter;
     mod multi_store_scan;
+    mod semi_join_reduction;
 
     use futures::{poll, StreamExt};
     use std::{
@@ -3051,6 +3149,7 @@ mod tests {
         FileGroup, FileScanConfigBuilder, FileSource, ParquetSource,
     };
     use datafusion::error::DataFusionError;
+    use datafusion::execution::SendableRecordBatchStream;
     use datafusion::logical_expr::ScalarUDF;
     use datafusion::logical_expr::{AggregateUDF, EmitTo};
     use datafusion::physical_expr::expressions::Column;
@@ -3066,7 +3165,10 @@ mod tests {
     use tempfile::TempDir;
     use tokio::sync::mpsc;
 
-    use crate::execution::{operators::InputBatch, planner::PhysicalPlanner};
+    use crate::execution::{
+        operators::{InputBatch, ScanExec},
+        planner::PhysicalPlanner,
+    };
 
     use crate::execution::operators::ExecutionError;
     use crate::execution::planner::{
@@ -3824,6 +3926,34 @@ mod tests {
         assert_eq!(0, filter_exec.additional_native_plans.len());
     }
 
+    fn batch_size_planner(batch_size: usize) -> PhysicalPlanner {
+        let config = SessionConfig::new().with_batch_size(batch_size);
+        PhysicalPlanner::new(Arc::new(SessionContext::new_with_config(config)), 0)
+    }
+
+    /// The filter merges its output up to the session batch size and no further. Without it, the
+    /// filter merges up to 8192 rows, which can exceed Arrow's 2 GiB limit for large string values.
+    #[tokio::test]
+    async fn filter_output_respects_session_batch_size() {
+        let planner = batch_size_planner(2);
+        let op = create_filter(create_scan(), 7);
+        let (mut scans, _, planned) = planner.create_plan(&op, &mut vec![], 1).unwrap();
+
+        // Five single-row batches that all pass the filter.
+        let mut inputs = [(0..5)
+            .map(|_| InputBatch::Batch(vec![Arc::new(Int32Array::from(vec![7])) as ArrayRef], 1))
+            .chain(std::iter::once(InputBatch::EOF))
+            .collect::<Vec<_>>()
+            .into_iter()];
+        let stream = planned
+            .native_plan
+            .execute(0, SessionContext::new().task_ctx())
+            .unwrap();
+        let batches = collect_with_inputs(stream, &mut scans, &mut inputs).await;
+        let sizes: Vec<_> = batches.iter().map(|batch| batch.num_rows()).collect();
+        assert_eq!(sizes, vec![2, 2, 1]);
+    }
+
     /// Comparisons follow Spark's float ordering without normalizing their operands, except in the
     /// data filters that a scan pushes into the Parquet reader, where pruning has to see a plain
     /// comparison of the column.
@@ -4082,8 +4212,10 @@ mod tests {
                 "col_0@0 ASC",
                 probe.properties().output_ordering().unwrap().to_string()
             );
-            // The join keeps the order in its own output, so the operators above it see it too.
+            // The join keeps the order in its own output, so the operators above it see it too,
+            // and an order declared above it holds, such as a window's for an alias of the key.
             assert!(planned.native_plan.properties().output_ordering().is_some());
+            assert!(PhysicalPlanner::keeps_source_order(&planned.native_plan));
         }
     }
 
@@ -4251,6 +4383,48 @@ mod tests {
         assert!(!PhysicalPlanner::keeps_source_order(&scan(2)));
     }
 
+    #[test]
+    fn declared_order_extends_an_order_the_input_declares() {
+        // An order is declared over an empty bucket, and next to the order the input declares,
+        // unless an operator in between may have moved rows.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("col_0", DataType::Int32, true),
+            Field::new("col_1", DataType::Int32, true),
+        ]));
+        let planner = PhysicalPlanner::default();
+        let declare = |plan: &Arc<dyn ExecutionPlan>, index: i32| {
+            planner
+                .with_declared_order(
+                    Arc::clone(plan),
+                    &[create_sort_order(index, 3, false, true)],
+                )
+                .unwrap()
+        };
+        let empty: Arc<dyn ExecutionPlan> =
+            Arc::new(datafusion::physical_plan::empty::EmptyExec::new(schema));
+        let by_col_0 = declare(&empty, 0);
+        assert_eq!("SortedInputExec", by_col_0.name());
+        assert!(Arc::ptr_eq(&declare(&by_col_0, 0), &by_col_0));
+
+        let both = declare(&by_col_0, 1);
+        assert!(Arc::ptr_eq(both.children()[0], &by_col_0));
+        for index in 0..2 {
+            let partition_by: Vec<Arc<dyn PhysicalExpr>> =
+                vec![Arc::new(Column::new(&format!("col_{index}"), index))];
+            let ordered = get_ordered_partition_by_indices(&partition_by, &both).unwrap();
+            assert_eq!(1, ordered.len(), "col_{index}");
+        }
+
+        let sort: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new(
+            LexOrdering::new(vec![PhysicalSortExpr::new_default(Arc::new(Column::new(
+                "col_0", 0,
+            )))])
+            .unwrap(),
+            empty,
+        ));
+        assert!(Arc::ptr_eq(&declare(&sort, 1), &sort));
+    }
+
     #[tokio::test]
     async fn spark_plan_dynamic_filter_preserves_metrics() {
         use crate::execution::metrics::utils::to_native_metric_node;
@@ -4296,27 +4470,9 @@ mod tests {
                         .collect::<Vec<_>>()
                         .into_iter()
                 });
-                let mut stream = planned.native_plan.execute(0, session.task_ctx()).unwrap();
-                let mut output_rows = 0;
-                while let Some(batch) = futures::future::poll_fn(|cx| {
-                    let result = stream.poll_next_unpin(cx);
-                    if result.is_pending() {
-                        for (scan, input) in scans.iter_mut().zip(inputs.iter_mut()) {
-                            if scan.batch.try_lock().unwrap().is_none() {
-                                if let Some(batch) = input.next() {
-                                    scan.set_input_batch(batch);
-                                    cx.waker().wake_by_ref();
-                                }
-                            }
-                        }
-                    }
-                    result
-                })
-                .await
-                {
-                    output_rows += batch.unwrap().num_rows();
-                }
-                assert_eq!(output_rows, 4);
+                let stream = planned.native_plan.execute(0, session.task_ctx()).unwrap();
+                let batches = collect_with_inputs(stream, &mut scans, &mut inputs).await;
+                assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 4);
                 let metrics = to_native_metric_node(&planned).unwrap();
                 assert_eq!(metrics.children.len(), 2);
                 assert_eq!(metrics.metrics["output_rows"], 4);
@@ -4333,6 +4489,150 @@ mod tests {
                         .contains_key("dynamic_filter_join_rows_pruned"));
                 }
             }
+        }
+    }
+
+    /// `func() OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)`, returning
+    /// `result_type`.
+    fn window_function_expr(
+        func: &str,
+        result_type: Option<spark_expression::DataType>,
+    ) -> spark_operator::WindowExpr {
+        use spark_operator::{
+            lower_window_frame_bound::LowerFrameBoundStruct,
+            upper_window_frame_bound::UpperFrameBoundStruct, CurrentRow, LowerWindowFrameBound,
+            UnboundedPreceding, UpperWindowFrameBound, WindowExpr, WindowFrame, WindowFrameType,
+            WindowSpecDefinition,
+        };
+        WindowExpr {
+            built_in_window_function: Some(Expr {
+                expr_struct: Some(ScalarFunc(spark_expression::ScalarFunc {
+                    func: func.to_string(),
+                    ..Default::default()
+                })),
+                query_context: None,
+                expr_id: None,
+            }),
+            spec: Some(WindowSpecDefinition {
+                frame_specification: Some(WindowFrame {
+                    frame_type: WindowFrameType::Rows as i32,
+                    lower_bound: Some(LowerWindowFrameBound {
+                        lower_frame_bound_struct: Some(LowerFrameBoundStruct::UnboundedPreceding(
+                            UnboundedPreceding {},
+                        )),
+                    }),
+                    upper_bound: Some(UpperWindowFrameBound {
+                        upper_frame_bound_struct: Some(UpperFrameBoundStruct::CurrentRow(
+                            CurrentRow {},
+                        )),
+                    }),
+                }),
+                ..Default::default()
+            }),
+            result_type,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn window_cast_projection_reports_window_time() {
+        use crate::execution::metrics::utils::to_native_metric_node;
+
+        let session = Arc::new(SessionContext::new());
+        let planner = PhysicalPlanner::new(Arc::clone(&session), 0);
+        // `row_number` returns UInt64 natively and Spark expects Int32, so the planner adds a
+        // casting projection above the window.
+        let row_number = window_function_expr("row_number", Some(create_proto_datatype()));
+        let operator = Operator {
+            children: vec![create_scan()],
+            op_struct: Some(OpStruct::Window(Box::new(spark_operator::Window {
+                window_expr: vec![row_number],
+                order_by_list: vec![Expr {
+                    expr_struct: Some(SortOrder(Box::new(spark_expression::SortOrder {
+                        child: Some(Box::new(create_bound_reference(0))),
+                        direction: 0,
+                        null_ordering: 0,
+                    }))),
+                    query_context: None,
+                    expr_id: None,
+                }],
+                ..Default::default()
+            }))),
+            ..Default::default()
+        };
+        let (mut scans, _, planned) = planner.create_plan(&operator, &mut vec![], 1).unwrap();
+        assert_eq!(planned.additional_native_plans.len(), 1);
+
+        let rows = 100;
+        let mut inputs = [vec![
+            InputBatch::Batch(
+                vec![Arc::new(Int32Array::from((0..rows).collect::<Vec<_>>())) as ArrayRef],
+                rows as usize,
+            ),
+            InputBatch::EOF,
+        ]
+        .into_iter()];
+        let stream = planned.native_plan.execute(0, session.task_ctx()).unwrap();
+        let batches = collect_with_inputs(stream, &mut scans, &mut inputs).await;
+        assert_eq!(
+            batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+            rows as usize
+        );
+
+        let elapsed = |plan: &Arc<dyn ExecutionPlan>| {
+            plan.metrics()
+                .and_then(|m| m.elapsed_compute())
+                .unwrap_or(0) as i64
+        };
+        let window_time = elapsed(&planned.additional_native_plans[0]);
+        let projection_time = elapsed(&planned.native_plan);
+        assert!(window_time > 0);
+
+        let metrics = to_native_metric_node(&planned).unwrap();
+        // Output rows come from the projection only, and the time covers both operators.
+        assert_eq!(metrics.metrics["output_rows"], rows as i64);
+        assert_eq!(
+            metrics.metrics["elapsed_compute"],
+            window_time + projection_time
+        );
+    }
+
+    #[test]
+    fn window_declares_input_order_on_a_scan() {
+        // Both window operators need their partition keys' order, which a `ScanExec` declares
+        // only through the order Spark sent. `percent_rank` runs in `WindowAggExec`.
+        let partition_by: Vec<Arc<dyn PhysicalExpr>> = vec![Arc::new(Column::new("col_0", 0))];
+        for (func, operator) in [
+            ("row_number", "BoundedWindowAggExec"),
+            ("percent_rank", "WindowAggExec"),
+        ] {
+            let window_input = |input_sort_orders| {
+                let window = Operator {
+                    children: vec![create_scan()],
+                    op_struct: Some(OpStruct::Window(Box::new(spark_operator::Window {
+                        window_expr: vec![window_function_expr(func, None)],
+                        partition_by_list: vec![create_bound_reference(0)],
+                        order_by_list: vec![create_sort_order(0, 3, false, true)],
+                        input_sort_orders,
+                        ..Default::default()
+                    }))),
+                    ..Default::default()
+                };
+                let (_, _, planned) = PhysicalPlanner::default()
+                    .create_plan(&window, &mut vec![], 1)
+                    .unwrap();
+                assert_eq!(operator, planned.native_plan.name());
+                Arc::clone(planned.native_plan.children()[0])
+            };
+            let input = window_input(vec![create_sort_order(0, 3, false, true)]);
+            assert_eq!("SortedInputExec", input.name());
+            let ordered = get_ordered_partition_by_indices(&partition_by, &input).unwrap();
+            assert_eq!(1, ordered.len(), "{func}");
+
+            let input = window_input(vec![]);
+            assert_eq!("ScanExec", input.name());
+            let ordered = get_ordered_partition_by_indices(&partition_by, &input).unwrap();
+            assert!(ordered.is_empty(), "{func}");
         }
     }
 
@@ -4353,6 +4653,7 @@ mod tests {
                 expr_modes: vec![],
                 initial_input_buffer_offset: 0,
                 ordered_by_grouping_keys: false,
+                dynamic_filter_enabled: false,
             })),
         };
         let projection = Operator {
@@ -4381,7 +4682,6 @@ mod tests {
     #[tokio::test]
     async fn keyless_aggregate_without_functions_emits_one_empty_row() {
         use arrow::array::RecordBatchOptions;
-        use datafusion::common::tree_node::{Transformed, TreeNode};
 
         let scan = Operator {
             op_struct: Some(OpStruct::Scan(spark_operator::Scan {
@@ -4427,22 +4727,7 @@ mod tests {
             assert_eq!("ScanExec", planned.children[0].native_plan.name());
 
             for batches in [vec![rows(3), rows(2)], vec![]] {
-                let input: Arc<dyn ExecutionPlan> =
-                    MemorySourceConfig::try_new_exec(&[batches], Arc::clone(&schema), None)
-                        .unwrap();
-                let native_plan = Arc::clone(&planned.native_plan)
-                    .transform_up(|node| {
-                        Ok(if node.name() == "ScanExec" {
-                            Transformed::yes(Arc::clone(&input))
-                        } else {
-                            Transformed::no(node)
-                        })
-                    })
-                    .unwrap()
-                    .data;
-                let results = collect(native_plan.execute(0, Arc::clone(&task_ctx)).unwrap())
-                    .await
-                    .unwrap();
+                let results = collect_over_batches(&planned, batches, Arc::clone(&task_ctx)).await;
                 assert_eq!(1, results.iter().map(RecordBatch::num_rows).sum::<usize>());
             }
         }
@@ -4451,7 +4736,6 @@ mod tests {
     #[tokio::test]
     async fn sort_aggregate_output_is_ordered_by_grouping_keys() {
         use arrow::datatypes::Int32Type;
-        use datafusion::common::tree_node::{Transformed, TreeNode};
         use spark_expression::data_type::{data_type_info::DatatypeStruct, DataTypeInfo, ListInfo};
 
         let array_type = spark_expression::DataType {
@@ -4531,21 +4815,7 @@ mod tests {
         ])) as ArrayRef;
         let batch =
             RecordBatch::try_new(planned.children[0].schema(), vec![Arc::clone(&keys)]).unwrap();
-        let input: Arc<dyn ExecutionPlan> =
-            MemorySourceConfig::try_new_exec(&[vec![batch.clone()]], batch.schema(), None).unwrap();
-        let native_plan = Arc::clone(&planned.native_plan)
-            .transform_up(|node| {
-                Ok(if node.name() == "ScanExec" {
-                    Transformed::yes(Arc::clone(&input))
-                } else {
-                    Transformed::no(node)
-                })
-            })
-            .unwrap()
-            .data;
-        let results = collect(native_plan.execute(0, task_ctx).unwrap())
-            .await
-            .unwrap();
+        let results = collect_over_batches(&planned, vec![batch], task_ctx).await;
         let output = arrow::compute::concat_batches(&results[0].schema(), &results).unwrap();
         assert_eq!(keys.as_ref(), output.column(0).as_ref());
     }
@@ -4605,27 +4875,17 @@ mod tests {
     async fn partial_merge_runs_as_single_and_emits_merged_states() {
         use arrow::array::{BooleanArray, Int64Array};
         use datafusion::assert_batches_sorted_eq;
-        use datafusion::common::tree_node::{Transformed, TreeNode};
         use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
         use spark_expression::agg_expr::ExprStruct as AggExprStruct;
 
         // A Spark PartialMerge of max(v), count(v) and first(v) grouped by k, over k and their
         // states. DataFusion's first has no GroupsAccumulator without an ordering.
-        let int64 = spark_expression::DataType {
-            type_id: 4,
-            type_info: None,
-        };
+        let int64 = create_int64_datatype();
         let boolean = spark_expression::DataType {
             type_id: 0,
             type_info: None,
         };
-        let v = Expr {
-            expr_struct: Some(Unbound(spark_expression::UnboundReference {
-                name: "v".to_string(),
-                datatype: Some(int64.clone()),
-            })),
-            ..Default::default()
-        };
+        let v = create_unbound_int64("v");
         let partial_merge = spark_operator::AggregateMode::PartialMerge as i32;
         let aggregate = |mode: i32| Operator {
             plan_id: 1,
@@ -4651,19 +4911,8 @@ mod tests {
                     ..Default::default()
                 }],
                 agg_exprs: vec![
-                    spark_expression::AggExpr {
-                        expr_struct: Some(AggExprStruct::Max(spark_expression::Max {
-                            child: Some(v.clone()),
-                            datatype: Some(int64.clone()),
-                        })),
-                        ..Default::default()
-                    },
-                    spark_expression::AggExpr {
-                        expr_struct: Some(AggExprStruct::Count(spark_expression::Count {
-                            children: vec![v.clone()],
-                        })),
-                        ..Default::default()
-                    },
+                    create_max_agg(&v),
+                    create_count_agg(&v),
                     spark_expression::AggExpr {
                         expr_struct: Some(AggExprStruct::First(spark_expression::First {
                             child: Some(v.clone()),
@@ -4728,21 +4977,7 @@ mod tests {
             ],
         )
         .unwrap();
-        let input: Arc<dyn ExecutionPlan> =
-            MemorySourceConfig::try_new_exec(&[vec![batch.clone()]], batch.schema(), None).unwrap();
-        let native_plan = Arc::clone(&planned.native_plan)
-            .transform_up(|node| {
-                Ok(if node.name() == "ScanExec" {
-                    Transformed::yes(Arc::clone(&input))
-                } else {
-                    Transformed::no(node)
-                })
-            })
-            .unwrap()
-            .data;
-        let results = collect(native_plan.execute(0, task_ctx).unwrap())
-            .await
-            .unwrap();
+        let results = collect_over_batches(&planned, vec![batch], task_ctx).await;
         assert_batches_sorted_eq!(
             [
                 "+-------+------------+--------------+--------------------+---------------------------+",
@@ -4755,6 +4990,169 @@ mod tests {
             ],
             &results
         );
+    }
+
+    #[tokio::test]
+    async fn partial_merge_over_sorted_input_runs_as_final() {
+        use arrow::array::Int64Array;
+        use datafusion::assert_batches_sorted_eq;
+        use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
+        use datafusion::physical_plan::InputOrderMode;
+        use spark_expression::agg_expr::ExprStruct as AggExprStruct;
+
+        // A Spark PartialMerge grouped by (g, k) over a native sort on g, which DataFusion 55's
+        // Single would run with a GroupedHashAggregateStream that can fail to spill (#6880).
+        let int64 = create_int64_datatype();
+        let v = create_unbound_int64("v");
+        let key = |index: i32| Expr {
+            expr_struct: Some(Bound(spark_expression::BoundReference {
+                index,
+                datatype: Some(int64.clone()),
+            })),
+            ..Default::default()
+        };
+        let partial_merge = spark_operator::AggregateMode::PartialMerge as i32;
+        let aggregate = |sort_keys: &[i32],
+                         state_fields: Vec<spark_expression::DataType>,
+                         agg_exprs: Vec<spark_expression::AggExpr>| {
+            Operator {
+                plan_id: 1,
+                children: vec![Operator {
+                    children: vec![Operator {
+                        op_struct: Some(OpStruct::Scan(spark_operator::Scan {
+                            fields: [vec![int64.clone(), int64.clone()], state_fields].concat(),
+                            source: String::new(),
+                        })),
+                        ..Default::default()
+                    }],
+                    op_struct: Some(OpStruct::Sort(spark_operator::Sort {
+                        sort_orders: sort_keys
+                            .iter()
+                            .map(|&index| create_sort_order(index, 4, false, true))
+                            .collect(),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                }],
+                op_struct: Some(OpStruct::HashAgg(spark_operator::HashAggregate {
+                    grouping_exprs: vec![key(0), key(1)],
+                    expr_modes: vec![partial_merge; agg_exprs.len()],
+                    agg_exprs,
+                    mode: partial_merge,
+                    initial_input_buffer_offset: 2,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }
+        };
+        let ctx = SessionContext::new();
+        let task_ctx = ctx.task_ctx();
+        let planner = PhysicalPlanner::new(Arc::new(ctx), 0);
+
+        // Over native max and count states, DataFusion's Final runs an ordered aggregate that
+        // spills, and the projection above it unpacks the states as it does above Single.
+        let max_count = |sort_keys: &[i32]| {
+            aggregate(
+                sort_keys,
+                vec![int64.clone(), int64.clone()],
+                vec![create_max_agg(&v), create_count_agg(&v)],
+            )
+        };
+        let (_, _, planned) = planner
+            .create_plan(&max_count(&[0]), &mut vec![], 1)
+            .unwrap();
+        assert_eq!("ProjectionExec", planned.native_plan.name());
+        let final_agg = planned.additional_native_plans[0]
+            .downcast_ref::<AggregateExec>()
+            .unwrap();
+        assert_eq!(&AggregateMode::Final, final_agg.mode());
+        assert_eq!(
+            &InputOrderMode::PartiallySorted(vec![0]),
+            final_agg.input_order_mode()
+        );
+
+        let input_schema = planned.children[0].schema();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&input_schema),
+            vec![
+                Arc::new(Int64Array::from(vec![2, 1, 1, 2, 1])),
+                Arc::new(Int64Array::from(vec![1, 2, 1, 1, 2])),
+                Arc::new(Int64Array::from(vec![
+                    Some(4),
+                    Some(10),
+                    None,
+                    Some(9),
+                    Some(3),
+                ])),
+                Arc::new(Int64Array::from(vec![1, 2, 0, 3, 4])),
+            ],
+        )
+        .unwrap();
+        let results = collect_over_batches(&planned, vec![batch], Arc::clone(&task_ctx)).await;
+        assert_batches_sorted_eq!(
+            [
+                "+-------+-------+------------+--------------+",
+                "| col_0 | col_1 | max[value] | count[count] |",
+                "+-------+-------+------------+--------------+",
+                "| 1     | 1     |            | 0            |",
+                "| 1     | 2     | 10         | 6            |",
+                "| 2     | 1     | 9          | 4            |",
+                "+-------+-------+------------+--------------+",
+            ],
+            &results
+        );
+
+        // Final reads the keys from the leading columns and each state from the columns after
+        // them, so a PartialMerge whose input is laid out any other way stays Single. So does one
+        // over input sorted on every key, where Final has no spill path to offer.
+        let with_hash_agg =
+            |mut op: Operator, edit: &dyn Fn(&mut spark_operator::HashAggregate)| {
+                if let Some(OpStruct::HashAgg(agg)) = op.op_struct.as_mut() {
+                    edit(agg);
+                }
+                op
+            };
+        // Spark's partial collect_list hands over its buffers as binary, which Final would spill
+        // as list states into binary columns.
+        let collect_list = aggregate(
+            &[0],
+            vec![spark_expression::DataType {
+                type_id: 8,
+                type_info: None,
+            }],
+            vec![spark_expression::AggExpr {
+                expr_struct: Some(AggExprStruct::CollectList(spark_expression::CollectList {
+                    child: Some(v.clone()),
+                    datatype: Some(int64.clone()),
+                })),
+                ..Default::default()
+            }],
+        );
+        let swapped_keys = with_hash_agg(max_count(&[0]), &|agg| {
+            agg.grouping_exprs = vec![key(1), key(0)];
+        });
+        let states_after_one_key = with_hash_agg(max_count(&[0]), &|agg| {
+            agg.initial_input_buffer_offset = 1;
+        });
+        let extra_column = aggregate(
+            &[0],
+            vec![int64.clone(), int64.clone(), int64.clone()],
+            vec![create_max_agg(&v), create_count_agg(&v)],
+        );
+        for (case, op) in [
+            ("collect_list buffers", collect_list),
+            ("swapped keys", swapped_keys),
+            ("states after one key", states_after_one_key),
+            ("a column after the states", extra_column),
+            ("sorted on every key", max_count(&[0, 1])),
+        ] {
+            let (_, _, planned) = planner.create_plan(&op, &mut vec![], 1).unwrap();
+            let single = planned.additional_native_plans[0]
+                .downcast_ref::<AggregateExec>()
+                .unwrap();
+            assert_eq!(&AggregateMode::Single, single.mode(), "{case}");
+            assert_ne!(&InputOrderMode::Linear, single.input_order_mode(), "{case}");
+        }
     }
 
     #[tokio::test]
@@ -4792,12 +5190,14 @@ mod tests {
                     })),
                     ..Default::default()
                 };
-                let planner = PhysicalPlanner::default();
+                let planner = batch_size_planner(5);
                 let (mut scans, _, planned) =
                     planner.create_plan(&project, &mut vec![], 1).unwrap();
                 let filter_plan = &planned.native_plan.children()[0];
                 let filter = filter_plan.downcast_ref::<FilterExec>().unwrap();
                 assert_eq!(filter.projection().as_deref(), output.as_deref());
+                // The filter keeps the session batch size, whether or not pruning rebuilt it.
+                assert_eq!(filter.batch_size(), 5);
                 assert_eq!(filter.input().schema().fields().len(), 4);
                 for (index, field) in planned.schema().fields().iter().enumerate() {
                     assert_eq!(field.name(), &format!("col_{index}"));
@@ -4808,30 +5208,18 @@ mod tests {
                     Arc::new(Int32Array::from(vec![20, 21, 22])) as ArrayRef,
                     Arc::new(Int32Array::from(vec![30, 31, 32])) as ArrayRef,
                 ];
-                let mut input = vec![
+                let mut inputs = [vec![
                     InputBatch::Batch(columns.clone(), 3),
                     InputBatch::Batch(columns, 3),
                     InputBatch::EOF,
                 ]
-                .into_iter();
-                let mut stream = planned
+                .into_iter()];
+                let stream = planned
                     .native_plan
                     .execute(0, SessionContext::new().task_ctx())
                     .unwrap();
                 let mut rows = 0;
-                while let Some(batch) = futures::future::poll_fn(|cx| {
-                    let result = stream.poll_next_unpin(cx);
-                    if result.is_pending() && scans[0].batch.try_lock().unwrap().is_none() {
-                        if let Some(batch) = input.next() {
-                            scans[0].set_input_batch(batch);
-                            cx.waker().wake_by_ref();
-                        }
-                    }
-                    result
-                })
-                .await
-                {
-                    let batch = batch.unwrap();
+                for batch in collect_with_inputs(stream, &mut scans, &mut inputs).await {
                     assert_eq!(batch.num_columns(), indices.len());
                     for row in 0..batch.num_rows() {
                         for (column, &source) in indices.iter().enumerate() {
@@ -4880,6 +5268,35 @@ mod tests {
         }
     }
 
+    /// Drives `stream` to completion, feeding each scan its next input batch whenever the stream
+    /// is pending and that scan has none, and returns the output batches.
+    async fn collect_with_inputs(
+        mut stream: SendableRecordBatchStream,
+        scans: &mut [ScanExec],
+        inputs: &mut [std::vec::IntoIter<InputBatch>],
+    ) -> Vec<RecordBatch> {
+        let mut batches = vec![];
+        while let Some(batch) = futures::future::poll_fn(|cx| {
+            let result = stream.poll_next_unpin(cx);
+            if result.is_pending() {
+                for (scan, input) in scans.iter_mut().zip(inputs.iter_mut()) {
+                    if scan.batch.try_lock().unwrap().is_none() {
+                        if let Some(batch) = input.next() {
+                            scan.set_input_batch(batch);
+                            cx.waker().wake_by_ref();
+                        }
+                    }
+                }
+            }
+            result
+        })
+        .await
+        {
+            batches.push(batch.unwrap());
+        }
+        batches
+    }
+
     fn create_scan() -> Operator {
         Operator {
             plan_id: 0,
@@ -4899,13 +5316,93 @@ mod tests {
         }
     }
 
+    fn create_int64_datatype() -> spark_expression::DataType {
+        spark_expression::DataType {
+            type_id: 4,
+            type_info: None,
+        }
+    }
+
+    /// An unbound reference to the Int64 column `name`, as a Spark aggregate function's child.
+    fn create_unbound_int64(name: &str) -> Expr {
+        Expr {
+            expr_struct: Some(Unbound(spark_expression::UnboundReference {
+                name: name.to_string(),
+                datatype: Some(create_int64_datatype()),
+            })),
+            ..Default::default()
+        }
+    }
+
+    fn create_max_agg(child: &Expr) -> spark_expression::AggExpr {
+        spark_expression::AggExpr {
+            expr_struct: Some(spark_expression::agg_expr::ExprStruct::Max(
+                spark_expression::Max {
+                    child: Some(child.clone()),
+                    datatype: Some(create_int64_datatype()),
+                },
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn create_count_agg(child: &Expr) -> spark_expression::AggExpr {
+        spark_expression::AggExpr {
+            expr_struct: Some(spark_expression::agg_expr::ExprStruct::Count(
+                spark_expression::Count {
+                    children: vec![child.clone()],
+                },
+            )),
+            ..Default::default()
+        }
+    }
+
+    /// Runs `planned` with `batches` standing in for its single `ScanExec` and returns the
+    /// output batches.
+    async fn collect_over_batches(
+        planned: &crate::execution::spark_plan::SparkPlan,
+        batches: Vec<RecordBatch>,
+        task_ctx: Arc<datafusion::execution::TaskContext>,
+    ) -> Vec<RecordBatch> {
+        use datafusion::common::tree_node::{Transformed, TreeNode};
+
+        let input: Arc<dyn ExecutionPlan> =
+            MemorySourceConfig::try_new_exec(&[batches], planned.children[0].schema(), None)
+                .unwrap();
+        let native_plan = Arc::clone(&planned.native_plan)
+            .transform_up(|node| {
+                Ok(if node.name() == "ScanExec" {
+                    Transformed::yes(Arc::clone(&input))
+                } else {
+                    Transformed::no(node)
+                })
+            })
+            .unwrap()
+            .data;
+        collect(native_plan.execute(0, task_ctx).unwrap())
+            .await
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn explode_evaluates_array_once_per_batch() {
+        check_explode_evaluates_collection_once_per_batch(false).await;
+    }
+
+    #[tokio::test]
+    async fn explode_evaluates_map_once_per_batch() {
+        check_explode_evaluates_collection_once_per_batch(true).await;
+    }
+
+    async fn check_explode_evaluates_collection_once_per_batch(map: bool) {
+        use arrow::array::{AsArray, MapArray, StructArray};
         use arrow::datatypes::Int32Type;
         use datafusion::common::tree_node::{Transformed, TreeNode};
         use datafusion::logical_expr::{create_udf, Volatility};
         use datafusion::physical_plan::projection::ProjectionExec;
-        use spark_expression::data_type::{data_type_info::DatatypeStruct, DataTypeInfo, ListInfo};
+        use spark_expression::data_type::{
+            data_type_info::DatatypeStruct, DataTypeInfo, ListInfo, MapInfo,
+        };
 
         let array_type = spark_expression::DataType {
             type_id: 14,
@@ -4923,6 +5420,55 @@ mod tests {
             None,
             Some(vec![Some(20)]),
         ])) as ArrayRef;
+
+        let (array_type, arrays) = if map {
+            // Slice away a leading entry to exercise non-zero map offsets.
+            let values = ListArray::from_iter_primitive::<Int32Type, _, _>(vec![
+                Some(vec![Some(99)]),
+                Some(vec![Some(10), None]),
+                Some(vec![]),
+                None,
+                Some(vec![Some(20)]),
+            ])
+            .slice(1, 4);
+            let fields: Fields = vec![
+                Field::new("key", DataType::Int32, false)
+                    .with_metadata([("PARQUET:field_id".to_string(), "10".to_string())].into()),
+                Field::new("value", DataType::Int32, true)
+                    .with_metadata([("PARQUET:field_id".to_string(), "11".to_string())].into()),
+            ]
+            .into();
+            let entries = StructArray::new(
+                fields.clone(),
+                vec![
+                    Arc::new(Int32Array::from(vec![99, 1, 2, 3])),
+                    Arc::clone(values.values()),
+                ],
+                None,
+            );
+            let maps = MapArray::new(
+                Arc::new(Field::new("entries", DataType::Struct(fields), false)),
+                values.offsets().clone(),
+                entries,
+                values.nulls().cloned(),
+                false,
+            );
+            let map_type = spark_expression::DataType {
+                type_id: 15,
+                type_info: Some(Box::new(DataTypeInfo {
+                    datatype_struct: Some(DatatypeStruct::Map(Box::new(MapInfo {
+                        key_type: Some(Box::new(create_proto_datatype())),
+                        value_type: Some(Box::new(create_proto_datatype())),
+                        value_contains_null: true,
+                        key_field_id: Some(10),
+                        value_field_id: Some(11),
+                    }))),
+                })),
+            };
+            (map_type, Arc::new(maps) as ArrayRef)
+        } else {
+            (array_type, arrays)
+        };
 
         for outer in [false, true] {
             for position in [false, true] {
@@ -5002,20 +5548,21 @@ mod tests {
                     let results = collect(native_plan.execute(0, task_ctx).unwrap())
                         .await
                         .unwrap();
-                    let context =
-                        format!("outer={outer}, position={position}, computed={computed}");
+                    let context = format!(
+                        "outer={outer}, position={position}, computed={computed}, map={map}"
+                    );
                     assert_eq!(
                         calls.load(Ordering::Relaxed),
                         if computed { 2 } else { 0 },
                         "{context}"
                     );
                     // The array is pre-projected only to share one evaluation between the
-                    // `pos` and `value` references, so only a computed child needs it. `outer`
+                    // `pos` and `value` references, so a computed child or map wrapper needs it. `outer`
                     // does not, since it is now a `UnnestOptions` mode rather than a wrapper
                     // expression around the child.
                     assert_eq!(
                         projections,
-                        1 + usize::from(position && computed),
+                        1 + usize::from(position && (computed || map)),
                         "{context}"
                     );
                     let expected_values = if outer {
@@ -5035,6 +5582,38 @@ mod tests {
                         })
                         .collect();
                     assert_eq!(values, expected_values.repeat(2), "{context}");
+                    if map {
+                        let schema = native_plan.schema();
+                        for (index, id) in [
+                            (schema.fields().len() - 2, "10"),
+                            (schema.fields().len() - 1, "11"),
+                        ] {
+                            assert_eq!(
+                                schema
+                                    .field(index)
+                                    .metadata()
+                                    .get("PARQUET:field_id")
+                                    .map(String::as_str),
+                                Some(id)
+                            );
+                        }
+                        assert_eq!(schema.field(schema.fields().len() - 2).is_nullable(), outer);
+                        let expected_keys = if outer {
+                            vec![Some(1), Some(2), None, None, Some(3)]
+                        } else {
+                            vec![Some(1), Some(2), Some(3)]
+                        };
+                        let keys: Vec<_> = results
+                            .iter()
+                            .flat_map(|batch| {
+                                batch
+                                    .column(batch.num_columns() - 2)
+                                    .as_primitive::<Int32Type>()
+                                    .iter()
+                            })
+                            .collect();
+                        assert_eq!(keys, expected_keys.repeat(2), "{context}");
+                    }
                     if position {
                         let expected_positions = if outer {
                             vec![Some(0), Some(1), None, None, Some(0)]
@@ -5057,6 +5636,186 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn expr(expr_struct: ExprStruct) -> spark_expression::Expr {
+        spark_expression::Expr {
+            expr_struct: Some(expr_struct),
+            query_context: None,
+            expr_id: None,
+        }
+    }
+
+    fn bound(index: i32) -> spark_expression::Expr {
+        expr(Bound(spark_expression::BoundReference {
+            index,
+            datatype: None,
+        }))
+    }
+
+    /// A higher-order function as the right operand of OR or AND: DataFusion evaluates the right
+    /// operand over only the rows the left operand leaves open.
+    #[test]
+    fn test_higher_order_as_right_operand() -> Result<(), DataFusionError> {
+        use arrow::array::{BooleanArray, ListBuilder, StringBuilder};
+        use datafusion_comet_proto::spark_expression::{
+            BinaryExpr, HigherOrderFunc, LambdaVariable,
+        };
+
+        fn binary(left: spark_expression::Expr, right: spark_expression::Expr) -> Box<BinaryExpr> {
+            Box::new(BinaryExpr {
+                left: Some(Box::new(left)),
+                right: Some(Box::new(right)),
+            })
+        }
+        // array_any_match(a, x#1 -> x#1 = c)
+        let any_match = expr(ExprStruct::HigherOrderFunc(Box::new(HigherOrderFunc {
+            func: "array_any_match".to_string(),
+            array: Some(Box::new(bound(0))),
+            param_name: "x#1".to_string(),
+            body: Some(Box::new(expr(ExprStruct::Eq(binary(
+                expr(ExprStruct::LambdaVariable(LambdaVariable {
+                    name: "x#1".to_string(),
+                })),
+                bound(1),
+            ))))),
+        })));
+
+        let mut builder = ListBuilder::new(StringBuilder::new());
+        for row in [vec!["a"], vec!["b"], vec!["a"], vec!["z"]] {
+            row.into_iter()
+                .for_each(|v| builder.values().append_value(v));
+            builder.append(true);
+        }
+        let list = builder.finish();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", list.data_type().clone(), true),
+            Field::new("c", DataType::Utf8, true),
+            Field::new("b", DataType::Boolean, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(list),
+                Arc::new(StringArray::from(vec!["a", "a", "x", "z"])),
+                Arc::new(BooleanArray::from(vec![true, false, false, false])),
+            ],
+        )?;
+        let session_ctx = SessionContext::new();
+        let planner = PhysicalPlanner::new(Arc::from(session_ctx), 0);
+
+        // b OR any_match(...): rows 0 and 3 are true, the others have no match.
+        let or = expr(ExprStruct::Or(binary(bound(2), any_match.clone())));
+        let physical = planner.create_expr(&or, Arc::clone(&schema)).unwrap();
+        let result = physical.evaluate(&batch)?.into_array(batch.num_rows())?;
+        let expected = BooleanArray::from(vec![true, false, false, true]);
+        assert_eq!(&result, &(Arc::new(expected) as ArrayRef));
+
+        // NOT b AND any_match(...): rows 1 and 2 are false, row 3 matches.
+        let and = expr(ExprStruct::And(binary(
+            expr(ExprStruct::Not(Box::new(
+                datafusion_comet_proto::spark_expression::UnaryExpr {
+                    child: Some(Box::new(bound(2))),
+                },
+            ))),
+            any_match,
+        )));
+        let physical = planner.create_expr(&and, Arc::clone(&schema)).unwrap();
+        let result = physical.evaluate(&batch)?.into_array(batch.num_rows())?;
+        let expected = BooleanArray::from(vec![false, false, false, true]);
+        assert_eq!(&result, &(Arc::new(expected) as ArrayRef));
+        Ok(())
+    }
+
+    #[test]
+    fn test_higher_order_filter() -> Result<(), DataFusionError> {
+        use arrow::array::ListBuilder;
+        use arrow::array::StringBuilder;
+        use datafusion_comet_proto::spark_expression::{
+            BinaryExpr, HigherOrderFunc, LambdaVariable,
+        };
+
+        fn variable(name: &str) -> spark_expression::Expr {
+            expr(ExprStruct::LambdaVariable(LambdaVariable {
+                name: name.to_string(),
+            }))
+        }
+        fn string_lists(rows: Vec<Option<Vec<Option<&str>>>>) -> ListArray {
+            let mut builder = ListBuilder::new(StringBuilder::new());
+            for row in rows {
+                match row {
+                    Some(values) => {
+                        values
+                            .into_iter()
+                            .for_each(|v| builder.values().append_option(v));
+                        builder.append(true);
+                    }
+                    None => builder.append(false),
+                }
+            }
+            builder.finish()
+        }
+
+        // array_filter(a, x#1 -> x#1 = c) over a: array<string> and c: string
+        fn filter(func: &str, array: spark_expression::Expr) -> spark_expression::Expr {
+            expr(ExprStruct::HigherOrderFunc(Box::new(HigherOrderFunc {
+                func: func.to_string(),
+                array: Some(Box::new(array)),
+                param_name: "x#1".to_string(),
+                body: Some(Box::new(expr(ExprStruct::Eq(Box::new(BinaryExpr {
+                    left: Some(Box::new(variable("x#1"))),
+                    right: Some(Box::new(bound(1))),
+                }))))),
+            })))
+        }
+
+        let list = string_lists(vec![
+            Some(vec![Some("a"), None, Some("b"), Some("a")]),
+            Some(vec![]),
+            None,
+            Some(vec![Some("b")]),
+        ]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", list.data_type().clone(), true),
+            Field::new("c", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(list),
+                Arc::new(StringArray::from(vec!["a", "a", "a", "x"])),
+            ],
+        )?;
+
+        let session_ctx = SessionContext::new();
+        let planner = PhysicalPlanner::new(Arc::from(session_ctx), 0);
+
+        // The lambda keeps the elements equal to the captured column, and drops NULL elements.
+        let physical = planner
+            .create_expr(&filter("array_filter", bound(0)), Arc::clone(&schema))
+            .unwrap();
+        let result = physical.evaluate(&batch)?.into_array(batch.num_rows())?;
+        let expected = string_lists(vec![
+            Some(vec![Some("a"), Some("a")]),
+            Some(vec![]),
+            None,
+            Some(vec![]),
+        ]);
+        assert_eq!(&result, &(Arc::new(expected) as ArrayRef));
+
+        // The argument must be an array, and the function must be registered with the session.
+        let not_array = planner.create_expr(&filter("array_filter", bound(1)), Arc::clone(&schema));
+        assert!(not_array
+            .unwrap_err()
+            .to_string()
+            .contains("expects an array argument"));
+        let unknown =
+            planner.create_expr(&filter("no_such_function", bound(0)), Arc::clone(&schema));
+        assert!(unknown
+            .unwrap_err()
+            .to_string()
+            .contains("Higher Order Function no_such_function not found"));
+        Ok(())
     }
 
     #[test]

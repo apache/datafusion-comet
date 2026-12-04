@@ -28,10 +28,10 @@ import org.apache.spark.{SparkConf, SparkEnv, TaskContext}
 import org.apache.spark.sql.{CometTestBase, Row}
 import org.apache.spark.sql.api.java.UDF1
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Add, Alias, ApplyFunctionExpression, AttributeReference, AttributeSeq, BindReferences, BoundReference, Cast, CreateArray, CreateMap, CreateNamedStruct, Expression, GenericInternalRow, Hypot, If, IsNull, LessThan, Literal, MapConcat, MonotonicallyIncreasingID, Or, Rand, ScalaUDF}
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, ApplyFunctionExpression, AttributeReference, AttributeSeq, BindReferences, BoundReference, Cast, CreateArray, CreateMap, CreateNamedStruct, EvalMode, Expression, GenericInternalRow, Hypot, If, IsNull, LessThan, Literal, MapConcat, MapKeys, MonotonicallyIncreasingID, Or, Rand, ScalaUDF}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Final, Partial}
 import org.apache.spark.sql.catalyst.expressions.objects.{Invoke, StaticInvoke}
-import org.apache.spark.sql.catalyst.util.GenericArrayData
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData, MapData}
 import org.apache.spark.sql.comet.{CometFilterExec, CometHashAggregateExec, CometProjectExec}
 import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryCatalog}
 import org.apache.spark.sql.connector.catalog.functions.{BoundFunction, ScalarFunction, UnboundFunction}
@@ -311,6 +311,20 @@ class CometCodegenSuite
     withTwoStringCols(("abc", "123"), ("abc", null), (null, "123"), (null, null), ("zz", "zz")) {
       assertCodegenRan {
         checkSparkAnswerAndOperator(sql("SELECT tag(concat(c1, c2)) FROM t"))
+      }
+    }
+  }
+
+  test("a ScalaUDF later sort key runs a TopK on Spark with ANSI off") {
+    // Spark's TopK ordering evaluates a later sort key only for the rows whose earlier keys
+    // tie, and a user-defined function can raise in any mode, so Comet must not evaluate it for
+    // every row (https://github.com/apache/datafusion-comet/issues/7246).
+    spark.udf.register("strictLen", (s: String) => s.length)
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+      withSubjects("a", "bb", "ccc") {
+        checkSparkAnswerAndFallbackReason(
+          sql("SELECT s FROM t ORDER BY s, strictLen(s) LIMIT 2"),
+          "can fail on rows that Spark's ordering skips")
       }
     }
   }
@@ -1209,6 +1223,85 @@ class CometCodegenSuite
     }
   }
 
+  test("canHandle refuses a TRY cast whose map key cast can fail") {
+    // https://github.com/apache/datafusion-comet/issues/6172
+    def refused(from: DataType, to: DataType, mode: EvalMode.Value = EvalMode.TRY): Boolean =
+      CometBatchKernelCodegen
+        .canHandle(Cast(BoundReference(0, from, nullable = true), to, None, mode))
+        .exists(_.contains("null map key"))
+    def map(k: DataType): MapType = MapType(k, IntegerType)
+
+    // Narrowing can overflow, and date to timestamp can overflow for extreme dates even though
+    // Spark counts it as an upcast.
+    assert(refused(map(LongType), map(IntegerType)))
+    assert(refused(map(DateType), map(TimestampType)))
+    assert(refused(map(StringType), map(IntegerType)))
+    // Widening numeric, integral to a wide enough decimal, and numeric to string cannot fail.
+    assert(!refused(map(IntegerType), map(LongType)))
+    assert(!refused(map(LongType), map(DecimalType(20, 0))))
+    assert(!refused(map(IntegerType), map(StringType)))
+    // The list takes a long as 20 digits, as Spark's own `DecimalType.forType` does, so
+    // decimal(19, 0) is refused even though every long fits. That is only conservative.
+    assert(refused(map(LongType), map(DecimalType(19, 0))))
+    // Only TRY turns a failing key cast into a null key.
+    assert(!refused(map(LongType), map(IntegerType), EvalMode.LEGACY))
+    assert(!refused(map(LongType), map(IntegerType), EvalMode.ANSI))
+    // Reached at any depth: inside an array, a struct field and a map value.
+    assert(refused(ArrayType(map(LongType)), ArrayType(map(IntegerType))))
+    assert(
+      refused(
+        StructType(Seq(StructField("a", IntegerType), StructField("m", map(LongType)))),
+        StructType(Seq(StructField("a", IntegerType), StructField("m", map(IntegerType))))))
+    assert(refused(MapType(IntegerType, map(LongType)), MapType(IntegerType, map(IntegerType))))
+    // Only refused when the output can carry a map. Inside the kernel it is Spark's own code.
+    val narrowing =
+      Cast(
+        BoundReference(0, map(LongType), nullable = true),
+        map(IntegerType),
+        None,
+        EvalMode.TRY)
+    assert(CometBatchKernelCodegen.canHandle(MapKeys(narrowing)).isEmpty)
+
+    // A TRY cast over a foldable map is folded into a literal that already holds the null key.
+    def nullKeyMap: MapData =
+      new ArrayBasedMapData(
+        new GenericArrayData(Array[Any](1, null)),
+        new GenericArrayData(Array[Any](10, 20)))
+    def literalRefused(lit: Literal): Boolean =
+      CometBatchKernelCodegen.canHandle(lit).exists(_.contains("null map key"))
+    assert(literalRefused(Literal(nullKeyMap, map(IntegerType))))
+    assert(
+      literalRefused(
+        Literal(new GenericArrayData(Array[Any](nullKeyMap)), ArrayType(map(IntegerType)))))
+    assert(
+      literalRefused(
+        Literal(
+          InternalRow(1, nullKeyMap),
+          StructType(Seq(StructField("a", IntegerType), StructField("m", map(IntegerType)))))))
+    assert(
+      !literalRefused(
+        Literal(
+          new ArrayBasedMapData(
+            new GenericArrayData(Array[Any](1, 2)),
+            new GenericArrayData(Array[Any](10, 20))),
+          map(IntegerType))))
+  }
+
+  test("a TRY cast over a foldable map with a failing key falls back") {
+    // https://github.com/apache/datafusion-comet/issues/6172
+    // `ConstantFolding` turns the cast into a literal that already holds the null key, so no
+    // `Cast` is left for the guard. The SQL file tests run with constant folding off.
+    withTable("t") {
+      sql("CREATE TABLE t(id int) USING parquet")
+      sql("INSERT INTO t VALUES (1), (2)")
+      checkSparkAnswerAndFallbackReason(
+        """SELECT id, map_keys(transform_values(
+          |  try_cast(map(1L, 10, 9999999999L, 20) AS map<int, int>), (k, v) -> v + id))
+          |FROM t ORDER BY id""".stripMargin,
+        "the output can carry a null map key")
+    }
+  }
+
   test("a primitive ScalaUDF's null guard runs in the UDF's kernel (#6704)") {
     // Spark's `HandleNullInputsForUDF` wraps each call below as
     // `if (isnull(a) or ...) null else f(knownnotnull(a), ...)`. Run natively, the `if` is a
@@ -1277,6 +1370,30 @@ class CometCodegenSuite
       checkSparkAnswerAndImpl(
         sql("SELECT countCalls(c) FROM t"),
         dispatched = Seq("countcalls", "if", "isnull"))
+    }
+  }
+
+  test("math domain checks evaluate a nondeterministic operand once per row (#7671)") {
+    import org.apache.spark.sql.functions.udf
+    val calls = spark.sparkContext.longAccumulator
+    val counted = udf { (x: Long) =>
+      calls.add(1L)
+      x
+    }
+    spark.udf.register("counted", counted.asNondeterministic())
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+      withTypedCol("BIGINT", "-1", "0", "1") {
+        val df = sql("""SELECT c / counted(c), c DIV counted(c), c % counted(c),
+            |       ln(counted(c)), log10(counted(c)), log2(counted(c))
+            |FROM t""".stripMargin)
+        val rows = df.collect()
+        assertExpressionImpl(
+          df.queryExecution.executedPlan,
+          native = Seq("divide", "integraldivide", "remainder", "ln", "log10", "log2"),
+          dispatched = Seq("counted"))
+        assert(rows.length == 3)
+        assert(calls.value.longValue() == 6L * rows.length.toLong)
+      }
     }
   }
 
@@ -3016,6 +3133,35 @@ class CometCodegenSuite
     }
   }
 
+  test("divide-by-zero through dispatched ScalaUDF surfaces SparkArithmeticException") {
+    // Native arithmetic on the result of a dispatched ScalaUDF must surface the same Spark
+    // exception and error class as Spark, not CometNativeException.
+    checkDispatchedUdfError("SELECT 1 / identity_int(a) FROM t", "DIVIDE_BY_ZERO")
+  }
+
+  test("integer overflow through dispatched ScalaUDF surfaces SparkArithmeticException") {
+    // A second SparkError variant through the same path.
+    checkDispatchedUdfError("SELECT identity_int(a) + 2147483647 FROM t", "ARITHMETIC_OVERFLOW")
+  }
+
+  /**
+   * Runs `query` over `t (a INT)` holding 0 and 1 with ANSI enabled, where the query applies
+   * native arithmetic to the result of the dispatched ScalaUDF `identity_int`, and checks that
+   * Comet fails with the same exception and `errorClass` as Spark.
+   */
+  private def checkDispatchedUdfError(query: String, errorClass: String): Unit = {
+    spark.udf.register("identity_int", (i: java.lang.Integer) => i)
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      withTable("t") {
+        sql("CREATE TABLE t (a INT) USING parquet")
+        sql("INSERT INTO t VALUES (0), (1)")
+        assertCodegenRan {
+          checkSparkError(sql(query), errorClass)
+        }
+      }
+    }
+  }
+
   test("Invoke routes through the codegen dispatcher (#5575)") {
     // `Invoke` has no serde of its own beyond the catch-all, so this also pins the registration:
     // reaching a `JvmScalarUdf` proto means `QueryPlanSerde` resolved `CometInvoke`. The target is
@@ -3148,12 +3294,15 @@ class CometCodegenSuite
         checkSparkAnswerAndFallbackReason(
           "SELECT decfn.ns.apply_as_money(c) FROM t",
           "has no native handler")
-        // Spark hashes the value the function returned. AQE would coalesce the partitions.
+        // Spark hashes the value the function returned, on the JVM, so the exchange itself has
+        // no reason to fall back: #5971 stopped the columnar path from consulting a native-serde
+        // gate it never uses, and the call still runs in Spark inside the partitioning
+        // expression. Comparing `spark_partition_id()` with Spark pins that the rows still land
+        // where Spark puts them. AQE would coalesce the partitions.
         withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
-          checkSparkAnswerAndFallbackReason(
+          checkSparkAnswer(
             "SELECT c, spark_partition_id() FROM " +
-              "(SELECT * FROM t DISTRIBUTE BY decfn.ns.as_money(c))",
-            reason)
+              "(SELECT * FROM t DISTRIBUTE BY decfn.ns.as_money(c))")
         }
       }
     }
