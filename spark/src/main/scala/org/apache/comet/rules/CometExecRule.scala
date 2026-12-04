@@ -722,6 +722,12 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
             .get(op.getClass)
             .map(_.asInstanceOf[CometOperatorSerde[SparkPlan]])
           handler match {
+            // Check the original limit here. limitProjectionInput also inserts a cap below
+            // a projection so it cannot evaluate throwing expressions on unrequested rows.
+            case Some(_) if needsSparkReadOrder(op) =>
+              return withFallbackReason(
+                op,
+                "This operator can read a later Parquet timestamp overflow before returning earlier rows")
             case Some(handler) =>
               return convertToComet(op, handler).getOrElse(op)
             case _ =>
@@ -1404,13 +1410,6 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
             "Cannot perform native operation because input is not in Arrow format")
           return None
         }
-      }
-
-      if (allExecs.get(op.getClass).contains(handler) && needsSparkReadOrder(op)) {
-        withFallbackReason(
-          op,
-          "This operator can read a later Parquet timestamp overflow before returning earlier rows")
-        return None
       }
 
       val builder = OperatorOuterClass.Operator.newBuilder().setPlanId(op.id)

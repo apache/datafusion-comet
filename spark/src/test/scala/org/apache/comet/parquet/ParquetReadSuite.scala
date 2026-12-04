@@ -564,6 +564,14 @@ abstract class ParquetReadSuite extends CometTestBase {
           val bridged = df.coalesce(1).where("monotonically_increasing_id() = 0")
           val (_, bridgedPlan) = checkSparkAnswer(bridged.limit(1))
           assert(collect(bridgedPlan) { case p: CometNativeScanExec => p }.nonEmpty, bridgedPlan)
+          // Both valid timestamps now share a batch. The projection must still be capped
+          // below LIMIT 1 so it never divides by zero on the second row.
+          withSQLConf(SQLConf.ANSI_ENABLED.key -> "true", CometConf.COMET_BATCH_SIZE.key -> "4") {
+            checkSparkAnswerAndOperator(
+              df.coalesce(1)
+                .selectExpr("s", "1L DIV (1L - monotonically_increasing_id()) AS v")
+                .limit(1))
+          }
           // Both sides have one partition, so the join needs no exchange. Refilling the
           // probe must not pull another batch from the already limited JVM build input.
           val limitedBuild = df
