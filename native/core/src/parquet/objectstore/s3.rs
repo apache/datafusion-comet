@@ -393,10 +393,16 @@ fn s3_configs_for_log(
 ) -> HashMap<AmazonS3ConfigKey, String> {
     let mut shown = configs.clone();
     if let Some(endpoint) = shown.get_mut(&AmazonS3ConfigKey::Endpoint) {
-        *endpoint = Url::parse(endpoint)
+        let base = endpoint.split(['?', '#']).next().unwrap_or_default();
+        *endpoint = Url::parse(base)
             .ok()
-            // A malformed endpoint can put userinfo in the path after the HTTPS prefix is added.
-            .filter(|url| !url.path().contains('@'))
+            // normalize_endpoint can prepend HTTPS to another scheme, moving userinfo
+            // into the path. Reject ambiguous separators before displaying that path.
+            .filter(|_| {
+                base.matches(":/").count() == 1
+                    && !base.contains('\\')
+                    && !base.contains(char::is_control)
+            })
             .map(|url| without_credentials(&url).to_string())
             .unwrap_or_else(|| "<redacted>".to_string());
     }
@@ -2380,10 +2386,10 @@ mod tests {
     fn s3_debug_config_preserves_settings_and_strips_endpoint_credentials() {
         let configs = HashMap::from([
             ("fs.s3a.endpoint.region".into(), "us-east-1".into()),
-            ("fs.s3a.path.style.access".into(), "true".into()),
+            ("fs.s3a.path.style.access".into(), "false".into()),
             (
                 "fs.s3a.bucket.example.endpoint".into(),
-                "reader:password@store.example:9000/base?sig=example#fragment".into(),
+                "reader:password@store.example:9000/team@east?sig=example#fragment".into(),
             ),
         ]);
         let mut resolved = extract_s3_config_options(&configs, "example");
@@ -2395,11 +2401,11 @@ mod tests {
         );
         assert_eq!(
             shown[&AmazonS3ConfigKey::Endpoint],
-            "https://store.example:9000/base"
+            "https://store.example:9000/team@east"
         );
         assert_eq!(
             resolved[&AmazonS3ConfigKey::Endpoint],
-            "https://reader:password@store.example:9000/base?sig=example#fragment"
+            "https://reader:password@store.example:9000/team@east?sig=example#fragment"
         );
         for invalid in [
             "https://reader:password@store:bad",
