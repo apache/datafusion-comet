@@ -931,8 +931,9 @@ impl SparkDatetimeRebaseExpr {
             "Native scan cannot rebase ancient values in column '{}': the file was written \
              with the legacy (hybrid Julian/Gregorian) calendar, or does not declare which \
              calendar it used, and {detail}. Reading it natively would return silently \
-             shifted values; disable the native Delta scan \
-             (spark.comet.scan.delta.enabled=false) to let Spark read this table",
+             shifted values; disable the native scan for this read \
+             (spark.comet.scan.enabled=false, or spark.comet.scan.delta.enabled=false for a \
+             Delta table) to let Spark read it",
             self.field.name(),
         ))
     }

@@ -482,6 +482,12 @@ impl PhysicalPlanner {
                 .with_table_partition_cols(partition_fields)
                 .build();
             let output_schema = Arc::new(table_schema.table_schema().project(&projection_vector)?);
+            // A rebase-enabled scan marks its schema; the empty scan must expose the same one.
+            let output_schema = if rebase_from_file_metadata {
+                crate::parquet::parquet_exec::with_rebase_marker(&output_schema)
+            } else {
+                output_schema
+            };
             let empty_exec = Arc::new(EmptyExec::new(output_schema));
             return Ok(Arc::new(SparkPlan::new(plan_id, empty_exec, vec![])));
         }
