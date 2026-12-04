@@ -690,8 +690,7 @@ abstract class ParquetReadSuite extends CometTestBase {
         withSQLConf(
           CometConf.COMET_PARQUET_ROW_FILTER_PUSHDOWN_ENABLED.key -> rowFilterPushdown.toString) {
           val df = spark.read.parquet(path.toString)
-          def checkOverflow(predicate: String, column: String): Unit = {
-            val filtered = df.where(predicate).select(column)
+          def checkOverflow(filtered: DataFrame): Unit = {
             assert(collect(filtered.queryExecution.executedPlan) { case _: CometNativeScanExec =>
               true
             }.nonEmpty)
@@ -701,21 +700,25 @@ abstract class ParquetReadSuite extends CometTestBase {
             assert(error.getCause.getMessage == "long overflow")
           }
 
+          // na.drop uses AtLeastNNonNulls, which Spark evaluates after decoding. Turning
+          // overflow into null would silently drop an event with a non-null timestamp.
+          checkOverflow(df.na.drop(Seq("ts")).select("ts"))
+
           // A null-safe column comparison has no V1 filter. Comet's row filter could
           // otherwise discard the second row before converting the selected timestamp.
-          checkOverflow("id <=> match_id", "ts")
-          checkOverflow("id <=> match_id", "s.ts")
+          checkOverflow(df.where("id <=> match_id").select("ts"))
+          checkOverflow(df.where("id <=> match_id").select("s.ts"))
           checkSparkAnswerAndOperator(
             df.where("s.k < 0").select("s.ts"),
             Seq(classOf[CometNativeScanExec]))
 
           if (isSpark40Plus) {
             withSQLConf(SQLConf.NESTED_PREDICATE_PUSHDOWN_FILE_SOURCE_LIST.key -> "") {
-              checkOverflow("s.k >= 0", "s.ts")
-              checkOverflow("s.k < 0", "s.ts")
+              checkOverflow(df.where("s.k >= 0").select("s.ts"))
+              checkOverflow(df.where("s.k < 0").select("s.ts"))
             }
             withSQLConf(SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "false") {
-              checkOverflow("id <=> (SELECT min(id) FROM range(2))", "s.ts")
+              checkOverflow(df.where("id <=> (SELECT min(id) FROM range(2))").select("s.ts"))
             }
           }
         }
@@ -825,6 +828,7 @@ abstract class ParquetReadSuite extends CometTestBase {
           .createGlobalTempView("millis_case")
         withSQLConf(caseSensitive -> "false") {
           // Spark reads missing TS as null. Comet matches ts, whose selected row overflows.
+          // #7849 tracks the different reader settings, visible on the non-overflowing row.
           val shared = spark.table("global_temp.millis_case")
           val filtered = shared.where("NOT (id <=> match_id)").select("TS")
           checkSparkAnswerAndOperator(filtered, Seq(classOf[CometNativeScanExec]))

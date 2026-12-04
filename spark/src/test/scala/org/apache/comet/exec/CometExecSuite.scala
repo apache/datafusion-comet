@@ -418,7 +418,7 @@ class CometExecSuite extends CometTestBase {
     }
   }
 
-  test("non-AQE DPP: BHJ reuses broadcast exchange") {
+  test("DPP: BHJ reuses broadcast exchange") {
     withTempDir { dir =>
       val path = s"${dir.getAbsolutePath}/data"
       withSQLConf(CometConf.COMET_EXEC_ENABLED.key -> "false") {
@@ -490,10 +490,11 @@ class CometExecSuite extends CometTestBase {
               "canonical form for reuse")
         }
 
-        // Avoid an inferred IS NOT NULL on the join key. The residual filter and projected
-        // timestamp then give the separately planned DPP build a CometParquetResult wrapper.
-        Seq(true, false).foreach { native =>
+        // Avoid an inferred IS NOT NULL on the join key. Without AQE the separately prepared
+        // build then has a CometParquetResult wrapper. AQE plans the exchange before wrapping.
+        def checkReuse(adaptive: Boolean, native: Boolean): Unit = {
           withSQLConf(
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
             SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
             CometConf.COMET_EXEC_FILTER_ENABLED.key -> native.toString,
             CometConf.COMET_EXEC_PROJECT_ENABLED.key -> native.toString) {
@@ -502,12 +503,19 @@ class CometExecSuite extends CometTestBase {
               |FROM fact_reuse f JOIN dim_reuse d ON f.store_id = d.store_id
               |WHERE d.store_id <=> d.match_id
               |""".stripMargin)
+            assert(plan.isInstanceOf[AdaptiveSparkPlanExec] == adaptive, plan.treeString)
+            if (adaptive && native) {
+              assertAqeDppShape(plan, expectedCometSubqueryBroadcasts = Some(1))
+            }
             val exchanges = collectWithSubqueries(plan) { case e: ReusedExchangeExec => e.child }
             val expected: Class[_] =
               if (native) classOf[CometBroadcastExchangeExec] else classOf[BroadcastExchangeExec]
             assert(exchanges.exists(expected.isInstance), plan.treeString)
           }
         }
+        checkReuse(adaptive = false, native = true)
+        checkReuse(adaptive = false, native = false)
+        checkReuse(adaptive = true, native = true)
       }
     }
   }
