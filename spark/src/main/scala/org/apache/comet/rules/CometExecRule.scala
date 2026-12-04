@@ -1346,6 +1346,10 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
 
     op match {
       case f: FilterExec => affected(f.child, canDrain = true)
+      // When a sibling needs input, JNI refills every empty JVM scan. Keep a limit
+      // above such a scan in Spark so that refill cannot read past the limit.
+      case l: LocalLimitExec => affected(l.child, canDrain = true)
+      case l: GlobalLimitExec => affected(l.child, canDrain = true)
       // DataFusion builds a null-aware anti join on Spark's streamed side.
       case j: BroadcastHashJoinExec =>
         affected(probe(j.buildSide, j.left, j.right), canDrain = !j.isNullAwareAntiJoin)

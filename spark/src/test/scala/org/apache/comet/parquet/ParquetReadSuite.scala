@@ -564,6 +564,15 @@ abstract class ParquetReadSuite extends CometTestBase {
           val bridged = df.coalesce(1).where("monotonically_increasing_id() = 0")
           val (_, bridgedPlan) = checkSparkAnswer(bridged.limit(1))
           assert(collect(bridgedPlan) { case p: CometNativeScanExec => p }.nonEmpty, bridgedPlan)
+          // Both sides have one partition, so the join needs no exchange. Refilling the
+          // probe must not pull another batch from the already limited JVM build input.
+          val limitedBuild = df
+            .coalesce(1)
+            .limit(2)
+            .selectExpr("s", "monotonically_increasing_id() AS k")
+            .hint("shuffle_hash")
+          val streamed = spark.range(0, 8, 1, 2).coalesce(1)
+          checkSparkAnswer(limitedBuild.join(streamed, col("k") === col("id")))
           // Only the first probe row matches. The generated key keeps the scan unfiltered,
           // and Spark cannot push LIMIT through either conditional inner join.
           val probe = df.selectExpr("s", "monotonically_increasing_id() AS k")
