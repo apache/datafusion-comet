@@ -229,7 +229,7 @@ object CometCount extends CometAggregateExpressionSerde[Count] {
 
 object CometAverage extends CometAggregateExpressionSerde[Average] {
 
-  private[comet] val BatchSubtotals = TreeNodeTag[Boolean]("comet.avg.batchSubtotals")
+  private[comet] val RangeCount = TreeNodeTag[Int]("comet.avg.rangeCount")
 
   // Non-decimal AVG emits Spark's (sum: double, count: long) buffer, including (0.0, 0) for
   // empty partials. Decimal AVG nulls count differently on overflow and remains unsafe to mix.
@@ -277,7 +277,7 @@ object CometAverage extends CometAggregateExpressionSerde[Average] {
       builder.setDatatype(dataType.get)
       builder.setEvalMode(evalModeToProto(CometEvalModeUtil.fromSparkEvalMode(avg.evalMode)))
       builder.setSumDatatype(sumDataType.get)
-      builder.setBatchSubtotals(aggExpr.getTagValue(BatchSubtotals).contains(true))
+      builder.setRangeCount(aggExpr.getTagValue(RangeCount).getOrElse(0))
 
       Some(
         ExprOuterClass.AggExpr

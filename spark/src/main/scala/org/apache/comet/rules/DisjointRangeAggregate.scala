@@ -27,7 +27,6 @@ import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 import org.apache.spark.sql.types._
 
-import org.apache.comet.CometConf
 import org.apache.comet.serde.CometAverage
 
 /**
@@ -137,19 +136,12 @@ private[rules] object DisjointRangeAggregate {
       return None
     }
 
-    val shared = byGuard(ranges.head._1).map(_.copy(filter = None))
-    val averages = shared.filter(_.aggregateFunction.isInstanceOf[Average])
-    // All supported inputs have magnitude <= 2^31. A subtotal of at most 2^22
-    // values is exact in Double, regardless of the order within the batch.
-    if (averages.nonEmpty && CometConf.COMET_BATCH_SIZE.get(agg.conf) > (1 << 22)) {
-      return None
-    }
-    averages.foreach(_.setTagValue(CometAverage.BatchSubtotals, true))
+    val shared = byGuard(ranges.head._1)
     def function(a: AggregateExpression): Expression = a.aggregateFunction.canonicalized
     val states = shared.map(_.aggregateFunction.inputAggBufferAttributes)
     val byFunction = shared.map(function).zip(states).toMap
     val outputStates = expressions.flatMap(_.aggregateFunction.inputAggBufferAttributes)
-    // Bound the expanded states to 1 MiB of numeric values per partition.
+    // Bound a full expansion of the range states to 1 MiB of numeric values.
     if (byFunction.size != shared.size ||
       !byGuard.values.forall(group =>
         group.size == shared.size &&
@@ -206,10 +198,19 @@ private[rules] object DisjointRangeAggregate {
     for {
       rows <- filtered
       classified <- replace(project.originalPlan, ProjectExec(columns :+ bucket, rows))
+      // Only the new grouped partial needs one running AVG per range until partition end.
+      // Leave the scalar expressions untouched if conversion fails or AQE revisits the plan.
+      updates = shared.map { original =>
+        val update = original.copy(filter = None)
+        if (update.aggregateFunction.isInstanceOf[Average]) {
+          update.setTagValue(CometAverage.RangeCount, bands.size)
+        }
+        update
+      }
       grouped <- convert(
         agg.copy(
           groupingExpressions = Seq(group),
-          aggregateExpressions = shared,
+          aggregateExpressions = updates,
           aggregateAttributes = shared.flatMap(_.aggregateFunction.aggBufferAttributes),
           resultExpressions = Seq(group) ++ states.flatten,
           child = classified))

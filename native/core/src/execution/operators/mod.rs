@@ -49,6 +49,8 @@ mod parquet_writer;
 pub use parquet_writer::{ParquetCompression, ParquetWriterExec};
 mod csv_scan;
 pub mod projection;
+mod range_aggregate;
+pub(crate) use range_aggregate::RangeAggregateExec;
 mod scan;
 mod shuffle_scan;
 mod sorted_input;
