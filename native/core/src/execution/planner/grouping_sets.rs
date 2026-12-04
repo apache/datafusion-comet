@@ -43,6 +43,11 @@ use crate::execution::spark_plan::SparkPlan;
 
 type Expr = Arc<dyn PhysicalExpr>;
 
+// DataFusion checks the partial hash table reservation after all masks for one
+// batch. Bound the number of batches' worth of new groups it can insert between
+// checks. Expand checks after each copy and remains preferable for large sets.
+const MAX_MASKS: usize = 8;
+
 /// Replace the copies with a single detail projection. The partial aggregate
 /// updates all masks from the same argument arrays. Return the grouping ID column
 /// to restore before passing the partial states to Spark's shuffle.
@@ -105,7 +110,7 @@ fn match_masks(
     let ((id, _), keys) = groups.split_last()?;
     let id = id.downcast_ref::<Column>()?.index();
     if aggregates.is_empty()
-        || branches.len() < 2
+        || !(2..=MAX_MASKS).contains(&branches.len())
         || !(1..=63).contains(&keys.len())
         || detail.get(id)?.downcast_ref::<Literal>()?.value() != &ScalarValue::Int64(Some(0))
         || detail
@@ -231,25 +236,20 @@ mod tests {
         Arc::new(Literal::new(ScalarValue::Int32(None)))
     }
 
-    fn eligible(copies: Vec<Vec<Expr>>, argument: usize) -> bool {
+    fn eligible(projections: Vec<Vec<Expr>>, num_keys: usize, argument: usize) -> bool {
         let schema = Arc::new(Schema::new(
-            (0..3)
+            (0..=num_keys)
                 .map(|i| Field::new(format!("col_{i}"), DataType::Int32, true))
                 .collect::<Vec<_>>(),
         ));
-        let mut projections = vec![vec![col(0), col(1), col(2), id(0)]];
-        projections.extend(copies);
         let output = ExpandExec::build_schema(&projections, &schema).unwrap();
         let input = ExpandExec::new(
             projections,
             Arc::new(EmptyExec::new(schema)),
             Arc::clone(&output),
         );
-        let keys = vec![
-            (col(0), "a".into()),
-            (col(1), "b".into()),
-            (col(3), "id".into()),
-        ];
+        let mut keys: Vec<_> = (0..num_keys).map(|i| (col(i), format!("k{i}"))).collect();
+        keys.push((col(num_keys + 1), "id".into()));
         let count = AggregateExprBuilder::new(count_udaf(), vec![col(argument)])
             .schema(output)
             .alias("count")
@@ -259,7 +259,34 @@ mod tests {
     }
 
     #[test]
+    fn bound_groups_created_before_a_memory_check() {
+        let mut projections: Vec<_> = (0..=8)
+            .map(|bits| {
+                let mut row: Vec<_> = (0..4)
+                    .map(|i| {
+                        if bits & (1 << (3 - i)) == 0 {
+                            col(i)
+                        } else {
+                            null()
+                        }
+                    })
+                    .collect();
+                row.extend([col(4), id(bits)]);
+                row
+            })
+            .collect();
+        assert!(!eligible(projections.clone(), 4, 4));
+        projections.pop();
+        assert!(eligible(projections, 4, 4));
+    }
+
+    #[test]
     fn require_exact_masks_and_unchanged_arguments() {
+        let eligible = |copies: Vec<Vec<Expr>>, argument| {
+            let mut projections = vec![vec![col(0), col(1), col(2), id(0)]];
+            projections.extend(copies);
+            eligible(projections, 2, argument)
+        };
         let subtotal = vec![col(0), null(), col(2), id(1)];
         assert!(eligible(vec![subtotal.clone()], 2));
         // A grand total can synthesize a row on empty input. Duplicate masks
