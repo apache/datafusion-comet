@@ -42,7 +42,7 @@ import org.apache.spark.SparkException
 import org.apache.spark.sql.{CometTestBase, DataFrame, Row}
 import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, OptimizeIn}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
-import org.apache.spark.sql.comet.{CometBroadcastHashJoinExec, CometBroadcastNestedLoopJoinExec, CometExpandExec, CometFilterExec, CometNativeScanExec, CometScanExec}
+import org.apache.spark.sql.comet.{CometBroadcastHashJoinExec, CometBroadcastNestedLoopJoinExec, CometCollectLimitExec, CometExpandExec, CometFilterExec, CometNativeScanExec, CometScanExec}
 import org.apache.spark.sql.comet.util.Utils
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.SchemaColumnConvertNotSupportedException
@@ -544,6 +544,11 @@ abstract class ParquetReadSuite extends CometTestBase {
             checkSparkAnswerAndOperator(df.limit(1), Seq(classOf[CometNativeScanExec]))
           val scan = collect(plan) { case p: CometNativeScanExec => p }.head
           assert(scan.metrics("files_ranges_matched_statistics").value == 1L)
+          // Draining the limited RDD polls the JVM-fed limit again for EOF. It must
+          // stop after the two valid rows without requesting the next Spark batch.
+          val limited = df.limit(2).queryExecution
+          assert(limited.executedPlan.isInstanceOf[CometCollectLimitExec], limited.executedPlan)
+          assert(limited.toRdd.count() == 2L)
           checkSparkAnswerAndOperator(
             filtered.limit(1),
             Seq(classOf[CometNativeScanExec], classOf[CometFilterExec]))

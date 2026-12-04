@@ -1625,9 +1625,6 @@ fn execute_plan(
             exec_context.stream = Some(stream);
         }
         exec_context.root_op = Some(root_op);
-    } else {
-        // Pull input batches
-        pull_input_batches(exec_context)?;
     }
 
     // Wait no later than when metrics are due, so a plan that runs long before its first batch,
@@ -1659,7 +1656,9 @@ fn execute_plan(
         }
     }
 
-    // ScanExec path: JVM-fed scans return `Pending` until `pull_input_batches` refills
+    // Poll before fetching JVM input, even on subsequent calls. A satisfied limit can
+    // return EOF without reading the next batch, which may contain a timestamp overflow.
+    // JVM-fed scans return `Pending` until `pull_input_batches` refills
     // them and wakes the stream. A poll that is still pending, with nothing having woken
     // the stream by the end of the pull, waits on native I/O, and `next_batch` parks
     // until it completes.
