@@ -181,7 +181,7 @@ object CometDriverPlugin extends Logging {
   // it initializes the plugins, from the same conf that executors then fetch. An application's own
   // choice, even Spark's, is kept: it may depend on that manager, as Celeborn does.
   // Nor is it set where Comet disables itself whatever the manager, since Comet would not run and
-  // Spark would copy every row of its exchanges for want of a SortShuffleManager.
+  // its manager would add nothing to Spark's.
   private[apache] def maybeSetShuffleManager(conf: SparkConf): Unit = {
     if (CometSparkSessionExtensions.isSpark40Plus &&
       getBooleanConf(conf, CometConf.COMET_ENABLED) &&
