@@ -19,6 +19,7 @@ use crate::execution::operators::ExecutionError;
 use crate::parquet::eager_page_index_reader_factory::{EagerPageIndexReaderFactory, ScanIoSource};
 use crate::parquet::encryption_support::{CometEncryptionConfig, ENCRYPTION_FACTORY_ID};
 use crate::parquet::file_error_context::ParquetErrorContext;
+use crate::parquet::metadata_cache::store_metadata_cache;
 use crate::parquet::name_fold::fold_schema_names;
 use crate::parquet::parquet_support::{
     object_store_authority, ObjectStoreBackend, SparkParquetOptions,
@@ -239,7 +240,8 @@ pub(crate) fn init_datasource_exec(
     // scan_efficiency_ratio, which continue to derive from bytes_scanned.
     let runtime_env = session_ctx.runtime_env();
     let store = runtime_env.object_store(&object_store_url)?;
-    let metadata_cache = runtime_env.cache_manager.get_file_metadata_cache();
+    // One runtime serves every scan of a native plan, so the cache is keyed by store too.
+    let metadata_cache = store_metadata_cache(&runtime_env, &object_store_url);
     //
     // A rebase-enabled scan also has the factory stamp each file's INT96 leaf ordinals into
     // its footer metadata (see `datetime_rebase.rs`), which is how the expression adapter
@@ -1423,10 +1425,10 @@ mod tests {
 
         // The per-task RuntimeEnv metadata cache holds this file's metadata with the page index
         // (column + offset index) loaded, even though this scan pushed no pruning predicate.
-        let cache = session_ctx
-            .runtime_env()
-            .cache_manager
-            .get_file_metadata_cache();
+        let cache = store_metadata_cache(
+            &session_ctx.runtime_env(),
+            &ObjectStoreUrl::local_filesystem(),
+        );
         let entry = cache
             .get(&location)
             .expect("file metadata should be cached");
@@ -2226,5 +2228,142 @@ mod tests {
                 0
             );
         }
+    }
+
+    /// Two object stores registered in one `RuntimeEnv` each hold a different file at the same
+    /// path with the same byte length. `FileMetadataCache` is keyed by the path alone and an
+    /// entry is valid when size and `last_modified` match, and every scan file carries the epoch
+    /// as `last_modified`, so the second store's scan must not be answered from the first
+    /// store's footer.
+    #[tokio::test]
+    async fn same_path_and_size_in_two_stores_do_not_share_cached_metadata() {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        // Two row groups of 500 fixed-width values, no dictionary and no compression, so the two
+        // files differ only in the values and in the statistics the footer records for them.
+        let write = |first: i32| -> Vec<u8> {
+            let props = WriterProperties::builder()
+                .set_dictionary_enabled(false)
+                .set_statistics_enabled(EnabledStatistics::Page)
+                .set_max_row_group_row_count(Some(500))
+                .build();
+            let mut bytes = Vec::new();
+            let mut writer =
+                ArrowWriter::try_new(&mut bytes, Arc::clone(&schema), Some(props)).unwrap();
+            for start in [first, first + 1_000] {
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(Int32Array::from(
+                        (start..start + 500).collect::<Vec<i32>>(),
+                    ))],
+                )
+                .unwrap();
+                writer.write(&batch).unwrap();
+            }
+            writer.close().unwrap();
+            bytes
+        };
+        // Store A holds 0..500 and 1000..1500, store B holds 5000..5500 and 6000..6500.
+        let bytes_a = write(0);
+        let bytes_b = write(5_000);
+        assert_eq!(
+            bytes_a.len(),
+            bytes_b.len(),
+            "the files must be the same size"
+        );
+        assert_ne!(bytes_a, bytes_b);
+        let size = bytes_a.len() as u64;
+
+        let location = "data/part-0.parquet";
+        let url_a = ObjectStoreUrl::parse("s3://bucket-a").unwrap();
+        let url_b = ObjectStoreUrl::parse("s3://bucket-b").unwrap();
+        // The file the planner's `get_partitioned_files` builds: the epoch as `last_modified`.
+        let scan_file =
+            || PartitionedFile::new_with_range(location.to_string(), size, 0, size as i64);
+        let filter = || -> Arc<dyn PhysicalExpr> {
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("a", 0)),
+                Operator::GtEq,
+                Arc::new(Literal::new(ScalarValue::Int32(Some(5_000)))),
+            ))
+        };
+        let new_session = || async {
+            let session_ctx = Arc::new(SessionContext::new());
+            for (url, bytes) in [(&url_a, &bytes_a), (&url_b, &bytes_b)] {
+                let store = Arc::new(InMemory::new());
+                store
+                    .put(
+                        &object_store::path::Path::from(location),
+                        Bytes::from(bytes.clone()).into(),
+                    )
+                    .await
+                    .unwrap();
+                session_ctx
+                    .runtime_env()
+                    .register_object_store(url.as_ref(), store);
+            }
+            session_ctx
+        };
+        // Rows of `a >= 5000` read from `url`, and the scan that read them.
+        let scan_rows = |session_ctx: Arc<SessionContext>, url: ObjectStoreUrl| {
+            let schema = Arc::clone(&schema);
+            let file = scan_file();
+            let filter = filter();
+            async move {
+                let scan = init_datasource_exec(
+                    Arc::clone(&schema),
+                    Some(schema),
+                    None,
+                    url,
+                    ObjectStoreBackend::Remote,
+                    vec![vec![file]],
+                    None,
+                    Some(vec![filter]),
+                    None,
+                    "UTC",
+                    true,
+                    false,
+                    false,
+                    false,
+                    &session_ctx,
+                    false,
+                    false,
+                    false,
+                    false,
+                    "",
+                    "",
+                )
+                .unwrap();
+                let mut rows = 0;
+                let mut stream = scan.execute(0, session_ctx.task_ctx()).unwrap();
+                while let Some(batch) = stream.next().await {
+                    rows += batch.unwrap().num_rows();
+                }
+                (rows, scan)
+            }
+        };
+
+        // Store B on its own: every one of its 1000 rows passes the filter.
+        let alone = new_session().await;
+        let (rows_b_alone, _) = scan_rows(alone, url_b.clone()).await;
+
+        // Store A first, then store B, in one runtime.
+        let shared = new_session().await;
+        let (rows_a, _) = scan_rows(Arc::clone(&shared), url_a.clone()).await;
+        let (rows_b, scan_b) = scan_rows(Arc::clone(&shared), url_b.clone()).await;
+        let hits_b = scan_metric(&scan_b, "scan_io_metadata_cache_hits");
+        let footer_reads_b = scan_metric(&scan_b, "scan_io_footer_reads");
+        eprintln!(
+            "file size {size}; store B alone: {rows_b_alone} rows; after store A ({rows_a} rows): \
+             {rows_b} rows, metadata cache hits {hits_b}, footer reads {footer_reads_b}"
+        );
+
+        assert_eq!(rows_b_alone, 1_000);
+        assert_eq!(rows_a, 0);
+        assert_eq!(
+            (rows_b, hits_b, footer_reads_b),
+            (1_000, 0, 1),
+            "store B's scan (rows, metadata cache hits, footer reads) was answered from store A's \
+             footer"
+        );
     }
 }
