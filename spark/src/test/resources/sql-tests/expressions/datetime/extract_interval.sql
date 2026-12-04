@@ -174,6 +174,21 @@ SELECT d, n, d + CAST(n AS INTERVAL DAY), d - CAST(n AS INTERVAL DAY) FROM test_
 query expect_dispatch(extractansiintervaldays)
 SELECT d, d + INTERVAL '30' DAY, d - INTERVAL '30' DAY FROM test_date_day_interval
 
+statement
+CREATE TABLE test_date_diff_interval(d date, d1 date, d2 date) USING parquet
+
+statement
+INSERT INTO test_date_diff_interval VALUES
+  (date'2024-01-31', date'2024-03-01', date'2024-01-01'),
+  (date'2024-03-01', date'2023-12-25', date'2024-01-05'),
+  (date'2024-02-29', date'2024-02-29', date'2024-02-29'),
+  (NULL, date'2024-01-10', date'2024-01-01'),
+  (date'2024-01-01', NULL, date'2024-01-01'),
+  (date'2024-01-01', date'2024-01-01', NULL)
+
+query expect_dispatch(extractansiintervaldays,subtractdates)
+SELECT d, d1, d2, d + (d1 - d2), d - (d1 - d2) FROM test_date_diff_interval
+
 -- a NULL date skips the DAY interval, so its out-of-range cast is never evaluated
 statement
 SET spark.sql.ansi.enabled=true
