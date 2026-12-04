@@ -434,7 +434,11 @@ class CometExecSuite extends CometTestBase {
           .parquet(s"$path/fact")
         spark
           .range(10)
-          .selectExpr("cast(id as int) as store_id", "cast(id as string) as country")
+          .selectExpr(
+            "cast(id as int) as store_id",
+            "cast(id as string) as country",
+            "cast(id % 5 as int) as match_id",
+            "cast(id as timestamp) as ts")
           .write
           .parquet(s"$path/dim")
       }
@@ -484,6 +488,20 @@ class CometExecSuite extends CometTestBase {
             reusedChild.canonicalized == broadcasts.head.canonicalized,
             "ReusedExchangeExec child and CometBroadcastExchangeExec should have same " +
               "canonical form for reuse")
+        }
+
+        // Avoid an inferred IS NOT NULL on the join key. The residual filter and projected
+        // timestamp then give the separately planned DPP build a CometParquetResult wrapper.
+        withSQLConf(SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+          val (_, plan) = checkSparkAnswer("""
+            |SELECT /*+ BROADCAST(d) */ f.date_id, d.ts
+            |FROM fact_reuse f JOIN dim_reuse d ON f.store_id = d.store_id
+            |WHERE d.store_id <=> d.match_id
+            |""".stripMargin)
+          val reusedBroadcasts = collectWithSubqueries(plan) {
+            case e: ReusedExchangeExec if e.child.isInstanceOf[CometBroadcastExchangeExec] => e
+          }
+          assert(reusedBroadcasts.nonEmpty, plan.treeString)
         }
       }
     }
