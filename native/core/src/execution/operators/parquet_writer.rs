@@ -937,11 +937,17 @@ mod tests {
     #[tokio::test]
     async fn test_parquet_writer_bounds_row_groups_by_max_row_group_bytes() -> Result<()> {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, true)]));
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(Int32Array::from_iter_values(0..100_000))],
-        )?;
-        let memory_source = MemorySourceConfig::try_new(&[vec![batch]], Arc::clone(&schema), None)?;
+        let batches = (0..10)
+            .map(|i| {
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(Int32Array::from_iter_values(
+                        i * 1_000..(i + 1) * 1_000,
+                    ))],
+                )
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let memory_source = MemorySourceConfig::try_new(&[batches], Arc::clone(&schema), None)?;
         let input = Arc::new(DataSourceExec::new(Arc::new(memory_source)));
         let temp_dir = tempfile::tempdir()?;
         let output_path = format!("file://{}/part-00000.parquet", temp_dir.path().display());
@@ -961,8 +967,9 @@ mod tests {
 
         let reader =
             SerializedFileReader::new(File::open(temp_dir.path().join("part-00000.parquet"))?)?;
-        assert_eq!(reader.metadata().file_metadata().num_rows(), 100_000);
-        assert!(reader.metadata().num_row_groups() > 1);
+        assert_eq!(reader.metadata().file_metadata().num_rows(), 10_000);
+        // Fewer row groups than batches: each row group collects batches up to the limit.
+        assert!((2..10).contains(&reader.metadata().num_row_groups()));
         Ok(())
     }
 
