@@ -189,7 +189,7 @@ from both operator counts:
   a single operator renders under, depending on whether its child already
   produces columnar data, and both are excluded.
 - Wrappers that do no work of their own: `AdaptiveSparkPlan`, `InputAdapter`,
-  `WholeStageCodegen`, query stages, and `AQEShuffleRead`.
+  `WholeStageCodegen`, query stages, `AQEShuffleRead`, and `CometParquetResult`.
 - The reuse marker `ReusedSubquery`. The subquery it points at is counted where
   that subquery is shown, so the marker itself does not add to the totals.
 - The reuse marker `ReusedExchange`. Walking the plan replaces the marker with

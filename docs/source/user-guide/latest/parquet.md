@@ -313,7 +313,8 @@ for production, so do not turn it off to avoid an entry on this page.
   `toLocalIterator()`, cached reads, Arrow-based `toPandas()` and Spark Connect `collect()`.
   Comet skips the check for read schemas with Parquet field IDs, queries with a `LIMIT`, and
   predicates Spark can push into Parquet, such as `WHERE s.k >= 0` with nested filter pushdown
-  enabled. It also skips the check when the relation's Spark session and the Comet scan disagree
+  enabled. The scan must qualify both when Comet plans the query and when it builds the reader.
+  Comet also skips the check when the relation's Spark session and the Comet scan disagree
   on `spark.sql.caseSensitive`, or when the reader ignores corrupt files
   (`spark.sql.files.ignoreCorruptFiles=true` or the `ignoreCorruptFiles` read option).
   Enabling this setting before planning normally makes the scan fall back to Spark
