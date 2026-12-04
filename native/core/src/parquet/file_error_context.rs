@@ -34,7 +34,7 @@ use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_expr::{
     projection::ProjectionExprs, EquivalenceProperties, LexOrdering, PhysicalExpr, PhysicalSortExpr,
 };
-use datafusion::physical_plan::{execution_plan::EmissionType, ExecutionPlan};
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::{
     filter_pushdown::FilterPushdownPropagation,
     metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder},
@@ -88,11 +88,11 @@ pub(crate) fn streams_checked_nested_timestamps(plan: &dyn ExecutionPlan) -> boo
             .downcast_to_file_source::<ParquetErrorContext>()
             .is_some_and(|(config, _)| SparkReaderBatchSize::for_scan(config).is_some());
     }
-    plan.properties().emission_type != EmissionType::Final
-        && plan
-            .children()
-            .iter()
-            .any(|child| streams_checked_nested_timestamps(child.as_ref()))
+    // Some streaming operators (including Expand) advertise Final, which a projection
+    // can inherit. Only a typed overflow from an aligned reader is ever deferred.
+    plan.children()
+        .iter()
+        .any(|child| streams_checked_nested_timestamps(child.as_ref()))
 }
 
 /// Delegate scan planning and pushdown to ParquetSource, wrapping only its per-file work.

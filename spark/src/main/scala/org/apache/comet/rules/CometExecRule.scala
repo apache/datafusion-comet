@@ -29,6 +29,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Expression, SortOrder}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateMode, Final, Partial, PartialMerge}
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
+import org.apache.spark.sql.catalyst.plans.{FullOuter, LeftOuter, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
@@ -1320,6 +1321,56 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
       converted
     }
 
+  // Filters and streaming joins can return buffered matches before a later native reader
+  // error. Crossing a JVM iterator translates the error and loses the reader's batch marker.
+  // A shuffle, sort or hash aggregate consumes its input before Spark can return a row.
+  private def needsSparkReadOrder(op: SparkPlan): Boolean = {
+    def probe(side: BuildSide, left: SparkPlan, right: SparkPlan): SparkPlan =
+      if (side == BuildRight) left else right
+
+    def affected(plan: SparkPlan, canDrain: Boolean): Boolean = plan match {
+      case scan: CometNativeScanExec => !canDrain && scan.checksNestedTimestampOverflow
+      case _: Exchange | _: QueryStageExec | _: SortExec | _: CometSortExec |
+          _: CometLocalTopKExec | _: HashAggregateExec | _: ObjectHashAggregateExec |
+          _: CometHashAggregateExec =>
+        false
+      case CometScanWrapper(_, child) => affected(child, canDrain = false)
+      case CometSinkPlaceHolder(_, _, child) => affected(child, canDrain = false)
+      case j: CometBroadcastHashJoinExec =>
+        affected(probe(j.buildSide, j.left, j.right), canDrain)
+      case j: CometHashJoinExec => affected(probe(j.buildSide, j.left, j.right), canDrain)
+      case j: CometBroadcastNestedLoopJoinExec =>
+        affected(probe(j.buildSide, j.left, j.right), canDrain)
+      case _ => plan.children.exists(affected(_, canDrain && plan.isInstanceOf[CometNativeExec]))
+    }
+
+    op match {
+      case f: FilterExec => affected(f.child, canDrain = true)
+      // DataFusion builds a null-aware anti join on Spark's streamed side.
+      case j: BroadcastHashJoinExec =>
+        affected(probe(j.buildSide, j.left, j.right), canDrain = !j.isNullAwareAntiJoin)
+      case j: BroadcastNestedLoopJoinExec =>
+        affected(probe(j.buildSide, j.left, j.right), canDrain = true)
+      case j: ShuffledHashJoinExec =>
+        // Simulating EOF would produce unmatched build rows before a probe error.
+        val preservesBuild = (j.joinType, j.buildSide) match {
+          case (FullOuter, _) | (LeftOuter, BuildLeft) | (RightOuter, BuildRight) => true
+          case _ => false
+        }
+        affected(probe(j.buildSide, j.left, j.right), canDrain = !preservesBuild)
+      // Cartesian products materialize opposite sides. Sorted bucket inputs can also
+      // reach a join, window or grouped sort aggregate without a blocking sort or exchange.
+      case top: TakeOrderedAndProjectExec
+          if SortOrder.orderingSatisfies(top.child.outputOrdering, top.sortOrder) =>
+        affected(top.child, canDrain = false)
+      case _: CartesianProductExec | _: SortMergeJoinExec | _: WindowExec =>
+        op.children.exists(affected(_, canDrain = false))
+      case a: SortAggregateExec if a.groupingExpressions.nonEmpty =>
+        affected(a.child, canDrain = false)
+      case _ => false
+    }
+  }
+
   private def tryConvertToComet(
       op: SparkPlan,
       handler: CometOperatorSerde[_]): Option[SparkPlan] = {
@@ -1349,6 +1400,13 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
             "Cannot perform native operation because input is not in Arrow format")
           return None
         }
+      }
+
+      if (allExecs.get(op.getClass).contains(handler) && needsSparkReadOrder(op)) {
+        withFallbackReason(
+          op,
+          "This operator can read a later Parquet timestamp overflow before returning earlier rows")
+        return None
       }
 
       val builder = OperatorOuterClass.Operator.newBuilder().setPlanId(op.id)

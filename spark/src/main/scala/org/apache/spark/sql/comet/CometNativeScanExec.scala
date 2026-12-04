@@ -133,7 +133,7 @@ case class CometNativeScanExec(
 
   override lazy val outputOrdering: Seq[SortOrder] = originalPlan.outputOrdering
 
-  private[comet] def checksNestedTimestampOverflow: Boolean = {
+  def checksNestedTimestampOverflow: Boolean = {
     import org.apache.comet.DataTypeSupport.isComplexType
 
     dataFilters.isEmpty && requiredSchema.exists { field =>

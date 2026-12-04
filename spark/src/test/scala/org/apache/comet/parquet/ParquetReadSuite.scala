@@ -42,7 +42,7 @@ import org.apache.spark.SparkException
 import org.apache.spark.sql.{CometTestBase, DataFrame, Row}
 import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, OptimizeIn}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
-import org.apache.spark.sql.comet.{CometBroadcastHashJoinExec, CometBroadcastNestedLoopJoinExec, CometFilterExec, CometNativeScanExec, CometScanExec}
+import org.apache.spark.sql.comet.{CometBroadcastHashJoinExec, CometBroadcastNestedLoopJoinExec, CometExpandExec, CometFilterExec, CometNativeScanExec, CometScanExec}
 import org.apache.spark.sql.comet.util.Utils
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.SchemaColumnConvertNotSupportedException
@@ -547,6 +547,14 @@ abstract class ParquetReadSuite extends CometTestBase {
           checkSparkAnswerAndOperator(
             filtered.limit(1),
             Seq(classOf[CometNativeScanExec], classOf[CometFilterExec]))
+          // Expand streams rows even though its DataFusion emission type is Final.
+          val expanded = df
+            .selectExpr("s", "1 AS a", "2 AS b")
+            .unpivot(Array(col("s")), Array(col("a"), col("b")), "k", "v")
+            .where("monotonically_increasing_id() = 0")
+          checkSparkAnswerAndOperator(
+            expanded.limit(1),
+            Seq(classOf[CometNativeScanExec], classOf[CometExpandExec], classOf[CometFilterExec]))
           // Coalesce crosses a JVM iterator but still streams the native scan.
           val bridged = df.coalesce(1).where("monotonically_increasing_id() = 0")
           val (_, bridgedPlan) = checkSparkAnswer(bridged.limit(1))
@@ -563,7 +571,7 @@ abstract class ParquetReadSuite extends CometTestBase {
           checkSparkAnswerAndOperator(
             nestedLoopJoin.limit(1),
             Seq(classOf[CometNativeScanExec], classOf[CometBroadcastNestedLoopJoinExec]))
-          Seq(df, filtered, bridged, hashJoin, nestedLoopJoin).foreach { query =>
+          Seq(df, filtered, expanded, bridged, hashJoin, nestedLoopJoin).foreach { query =>
             assert(query.queryExecution.toRdd.take(1).head.getStruct(0, 1).getLong(0) == 7000L)
             val (sparkErr, cometErr) = checkSparkAnswerMaybeThrows(query)
             assert(sparkErr.exists(e => causeChain(e).last.isInstanceOf[ArithmeticException]))
