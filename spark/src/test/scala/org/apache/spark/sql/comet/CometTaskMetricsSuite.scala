@@ -371,13 +371,15 @@ class CometTaskMetricsSuite extends CometTestBase with AdaptiveSparkPlanHelper {
             val (_, plan) = checkSparkAnswerAndOperator(sorted)
             val sorts = collect(plan) { case sort: CometSortExec => sort }
             assert(sorts.nonEmpty, s"Expected a native sort:\n$plan")
-            val combined = sorts.map(_.metrics("coalesced_input_batches").value).sum
             val spilled = sorts.map(_.metrics("spill_count").value).sum
             assert(spilled > 0L, s"The sort did not spill (enabled=$enabled):\n$plan")
             if (enabled) {
+              val combined = sorts.map(_.metrics("coalesced_input_batches").value).sum
               assert(combined > 0L, s"The sort did not combine any input batches:\n$plan")
             } else {
-              assert(combined == 0L, s"The sort combined input batches while disabled:\n$plan")
+              assert(
+                sorts.forall(!_.metrics.contains("coalesced_input_batches")),
+                s"The sort declared combining metrics while disabled:\n$plan")
             }
           }
         }

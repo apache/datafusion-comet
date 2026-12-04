@@ -600,8 +600,8 @@ unbounded, so nobody charged for them at allocation time. Whether they are charg
 on who holds them. DataFusion's `ExternalSorter` reserves `get_reserved_bytes_for_record_batch` for
 every batch it retains, and the hash join build side reserves `get_record_batch_memory_size` for
 each incoming batch; both read buffer sizes off the `ArrayData` and apply equally to imported
-buffers. The coalescer that can sit in front of a native sort also reserves the batches it holds,
-at twice their size to cover the combined copy. So an imported batch that a sort, a join or that
+buffers. The coalescer that can sit in front of a native sort also reserves the batches it holds
+plus their combined copy. So an imported batch that a sort, a join or that
 coalescer has buffered _is_ reserved in Comet's pool, and through a unified pool is charged to
 Spark. The same batch held by an operator that does not reserve
 (a projection or filter, or `ScanExec` itself between polls) is charged to nothing.

@@ -434,8 +434,7 @@ object CometConf extends ShimCometConf {
           "than the batches it replaces, so a sort with a very small memory share can fail " +
           "with \"Not enough memory to continue external sort\" where the original batches " +
           "fit. And a sort on one key whose input is combined but that does not spill gets " +
-          "slower, about 16% in one measurement, because DataFusion already combines its runs " +
-          "in memory, so the copy is extra work. It helps most when a sort spills over many " +
+          "slower, about 16% in one measurement. It helps most when a sort spills over many " +
           "small batches.")
       .booleanConf
       .createWithDefault(false)

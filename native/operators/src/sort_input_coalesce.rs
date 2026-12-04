@@ -55,8 +55,9 @@ use futures::TryStreamExt;
 const MIN_GROUP_BYTES: usize = 64 * 1024;
 const MAX_GROUP_BYTES: usize = 4 * 1024 * 1024;
 
-/// In `sort_small_batches`, combining 512-row batches made a spilling single-key sort slower,
-/// while 384 rows or fewer was never slower.
+/// The gain shrinks as batches grow. In `sort_small_batches` the differences at 512 rows were
+/// within the run's noise, so this limit is a conservative choice rather than a measured
+/// crossover.
 const MAX_SMALL_BATCH_ROWS: usize = 512;
 
 /// Small batches passed through after a refusal, so a pool under pressure is not asked again for
@@ -496,6 +497,34 @@ mod tests {
         metrics.sum_by_name(name).map(|v| v.as_usize()).unwrap_or(0)
     }
 
+    fn context(pool: &Arc<dyn MemoryPool>) -> SessionContext {
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(pool))
+            .build_arc()
+            .unwrap();
+        SessionContext::new_with_config_rt(SessionConfig::new(), runtime)
+    }
+
+    /// Runs the coalescer with a gate of 0 in a pool of `pool_bytes`, and checks that it
+    /// releases everything it reserved.
+    fn run_in_pool(
+        input: Vec<RecordBatch>,
+        target_rows: usize,
+        pool_bytes: usize,
+        max_bytes: usize,
+    ) -> Vec<RecordBatch> {
+        let schema = input[0].schema();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(pool_bytes));
+        let (output, _) = run_with(
+            input,
+            schema,
+            |source| SortInputCoalesceExec::new(source, target_rows, 0).with_max_bytes(max_bytes),
+            context(&pool),
+        );
+        assert_eq!(pool.reserved(), 0);
+        output
+    }
+
     #[test]
     fn small_partitions_pass_through_without_a_copy() {
         let input = ten_row_batches(10);
@@ -611,21 +640,7 @@ mod tests {
     #[test]
     fn passes_through_when_memory_is_short() {
         let input = ten_row_batches(4);
-        let schema = input[0].schema();
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1));
-        let runtime = RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::clone(&pool))
-            .build_arc()
-            .unwrap();
-        let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), runtime);
-        let (output, _) = run_with(
-            input.clone(),
-            schema,
-            |source| SortInputCoalesceExec::new(source, 40, 0),
-            ctx,
-        );
-        assert_eq!(output, input);
-        assert_eq!(pool.reserved(), 0);
+        assert_eq!(run_in_pool(input.clone(), 40, 1, MIN_GROUP_BYTES), input);
     }
 
     #[test]
@@ -664,48 +679,12 @@ mod tests {
         assert!(grouper.flush().unwrap().is_none());
     }
 
-    fn run_in_pool(
-        input: Vec<RecordBatch>,
-        target_rows: usize,
-        pool_bytes: usize,
-    ) -> Vec<RecordBatch> {
-        let schema = input[0].schema();
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(pool_bytes));
-        let runtime = RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::clone(&pool))
-            .build_arc()
-            .unwrap();
-        let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), runtime);
-        let (output, _) = run_with(
-            input,
-            schema,
-            |source| SortInputCoalesceExec::new(source, target_rows, 0),
-            ctx,
-        );
-        assert_eq!(pool.reserved(), 0);
-        output
-    }
-
-    #[test]
-    fn combines_when_the_pool_holds_the_group_but_not_a_full_one() {
-        let input = ten_row_batches(3);
-        let one = get_record_batch_memory_size(&input[0]);
-        // Room for these three batches and their copy, far less than a full group.
-        let output = run_in_pool(input.clone(), 30, 2 * 3 * one);
-        assert_eq!(row_counts(&output), [30]);
-        same_rows(&output, &input);
-    }
-
     #[tokio::test]
     async fn holds_no_memory_while_the_sort_takes_a_batch() {
         let input = ten_row_batches(10);
         let schema = input[0].schema();
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 30));
-        let runtime = RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::clone(&pool))
-            .build_arc()
-            .unwrap();
-        let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), runtime);
+        let ctx = context(&pool);
         let source = MemorySourceConfig::try_new_exec(&[input], schema, None).unwrap();
         // A 25-row target makes every third batch overflow the group.
         let exec = SortInputCoalesceExec::new(source, 25, 0);
@@ -725,7 +704,7 @@ mod tests {
         // Room for two batches and their copy. The third is refused, so the held group goes out
         // first and the third passes through, then the next 64 pass through under the backoff,
         // and then two more are combined before the next refusal.
-        let output = run_in_pool(input.clone(), 1000, 2 * 2 * one);
+        let output = run_in_pool(input.clone(), 1000, 2 * 2 * one, MIN_GROUP_BYTES);
         let mut expected = vec![20];
         expected.extend([10; 1 + REFUSED_BACKOFF_BATCHES]);
         expected.extend([20, 10]);
@@ -752,7 +731,7 @@ mod tests {
         // The size counts the whole buffer the slice shares, which is over the cap.
         let slice = ints(0..100_000).slice(0, 10);
         let input = vec![slice.clone(), slice.clone()];
-        let output = run_in_pool(input.clone(), 1000, 1 << 30);
+        let output = run_in_pool(input.clone(), 1000, 1 << 30, MIN_GROUP_BYTES);
         assert_eq!(row_counts(&output), [10, 10]);
         assert!(Arc::ptr_eq(output[0].column(0), slice.column(0)));
     }
@@ -846,11 +825,7 @@ mod tests {
             .unwrap(),
         );
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 30));
-        let runtime = RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::clone(&pool))
-            .build_arc()
-            .unwrap();
-        let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), runtime);
+        let ctx = context(&pool);
         let exec = SortInputCoalesceExec::new(source, 1000, 0);
         let error = collect(exec.execute(0, ctx.task_ctx()).unwrap())
             .await
@@ -891,11 +866,7 @@ mod tests {
             .unwrap(),
         );
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 30));
-        let runtime = RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::clone(&pool))
-            .build_arc()
-            .unwrap();
-        let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), runtime);
+        let ctx = context(&pool);
         let exec = SortInputCoalesceExec::new(source, 1000, 0);
         let mut stream = exec.execute(0, ctx.task_ctx()).unwrap();
         assert!(futures::poll!(stream.next()).is_pending());
@@ -924,21 +895,7 @@ mod tests {
             RecordBatch::try_from_iter([("s", Arc::new(column) as ArrayRef)]).unwrap()
         };
         let run_capped = |input: Vec<RecordBatch>, pool_bytes: usize| {
-            let schema = input[0].schema();
-            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(pool_bytes));
-            let runtime = RuntimeEnvBuilder::new()
-                .with_memory_pool(Arc::clone(&pool))
-                .build_arc()
-                .unwrap();
-            let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), runtime);
-            let (output, _) = run_with(
-                input,
-                schema,
-                |source| SortInputCoalesceExec::new(source, 8192, 0).with_max_bytes(512 * 1024),
-                ctx,
-            );
-            assert_eq!(pool.reserved(), 0);
-            output
+            run_in_pool(input, 8192, pool_bytes, 512 * 1024)
         };
 
         // Each batch's copy is about 800 KiB, over the 512 KiB cap, so neither is combined.
@@ -956,99 +913,6 @@ mod tests {
         );
         assert_eq!(row_counts(&run_capped(narrow.clone(), held + copy)), [512]);
         assert_eq!(run_capped(narrow.clone(), held + copy - 1), narrow);
-    }
-
-    /// Sorts `input` by `keys` (column name, descending) under a memory limit that forces
-    /// spills.
-    async fn spilling_sort(
-        input: Vec<RecordBatch>,
-        keys: &[(&str, bool)],
-        coalesce: bool,
-    ) -> (Vec<RecordBatch>, MetricsSet, Option<MetricsSet>) {
-        use datafusion::physical_expr::expressions::col;
-        use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
-        use datafusion::physical_plan::sorts::sort::SortExec;
-
-        let schema = input[0].schema();
-        let runtime = RuntimeEnvBuilder::new()
-            .with_memory_limit(2 * 1024 * 1024, 1.0)
-            .build_arc()
-            .unwrap();
-        let config = SessionConfig::new()
-            .with_batch_size(256)
-            .with_sort_spill_reservation_bytes(64 * 1024)
-            .with_sort_in_place_threshold_bytes(64 * 1024);
-        let ctx = SessionContext::new_with_config_rt(config, runtime);
-        let source = MemorySourceConfig::try_new_exec(&[input], Arc::clone(&schema), None).unwrap();
-        let (sort_input, coalescer): (Arc<dyn ExecutionPlan>, _) = if coalesce {
-            let coalescer = Arc::new(SortInputCoalesceExec::new(source, 256, 64 * 1024));
-            (Arc::clone(&coalescer) as _, Some(coalescer))
-        } else {
-            (source, None)
-        };
-        let ordering = LexOrdering::new(keys.iter().map(|&(name, descending)| {
-            PhysicalSortExpr::new(
-                col(name, &schema).unwrap(),
-                arrow::compute::SortOptions {
-                    descending,
-                    nulls_first: false,
-                },
-            )
-        }))
-        .unwrap();
-        let sort = Arc::new(SortExec::new(ordering, sort_input));
-        let output = collect(sort.execute(0, ctx.task_ctx()).unwrap())
-            .await
-            .unwrap();
-        (
-            output,
-            sort.metrics().unwrap(),
-            coalescer.map(|c| c.metrics().unwrap()),
-        )
-    }
-
-    async fn check_spilling_sort(keys: &[(&str, bool)]) {
-        // 24,000 wide rows in 8-row batches, shuffled so the sort has real work to do.
-        let mut input: Vec<_> = (0..3000).map(|i| wide((i * 389) % 3000 * 8, 8)).collect();
-        input.rotate_left(17);
-
-        let (expected, raw_sort, _) = spilling_sort(input.clone(), keys, false).await;
-        let (actual, sort, coalescer) = spilling_sort(input, keys, true).await;
-
-        assert!(
-            raw_sort.spill_count().unwrap_or(0) > 0,
-            "the plain sort must spill"
-        );
-        assert!(
-            sort.spill_count().unwrap_or(0) > 0,
-            "the sort must still spill"
-        );
-        let schema = expected[0].schema();
-        assert_eq!(
-            concat_batches(&schema, &actual).unwrap(),
-            concat_batches(&schema, &expected).unwrap()
-        );
-        let coalescer = coalescer.unwrap();
-        // A little input passes through first. After that 8-row inputs are grouped up to
-        // 256 rows or the 64 KiB cap that the 64 KiB threshold gives, whichever comes first.
-        let combined_inputs = metric(&coalescer, "coalesced_input_batches");
-        let combined_outputs = metric(&coalescer, "coalesced_output_batches");
-        assert!(combined_inputs > 2500, "combined {combined_inputs} inputs");
-        assert!(
-            combined_outputs * 2 < combined_inputs,
-            "{combined_inputs} inputs gave {combined_outputs} outputs"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_spilling_sort_gives_the_same_result_from_combined_input() {
-        check_spilling_sort(&[("id", true)]).await;
-    }
-
-    #[tokio::test]
-    async fn a_spilling_multi_key_sort_gives_the_same_result_from_combined_input() {
-        // A two-value date first, then a unique id, so both keys decide the order.
-        check_spilling_sort(&[("d", false), ("id", true)]).await;
     }
 
     /// A batch of `rows` rows covering nested, decimal, temporal, dictionary and non-ASCII data.

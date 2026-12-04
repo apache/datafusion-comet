@@ -407,6 +407,7 @@ mod tests {
     use super::super::{create_pool, MemoryPoolConfig, MemoryPoolType};
     use super::*;
     use arrow::array::{ArrayRef, Int64Array, StringArray};
+    use arrow::compute::concat_batches;
     use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use arrow::record_batch::RecordBatch;
     use datafusion::common::Result as DFResult;
@@ -421,6 +422,7 @@ mod tests {
     use datafusion::physical_plan::sorts::sort::SortExec;
     use datafusion::physical_plan::{collect, ExecutionPlan, InputOrderMode};
     use datafusion::prelude::SessionConfig;
+    use datafusion_comet_operators::SortInputCoalesceExec;
     use std::sync::Arc;
 
     /// A pool of `pool_size` bytes, all of the off-heap pool as with the default fraction, which
@@ -448,24 +450,42 @@ mod tests {
         (0..n).map(|_| tasks.start()).collect()
     }
 
-    /// Sorts 3000 batches of 60 wide rows in `pool`, optionally combining them first. Returns
-    /// how many rows came out, how many times the sort spilled, and how many input batches were
-    /// combined.
-    async fn sort_small_batches(
+    /// The output of a sort on the first column of `input` in `pool`, optionally over combined
+    /// input, with how many times the sort spilled and how many input batches were combined.
+    async fn sort_in_pool(
+        input: Vec<RecordBatch>,
         pool: &Arc<dyn MemoryPool>,
+        config: SessionConfig,
         coalesce: bool,
-    ) -> datafusion::common::Result<(usize, usize, usize)> {
-        use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
-        use datafusion::datasource::memory::MemorySourceConfig;
-        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-        use datafusion::physical_expr::expressions::col;
-        use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
-        use datafusion::physical_plan::sorts::sort::SortExec;
-        use datafusion::physical_plan::{collect, ExecutionPlan};
-        use datafusion::prelude::{SessionConfig, SessionContext};
-        use datafusion_comet_operators::SortInputCoalesceExec;
+    ) -> DFResult<(RecordBatch, usize, usize)> {
+        let schema = input[0].schema();
+        let key = schema.field(0).name().clone();
+        let source: Arc<dyn ExecutionPlan> =
+            MemorySourceConfig::try_new_exec(&[input], Arc::clone(&schema), None)?;
+        let coalescer = coalesce.then(|| {
+            Arc::new(SortInputCoalesceExec::new(
+                Arc::clone(&source),
+                config.batch_size(),
+                config.options().execution.sort_in_place_threshold_bytes,
+            ))
+        });
+        let sort_input = match &coalescer {
+            Some(coalescer) => Arc::clone(coalescer) as Arc<dyn ExecutionPlan>,
+            None => source,
+        };
+        let sort = sort_on(&key, sort_input);
+        let output = try_collect_with(Arc::clone(&sort) as _, Arc::clone(pool), config).await?;
+        let spills = sort.metrics().and_then(|m| m.spill_count()).unwrap_or(0);
+        let combined = coalescer
+            .and_then(|c| c.metrics())
+            .and_then(|m| m.sum_by_name("coalesced_input_batches"))
+            .map_or(0, |value| value.as_usize());
+        Ok((concat_batches(&schema, &output)?, spills, combined))
+    }
 
-        let input: Vec<RecordBatch> = (0..3000)
+    /// 3000 batches of 60 wide rows with distinct ids in no particular order.
+    fn wide_small_batches() -> Vec<RecordBatch> {
+        (0..3000)
             .map(|b| {
                 let ids: Vec<i64> = (0..60).map(|i| (b * 60 + i) * 7919 % 180_000).collect();
                 let text = ids.iter().map(|i| format!("{i:0>210}"));
@@ -478,42 +498,7 @@ mod tests {
                 ])
                 .unwrap()
             })
-            .collect();
-        let schema = input[0].schema();
-        let runtime = RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::clone(pool))
-            .build_arc()?;
-        let config = SessionConfig::new().with_sort_spill_reservation_bytes(64 * 1024);
-        let gate = config.options().execution.sort_in_place_threshold_bytes;
-        let ctx = SessionContext::new_with_config_rt(config, runtime);
-        let source: Arc<dyn ExecutionPlan> =
-            MemorySourceConfig::try_new_exec(&[input], Arc::clone(&schema), None)?;
-        let coalescer = Arc::new(SortInputCoalesceExec::new(Arc::clone(&source), 8192, gate));
-        let sort_input: Arc<dyn ExecutionPlan> = if coalesce {
-            Arc::clone(&coalescer) as _
-        } else {
-            source
-        };
-        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new(
-            col("id", &schema)?,
-            Default::default(),
-        )])
-        .unwrap();
-        let sort = Arc::new(SortExec::new(ordering, sort_input));
-        let output = collect(Arc::clone(&sort) as _, ctx.task_ctx()).await?;
-        let spills = sort
-            .metrics()
-            .and_then(|metrics| metrics.spill_count())
-            .unwrap_or(0);
-        let combined = coalescer
-            .metrics()
-            .and_then(|metrics| metrics.sum_by_name("coalesced_input_batches"))
-            .map_or(0, |value| value.as_usize());
-        Ok((
-            output.iter().map(|batch| batch.num_rows()).sum(),
-            spills,
-            combined,
-        ))
+            .collect()
     }
 
     /// The coalescer in front of a sort cannot spill, so this pool limits it only by the pool
@@ -527,29 +512,28 @@ mod tests {
         // share. A consumer that has not reserved yet takes no share.
         let other_sort = spillable("ExternalSorter[1]", &pool);
         hold(&other_sort, 2);
+        let config = || SessionConfig::new().with_sort_spill_reservation_bytes(64 * 1024);
 
-        let (rows, spills, _) = sort_small_batches(&pool, false).await.unwrap();
-        assert_eq!(rows, 180_000);
+        let (expected, spills, _) = sort_in_pool(wide_small_batches(), &pool, config(), false)
+            .await
+            .unwrap();
+        assert_eq!(expected.num_rows(), 180_000);
         assert!(
             spills > 0,
             "the plain sort must spill for this test to mean anything"
         );
-        let (rows, spills, combined) = sort_small_batches(&pool, true).await.unwrap();
-        assert_eq!(rows, 180_000);
+        let (actual, spills, combined) = sort_in_pool(wide_small_batches(), &pool, config(), true)
+            .await
+            .unwrap();
         assert!(spills > 0, "the sort over combined input must spill too");
         assert!(combined > 0, "no input batches were combined");
+        assert_eq!(actual, expected);
         assert_eq!(pool.reserved(), other_sort.size());
     }
 
-    /// Sorts 64 batches of 256 rows, eight separately allocated `Int64` columns each (16 KiB a
-    /// batch), with the default session config: a 10 MiB merge reservation, a 1 MiB in-place
-    /// threshold and an 8,192-row batch size.
-    async fn sort_int_batches(pool: &Arc<dyn MemoryPool>, coalesce: bool) -> DFResult<usize> {
-        use datafusion::physical_plan::{collect, ExecutionPlan};
-        use datafusion::prelude::{SessionConfig, SessionContext};
-        use datafusion_comet_operators::SortInputCoalesceExec;
-
-        let input: Vec<RecordBatch> = (0..64)
+    /// 64 batches of 256 rows, eight separately allocated `Int64` columns each (16 KiB a batch).
+    fn int_batches() -> Vec<RecordBatch> {
+        (0..64)
             .map(|b| {
                 let columns = (0..8).map(|c| {
                     let values = (0..256).map(|i| ((b * 256 + i) * 7919 + c) % 16_384);
@@ -560,39 +544,15 @@ mod tests {
                 });
                 RecordBatch::try_from_iter(columns).unwrap()
             })
-            .collect();
-        let schema = input[0].schema();
-        let runtime = RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::clone(pool))
-            .build_arc()?;
-        let config = SessionConfig::new();
-        let gate = config.options().execution.sort_in_place_threshold_bytes;
-        let ctx = SessionContext::new_with_config_rt(config, runtime);
-        let source: Arc<dyn ExecutionPlan> =
-            MemorySourceConfig::try_new_exec(&[input], Arc::clone(&schema), None)?;
-        let sort_input: Arc<dyn ExecutionPlan> = if coalesce {
-            Arc::new(SortInputCoalesceExec::new(source, 8192, gate))
-        } else {
-            source
-        };
-        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new(
-            col("c0", &schema)?,
-            Default::default(),
-        )])
-        .unwrap();
-        let output = collect(
-            Arc::new(SortExec::new(ordering, sort_input)),
-            ctx.task_ctx(),
-        )
-        .await?;
-        Ok(output.iter().map(|batch| batch.num_rows()).sum())
+            .collect()
     }
 
     /// A known limit of combining input before a sort. The coalescer cannot spill, so the pool
     /// checks it only against its size, and it can build a batch larger than what the sort may
-    /// hold. Here the sort's share is 768 KiB: the raw batches fit in runs of 24, 24 and 16, but
-    /// the 512 KiB combined batch costs the sort 1 MiB, and after spilling it still does not fit.
-    /// Combining stays opt-in until the sort can fall back to the original batches.
+    /// hold. With the default config (a 10 MiB merge reservation and a 1 MiB in-place
+    /// threshold) the sort's share here is 768 KiB: the raw batches fit in runs of 24, 24 and
+    /// 16, but the 512 KiB combined batch costs the sort 1 MiB, and after spilling it still does
+    /// not fit. Combining stays opt-in until the sort can fall back to the original batches.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_combined_batch_can_exceed_a_share_the_raw_batches_fit() {
         let fake = FakeSpark::with(usize::MAX);
@@ -600,8 +560,13 @@ mod tests {
         let other_sort = spillable("ExternalSorter[1]", &pool);
         hold(&other_sort, 2);
 
-        assert_eq!(sort_int_batches(&pool, false).await.unwrap(), 64 * 256);
-        let error = sort_int_batches(&pool, true).await.unwrap_err();
+        let (output, _, _) = sort_in_pool(int_batches(), &pool, SessionConfig::new(), false)
+            .await
+            .unwrap();
+        assert_eq!(output.num_rows(), 64 * 256);
+        let error = sort_in_pool(int_batches(), &pool, SessionConfig::new(), true)
+            .await
+            .unwrap_err();
         assert!(
             error
                 .to_string()

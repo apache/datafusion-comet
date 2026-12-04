@@ -1652,17 +1652,23 @@ case class CometSortExec(
 
   override def hashCode(): Int = Objects.hashCode(output, sortOrder, child)
 
-  override lazy val metrics: Map[String, SQLMetric] =
-    CometMetricNode.baselineMetrics(sparkContext) ++
+  override lazy val metrics: Map[String, SQLMetric] = {
+    val sortMetrics = CometMetricNode.baselineMetrics(sparkContext) ++
       Map(
         "spill_count" -> SQLMetrics.createMetric(sparkContext, "number of spills"),
-        "spilled_bytes" -> SQLMetrics.createSizeMetric(sparkContext, "total spilled bytes"),
+        "spilled_bytes" -> SQLMetrics.createSizeMetric(sparkContext, "total spilled bytes"))
+    if (nativeOp.getSort.getCoalesceInput) {
+      sortMetrics ++ Map(
         "coalesced_input_batches" -> SQLMetrics.createMetric(
           sparkContext,
           "number of small input batches combined into larger ones"),
         "coalesced_output_batches" -> SQLMetrics.createMetric(
           sparkContext,
           "number of batches produced by combining small input batches"))
+    } else {
+      sortMetrics
+    }
+  }
 }
 
 object CometLocalLimitExec extends CometOperatorSerde[LocalLimitExec] {
