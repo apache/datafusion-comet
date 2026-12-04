@@ -217,6 +217,8 @@ message Avg {
   DataType datatype = 2;
   DataType sum_datatype = 3;
   EvalMode eval_mode = 4;
+  // Preserve global AVG's per-batch updates when grouping disjoint integral ranges.
+  bool batch_subtotals = 5;
 }
 
 message First {

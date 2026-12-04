@@ -55,6 +55,126 @@ import org.apache.comet.testing.{DataGenOptions, FuzzDataGenerator, ParquetGener
 class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
   import testImplicits._
 
+  test("disjoint range guards survive adaptive cache replanning") {
+    withSQLConf(
+      CometConf.COMET_EXEC_AGGREGATE_DISJOINT_RANGES_ENABLED.key -> "true",
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+      CometConf.COMET_SPARK_TO_ARROW_ENABLED.key -> "true",
+      CometConf.COMET_SPARK_TO_ARROW_SUPPORTED_OPERATOR_LIST.key -> "InMemoryTableScan") {
+      val cached = spark
+        .range(0, 10, 1, 1)
+        .selectExpr(
+          "CASE WHEN id > 0 THEN CAST(id AS INT) END AS k",
+          "CASE WHEN id > 2 THEN CAST(id AS INT) END AS v")
+        .cache()
+      try {
+        cached.count()
+        withTempView("cached_bands") {
+          cached.createOrReplaceTempView("cached_bands")
+          val first = "((k BETWEEN 1 AND 4) <=> true)"
+          val last = "((k BETWEEN 5 AND 8) <=> true)"
+          checkSparkAnswer(s"""
+            SELECT count(*) FILTER (WHERE a), count(v) FILTER (WHERE a),
+                   count(*) FILTER (WHERE b), count(v) FILTER (WHERE b)
+            FROM (SELECT v, $first AS a, $last AS b FROM cached_bands
+                  WHERE $first OR $last)
+            """)
+        }
+      } finally {
+        cached.unpersist()
+      }
+    }
+  }
+
+  test("global filtered aggregates share native updates only for proven disjoint ranges") {
+    // Materialize the keys. With an inline view Catalyst pushes the filter below the
+    // expressions defining k and v, leaving a second projection outside the supported shape.
+    def withBands(data: DataFrame)(f: => Unit): Unit = withTempPath { file =>
+      withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+        data.write.parquet(file.getCanonicalPath)
+      }
+      withParquetTable(file.getCanonicalPath, "bands")(f)
+    }
+
+    def query(lower: String, upper: String, extra: String, factored: Boolean = false): String = {
+      val first = s"((k BETWEEN $lower) <=> true)"
+      val last = s"((k BETWEEN $upper) <=> true)"
+      val filter = if (factored) {
+        s"k IS NOT NULL AND (k BETWEEN $lower OR k BETWEEN $upper)"
+      } else {
+        s"($first OR $last)"
+      }
+      // Mix the function and guard order. Count both rows and non-null inputs.
+      s"""
+        SELECT count(*) FILTER (WHERE b), avg(v) FILTER (WHERE a), count(v) FILTER (WHERE a),
+               count(v) FILTER (WHERE b), avg(v) FILTER (WHERE b), count(*) FILTER (WHERE a)
+        FROM (SELECT v, $last AS b, $first AS a FROM bands
+              WHERE $filter $extra)
+        """
+    }
+
+    def checkStages(plan: SparkPlan, grouped: Boolean): Unit = {
+      val stages = collect(plan) { case a: CometHashAggregateExec => a }
+      assert(stages.exists(_.modes.contains(Partial)), plan.toString)
+      assert(stages.exists(_.modes.contains(PartialMerge)) == grouped, plan.toString)
+      assert(stages.exists(_.groupingExpressions.nonEmpty) == grouped, plan.toString)
+    }
+
+    def check(lower: String, upper: String, grouped: Boolean, extra: String = ""): Unit = {
+      val (_, plan) = checkSparkAnswerAndOperator(query(lower, upper, extra))
+      checkStages(plan, grouped)
+    }
+
+    val decimals = spark
+      .range(-9, 10, 1, 4)
+      .selectExpr(
+        "CASE WHEN id != 0 THEN CAST(id AS INT) END AS k",
+        "CASE WHEN id < 3 THEN CAST(id AS DECIMAL(7,2)) END AS v")
+    withSQLConf(CometConf.COMET_EXEC_AGGREGATE_DISJOINT_RANGES_ENABLED.key -> "true") {
+      withBands(decimals) {
+        withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true") {
+          check("-3 AND 2", "3 AND 8", grouped = true)
+          val factored = query("-3 AND 2", "3 AND 8", "", factored = true)
+          checkStages(checkSparkAnswerAndOperator(factored)._2, grouped = true)
+          val filtered = query("-3 AND 2", "3 AND 8", "AND v IS NOT NULL", factored = true)
+          checkStages(checkSparkAnswerAndOperator(filtered)._2, grouped = false)
+        }
+        withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.ANSI_ENABLED.key -> "true") {
+          check("-9 AND -5", "2 AND 5", grouped = true)
+          check("30 AND 39", "40 AND 49", grouped = true)
+          check("-3 AND 3", "3 AND 8", grouped = false)
+          check("-3 AND 2", "3 AND 8", grouped = false, extra = "AND k != 1")
+        }
+        withSQLConf(CometConf.COMET_EXEC_AGGREGATE_DISJOINT_RANGES_ENABLED.key -> "false") {
+          check("-3 AND 2", "3 AND 8", grouped = false)
+        }
+      }
+    }
+
+    // The running sum crosses 2^53 before the negative inputs cancel it. Compare
+    // against Comet's filtered AVG. Adding individual values would give about 0.25.
+    val n = 1L << 23
+    val integers = spark
+      .range(0, 2 * n + 2, 1, 1)
+      .selectExpr(
+        s"CASE WHEN id > ${2 * n} THEN 5 ELSE 1 END AS k",
+        s"""CAST(CASE WHEN id < $n THEN 2147483647 WHEN id < ${2 * n} THEN -2147483648
+           |          WHEN id = ${2 * n} THEN $n END AS INT) AS v""".stripMargin)
+    withBands(integers) {
+      Seq(false, true).foreach { enabled =>
+        withSQLConf(
+          CometConf.COMET_BATCH_SIZE.key -> "8192",
+          CometConf.COMET_EXEC_AGGREGATE_DISJOINT_RANGES_ENABLED.key -> enabled.toString) {
+          val df = spark.sql(query("-3 AND 2", "3 AND 8", ""))
+          assert(df.collect().toSeq == Seq(Row(1L, 0.0, 2 * n + 1, 0L, null, 2 * n + 1)))
+          checkStages(df.queryExecution.executedPlan, enabled)
+        }
+      }
+    }
+  }
+
   // Several aggregate tests exercise overflow behavior expected to wrap around silently;
   // ANSI-mode variants opt in to ANSI explicitly via withSQLConf.
   override protected def sparkConf: SparkConf =

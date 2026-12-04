@@ -500,7 +500,10 @@ impl PhysicalPlanner {
                         // Cast to Float64 for accumulation
                         let child: Arc<dyn PhysicalExpr> =
                             Arc::new(CastExpr::new(Arc::clone(&child), DataType::Float64, None));
-                        let func = AggregateUDF::new_from_impl(Avg::new("avg", DataType::Float64));
+                        let func = AggregateUDF::new_from_impl(
+                            Avg::new("avg", DataType::Float64)
+                                .with_batch_subtotals(expr.batch_subtotals),
+                        );
                         AggregateExprBuilder::new(Arc::new(func), vec![child])
                     }
                 };

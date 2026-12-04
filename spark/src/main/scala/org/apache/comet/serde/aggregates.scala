@@ -24,6 +24,7 @@ import scala.jdk.CollectionConverters._
 import org.apache.spark.SPARK_VERSION
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Cast, Divide, Expression, Literal}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, ApproximatePercentile, Average, BitAndAgg, BitOrAgg, BitXorAgg, BloomFilterAggregate, CentralMomentAgg, CollectList, CollectSet, Complete, Corr, Count, Covariance, CovPopulation, CovSample, DeclarativeAggregate, First, HyperLogLogPlusPlus, Last, Max, MaxBy, MaxMinBy, Min, MinBy, Mode, Partial, PartialMerge, Percentile, PivotFirst, RegrIntercept, RegrR2, RegrReplacement, RegrSlope, RegrSXY, StddevPop, StddevSamp, Sum, VariancePop, VarianceSamp}
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.util.ArrayData
 import org.apache.spark.sql.comet.CometExecUtils
 import org.apache.spark.sql.internal.SQLConf
@@ -228,6 +229,8 @@ object CometCount extends CometAggregateExpressionSerde[Count] {
 
 object CometAverage extends CometAggregateExpressionSerde[Average] {
 
+  private[comet] val BatchSubtotals = TreeNodeTag[Boolean]("comet.avg.batchSubtotals")
+
   // Non-decimal AVG emits Spark's (sum: double, count: long) buffer, including (0.0, 0) for
   // empty partials. Decimal AVG nulls count differently on overflow and remains unsafe to mix.
   override def supportsNativePartialToSparkFinal(fn: Average): Boolean =
@@ -274,6 +277,7 @@ object CometAverage extends CometAggregateExpressionSerde[Average] {
       builder.setDatatype(dataType.get)
       builder.setEvalMode(evalModeToProto(CometEvalModeUtil.fromSparkEvalMode(avg.evalMode)))
       builder.setSumDatatype(sumDataType.get)
+      builder.setBatchSubtotals(aggExpr.getTagValue(BatchSubtotals).contains(true))
 
       Some(
         ExprOuterClass.AggExpr

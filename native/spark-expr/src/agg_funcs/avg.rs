@@ -50,6 +50,7 @@ pub struct Avg {
     // expr: Arc<dyn PhysicalExpr>,
     input_data_type: DataType,
     result_data_type: DataType,
+    batch_subtotals: bool,
 }
 
 impl Avg {
@@ -62,7 +63,14 @@ impl Avg {
             signature: Signature::user_defined(Immutable),
             input_data_type: data_type,
             result_data_type,
+            batch_subtotals: false,
         }
+    }
+
+    /// Preserve the accumulation order of filtered global averages grouped by integer range.
+    pub fn with_batch_subtotals(mut self, enabled: bool) -> Self {
+        self.batch_subtotals = enabled;
+        self
     }
 }
 
@@ -113,6 +121,7 @@ impl AggregateUDFImpl for Avg {
         match (&self.input_data_type, &self.result_data_type) {
             (Float64, Float64) => Ok(Box::new(AvgGroupsAccumulator::<Float64Type, _>::new(
                 &self.input_data_type,
+                self.batch_subtotals,
                 |sum: f64, count: i64| Ok(sum / count as f64),
             ))),
 
@@ -207,6 +216,9 @@ where
     /// Sums per group, stored as the native type
     sums: Vec<T::Native>,
 
+    /// Scratch space used only when replacing filtered global averages.
+    batch_sums: Option<Vec<T::Native>>,
+
     /// Function that computes the final average (value / count)
     avg_fn: F,
 }
@@ -216,11 +228,12 @@ where
     T: ArrowNumericType + Send,
     F: Fn(T::Native, i64) -> Result<T::Native> + Send,
 {
-    pub fn new(return_data_type: &DataType, avg_fn: F) -> Self {
+    pub fn new(return_data_type: &DataType, batch_subtotals: bool, avg_fn: F) -> Self {
         Self {
             return_data_type: return_data_type.clone(),
             counts: vec![],
             sums: vec![],
+            batch_sums: batch_subtotals.then(Vec::new),
             avg_fn,
         }
     }
@@ -246,10 +259,19 @@ where
         self.counts.resize(total_num_groups, 0);
         self.sums.resize(total_num_groups, T::default_value());
 
+        // Global AVG adds one subtotal per batch. Adding individual values to a large
+        // running sum can lose low bits that become significant after cancellation.
+        let sums = if let Some(batch) = &mut self.batch_sums {
+            batch.clear();
+            batch.resize(total_num_groups, T::default_value());
+            batch
+        } else {
+            &mut self.sums
+        };
         let iter = group_indices.iter().zip(data.iter());
         if opt_filter.is_none() && values.null_count() == 0 {
             for (&group_index, &value) in iter {
-                let sum = &mut self.sums[group_index];
+                let sum = &mut sums[group_index];
                 // No overflow checking - Infinity is a valid result
                 *sum = (*sum).add_wrapping(value);
                 self.counts[group_index] += 1;
@@ -264,13 +286,18 @@ where
                 if values.is_null(idx) {
                     continue;
                 }
-                let sum = &mut self.sums[group_index];
+                let sum = &mut sums[group_index];
                 *sum = (*sum).add_wrapping(value);
 
                 self.counts[group_index] += 1;
             }
         }
 
+        if let Some(batch) = &self.batch_sums {
+            for (sum, subtotal) in self.sums.iter_mut().zip(batch) {
+                *sum = (*sum).add_wrapping(*subtotal);
+            }
+        }
         Ok(())
     }
 
@@ -344,7 +371,8 @@ where
 
     fn size(&self) -> usize {
         self.counts.capacity() * std::mem::size_of::<i64>()
-            + self.sums.capacity() * std::mem::size_of::<T>()
+            + (self.sums.capacity() + self.batch_sums.as_ref().map_or(0, Vec::capacity))
+                * std::mem::size_of::<T::Native>()
     }
 }
 
@@ -352,6 +380,37 @@ where
 mod tests {
     use super::*;
     use arrow::array::Float64Array;
+
+    #[test]
+    fn grouped_batch_subtotals_preserve_global_rounding() -> Result<()> {
+        let mut grouped =
+            AvgGroupsAccumulator::<Float64Type, _>::new(&Float64, true, |sum, count| {
+                Ok(sum / count as f64)
+            });
+        // Seed the sum a long partition can accumulate from integral inputs. Adding
+        // the next two ones separately would round both away.
+        let large = (1_i64 << 53) as f64;
+        let previous = |sum: f64| -> Vec<ArrayRef> {
+            vec![
+                Arc::new(Float64Array::from(vec![sum])),
+                Arc::new(Int64Array::from(vec![1_i64 << 23])),
+            ]
+        };
+        grouped.merge_batch(&previous(large), &[0], 2)?;
+        let values = Float64Array::from(vec![Some(1.0), None, Some(1.0)]);
+        grouped.update_batch(&[Arc::new(values)], &[0, 1, 0], None, 2)?;
+        grouped.merge_batch(&previous(-large), &[0], 2)?;
+        let state = grouped.state(EmitTo::All)?;
+        assert_eq!(
+            state[0].as_primitive::<Float64Type>().values().as_ref(),
+            &[2.0, 0.0]
+        );
+        assert_eq!(
+            state[1].as_primitive::<Int64Type>().values().as_ref(),
+            &[(1_i64 << 24) + 2, 0]
+        );
+        Ok(())
+    }
 
     #[test]
     fn empty_partial_state_matches_spark() -> Result<()> {
