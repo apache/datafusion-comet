@@ -5282,6 +5282,95 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn projection_prunes_sort_merge_join_output() {
+        use datafusion::physical_plan::joins::SortMergeJoinExec;
+
+        // Join columns: left key, left value, right key, right value. Output columns come from
+        // the pruned join under their projection order, also when repeated or when none is read.
+        for (indices, pruned) in [
+            (vec![3, 0], Some(vec![0, 3])),
+            (vec![1, 1], Some(vec![1])),
+            (vec![], Some(vec![])),
+            (vec![0, 1, 2, 3], None),
+        ] {
+            let scan = |plan_id| Operator {
+                plan_id,
+                op_struct: Some(OpStruct::Scan(spark_operator::Scan {
+                    fields: vec![create_proto_datatype(); 2],
+                    source: String::new(),
+                })),
+                ..Default::default()
+            };
+            let join = Operator {
+                plan_id: 3,
+                children: vec![scan(1), scan(2)],
+                op_struct: Some(OpStruct::SortMergeJoin(spark_operator::SortMergeJoin {
+                    left_join_keys: vec![create_bound_reference(0)],
+                    right_join_keys: vec![create_bound_reference(0)],
+                    join_type: spark_operator::JoinType::Inner as i32,
+                    sort_options: vec![create_sort_order(
+                        0,
+                        create_proto_datatype().type_id,
+                        false,
+                        true,
+                    )],
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            let project = Operator {
+                plan_id: 4,
+                children: vec![join],
+                op_struct: Some(OpStruct::Projection(spark_operator::Projection {
+                    project_list: indices.iter().map(|&i| create_bound_reference(i)).collect(),
+                })),
+                ..Default::default()
+            };
+            let (mut scans, _, planned) = PhysicalPlanner::default()
+                .create_plan(&project, &mut vec![], 1)
+                .unwrap();
+            let join = planned.native_plan.children()[0]
+                .downcast_ref::<SortMergeJoinExec>()
+                .unwrap();
+            assert_eq!(join.projection.as_deref(), pruned.as_deref());
+            let ints = |values: Vec<i32>| Arc::new(Int32Array::from(values)) as ArrayRef;
+            let mut inputs = [
+                vec![
+                    InputBatch::Batch(vec![ints(vec![1, 2, 2]), ints(vec![10, 20, 21])], 3),
+                    InputBatch::EOF,
+                ]
+                .into_iter(),
+                vec![
+                    InputBatch::Batch(vec![ints(vec![2, 3]), ints(vec![200, 300])], 2),
+                    InputBatch::EOF,
+                ]
+                .into_iter(),
+            ];
+            let stream = planned
+                .native_plan
+                .execute(0, SessionContext::new().task_ctx())
+                .unwrap();
+            let mut rows = vec![];
+            for batch in collect_with_inputs(stream, &mut scans, &mut inputs).await {
+                for row in 0..batch.num_rows() {
+                    rows.push(
+                        batch
+                            .columns()
+                            .iter()
+                            .map(|c| c.as_any().downcast_ref::<Int32Array>().unwrap().value(row))
+                            .collect::<Vec<_>>(),
+                    );
+                }
+            }
+            let expected: Vec<Vec<i32>> = [[2, 20, 2, 200], [2, 21, 2, 200]]
+                .iter()
+                .map(|pair| indices.iter().map(|&i| pair[i as usize]).collect())
+                .collect();
+            assert_eq!(rows, expected, "projection {indices:?}");
+        }
+    }
+
     fn create_bound_reference(index: i32) -> Expr {
         Expr {
             expr_struct: Some(Bound(spark_expression::BoundReference {
