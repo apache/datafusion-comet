@@ -37,6 +37,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SQLTestUtils
 
 import org.apache.comet.{CometConf, IntegrationTestSuite}
+import org.apache.comet.CometSparkSessionExtensions.isSpark40Plus
 
 /**
  * A integration test suite that tests parquet modular encryption usage.
@@ -191,9 +192,15 @@ class ParquetEncryptionITCase extends CometTestBase with SQLTestUtils {
 
         val df = spark.read.parquet(path)
         if (CometConf.COMET_ENABLED.get(conf)) {
-          checkSparkAnswerAndFallbackReason(
-            df.select("history"),
-            "may overflow INT96 timestamps in legacy arrays")
+          val fallbackReason = "may overflow INT96 timestamps in legacy arrays"
+          checkSparkAnswerAndFallbackReason(df.select("history"), fallbackReason)
+          if (isSpark40Plus) {
+            // Spark 4 can read INT96 as TIMESTAMP_NTZ. Writing TIMESTAMP_NTZ would produce INT64.
+            val ntzSchema = "history map<string,array<struct<ts:timestamp_ntz>>>"
+            checkSparkAnswerAndFallbackReason(
+              spark.read.schema(ntzSchema).parquet(path),
+              fallbackReason)
+          }
           checkSparkAnswerAndOperator(
             df.select("expires", "ids"),
             Seq(classOf[CometNativeScanExec]))
