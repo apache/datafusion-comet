@@ -586,8 +586,9 @@ macro_rules! cast_decimal_to_int16_down {
 /// even when a scan would produce a compact one. Arrow loses that distinction, so preserve
 /// the overflow for both, even though Spark accepts the compact value.
 ///
-/// Skip this exception for Spark versions with SPARK-60843 (4.5 and 5.0 development
-/// branches), which truncate both representations exactly.
+/// Spark versions with SPARK-60843 (4.5 and 5.0 development branches) truncate both
+/// representations exactly. When supporting those versions, bypass the rounding check.
+/// See <https://github.com/apache/datafusion-comet/issues/7866>.
 fn decimal_to_i32_ansi(value: i128, divisor: i128) -> Option<i32> {
     let result = i32::try_from(value / divisor).ok()?;
     // At INT_MIN the remainder is nonpositive, so adding the divisor gives the distance
