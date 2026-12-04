@@ -547,6 +547,10 @@ abstract class ParquetReadSuite extends CometTestBase {
           checkSparkAnswerAndOperator(
             filtered.limit(1),
             Seq(classOf[CometNativeScanExec], classOf[CometFilterExec]))
+          // Coalesce crosses a JVM iterator but still streams the native scan.
+          val bridged = df.coalesce(1).where("monotonically_increasing_id() = 0")
+          val (_, bridgedPlan) = checkSparkAnswer(bridged.limit(1))
+          assert(collect(bridgedPlan) { case p: CometNativeScanExec => p }.nonEmpty, bridgedPlan)
           // Only the first probe row matches. The generated key keeps the scan unfiltered,
           // and Spark cannot push LIMIT through either conditional inner join.
           val probe = df.selectExpr("s", "monotonically_increasing_id() AS k")
@@ -559,7 +563,7 @@ abstract class ParquetReadSuite extends CometTestBase {
           checkSparkAnswerAndOperator(
             nestedLoopJoin.limit(1),
             Seq(classOf[CometNativeScanExec], classOf[CometBroadcastNestedLoopJoinExec]))
-          Seq(df, filtered, hashJoin, nestedLoopJoin).foreach { query =>
+          Seq(df, filtered, bridged, hashJoin, nestedLoopJoin).foreach { query =>
             assert(query.queryExecution.toRdd.take(1).head.getStruct(0, 1).getLong(0) == 7000L)
             val (sparkErr, cometErr) = checkSparkAnswerMaybeThrows(query)
             assert(sparkErr.exists(e => causeChain(e).last.isInstanceOf[ArithmeticException]))

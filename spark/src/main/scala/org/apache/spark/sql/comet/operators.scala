@@ -45,7 +45,7 @@ import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AQEShuffl
 import org.apache.spark.sql.execution.aggregate.{BaseAggregateExec, HashAggregateExec, ObjectHashAggregateExec, SortAggregateExec}
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanExecBase
-import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
+import org.apache.spark.sql.execution.exchange.{Exchange, ReusedExchangeExec}
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNestedLoopJoinExec, CartesianProductExec, HashJoin, ShuffledHashJoinExec, SortMergeJoinExec}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.internal.SQLConf
@@ -1510,6 +1510,32 @@ case class CometProjectExec(
   override protected def outputExpressions: Seq[NamedExpression] = projectList
 }
 
+// A native filter or streaming join can drain earlier rows before a typed overflow.
+// Crossing a JVM iterator translates that error and loses the reader's batch marker.
+// Follow only inputs from which Spark can return rows before finishing the scan.
+private object ParquetReadOrder {
+  val reason =
+    "This operator can read a later Parquet timestamp overflow before returning earlier rows"
+
+  def requiresSpark(plan: SparkPlan, canDrain: Boolean): Boolean = plan match {
+    case scan: CometNativeScanExec => !canDrain && scan.checksNestedTimestampOverflow
+    case _: Exchange | _: QueryStageExec | _: SortExec | _: CometSortExec |
+        _: CometLocalTopKExec | _: BaseAggregateExec | _: CometBaseAggregateExec =>
+      false
+    case w: CometWindowExec if w.partitionSpec.isEmpty => false
+    case CometScanWrapper(_, child) => requiresSpark(child, canDrain = false)
+    case CometSinkPlaceHolder(_, _, child) => requiresSpark(child, canDrain = false)
+    case j: CometBroadcastHashJoinExec =>
+      requiresSpark(if (j.buildSide == BuildRight) j.left else j.right, canDrain)
+    case j: CometHashJoinExec =>
+      requiresSpark(if (j.buildSide == BuildRight) j.left else j.right, canDrain)
+    case j: CometBroadcastNestedLoopJoinExec =>
+      requiresSpark(if (j.buildSide == BuildRight) j.left else j.right, canDrain)
+    case _ =>
+      plan.children.exists(requiresSpark(_, canDrain && plan.isInstanceOf[CometNativeExec]))
+  }
+}
+
 object CometFilterExec extends CometOperatorSerde[FilterExec] {
 
   override def enabledConfig: Option[ConfigEntry[Boolean]] =
@@ -1519,6 +1545,10 @@ object CometFilterExec extends CometOperatorSerde[FilterExec] {
       op: FilterExec,
       builder: Operator.Builder,
       childOp: OperatorOuterClass.Operator*): Option[OperatorOuterClass.Operator] = {
+    if (ParquetReadOrder.requiresSpark(op.child, canDrain = true)) {
+      withFallbackReason(op, ParquetReadOrder.reason)
+      return None
+    }
     val cond = exprToProto(op.condition, op.child.output)
 
     if (cond.isDefined && childOp.nonEmpty) {
@@ -2931,10 +2961,10 @@ trait CometHashJoin {
       case (FullOuter, _) | (LeftOuter, BuildLeft) | (RightOuter, BuildRight) => true
       case _ => false
     }
-    if ((isNullAwareAntiJoin || preservesBuild) && streamsCheckedTimestamps(streamed)) {
-      withFallbackReason(
-        join,
-        "This hash join can read a later Parquet timestamp overflow before returning earlier rows")
+    if (ParquetReadOrder.requiresSpark(
+        streamed,
+        canDrain = !isNullAwareAntiJoin && !preservesBuild)) {
+      withFallbackReason(join, ParquetReadOrder.reason)
       return None
     }
 
@@ -3155,26 +3185,6 @@ trait CometHashJoin {
         probe.hasScan || probe.hasShuffleScan
       }
 
-  // Follow streaming inputs in this native plan. A sort, exchange or join build reads its
-  // entire input before the consumer can stop, so a scan behind it needs no fallback.
-  private def streamsCheckedTimestamps(plan: SparkPlan): Boolean = plan match {
-    case scan: CometNativeScanExec => scan.checksNestedTimestampOverflow
-    case j: CometBroadcastHashJoinExec if !j.isNullAwareAntiJoin =>
-      streamsCheckedTimestamps(streamedSide(j.buildSide, j.left, j.right)._1)
-    case j: CometHashJoinExec =>
-      streamsCheckedTimestamps(streamedSide(j.buildSide, j.left, j.right)._1)
-    case j: CometBroadcastNestedLoopJoinExec =>
-      streamsCheckedTimestamps(streamedSide(j.buildSide, j.left, j.right)._1)
-    case j: CometCartesianProductExec => streamsCheckedTimestamps(j.right)
-    case _: CometSinkPlaceHolder | _: CometSortExec | _: CometLocalTopKExec |
-        _: CometBaseAggregateExec =>
-      false
-    case w: CometWindowExec if w.partitionSpec.isEmpty => false
-    case _: CometUnaryExec | _: CometSortMergeJoinExec =>
-      plan.children.exists(streamsCheckedTimestamps)
-    case _ => false
-  }
-
   // The streamed side of a hash join, which is the side it is not built on, and its child index.
   private def streamedSide(
       buildSide: BuildSide,
@@ -3288,6 +3298,11 @@ object CometBroadcastNestedLoopJoinExec extends CometOperatorSerde[BroadcastNest
       builder: Operator.Builder,
       childOp: Operator*): Option[Operator] = {
 
+    val probe = if (op.buildSide == BuildRight) op.left else op.right
+    if (ParquetReadOrder.requiresSpark(probe, canDrain = true)) {
+      withFallbackReason(op, ParquetReadOrder.reason)
+      return None
+    }
     val buildSide = op.buildSide match {
       case BuildLeft => OperatorOuterClass.BuildSide.BuildLeft
       case BuildRight => OperatorOuterClass.BuildSide.BuildRight
@@ -3410,6 +3425,11 @@ object CometCartesianProductExec extends CometOperatorSerde[CartesianProductExec
       op: CartesianProductExec,
       builder: Operator.Builder,
       childOp: Operator*): Option[Operator] = {
+    // Spark and DataFusion materialize opposite sides of a Cartesian product.
+    if (op.children.exists(ParquetReadOrder.requiresSpark(_, canDrain = false))) {
+      withFallbackReason(op, ParquetReadOrder.reason)
+      return None
+    }
     val joinBuilder = OperatorOuterClass.CrossJoin.newBuilder()
     Some(builder.setCrossJoin(joinBuilder).build())
   }
@@ -3745,6 +3765,12 @@ object CometSortMergeJoinExec extends CometOperatorSerde[SortMergeJoinExec] {
       join: SortMergeJoinExec,
       builder: Operator.Builder,
       childOp: OperatorOuterClass.Operator*): Option[OperatorOuterClass.Operator] = {
+    // Sorted bucket inputs can stream directly into the join without a sort or shuffle.
+    if (join.children.exists(ParquetReadOrder.requiresSpark(_, canDrain = false))) {
+      withFallbackReason(join, ParquetReadOrder.reason)
+      return None
+    }
+
     // `requiredOrders` and `getKeyOrdering` are copied from Spark's SortMergeJoinExec.
     def requiredOrders(keys: Seq[Expression]): Seq[SortOrder] = {
       keys.map(SortOrder(_, Ascending))
