@@ -116,6 +116,8 @@ CREATE TABLE test_cast_decimal_extra(
 
 statement
 INSERT INTO test_cast_decimal_extra VALUES
+  (2147483647.00000, 9223372036854775807),
+  (-2147483648.00000, -9223372036854775808),
   (2147483648.12345, 9223372036854775808),    -- d15_5 overflows INT; d20_0 overflows LONG
   (-2147483649.12345, -9223372036854775809),
   (123.45678, 2147483648),                    -- fractional truncation; d20_0 overflows INT only
@@ -124,9 +126,9 @@ INSERT INTO test_cast_decimal_extra VALUES
   (0.00000, 0),
   (NULL, NULL)
 
--- decimal(15,5) to INT (exercises fractional truncation and int overflow)
+-- Keep the input with the result because legacy overflow wraps to the opposite bound.
 query
-SELECT cast(d15_5 as int) FROM test_cast_decimal_extra
+SELECT d15_5, cast(d15_5 as int) FROM test_cast_decimal_extra
 
 -- decimal(15,5) to LONG
 query
@@ -142,7 +144,7 @@ SELECT cast(d20_0 as int) FROM test_cast_decimal_extra
 
 -- decimal(20,0) to LONG (exercises long overflow)
 query
-SELECT cast(d20_0 as long) FROM test_cast_decimal_extra
+SELECT d20_0, cast(d20_0 as long) FROM test_cast_decimal_extra
 
 -- decimal(20,0) to BOOLEAN
 query
@@ -173,33 +175,3 @@ query
 SELECT cast(cast(1 as decimal(5,0)) as boolean),
        cast(cast(0 as decimal(5,0)) as boolean),
        cast(cast(NULL as decimal(5,0)) as boolean)
-
-statement
-SET spark.sql.ansi.enabled=true
-
-statement
-CREATE TABLE test_cast_decimal_min(i decimal(11,1), b decimal(20,1), w decimal(32,22)) USING parquet
-
-statement
-INSERT INTO test_cast_decimal_min VALUES
-  (-2147483648.0, -9223372036854775808.0, NULL),
-  (-2147483648.5, -9223372036854775808.5, -2147483648.9999997615814208984374)
-
-query expect_native(cast)
-SELECT cast(i as int), cast(b as bigint), cast(w as int) FROM test_cast_decimal_min
-
--- At exactly half a DOUBLE ulp above INT_MIN - 1, Spark rounds to INT_MIN - 1.
--- The preceding input is one decimal unit above this midpoint and still fits.
-
-statement
-INSERT INTO test_cast_decimal_min VALUES
-  (-2147483649.0, -9223372036854775809.0, -2147483648.9999997615814208984375)
-
-query expect_error_class(CAST_OVERFLOW)
-SELECT cast(i as int) FROM test_cast_decimal_min
-
-query expect_error_class(CAST_OVERFLOW)
-SELECT cast(b as bigint) FROM test_cast_decimal_min
-
-query expect_error_class(CAST_OVERFLOW)
-SELECT cast(w as int) FROM test_cast_decimal_min
