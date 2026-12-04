@@ -744,7 +744,7 @@ mod tests {
 
     #[tokio::test]
     async fn keeps_no_rebase_behavior_when_not_opted_in() {
-        // NativeScan's documented behavior (#5010): the legacy flag is ignored and the raw
+        // Without the opt-in the legacy flag is ignored and the raw
         // day count comes back unchanged.
         assert_eq!(scan_legacy_date_file(false).await, vec![-171655, 0]);
     }

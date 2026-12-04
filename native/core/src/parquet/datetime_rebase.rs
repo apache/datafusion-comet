@@ -74,11 +74,10 @@
 //! `IntegerWithRebaseUpdater` from the requested `DateType` alone, so the wrapper rebases the
 //! stored days beneath the schema adapter's `Int32 -> Date32` cast.
 //!
-//! Currently only enabled by the Delta scan arms via
+//! Enabled by NativeScan and the Delta scan arms via
 //! `SparkParquetOptions::rebase_from_file_metadata`, which also carries the session read modes
 //! ([`SessionRebaseModes`], forwarded from the JVM) that decide the policy for files without
-//! Spark writer metadata; the plain NativeScan keeps its documented no-rebase behavior (see
-//! the compatibility guide and issue #5010).
+//! Spark writer metadata.
 
 use std::collections::HashMap;
 use std::fmt::{self, Display};

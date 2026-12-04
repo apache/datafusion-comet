@@ -439,8 +439,7 @@ impl PhysicalPlanner {
     /// binding, object-store setup, file-group construction, and `init_datasource_exec`.
     /// Arm-specific concerns (file-list decoding, deletion-vector handling) stay in the arms.
     /// `rebase_from_file_metadata` opts the scan into per-file datetime calendar-rebase
-    /// resolution (see `datetime_rebase.rs`): the Delta arm passes true, while NativeScan
-    /// passes false to keep its documented no-rebase behavior (#5010).
+    /// resolution (see `datetime_rebase.rs`): NativeScan and the Delta arm pass true.
     /// `datetime_rebase_mode_in_read` / `int96_rebase_mode_in_read` carry the session's
     /// effective read modes for files whose footer metadata does not decide the policy;
     /// they are only consulted when `rebase_from_file_metadata` is true (empty means
@@ -1880,9 +1879,11 @@ impl PhysicalPlanner {
                     object_store_url,
                     object_store_backend,
                     files,
-                    false,
-                    "",
-                    "",
+                    // Each file's writer metadata decides whether its dates and timestamps
+                    // are in the legacy hybrid calendar, as in Spark's reader.
+                    true,
+                    common.datetime_rebase_mode_in_read.as_str(),
+                    common.int96_rebase_mode_in_read.as_str(),
                 )?;
                 Ok((vec![], vec![], scan))
             }

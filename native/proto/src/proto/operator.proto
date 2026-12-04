@@ -187,6 +187,13 @@ message NativeScanCommon {
   // True when Spark supplied a Parquet data filter, including when Comet could
   // not serialize any of those filters into data_filters.
   bool has_data_filters = 19;
+  // Effective datetime rebase read modes (LegacyBehaviorPolicy values of
+  // spark.sql.parquet.datetimeRebaseModeInRead / int96RebaseModeInRead, resolved
+  // through ParquetOptions so per-relation options win). Consulted only for files
+  // whose footer metadata does not decide the rebase policy on its own, as
+  // DataSourceUtils.getRebaseSpec does. Empty is read as EXCEPTION.
+  string datetime_rebase_mode_in_read = 20;
+  string int96_rebase_mode_in_read = 21;
 }
 
 message NativeScan {
