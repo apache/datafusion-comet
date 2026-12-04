@@ -78,7 +78,7 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
         def checkInputs(query: String, expected: Long): Unit = {
           val (_, plan) = checkSparkAnswerAndOperator(query)
           val inputs = collect(plan) {
-            case a: CometHashAggregateExec if a.modes.contains(Partial) =>
+            case a: CometBaseAggregateExec if a.modes.contains(Partial) =>
               a.metrics("reduction_factor_total").value
           }
           assert(inputs == Seq(expected), plan.toString)
