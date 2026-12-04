@@ -57,20 +57,27 @@ impl UnaryExec for FilterExec {
         if !settings.defer_timestamp_overflow {
             return execute(Arc::clone(self.input()));
         }
-        // FilterExec flushes its session-sized coalescer on EOF, but propagates
-        // errors immediately. Let LIMIT or take consume earlier matches before
-        // raising a later Spark reader batch's overflow. Keep the error per stream.
-        let overflow = Arc::new(Mutex::new(None));
-        let output = execute(Arc::new(DeferOverflowInput {
-            input: Arc::clone(self.input()),
-            overflow: Arc::clone(&overflow),
-        }))?;
-        let tail = stream::poll_fn(move |_| Poll::Ready(overflow.lock().take().map(Err)));
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            output.schema(),
-            output.chain(tail),
-        )))
+        defer_timestamp_overflow(Arc::clone(self.input()), execute)
     }
+}
+
+/// DataFusion flushes buffered filter and hash join results at EOF but propagates
+/// errors immediately. Let a short consumer take earlier results before raising
+/// a later Spark batch's overflow. Only use this when EOF cannot produce extra rows.
+pub fn defer_timestamp_overflow(
+    input: Arc<dyn ExecutionPlan>,
+    execute: impl FnOnce(Arc<dyn ExecutionPlan>) -> Result<SendableRecordBatchStream>,
+) -> Result<SendableRecordBatchStream> {
+    let overflow = Arc::new(Mutex::new(None));
+    let output = execute(Arc::new(DeferOverflowInput {
+        input,
+        overflow: Arc::clone(&overflow),
+    }))?;
+    let tail = stream::poll_fn(move |_| Poll::Ready(overflow.lock().take().map(Err)));
+    Ok(Box::pin(RecordBatchStreamAdapter::new(
+        output.schema(),
+        output.chain(tail),
+    )))
 }
 
 #[derive(Debug)]

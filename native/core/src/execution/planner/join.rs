@@ -642,9 +642,6 @@ impl PhysicalPlanner {
         enabled: bool,
         config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>, ExecutionError> {
-        if !enabled {
-            return Ok(plan);
-        }
         if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
             let child =
                 Self::apply_join_dynamic_filter(Arc::clone(projection.input()), enabled, config)?;
@@ -664,7 +661,7 @@ impl PhysicalPlanner {
             );
             return Ok(plan);
         };
-        match DynamicFilterJoinExec::try_new(join, config)? {
+        match DynamicFilterJoinExec::try_wrap(join, enabled.then_some(config))? {
             Some(wrapper) => Ok(Arc::new(wrapper)),
             None => Ok(plan),
         }

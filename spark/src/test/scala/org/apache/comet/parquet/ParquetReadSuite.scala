@@ -42,7 +42,7 @@ import org.apache.spark.SparkException
 import org.apache.spark.sql.{CometTestBase, DataFrame, Row}
 import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, OptimizeIn}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
-import org.apache.spark.sql.comet.{CometFilterExec, CometNativeScanExec, CometScanExec}
+import org.apache.spark.sql.comet.{CometBroadcastHashJoinExec, CometFilterExec, CometNativeScanExec, CometScanExec}
 import org.apache.spark.sql.comet.util.Utils
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.SchemaColumnConvertNotSupportedException
@@ -528,7 +528,11 @@ abstract class ParquetReadSuite extends CometTestBase {
         }
 
         val batchSize = SQLConf.PARQUET_VECTORIZED_READER_BATCH_SIZE.key
-        withSQLConf(batchSize -> "2", CometConf.COMET_BATCH_SIZE.key -> "3") {
+        withSQLConf(
+          batchSize -> "2",
+          CometConf.COMET_BATCH_SIZE.key -> "3",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          CometConf.COMET_EXEC_RANGE_ENABLED.key -> "true") {
           val df = spark.read.parquet(path.toString)
           val filtered = df.where("monotonically_increasing_id() = 0")
           val (_, plan) =
@@ -538,7 +542,15 @@ abstract class ParquetReadSuite extends CometTestBase {
           checkSparkAnswerAndOperator(
             filtered.limit(1),
             Seq(classOf[CometNativeScanExec], classOf[CometFilterExec]))
-          Seq(df, filtered).foreach { query =>
+          // Only the first probe row matches. The generated key keeps the scan unfiltered,
+          // and Spark cannot push LIMIT through this inner join.
+          val joined = df
+            .selectExpr("s", "monotonically_increasing_id() AS k")
+            .join(spark.range(0, 1, 1, 1).hint("broadcast"), col("k") === col("id"))
+          checkSparkAnswerAndOperator(
+            joined.limit(1),
+            Seq(classOf[CometNativeScanExec], classOf[CometBroadcastHashJoinExec]))
+          Seq(df, filtered, joined).foreach { query =>
             assert(query.queryExecution.toRdd.take(1).head.getStruct(0, 1).getLong(0) == 7000L)
             val (sparkErr, cometErr) = checkSparkAnswerMaybeThrows(query)
             assert(sparkErr.exists(e => causeChain(e).last.isInstanceOf[ArithmeticException]))

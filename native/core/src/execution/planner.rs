@@ -92,7 +92,7 @@ use iceberg::expr::Bind;
 
 use crate::execution::operators::ExecutionError::GeneralError;
 use crate::execution::spark_plan::SparkPlan;
-use crate::parquet::file_error_context::{ParquetErrorContext, SparkReaderBatchSize};
+use crate::parquet::file_error_context::{streams_checked_nested_timestamps, SparkReaderBatchSize};
 use crate::parquet::objectstore::s3_blob_fs_support::normalize_object_store_url;
 use crate::parquet::parquet_support::{
     object_store_url_key, prepare_object_store_with_configs, ObjectStoreBackend,
@@ -100,7 +100,6 @@ use crate::parquet::parquet_support::{
 use datafusion::common::ScalarValue;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::object_store::ObjectStoreUrl;
-use datafusion::datasource::source::DataSourceExec;
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::{ReturnFieldArgs, ScalarUDF, TypeSignature};
 use datafusion::physical_expr::expressions::Literal;
@@ -114,7 +113,6 @@ use arrow::array::{
     NullArray, StringBuilder, TimestampMicrosecondArray,
 };
 use arrow::buffer::{BooleanBuffer, NullBuffer, OffsetBuffer};
-use datafusion::physical_plan::execution_plan::EmissionType;
 use datafusion::physical_plan::filter::FilterExecBuilder;
 use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion_comet_proto::spark_expression::ListLiteral;
@@ -140,19 +138,6 @@ use std::{collections::HashMap, sync::Arc};
 
 pub type PlanCreationResult =
     Result<(Vec<ScanExec>, Vec<ShuffleScanExec>, Arc<SparkPlan>), ExecutionError>;
-
-fn streams_checked_nested_timestamps(plan: &dyn ExecutionPlan) -> bool {
-    if let Some(scan) = plan.downcast_ref::<DataSourceExec>() {
-        return scan
-            .downcast_to_file_source::<ParquetErrorContext>()
-            .is_some_and(|(config, _)| SparkReaderBatchSize::for_scan(config).is_some());
-    }
-    plan.properties().emission_type != EmissionType::Final
-        && plan
-            .children()
-            .iter()
-            .any(|child| streams_checked_nested_timestamps(child.as_ref()))
-}
 
 /// Return a copy of a `Map` type with only the outer entries `value` field marked nullable, keeping
 /// the key field non-nullable and every nested key/value type byte-for-byte unchanged. Any non-`Map`

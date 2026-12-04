@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use crate::parquet::file_error_context::SparkReaderBatchSize;
 use arrow::array::{StructArray, TimestampMicrosecondArray, TimestampMillisecondArray};
 
 fn timestamp_payload(values: ArrayRef, nested: bool) -> ArrayRef {
@@ -83,16 +84,21 @@ async fn assert_timestamp_overflow_preserved(nested: bool) {
     ]));
     for enabled in [false, true] {
         // The two plans read the same file with fresh scan execution state.
+        let mut input_file =
+            PartitionedFile::from_path(file.path().to_string_lossy().into_owned()).unwrap();
+        if nested {
+            input_file = input_file.with_extension(SparkReaderBatchSize {
+                spark: 100,
+                comet: session.copied_config().batch_size(),
+            });
+        }
         let scan = init_datasource_exec(
             Arc::clone(&logical_schema),
             Some(Arc::clone(&logical_schema)),
             None,
             ObjectStoreUrl::local_filesystem(),
             ObjectStoreBackend::Local,
-            vec![vec![PartitionedFile::from_path(
-                file.path().to_string_lossy().into_owned(),
-            )
-            .unwrap()]],
+            vec![vec![input_file]],
             Some(vec![0, 1]),
             None,
             None,
@@ -121,9 +127,12 @@ async fn assert_timestamp_overflow_preserved(nested: bool) {
             session.copied_config().options(),
         )
         .unwrap();
-        let error = collect(plan, session.task_ctx())
-            .await
-            .expect_err("join runtime filtering must preserve the projected timestamp error");
+        let mut stream = plan.execute(0, session.task_ctx()).unwrap();
+        if nested {
+            // The join must drain its one buffered match before failing on the next group.
+            assert_eq!(stream.next().await.unwrap().unwrap().num_rows(), 1);
+        }
+        let error = stream.next().await.unwrap().unwrap_err();
         assert!(
             error.to_string().to_lowercase().contains("overflow"),
             "enabled={enabled}, nested={nested}: {error}"

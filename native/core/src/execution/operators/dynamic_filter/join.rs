@@ -43,7 +43,10 @@ use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties,
     PlanProperties, ReplaceChildrenOptions, SendableRecordBatchStream,
 };
+use datafusion_comet_operators::defer_timestamp_overflow;
 use futures::StreamExt;
+
+use crate::parquet::file_error_context::streams_checked_nested_timestamps;
 
 use super::early::place_early_filter;
 use super::parquet_reader::try_attach_parquet_reader_filter;
@@ -56,7 +59,8 @@ use super::DynamicFilterExec;
 #[derive(Debug)]
 pub(crate) struct DynamicFilterJoinExec {
     template: HashJoinExec,
-    config: ConfigOptions,
+    // Without a dynamic filter we only need to drain a streaming probe on overflow.
+    dynamic_filter_config: Option<ConfigOptions>,
     metrics: ExecutionPlanMetricsSet,
 }
 
@@ -68,8 +72,33 @@ struct RuntimeDynamicFilterJoin {
 }
 
 impl DynamicFilterJoinExec {
+    pub(crate) fn try_wrap(
+        join: &HashJoinExec,
+        config: Option<&ConfigOptions>,
+    ) -> Result<Option<Self>> {
+        if let Some(config) = config {
+            if let Some(wrapper) = Self::try_new(join, config)? {
+                return Ok(Some(wrapper));
+            }
+        }
+        // Only these physical joins can drain their probe without manufacturing
+        // unmatched build rows when a later Spark batch overflows.
+        if matches!(
+            join.join_type(),
+            JoinType::Inner
+                | JoinType::Right
+                | JoinType::RightSemi
+                | JoinType::RightAnti
+                | JoinType::RightMark
+        ) && streams_checked_nested_timestamps(join.right().as_ref())
+        {
+            return Ok(Some(Self::new(join, None)?));
+        }
+        Ok(None)
+    }
+
     /// Return no wrapper when the join cannot safely use a runtime filter.
-    pub(crate) fn try_new(join: &HashJoinExec, config: &ConfigOptions) -> Result<Option<Self>> {
+    fn try_new(join: &HashJoinExec, config: &ConfigOptions) -> Result<Option<Self>> {
         if let Some(reason) = ineligible_reason(join, config)? {
             log::debug!("Join dynamic filter skipped: {reason}");
             return Ok(None);
@@ -77,10 +106,10 @@ impl DynamicFilterJoinExec {
         Ok(Some(Self::new(join, config.clone())?))
     }
 
-    fn new(join: &HashJoinExec, config: ConfigOptions) -> Result<Self> {
+    fn new(join: &HashJoinExec, config: impl Into<Option<ConfigOptions>>) -> Result<Self> {
         Ok(Self {
             template: join.builder().reset_state().build()?,
-            config,
+            dynamic_filter_config: config.into(),
             metrics: ExecutionPlanMetricsSet::new(),
         })
     }
@@ -100,7 +129,7 @@ impl DynamicFilterJoinExec {
                 .reset_state()
                 .with_new_children(vec![Arc::clone(self.template.left()), probe])?
                 .build()?,
-            config: self.config.clone(),
+            dynamic_filter_config: self.dynamic_filter_config.clone(),
             metrics: self.metrics.clone(),
         }))
     }
@@ -112,8 +141,10 @@ impl DynamicFilterJoinExec {
         ));
         let probe =
             place_early_filter(self.template.right(), Arc::clone(&predicate), &self.metrics)?;
-        let reader =
-            try_attach_parquet_reader_filter(&probe, Arc::clone(&predicate), &self.config)?;
+        let Some(config) = &self.dynamic_filter_config else {
+            return datafusion::common::internal_err!("Missing dynamic filter configuration");
+        };
+        let reader = try_attach_parquet_reader_filter(&probe, Arc::clone(&predicate), config)?;
         let reader_filter_attached = reader.is_some();
         let consumer = Arc::new(DynamicFilterExec::new(
             reader.unwrap_or(probe),
@@ -133,6 +164,27 @@ impl DynamicFilterJoinExec {
         Ok(RuntimeDynamicFilterJoin {
             join,
             reader_filter_attached,
+        })
+    }
+
+    fn execute_join(
+        &self,
+        join: &HashJoinExec,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        if self.dynamic_filter_config.is_some()
+            && !streams_checked_nested_timestamps(self.template.right().as_ref())
+        {
+            return join.execute(partition, context);
+        }
+        // Replace the physical probe after runtime filter placement. The builder
+        // retains the live predicate and the metric handles for this execution.
+        defer_timestamp_overflow(Arc::clone(join.right()), |probe| {
+            join.builder()
+                .with_new_children(vec![Arc::clone(join.left()), probe])?
+                .build()?
+                .execute(partition, context)
         })
     }
 
@@ -165,7 +217,7 @@ impl DynamicFilterJoinExec {
             context.window_functions().clone(),
             context.runtime_env(),
         ));
-        let result = join.execute(partition, context);
+        let result = self.execute_join(&join, partition, context);
         // HashJoinExec registers its metrics synchronously in execute(). Keep the
         // live counters, including on error, without retaining the producer plan.
         for metric in join.metrics().unwrap_or_default().iter() {
@@ -190,14 +242,28 @@ impl DynamicFilterJoinExec {
 
 impl DisplayAs for DynamicFilterJoinExec {
     fn fmt_as(&self, t: DisplayFormatType, f: &mut Formatter) -> std::fmt::Result {
-        write!(f, "CometDynamicFilterJoinExec: ")?;
+        if self.dynamic_filter_config.is_some() {
+            write!(f, "CometDynamicFilterJoinExec: ")?;
+        }
         self.template.fmt_as(t, f)
     }
 }
 
 impl ExecutionPlan for DynamicFilterJoinExec {
     fn name(&self) -> &str {
-        "CometDynamicFilterJoinExec"
+        if self.dynamic_filter_config.is_some() {
+            "CometDynamicFilterJoinExec"
+        } else {
+            self.template.name()
+        }
+    }
+
+    // Runtime filter placement only descends through a verified dynamic inner join.
+    // Preserve an ordinary join's identity for that walk and for ordering checks.
+    fn downcast_delegate(&self) -> Option<&dyn ExecutionPlan> {
+        self.dynamic_filter_config
+            .is_none()
+            .then_some(&self.template)
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {
@@ -248,14 +314,17 @@ impl ExecutionPlan for DynamicFilterJoinExec {
             .reset_state()
             .with_new_children(children)?
             .build()?;
-        match Self::try_new(&join, &self.config)? {
+        match Self::try_wrap(&join, self.dynamic_filter_config.as_ref())? {
             Some(wrapper) => Ok(Arc::new(wrapper)),
             None => Ok(Arc::new(join)),
         }
     }
 
     fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(Self::new(&self.template, self.config.clone())?))
+        Ok(Arc::new(Self::new(
+            &self.template,
+            self.dynamic_filter_config.clone(),
+        )?))
     }
 
     fn execute(
@@ -263,6 +332,9 @@ impl ExecutionPlan for DynamicFilterJoinExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
+        if self.dynamic_filter_config.is_none() {
+            return self.execute_join(&self.template, partition, context);
+        }
         let runtime = self.build_runtime_join()?;
         let attachment_metric = if runtime.reader_filter_attached {
             "dynamic_filter_join_filters_attached"
@@ -276,7 +348,11 @@ impl ExecutionPlan for DynamicFilterJoinExec {
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
-        Some(self.metrics.clone_inner())
+        if self.dynamic_filter_config.is_some() {
+            Some(self.metrics.clone_inner())
+        } else {
+            self.template.metrics()
+        }
     }
 
     fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {

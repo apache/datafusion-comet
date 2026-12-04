@@ -30,9 +30,11 @@ use datafusion::datasource::physical_plan::parquet::{
     ParquetAccessPlan, RowGroupAccess, RowGroupAccessPlanFilter,
 };
 use datafusion::datasource::physical_plan::{FileScanConfig, FileSource};
+use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_expr::{
     projection::ProjectionExprs, EquivalenceProperties, LexOrdering, PhysicalExpr, PhysicalSortExpr,
 };
+use datafusion::physical_plan::{execution_plan::EmissionType, ExecutionPlan};
 use datafusion::physical_plan::{
     filter_pushdown::FilterPushdownPropagation,
     metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder},
@@ -78,6 +80,19 @@ impl SparkReaderBatchSize {
         // original window, whose distinct values fit the Arrow dictionary key.
         num::integer::gcd(self.spark, self.comet)
     }
+}
+
+pub(crate) fn streams_checked_nested_timestamps(plan: &dyn ExecutionPlan) -> bool {
+    if let Some(scan) = plan.downcast_ref::<DataSourceExec>() {
+        return scan
+            .downcast_to_file_source::<ParquetErrorContext>()
+            .is_some_and(|(config, _)| SparkReaderBatchSize::for_scan(config).is_some());
+    }
+    plan.properties().emission_type != EmissionType::Final
+        && plan
+            .children()
+            .iter()
+            .any(|child| streams_checked_nested_timestamps(child.as_ref()))
 }
 
 /// Delegate scan planning and pushdown to ParquetSource, wrapping only its per-file work.
@@ -344,8 +359,10 @@ impl MorselPlanner for FilePlanner {
         // before decoding rows. The replacement uses the marked footer.
         if let Some(next) = &replan {
             if let Some(footer) = next.footer.0.get() {
-                inner = next.morselizer.plan_file(next.file.clone())?;
+                // A concurrent metrics snapshot can see the replacement's counters
+                // as soon as plan_file registers them.
                 next.replans.add(1);
+                inner = next.morselizer.plan_file(next.file.clone())?;
                 windows = SparkWindows::for_file(next.size, &next.file, footer.row_groups());
                 replan = None;
             }

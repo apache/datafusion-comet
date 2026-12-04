@@ -37,7 +37,7 @@ mod sample;
 
 pub use expand::ExpandExec;
 pub use explode::ExplodeExec;
-pub use filter::CometFilterExec;
+pub use filter::{defer_timestamp_overflow, CometFilterExec};
 pub use membership_key_reduction::MembershipKeyReductionExec;
 pub use projection::CometProjectionExec;
 pub use range::{range_exec, range_sort_expr};
