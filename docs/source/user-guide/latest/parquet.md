@@ -341,7 +341,8 @@ With `spark.comet.write.parquet.enabled=true`:
   queries can return the table's previous contents until `REFRESH TABLE`
   ([#6315](https://github.com/apache/datafusion-comet/issues/6315)).
 - **Most of Spark's Parquet writer properties are ignored.** Page size, dictionary, writer
-  version and statistics settings never reach the native writer
+  version and statistics settings never reach the native writer. `parquet.block.size` is ignored
+  on HDFS, where the writer closes a row group after every batch
   ([#5304](https://github.com/apache/datafusion-comet/issues/5304)).
 - **An input with no partitions writes no file.** Spark writes one file that holds the schema
   ([#5303](https://github.com/apache/datafusion-comet/issues/5303)).
