@@ -716,9 +716,12 @@ share (<code class="docutils literal notranslate"><span class="pre">SharedDecode
 container RSS that neither Spark’s <code class="docutils literal notranslate"><span class="pre">TaskMemoryManager</span></code> nor Comet’s native memory pool sees. In
 practice the volume is modest, a batch at a time per stream, but there is no ceiling and no
 backpressure. A broadcast is the largest case: a task that reads one holds all of it decoded, and
-the tasks of an executor that read it at the same time share one such copy. The executor’s memory
-usage log reports the allocator’s total, and the part of it charged to the import allocator
-described below, so that the overhead can be sized for it.</p>
+the tasks of an executor that read it at the same time share one such copy. The executor keeps that
+copy after the last of those tasks completes, so that later tasks read it too, until Spark removes
+the broadcast from the executor and its memory store closes the <code class="docutils literal notranslate"><span class="pre">CometBroadcastValue</span></code>. It caps the
+kept copies of all broadcasts at <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.broadcastExchange.shareDecoded.maxIdleSize</span></code>. The
+executor’s memory usage log reports the allocator’s total, and the part of it charged to the import
+allocator described below, so that the overhead can be sized for it.</p>
 <p>The opt-in broadcast producer batching path also retains native decoded shuffle arrays outside
 the execution pool. Each group is bounded by <code class="docutils literal notranslate"><span class="pre">min(spark.comet.batchSize,</span> <span class="pre">65536)</span></code> rows, 8 MiB of
 retained/copy estimates, and 1,024 input batches, then concatenated once before Arrow export.

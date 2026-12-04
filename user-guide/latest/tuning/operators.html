@@ -951,9 +951,19 @@ Extending reduction to those joins or across small batches is separate follow-up
 <p>Comet broadcasts the build side of a broadcast join as Arrow IPC batches, which each task that reads the broadcast
 decodes before building its hash table. By default, the tasks of an executor that read a broadcast at the same time
 share one decoded copy of it. The first of them decodes the broadcast, and the others wait for that decode and read the
-same buffers. The copy is freed when the last of these tasks completes, so a task that starts after that decodes the
-broadcast again. Each task still builds its own hash table.</p>
-<p>Set <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.broadcastExchange.shareDecoded.enabled=false</span></code> to have every task decode the whole broadcast for
+same buffers. When the last of these tasks completes, the executor keeps the copy, so that a task that starts later,
+such as one of the next wave of tasks of the same stage, reads it instead of decoding the broadcast again. The executor
+frees the copy when Spark removes the broadcast from it: when the broadcast is unpersisted or destroyed, or when the
+driver cleans it up. The driver cleans up a broadcast only after it garbage-collects it, which can be long after the
+query that used it. Each task still builds its own hash table.</p>
+<p>The kept copies are JVM-side Arrow memory that neither Spark nor Comet’s memory pools account for. The kept copies of
+all broadcasts on an executor are capped by <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.broadcastExchange.shareDecoded.maxIdleSize</span></code>, 32 MiB by
+default, which is what bounds them in a long-running application. A copy larger than the cap is freed as soon as no
+task holds it, and keeping a copy frees the copies that have been kept longest until the rest fit. Each query builds
+its own broadcasts, so the copies that save decodes are those of the stage that is running. Raise the cap when the
+broadcasts that one stage reads together decode to more than it, if the executor’s memory overhead has room for them.
+Set the cap to <code class="docutils literal notranslate"><span class="pre">0</span></code> to free the copy as soon as no task holds it. Set
+<code class="docutils literal notranslate"><span class="pre">spark.comet.exec.broadcastExchange.shareDecoded.enabled=false</span></code> to have every task decode the whole broadcast for
 itself.</p>
 <section id="broadcast-compression">
 <h4>Broadcast compression<a class="headerlink" href="#broadcast-compression" title="Link to this heading">#</a></h4>
