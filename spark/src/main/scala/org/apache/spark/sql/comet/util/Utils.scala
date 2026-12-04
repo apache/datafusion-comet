@@ -402,8 +402,7 @@ object Utils extends CometTypeShim with Logging {
   private[comet] case class CoalesceTarget(
       rows: Int,
       allocatorLimit: Long,
-      acceptSchema: Schema => Boolean,
-      checkCancelled: () => Unit)
+      acceptSchema: Schema => Boolean)
 
   /**
    * Coalesces many small Arrow IPC batches into as few batches as Arrow can hold for
@@ -437,7 +436,8 @@ object Utils extends CometTypeShim with Logging {
   private[comet] def coalesceGroup(
       input: Iterator[ChunkedByteBuffer],
       target: Option[CoalesceTarget],
-      maxValueBytes: Long = MaxCoalescedValueBytes): (Array[ChunkedByteBuffer], Long, Long) = {
+      maxValueBytes: Long = MaxCoalescedValueBytes,
+      checkCancelled: () => Unit = () => ()): (Array[ChunkedByteBuffer], Long, Long) = {
     val buffers = input.filterNot(_.size == 0).toArray
     if (buffers.isEmpty) {
       return (Array.empty, 0L, 0L)
@@ -487,7 +487,7 @@ object Utils extends CometTypeShim with Logging {
 
       try {
         for (bytes <- buffers) {
-          target.foreach(_.checkCancelled())
+          checkCancelled()
           val compressedInputStream =
             new DataInputStream(codec.compressedInputStream(bytes.toInputStream()))
           val reader =

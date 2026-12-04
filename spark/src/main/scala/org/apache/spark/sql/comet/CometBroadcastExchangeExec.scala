@@ -170,24 +170,19 @@ case class CometBroadcastExchangeExec(
         // when there are hundreds of writer tasks and partitions. See the scaladoc
         // on coalesceBroadcastBatches for details.
         val maxBytes = maxBroadcastTableBytes(conf)
-        val parallel =
+        val (batches, coalescedBatches, coalescedRows) =
           if (CometConf.COMET_BROADCAST_PARALLEL_COALESCE_ENABLED.get(conf) &&
             mode.isInstanceOf[HashedRelationBroadcastMode]) {
-            ParallelBroadcastCoalescer.coalesce(
+            val (result, groups) = ParallelBroadcastCoalescer.coalesce(
               countsAndBytes,
               schema,
               maxBytes,
               () => relationFuture.isCancelled)
-          } else {
-            None
-          }
-        val (batches, coalescedBatches, coalescedRows) = parallel match {
-          case Some(result) =>
-            longMetric("numParallelCoalesceGroups") += result._1.length.toLong
+            longMetric("numParallelCoalesceGroups") += groups.toLong
             result
-          case None =>
+          } else {
             Utils.coalesceBroadcastBatches(countsAndBytes.iterator.map(_._2))
-        }
+          }
         longMetric("numCoalescedBatches") += coalescedBatches
         longMetric("numCoalescedRows") += coalescedRows
 
@@ -204,7 +199,8 @@ case class CometBroadcastExchangeExec(
         longMetric("buildTime") += NANOSECONDS.toMillis(beforeBroadcast - beforeBuild)
 
         // SPARK-39983 - Broadcast the relation without caching the unserialized object.
-        if (parallel.isDefined && relationFuture.isCancelled) {
+        // Cancelling Spark's future need not interrupt the thread doing a serial retry.
+        if (relationFuture.isCancelled) {
           throw new CancellationException("Broadcast exchange cancelled")
         }
         val broadcasted = sparkContext

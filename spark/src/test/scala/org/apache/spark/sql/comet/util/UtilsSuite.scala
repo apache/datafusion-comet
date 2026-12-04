@@ -146,6 +146,53 @@ class UtilsSuite extends CometTestBase {
     assert(CometArrowAllocator.getAllocatedMemory == before)
   }
 
+  test("parallel coalescing releases live buffers and the driver slot on cancellation") {
+    // Reuse one compressed stream. The values total just over 64 MiB, so the four
+    // rounded IPC bodies cost as much as the single rounded body on the serial path.
+    val n = 128 * 1024 + 1
+    val vector = new IntVector("key", CometArrowAllocator)
+    vector.allocateNew(n)
+    vector.set(0, 42)
+    vector.setValueCount(n)
+    val batch = new ColumnarBatch(Array(cometVector(vector)), n)
+    val stream =
+      try Utils.serializeBatches(Iterator(batch)).next()
+      finally batch.close()
+    val inputs = Array.fill(128)(stream)
+    val schema = new StructType().add("key", IntegerType)
+    val before = CometArrowAllocator.getAllocatedMemory
+    def hasBuffers: Boolean = CometArrowAllocator.getAllocatedMemory > before
+
+    // The callback runs between streams, while the worker still owns its destination.
+    intercept[CancellationException] {
+      ParallelBroadcastCoalescer.coalesce(inputs, schema, Long.MaxValue, () => hasBuffers)
+    }
+    assert(CometArrowAllocator.getAllocatedMemory == before)
+
+    // A subsequent exchange must be able to acquire the slot and publish all four groups.
+    val ((streams, batches, rows), groups) =
+      ParallelBroadcastCoalescer.coalesce(inputs, schema, Long.MaxValue, () => false)
+    assert(groups == 4 && streams.length == 4)
+    assert(batches == inputs.length && rows == n.toLong * inputs.length)
+
+    // At the exact wire limit the exchange discards all four outputs and retries serially.
+    val limit = streams.iterator.map(_.size).sum
+    val driver = Thread.currentThread()
+    intercept[CancellationException] {
+      ParallelBroadcastCoalescer.coalesce(
+        inputs,
+        schema,
+        limit,
+        () => (Thread.currentThread() eq driver) && hasBuffers)
+    }
+    assert(CometArrowAllocator.getAllocatedMemory == before)
+    val ((serial, count, total), used) =
+      ParallelBroadcastCoalescer.coalesce(inputs, schema, limit, () => false)
+    assert(used == 0 && serial.length == 1)
+    assert(count == batches && total == rows)
+    assert(CometArrowAllocator.getAllocatedMemory == before)
+  }
+
   test("parallel coalescing retries when Arrow rejects the initial vector capacity") {
     // Arrow reads this JVM-wide limit once when BaseValueVector initializes.
     val key = "arrow.vector.max_allocation_bytes"

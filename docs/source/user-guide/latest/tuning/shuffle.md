@@ -83,8 +83,13 @@ estimate when unset. This limit excludes codec buffers and other work on the dri
 
 Check the number of parallel coalescing groups in the broadcast exchange metrics. Four means
 the driver produced four streams in input order. Zero means it used ordinary coalescing.
-Measure the whole join because executors may need extra time and memory to combine the
-four batches.
+
+Measure the whole join and executor memory before enabling this setting. With
+`spark.comet.exec.broadcastExchange.shareDecoded.enabled` on, tasks on an executor share
+the decoded batches. A hash join can use a single batch directly. With four batches, each
+concurrent join task copies the build columns into its own combined batch. For example,
+eight tasks joining on the same 96 MiB of build columns can use another 768 MiB for those
+copies. The driver memory check does not cover them.
 
 ### Columnar (JVM) Shuffle
 

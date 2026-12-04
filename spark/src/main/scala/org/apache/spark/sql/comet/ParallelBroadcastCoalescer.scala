@@ -45,7 +45,30 @@ private[comet] object ParallelBroadcastCoalescer {
   type Input = (Long, ChunkedByteBuffer)
   type Result = (Array[ChunkedByteBuffer], Long, Long)
 
+  private def checkCancelled(cancelled: () => Boolean): Unit = {
+    if (cancelled() || Thread.currentThread().isInterrupted) {
+      throw new CancellationException("Broadcast exchange cancelled")
+    }
+  }
+
+  /** Returns the broadcast and the number of parallel groups used, or zero for serial. */
   def coalesce(
+      inputs: Array[Input],
+      schema: StructType,
+      wireLimit: Long,
+      cancelled: () => Boolean): (Result, Int) = {
+    tryParallel(inputs, schema, wireLimit, cancelled) match {
+      case Some(result) => (result, result._1.length)
+      case None =>
+        val serial = Utils.coalesceGroup(
+          inputs.iterator.map(_._2),
+          None,
+          checkCancelled = () => checkCancelled(cancelled))
+        (serial, 0)
+    }
+  }
+
+  private def tryParallel(
       inputs: Array[Input],
       schema: StructType,
       wireLimit: Long,
@@ -108,11 +131,6 @@ private[comet] object ParallelBroadcastCoalescer {
       limits: Array[Long],
       wireLimit: Long,
       cancelled: () => Boolean): Option[Result] = {
-    def checkCancelled(): Unit = {
-      if (cancelled() || Thread.currentThread().isInterrupted) {
-        throw new CancellationException("Broadcast exchange cancelled")
-      }
-    }
     val types = schema.fields.iterator.map(f => Utils.toArrowType(f.dataType, "UTC")).toList
     val schemas = new Array[Schema](groups.length)
     val results = new Array[Result](groups.length)
@@ -129,9 +147,11 @@ private[comet] object ParallelBroadcastCoalescer {
                 s => {
                   schemas(i) = s
                   s.getFields.asScala.iterator.map(_.getType).toList == types
-                },
-                () => checkCancelled())
-              results(i) = Utils.coalesceGroup(groups(i).iterator.map(_._2), Some(target))
+                })
+              results(i) = Utils.coalesceGroup(
+                groups(i).iterator.map(_._2),
+                Some(target),
+                checkCancelled = () => checkCancelled(cancelled))
             } catch {
               case t: Throwable => errors(i) = t
             }
@@ -166,7 +186,7 @@ private[comet] object ParallelBroadcastCoalescer {
     val failures = errors.filter(_ != null)
     failures.find(t => !NonFatal(t)).foreach(t => throw t)
     failures.find(t => !t.isInstanceOf[OutOfMemoryException]).foreach(t => throw t)
-    checkCancelled()
+    checkCancelled(cancelled)
     if (failures.nonEmpty || results.exists(_._2 == 0) || schemas.distinct.length != 1) {
       return None
     }
