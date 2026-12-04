@@ -23,8 +23,8 @@ use crate::parquet::datetime_rebase::{
 use crate::parquet::field_resolver::{duplicate_name_error, FieldClaim, FieldResolver};
 use crate::parquet::name_fold::{fold_name, fold_names, fold_schema_names};
 use crate::parquet::parquet_support::{
-    duplicate_parquet_field_error, field_id, has_timestamp_unit, match_struct_fields,
-    spark_parquet_convert, SparkParquetOptions,
+    duplicate_parquet_field_error, field_id, has_timestamp_unit, is_binary_string_source,
+    match_struct_fields, spark_parquet_convert, SparkParquetOptions,
 };
 use arrow::array::new_empty_array;
 use arrow::compute::can_cast_types;
@@ -1620,6 +1620,11 @@ impl SparkPhysicalExprAdapter {
                 return Ok(Transformed::no(expr));
             }
 
+            // Plain Binary already uses the replacement decoder in the scalar cast.
+            let needs_binary_decode = target_type == &DataType::Utf8
+                && physical_type != &DataType::Binary
+                && is_binary_string_source(physical_type);
+
             // Complex casts (including changes in list representation), timestamp tz relabel
             // (e.g. Timestamp(us, None) -> Timestamp(us, Some("UTC")) for INT96 reads), and
             // Timestamp -> Int64
@@ -1644,7 +1649,8 @@ impl SparkPhysicalExprAdapter {
                     | (DataType::Map(_, _), DataType::Map(_, _))
                     | (DataType::Timestamp(_, _), DataType::Timestamp(_, _))
                     | (DataType::Timestamp(_, _), DataType::Int64)
-            ) {
+            ) || needs_binary_decode
+            {
                 let comet_cast: Arc<dyn PhysicalExpr> = Arc::new(
                     CometCastColumnExpr::try_new(
                         child,
@@ -3217,6 +3223,66 @@ pub(crate) mod test {
         spark_parquet_options.allow_cast_unsigned_ints = true;
         let mut stream = scan_parquet(batch, required_schema, spark_parquet_options)?;
         stream.next().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn adapted_binary_columns_decode_invalid_utf8() -> Result<(), DataFusionError> {
+        let values = BinaryArray::from(vec![
+            Some("café".as_bytes()),
+            None,
+            Some(b"A\xed\xa0\x80B".as_slice()),
+        ]);
+        let required_schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]));
+        let expected = StringArray::from(vec![Some("café"), None, Some("A\u{fffd}B")]);
+        let dictionary_type =
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::LargeBinary));
+
+        // DataFusion's binary-to-string coercion matches names exactly and skips dictionaries.
+        // These columns reach Comet's case-insensitive schema adapter as binary.
+        for (name, binary_type) in [
+            ("S", DataType::LargeBinary),
+            ("S", DataType::BinaryView),
+            ("s", dictionary_type.clone()),
+        ] {
+            let column = arrow::compute::cast(&values, &binary_type)?;
+            let batch = RecordBatch::try_from_iter([(name, column)])?;
+            let read = roundtrip(&batch, Arc::clone(&required_schema)).await?;
+            let strings = read.column(0).as_string::<i32>();
+            assert_eq!(strings, &expected, "{binary_type}");
+        }
+
+        let batch = RecordBatch::try_from_iter([("s", new_null_array(&dictionary_type, 3))])?;
+        let read = roundtrip(&batch, required_schema).await?;
+        assert_eq!(read.column(0).null_count(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn dictionary_binary_to_string_reports_full_size_on_overflow() -> Result<(), DataFusionError> {
+        // Each non-null key references 264,000 replacement bytes. Arrow checks
+        // the offsets before allocating the expanded buffer (#7254).
+        let wide = vec![0xFF; 88_000];
+        let values = BinaryArray::from(vec![wide.as_slice()]);
+        let mut keys = vec![Some(0); 8192];
+        keys[0] = None;
+        let keys = Int32Array::from(keys);
+        for value_type in [DataType::Binary, DataType::LargeBinary] {
+            let values = arrow::compute::cast(&values, &value_type)?;
+            let input = DictionaryArray::<Int32Type>::new(keys.clone(), values);
+            let expr = rewrite_events_column(
+                input.data_type().clone(),
+                DataType::Utf8,
+                default_options(),
+            )?;
+            let batch = RecordBatch::try_from_iter([("events", Arc::new(input) as ArrayRef)])?;
+            let error = expr.evaluate(&batch).unwrap_err().to_string();
+            assert!(error.contains("2162424000 bytes"), "{value_type}: {error}");
+            assert!(
+                error.contains("spark.comet.batchSize"),
+                "{value_type}: {error}"
+            );
+        }
+        Ok(())
     }
 
     /// A file whose Arrow schema declares dictionary-typed string and binary columns reads
