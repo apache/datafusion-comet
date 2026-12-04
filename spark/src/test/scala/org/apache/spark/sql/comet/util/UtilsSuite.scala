@@ -21,6 +21,7 @@ package org.apache.spark.sql.comet.util
 
 import java.nio.channels.ClosedByInterruptException
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.CancellationException
 
 import scala.jdk.CollectionConverters._
 
@@ -33,6 +34,7 @@ import org.apache.arrow.vector.ipc.message.ArrowFieldNode
 import org.apache.arrow.vector.types.pojo.{ArrowType, DictionaryEncoding, Field, FieldType}
 import org.apache.spark.SparkException
 import org.apache.spark.sql.CometTestBase
+import org.apache.spark.sql.comet.ParallelBroadcastCoalescer
 import org.apache.spark.sql.execution.vectorized.ConstantColumnVector
 import org.apache.spark.sql.types.{BinaryType, IntegerType, StringType, StructField, StructType, TimestampType}
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
@@ -101,6 +103,60 @@ class UtilsSuite extends CometTestBase {
 
     val decoded = coalesced.iterator.flatMap(b => Utils.decodeBatches(b, "test")).toSeq
     assert(decoded.map(_.numRows()).sum == expected)
+  }
+
+  private def intStream(value: Int, name: String = "key"): (Long, ChunkedByteBuffer) = {
+    val vector = new IntVector(name, CometArrowAllocator)
+    vector.allocateNew(2)
+    vector.set(0, value)
+    vector.setNull(1)
+    vector.setValueCount(2)
+    val batch = new ColumnarBatch(Array(cometVector(vector)), 2)
+    try Utils.serializeBatches(Iterator(batch)).next()
+    finally batch.close()
+  }
+
+  test(
+    "parallel coalescing preserves stream order, nulls and counts, and honors the wire limit") {
+    val groups = Array.tabulate(4)(i => Array(intStream(i), intStream(10 + i)))
+    val schema = new StructType().add("key", IntegerType)
+    val limits = Array.fill(groups.length)(Long.MaxValue)
+    def coalesce(limit: Long) =
+      ParallelBroadcastCoalescer.coalesceGroups(groups, schema, limits, limit, () => false)
+    val before = CometArrowAllocator.getAllocatedMemory
+    val (streams, batches, rows) = coalesce(Long.MaxValue).get
+    assert(streams.length == 4)
+    assert(batches == 8)
+    assert(rows == 16)
+    streams.zipWithIndex.foreach { case (stream, i) =>
+      val decoded = Utils.decodeBatches(stream, "test")
+      val batch = decoded.next()
+      assert(batch.numRows() == 4)
+      val column = batch.column(0)
+      assert(column.getInt(0) == i && column.isNullAt(1))
+      assert(column.getInt(2) == 10 + i && column.isNullAt(3))
+      assert(!decoded.hasNext)
+    }
+    assert(coalesce(streams.iterator.map(_.size).sum).isEmpty)
+    val (serial, count, total) = Utils.coalesceBroadcastBatches(groups.iterator.flatten.map(_._2))
+    assert(serial.length == 1 && count == batches && total == rows)
+    assert(CometArrowAllocator.getAllocatedMemory == before)
+  }
+
+  test("parallel coalescing discards all groups on allocation refusal or mismatched schemas") {
+    val groups = Array(Array(intStream(0)), Array(intStream(1)))
+    val schema = new StructType().add("key", IntegerType)
+    val limits = Array.fill(groups.length)(Long.MaxValue)
+    def coalesce(cancelled: () => Boolean) =
+      ParallelBroadcastCoalescer.coalesceGroups(groups, schema, limits, Long.MaxValue, cancelled)
+    val before = CometArrowAllocator.getAllocatedMemory
+    limits(0) = 1L
+    assert(coalesce(() => false).isEmpty)
+    limits(0) = Long.MaxValue
+    intercept[CancellationException](coalesce(() => true))
+    groups(0)(0) = intStream(0, "different")
+    assert(coalesce(() => false).isEmpty)
+    assert(CometArrowAllocator.getAllocatedMemory == before)
   }
 
   test("serializeBatches rebases offsets that start past zero") {

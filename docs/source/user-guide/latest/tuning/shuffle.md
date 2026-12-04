@@ -68,6 +68,24 @@ selected shuffle partitions and row order. Large batches pass through without a 
 Reader buffers are outside Spark's execution memory pool. The contributor guide describes the
 [grouping limits and memory lifetime](../../../contributor-guide/memory_management.md).
 
+### Combining broadcast batches on the driver
+
+The experimental `spark.comet.exec.broadcastExchange.parallelCoalesce.enabled` setting lets
+four driver threads combine large hash broadcasts in parallel. It is disabled by default.
+It can help when the build time of a broadcast exchange is high and many small Arrow IPC
+streams reach the driver. It works independently of producer batching.
+
+The build must contain at least 16 streams and an estimated 64 MiB of decoded data, with
+only INT, BIGINT, FLOAT, DOUBLE or BOOLEAN columns. One exchange per driver can use the
+threads at a time. The driver checks estimated heap space and limits Arrow allocations for
+the workers to at most half of `spark.driver.memoryOverhead`, using 384 MiB as the overhead
+estimate when unset. This limit excludes codec buffers and other work on the driver.
+
+Check the number of parallel coalescing groups in the broadcast exchange metrics. Four means
+the driver produced four streams in input order. Zero means it used ordinary coalescing.
+Measure the whole join because executors may need extra time and memory to combine the
+four batches.
+
 ### Columnar (JVM) Shuffle
 
 Comet Columnar shuffle is JVM-based and supports `HashPartitioning`, `RoundRobinPartitioning`, `RangePartitioning`, and

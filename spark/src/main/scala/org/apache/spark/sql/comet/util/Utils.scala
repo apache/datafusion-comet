@@ -399,6 +399,12 @@ object Utils extends CometTypeShim with Logging {
    */
   private val MaxCoalescedValueBytes = 1L << 30
 
+  private[comet] case class CoalesceTarget(
+      rows: Int,
+      allocatorLimit: Long,
+      acceptSchema: Schema => Boolean,
+      checkCancelled: () => Unit)
+
   /**
    * Coalesces many small Arrow IPC batches into as few batches as Arrow can hold for
    * broadcasting, usually one.
@@ -425,6 +431,12 @@ object Utils extends CometTypeShim with Logging {
    */
   def coalesceBroadcastBatches(
       input: Iterator[ChunkedByteBuffer],
+      maxValueBytes: Long = MaxCoalescedValueBytes): (Array[ChunkedByteBuffer], Long, Long) =
+    coalesceGroup(input, None, maxValueBytes)
+
+  private[comet] def coalesceGroup(
+      input: Iterator[ChunkedByteBuffer],
+      target: Option[CoalesceTarget],
       maxValueBytes: Long = MaxCoalescedValueBytes): (Array[ChunkedByteBuffer], Long, Long) = {
     val buffers = input.filterNot(_.size == 0).toArray
     if (buffers.isEmpty) {
@@ -432,7 +444,7 @@ object Utils extends CometTypeShim with Logging {
     }
 
     val allocator = org.apache.comet.CometArrowAllocator
-      .newChildAllocator("broadcast-coalesce", 0, Long.MaxValue)
+      .newChildAllocator("broadcast-coalesce", 0, target.fold(Long.MaxValue)(_.allocatorLimit))
     try {
       var schema: Schema = null
       var targetRoot: VectorSchemaRoot = null
@@ -475,6 +487,7 @@ object Utils extends CometTypeShim with Logging {
 
       try {
         for (bytes <- buffers) {
+          target.foreach(_.checkCancelled())
           val compressedInputStream =
             new DataInputStream(codec.compressedInputStream(bytes.toInputStream()))
           val reader =
@@ -503,8 +516,16 @@ object Utils extends CometTypeShim with Logging {
               if (targetRoot == null) {
                 // Every coalesced batch takes the first one's schema, so a batch that does not
                 // match it still leaves the broadcast uncoalesced.
-                if (schema == null) schema = sourceRoot.getSchema
+                if (schema == null) {
+                  schema = sourceRoot.getSchema
+                  if (target.exists(t => !t.acceptSchema(schema))) {
+                    return (buffers, 0L, 0L)
+                  }
+                }
                 targetRoot = VectorSchemaRoot.create(schema, allocator)
+                target.foreach { t =>
+                  targetRoot.getFieldVectors.asScala.foreach(_.setInitialCapacity(t.rows))
+                }
                 targetRoot.allocateNew()
               }
               try {
