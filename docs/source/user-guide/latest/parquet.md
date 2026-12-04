@@ -303,13 +303,20 @@ for production, so do not turn it off to avoid an entry on this page.
   (roughly 1677 to 2262) in legacy lists, such as those written by Hive or by Spark with
   `spark.sql.parquet.writeLegacyFormat=true`
   ([#7029](https://github.com/apache/datafusion-comet/issues/7029)).
+- **Decimal-annotated BINARY read as STRING.** When an explicit read schema requests `STRING` for
+  a top-level, variable-length `BINARY` column annotated as `DECIMAL`, Spark returns the stored
+  bytes. With `spark.sql.parquet.binaryAsString=false`, Comet formats the decimal value as text.
+  For example, Comet reads `X'0041'` in a `DECIMAL(4,0)` column as `"65"` (`X'3635'`)
+  ([#7854](https://github.com/apache/datafusion-comet/issues/7854)).
 - **BINARY values that are not valid UTF-8, read as STRING.** This applies to a BINARY column
   without the UTF8 annotation that is read as `string`, through the read schema or
   `spark.sql.parquet.binaryAsString=true`. Spark keeps the bytes. In a struct field, list element
   or map value, Comet replaces each ill-formed sequence with `U+FFFD`, as described in
   [Strings with non-UTF-8 bytes](compatibility/index.md#strings-with-non-utf-8-bytes). With
   `spark.sql.parquet.binaryAsString=true`, Comet also replaces these sequences in top-level columns
-  it reads as Arrow `Binary`. A top-level `BINARY` column with a `JSON` annotation or an embedded
+  it reads as Arrow `Binary`. [arrow-rs #12047](https://github.com/apache/arrow-rs/issues/12047)
+  tracks the request to support this replacement in the Parquet reader.
+  A top-level `BINARY` column with a `JSON` annotation or an embedded
   `ARROW:schema` that declares it `Utf8` reaches Arrow without UTF-8 validation even with the
   setting on. With the setting off, top-level values read through an explicit string schema can
   reach an Arrow string array unchecked. Map keys at any depth keep their bytes with either setting,

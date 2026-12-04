@@ -185,8 +185,9 @@ with the configuration off. The default `false` value continues to return unanno
 With `binaryAsString` enabled, an explicit top-level `STRING` request for a variable-length Parquet
 `BINARY` column annotated as `DECIMAL` reads the stored bytes, including any leading zero bytes.
 The scan skips the column's decimal min/max statistics because numeric order can differ from byte order.
-For an encrypted file, the scan rereads the footer with the byte schema. A conflicting embedded
-Arrow string type for that decimal column raises a read error on encrypted files.
+If an embedded `ARROW:schema` declares the column as `Utf8`, the scan corrects the hint so Arrow
+returns the stored bytes. For encrypted files, the scan rereads the footer with the byte schema
+and preserves the file decryptor when updating the hint.
 
 **Filter pushdown.** While the configuration is enabled, the scan rewrites `=`, `IN` and
 `IS [NOT] NULL` on a top-level string column to compare raw bytes, so `value = 'one'` becomes
