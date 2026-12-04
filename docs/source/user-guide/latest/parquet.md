@@ -303,6 +303,11 @@ for production, so do not turn it off to avoid an entry on this page.
   (roughly 1677 to 2262) in legacy lists, such as those written by Hive or by Spark with
   `spark.sql.parquet.writeLegacyFormat=true`
   ([#7029](https://github.com/apache/datafusion-comet/issues/7029)).
+- **Decimal-annotated BINARY read as STRING.** When an explicit read schema requests `STRING` for
+  a top-level, variable-length `BINARY` column annotated as `DECIMAL`, Spark returns the stored
+  bytes. With `spark.sql.parquet.binaryAsString=false`, Comet formats the decimal value as text.
+  For example, Comet reads `X'0041'` in a `DECIMAL(4,0)` column as `"65"` (`X'3635'`)
+  ([#7854](https://github.com/apache/datafusion-comet/issues/7854)).
 - **BINARY values that are not valid UTF-8, read as STRING.** This applies to a BINARY column
   without the UTF8 annotation that is read as `string`, through the read schema or
   `spark.sql.parquet.binaryAsString=true`. Spark keeps the bytes. In a struct field, list element
