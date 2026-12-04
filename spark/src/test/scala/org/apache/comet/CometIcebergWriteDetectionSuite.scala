@@ -2564,9 +2564,9 @@ class DetectionDelegatingLocationProvider(delegate: LocationProvider) extends Lo
     delegate.newDataLocation(spec, partitionData, filename)
 }
 
-/** A real S3FileIO for data, with local metadata managed by HadoopCatalog. Planning only. */
 class DetectionS3FileIOSubclass extends S3FileIO
 
+/** A real S3FileIO for data, with local metadata managed by HadoopCatalog. Planning only. */
 class DetectionS3FileIOHadoopCatalog extends HadoopCatalog {
   override protected def newTableOps(identifier: TableIdentifier): TableOperations =
     new DetectionS3FileIOTableOperations(super.newTableOps(identifier))
