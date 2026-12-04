@@ -523,10 +523,17 @@ object Utils extends CometTypeShim with Logging {
                   }
                 }
                 targetRoot = VectorSchemaRoot.create(schema, allocator)
-                target.foreach { t =>
-                  targetRoot.getFieldVectors.asScala.foreach(_.setInitialCapacity(t.rows))
+                try {
+                  target.foreach { t =>
+                    targetRoot.getFieldVectors.asScala.foreach(_.setInitialCapacity(t.rows))
+                  }
+                  targetRoot.allocateNew()
+                } catch {
+                  // Arrow checks its per-vector cap even before allocating the target.
+                  // Decline this group so the exchange retries with the original streams.
+                  case _: OversizedAllocationException if target.isDefined =>
+                    return (buffers, 0L, 0L)
                 }
-                targetRoot.allocateNew()
               }
               try {
                 // Appending needs offsets that start at zero, which serializeBatches writes.

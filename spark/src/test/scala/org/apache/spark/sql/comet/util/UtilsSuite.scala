@@ -19,9 +19,12 @@
 
 package org.apache.spark.sql.comet.util
 
+import java.io.File
+import java.lang.management.ManagementFactory
 import java.nio.channels.ClosedByInterruptException
 import java.nio.charset.StandardCharsets
-import java.util.concurrent.CancellationException
+import java.nio.file.Files
+import java.util.concurrent.{CancellationException, TimeUnit}
 
 import scala.jdk.CollectionConverters._
 
@@ -141,6 +144,64 @@ class UtilsSuite extends CometTestBase {
     val (serial, count, total) = Utils.coalesceBroadcastBatches(groups.iterator.flatten.map(_._2))
     assert(serial.length == 1 && count == batches && total == rows)
     assert(CometArrowAllocator.getAllocatedMemory == before)
+  }
+
+  test("parallel coalescing retries when Arrow rejects the initial vector capacity") {
+    // Arrow reads this JVM-wide limit once when BaseValueVector initializes.
+    val key = "arrow.vector.max_allocation_bytes"
+    if (!sys.props.get(key).contains("65536")) {
+      withTempDir { dir =>
+        val java = new File(System.getProperty("java.home"), "bin/java").getAbsolutePath
+        val opens = ManagementFactory.getRuntimeMXBean.getInputArguments.asScala
+          .filter(a => a.startsWith("--add-opens") || a.startsWith("--add-exports"))
+        val cmd = Seq(
+          java,
+          "-Xmx1g",
+          s"-D$key=65536",
+          s"-Djava.library.path=${System.getProperty("java.library.path")}") ++ opens ++ Seq(
+          "-cp",
+          System.getProperty("java.class.path"),
+          "org.scalatest.tools.Runner",
+          "-oW",
+          "-s",
+          getClass.getName,
+          "-z",
+          "parallel coalescing retries")
+        val log = new File(dir, "test.log")
+        val process = new ProcessBuilder(cmd.asJava)
+          .directory(dir)
+          .redirectErrorStream(true)
+          .redirectOutput(log)
+          .start()
+        val exited = process.waitFor(2, TimeUnit.MINUTES)
+        if (!exited) process.destroyForcibly().waitFor()
+        val output = new String(Files.readAllBytes(log.toPath), StandardCharsets.UTF_8)
+        assert(
+          exited && process.exitValue() == 0 && output.contains("Tests: succeeded 1"),
+          output)
+      }
+    } else {
+      // Each source fits in 64 KiB. The destination needs 128 KiB after Arrow rounds up.
+      val vector = new IntVector("key", CometArrowAllocator)
+      vector.allocateNew(8192)
+      vector.setValueCount(8192)
+      val batch = new ColumnarBatch(Array(cometVector(vector)), 8192)
+      val input =
+        try Utils.serializeBatches(Iterator(batch)).next()
+        finally batch.close()
+      val group = Array(input, input)
+      val before = CometArrowAllocator.getAllocatedMemory
+      val result = ParallelBroadcastCoalescer.coalesceGroups(
+        Array(group),
+        new StructType().add("key", IntegerType),
+        Array(Long.MaxValue),
+        Long.MaxValue,
+        () => false)
+      assert(result.isEmpty)
+      val (serial, batches, rows) = Utils.coalesceBroadcastBatches(group.iterator.map(_._2))
+      assert(serial.sameElements(group.map(_._2)) && batches == 0 && rows == 0)
+      assert(CometArrowAllocator.getAllocatedMemory == before)
+    }
   }
 
   test("parallel coalescing discards all groups on allocation refusal or mismatched schemas") {
