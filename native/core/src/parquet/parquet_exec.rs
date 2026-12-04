@@ -122,6 +122,11 @@ pub(crate) fn init_datasource_exec(
         encryption_enabled,
         &session_config.options().execution.parquet,
     );
+    spark_parquet_options.checked_dictionary_timestamp_overflow = file_groups
+        .iter()
+        .flatten()
+        .next()
+        .is_some_and(|file| file.extensions.get::<SparkReaderBatchSize>().is_some());
     spark_parquet_options.use_field_id = use_field_id;
     // Spark can discard filtered-out values before timestamp conversion using statistics,
     // dictionary, and row-level filters. Comet cannot mirror every pruning path, so applying
@@ -129,11 +134,6 @@ pub(crate) fn init_datasource_exec(
     // existing safe cast for filtered scans and use checked conversion only when every value is
     // necessarily read.
     spark_parquet_options.checked_timestamp_overflow = data_filters.is_none();
-    spark_parquet_options.checked_dictionary_timestamp_overflow = file_groups
-        .iter()
-        .flatten()
-        .next()
-        .is_some_and(|file| file.extensions.get::<SparkReaderBatchSize>().is_some());
     spark_parquet_options.rebase_from_file_metadata = rebase_from_file_metadata;
     spark_parquet_options.datetime_rebase_mode_in_read = datetime_rebase_mode_in_read.to_string();
     spark_parquet_options.int96_rebase_mode_in_read = int96_rebase_mode_in_read.to_string();

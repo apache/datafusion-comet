@@ -182,13 +182,23 @@ case class CometNativeScanExec(
     // NativeScanCommon protobuf. Same approach as FileSourceScanLike.pushedDownFilters
     // (DataSourceScanExec.scala), which resolves ScalarSubquery -> Literal at execution time.
     val commonBytes = {
-      val commonBuilder = nativeOp.getNativeScan.getCommon.toBuilder
-      if (dataFilters.isEmpty) {
+      import org.apache.comet.DataTypeSupport.isComplexType
+
+      val common = nativeOp.getNativeScan.getCommon
+      def requestsNestedTimestamp: Boolean = requiredSchema.exists { field =>
+        isComplexType(field.dataType) &&
+        field.dataType.existsRecursively(dt => dt == TimestampType || dt == TimestampNTZType)
+      }
+      val base = if (dataFilters.isEmpty && requestsNestedTimestamp) {
         val sqlConf = relation.sparkSession.sessionState.conf
         val readSchema = StructType(relation.partitionSchema.fields ++ requiredSchema.fields)
         val vectorized = ParquetUtils.isBatchReadSupportedForSchema(sqlConf, readSchema)
-        commonBuilder.setParquetReaderBatchSize(
-          if (vectorized) sqlConf.parquetVectorizedReaderBatchSize else 1)
+        common.toBuilder
+          .setParquetReaderBatchSize(
+            if (vectorized) sqlConf.parquetVectorizedReaderBatchSize else 1)
+          .build()
+      } else {
+        common
       }
       val scalarSubqueryFilters = dataFilters
         .filter(_.exists(_.isInstanceOf[ExecScalarSubquery]))
@@ -204,6 +214,7 @@ case class CometNativeScanExec(
           Literal.create(s.eval(null), s.dataType)
         })
       if (resolvedFilters.nonEmpty) {
+        val commonBuilder = base.toBuilder
         commonBuilder.setHasDataFilters(true)
         for (filter <- resolvedFilters) {
           exprToProto(filter, output) match {
@@ -212,8 +223,10 @@ case class CometNativeScanExec(
               logWarning(s"Could not serialize resolved scalar subquery filter: $filter")
           }
         }
+        commonBuilder.build().toByteArray
+      } else {
+        base.toByteArray
       }
-      commonBuilder.build().toByteArray
     }
 
     // Get file partitions from CometScanExec (handles bucketing, etc.)

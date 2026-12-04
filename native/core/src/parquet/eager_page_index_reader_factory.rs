@@ -94,11 +94,10 @@
 //! bring it back.
 
 use crate::parquet::datetime_rebase::stamp_int96_leaves;
-use crate::parquet::parquet_support::{
-    projects_nested_dictionary_timestamp_millis, SparkParquetOptions,
-};
+use crate::parquet::parquet_support::SparkParquetOptions;
 use crate::parquet::schema_adapter::{
-    check_file_conversions, RejectOnNonEmpty, NANOS_TIMESTAMP_KEY, REPEATED_PRIMITIVE_KEY,
+    check_file_conversions, projects_nested_millis, RejectOnNonEmpty, NANOS_TIMESTAMP_KEY,
+    REPEATED_PRIMITIVE_KEY,
 };
 use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef};
 use async_trait::async_trait;
@@ -488,14 +487,6 @@ fn spark_enum_schema(schema: &SchemaDescriptor) -> ParquetResult<Option<Schema>>
     )))
 }
 
-fn has_arrow_schema(file: &FileMetaData) -> bool {
-    file.key_value_metadata().is_some_and(|key_values| {
-        key_values
-            .iter()
-            .any(|key_value| key_value.key == ARROW_SCHEMA_META_KEY)
-    })
-}
-
 // Keep Comet's ordinary batching when footer bounds prove that converting
 // every TIMESTAMP_MILLIS in the file is safe, even for a short consumer.
 fn may_overflow_millis(metadata: &ParquetMetaData) -> bool {
@@ -507,7 +498,15 @@ fn may_overflow_millis(metadata: &ParquetMetaData) -> bool {
         .iter()
         .enumerate()
         .any(|(index, column)| {
-            column.converted_type() == ConvertedType::TIMESTAMP_MILLIS
+            let millis = column.converted_type() == ConvertedType::TIMESTAMP_MILLIS
+                || matches!(
+                    column.logical_type_ref(),
+                    Some(LogicalType::Timestamp(TimestampType {
+                        unit: ParquetTimeUnit::MILLIS,
+                        ..
+                    }))
+                );
+            millis
                 && metadata.row_groups().iter().any(|group| {
                     let Some(Statistics::Int64(stats)) = group.column(index).statistics() else {
                         return true;
@@ -524,8 +523,13 @@ fn may_overflow_millis(metadata: &ParquetMetaData) -> bool {
 /// https://github.com/apache/datafusion-comet/issues/5477
 fn with_spark_arrow_schema(metadata: Arc<ParquetMetaData>) -> ParquetResult<Arc<ParquetMetaData>> {
     let file = metadata.file_metadata();
+    let has_arrow_schema = file.key_value_metadata().is_some_and(|key_values| {
+        key_values
+            .iter()
+            .any(|key_value| key_value.key == ARROW_SCHEMA_META_KEY)
+    });
     let enum_schema = spark_enum_schema(file.schema_descr())?;
-    if !has_arrow_schema(file) && enum_schema.is_none() {
+    if !has_arrow_schema && enum_schema.is_none() {
         return Ok(metadata);
     }
 
@@ -818,20 +822,15 @@ impl AsyncFileReader for EagerPageIndexReader {
                         column.self_type().get_basic_info().repetition()
                             == parquet::basic::Repetition::REPEATED
                     });
-                let replan_footer = replan_footer
-                    .filter(|_| has_arrow_schema(file) && may_overflow_millis(&metadata));
+                let replan_footer = replan_footer.filter(|_| may_overflow_millis(&metadata));
                 if !needs_check && replan_footer.is_none() {
                     return Ok(metadata);
                 }
                 let schema =
                     parquet_to_arrow_schema(file.schema_descr(), file.key_value_metadata())?;
-                if let Some(footer) = replan_footer.filter(|_| {
-                    projects_nested_dictionary_timestamp_millis(
-                        &schema,
-                        required,
-                        conversion_options,
-                    )
-                }) {
+                if let Some(footer) = replan_footer
+                    .filter(|_| projects_nested_millis(&schema, required, conversion_options))
+                {
                     let _ = footer.0.set(Arc::clone(&metadata));
                 }
                 if !needs_check {
@@ -1659,6 +1658,38 @@ mod tests {
             vec![group("s", None, vec![leaf("a", None)])],
         );
         assert!(!contains_field_ids(&nested_without_ids));
+    }
+
+    #[test]
+    fn millis_conversion_needs_safe_bounds_in_every_row_group() {
+        use arrow::array::{ArrayRef, TimestampMillisecondArray};
+        use EnabledStatistics::{Chunk, None as Disabled};
+
+        let (lo, hi) = (i64::MIN / 1_000, i64::MAX / 1_000);
+        for (min, max, stats, may_overflow) in [
+            (Some(lo), Some(hi), Chunk, false),
+            (Some(lo - 1), Some(hi), Chunk, true),
+            (Some(lo), Some(hi + 1), Chunk, true),
+            (Some(lo), Some(hi), Disabled, true),
+            (None, None, Chunk, true),
+        ] {
+            let values: ArrayRef =
+                Arc::new(TimestampMillisecondArray::from(vec![Some(0), min, max]));
+            let batch = RecordBatch::try_from_iter([("ts", values)]).unwrap();
+            let props = WriterProperties::builder()
+                .set_statistics_enabled(stats)
+                .build();
+            let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+            writer.write(&batch.slice(0, 1)).unwrap();
+            writer.flush().unwrap();
+            writer.write(&batch.slice(1, 2)).unwrap();
+            let footer = writer.close().unwrap();
+            assert_eq!(
+                may_overflow_millis(&footer),
+                may_overflow,
+                "{min:?} {max:?} {stats:?}"
+            );
+        }
     }
 
     /// Write a one-column `a: int32` file into `store`, with a field id on `a` when `id` is

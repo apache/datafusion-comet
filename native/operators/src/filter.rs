@@ -17,11 +17,19 @@
 
 //! A DataFusion filter backed by the shared [MetricOwningExec] adapter.
 
-use std::sync::Arc;
+use std::{fmt, sync::Arc, task::Poll};
 
+use datafusion::common::{internal_err, tree_node::TreeNodeRecursion, DataFusionError, Result};
+use datafusion::execution::TaskContext;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::filter::FilterExec;
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
+};
+use datafusion_comet_common::{error_chain, SparkError};
+use futures::{future, stream, StreamExt};
+use parking_lot::Mutex;
 
 use crate::metric_owning::{MetricOwningExec, UnaryExec};
 
@@ -31,6 +39,7 @@ pub type CometFilterExec = MetricOwningExec<FilterExec>;
 #[derive(Clone, Debug, Default)]
 pub struct FilterSettings {
     allow_runtime_filter_pushdown: bool,
+    defer_timestamp_overflow: bool,
 }
 
 impl UnaryExec for FilterExec {
@@ -39,9 +48,125 @@ impl UnaryExec for FilterExec {
     fn input(&self) -> &Arc<dyn ExecutionPlan> {
         FilterExec::input(self)
     }
+
+    fn execute_with_settings(
+        &self,
+        settings: &Self::Settings,
+        execute: impl FnOnce(Arc<dyn ExecutionPlan>) -> Result<SendableRecordBatchStream>,
+    ) -> Result<SendableRecordBatchStream> {
+        if !settings.defer_timestamp_overflow {
+            return execute(Arc::clone(self.input()));
+        }
+        // FilterExec flushes its session-sized coalescer on EOF, but propagates
+        // errors immediately. Let LIMIT or take consume earlier matches before
+        // raising a later Spark reader batch's overflow. Keep the error per stream.
+        let overflow = Arc::new(Mutex::new(None));
+        let output = execute(Arc::new(DeferOverflowInput {
+            input: Arc::clone(self.input()),
+            overflow: Arc::clone(&overflow),
+        }))?;
+        let tail = stream::poll_fn(move |_| Poll::Ready(overflow.lock().take().map(Err)));
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            output.schema(),
+            output.chain(tail),
+        )))
+    }
+}
+
+#[derive(Debug)]
+struct DeferOverflowInput {
+    input: Arc<dyn ExecutionPlan>,
+    overflow: Arc<Mutex<Option<DataFusionError>>>,
+}
+
+impl DisplayAs for DeferOverflowInput {
+    fn fmt_as(&self, _: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl ExecutionPlan for DeferOverflowInput {
+    fn name(&self) -> &'static str {
+        Self::static_name()
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        self.input.properties()
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn apply_expressions(
+        &self,
+        _: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if children.len() != 1 {
+            return internal_err!("DeferOverflowInput requires one child");
+        }
+        Ok(Arc::new(Self {
+            input: children.remove(0),
+            overflow: Arc::clone(&self.overflow),
+        }))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let input = self.input.execute(partition, context)?;
+        let overflow = Arc::clone(&self.overflow);
+        let stream = input.scan((), move |_, item| {
+            future::ready(match item {
+                Err(error) if is_timestamp_overflow(&error) => {
+                    *overflow.lock() = Some(error);
+                    None
+                }
+                other => Some(other),
+            })
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            self.schema(),
+            stream,
+        )))
+    }
+}
+
+fn is_timestamp_overflow(error: &DataFusionError) -> bool {
+    error_chain(error).any(|e| {
+        matches!(
+            e.downcast_ref::<SparkError>(),
+            Some(SparkError::ParquetTimestampOverflow { .. })
+        )
+    })
 }
 
 impl CometFilterExec {
+    pub fn with_deferred_timestamp_overflow(mut self) -> Self {
+        self.settings_mut().defer_timestamp_overflow = true;
+        self
+    }
+
+    pub fn as_filter(plan: &dyn ExecutionPlan) -> Option<&FilterExec> {
+        plan.downcast_ref::<FilterExec>()
+            .or_else(|| plan.downcast_ref::<Self>().map(Self::inner))
+    }
+
+    pub fn with_filter(&self, filter: FilterExec) -> Self {
+        let mut rebuilt = Self::from_datafusion(filter);
+        *rebuilt.settings_mut() = self.settings().clone();
+        rebuilt
+    }
+
     pub fn with_runtime_filter_pushdown(mut self, allowed: bool) -> Self {
         self.settings_mut().allow_runtime_filter_pushdown = allowed;
         self
@@ -65,11 +190,9 @@ mod tests {
     use super::*;
 
     use arrow::array::Int32Array;
-    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use arrow::record_batch::RecordBatch;
     use datafusion::common::stats::Precision;
-    use datafusion::common::tree_node::TreeNodeRecursion;
-    use datafusion::common::Result;
     use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::logical_expr::Operator;
     use datafusion::physical_expr::expressions::{binary, col, lit};
@@ -78,6 +201,7 @@ mod tests {
     };
     use datafusion::physical_plan::filter::FilterExecBuilder;
     use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+    use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 
     fn filter() -> Result<FilterExec> {
         let schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Int32, false)]));
@@ -96,6 +220,83 @@ mod tests {
         FilterExecBuilder::new(predicate, input)
             .with_batch_size(5)
             .build()
+    }
+
+    #[derive(Debug)]
+    struct SelectiveInput(SchemaRef, Option<SparkError>);
+
+    impl PartitionStream for SelectiveInput {
+        fn schema(&self) -> &SchemaRef {
+            &self.0
+        }
+
+        fn execute(&self, _: Arc<TaskContext>) -> SendableRecordBatchStream {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&self.0),
+                vec![Arc::new(Int32Array::from(vec![1, 6]))],
+            )
+            .unwrap();
+            let batches = (0..6).map(move |_| Ok(batch.clone()));
+            let error = self
+                .1
+                .clone()
+                .map(|e| Err(DataFusionError::from(e).context("reading file")));
+            Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&self.0),
+                stream::iter(batches.chain(error)),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn coalesce_matches_and_flush_only_before_timestamp_overflow() -> Result<()> {
+        let filter = CometFilterExec::from_datafusion(filter()?).with_deferred_timestamp_overflow();
+        let projected = FilterExecBuilder::from(filter.inner())
+            .apply_projection(Some(vec![]))?
+            .build()?;
+        let filter = filter
+            .with_filter(projected)
+            .with_runtime_filter_pushdown(true);
+        for error in [
+            None,
+            Some(SparkError::ParquetTimestampOverflow {
+                file_path: "later.parquet".into(),
+            }),
+            Some(SparkError::DivideByZero),
+        ] {
+            let schema = filter.input().schema();
+            let input = StreamingTableExec::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(SelectiveInput(schema, error.clone()))],
+                None,
+                [],
+                false,
+                None,
+            )?;
+            let plan = filter.with_execution_input(Arc::new(input))?;
+            let mut output = plan.execute(0, Arc::new(TaskContext::default()))?;
+            // One match per input batch. Five fill the session batch, one is buffered.
+            let first = output.next().await.unwrap()?;
+            assert_eq!((first.num_rows(), first.num_columns()), (5, 0));
+            if !matches!(error, Some(SparkError::DivideByZero)) {
+                assert_eq!(output.next().await.unwrap()?.num_rows(), 1);
+            }
+            if let Some(error) = error {
+                let actual = output.next().await.unwrap().unwrap_err();
+                let cause = error_chain(&actual).find_map(|e| e.downcast_ref::<SparkError>());
+                if matches!(error, SparkError::DivideByZero) {
+                    assert!(matches!(cause, Some(SparkError::DivideByZero)));
+                } else {
+                    assert!(
+                        matches!(cause, Some(SparkError::ParquetTimestampOverflow { file_path })
+                        if file_path == "later.parquet")
+                    );
+                }
+            } else {
+                assert!(output.next().await.is_none());
+            }
+        }
+        Ok(())
     }
 
     #[test]

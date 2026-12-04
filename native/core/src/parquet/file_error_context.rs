@@ -45,6 +45,7 @@ use datafusion_datasource::{
 };
 use futures::{stream, stream::BoxStream, StreamExt, TryStreamExt};
 use object_store::ObjectStore;
+use parquet::file::metadata::RowGroupMetaData;
 use std::{fmt, sync::Arc};
 
 /// The original URL-encoded Spark path, before object-store aliases and paths are normalized.
@@ -107,7 +108,7 @@ impl FileSource for ParquetErrorContext {
         partition: usize,
     ) -> Result<Box<dyn Morselizer>> {
         // The reader batch size is a scan-wide setting. DataFusion fixes it
-        // here, before the footer reveals any dictionary timestamp columns.
+        // here, before the footer reveals the timestamp units and bounds.
         let spark_morselizer = SparkReaderBatchSize::for_scan(config)
             .filter(|size| size.comet != size.spark)
             .map(|size| {
@@ -223,17 +224,20 @@ struct SparkWindows {
     row_groups: Vec<usize>,
 }
 
-impl SparkBatchReplan {
-    fn windows(&self) -> Option<Arc<SparkWindows>> {
-        if self.size.decoder_size() == self.size.spark {
+impl SparkWindows {
+    fn for_file(
+        size: SparkReaderBatchSize,
+        file: &PartitionedFile,
+        groups: &[RowGroupMetaData],
+    ) -> Option<Arc<Self>> {
+        if size.decoder_size() == size.spark {
             return None;
         }
-        let groups = self.footer.0.get()?.row_groups();
         let mut filter = RowGroupAccessPlanFilter::new(ParquetAccessPlan::new_all(groups.len()));
-        if let Some(range) = &self.file.range {
+        if let Some(range) = &file.range {
             filter.prune_by_range(groups, range);
         }
-        let access = self.file.extensions.get::<ParquetAccessPlan>();
+        let access = file.extensions.get::<ParquetAccessPlan>();
         let row_groups = filter
             .row_group_indexes()
             .map(|i| match access.and_then(|plan| plan.inner().get(i)) {
@@ -242,14 +246,12 @@ impl SparkBatchReplan {
                 _ => groups[i].num_rows() as usize,
             })
             .collect();
-        Some(Arc::new(SparkWindows {
-            size: self.size.spark,
+        Some(Arc::new(Self {
+            size: size.spark,
             row_groups,
         }))
     }
-}
 
-impl SparkWindows {
     fn buffer(
         &self,
         input: BoxStream<'static, Result<RecordBatch>>,
@@ -328,10 +330,12 @@ impl MorselPlanner for FilePlanner {
         } = *self;
         // The first planner after the metadata load can switch readers
         // before decoding rows. The replacement uses the marked footer.
-        if let Some(next) = replan.as_ref().filter(|next| next.footer.0.get().is_some()) {
-            inner = next.morselizer.plan_file(next.file.clone())?;
-            windows = next.windows();
-            replan = None;
+        if let Some(next) = &replan {
+            if let Some(footer) = next.footer.0.get() {
+                inner = next.morselizer.plan_file(next.file.clone())?;
+                windows = SparkWindows::for_file(next.size, &next.file, footer.row_groups());
+                replan = None;
+            }
         }
         let Some(mut plan) = inner.plan()? else {
             return Ok(None);
@@ -413,6 +417,59 @@ impl Morsel for FileMorsel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::array::{ArrayRef, Int32Array};
+    use parquet::arrow::{arrow_reader::RowSelector, ArrowWriter};
+
+    fn batch(rows: usize) -> RecordBatch {
+        let values: ArrayRef = Arc::new(Int32Array::from_iter_values(0..rows as i32));
+        RecordBatch::try_from_iter([("id", values)]).unwrap()
+    }
+
+    #[test]
+    fn windows_use_selected_rows_from_the_file_split() {
+        let mut bytes = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut bytes, batch(1).schema(), None).unwrap();
+        for rows in [1, 7, 3, 8, 1] {
+            writer.write(&batch(rows)).unwrap();
+            writer.flush().unwrap();
+        }
+        let footer = writer.close().unwrap();
+        let start = |i| footer.row_group(i).column(0).byte_range().0 as i64;
+        let mut access = ParquetAccessPlan::new_all(5);
+        access.skip(2);
+        access.scan_selection(3, vec![RowSelector::skip(2), RowSelector::select(6)].into());
+        let file = PartitionedFile::new("split.parquet".to_owned(), bytes.len() as u64)
+            .with_range(start(1), start(4))
+            .with_extension(access);
+        let size = SparkReaderBatchSize { spark: 6, comet: 4 };
+        assert_eq!(size.decoder_size(), 2);
+        let windows = SparkWindows::for_file(size, &file, footer.row_groups()).unwrap();
+        assert_eq!(windows.row_groups, [7, 0, 6]);
+
+        let aligned = SparkReaderBatchSize { spark: 4, comet: 8 };
+        assert!(SparkWindows::for_file(aligned, &file, footer.row_groups()).is_none());
+    }
+
+    #[tokio::test]
+    async fn errors_hide_only_sub_batches_in_the_same_spark_window() {
+        let windows = SparkWindows {
+            size: 6,
+            row_groups: vec![7, 6],
+        };
+        // An error in row 7 leaves the first 6 visible. An error in the second group
+        // leaves all 7 visible, but must hide even its first successful sub-batch.
+        for (decoded, visible) in [(3, 3), (5, 4)] {
+            let batches = [2, 2, 2, 1, 2].into_iter().map(batch).take(decoded).map(Ok);
+            let error = Err(DataFusionError::Execution("overflow".to_owned()));
+            let mut output = windows.buffer(stream::iter(batches.chain([error])).boxed());
+            for rows in [2, 2, 2, 1].into_iter().take(visible) {
+                assert_eq!(output.try_next().await.unwrap().unwrap(), batch(rows));
+            }
+            assert!(
+                matches!(output.try_next().await, Err(DataFusionError::Execution(e)) if e == "overflow")
+            );
+        }
+    }
 
     #[derive(Debug)]
     struct FailedMorsel(SparkError);

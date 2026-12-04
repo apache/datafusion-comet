@@ -112,6 +112,11 @@ abstract class ParquetReadSuite extends CometTestBase {
   // With binaryAsString, Spark maps unannotated BINARY to StringType:
   // https://github.com/apache/spark/blob/v4.2.0/sql/core/src/main/scala/org/apache/spark/sql/execution/datasources/parquet/ParquetSchemaConverter.scala#L344-L350
   test("native scan casts Arrow dictionary binary values with Spark semantics") {
+    checkDictionaryBinaryAsString(ArrowType.Binary.INSTANCE, inferSchema = true)
+    checkDictionaryBinaryAsString(ArrowType.LargeBinary.INSTANCE, inferSchema = false)
+  }
+
+  private def checkDictionaryBinaryAsString(valueType: ArrowType, inferSchema: Boolean): Unit = {
     withTempDir { dir =>
       val path = new Path(dir.toURI.toString, "dictionary-binary.parquet")
       val parquetSchema = MessageTypeParser.parseMessageType("""message root {
@@ -122,7 +127,7 @@ abstract class ParquetReadSuite extends CometTestBase {
         "value",
         new FieldType(
           true,
-          ArrowType.Binary.INSTANCE,
+          valueType,
           new DictionaryEncoding(0L, false, new ArrowType.Int(32, true))),
         Collections.emptyList[ArrowField]())
       val writer = arrowWriterBuilder(path, arrowField).withType(parquetSchema).build()
@@ -136,18 +141,25 @@ abstract class ParquetReadSuite extends CometTestBase {
           row.add(0, Binary.fromConstantByteArray(bytes))
           writer.write(row)
         }
+        writer.write(new SimpleGroup(parquetSchema))
       } finally {
         writer.close()
       }
 
-      withSQLConf(SQLConf.PARQUET_BINARY_AS_STRING.key -> "true") {
-        withParquetTable(path.toString, "dictionary_binary") {
-          val (_, cometPlan) =
-            checkSparkAnswerAndOperator(sql("SELECT value FROM dictionary_binary"))
-          assert(
-            collect(cometPlan) { case scan: CometNativeScanExec => scan }.nonEmpty,
-            "Expected a CometNativeScanExec")
-        }
+      withSQLConf(SQLConf.PARQUET_BINARY_AS_STRING.key -> inferSchema.toString) {
+        val reader = if (inferSchema) spark.read else spark.read.schema("value string")
+        val df = reader.parquet(path.toString)
+        val (_, cometPlan) = checkSparkAnswerAndOperator(df)
+        assert(
+          collect(cometPlan) { case scan: CometNativeScanExec => scan }.nonEmpty,
+          "Expected a CometNativeScanExec")
+        checkAnswer(
+          df.selectExpr("hex(value)", "value IS NULL"),
+          Seq(
+            Row("66EFBFBD6F", false),
+            Row("66EFBFBD6F", false),
+            Row("76616C6964", false),
+            Row(null, true)))
       }
     }
   }
@@ -479,50 +491,63 @@ abstract class ParquetReadSuite extends CometTestBase {
     }
   }
 
-  test("TIMESTAMP_MILLIS overflow in a nested Arrow dictionary respects Spark's read batch") {
-    withTempDir { dir =>
-      val path = new Path(dir.toURI.toString, "dictionary-timestamp.parquet")
-      val schema = MessageTypeParser.parseMessageType(
-        "message root { optional group s { optional int64 ts (TIMESTAMP_MILLIS); } }")
-      val ts = new ArrowField(
-        "ts",
-        new FieldType(
-          true,
-          new ArrowType.Timestamp(TimeUnit.MILLISECOND, "UTC"),
-          new DictionaryEncoding(0L, false, new ArrowType.Int(32, true))),
-        Collections.emptyList[ArrowField]())
-      val struct = new ArrowField(
-        "s",
-        FieldType.nullable(ArrowType.Struct.INSTANCE),
-        Collections.singletonList(ts))
-      val writer = arrowWriterBuilder(path, struct).withType(schema).build()
-      try {
-        Seq(7L, 7L, Long.MaxValue / 1000 + 1).foreach { millis =>
-          val row = new SimpleGroup(schema)
-          row.addGroup("s").add("ts", millis)
-          writer.write(row)
+  Seq(false, true).foreach { dictionary =>
+    test(s"nested TIMESTAMP_MILLIS respects Spark's read batch (Arrow dictionary=$dictionary)") {
+      withTempDir { dir =>
+        val path = new Path(dir.toURI.toString, "timestamp.parquet")
+        val schema = MessageTypeParser.parseMessageType(
+          "message root { optional group s { optional int64 ts (TIMESTAMP_MILLIS); } }")
+        val builder = if (dictionary) {
+          val ts = new ArrowField(
+            "ts",
+            new FieldType(
+              true,
+              new ArrowType.Timestamp(TimeUnit.MILLISECOND, "UTC"),
+              new DictionaryEncoding(0L, false, new ArrowType.Int(32, true))),
+            Collections.emptyList[ArrowField]())
+          val struct = new ArrowField(
+            "s",
+            FieldType.nullable(ArrowType.Struct.INSTANCE),
+            Collections.singletonList(ts))
+          arrowWriterBuilder(path, struct)
+        } else {
+          ExampleParquetWriter
+            .builder(path)
+            .withDictionaryEncoding(false)
+            .withConf(spark.sessionState.newHadoopConf())
         }
-      } finally {
-        writer.close()
-      }
+        val writer = builder.withType(schema).build()
+        try {
+          Seq(7L, 7L, Long.MaxValue / 1000 + 1).foreach { millis =>
+            val row = new SimpleGroup(schema)
+            row.addGroup("s").add("ts", millis)
+            writer.write(row)
+          }
+        } finally {
+          writer.close()
+        }
 
-      val batchSize = SQLConf.PARQUET_VECTORIZED_READER_BATCH_SIZE.key
-      withSQLConf(batchSize -> "2", CometConf.COMET_BATCH_SIZE.key -> "3") {
-        val df = spark.read.parquet(path.toString)
-        checkSparkAnswerAndOperator(df.limit(1), Seq(classOf[CometNativeScanExec]))
-        checkSparkAnswerAndOperator(
-          df.where("monotonically_increasing_id() = 0").limit(1),
-          Seq(classOf[CometNativeScanExec], classOf[CometFilterExec]))
-        assert(df.queryExecution.toRdd.take(1).head.getStruct(0, 1).getLong(0) == 7000L)
-        val (sparkErr, cometErr) = checkSparkAnswerMaybeThrows(df)
-        assert(sparkErr.exists(e => causeChain(e).last.isInstanceOf[ArithmeticException]))
-        assert(cometErr.exists(e => causeChain(e).last.isInstanceOf[ArithmeticException]))
-      }
-      withSQLConf(batchSize -> "3", CometConf.COMET_BATCH_SIZE.key -> "2") {
-        val errorClass =
-          if (isSpark40Plus) "FAILED_READ_FILE.NO_HINT" else "_LEGACY_ERROR_TEMP_2064"
-        val error = checkSparkError(spark.read.parquet(path.toString).limit(1), errorClass)
-        assert(error.getCause.isInstanceOf[ArithmeticException])
+        val batchSize = SQLConf.PARQUET_VECTORIZED_READER_BATCH_SIZE.key
+        withSQLConf(batchSize -> "2", CometConf.COMET_BATCH_SIZE.key -> "3") {
+          val df = spark.read.parquet(path.toString)
+          val filtered = df.where("monotonically_increasing_id() = 0")
+          checkSparkAnswerAndOperator(df.limit(1), Seq(classOf[CometNativeScanExec]))
+          checkSparkAnswerAndOperator(
+            filtered.limit(1),
+            Seq(classOf[CometNativeScanExec], classOf[CometFilterExec]))
+          Seq(df, filtered).foreach { query =>
+            assert(query.queryExecution.toRdd.take(1).head.getStruct(0, 1).getLong(0) == 7000L)
+            val (sparkErr, cometErr) = checkSparkAnswerMaybeThrows(query)
+            assert(sparkErr.exists(e => causeChain(e).last.isInstanceOf[ArithmeticException]))
+            assert(cometErr.exists(e => causeChain(e).last.isInstanceOf[ArithmeticException]))
+          }
+        }
+        withSQLConf(batchSize -> "3", CometConf.COMET_BATCH_SIZE.key -> "2") {
+          val errorClass =
+            if (isSpark40Plus) "FAILED_READ_FILE.NO_HINT" else "_LEGACY_ERROR_TEMP_2064"
+          val error = checkSparkError(spark.read.parquet(path.toString).limit(1), errorClass)
+          assert(error.getCause.isInstanceOf[ArithmeticException])
+        }
       }
     }
   }

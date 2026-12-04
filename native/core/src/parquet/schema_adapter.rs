@@ -23,8 +23,8 @@ use crate::parquet::datetime_rebase::{
 use crate::parquet::field_resolver::{duplicate_name_error, FieldClaim, FieldResolver};
 use crate::parquet::name_fold::{fold_name, fold_names, fold_schema_names};
 use crate::parquet::parquet_support::{
-    duplicate_parquet_field_error, field_id, match_struct_fields, spark_parquet_convert,
-    SparkParquetOptions,
+    duplicate_parquet_field_error, field_id, is_binary_string_source, match_struct_fields,
+    spark_parquet_convert, SparkParquetOptions,
 };
 use arrow::array::new_empty_array;
 use arrow::compute::can_cast_types;
@@ -389,6 +389,8 @@ fn reject_on_non_empty_expr(
 enum ConversionCheck {
     /// Spark has an updater for the pair (for a same-shape complex pair: for every leaf).
     Accept,
+    /// Accepted, with at least one requested timestamp requiring checked scaling.
+    ScaleMillis,
     /// Spark rejects the pair, but only while decoding a row group, so the rejection is
     /// deferred to runtime via [`RejectOnNonEmpty`] (SPARK-26709). A file with nothing to
     /// decode, empty or with every row group pruned, reads. Carries the offending
@@ -457,6 +459,15 @@ fn check_leaf_conversion(
             ));
         }
     } else if spark_has_updater(physical_type, target_type, options, nanos_timestamp) {
+        if matches!(
+            (physical_type, target_type),
+            (
+                DataType::Timestamp(TimeUnit::Millisecond, _),
+                DataType::Timestamp(TimeUnit::Microsecond, _)
+            )
+        ) {
+            return Ok(ConversionCheck::ScaleMillis);
+        }
         return Ok(ConversionCheck::Accept);
     }
     Ok(ConversionCheck::RejectOnNonEmpty {
@@ -661,7 +672,9 @@ fn combine_checks(
     let mut combined = ConversionCheck::Accept;
     for check in checks {
         let check = check?;
-        if matches!(combined, ConversionCheck::Accept) {
+        if !matches!(combined, ConversionCheck::RejectOnNonEmpty { .. })
+            && !matches!(check, ConversionCheck::Accept)
+        {
             combined = check;
         }
     }
@@ -706,6 +719,33 @@ fn check_field_conversion(
         options,
         is_nanos_timestamp(physical_field),
     )
+}
+
+// Reuse the decoder's field matching. A millisecond sibling of a projected
+// microsecond leaf must not change batching when that sibling was pruned.
+pub(super) fn projects_nested_millis(
+    physical: &Schema,
+    required: &Schema,
+    options: &SparkParquetOptions,
+) -> bool {
+    let Ok(indices) = match_struct_fields(physical.fields(), required.fields(), options) else {
+        // Leave schema errors to the reader.
+        return false;
+    };
+    required
+        .fields()
+        .iter()
+        .zip(indices.into_owned())
+        .any(|(field, index)| {
+            field.data_type().is_nested()
+                && index.is_some_and(|i| {
+                    let source = physical.field(i);
+                    matches!(
+                        check_field_conversion(source, field.data_type(), source.name(), options),
+                        Ok(ConversionCheck::ScaleMillis)
+                    )
+                })
+        })
 }
 
 /// Whether the footer check marked `field` as a `TIMESTAMP(NANOS)` leaf.
@@ -1301,7 +1341,7 @@ impl SparkPhysicalExprAdapter {
                             physical_field.name(),
                             &self.parquet_options,
                         )? {
-                            ConversionCheck::Accept => {}
+                            ConversionCheck::Accept | ConversionCheck::ScaleMillis => {}
                             ConversionCheck::RejectOnNonEmpty {
                                 column,
                                 physical_type: leaf_physical_type,
@@ -1421,7 +1461,7 @@ impl SparkPhysicalExprAdapter {
                 input_field.name(),
                 &self.parquet_options,
             )? {
-                ConversionCheck::Accept => {}
+                ConversionCheck::Accept | ConversionCheck::ScaleMillis => {}
                 ConversionCheck::RejectOnNonEmpty {
                     column,
                     physical_type: leaf_physical_type,
@@ -1474,6 +1514,11 @@ impl SparkPhysicalExprAdapter {
                 return Ok(Transformed::no(expr));
             }
 
+            // Plain Binary already uses the replacement decoder in the scalar cast.
+            let needs_binary_decode = target_type == &DataType::Utf8
+                && physical_type != &DataType::Binary
+                && is_binary_string_source(physical_type);
+
             // Complex casts (including changes in list representation), timestamp tz relabel
             // (e.g. Timestamp(us, None) -> Timestamp(us, Some("UTC")) for INT96 reads), and
             // Timestamp -> Int64
@@ -1498,7 +1543,8 @@ impl SparkPhysicalExprAdapter {
                     | (DataType::Map(_, _), DataType::Map(_, _))
                     | (DataType::Timestamp(_, _), DataType::Timestamp(_, _))
                     | (DataType::Timestamp(_, _), DataType::Int64)
-            ) {
+            ) || needs_binary_decode
+            {
                 let comet_cast: Arc<dyn PhysicalExpr> = Arc::new(
                     CometCastColumnExpr::try_new(
                         child,
@@ -3047,6 +3093,66 @@ pub(crate) mod test {
         stream.next().await.unwrap()
     }
 
+    #[tokio::test]
+    async fn adapted_binary_columns_decode_invalid_utf8() -> Result<(), DataFusionError> {
+        let values = BinaryArray::from(vec![
+            Some("café".as_bytes()),
+            None,
+            Some(b"A\xed\xa0\x80B".as_slice()),
+        ]);
+        let required_schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]));
+        let expected = StringArray::from(vec![Some("café"), None, Some("A\u{fffd}B")]);
+        let dictionary_type =
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::LargeBinary));
+
+        // DataFusion's binary-to-string coercion matches names exactly and skips dictionaries.
+        // These columns reach Comet's case-insensitive schema adapter as binary.
+        for (name, binary_type) in [
+            ("S", DataType::LargeBinary),
+            ("S", DataType::BinaryView),
+            ("s", dictionary_type.clone()),
+        ] {
+            let column = arrow::compute::cast(&values, &binary_type)?;
+            let batch = RecordBatch::try_from_iter([(name, column)])?;
+            let read = roundtrip(&batch, Arc::clone(&required_schema)).await?;
+            let strings = read.column(0).as_string::<i32>();
+            assert_eq!(strings, &expected, "{binary_type}");
+        }
+
+        let batch = RecordBatch::try_from_iter([("s", new_null_array(&dictionary_type, 3))])?;
+        let read = roundtrip(&batch, required_schema).await?;
+        assert_eq!(read.column(0).null_count(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn dictionary_binary_to_string_reports_full_size_on_overflow() -> Result<(), DataFusionError> {
+        // Each non-null key references 264,000 replacement bytes. Arrow checks
+        // the offsets before allocating the expanded buffer (#7254).
+        let wide = vec![0xFF; 88_000];
+        let values = BinaryArray::from(vec![wide.as_slice()]);
+        let mut keys = vec![Some(0); 8192];
+        keys[0] = None;
+        let keys = Int32Array::from(keys);
+        for value_type in [DataType::Binary, DataType::LargeBinary] {
+            let values = arrow::compute::cast(&values, &value_type)?;
+            let input = DictionaryArray::<Int32Type>::new(keys.clone(), values);
+            let expr = rewrite_events_column(
+                input.data_type().clone(),
+                DataType::Utf8,
+                default_options(),
+            )?;
+            let batch = RecordBatch::try_from_iter([("events", Arc::new(input) as ArrayRef)])?;
+            let error = expr.evaluate(&batch).unwrap_err().to_string();
+            assert!(error.contains("2162424000 bytes"), "{value_type}: {error}");
+            assert!(
+                error.contains("spark.comet.batchSize"),
+                "{value_type}: {error}"
+            );
+        }
+        Ok(())
+    }
+
     /// A file whose Arrow schema declares dictionary-typed string and binary columns reads
     /// back as plain `Utf8` and `Binary` when the required schema asks for them, so scalar
     /// functions downstream, `length` among them, never see a `Dictionary` array.
@@ -4508,6 +4614,25 @@ pub(crate) mod test {
             vec![1_000_000i64, 2_000_000, 3_000_000]
         );
         Ok(())
+    }
+
+    #[test]
+    fn only_projected_millis_need_spark_batches() {
+        let millis = DataType::Timestamp(TimeUnit::Millisecond, None);
+        let micros = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let schema =
+            |fields| Schema::new(vec![Field::new("s", list_type(struct_type(fields)), true)]);
+        let required = schema(vec![("ts", micros.clone())]);
+        let options = default_options();
+        let unused = schema(vec![("ts", micros.clone()), ("unused", millis.clone())]);
+        assert!(!super::projects_nested_millis(&unused, &required, &options));
+        let dictionary = DataType::Dictionary(Box::new(DataType::Int32), Box::new(millis.clone()));
+        for ty in [millis, dictionary] {
+            let selected = schema(vec![("unused", micros.clone()), ("ts", ty)]);
+            assert!(super::projects_nested_millis(
+                &selected, &required, &options
+            ));
+        }
     }
 
     #[tokio::test]
