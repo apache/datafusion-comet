@@ -180,61 +180,79 @@ fn add_sub_needs_bigint((p1, s1): (u8, i8), (p2, s2): (u8, i8), out: i8) -> bool
         || scale - i16::from(out) > 76
 }
 
-// Only extreme scale gaps need heap-backed arithmetic. Compute all powers once per batch.
-fn add_sub_bigint(
-    left: &Decimal128Array,
-    right: &Decimal128Array,
-    op: WideDecimalOp,
-    precision: u8,
-    scale: i8,
-    mode: EvalMode,
-    overflowed: &Cell<bool>,
-) -> Result<Decimal128Array, ArrowError> {
-    let (_, ls) = get_precision_scale(left.data_type());
-    let (_, rs) = get_precision_scale(right.data_type());
-    let aligned = ls.max(rs);
-    let shift = i16::from(aligned) - i16::from(scale);
-    let ten = BigInt::from(10);
-    let left_factor = ten.pow((i16::from(aligned) - i16::from(ls)) as u32);
-    let right_factor = ten.pow((i16::from(aligned) - i16::from(rs)) as u32);
-    let factor = ten.pow(u32::from(shift.unsigned_abs()));
-    let bound = 10_i128.pow(u32::from(precision)) - 1;
-    arrow::compute::kernels::arity::try_binary(left, right, |l, r| {
-        let left = BigInt::from(l) * &left_factor;
-        let right = BigInt::from(r) * &right_factor;
-        let raw = if op == WideDecimalOp::Add {
-            left + right
-        } else {
-            left - right
-        };
-        let value = if shift > 0 {
-            let (mut quotient, remainder) = raw.div_rem(&factor);
-            if remainder.abs() * 2 >= factor {
-                quotient += if raw.is_negative() { -1 } else { 1 };
+impl WideDecimalBinaryExpr {
+    // Only extreme scale gaps need heap-backed arithmetic. Compute all powers once per batch.
+    fn add_sub_bigint(
+        &self,
+        left: &Decimal128Array,
+        right: &Decimal128Array,
+        overflowed: &Cell<bool>,
+    ) -> Result<Decimal128Array, ArrowError> {
+        let (_, ls) = get_precision_scale(left.data_type());
+        let (_, rs) = get_precision_scale(right.data_type());
+        let aligned = ls.max(rs);
+        let shift = i16::from(aligned) - i16::from(self.output_scale);
+        let ten = BigInt::from(10);
+        let left_factor = ten.pow((i16::from(aligned) - i16::from(ls)) as u32);
+        let right_factor = ten.pow((i16::from(aligned) - i16::from(rs)) as u32);
+        let factor = ten.pow(u32::from(shift.unsigned_abs()));
+        let bound = 10_i128.pow(u32::from(self.output_precision)) - 1;
+        arrow::compute::kernels::arity::try_binary(left, right, |l, r| {
+            let left = BigInt::from(l) * &left_factor;
+            let right = BigInt::from(r) * &right_factor;
+            let raw = if self.op == WideDecimalOp::Add {
+                left + right
+            } else {
+                left - right
+            };
+            let value = if shift > 0 {
+                let (mut quotient, remainder) = raw.div_rem(&factor);
+                if remainder.abs() * 2 >= factor {
+                    quotient += if raw.is_negative() { -1 } else { 1 };
+                }
+                quotient.to_i128()
+            } else if shift < 0 {
+                (&raw * &factor).to_i128()
+            } else {
+                raw.to_i128()
+            };
+            if let Some(v) = value.filter(|v| (-bound..=bound).contains(v)) {
+                return Ok(v);
             }
-            quotient.to_i128()
-        } else if shift < 0 {
-            (&raw * &factor).to_i128()
-        } else {
-            raw.to_i128()
-        };
-        if let Some(v) = value.filter(|v| (-bound..=bound).contains(v)) {
-            return Ok(v);
-        }
-        if mode != EvalMode::Ansi {
+            self.overflow(raw, aligned, overflowed)
+        })
+    }
+
+    /// Report Spark's value before rounding to the target scale. Multiplication applies
+    /// MathContext(39, DOWN) before this step.
+    fn overflow(
+        &self,
+        raw: impl Display,
+        report_scale: i8,
+        overflowed: &Cell<bool>,
+    ) -> Result<i128, ArrowError> {
+        if self.eval_mode != EvalMode::Ansi {
+            // The null-masking pass replaces this sentinel. See #5309.
             overflowed.set(true);
             return Ok(i128::MAX);
         }
-        let text = raw.to_string();
-        let digits = text.trim_start_matches('-').len();
+
+        let unscaled = raw.to_string();
+        let value = match self.op {
+            WideDecimalOp::Add | WideDecimalOp::Subtract => {
+                let digits = unscaled.trim_start_matches('-').len();
+                format_decimal_str(&unscaled, digits, report_scale)
+            }
+            WideDecimalOp::Multiply => spark_multiply_overflow_value(&unscaled, report_scale)?,
+        };
         Err(ArrowError::ExternalError(Box::new(
             SparkError::NumericValueOutOfRange {
-                value: format_decimal_str(&text, digits, aligned),
-                precision,
-                scale,
+                value,
+                precision: self.output_precision,
+                scale: self.output_scale,
             },
         )))
-    })
+    }
 }
 
 impl PhysicalExpr for WideDecimalBinaryExpr {
@@ -283,7 +301,6 @@ impl PhysicalExpr for WideDecimalBinaryExpr {
         let p_out = self.output_precision;
         let s_out = self.output_scale;
         let op = self.op;
-        let eval_mode = self.eval_mode;
 
         let bound = max_for_precision(p_out);
         let neg_bound = i256::ZERO.wrapping_sub(bound);
@@ -294,12 +311,19 @@ impl PhysicalExpr for WideDecimalBinaryExpr {
         // optimization of the closure rather than the number of stores. #5309
         // tracks removing the sentinel and `Cell` by writing null bits directly.
         let overflowed = Cell::new(false);
+        let check_overflow = |result: i256, raw: i256, report_scale| {
+            if result > bound || result < neg_bound {
+                self.overflow(raw, report_scale, &overflowed)
+            } else {
+                Ok(result.to_i128().unwrap())
+            }
+        };
 
         let result: std::result::Result<Decimal128Array, ArrowError> = match op {
             WideDecimalOp::Add | WideDecimalOp::Subtract
                 if add_sub_needs_bigint((p1, s1), (p2, s2), s_out) =>
             {
-                add_sub_bigint(left, right, op, p_out, s_out, eval_mode, &overflowed)
+                self.add_sub_bigint(left, right, &overflowed)
             }
             WideDecimalOp::Add | WideDecimalOp::Subtract => {
                 let max_scale = std::cmp::max(s1, s2);
@@ -334,18 +358,7 @@ impl PhysicalExpr for WideDecimalBinaryExpr {
                     } else {
                         raw
                     };
-                    check_overflow_and_convert(
-                        result,
-                        bound,
-                        neg_bound,
-                        p_out,
-                        s_out,
-                        raw,
-                        max_scale,
-                        op,
-                        eval_mode,
-                        &overflowed,
-                    )
+                    check_overflow(result, raw, max_scale)
                 })
             }
             WideDecimalOp::Multiply => {
@@ -372,18 +385,7 @@ impl PhysicalExpr for WideDecimalBinaryExpr {
                     } else {
                         raw
                     };
-                    check_overflow_and_convert(
-                        result,
-                        bound,
-                        neg_bound,
-                        p_out,
-                        s_out,
-                        raw,
-                        natural_scale,
-                        op,
-                        eval_mode,
-                        &overflowed,
-                    )
+                    check_overflow(result, raw, natural_scale)
                 })
             }
         };
@@ -437,57 +439,6 @@ impl PhysicalExpr for WideDecimalBinaryExpr {
 
     fn fmt_sql(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         Display::fmt(self, f)
-    }
-}
-
-/// Check if the rescaled i256 result fits in the output precision. In Ansi mode, return an
-/// error on overflow. In Legacy/Try mode, record the overflow and return i128::MAX as a sentinel
-/// value that will be nullified by `null_if_overflow_precision`.
-///
-/// ANSI overflow messages format `report_value` at `report_scale` (Spark's pre-toPrecision
-/// intermediate), not the rescaled result. Multiplication also applies Spark's
-/// MathContext(39, DOWN).
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn check_overflow_and_convert(
-    result: i256,
-    bound: i256,
-    neg_bound: i256,
-    precision: u8,
-    scale: i8,
-    report_value: i256,
-    report_scale: i8,
-    op: WideDecimalOp,
-    eval_mode: EvalMode,
-    overflowed: &Cell<bool>,
-) -> Result<i128, ArrowError> {
-    if result > bound || result < neg_bound {
-        if eval_mode == EvalMode::Ansi {
-            let value = match op {
-                WideDecimalOp::Multiply => {
-                    spark_multiply_overflow_value(&report_value.to_string(), report_scale)?
-                }
-                WideDecimalOp::Add | WideDecimalOp::Subtract => {
-                    let unscaled = report_value.to_string();
-                    let digits = unscaled.trim_start_matches('-').len();
-                    format_decimal_str(&unscaled, digits, report_scale)
-                }
-            };
-            return Err(ArrowError::ExternalError(Box::new(
-                SparkError::NumericValueOutOfRange {
-                    value,
-                    precision,
-                    scale,
-                },
-            )));
-        }
-        // TODO: Write the null bit directly and remove the sentinel/masking pass.
-        // https://github.com/apache/datafusion-comet/issues/5309
-        // Sentinel value — will be nullified by null_if_overflow_precision
-        overflowed.set(true);
-        Ok(i128::MAX)
-    } else {
-        Ok(result.to_i128().unwrap())
     }
 }
 

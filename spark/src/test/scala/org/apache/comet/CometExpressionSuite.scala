@@ -1677,12 +1677,7 @@ class CometExpressionSuite extends CometTestBase with AdaptiveSparkPlanHelper {
   }
 
   test("division on negative-scale decimal reports unsupported via getSupportLevel") {
-    // Issue #5013: `spark_decimal_div` computes its scale-alignment exponents in `u32`, so a
-    // negative scale wraps to roughly 4.29e9 and the BigInt branch attempts an unbounded
-    // allocation. Only division is affected. The other arithmetic operators scale-align by
-    // `10^(max_scale - s)`, which is never negative, so they stay native and are pinned by
-    // "safe ops on negative-scale decimal run natively" below. Constructing the expressions
-    // requires allowNegativeScaleOfDecimal so DecimalType(_, s<0) passes Spark's own check.
+    // The division fallback (#5013) must leave other operators available for these scales.
     withSQLConf("spark.sql.legacy.allowNegativeScaleOfDecimal" -> "true") {
       Seq(DecimalType(10, -1), DecimalType(20, -5)).foreach { negScale =>
         val posDec = DecimalType(10, 0)
@@ -1695,7 +1690,6 @@ class CometExpressionSuite extends CometTestBase with AdaptiveSparkPlanHelper {
         // Guard also fires when negative scale is only on the right operand.
         assert(CometDivide.getSupportLevel(Divide(posAttr, negAttr)) == expected)
 
-        // The unguarded operators must not report unsupported for the same operands.
         assert(CometAdd.getSupportLevel(Add(negAttr, posAttr)) == Compatible())
         assert(CometSubtract.getSupportLevel(Subtract(negAttr, posAttr)) == Compatible())
         assert(CometRemainder.getSupportLevel(Remainder(negAttr, posAttr)) == Compatible())
@@ -1737,13 +1731,7 @@ class CometExpressionSuite extends CometTestBase with AdaptiveSparkPlanHelper {
     }
   }
 
-  test("safe ops on negative-scale decimal run natively (regression pin)") {
-    // Multiply and UnaryMinus on negative-scale decimals don't scale-align an integer and
-    // ran natively at the time #5013 was fixed. The arithmetic guard intentionally does
-    // not cover them. If a future change ever adds scale-alignment to Multiply or a
-    // decimal codepath is added to UnaryMinus that does the multiply-by-10^n trick,
-    // these assertions will start returning a Comet fallback plan and this test will
-    // catch it before it reaches production as a silent-wrap or debug panic.
+  test("decimal arithmetic at scales -1 and -5 runs natively except for division") {
     withSQLConf(
       "spark.sql.legacy.allowNegativeScaleOfDecimal" -> "true",
       CometConf.COMET_EXEC_LOCAL_TABLE_SCAN_ENABLED.key -> "true",
@@ -1763,12 +1751,8 @@ class CometExpressionSuite extends CometTestBase with AdaptiveSparkPlanHelper {
         checkSparkAnswerAndOperator(v.selectExpr("v * cast(2 as int)"))
         // UnaryMinus on Decimal(neg) - no alignment, must stay native.
         checkSparkAnswerAndOperator(v.selectExpr("-v"))
-        // Add, Subtract and Remainder scale-align by `10^(max_scale - s)`, which is never
-        // negative, so a negative scale is safe for them. They reach the decimal width tests in
-        // `PhysicalPlanner::create_binary_expr_with_options` and `create_modulo_expr`, which
-        // compute that width in `i16` for the same reason. A debug build panicked when those
-        // were `u8`, so these assertions catch a regression there only when the native library
-        // is built with overflow checks on.
+        // These inputs exercise the signed width calculation (#5013) while keeping
+        // precision - scale within Arrow's i8 range and the aligned values within i256.
         Seq(
           "v + v",
           "v - v",
@@ -1785,21 +1769,43 @@ class CometExpressionSuite extends CometTestBase with AdaptiveSparkPlanHelper {
   test("decimal addition and subtraction align extreme negative scales natively") {
     withSQLConf(
       "spark.sql.legacy.allowNegativeScaleOfDecimal" -> "true",
+      SQLConf.DECIMAL_OPERATIONS_ALLOW_PREC_LOSS.key -> "true",
       SQLConf.ANSI_ENABLED.key -> "true",
       CometConf.COMET_SCALA_UDF_CODEGEN_ENABLED.key -> "false") {
       withTable("decimal_align") {
         sql("CREATE TABLE decimal_align(flag BOOLEAN, n INT) USING parquet")
         sql("INSERT INTO decimal_align VALUES (true, 7), (false, 7), (false, NULL)")
+        val input = spark.table("decimal_align")
+
+        // The aligned width is only 3, but Arrow computes 3 - (-125) in i8.
+        val narrowType = DecimalType(3, -125)
+        val unit = lit(new java.math.BigDecimal("1E+125")).cast(narrowType)
+        val largest = lit(new java.math.BigDecimal("999E+125")).cast(narrowType)
+        val narrow = when(col("flag"), largest).otherwise(-unit)
+        checkSparkAnswerAndOperator(
+          input.select(narrow + unit, narrow - unit),
+          Seq(classOf[CometProjectExec]))
+
+        // Alignment needs up to 77 digits. Spark rounds 10 - 0.0000005 to 10.000000 at
+        // scale 6. Rounding the second operand first would give 9.999999.
+        val tensType = DecimalType(38, -1)
+        val tens = when(col("flag"), lit(10).cast(tensType)).otherwise(lit(-10).cast(tensType))
+        val half = lit(new java.math.BigDecimal("0.0000005")).cast(DecimalType(38, 38))
+        checkSparkAnswerAndOperator(
+          input.select(tens + half, tens - half),
+          Seq(classOf[CometProjectExec]))
+
         val coarseType = DecimalType(19, -128)
         val nonzero = lit(new java.math.BigDecimal("1E+128")).cast(coarseType)
         val coarse = when(col("flag"), nonzero).otherwise(lit(0).cast(coarseType))
         val fine = col("n").cast(DecimalType(3, 0))
-        val input = spark.table("decimal_align")
         val query = input.select(try_add(coarse, fine), try_subtract(fine, coarse))
         checkSparkAnswerAndOperator(query, Seq(classOf[CometProjectExec]))
-        checkCometAnswer(
-          query,
-          Seq(Row(null, null), Row(BigDecimal(7), BigDecimal(7)), Row(null, null)))
+
+        val overflow =
+          if (isSpark40Plus) "NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION"
+          else "NUMERIC_VALUE_OUT_OF_RANGE"
+        checkSparkError(input.select(coarse + fine), overflow)
       }
     }
   }

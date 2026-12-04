@@ -6616,6 +6616,12 @@ mod tests {
                     )
                     .unwrap();
                 assert_eq!(expr.is::<WideDecimalBinaryExpr>(), use_wide);
+                // The outer CheckOverflow restores Spark's precision on array results.
+                // Check the intermediate type here, before that can hide Arrow's overflow.
+                assert_eq!(
+                    expr.data_type(&schema).unwrap(),
+                    DataType::Decimal128(4, scale)
+                );
             }
         }
     }
