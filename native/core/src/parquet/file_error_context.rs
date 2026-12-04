@@ -19,7 +19,8 @@
 //!
 //! The schema adapter receives no file identity. Capture it when planning a file and retain it
 //! through that file's pending planners and streams, and name the file in the per-file errors
-//! they raise: read failures, schema conversions, missing field ids and timestamp overflow.
+//! they raise: read failures, schema conversions, missing or duplicate field ids and timestamp
+//! overflow.
 //! Delegate source operations to preserve Parquet's projection, filter, and sort pushdown.
 
 use crate::errors::with_scan_file_path;

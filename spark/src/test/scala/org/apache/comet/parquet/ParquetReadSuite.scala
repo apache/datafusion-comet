@@ -2753,6 +2753,26 @@ abstract class ParquetReadSuite extends CometTestBase {
   // The duplicate field id error Comet raises for `df` must carry the message Spark raises
   // for the same read, with the matching file fields listed the way `matchIdField` lists
   // them. `matched` is that list, for instance `"1": [x, y]`.
+  // Spark 4 wraps field-id errors in FAILED_READ_FILE.NO_HINT, whose `path` names the data file
+  // in `dir` that failed. Spark 3.5 raises them unwrapped, naming no file.
+  private def assertFailedReadFileIn(error: Throwable, dir: File): Unit = {
+    if (isSpark40Plus) {
+      val chain = causeChain(error)
+      val readError = chain
+        .collectFirst {
+          case e: SparkThrowable if e.getErrorClass == "FAILED_READ_FILE.NO_HINT" => e
+        }
+        .getOrElse(fail(s"Expected FAILED_READ_FILE.NO_HINT in:\n  ${chain.mkString("\n  ")}"))
+      val path = readError.getMessageParameters.get("path")
+      // Compare decoded local paths, so file:/// and file:/ spellings of the same file agree.
+      val file = new File(new Path(path).toUri.getPath)
+      assert(
+        file.getParentFile.getCanonicalPath == dir.getCanonicalPath &&
+          file.getName.endsWith(".parquet"),
+        s"Expected a data file in $dir, got $path")
+    }
+  }
+
   private def checkDuplicateFieldIdMessage(df: => DataFrame, matched: String): Unit = {
     val (sparkError, cometError) = checkSparkAnswerMaybeThrows(df)
     // The deepest cause carrying the text: the wrappers above it quote it with a stack trace.
@@ -2839,12 +2859,14 @@ abstract class ParquetReadSuite extends CometTestBase {
           case scan: CometNativeScanExec => scan
         }
         assert(scans.nonEmpty, "expected CometNativeScanExec in the plan")
-        val cause = intercept[SparkException] {
+        val error = intercept[SparkException] {
           df.collect()
-        }.getCause
+        }
+        val cause = error.getCause
         assert(
           cause.isInstanceOf[RuntimeException] &&
             cause.getMessage.contains("Found duplicate field(s)"))
+        assertFailedReadFileIn(error, dir)
         checkDuplicateFieldIdMessage(df, """"1": [x, y]""")
       }
     }
@@ -2878,11 +2900,13 @@ abstract class ParquetReadSuite extends CometTestBase {
           val idZeroSchema = new StructType().add("a", IntegerType, true, withId(0))
           Seq(readSchema, readSchema.add("b", StringType, true), idZeroSchema).foreach { schema =>
             withClue(s"read flag $readEnabled, schema $schema: ") {
-              val cause = intercept[SparkException] {
+              val error = intercept[SparkException] {
                 spark.read.schema(schema).parquet(dir.getCanonicalPath).collect()
-              }.getCause
+              }
+              val cause = error.getCause
               assert(cause.isInstanceOf[RuntimeException] &&
                 cause.getMessage.contains("Parquet file schema doesn't contain any field Ids"))
+              assertFailedReadFileIn(error, dir)
               withSQLConf(SQLConf.IGNORE_MISSING_PARQUET_FIELD_ID.key -> "true") {
                 val df = spark.read.schema(schema).parquet(dir.getCanonicalPath)
                 if (readEnabled.toBoolean) {
