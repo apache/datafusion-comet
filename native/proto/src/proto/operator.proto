@@ -456,6 +456,10 @@ message IcebergScanCommon {
   // projections or filters, so PlanDataInjector keys planning data by metadata_location,
   // scan_hash_code and the operator's plan_id rather than metadata_location alone.
   int32 scan_hash_code = 15;
+
+  // Whether the scan checks each data file's column types before pushing a residual into its
+  // read (spark.comet.scan.icebergNative.narrowTypeCheck.enabled).
+  bool narrow_type_check = 17;
 }
 
 message IcebergScan {
@@ -959,6 +963,8 @@ message HashAggregate {
   // keys (ascending, nulls first). The native planner sorts the aggregate output on the
   // grouping columns unless the aggregate already emits its groups in that order.
   bool ordered_by_grouping_keys = 9;
+  // Attach this partial MIN/MAX execution's live bound to an eligible native reader.
+  bool dynamic_filter_enabled = 10;
 }
 
 message Limit {

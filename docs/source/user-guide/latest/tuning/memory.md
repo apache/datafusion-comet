@@ -50,7 +50,8 @@ invisible to the pool no matter how much of it there is. That includes:
 - per-batch working memory in expression kernels and Arrow array builders,
 - decompression buffers and Parquet reader structures,
 - object store request buffers and the async runtime's own machinery,
-- Arrow buffers allocated on the JVM side, which no budget covers at all,
+- Arrow buffers allocated on the JVM side, which no budget covers at all, including the decoded broadcast copies
+  that an executor keeps for later tasks, up to `spark.comet.exec.broadcastExchange.shareDecoded.maxIdleSize`,
 - allocator overhead: buffer padding, size-class rounding, fragmentation, and pages the allocator retains after a
   free rather than returning to the operating system.
 
