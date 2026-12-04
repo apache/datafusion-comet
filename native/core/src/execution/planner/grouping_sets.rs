@@ -99,6 +99,14 @@ pub(super) fn rewrite(
     Some((index, name))
 }
 
+// The hash table retains the keys and accumulator states of all masks until the
+// next reservation check. Even two masks can overflow Arrow's 32-bit offsets
+// for a large string or binary column. COUNT(string) is safe because only the
+// fixed-width count is retained, whereas MIN(string) retains the string itself.
+fn fixed_width(data_type: &DataType) -> bool {
+    data_type.primitive_width().is_some() || matches!(data_type, DataType::Boolean)
+}
+
 fn match_masks(
     expand: &ExpandExec,
     groups: &[(Expr, String)],
@@ -128,13 +136,24 @@ fn match_masks(
         if slot == id || slots.get_mut(slot)?.replace(k).is_some() {
             return None;
         }
-        let value = ScalarValue::try_from(schema.field(slot).data_type()).ok()?;
+        let data_type = schema.field(slot).data_type();
+        if !fixed_width(data_type) {
+            return None;
+        }
+        let value = ScalarValue::try_from(data_type).ok()?;
         nulls.push((Arc::new(Literal::new(value)) as Expr, name.clone()));
     }
     // An expression such as COUNT(masked_key) must see the projected null.
     // Only reuse arguments that read invariant columns and are repeatable.
     for agg in aggregates {
-        if agg.is_distinct() || !agg.order_bys().is_empty() {
+        if agg.is_distinct()
+            || !agg.order_bys().is_empty()
+            || !agg
+                .state_fields()
+                .ok()?
+                .iter()
+                .all(|f| fixed_width(f.data_type()))
+        {
             return None;
         }
         for arg in agg.expressions() {
@@ -220,7 +239,8 @@ pub(super) fn restore(
 mod tests {
     use super::*;
     use arrow::datatypes::{Field, Schema};
-    use datafusion::functions_aggregate::count::count_udaf;
+    use datafusion::functions_aggregate::{count::count_udaf, min_max::min_udaf};
+    use datafusion::logical_expr::AggregateUDF;
     use datafusion::physical_expr::aggregate::AggregateExprBuilder;
     use datafusion::physical_plan::empty::EmptyExec;
 
@@ -237,9 +257,26 @@ mod tests {
     }
 
     fn eligible(projections: Vec<Vec<Expr>>, num_keys: usize, argument: usize) -> bool {
+        eligible_for(
+            projections,
+            vec![DataType::Int32; num_keys + 1],
+            count_udaf(),
+            argument,
+        )
+    }
+
+    fn eligible_for(
+        projections: Vec<Vec<Expr>>,
+        types: Vec<DataType>,
+        function: Arc<AggregateUDF>,
+        argument: usize,
+    ) -> bool {
+        let num_keys = types.len() - 1;
         let schema = Arc::new(Schema::new(
-            (0..=num_keys)
-                .map(|i| Field::new(format!("col_{i}"), DataType::Int32, true))
+            types
+                .into_iter()
+                .enumerate()
+                .map(|(i, t)| Field::new(format!("col_{i}"), t, true))
                 .collect::<Vec<_>>(),
         ));
         let output = ExpandExec::build_schema(&projections, &schema).unwrap();
@@ -250,12 +287,35 @@ mod tests {
         );
         let mut keys: Vec<_> = (0..num_keys).map(|i| (col(i), format!("k{i}"))).collect();
         keys.push((col(num_keys + 1), "id".into()));
-        let count = AggregateExprBuilder::new(count_udaf(), vec![col(argument)])
+        let aggregate = AggregateExprBuilder::new(function, vec![col(argument)])
             .schema(output)
-            .alias("count")
+            .alias("aggregate")
             .build()
             .unwrap();
-        match_masks(&input, &keys, &[Arc::new(count)]).is_some()
+        match_masks(&input, &keys, &[Arc::new(aggregate)]).is_some()
+    }
+
+    #[test]
+    fn require_fixed_width_keys_and_states() {
+        use DataType::{Binary, Boolean, Int32, Utf8};
+
+        let eligible = |key, argument, function| {
+            eligible_for(
+                vec![
+                    vec![col(0), col(1), col(2), id(0)],
+                    vec![col(0), null(), col(2), id(1)],
+                ],
+                vec![key, Int32, argument],
+                function,
+                2,
+            )
+        };
+        assert!(eligible(Boolean, Utf8, count_udaf()));
+        assert!(eligible(Int32, Int32, min_udaf()));
+        for variable in [Utf8, Binary] {
+            assert!(!eligible(variable.clone(), Int32, count_udaf()));
+            assert!(!eligible(Int32, variable, min_udaf()));
+        }
     }
 
     #[test]

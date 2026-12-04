@@ -183,6 +183,30 @@ such errors on eliminated rows is acceptable. Parquet row filtering during decod
 also requires `spark.comet.parquet.rowFilterPushdown.enabled`; row-group statistics
 pruning does not require that setting.
 
+## Sharing Inputs Across Grouping Sets
+
+By default, Comet can evaluate aggregate arguments once per batch and reuse them across
+grouping sets. For example, in this query Comet computes `price * quantity` once per row.
+It still updates three sums and uses the grouping ID to distinguish stored nulls from subtotals.
+
+```sql
+SELECT region, category, grouping_id(), sum(price * quantity)
+FROM sales
+GROUP BY GROUPING SETS ((region, category), (region), (category));
+```
+
+Comet can share inputs for two to eight distinct grouping sets. The first set must contain
+all grouping keys, and no set can be the grand total. The partial aggregate must have
+fixed-width keys and states and use unfiltered `COUNT`, `SUM`, `MIN`, `MAX` or `AVG` with
+repeatable arguments that stay the same across sets. For example, `COUNT` of a string can
+share inputs because it retains only a count. Comet keeps the original plan for `MIN` of a
+string because it retains a variable-width value. Comet also keeps the original plan when
+the partial aggregate can [skip aggregation adaptively](#adaptive-partial-aggregation).
+
+DataFusion checks the hash table's memory reservation after updating all sets for a batch.
+This can increase peak memory when many keys are distinct. To make Comet process each set's
+copy of the batch separately, set `spark.comet.exec.aggregate.groupingSets.enabled=false`.
+
 ## Adaptive Partial Aggregation
 
 Set `spark.comet.exec.aggregate.skipPartial.enabled=true` to let Comet bypass partial hash

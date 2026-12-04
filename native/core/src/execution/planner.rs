@@ -4600,6 +4600,7 @@ mod tests {
                 initial_input_buffer_offset: 0,
                 ordered_by_grouping_keys: false,
                 dynamic_filter_enabled: false,
+                grouping_sets_enabled: false,
             })),
         };
         let projection = Operator {

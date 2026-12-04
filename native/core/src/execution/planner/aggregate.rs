@@ -282,7 +282,10 @@ impl OperatorBuilder for HashAggBuilder {
             mode
         };
 
-        let restore_id = if mode == DFAggregateMode::Partial && !has_partial_merge {
+        let restore_id = if agg.grouping_sets_enabled
+            && mode == DFAggregateMode::Partial
+            && !has_partial_merge
+        {
             grouping_sets::rewrite(planner, agg, &mut child, &mut group_by, &aggr_expr)
         } else {
             None

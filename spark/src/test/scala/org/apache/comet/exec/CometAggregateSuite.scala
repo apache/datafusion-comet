@@ -66,6 +66,7 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
       .selectExpr(
         "id % 4 AS region",
         "IF(id % 7 = 0, NULL, id % 9) AS category",
+        "IF(id % 3 = 0, NULL, CAST(id % 17 AS STRING)) AS label",
         "CAST(id % 19 AS DECIMAL(8, 2)) AS price",
         "CAST(id % 5 AS INT) AS quantity")
     withParquetTable(input, "events") {
@@ -88,6 +89,23 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
           "SELECT region, category, grouping_id(), sum(price * quantity), count(*) " +
             "FROM events GROUP BY GROUPING SETS "
         checkInputs(select + groups, 4096L)
+        withSQLConf(CometConf.COMET_EXEC_AGGREGATE_GROUPING_SETS_ENABLED.key -> "false") {
+          checkInputs(select + groups, 12288L)
+        }
+
+        // Variable-width keys and states can grow too large before the next memory check.
+        // COUNT only retains a fixed-width counter even when its argument is a string.
+        checkInputs(
+          "SELECT label, region, count(*) FROM events GROUP BY GROUPING SETS " +
+            "((label, region), (label), (region))",
+          12288L)
+        checkInputs(
+          "SELECT region, category, min(label) FROM events GROUP BY GROUPING SETS " + groups,
+          12288L)
+        checkInputs(
+          "SELECT region, category, count(label) FROM events GROUP BY GROUPING SETS " + groups,
+          4096L)
+
         // A grand total can generate a row on empty input in DataFusion. Keep Spark's Expand.
         checkInputs(select + "((region, category), ())", 8192L)
 

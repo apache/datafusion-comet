@@ -2404,6 +2404,9 @@ trait CometBaseAggregate[T <: BaseAggregateExec] extends CometOperatorSerde[T] {
       if (childOp.nonEmpty && groupingExprs.forall(_.isDefined) &&
         aggExprs.forall(_.isDefined)) {
         val hashAggBuilder = OperatorOuterClass.HashAggregate.newBuilder()
+        hashAggBuilder.setGroupingSetsEnabled(
+          modeSet == Set(Partial) && childOp.head.hasExpand &&
+            CometConf.COMET_EXEC_AGGREGATE_GROUPING_SETS_ENABLED.get(aggregate.conf))
         hashAggBuilder.setDynamicFilterEnabled(
           groupingExpressions.isEmpty && modeSet == Set(Partial) &&
             CometConf.COMET_EXEC_AGGREGATE_DYNAMIC_FILTER_ENABLED.get(aggregate.conf))
