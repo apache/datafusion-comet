@@ -20,6 +20,7 @@
 mod aggregate;
 mod explode;
 pub mod expression_registry;
+mod grouping_sets;
 mod join;
 mod literal;
 pub mod macros;

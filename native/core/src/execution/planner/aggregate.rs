@@ -60,7 +60,7 @@ use datafusion_comet_spark_expr::{
 use jni::objects::{Global, JObject};
 
 use super::{
-    from_protobuf_eval_mode, operator_registry::OperatorBuilder, PhysicalPlanner,
+    from_protobuf_eval_mode, grouping_sets, operator_registry::OperatorBuilder, PhysicalPlanner,
     PlanCreationResult,
 };
 use crate::{
@@ -93,7 +93,7 @@ impl OperatorBuilder for HashAggBuilder {
         let children = &spark_plan.children;
 
         assert_eq!(children.len(), 1);
-        let (scans, shuffle_scans, child) =
+        let (scans, shuffle_scans, mut child) =
             planner.create_plan(&children[0], inputs, partition_count)?;
 
         // For `df.agg(sum($"a")).count()`, Spark plans a global aggregate with neither
@@ -152,7 +152,7 @@ impl OperatorBuilder for HashAggBuilder {
                 .map(|r| (r, format!("col_{idx}")))
             })
             .collect();
-        let group_by = PhysicalGroupBy::new_single(group_exprs?);
+        let mut group_by = PhysicalGroupBy::new_single(group_exprs?);
         let schema = child.schema();
 
         let proto_mode = ProtoAggregateMode::try_from(agg.mode).map_err(|_| {
@@ -282,6 +282,12 @@ impl OperatorBuilder for HashAggBuilder {
             mode
         };
 
+        let restore_id = if mode == DFAggregateMode::Partial && !has_partial_merge {
+            grouping_sets::rewrite(planner, agg, &mut child, &mut group_by, &aggr_expr)
+        } else {
+            None
+        };
+
         let aggregate = datafusion::physical_plan::aggregates::AggregateExec::try_new(
             mode,
             group_by,
@@ -304,6 +310,10 @@ impl OperatorBuilder for HashAggBuilder {
 
         let mut output = aggregate;
         let mut additional_native_plans = vec![];
+        if let Some((index, name)) = restore_id {
+            additional_native_plans.push(Arc::clone(&output));
+            output = grouping_sets::restore(output, index, name)?;
+        }
         if proto_mode == ProtoAggregateMode::PartialMerge {
             additional_native_plans.push(Arc::clone(&output));
             output = crate::execution::merge_as_partial::unpack_state_structs(

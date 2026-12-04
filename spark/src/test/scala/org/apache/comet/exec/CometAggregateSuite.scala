@@ -60,6 +60,48 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
   override protected def sparkConf: SparkConf =
     super.sparkConf.set(SQLConf.ANSI_ENABLED.key, "false")
 
+  test("grouping sets share partial aggregate inputs and preserve stored nulls") {
+    val input = spark
+      .range(0, 4096, 1, 4)
+      .selectExpr(
+        "id % 4 AS region",
+        "IF(id % 7 = 0, NULL, id % 9) AS category",
+        "CAST(id % 19 AS DECIMAL(8, 2)) AS price",
+        "CAST(id % 5 AS INT) AS quantity")
+    withParquetTable(input, "events") {
+      withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "4",
+        CometConf.COMET_SHUFFLE_ENABLED.key -> "true",
+        CometConf.COMET_SHUFFLE_MODE.key -> "native") {
+        def checkInputs(query: String, expected: Long): Unit = {
+          val (_, plan) = checkSparkAnswerAndOperator(query)
+          val inputs = collect(plan) {
+            case a: CometHashAggregateExec if a.modes.contains(Partial) =>
+              a.metrics("reduction_factor_total").value
+          }
+          assert(inputs == Seq(expected), plan.toString)
+        }
+
+        val groups = "((region, category), (region), (category))"
+        val select =
+          "SELECT region, category, grouping_id(), sum(price * quantity), count(*) " +
+            "FROM events GROUP BY GROUPING SETS "
+        checkInputs(select + groups, 4096L)
+        // A grand total can generate a row on empty input in DataFusion. Keep Spark's Expand.
+        checkInputs(select + "((region, category), ())", 8192L)
+
+        // Native shuffle can skip partial COUNT for many distinct groups. Grouping masks
+        // would disable this choice, so keep both the probe and the original copies.
+        withSQLConf(CometConf.COMET_EXEC_AGGREGATE_SKIP_PARTIAL_ENABLED.key -> "true") {
+          checkInputs(
+            "SELECT region, category, count(*) FROM events GROUP BY GROUPING SETS " + groups,
+            12288L)
+        }
+      }
+    }
+  }
+
   // TODO: To be addressed after DF 55 migration
   ignore("grouped aggregate metrics are forwarded without fabricating global metrics") {
     val aggregateMetricNames =

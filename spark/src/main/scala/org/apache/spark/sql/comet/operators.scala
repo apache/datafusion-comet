@@ -2809,7 +2809,14 @@ abstract class CometBaseAggregateExec
   override lazy val metrics: Map[String, SQLMetric] = {
     val baseline = CometMetricNode.baselineMetrics(sparkContext)
     val aggregateMetrics = if (groupingExpressions.nonEmpty) {
-      baseline ++ CometMetricNode.aggregateMetrics(sparkContext)
+      val grouped = baseline ++ CometMetricNode.aggregateMetrics(sparkContext)
+      if (modes.contains(Partial)) {
+        grouped + ("reduction_factor_total" -> SQLMetrics.createMetric(
+          sparkContext,
+          "rows processed by partial aggregation"))
+      } else {
+        grouped
+      }
     } else {
       baseline
     }
