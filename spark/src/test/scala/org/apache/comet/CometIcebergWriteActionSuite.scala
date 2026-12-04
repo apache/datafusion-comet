@@ -468,6 +468,53 @@ class CometIcebergWriteActionSuite
     }
   }
 
+  // Spark folds the write's NOT NULL check into the aggregate. Under a LIMIT it checks only the
+  // groups the limit reads, so Comet leaves that aggregate to Spark; with no LIMIT it does not.
+  test("INSERT ... GROUP BY into a NOT NULL column checks only the groups it writes") {
+    assumeNativeAcceleration()
+    withIcebergCatalog { _ =>
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        // Group 99 is the only NULL. max over a string makes Spark use a sort aggregate, and one
+        // shuffle partition makes it emit the groups in key order, so LIMIT 5 never reads group 99.
+        spark
+          .range(100)
+          .selectExpr("CAST(id AS INT) AS k", "IF(id = 99, NULL, CAST(id AS STRING)) AS s")
+          .coalesce(1)
+          .write
+          .parquet(path)
+        def fallbackReasons(plans: Seq[SparkPlan]): Set[String] =
+          plans.flatMap(new ExtendedExplainInfo().getFallbackReasons(_)).toSet
+        for ((name, query) <- Seq(
+            "group_limit" -> s"SELECT k, max(s) FROM parquet.`$path` GROUP BY k LIMIT 5",
+            "group" -> s"SELECT k, max(s) FROM parquet.`$path` WHERE k < 99 GROUP BY k")) {
+          val table = s"group_not_null_$name"
+          val sparkTable = s"${table}_spark"
+          Seq(table, sparkTable).foreach { t =>
+            spark.sql(s"CREATE TABLE $catalog.$ns.$t (k INT, m STRING NOT NULL) USING iceberg")
+          }
+          def insert(t: String): Unit = spark.sql(s"INSERT INTO $catalog.$ns.$t $query")
+          val snapshot = withSessionConf(SQLConf.SHUFFLE_PARTITIONS.key -> Some("1")) {
+            withNativeEnabled(captureWrite(table)(insert(table)))
+          }
+          assertOneCommit(snapshot)
+          val keptInSpark = fallbackReasons(snapshot.plans).exists(
+            _.contains(org.apache.spark.sql.comet.CometBaseAggregate.AssertNotNullInResult))
+          assert(
+            keptInSpark == (name == "group_limit"),
+            s"$name: aggregate kept in Spark = $keptInSpark. Plans:\n" +
+              snapshot.plans.mkString("\n--\n"))
+          withSessionConf(
+            SQLConf.SHUFFLE_PARTITIONS.key -> Some("1"),
+            CometConf.COMET_ENABLED.key -> Some("false"))(insert(sparkTable))
+          checkAnswer(
+            spark.sql(s"SELECT * FROM $catalog.$ns.$table"),
+            spark.sql(s"SELECT * FROM $catalog.$ns.$sparkTable").collect().toSeq)
+        }
+      }
+    }
+  }
+
   // With no exchange in between, Spark computes a projection planned below an OFFSET only for the
   // rows the OFFSET keeps, so Comet leaves that projection to Spark. Spark 4.1 plans the write's
   // projection below the OFFSET; Spark 3.5 and 4.0 plan the OFFSET first, so the projection only

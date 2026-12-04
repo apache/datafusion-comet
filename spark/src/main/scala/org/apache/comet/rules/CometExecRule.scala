@@ -28,7 +28,6 @@ import scala.jdk.CollectionConverters._
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Expression, SortOrder}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateMode, Final, Partial, PartialMerge}
-import org.apache.spark.sql.catalyst.expressions.objects.AssertNotNull
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -1211,6 +1210,7 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
       // corresponding Final or PartialMerge cannot be converted and the intermediate buffer
       // formats are incompatible. This runs before transform() so the tags are checked
       // during the bottom-up conversion. Tags persist through AQE stage creation.
+      tagLimitedAggregateChecks(planWithJoinRewritten)
       tagUnsafePartialAggregates(planWithJoinRewritten)
 
       // Tag leaves on broadcast join build sides so shouldApplySparkToColumnar can bridge an
@@ -1547,9 +1547,35 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
         case _ => None
       }
       project
-        .filter(_.projectList.exists(_.exists(_.isInstanceOf[AssertNotNull])))
+        .filter(p => CometAssertNotNull.containsCheck(p.projectList))
         .foreach(_.setTagValue(CometExecRule.OFFSET_SKIPPED_CHECK, ()))
     case _ =>
+  }
+
+  /**
+   * Tags each aggregate whose result expressions hold `AssertNotNull` when a limit in the same
+   * stage reads its output, directly or through filters and projections, which pass rows through
+   * one at a time. Spark folds a write's NOT NULL checks into the aggregate (`CollapseProject`)
+   * and evaluates them only for the groups the limit reads, while a native aggregate would check
+   * every group. An aggregate with no limit over it checks every group in Spark too, so it is
+   * left alone. Runs before `tagUnsafePartialAggregates`, whose conversion check reads the tag.
+   */
+  private def tagLimitedAggregateChecks(plan: SparkPlan): Unit = {
+    def rowSource(op: SparkPlan): SparkPlan = op match {
+      case filter: FilterExec => rowSource(filter.child)
+      case project: ProjectExec => rowSource(project.child)
+      case other => other
+    }
+    plan.foreach {
+      case limit @ (_: LocalLimitExec | _: CollectLimitExec | _: GlobalLimitExec) =>
+        rowSource(limit.children.head) match {
+          case agg: BaseAggregateExec
+              if CometAssertNotNull.containsCheck(agg.resultExpressions) =>
+            agg.setTagValue(CometAssertNotNull.LimitedAggregateCheck, ())
+          case _ =>
+        }
+      case _ =>
+    }
   }
 
   /**
@@ -2203,8 +2229,8 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
     val aggregateExpressions = agg.aggregateExpressions
     val groupingExpressions = agg.groupingExpressions
 
-    // The aggregate serde leaves these to Spark; see CometBaseAggregate.AssertNotNullInResult.
-    if (agg.resultExpressions.exists(_.exists(_.isInstanceOf[AssertNotNull]))) {
+    // The aggregate serde leaves these to Spark; see CometAssertNotNull.LimitedAggregateCheck.
+    if (agg.getTagValue(CometAssertNotNull.LimitedAggregateCheck).isDefined) {
       return false
     }
 

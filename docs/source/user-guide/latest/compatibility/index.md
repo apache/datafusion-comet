@@ -255,8 +255,8 @@ never evaluates it for:
 
 Spark's own write plans do not put the check in any of these places. A write such as
 `INSERT INTO t SELECT * FROM src LIMIT 5` puts it directly under the limit, where Comet checks only
-the rows the limit reads. A write with `GROUP BY` or `DISTINCT` puts it in the aggregate, which
-Comet then leaves to Spark, with or without a `LIMIT`. When Spark plans the check's projection below
+the rows the limit reads. A write with `GROUP BY` or `DISTINCT` puts it in the aggregate. Under
+a `LIMIT`, Spark checks only the groups the limit reads, so Comet leaves that aggregate to Spark. When Spark plans the check's projection below
 an `OFFSET` with no shuffle in between, as Spark 4.1 and later do for a write with an `OFFSET`, Spark
 checks only the rows the `OFFSET` keeps, so Comet leaves that projection to Spark too. When
 `spark.comet.exec.localLimit.enabled` is false, Comet leaves an `AssertNotNull` outside a lambda to

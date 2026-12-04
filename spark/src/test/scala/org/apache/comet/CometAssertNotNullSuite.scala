@@ -25,7 +25,7 @@ import org.apache.spark.sql.catalyst.expressions.objects.AssertNotNull
 import org.apache.spark.sql.comet.CometBaseAggregate
 import org.apache.spark.sql.comet.execution.shuffle.CometShuffleExchangeExec
 import org.apache.spark.sql.execution.SparkPlan
-import org.apache.spark.sql.functions.{col, sum, transform}
+import org.apache.spark.sql.functions.{col, length, max, sum, transform}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DoubleType, IntegerType, NullType}
 
@@ -36,7 +36,6 @@ import org.apache.comet.rules.CometExecRule
  * through the DataFrame API, as Spark's encoders and V2 table writes do.
  */
 class CometAssertNotNullSuite extends CometTestBase {
-  import testImplicits._
 
   private val allTypes = """SELECT * FROM VALUES
     (true, cast(-128 AS TINYINT), 2147483647, cast(-9223372036854775808 AS BIGINT),
@@ -59,7 +58,7 @@ class CometAssertNotNullSuite extends CometTestBase {
     AS t(b, i8, i32, i64, f, d, dec38, dec10, s, bin, dt, ts, ntz, arr, arr_st, m, st)"""
 
   private def assertNotNull(df: DataFrame, column: String, path: Seq[String]): Column =
-    getColumnFromExpression(AssertNotNull(df.col(column).expr, path))
+    getColumnFromExpression(AssertNotNull(columnExpression(df.col(column)), path))
 
   private def checkNative(df: => DataFrame): (SparkPlan, SparkPlan) =
     checkSparkAnswerAndImpl(df, native = Seq("assertnotnull"))
@@ -142,7 +141,7 @@ class CometAssertNotNullSuite extends CometTestBase {
       input.repartition(1).write.parquet(dir.getCanonicalPath)
       withParquetTable(dir.getCanonicalPath, "tbl") {
         val df = spark.table("tbl")
-        val st = df.col("st").expr
+        val st = columnExpression(df.col("st"))
         val checkedA = AssertNotNull(GetStructField(st, 0, Some("a")), Seq("st", "a"))
         // How Spark writes a nullable struct into a struct column with a NOT NULL field. Its NULL
         // branch has the target type, where field `a` is not nullable.
@@ -153,7 +152,9 @@ class CometAssertNotNullSuite extends CometTestBase {
         checkNative(df.select(getColumnFromExpression(rebuilt)))
 
         val caseWhen =
-          CaseWhen(Seq(GreaterThan(df.col("i").expr, Literal(0)) -> checkedA), Some(Literal(0)))
+          CaseWhen(
+            Seq(GreaterThan(columnExpression(df.col("i")), Literal(0)) -> checkedA),
+            Some(Literal(0)))
         checkNative(df.select(getColumnFromExpression(caseWhen)))
 
         // AND and OR evaluate their right side only for rows the left side has not decided.
@@ -197,7 +198,9 @@ class CometAssertNotNullSuite extends CometTestBase {
         checkPassesAndFails("_2 != 0") { predicate =>
           val df = spark.table("tbl").where(predicate)
           val ratio =
-            Divide(Cast(df.col("_1").expr, DoubleType), Cast(df.col("_2").expr, DoubleType))
+            Divide(
+              Cast(columnExpression(df.col("_1")), DoubleType),
+              Cast(columnExpression(df.col("_2")), DoubleType))
           df.select(getColumnFromExpression(AssertNotNull(ratio, Seq("ratio"))))
         }
       }
@@ -250,10 +253,10 @@ class CometAssertNotNullSuite extends CometTestBase {
         spark
           .table("tbl")
           .where(predicate)
-          .select(
-            transform(
-              col("_2"),
-              x => getColumnFromExpression(AssertNotNull(x.expr, Seq("_2", "element")))))
+          .select(transform(
+            col("_2"),
+            x =>
+              getColumnFromExpression(AssertNotNull(columnExpression(x), Seq("_2", "element")))))
       // The lambda runs in Comet through the JVM codegen dispatcher, not as a native expression.
       checkSparkAnswerAndImpl(checked("_1 = 1"), dispatched = Seq("transform"))
       val failing = stripAQEPlan(checked("true").queryExecution.executedPlan)
@@ -335,14 +338,36 @@ class CometAssertNotNullSuite extends CometTestBase {
     }
   }
 
-  test("AssertNotNull folded into an aggregate keeps the aggregate in Spark") {
+  // Spark merges a check over an aggregate into the aggregate's result expressions, as it does for
+  // a write of GROUP BY.
+  test("AssertNotNull folded into an aggregate with no LIMIT runs in the Comet aggregate") {
     withParquetTable((0 until 20).map(i => (i % 5, i)), "tbl") {
-      // Spark merges the check into the aggregate's result expressions, as it does for a write
-      // of GROUP BY ... LIMIT, and evaluates them only for the groups a limit reads.
       val grouped = spark.table("tbl").groupBy("_1").agg(sum("_2").as("s"))
-      val checked =
-        grouped.select(assertNotNull(grouped, "_1", Seq("k")).as("k"), col("s"))
-      checkSparkAnswerAndFallbackReason(checked, CometBaseAggregate.AssertNotNullInResult)
+      val checked = grouped.select(assertNotNull(grouped, "_1", Seq("k")).as("k"), col("s"))
+      // Spark checks every group here too, so the aggregate stays in Comet.
+      checkSparkAnswerAndOperator(checked)
+    }
+  }
+
+  test("AssertNotNull folded into an aggregate under a LIMIT checks only the groups it reads") {
+    withTempPath { dir =>
+      // Group 99 is the only NULL. max over a string makes Spark use a sort aggregate, and one
+      // shuffle partition makes it emit the groups in key order, so LIMIT 5 never reads group 99.
+      spark
+        .range(100)
+        .selectExpr("CAST(id AS INT) AS k", "IF(id = 99, NULL, CAST(id AS STRING)) AS s")
+        .write
+        .parquet(dir.getCanonicalPath)
+      withParquetTable(dir.getCanonicalPath, "tbl") {
+        withSQLConf(SQLConf.SHUFFLE_PARTITIONS.key -> "1") {
+          val grouped = spark.table("tbl").groupBy("k").agg(max("s").as("m"))
+          val checked = grouped.select(col("k"), assertNotNull(grouped, "m", Seq("m")).as("m"))
+          // A collect limit, and a local limit under an aggregate.
+          for (limited <- Seq(checked.limit(5), checked.limit(5).agg(sum(length(col("m")))))) {
+            checkSparkAnswerAndFallbackReason(limited, CometBaseAggregate.AssertNotNullInResult)
+          }
+        }
+      }
     }
   }
 

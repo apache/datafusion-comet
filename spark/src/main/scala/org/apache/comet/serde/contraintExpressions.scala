@@ -19,9 +19,10 @@
 
 package org.apache.comet.serde
 
-import org.apache.spark.sql.catalyst.expressions.{Attribute, KnownFloatingPointNormalized, KnownNotNull, KnownNullable, TaggingExpression}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, KnownFloatingPointNormalized, KnownNotNull, KnownNullable, TaggingExpression}
 import org.apache.spark.sql.catalyst.expressions.objects.AssertNotNull
 import org.apache.spark.sql.catalyst.optimizer.NormalizeNaNAndZero
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 
 import org.apache.comet.CometConf
 import org.apache.comet.serde.QueryPlanSerde.{exprToProtoInternal, serializeDataType}
@@ -124,6 +125,17 @@ object CometKnownNotNull extends CometExpressionSerde[KnownNotNull] {
  * same error as Spark.
  */
 object CometAssertNotNull extends CometExpressionSerde[AssertNotNull] {
+
+  /** Whether any of `exprs` holds an `AssertNotNull`. */
+  def containsCheck(exprs: Seq[Expression]): Boolean =
+    exprs.exists(_.exists(_.isInstanceOf[AssertNotNull]))
+
+  /**
+   * Tag set on an aggregate whose result expressions hold `AssertNotNull` and whose output a
+   * limit in the same stage reads only part of. Spark evaluates the check only for the groups the
+   * limit reads, so the aggregate stays in Spark.
+   */
+  val LimitedAggregateCheck: TreeNodeTag[Unit] = TreeNodeTag[Unit]("comet.limitedAggregateCheck")
   private val localLimitsOff =
     s"Comet runs this check only when ${CometConf.COMET_EXEC_LOCAL_LIMIT_ENABLED.key}=true, " +
       "so that it reads only the rows a LIMIT reads"

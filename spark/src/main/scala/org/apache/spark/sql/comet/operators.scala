@@ -34,7 +34,6 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeSeq, AttributeSet, Coalesce, CodegenObjectFactoryMode, Expression, ExpressionSet, Generator, LeafExpression, Literal, NamedExpression, SortOrder, XXH64}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateMode, Average, CollectList, CollectSet, Final, ImperativeAggregate, Mode, Partial, PartialMerge, Percentile, Sum}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
-import org.apache.spark.sql.catalyst.expressions.objects.AssertNotNull
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.physical._
@@ -63,7 +62,7 @@ import org.apache.comet.{CometConf, CometExecIterator, CometRuntimeException, Co
 import org.apache.comet.CometSparkSessionExtensions.{isCometShuffleEnabled, withFallbackReason}
 import org.apache.comet.parquet.{CometParquetUtils, HadoopFileOutput}
 import org.apache.comet.rules.CometExecRule
-import org.apache.comet.serde.{CometCollectBuffer, CometOperatorSerde, Compatible, OperatorOuterClass, QueryContextInterner, SupportLevel, Unsupported}
+import org.apache.comet.serde.{CometAssertNotNull, CometCollectBuffer, CometOperatorSerde, Compatible, OperatorOuterClass, QueryContextInterner, SupportLevel, Unsupported}
 import org.apache.comet.serde.OperatorOuterClass.{AggregateMode => CometAggregateMode, Operator}
 import org.apache.comet.serde.QueryPlanSerde
 import org.apache.comet.serde.QueryPlanSerde.{aggExprToProto, exprToProto, hasNonDefaultStringCollation, isStringCollationType, supportedSortType}
@@ -2133,7 +2132,7 @@ case class CometUnionExec(
 object CometBaseAggregate {
   val AssertNotNullInResult: String =
     "Spark evaluates an AssertNotNull in an aggregate's result expressions only for the groups " +
-      "a LIMIT reads, so the aggregate stays in Spark, with or without a LIMIT"
+      "a LIMIT reads, so an aggregate under a LIMIT stays in Spark"
 }
 
 /**
@@ -2473,9 +2472,9 @@ trait CometBaseAggregate[T <: BaseAggregateExec] extends CometOperatorSerde[T] {
     if (resultExpressions.map(_.toAttribute) == naturalOutput) {
       return Some(builder.setHashAgg(hashAggBuilder).build())
     }
-    // Spark folds a write's NOT NULL checks into the aggregate below a LIMIT, and evaluates them
+    // Spark folds a write's NOT NULL checks into the aggregate, and under a LIMIT evaluates them
     // only for the groups the limit reads. The native projection would check every group.
-    if (resultExpressions.exists(_.exists(_.isInstanceOf[AssertNotNull]))) {
+    if (aggregate.getTagValue(CometAssertNotNull.LimitedAggregateCheck).isDefined) {
       withFallbackReason(aggregate, CometBaseAggregate.AssertNotNullInResult)
       return None
     }
