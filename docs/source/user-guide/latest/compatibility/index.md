@@ -106,7 +106,8 @@ a result:
 - **Parquet BINARY columns read as strings.** A BINARY column without the UTF8 annotation can hold
   bytes that are not valid UTF-8 when it is read as `string`, through the read schema or
   `spark.sql.parquet.binaryAsString=true`. Comet decodes such a value in a struct field, list element
-  or map value. Top-level values and map keys are not checked; see
+  or map value, and in a top-level column that reaches its schema adapter as binary. Map keys and
+  top-level values that DataFusion reads directly as strings bypass decoding. See
   [Parquet](../parquet.md#reads-that-differ-from-spark).
 - **Text files.** Spark's Text reader keeps the bytes of each line as they are, so a Text file in an
   encoding other than UTF-8, such as Latin-1, holds strings that are not valid UTF-8. Comet decodes
@@ -174,6 +175,59 @@ evaluate that row, for example to sort the input or process an `OFFSET` prefix. 
 input cap includes that prefix. When `GlobalLimit` and the projection share a whole-stage codegen
 stage, Spark can skip evaluating the prefix, while Comet still evaluates it. Comet can therefore
 raise an error that Spark does not. The input cap does not address this existing difference.
+
+## ANSI errors skipped by filters and projections
+
+With `spark.sql.ansi.enabled=true`, Spark can raise an error on an expression that
+Comet skips. The examples below show `DIVIDE_BY_ZERO`. The same difference can occur
+with other ANSI errors, such as `CAST_INVALID_INPUT` when casting a malformed string
+to an integer.
+
+The examples use Spark's default code generation settings and a Parquet table `t`
+with these two rows in the same row group.
+
+| x   | y    | p     | q     |
+| --- | ---- | ----- | ----- |
+| 1   | 1    | true  | true  |
+| 0   | NULL | false | false |
+
+```sql
+SELECT x FROM t WHERE y IS NOT NULL AND abs(10 DIV x) > 0
+```
+
+`CometFilter` skips the row with `y = NULL` and returns `1`. Spark's whole-stage filter
+checks a column for NULL when a predicate first needs it. The comparison needs only
+`x`, so Spark divides by zero before checking `y`. With `spark.sql.codegen.wholeStage=false`,
+Spark checks `y` first. Lowering `spark.sql.codegen.hugeMethodLimit` disables whole-stage
+code generation for the stage only when a compiled method exceeds the limit.
+
+With `spark.comet.parquet.rowFilterPushdown.enabled=true`, the Comet Parquet scan can
+evaluate both predicates during decoding and reorder them. If the scan checks
+`y IS NOT NULL` first, it skips the row. If it divides first, the scan itself raises
+`DIVIDE_BY_ZERO`. See [Parquet filter pushdown](../parquet.md#filter-pushdown--late-materialization).
+
+```sql
+SELECT x <> 0 AND abs(10 DIV x) + abs(10 DIV x) > 1 AS b FROM t
+```
+
+`CometProject` returns `false` for `x = 0`. With subexpression elimination enabled,
+Spark's generated projection computes the repeated `abs(10 DIV x)` before testing
+`x <> 0` and raises. This can happen even with whole-stage code generation disabled.
+
+```sql
+SELECT x FROM t WHERE (p OR (q AND 10 DIV x > 0)) AND 10 DIV x < 100
+```
+
+With subexpression elimination enabled for filters, Spark 4.2's whole-stage filter
+computes the shared `10 DIV x` before testing `p` or `q`. Both are false on the
+second row, so `CometFilter` rejects it without dividing, while Spark raises.
+
+To run filters in Spark, set `spark.comet.exec.filter.enabled=false`. For Parquet,
+also set `spark.comet.parquet.rowFilterPushdown.enabled=false` (the default) so the
+scan does not evaluate the predicates first. To run projections in Spark, set
+`spark.comet.exec.project.enabled=false`. To run the whole query in Spark, set
+`spark.comet.enabled=false`. See
+[#7480](https://github.com/apache/datafusion-comet/issues/7480).
 
 ## ANSI-mode error classes and messages
 
