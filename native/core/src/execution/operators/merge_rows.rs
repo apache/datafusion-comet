@@ -1487,8 +1487,8 @@ mod tests {
 
     #[test]
     fn split_output_is_cut_by_batch_size_and_offset_limit() {
-        // The update rows hold 16 bytes and the delete rows 8. A batch takes at most 3 rows and
-        // 10 bytes of strings, so the update rows go out two at a time.
+        // The first output's rows hold 16 bytes of strings and the second's 8. A batch takes at
+        // most 3 rows and 10 bytes, so the first output's rows go out two at a time.
         let out = string_split_output(3, 10);
         let x = |v| (v, "xxxx".to_string());
         let y = |v| (v, "yy".to_string());

@@ -22,8 +22,12 @@
 //! can pass that even when each input fits. These helpers measure how much of that reach an array
 //! uses and cut batches so their output stays within it. Each takes the limit as an argument so
 //! tests can use a few kilobytes in place of [`OFFSET_LIMIT`].
+//!
+//! Concatenation has to be checked before it runs, because arrow's `concat` reserves its whole
+//! output before it finds that the offsets overflow. `interleave` and `take` report
+//! `OffsetOverflowError` before allocating, so their callers can retry with fewer rows instead.
 
-use arrow::array::{Array, AsArray, RecordBatch};
+use arrow::array::{Array, AsArray, OffsetSizeTrait, RecordBatch};
 use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType, SchemaRef};
 use arrow::error::ArrowError;
@@ -54,14 +58,14 @@ impl BatchLimits {
 /// constrain these offsets; a sliced list still needs its selected child count even when that
 /// child has no buffers, as with List<Null>.
 ///
-/// This is what `slice` and `take` copy per row, so it does not count dictionary values, which
-/// both leave shared. Concatenation is different, see [`concat_batches_within`].
+/// Dictionary values are not counted, because `slice` and `take` leave them shared.
+/// Concatenation can copy them, see [`concat_batches_within`].
 pub fn max_offset_span(array: &dyn Array) -> usize {
     offset_span(array, false)
 }
 
 /// The largest [`max_offset_span`] over the columns of `batch`.
-pub fn batch_offset_span(batch: &RecordBatch) -> usize {
+fn batch_offset_span(batch: &RecordBatch) -> usize {
     batch
         .columns()
         .iter()
@@ -70,35 +74,28 @@ pub fn batch_offset_span(batch: &RecordBatch) -> usize {
         .unwrap_or(0)
 }
 
+/// The first offset and the number of values the visible rows of an offsets buffer address.
+fn visible_range<O: OffsetSizeTrait>(offsets: &[O]) -> (usize, usize) {
+    let start = offsets[0].as_usize();
+    (start, offsets[offsets.len() - 1].as_usize() - start)
+}
+
 fn offset_span(array: &dyn Array, dictionary_values: bool) -> usize {
+    let child_span = |child: &dyn Array, (start, length)| {
+        offset_span(&child.slice(start, length), dictionary_values)
+    };
     match array.data_type() {
-        DataType::Utf8 => {
-            let offsets = array.as_string::<i32>().value_offsets();
-            (offsets[array.len()] - offsets[0]) as usize
-        }
-        DataType::Binary => {
-            let offsets = array.as_binary::<i32>().value_offsets();
-            (offsets[array.len()] - offsets[0]) as usize
-        }
+        DataType::Utf8 => visible_range(array.as_string::<i32>().value_offsets()).1,
+        DataType::Binary => visible_range(array.as_binary::<i32>().value_offsets()).1,
         DataType::List(_) => {
             let list = array.as_list::<i32>();
-            let offsets = list.value_offsets();
-            let start = offsets[0] as usize;
-            let length = offsets[list.len()] as usize - start;
-            length.max(offset_span(
-                list.values().slice(start, length).as_ref(),
-                dictionary_values,
-            ))
+            let range = visible_range(list.value_offsets());
+            range.1.max(child_span(list.values().as_ref(), range))
         }
         DataType::Map(_, _) => {
             let map = array.as_map();
-            let offsets = map.value_offsets();
-            let start = offsets[0] as usize;
-            let length = offsets[map.len()] as usize - start;
-            length.max(offset_span(
-                &map.entries().slice(start, length),
-                dictionary_values,
-            ))
+            let range = visible_range(map.value_offsets());
+            range.1.max(child_span(map.entries(), range))
         }
         DataType::Struct(_) => array
             .as_struct()
@@ -109,13 +106,7 @@ fn offset_span(array: &dyn Array, dictionary_values: bool) -> usize {
             .unwrap_or(0),
         DataType::LargeList(_) => {
             let list = array.as_list::<i64>();
-            let offsets = list.value_offsets();
-            let start = offsets[0] as usize;
-            let length = offsets[list.len()] as usize - start;
-            offset_span(
-                list.values().slice(start, length).as_ref(),
-                dictionary_values,
-            )
+            child_span(list.values().as_ref(), visible_range(list.value_offsets()))
         }
         DataType::FixedSizeList(_, _) => offset_span(
             array.as_fixed_size_list().values().as_ref(),
@@ -135,9 +126,6 @@ pub fn split_batch(batch: &RecordBatch, limits: BatchLimits) -> Vec<RecordBatch>
     let max_rows = limits.max_rows.max(1);
     let offset_limit = limits.offset_limit;
     let rows = batch.num_rows();
-    if rows <= max_rows && batch_offset_span(batch) <= offset_limit {
-        return vec![batch.clone()];
-    }
     let fits =
         |start: usize, len: usize| batch_offset_span(&batch.slice(start, len)) <= offset_limit;
     let mut out = Vec::new();
@@ -169,48 +157,75 @@ pub fn split_batch(batch: &RecordBatch, limits: BatchLimits) -> Vec<RecordBatch>
 /// batches are dropped.
 ///
 /// The limit is checked before concatenating, because `concat` reserves its whole output before
-/// it finds that the offsets overflow. Concatenation copies dictionary values unless it can merge
-/// them, so here they count toward the limit.
+/// it finds that the offsets overflow. Concatenation can copy dictionary values, so here they
+/// count toward the limit, even where the inputs share one dictionary.
 pub fn concat_batches_within(
     schema: &SchemaRef,
     batches: &[RecordBatch],
     limits: BatchLimits,
 ) -> Result<Vec<RecordBatch>, ArrowError> {
-    let BatchLimits {
-        max_rows,
-        offset_limit,
-    } = limits;
-    let mut out = Vec::new();
-    let mut group: Vec<RecordBatch> = Vec::new();
-    let mut group_rows = 0;
-    let mut group_spans = vec![0usize; schema.fields().len()];
-    let flush = |group: &mut Vec<RecordBatch>, out: &mut Vec<RecordBatch>| {
+    fn flush(
+        schema: &SchemaRef,
+        group: &mut Vec<RecordBatch>,
+        rows: &mut usize,
+        spans: &mut [usize],
+        out: &mut Vec<RecordBatch>,
+    ) -> Result<(), ArrowError> {
         match group.len() {
             0 => {}
-            1 => out.push(group.pop().unwrap()),
-            _ => {
-                out.push(concat_batches(schema, group.iter())?);
-                group.clear();
-            }
+            1 => out.extend(group.pop()),
+            _ => out.push(concat_batches(schema, group.drain(..).as_slice())?),
         }
-        Ok::<(), ArrowError>(())
+        *rows = 0;
+        spans.fill(0);
+        Ok(())
+    }
+    let column_spans = |batch: &RecordBatch| -> Vec<usize> {
+        batch
+            .columns()
+            .iter()
+            .map(|column| offset_span(column.as_ref(), true))
+            .collect()
     };
+    let limits = BatchLimits {
+        max_rows: limits.max_rows.max(1),
+        ..limits
+    };
+    let mut out = Vec::new();
+    let mut group = Vec::new();
+    let mut group_rows = 0;
+    let mut group_spans = vec![0usize; schema.fields().len()];
     for batch in batches.iter().filter(|batch| batch.num_rows() > 0) {
-        for piece in split_batch(batch, limits) {
-            let spans: Vec<usize> = piece
-                .columns()
-                .iter()
-                .map(|column| offset_span(column.as_ref(), true))
-                .collect();
-            let fits = group_rows + piece.num_rows() <= max_rows
+        // Dictionary values make these spans at least those `split_batch` measures, so a batch
+        // within both limits needs no split.
+        let spans = column_spans(batch);
+        let pieces = if batch.num_rows() <= limits.max_rows
+            && spans.iter().all(|span| *span <= limits.offset_limit)
+        {
+            vec![(batch.clone(), spans)]
+        } else {
+            split_batch(batch, limits)
+                .into_iter()
+                .map(|piece| {
+                    let spans = column_spans(&piece);
+                    (piece, spans)
+                })
+                .collect()
+        };
+        for (piece, spans) in pieces {
+            let fits = group_rows + piece.num_rows() <= limits.max_rows
                 && group_spans
                     .iter()
                     .zip(&spans)
-                    .all(|(total, span)| total.saturating_add(*span) <= offset_limit);
+                    .all(|(total, span)| total.saturating_add(*span) <= limits.offset_limit);
             if !fits {
-                flush(&mut group, &mut out)?;
-                group_rows = 0;
-                group_spans.fill(0);
+                flush(
+                    schema,
+                    &mut group,
+                    &mut group_rows,
+                    &mut group_spans,
+                    &mut out,
+                )?;
             }
             group_rows += piece.num_rows();
             group_spans
@@ -220,7 +235,13 @@ pub fn concat_batches_within(
             group.push(piece);
         }
     }
-    flush(&mut group, &mut out)?;
+    flush(
+        schema,
+        &mut group,
+        &mut group_rows,
+        &mut group_spans,
+        &mut out,
+    )?;
     Ok(out)
 }
 
