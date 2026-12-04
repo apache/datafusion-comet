@@ -492,16 +492,21 @@ class CometExecSuite extends CometTestBase {
 
         // Avoid an inferred IS NOT NULL on the join key. The residual filter and projected
         // timestamp then give the separately planned DPP build a CometParquetResult wrapper.
-        withSQLConf(SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
-          val (_, plan) = checkSparkAnswer("""
-            |SELECT /*+ BROADCAST(d) */ f.date_id, d.ts
-            |FROM fact_reuse f JOIN dim_reuse d ON f.store_id = d.store_id
-            |WHERE d.store_id <=> d.match_id
-            |""".stripMargin)
-          val reusedBroadcasts = collectWithSubqueries(plan) {
-            case e: ReusedExchangeExec if e.child.isInstanceOf[CometBroadcastExchangeExec] => e
+        Seq(true, false).foreach { native =>
+          withSQLConf(
+            SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+            CometConf.COMET_EXEC_FILTER_ENABLED.key -> native.toString,
+            CometConf.COMET_EXEC_PROJECT_ENABLED.key -> native.toString) {
+            val (_, plan) = checkSparkAnswer("""
+              |SELECT /*+ BROADCAST(d) */ f.date_id, d.ts
+              |FROM fact_reuse f JOIN dim_reuse d ON f.store_id = d.store_id
+              |WHERE d.store_id <=> d.match_id
+              |""".stripMargin)
+            val exchanges = collectWithSubqueries(plan) { case e: ReusedExchangeExec => e.child }
+            val expected: Class[_] =
+              if (native) classOf[CometBroadcastExchangeExec] else classOf[BroadcastExchangeExec]
+            assert(exchanges.exists(expected.isInstance), plan.treeString)
           }
-          assert(reusedBroadcasts.nonEmpty, plan.treeString)
         }
       }
     }

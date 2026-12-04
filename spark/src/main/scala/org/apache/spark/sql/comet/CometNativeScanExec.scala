@@ -422,6 +422,17 @@ case class CometParquetResultExec(child: SparkPlan) extends UnaryExecNode with C
   override def outputPartitioning: Partitioning = child.outputPartitioning
   override def outputOrdering: Seq[SortOrder] = child.outputOrdering
 
+  // Spark compares the separately prepared pruning subquery with the join's broadcast.
+  // Neither collects the result, so the wrapper must leave the exchange reuse key unchanged.
+  override protected def doCanonicalize(): SparkPlan = child.canonicalized
+
+  // Spark's cache normally strips a top-level row transition to consume the batches directly.
+  private def columnarInput: Option[SparkPlan] = CometColumnarToRowExec.columnarInput(child)
+  override def supportsRowBased: Boolean = true
+  override def supportsColumnar: Boolean = columnarInput.isDefined
+  override protected def doExecuteColumnar(): RDD[ColumnarBatch] =
+    columnarInput.map(_.executeColumnar()).getOrElse(super.doExecuteColumnar())
+
   override protected def doExecute(): RDD[InternalRow] = child.execute()
 
   override def executeCollect(): Array[InternalRow] =
