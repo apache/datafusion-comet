@@ -126,7 +126,7 @@ pub struct SparkParquetOptions {
     pub checked_timestamp_overflow: bool,
     /// Extend checked conversion to dictionary timestamps only when the scan can
     /// match Spark's reader batch boundaries for consumers that stop early.
-    pub checked_dictionary_timestamp_overflow: bool,
+    pub spark_timestamp_batches: bool,
     /// When true, resolve each file's datetime calendar-rebase policy from its parquet footer
     /// metadata (`org.apache.spark.legacyDateTime` and friends) and rebase -- or refuse --
     /// affected values, mirroring Spark's per-file `DataSourceUtils.datetimeRebaseSpec`
@@ -158,7 +158,7 @@ impl SparkParquetOptions {
             allow_type_promotion: false,
             allow_timestamp_ltz_to_ntz: false,
             checked_timestamp_overflow: true,
-            checked_dictionary_timestamp_overflow: false,
+            spark_timestamp_batches: false,
             rebase_from_file_metadata: false,
             datetime_rebase_mode_in_read: String::new(),
             int96_rebase_mode_in_read: String::new(),
@@ -177,7 +177,7 @@ impl SparkParquetOptions {
             allow_type_promotion: false,
             allow_timestamp_ltz_to_ntz: false,
             checked_timestamp_overflow: true,
-            checked_dictionary_timestamp_overflow: false,
+            spark_timestamp_batches: false,
             rebase_from_file_metadata: false,
             datetime_rebase_mode_in_read: String::new(),
             int96_rebase_mode_in_read: String::new(),
@@ -243,10 +243,18 @@ fn parquet_convert_array_impl(
     in_map_key: bool,
 ) -> DataFusionResult<(ArrayRef, bool)> {
     use DataType::*;
+    let checked_millis_to_micros = |value: i64| {
+        value
+            .checked_mul(1_000)
+            .ok_or_else(|| SparkError::ParquetTimestampOverflow {
+                file_path: String::new(),
+                batch_aligned: parquet_options.spark_timestamp_batches,
+            })
+    };
     let array = match (array.data_type(), to_type) {
         (Dictionary(_, value), Timestamp(TimeUnit::Microsecond, target_tz))
             if parquet_options.checked_timestamp_overflow
-                && parquet_options.checked_dictionary_timestamp_overflow
+                && parquet_options.spark_timestamp_batches
                 && matches!(value.as_ref(), Timestamp(TimeUnit::Millisecond, _)) =>
         {
             let dictionary = array.as_any_dictionary();
@@ -456,14 +464,6 @@ fn parquet_convert_array_impl(
         ))),
     };
     converted.map(|array| (array, true))
-}
-
-fn checked_millis_to_micros(value: i64) -> Result<i64, SparkError> {
-    value
-        .checked_mul(1_000)
-        .ok_or_else(|| SparkError::ParquetTimestampOverflow {
-            file_path: String::new(),
-        })
 }
 
 // Struct fields are matched by name/field ID later. This type-only check is conservative
@@ -2832,7 +2832,7 @@ mod tests {
         use std::sync::Arc;
 
         let mut options = SparkParquetOptions::new(EvalMode::Legacy, "UTC");
-        options.checked_dictionary_timestamp_overflow = true;
+        options.spark_timestamp_batches = true;
         let keys = Int8Array::from(vec![Some(1), None, Some(2), Some(1)]);
         let expected =
             TimestampMicrosecondArray::from(vec![Some(-7_000), None, None, Some(-7_000)])
@@ -2873,7 +2873,7 @@ mod tests {
             });
             for millis in inputs {
                 let mut options = SparkParquetOptions::new(EvalMode::Legacy, "UTC");
-                options.checked_dictionary_timestamp_overflow = true;
+                options.spark_timestamp_batches = true;
                 let field = Arc::new(Field::new("ts", millis.data_type().clone(), false));
                 let target_field = Arc::new(Field::new(
                     "ts",

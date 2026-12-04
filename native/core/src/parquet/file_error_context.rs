@@ -34,7 +34,8 @@ use datafusion::physical_expr::{
     projection::ProjectionExprs, EquivalenceProperties, LexOrdering, PhysicalExpr, PhysicalSortExpr,
 };
 use datafusion::physical_plan::{
-    filter_pushdown::FilterPushdownPropagation, metrics::ExecutionPlanMetricsSet,
+    filter_pushdown::FilterPushdownPropagation,
+    metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder},
     DisplayFormatType, SortOrderPushdownResult,
 };
 use datafusion_comet_common::SparkError;
@@ -51,6 +52,8 @@ use std::{fmt, sync::Arc};
 /// The original URL-encoded Spark path, before object-store aliases and paths are normalized.
 #[derive(Debug, Clone)]
 pub(crate) struct SparkFilePath(pub Arc<str>);
+
+pub(crate) const REPLANNED_FILE_RANGES: &str = "replanned_file_ranges";
 
 /// Spark's read boundary, attached to every file of a scan that might need it.
 #[derive(Debug, Clone, Copy)]
@@ -115,7 +118,11 @@ impl FileSource for ParquetErrorContext {
                 self.0
                     .with_batch_size(size.decoder_size())
                     .create_morselizer(Arc::clone(&store), config, partition)
-                    .map(|reader| (Arc::from(reader), size))
+                    .map(|reader| {
+                        let replans = MetricBuilder::new(self.metrics())
+                            .counter(REPLANNED_FILE_RANGES, partition);
+                        (Arc::from(reader), size, replans)
+                    })
             })
             .transpose()?;
         Ok(Box::new(FileContextMorselizer {
@@ -207,7 +214,7 @@ impl FileSource for ParquetErrorContext {
 #[derive(Debug)]
 struct FileContextMorselizer {
     inner: Box<dyn Morselizer>,
-    spark_morselizer: Option<(Arc<dyn Morselizer>, SparkReaderBatchSize)>,
+    spark_morselizer: Option<(Arc<dyn Morselizer>, SparkReaderBatchSize, Count)>,
 }
 
 #[derive(Debug)]
@@ -216,6 +223,7 @@ struct SparkBatchReplan {
     file: PartitionedFile,
     footer: Arc<ReplanFooter>,
     size: SparkReaderBatchSize,
+    replans: Count,
 }
 
 #[derive(Debug)]
@@ -293,16 +301,20 @@ impl Morselizer for FileContextMorselizer {
             .get::<SparkFilePath>()
             .map(|path| Arc::clone(&path.0))
             .unwrap_or_else(|| Arc::from(file.object_meta.location.as_ref()));
-        let replan = self.spark_morselizer.as_ref().map(|(morselizer, size)| {
-            let footer = Arc::new(ReplanFooter::default());
-            file.extensions.insert_arc(Arc::clone(&footer));
-            Arc::new(SparkBatchReplan {
-                morselizer: Arc::clone(morselizer),
-                file: file.clone(),
-                footer,
-                size: *size,
-            })
-        });
+        let replan = self
+            .spark_morselizer
+            .as_ref()
+            .map(|(morselizer, size, replans)| {
+                let footer = Arc::new(ReplanFooter::default());
+                file.extensions.insert_arc(Arc::clone(&footer));
+                Arc::new(SparkBatchReplan {
+                    morselizer: Arc::clone(morselizer),
+                    file: file.clone(),
+                    footer,
+                    size: *size,
+                    replans: replans.clone(),
+                })
+            });
         Ok(Box::new(FilePlanner {
             inner: self.inner.plan_file(file)?,
             path,
@@ -333,6 +345,7 @@ impl MorselPlanner for FilePlanner {
         if let Some(next) = &replan {
             if let Some(footer) = next.footer.0.get() {
                 inner = next.morselizer.plan_file(next.file.clone())?;
+                next.replans.add(1);
                 windows = SparkWindows::for_file(next.size, &next.file, footer.row_groups());
                 replan = None;
             }
@@ -396,16 +409,13 @@ impl Morsel for FileMorsel {
             input = windows.buffer(input);
         }
         input
-            .map_err(move |error| {
+            .map_err(move |mut error| {
                 // Conversion runs inside this file's stream, before batches from other files mix.
-                if let DataFusionError::External(source) = &error {
-                    if let Some(SparkError::ParquetTimestampOverflow { .. }) =
-                        source.downcast_ref::<SparkError>()
+                if let DataFusionError::External(source) = &mut error {
+                    if let Some(SparkError::ParquetTimestampOverflow { file_path, .. }) =
+                        source.downcast_mut::<SparkError>()
                     {
-                        return SparkError::ParquetTimestampOverflow {
-                            file_path: path.to_string(),
-                        }
-                        .into();
+                        *file_path = path.to_string();
                     }
                 }
                 error
@@ -494,12 +504,14 @@ mod tests {
             "file:///first%20file.parquet",
             SparkError::ParquetTimestampOverflow {
                 file_path: String::new(),
+                batch_aligned: true,
             },
         );
         let mut second = stream(
             "s3a://bucket/second.parquet",
             SparkError::ParquetTimestampOverflow {
                 file_path: String::new(),
+                batch_aligned: true,
             },
         );
         // Consume in the opposite order from creation; no shared current-file state is involved.
@@ -511,7 +523,7 @@ mod tests {
                 panic!("expected a structured Spark error");
             };
             assert!(matches!(error.downcast_ref::<SparkError>(),
-                Some(SparkError::ParquetTimestampOverflow { file_path }) if file_path == path));
+                Some(SparkError::ParquetTimestampOverflow { file_path, batch_aligned: true }) if file_path == path));
         }
         let error = stream("file:///first%20file.parquet", SparkError::DivideByZero)
             .next()

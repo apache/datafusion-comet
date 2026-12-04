@@ -272,7 +272,12 @@ pub enum SparkError {
     /// Overflow in Parquet's millis-to-micros conversion. The per-file reader fills in the
     /// original Spark path before the JVM wraps this in cannotReadFilesError.
     #[error("long overflow")]
-    ParquetTimestampOverflow { file_path: String },
+    ParquetTimestampOverflow {
+        file_path: String,
+        /// Only an aligned scan guarantees a filter may yield its buffered rows
+        /// before this error. Other inputs to the same join can use different readers.
+        batch_aligned: bool,
+    },
 
     /// A per-file read failure (corrupt footer/page, truncated/empty file, deleted file) raised by
     /// the native parquet reader / object_store. Classified by typed `DataFusionError` variant (no
@@ -682,7 +687,7 @@ impl SparkError {
                     "sparkType": spark_type,
                 })
             }
-            SparkError::ParquetTimestampOverflow { file_path } => {
+            SparkError::ParquetTimestampOverflow { file_path, .. } => {
                 serde_json::json!({ "filePath": file_path })
             }
             SparkError::CannotReadFile { file_path, message } => {
@@ -1264,6 +1269,7 @@ mod tests {
     fn test_parquet_timestamp_overflow_json() {
         let error = SparkError::ParquetTimestampOverflow {
             file_path: "file:///bad%20timestamp.parquet".to_string(),
+            batch_aligned: true,
         };
         let parsed: serde_json::Value = serde_json::from_str(&error.to_json()).unwrap();
         assert_eq!(

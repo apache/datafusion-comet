@@ -723,7 +723,8 @@ fn check_field_conversion(
 
 // Reuse the decoder's field matching. A millisecond sibling of a projected
 // microsecond leaf must not change batching when that sibling was pruned.
-pub(super) fn projects_nested_millis(
+// Once a scan opts in, a projected flat timestamp can fail in the same batch.
+pub(super) fn projects_millis(
     physical: &Schema,
     required: &Schema,
     options: &SparkParquetOptions,
@@ -737,14 +738,13 @@ pub(super) fn projects_nested_millis(
         .iter()
         .zip(indices.into_owned())
         .any(|(field, index)| {
-            field.data_type().is_nested()
-                && index.is_some_and(|i| {
-                    let source = physical.field(i);
-                    matches!(
-                        check_field_conversion(source, field.data_type(), source.name(), options),
-                        Ok(ConversionCheck::ScaleMillis)
-                    )
-                })
+            index.is_some_and(|i| {
+                let source = physical.field(i);
+                matches!(
+                    check_field_conversion(source, field.data_type(), source.name(), options),
+                    Ok(ConversionCheck::ScaleMillis)
+                )
+            })
         })
 }
 
@@ -3088,7 +3088,7 @@ pub(crate) mod test {
     ) -> Result<RecordBatch, DataFusionError> {
         let mut spark_parquet_options = SparkParquetOptions::new(EvalMode::Legacy, "UTC");
         spark_parquet_options.allow_cast_unsigned_ints = true;
-        spark_parquet_options.checked_dictionary_timestamp_overflow = true;
+        spark_parquet_options.spark_timestamp_batches = true;
         let mut stream = scan_parquet(batch, required_schema, spark_parquet_options)?;
         stream.next().await.unwrap()
     }
@@ -4625,13 +4625,11 @@ pub(crate) mod test {
         let required = schema(vec![("ts", micros.clone())]);
         let options = default_options();
         let unused = schema(vec![("ts", micros.clone()), ("unused", millis.clone())]);
-        assert!(!super::projects_nested_millis(&unused, &required, &options));
+        assert!(!super::projects_millis(&unused, &required, &options));
         let dictionary = DataType::Dictionary(Box::new(DataType::Int32), Box::new(millis.clone()));
         for ty in [millis, dictionary] {
             let selected = schema(vec![("unused", micros.clone()), ("ts", ty)]);
-            assert!(super::projects_nested_millis(
-                &selected, &required, &options
-            ));
+            assert!(super::projects_millis(&selected, &required, &options));
         }
     }
 
@@ -4667,7 +4665,7 @@ pub(crate) mod test {
         );
 
         let mut filtered = default_options();
-        filtered.checked_dictionary_timestamp_overflow = true;
+        filtered.spark_timestamp_batches = true;
         filtered.checked_timestamp_overflow = false;
         for options in [default_options(), filtered] {
             let mut stream = scan_parquet(&batch, Arc::clone(&schema), options)?;

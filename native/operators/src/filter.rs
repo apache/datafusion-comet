@@ -127,7 +127,7 @@ impl ExecutionPlan for DeferOverflowInput {
         let overflow = Arc::clone(&self.overflow);
         let stream = input.scan((), move |_, item| {
             future::ready(match item {
-                Err(error) if is_timestamp_overflow(&error) => {
+                Err(error) if is_aligned_overflow(&error) => {
                     *overflow.lock() = Some(error);
                     None
                 }
@@ -141,11 +141,14 @@ impl ExecutionPlan for DeferOverflowInput {
     }
 }
 
-fn is_timestamp_overflow(error: &DataFusionError) -> bool {
+fn is_aligned_overflow(error: &DataFusionError) -> bool {
     error_chain(error).any(|e| {
         matches!(
             e.downcast_ref::<SparkError>(),
-            Some(SparkError::ParquetTimestampOverflow { .. })
+            Some(SparkError::ParquetTimestampOverflow {
+                batch_aligned: true,
+                ..
+            })
         )
     })
 }
@@ -261,6 +264,11 @@ mod tests {
             None,
             Some(SparkError::ParquetTimestampOverflow {
                 file_path: "later.parquet".into(),
+                batch_aligned: true,
+            }),
+            Some(SparkError::ParquetTimestampOverflow {
+                file_path: "later.parquet".into(),
+                batch_aligned: false,
             }),
             Some(SparkError::DivideByZero),
         ] {
@@ -278,7 +286,13 @@ mod tests {
             // One match per input batch. Five fill the session batch, one is buffered.
             let first = output.next().await.unwrap()?;
             assert_eq!((first.num_rows(), first.num_columns()), (5, 0));
-            if !matches!(error, Some(SparkError::DivideByZero)) {
+            if matches!(
+                error,
+                None | Some(SparkError::ParquetTimestampOverflow {
+                    batch_aligned: true,
+                    ..
+                })
+            ) {
                 assert_eq!(output.next().await.unwrap()?.num_rows(), 1);
             }
             if let Some(error) = error {
@@ -288,7 +302,7 @@ mod tests {
                     assert!(matches!(cause, Some(SparkError::DivideByZero)));
                 } else {
                     assert!(
-                        matches!(cause, Some(SparkError::ParquetTimestampOverflow { file_path })
+                        matches!(cause, Some(SparkError::ParquetTimestampOverflow { file_path, .. })
                         if file_path == "later.parquet")
                     );
                 }

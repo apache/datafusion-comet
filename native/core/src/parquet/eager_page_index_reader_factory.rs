@@ -96,7 +96,7 @@
 use crate::parquet::datetime_rebase::stamp_int96_leaves;
 use crate::parquet::parquet_support::SparkParquetOptions;
 use crate::parquet::schema_adapter::{
-    check_file_conversions, projects_nested_millis, RejectOnNonEmpty, NANOS_TIMESTAMP_KEY,
+    check_file_conversions, projects_millis, RejectOnNonEmpty, NANOS_TIMESTAMP_KEY,
     REPEATED_PRIMITIVE_KEY,
 };
 use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef};
@@ -828,8 +828,8 @@ impl AsyncFileReader for EagerPageIndexReader {
                 }
                 let schema =
                     parquet_to_arrow_schema(file.schema_descr(), file.key_value_metadata())?;
-                if let Some(footer) = replan_footer
-                    .filter(|_| projects_nested_millis(&schema, required, conversion_options))
+                if let Some(footer) =
+                    replan_footer.filter(|_| projects_millis(&schema, required, conversion_options))
                 {
                     let _ = footer.0.set(Arc::clone(&metadata));
                 }

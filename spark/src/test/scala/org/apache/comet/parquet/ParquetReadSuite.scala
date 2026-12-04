@@ -531,7 +531,10 @@ abstract class ParquetReadSuite extends CometTestBase {
         withSQLConf(batchSize -> "2", CometConf.COMET_BATCH_SIZE.key -> "3") {
           val df = spark.read.parquet(path.toString)
           val filtered = df.where("monotonically_increasing_id() = 0")
-          checkSparkAnswerAndOperator(df.limit(1), Seq(classOf[CometNativeScanExec]))
+          val (_, plan) =
+            checkSparkAnswerAndOperator(df.limit(1), Seq(classOf[CometNativeScanExec]))
+          val scan = collect(plan) { case p: CometNativeScanExec => p }.head
+          assert(scan.metrics("files_ranges_matched_statistics").value == 1L)
           checkSparkAnswerAndOperator(
             filtered.limit(1),
             Seq(classOf[CometNativeScanExec], classOf[CometFilterExec]))
@@ -548,6 +551,40 @@ abstract class ParquetReadSuite extends CometTestBase {
           val error = checkSparkError(spark.read.parquet(path.toString).limit(1), errorClass)
           assert(error.getCause.isInstanceOf[ArithmeticException])
         }
+      }
+    }
+  }
+
+  test(
+    "a residual filter cannot hide a flat overflow in the same Spark batch as a nested timestamp") {
+    withTempDir { dir =>
+      val path = new Path(dir.toURI.toString, "mixed.parquet")
+      val schema = MessageTypeParser.parseMessageType("""
+        |message root {
+        |  optional group s { optional int64 ts (TIMESTAMP_MICROS); }
+        |  optional int64 ts (TIMESTAMP_MILLIS);
+        |}
+        |""".stripMargin)
+      val writer = createParquetWriter(schema, path)
+      try {
+        Seq(7L, 7L, Long.MaxValue / 1000 + 1).foreach { millis =>
+          val row = new SimpleGroup(schema)
+          row.addGroup("s").add("ts", 7000L)
+          row.add("ts", millis)
+          writer.write(row)
+        }
+      } finally {
+        writer.close()
+      }
+
+      withSQLConf(
+        SQLConf.PARQUET_VECTORIZED_READER_BATCH_SIZE.key -> "3",
+        CometConf.COMET_BATCH_SIZE.key -> "2") {
+        val query = spark.read.parquet(path.toString).where("monotonically_increasing_id() = 0")
+        val errorClass =
+          if (isSpark40Plus) "FAILED_READ_FILE.NO_HINT" else "_LEGACY_ERROR_TEMP_2064"
+        assert(
+          checkSparkError(query.limit(1), errorClass).getCause.isInstanceOf[ArithmeticException])
       }
     }
   }

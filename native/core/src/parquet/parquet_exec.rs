@@ -122,7 +122,7 @@ pub(crate) fn init_datasource_exec(
         encryption_enabled,
         &session_config.options().execution.parquet,
     );
-    spark_parquet_options.checked_dictionary_timestamp_overflow = file_groups
+    spark_parquet_options.spark_timestamp_batches = file_groups
         .iter()
         .flatten()
         .next()
