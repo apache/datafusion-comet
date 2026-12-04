@@ -458,6 +458,10 @@ fn get_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parquet::parquet_support::{
+        hash_object_store_configs, object_store_cache, prepare_object_store_with_configs,
+        CometObjectStoreRegistry,
+    };
     use arrow::array::{Date32Array, Int32Array};
     use arrow::datatypes::{DataType, Field, Schema};
     use arrow::record_batch::RecordBatch;
@@ -467,10 +471,12 @@ mod tests {
     };
     use datafusion::datasource::physical_plan::parquet::ParquetFileReaderFactory;
     use datafusion::execution::cache::cache_manager::CachedFileMetadataEntry;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::logical_expr::Operator;
     use datafusion::physical_expr::expressions::{BinaryExpr, Literal};
     use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
     use datafusion::physical_plan::ExecutionPlan;
+    use datafusion::prelude::SessionConfig;
     use datafusion_comet_spark_expr::test_common::file_util::get_temp_filename;
     use futures::StreamExt;
     use object_store::memory::InMemory;
@@ -2230,13 +2236,16 @@ mod tests {
         }
     }
 
-    /// Two object stores registered in one `RuntimeEnv` each hold a different file at the same
-    /// path with the same byte length. `FileMetadataCache` is keyed by the path alone and an
-    /// entry is valid when size and `last_modified` match, and every scan file carries the epoch
-    /// as `last_modified`, so the second store's scan must not be answered from the first
-    /// store's footer.
-    #[tokio::test]
-    async fn same_path_and_size_in_two_stores_do_not_share_cached_metadata() {
+    /// Stores `url_a` and `url_b` of one `RuntimeEnv` each get a different file at the same path
+    /// with the same byte length. `FileMetadataCache` is keyed by the path alone and an entry is
+    /// valid when size and `last_modified` match, and every scan file carries the epoch as
+    /// `last_modified`, so store B's scan must not be answered from store A's footer. A second
+    /// scan of store A must still be answered from the footer its first scan cached.
+    async fn assert_stores_do_not_share_cached_metadata(
+        session_ctx: Arc<SessionContext>,
+        url_a: ObjectStoreUrl,
+        url_b: ObjectStoreUrl,
+    ) {
         let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
         // Two row groups of 500 fixed-width values, no dictionary and no compression, so the two
         // files differ only in the values and in the statistics the footer records for them.
@@ -2274,40 +2283,30 @@ mod tests {
         let size = bytes_a.len() as u64;
 
         let location = "data/part-0.parquet";
-        let url_a = ObjectStoreUrl::parse("s3://bucket-a").unwrap();
-        let url_b = ObjectStoreUrl::parse("s3://bucket-b").unwrap();
-        // The file the planner's `get_partitioned_files` builds: the epoch as `last_modified`.
-        let scan_file =
-            || PartitionedFile::new_with_range(location.to_string(), size, 0, size as i64);
-        let filter = || -> Arc<dyn PhysicalExpr> {
-            Arc::new(BinaryExpr::new(
+        for (url, bytes) in [(&url_a, bytes_a), (&url_b, bytes_b)] {
+            session_ctx
+                .runtime_env()
+                .object_store(url)
+                .unwrap()
+                .put(
+                    &object_store::path::Path::from(location),
+                    Bytes::from(bytes).into(),
+                )
+                .await
+                .unwrap();
+        }
+
+        // (rows, metadata cache hits, footer reads) of a scan of `a >= 5000` over `url`.
+        let scan = |url: ObjectStoreUrl| {
+            let schema = Arc::clone(&schema);
+            let session_ctx = Arc::clone(&session_ctx);
+            // The file the planner's `get_partitioned_files` builds: the epoch as `last_modified`.
+            let file = PartitionedFile::new_with_range(location.to_string(), size, 0, size as i64);
+            let filter: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
                 Arc::new(Column::new("a", 0)),
                 Operator::GtEq,
                 Arc::new(Literal::new(ScalarValue::Int32(Some(5_000)))),
-            ))
-        };
-        let new_session = || async {
-            let session_ctx = Arc::new(SessionContext::new());
-            for (url, bytes) in [(&url_a, &bytes_a), (&url_b, &bytes_b)] {
-                let store = Arc::new(InMemory::new());
-                store
-                    .put(
-                        &object_store::path::Path::from(location),
-                        Bytes::from(bytes.clone()).into(),
-                    )
-                    .await
-                    .unwrap();
-                session_ctx
-                    .runtime_env()
-                    .register_object_store(url.as_ref(), store);
-            }
-            session_ctx
-        };
-        // Rows of `a >= 5000` read from `url`, and the scan that read them.
-        let scan_rows = |session_ctx: Arc<SessionContext>, url: ObjectStoreUrl| {
-            let schema = Arc::clone(&schema);
-            let file = scan_file();
-            let filter = filter();
+            ));
             async move {
                 let scan = init_datasource_exec(
                     Arc::clone(&schema),
@@ -2338,32 +2337,84 @@ mod tests {
                 while let Some(batch) = stream.next().await {
                     rows += batch.unwrap().num_rows();
                 }
-                (rows, scan)
+                (
+                    rows,
+                    scan_metric(&scan, "scan_io_metadata_cache_hits"),
+                    scan_metric(&scan, "scan_io_footer_reads"),
+                )
             }
         };
 
-        // Store B on its own: every one of its 1000 rows passes the filter.
-        let alone = new_session().await;
-        let (rows_b_alone, _) = scan_rows(alone, url_b.clone()).await;
-
-        // Store A first, then store B, in one runtime.
-        let shared = new_session().await;
-        let (rows_a, _) = scan_rows(Arc::clone(&shared), url_a.clone()).await;
-        let (rows_b, scan_b) = scan_rows(Arc::clone(&shared), url_b.clone()).await;
-        let hits_b = scan_metric(&scan_b, "scan_io_metadata_cache_hits");
-        let footer_reads_b = scan_metric(&scan_b, "scan_io_footer_reads");
-        eprintln!(
-            "file size {size}; store B alone: {rows_b_alone} rows; after store A ({rows_a} rows): \
-             {rows_b} rows, metadata cache hits {hits_b}, footer reads {footer_reads_b}"
-        );
-
-        assert_eq!(rows_b_alone, 1_000);
-        assert_eq!(rows_a, 0);
+        assert_eq!(scan(url_a.clone()).await, (0, 0, 1), "store A");
         assert_eq!(
-            (rows_b, hits_b, footer_reads_b),
+            scan(url_b).await,
             (1_000, 0, 1),
-            "store B's scan (rows, metadata cache hits, footer reads) was answered from store A's \
-             footer"
+            "store B's scan was answered from store A's footer"
         );
+        assert_eq!(
+            scan(url_a).await,
+            (0, 1, 0),
+            "store A's second scan did not reuse the footer its first scan cached"
+        );
+    }
+
+    #[tokio::test]
+    async fn same_path_and_size_in_two_stores_do_not_share_cached_metadata() {
+        let session_ctx = Arc::new(SessionContext::new());
+        let url_a = ObjectStoreUrl::parse("s3://bucket-a").unwrap();
+        let url_b = ObjectStoreUrl::parse("s3://bucket-b").unwrap();
+        for url in [&url_a, &url_b] {
+            session_ctx
+                .runtime_env()
+                .register_object_store(url.as_ref(), Arc::new(InMemory::new()));
+        }
+        assert_stores_do_not_share_cached_metadata(session_ctx, url_a, url_b).await;
+    }
+
+    /// Two ABFS containers of one account differ only in the userinfo of the store URL, which
+    /// `CometObjectStoreRegistry` keeps and DataFusion's `ObjectStoreUrl` handling may drop.
+    /// Seeds and removes two in-memory object store cache entries; no remote requests are made.
+    #[tokio::test]
+    async fn same_path_and_size_in_two_abfs_containers_do_not_share_cached_metadata() {
+        let options = HashMap::from([
+            ("comet.azure.resolution".to_string(), "resolved".to_string()),
+            ("comet.azure.auth.type".to_string(), "SharedKey".to_string()),
+            ("fs.azure.account.key".to_string(), "c2VjcmV0".to_string()),
+        ]);
+        let runtime = RuntimeEnvBuilder::new()
+            .with_object_store_registry(Arc::new(CometObjectStoreRegistry::default()))
+            .build_arc()
+            .unwrap();
+        let account = "metadatacache.dfs.core.windows.net";
+        let register = |container: &str| {
+            let key = (
+                format!("abfss://{container}@{account}"),
+                hash_object_store_configs(&options),
+                false,
+            );
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            object_store_cache()
+                .write()
+                .unwrap()
+                .insert(key.clone(), Arc::clone(&store));
+            let (url, _, backend) = prepare_object_store_with_configs(
+                Arc::clone(&runtime),
+                format!("abfss://{container}@{account}/file.parquet"),
+                &options,
+            )
+            .unwrap();
+            object_store_cache().write().unwrap().remove(&key);
+            assert_eq!(backend, ObjectStoreBackend::Remote);
+            assert!(Arc::ptr_eq(&runtime.object_store(&url).unwrap(), &store));
+            url
+        };
+        let url_a = register("container-a");
+        let url_b = register("container-b");
+
+        let session_ctx = Arc::new(SessionContext::new_with_config_rt(
+            SessionConfig::new(),
+            runtime,
+        ));
+        assert_stores_do_not_share_cached_metadata(session_ctx, url_a, url_b).await;
     }
 }
