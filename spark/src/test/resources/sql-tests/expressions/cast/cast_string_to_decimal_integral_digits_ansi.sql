@@ -22,6 +22,7 @@
 -- with up to 38 integral digits that does not fit the target type raises
 -- NUMERIC_VALUE_OUT_OF_RANGE instead. With spark.sql.legacy.allowNegativeScaleOfDecimal Spark
 -- skips the limit, and the same strings fail the second way.
+-- cast_string_to_decimal_integral_digits.sql has the results without ANSI mode.
 -- https://github.com/apache/datafusion-comet/issues/7188
 
 -- Config: spark.sql.ansi.enabled=false
@@ -35,6 +36,8 @@ CREATE TABLE test_cast_str_dec_digits_ansi(id int, s string) USING parquet
 -- ids 10 to 15 are within the limit.
 -- For ids 16 to 18 the exponent makes the 39th fractional digit the rounding digit at scale 2.
 -- The values are 0.999... (carry), -0.005 (tie) and 0.124555 (below the tie).
+-- ids 20 to 23 are zeros with a large exponent. Without the setting the result depends on whether
+-- Spark has SPARK-60118, so they are only queried after it.
 statement
 INSERT INTO test_cast_str_dec_digits_ansi VALUES
   (1, '6E+38'),
@@ -56,7 +59,9 @@ INSERT INTO test_cast_str_dec_digits_ansi VALUES
   (17, concat('-0.', repeat('0', 36), '005e36')),
   (18, concat('0.', repeat('0', 36), '124555e36')),
   (20, '0e38'),
-  (21, '0E+73')
+  (21, '0E+73'),
+  (22, '+0e83'),
+  (23, '0e5887677')
 
 -- More than 38 fractional digits can round to a value within the target precision in both modes.
 query expect_native(cast)
@@ -137,8 +142,8 @@ SELECT cast(s as decimal(10,2)) FROM test_cast_str_dec_digits_ansi WHERE id = 10
 
 query
 SELECT id, try_cast(s as decimal(10,2)) FROM test_cast_str_dec_digits_ansi
-WHERE id IN (2, 12, 13, 14, 15) ORDER BY id
+WHERE id IN (2, 12, 13, 14, 15, 20, 21, 22, 23) ORDER BY id
 
 query
-SELECT id, cast(s as decimal(10,2)) FROM test_cast_str_dec_digits_ansi
-WHERE id IN (12, 13, 14, 15, 20, 21) ORDER BY id
+SELECT id, cast(s as decimal(10,2)), cast(s as decimal(38,10)) FROM test_cast_str_dec_digits_ansi
+WHERE id IN (12, 13, 14, 15, 20, 21, 22, 23) ORDER BY id
