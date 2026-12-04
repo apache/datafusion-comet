@@ -133,6 +133,15 @@ case class CometNativeScanExec(
 
   override lazy val outputOrdering: Seq[SortOrder] = originalPlan.outputOrdering
 
+  private[comet] def checksNestedTimestampOverflow: Boolean = {
+    import org.apache.comet.DataTypeSupport.isComplexType
+
+    dataFilters.isEmpty && requiredSchema.exists { field =>
+      isComplexType(field.dataType) &&
+      field.dataType.existsRecursively(dt => dt == TimestampType || dt == TimestampNTZType)
+    }
+  }
+
   /**
    * Lazy partition serialization - deferred until execution time to reduce driver memory.
    *
@@ -182,14 +191,8 @@ case class CometNativeScanExec(
     // NativeScanCommon protobuf. Same approach as FileSourceScanLike.pushedDownFilters
     // (DataSourceScanExec.scala), which resolves ScalarSubquery -> Literal at execution time.
     val commonBytes = {
-      import org.apache.comet.DataTypeSupport.isComplexType
-
       val common = nativeOp.getNativeScan.getCommon
-      def requestsNestedTimestamp: Boolean = requiredSchema.exists { field =>
-        isComplexType(field.dataType) &&
-        field.dataType.existsRecursively(dt => dt == TimestampType || dt == TimestampNTZType)
-      }
-      val base = if (dataFilters.isEmpty && requestsNestedTimestamp) {
+      val base = if (checksNestedTimestampOverflow) {
         val sqlConf = relation.sparkSession.sessionState.conf
         val readSchema = StructType(relation.partitionSchema.fields ++ requiredSchema.fields)
         val vectorized = ParquetUtils.isBatchReadSupportedForSchema(sqlConf, readSchema)

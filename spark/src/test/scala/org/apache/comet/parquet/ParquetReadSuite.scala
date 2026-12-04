@@ -42,18 +42,19 @@ import org.apache.spark.SparkException
 import org.apache.spark.sql.{CometTestBase, DataFrame, Row}
 import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, OptimizeIn}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
-import org.apache.spark.sql.comet.{CometBroadcastHashJoinExec, CometFilterExec, CometNativeScanExec, CometScanExec}
+import org.apache.spark.sql.comet.{CometBroadcastHashJoinExec, CometBroadcastNestedLoopJoinExec, CometFilterExec, CometNativeScanExec, CometScanExec}
 import org.apache.spark.sql.comet.util.Utils
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.SchemaColumnConvertNotSupportedException
 import org.apache.spark.sql.execution.datasources.parquet.ParquetUtils
+import org.apache.spark.sql.execution.joins.BroadcastHashJoinExec
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 
 import com.google.common.primitives.UnsignedLong
 
-import org.apache.comet.CometConf
+import org.apache.comet.{CometConf, ExtendedExplainInfo}
 import org.apache.comet.CometSparkSessionExtensions.{isSpark40Plus, isSpark41Plus}
 import org.apache.comet.vector.CometVector
 
@@ -491,41 +492,45 @@ abstract class ParquetReadSuite extends CometTestBase {
     }
   }
 
+  private def writeNestedMillis(path: Path, dictionary: Boolean): Unit = {
+    val schema = MessageTypeParser.parseMessageType(
+      "message root { optional group s { optional int64 ts (TIMESTAMP_MILLIS); } }")
+    val builder = if (dictionary) {
+      val ts = new ArrowField(
+        "ts",
+        new FieldType(
+          true,
+          new ArrowType.Timestamp(TimeUnit.MILLISECOND, "UTC"),
+          new DictionaryEncoding(0L, false, new ArrowType.Int(32, true))),
+        Collections.emptyList[ArrowField]())
+      val struct = new ArrowField(
+        "s",
+        FieldType.nullable(ArrowType.Struct.INSTANCE),
+        Collections.singletonList(ts))
+      arrowWriterBuilder(path, struct)
+    } else {
+      ExampleParquetWriter
+        .builder(path)
+        .withDictionaryEncoding(false)
+        .withConf(spark.sessionState.newHadoopConf())
+    }
+    val writer = builder.withType(schema).build()
+    try {
+      Seq(7L, 7L, Long.MaxValue / 1000 + 1).foreach { millis =>
+        val row = new SimpleGroup(schema)
+        row.addGroup("s").add("ts", millis)
+        writer.write(row)
+      }
+    } finally {
+      writer.close()
+    }
+  }
+
   Seq(false, true).foreach { dictionary =>
     test(s"nested TIMESTAMP_MILLIS respects Spark's read batch (Arrow dictionary=$dictionary)") {
       withTempDir { dir =>
         val path = new Path(dir.toURI.toString, "timestamp.parquet")
-        val schema = MessageTypeParser.parseMessageType(
-          "message root { optional group s { optional int64 ts (TIMESTAMP_MILLIS); } }")
-        val builder = if (dictionary) {
-          val ts = new ArrowField(
-            "ts",
-            new FieldType(
-              true,
-              new ArrowType.Timestamp(TimeUnit.MILLISECOND, "UTC"),
-              new DictionaryEncoding(0L, false, new ArrowType.Int(32, true))),
-            Collections.emptyList[ArrowField]())
-          val struct = new ArrowField(
-            "s",
-            FieldType.nullable(ArrowType.Struct.INSTANCE),
-            Collections.singletonList(ts))
-          arrowWriterBuilder(path, struct)
-        } else {
-          ExampleParquetWriter
-            .builder(path)
-            .withDictionaryEncoding(false)
-            .withConf(spark.sessionState.newHadoopConf())
-        }
-        val writer = builder.withType(schema).build()
-        try {
-          Seq(7L, 7L, Long.MaxValue / 1000 + 1).foreach { millis =>
-            val row = new SimpleGroup(schema)
-            row.addGroup("s").add("ts", millis)
-            writer.write(row)
-          }
-        } finally {
-          writer.close()
-        }
+        writeNestedMillis(path, dictionary)
 
         val batchSize = SQLConf.PARQUET_VECTORIZED_READER_BATCH_SIZE.key
         withSQLConf(
@@ -543,14 +548,18 @@ abstract class ParquetReadSuite extends CometTestBase {
             filtered.limit(1),
             Seq(classOf[CometNativeScanExec], classOf[CometFilterExec]))
           // Only the first probe row matches. The generated key keeps the scan unfiltered,
-          // and Spark cannot push LIMIT through this inner join.
-          val joined = df
-            .selectExpr("s", "monotonically_increasing_id() AS k")
-            .join(spark.range(0, 1, 1, 1).hint("broadcast"), col("k") === col("id"))
+          // and Spark cannot push LIMIT through either conditional inner join.
+          val probe = df.selectExpr("s", "monotonically_increasing_id() AS k")
+          val build = spark.range(0, 1, 1, 1).hint("broadcast")
+          val hashJoin = probe.join(build, col("k") === col("id"))
+          val nestedLoopJoin = probe.join(build, col("k") <= col("id"))
           checkSparkAnswerAndOperator(
-            joined.limit(1),
+            hashJoin.limit(1),
             Seq(classOf[CometNativeScanExec], classOf[CometBroadcastHashJoinExec]))
-          Seq(df, filtered, joined).foreach { query =>
+          checkSparkAnswerAndOperator(
+            nestedLoopJoin.limit(1),
+            Seq(classOf[CometNativeScanExec], classOf[CometBroadcastNestedLoopJoinExec]))
+          Seq(df, filtered, hashJoin, nestedLoopJoin).foreach { query =>
             assert(query.queryExecution.toRdd.take(1).head.getStruct(0, 1).getLong(0) == 7000L)
             val (sparkErr, cometErr) = checkSparkAnswerMaybeThrows(query)
             assert(sparkErr.exists(e => causeChain(e).last.isInstanceOf[ArithmeticException]))
@@ -562,6 +571,35 @@ abstract class ParquetReadSuite extends CometTestBase {
             if (isSpark40Plus) "FAILED_READ_FILE.NO_HINT" else "_LEGACY_ERROR_TEMP_2064"
           val error = checkSparkError(spark.read.parquet(path.toString).limit(1), errorClass)
           assert(error.getCause.isInstanceOf[ArithmeticException])
+        }
+      }
+    }
+  }
+
+  test("NOT IN can return an earlier row before a nested dictionary timestamp overflows") {
+    withSQLConf(
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      SQLConf.PARQUET_VECTORIZED_READER_BATCH_SIZE.key -> "2",
+      CometConf.COMET_BATCH_SIZE.key -> "3") {
+      withTempDir { dir =>
+        val path = new Path(dir.toURI.toString, "timestamp.parquet")
+        writeNestedMillis(path, dictionary = true)
+        val probe = spark.read
+          .parquet(path.toString)
+          .selectExpr("s", "monotonically_increasing_id() AS k")
+        withParquetTable(probe, "probe") {
+          withParquetTable(Seq(Tuple1(1L), Tuple1(2L)), "excluded") {
+            val (_, plan) = checkSparkAnswer(
+              "SELECT s FROM probe WHERE k NOT IN (SELECT _1 FROM excluded) LIMIT 1")
+            val joins = collect(plan) { case j: BroadcastHashJoinExec => j }
+            assert(joins.size == 1 && joins.head.isNullAwareAntiJoin, plan)
+            assert(collect(joins.head.left) { case s: CometNativeScanExec => s }.nonEmpty, plan)
+            assert(
+              new ExtendedExplainInfo()
+                .getFallbackReasons(plan)
+                .exists(_.contains("later Parquet timestamp overflow")),
+              plan)
+          }
         }
       }
     }

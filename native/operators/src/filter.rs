@@ -17,20 +17,14 @@
 
 //! A DataFusion filter backed by the shared [MetricOwningExec] adapter.
 
-use std::{fmt, sync::Arc, task::Poll};
+use std::sync::Arc;
 
-use datafusion::common::{internal_err, tree_node::TreeNodeRecursion, DataFusionError, Result};
-use datafusion::execution::TaskContext;
+use datafusion::common::Result;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::filter::FilterExec;
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
-};
-use datafusion_comet_common::{error_chain, SparkError};
-use futures::{future, stream, StreamExt};
-use parking_lot::Mutex;
+use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
 
+use crate::deferred_overflow::defer_timestamp_overflow;
 use crate::metric_owning::{MetricOwningExec, UnaryExec};
 
 pub type CometFilterExec = MetricOwningExec<FilterExec>;
@@ -59,105 +53,6 @@ impl UnaryExec for FilterExec {
         }
         defer_timestamp_overflow(Arc::clone(self.input()), execute)
     }
-}
-
-/// DataFusion flushes buffered filter and hash join results at EOF but propagates
-/// errors immediately. Let a short consumer take earlier results before raising
-/// a later Spark batch's overflow. Only use this when EOF cannot produce extra rows.
-pub fn defer_timestamp_overflow(
-    input: Arc<dyn ExecutionPlan>,
-    execute: impl FnOnce(Arc<dyn ExecutionPlan>) -> Result<SendableRecordBatchStream>,
-) -> Result<SendableRecordBatchStream> {
-    let overflow = Arc::new(Mutex::new(None));
-    let output = execute(Arc::new(DeferOverflowInput {
-        input,
-        overflow: Arc::clone(&overflow),
-    }))?;
-    let tail = stream::poll_fn(move |_| Poll::Ready(overflow.lock().take().map(Err)));
-    Ok(Box::pin(RecordBatchStreamAdapter::new(
-        output.schema(),
-        output.chain(tail),
-    )))
-}
-
-#[derive(Debug)]
-struct DeferOverflowInput {
-    input: Arc<dyn ExecutionPlan>,
-    overflow: Arc<Mutex<Option<DataFusionError>>>,
-}
-
-impl DisplayAs for DeferOverflowInput {
-    fn fmt_as(&self, _: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str(self.name())
-    }
-}
-
-impl ExecutionPlan for DeferOverflowInput {
-    fn name(&self) -> &'static str {
-        Self::static_name()
-    }
-
-    fn properties(&self) -> &Arc<PlanProperties> {
-        self.input.properties()
-    }
-
-    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        vec![&self.input]
-    }
-
-    fn apply_expressions(
-        &self,
-        _: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
-    ) -> Result<TreeNodeRecursion> {
-        Ok(TreeNodeRecursion::Continue)
-    }
-
-    fn with_new_children(
-        self: Arc<Self>,
-        mut children: Vec<Arc<dyn ExecutionPlan>>,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        if children.len() != 1 {
-            return internal_err!("DeferOverflowInput requires one child");
-        }
-        Ok(Arc::new(Self {
-            input: children.remove(0),
-            overflow: Arc::clone(&self.overflow),
-        }))
-    }
-
-    fn execute(
-        &self,
-        partition: usize,
-        context: Arc<TaskContext>,
-    ) -> Result<SendableRecordBatchStream> {
-        let input = self.input.execute(partition, context)?;
-        let overflow = Arc::clone(&self.overflow);
-        let stream = input.scan((), move |_, item| {
-            future::ready(match item {
-                Err(error) if is_aligned_overflow(&error) => {
-                    *overflow.lock() = Some(error);
-                    None
-                }
-                other => Some(other),
-            })
-        });
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            self.schema(),
-            stream,
-        )))
-    }
-}
-
-fn is_aligned_overflow(error: &DataFusionError) -> bool {
-    error_chain(error).any(|e| {
-        matches!(
-            e.downcast_ref::<SparkError>(),
-            Some(SparkError::ParquetTimestampOverflow {
-                batch_aligned: true,
-                ..
-            })
-        )
-    })
 }
 
 impl CometFilterExec {
@@ -203,7 +98,9 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use arrow::record_batch::RecordBatch;
     use datafusion::common::stats::Precision;
+    use datafusion::common::{tree_node::TreeNodeRecursion, DataFusionError};
     use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::execution::TaskContext;
     use datafusion::logical_expr::Operator;
     use datafusion::physical_expr::expressions::{binary, col, lit};
     use datafusion::physical_plan::execution_plan::{
@@ -211,7 +108,10 @@ mod tests {
     };
     use datafusion::physical_plan::filter::FilterExecBuilder;
     use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
     use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
+    use datafusion_comet_common::{error_chain, SparkError};
+    use futures::{stream, StreamExt};
 
     fn filter() -> Result<FilterExec> {
         let schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Int32, false)]));

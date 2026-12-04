@@ -25,6 +25,7 @@
 // The lint makes easier for code reader/reviewer separate references clones from more heavyweight ones
 #![deny(clippy::clone_on_ref_ptr)]
 
+mod deferred_overflow;
 mod expand;
 mod explode;
 mod filter;
@@ -35,9 +36,10 @@ mod range;
 mod rank_limit;
 mod sample;
 
+pub use deferred_overflow::{defer_timestamp_overflow, DrainProbeExec};
 pub use expand::ExpandExec;
 pub use explode::ExplodeExec;
-pub use filter::{defer_timestamp_overflow, CometFilterExec};
+pub use filter::CometFilterExec;
 pub use membership_key_reduction::MembershipKeyReductionExec;
 pub use projection::CometProjectionExec;
 pub use range::{range_exec, range_sort_expr};

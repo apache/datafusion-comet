@@ -46,7 +46,7 @@ use datafusion::{
     },
 };
 use datafusion_comet_operators::{
-    CometFilterExec, CometProjectionExec, MembershipKeyReductionExec,
+    CometFilterExec, CometProjectionExec, DrainProbeExec, MembershipKeyReductionExec,
 };
 use datafusion_comet_proto::{
     spark_expression::Expr,
@@ -69,6 +69,7 @@ use crate::{
     jvm_bridge::{check_exception, JVMClasses},
 };
 
+use crate::parquet::file_error_context::streams_checked_nested_timestamps;
 use ExecutionError::GeneralError;
 
 struct JoinParameters {
@@ -414,7 +415,8 @@ impl OperatorBuilder for BroadcastNestedLoopJoinBuilder {
         )?);
 
         if bnlj.build_side == BuildSide::BuildRight as i32 {
-            let swapped_join = nested_loop_join.as_ref().swap_inputs()?;
+            let swapped_join =
+                PhysicalPlanner::prepare_join(nested_loop_join.as_ref().swap_inputs()?, None)?;
             let mut additional_native_plans = vec![];
             if swapped_join.is::<ProjectionExec>() {
                 additional_native_plans.push(Arc::clone(swapped_join.children()[0]));
@@ -435,7 +437,7 @@ impl OperatorBuilder for BroadcastNestedLoopJoinBuilder {
                 shuffle_scans,
                 Arc::new(SparkPlan::new(
                     spark_plan.plan_id,
-                    nested_loop_join,
+                    PhysicalPlanner::prepare_join(nested_loop_join, None)?,
                     vec![join_params.left, join_params.right],
                 )),
             ))
@@ -642,9 +644,15 @@ impl PhysicalPlanner {
         enabled: bool,
         config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>, ExecutionError> {
+        Self::prepare_join(plan, enabled.then_some(config))
+    }
+
+    fn prepare_join(
+        plan: Arc<dyn ExecutionPlan>,
+        dynamic_filter: Option<&ConfigOptions>,
+    ) -> Result<Arc<dyn ExecutionPlan>, ExecutionError> {
         if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
-            let child =
-                Self::apply_join_dynamic_filter(Arc::clone(projection.input()), enabled, config)?;
+            let child = Self::prepare_join(Arc::clone(projection.input()), dynamic_filter)?;
             return if !Arc::ptr_eq(&child, projection.input()) {
                 Ok(plan.replace_children(
                     vec![child],
@@ -654,17 +662,31 @@ impl PhysicalPlanner {
                 Ok(plan)
             };
         }
-        let Some(join) = plan.downcast_ref::<HashJoinExec>() else {
-            log::debug!(
-                "Join dynamic filter skipped: unexpected plan shape {}",
-                plan.name()
-            );
+        let (kind, probe) = if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
+            if let Some(config) = dynamic_filter {
+                if let Some(wrapper) = DynamicFilterJoinExec::try_new(join, config)? {
+                    return Ok(Arc::new(wrapper));
+                }
+            }
+            (join.join_type(), join.right())
+        } else if let Some(join) = plan.downcast_ref::<NestedLoopJoinExec>() {
+            (join.join_type(), join.right())
+        } else {
             return Ok(plan);
         };
-        match DynamicFilterJoinExec::try_wrap(join, enabled.then_some(config))? {
-            Some(wrapper) => Ok(Arc::new(wrapper)),
-            None => Ok(plan),
+        // Ending the probe early must never manufacture unmatched build rows.
+        if matches!(
+            kind,
+            DFJoinType::Inner
+                | DFJoinType::Right
+                | DFJoinType::RightSemi
+                | DFJoinType::RightAnti
+                | DFJoinType::RightMark
+        ) && streams_checked_nested_timestamps(probe.as_ref())
+        {
+            return Ok(Arc::new(DrainProbeExec::new(plan)));
         }
+        Ok(plan)
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -2923,6 +2923,21 @@ trait CometHashJoin {
       return None
     }
 
+    // A short consumer can stop before Spark reads an overflowing batch. DataFusion builds
+    // NOT IN on Spark's streamed side. An outer join preserving its build side cannot flush
+    // buffered matches at an error either, since EOF would also emit unmatched build rows.
+    val (streamed, _) = streamedSide(join.buildSide, join.left, join.right)
+    val preservesBuild = (join.joinType, join.buildSide) match {
+      case (FullOuter, _) | (LeftOuter, BuildLeft) | (RightOuter, BuildRight) => true
+      case _ => false
+    }
+    if ((isNullAwareAntiJoin || preservesBuild) && streamsCheckedTimestamps(streamed)) {
+      withFallbackReason(
+        join,
+        "This hash join can read a later Parquet timestamp overflow before returning earlier rows")
+      return None
+    }
+
     val condition = join.condition.map { cond =>
       val condProto = exprToProto(cond, join.left.output ++ join.right.output)
       if (condProto.isEmpty) {
@@ -3004,7 +3019,6 @@ trait CometHashJoin {
     // orders by its collation but the native side would declare in raw byte order. That is the
     // check `supportedSortType` makes for a sort. Nothing here can tell whether an operator above
     // relies on the order, so a join whose first key Comet cannot express stays in Spark.
-    val (streamed, _) = streamedSide(join.buildSide, join.left, join.right)
     val keepsStreamedOrder =
       runsAsRightOuterJoin(join.joinType, join.buildSide) && join.outputOrdering.nonEmpty
     if (keepsStreamedOrder && mayReportFalseOrder(streamed, countInPlan = false)) {
@@ -3140,6 +3154,26 @@ trait CometHashJoin {
         val probe = nativeOp.getChildren(streamedIndex)
         probe.hasScan || probe.hasShuffleScan
       }
+
+  // Follow streaming inputs in this native plan. A sort, exchange or join build reads its
+  // entire input before the consumer can stop, so a scan behind it needs no fallback.
+  private def streamsCheckedTimestamps(plan: SparkPlan): Boolean = plan match {
+    case scan: CometNativeScanExec => scan.checksNestedTimestampOverflow
+    case j: CometBroadcastHashJoinExec if !j.isNullAwareAntiJoin =>
+      streamsCheckedTimestamps(streamedSide(j.buildSide, j.left, j.right)._1)
+    case j: CometHashJoinExec =>
+      streamsCheckedTimestamps(streamedSide(j.buildSide, j.left, j.right)._1)
+    case j: CometBroadcastNestedLoopJoinExec =>
+      streamsCheckedTimestamps(streamedSide(j.buildSide, j.left, j.right)._1)
+    case j: CometCartesianProductExec => streamsCheckedTimestamps(j.right)
+    case _: CometSinkPlaceHolder | _: CometSortExec | _: CometLocalTopKExec |
+        _: CometBaseAggregateExec =>
+      false
+    case w: CometWindowExec if w.partitionSpec.isEmpty => false
+    case _: CometUnaryExec | _: CometSortMergeJoinExec =>
+      plan.children.exists(streamsCheckedTimestamps)
+    case _ => false
+  }
 
   // The streamed side of a hash join, which is the side it is not built on, and its child index.
   private def streamedSide(
