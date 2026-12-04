@@ -70,6 +70,7 @@ use arrow::compute::kernels::zip::zip;
 use arrow::compute::{cast, is_not_null, kernels, sum};
 use arrow::datatypes::{DataType, Int64Type, SchemaRef};
 use arrow::record_batch::RecordBatch;
+use datafusion_comet_common::offset_limit::{max_offset_span, OFFSET_LIMIT};
 // Upstream imports these as `arrow_ord::cmp::{eq, lt}`; Comet reaches them through `arrow`,
 // which does not have `arrow_ord` as a direct dependency.
 use arrow::compute::kernels::cmp::{eq, lt};
@@ -153,7 +154,7 @@ impl ExplodeExec {
             input_batches: MetricBuilder::new(&self.metrics).counter("input_batches", partition),
             input_rows: MetricBuilder::new(&self.metrics).counter("input_rows", partition),
             batch_size,
-            offset_limit: i32::MAX as usize,
+            offset_limit: OFFSET_LIMIT,
             pending_input: None,
         })
     }
@@ -439,54 +440,6 @@ impl PendingInput {
         }
         self.row_offset += rows;
         Ok((chunk, lengths))
-    }
-}
-
-/// The largest visible span addressed by 32-bit offsets. Fixed-width buffers do not constrain
-/// these offsets; a sliced list still needs its selected child count even when that child has
-/// no buffers, as with List<Null>.
-fn max_offset_span(array: &dyn Array) -> usize {
-    match array.data_type() {
-        DataType::Utf8 => {
-            let offsets = array.as_string::<i32>().value_offsets();
-            (offsets[array.len()] - offsets[0]) as usize
-        }
-        DataType::Binary => {
-            let offsets = array.as_binary::<i32>().value_offsets();
-            (offsets[array.len()] - offsets[0]) as usize
-        }
-        DataType::List(_) => {
-            let list = array.as_list::<i32>();
-            let offsets = list.value_offsets();
-            let start = offsets[0] as usize;
-            let length = offsets[list.len()] as usize - start;
-            length.max(max_offset_span(list.values().slice(start, length).as_ref()))
-        }
-        DataType::Map(_, _) => {
-            let map = array.as_map();
-            let offsets = map.value_offsets();
-            let start = offsets[0] as usize;
-            let length = offsets[map.len()] as usize - start;
-            length.max(max_offset_span(&map.entries().slice(start, length)))
-        }
-        DataType::Struct(_) => array
-            .as_struct()
-            .columns()
-            .iter()
-            .map(|column| max_offset_span(column.as_ref()))
-            .max()
-            .unwrap_or(0),
-        DataType::LargeList(_) => {
-            let list = array.as_list::<i64>();
-            let offsets = list.value_offsets();
-            let start = offsets[0] as usize;
-            let length = offsets[list.len()] as usize - start;
-            max_offset_span(list.values().slice(start, length).as_ref())
-        }
-        DataType::FixedSizeList(_, _) => {
-            max_offset_span(array.as_fixed_size_list().values().as_ref())
-        }
-        _ => 0,
     }
 }
 
