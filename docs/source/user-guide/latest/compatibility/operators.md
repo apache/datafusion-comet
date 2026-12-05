@@ -239,6 +239,10 @@ incorrect result. When any single window expression in a `WindowExec` falls back
   frames, and a key that cannot hold a null element or field, such as `array(coalesce(x, 0))`, run natively.
 - `first_value` / `last_value` on a `RANGE` frame with a literal offset
   ([#4835](https://github.com/apache/datafusion-comet/issues/4835)).
+- A `ROWS` frame whose lower bound lies two or more rows after its upper bound, which Spark accepts when one of
+  them is `CURRENT ROW`, such as `ROWS BETWEEN 2 FOLLOWING AND CURRENT ROW` or `ROWS BETWEEN CURRENT ROW AND 2
+  PRECEDING`, and evaluates as empty.
+- A `RANGE` frame with a `NaN` or infinite offset.
 - `lag` / `lead` with a non-literal default value ([#4268](https://github.com/apache/datafusion-comet/issues/4268)).
 - A `ROWS` offset that is not an integer or long, or a `RANGE` offset that is not numeric.
 - Any `PARTITION BY` or `ORDER BY` expression that Comet cannot serialize.
