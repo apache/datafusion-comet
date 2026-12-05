@@ -160,6 +160,22 @@ fn empty_scan_preserves_partition_and_constant_metadata_projection() {
 }
 
 #[test]
+fn empty_scan_preserves_row_index_before_partition_fields() {
+    let mut common = common(&[0], vec![0, 5, 3, 4]);
+    common.row_index_column = Some("_tmp_metadata_row_index".to_string());
+    assert_schema_matches_nonempty(
+        common,
+        vec![
+            id_field(),
+            Field::new("_tmp_metadata_row_index", DataType::Int64, true)
+                .with_extension_type(parquet::arrow::RowNumber),
+            Field::new("part", DataType::Int32, false),
+            Field::new("_metadata.file_size", DataType::Int64, false),
+        ],
+    );
+}
+
+#[test]
 fn empty_scan_preserves_partition_only_projection() {
     assert_schema_matches_nonempty(
         common(&[], vec![3]),

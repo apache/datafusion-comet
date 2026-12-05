@@ -458,6 +458,16 @@ impl PhysicalPlanner {
             convert_spark_types_to_arrow_schema(common.required_schema.as_slice());
         let partition_schema: SchemaRef =
             convert_spark_types_to_arrow_schema(common.partition_schema.as_slice());
+        let virtual_fields: Vec<FieldRef> = common
+            .row_index_column
+            .iter()
+            .map(|name| {
+                Arc::new(
+                    Field::new(name, DataType::Int64, true)
+                        .with_extension_type(::parquet::arrow::RowNumber),
+                )
+            })
+            .collect();
         let projection_vector: Vec<usize> = common
             .projection_vector
             .iter()
@@ -477,18 +487,15 @@ impl PhysicalPlanner {
                 .collect();
             let table_schema = TableSchema::builder(data_schema)
                 .with_table_partition_cols(partition_fields)
+                .with_virtual_columns(virtual_fields)
                 .build();
             let output_schema = Arc::new(table_schema.table_schema().project(&projection_vector)?);
             let empty_exec = Arc::new(EmptyExec::new(output_schema));
             return Ok(Arc::new(SparkPlan::new(plan_id, empty_exec, vec![])));
         }
 
-        // data_filters may reference partition columns and constant metadata columns
-        // (e.g. `_metadata.file_size`), which the Parquet reader appends after
-        // required_schema's columns once partition_values are projected into the
-        // batch. Bind against the combined schema so `Bound` indices resolve
-        // correctly -- Scala's `exprToProto(filter, scan.output)`
-        // (CometNativeScan.scala) numbers columns against that same ordering.
+        // Bound filter indices follow Spark's scan output: required data columns, generated
+        // metadata, then partition columns and constant metadata.
         let data_filters: Result<Vec<Arc<dyn PhysicalExpr>>, ExecutionError> =
             if common.data_filters.is_empty() {
                 Ok(vec![])
@@ -497,6 +504,7 @@ impl PhysicalPlanner {
                     required_schema
                         .fields()
                         .iter()
+                        .chain(virtual_fields.iter())
                         .chain(partition_schema.fields().iter())
                         .cloned()
                         .collect::<Vec<FieldRef>>(),
@@ -519,6 +527,7 @@ impl PhysicalPlanner {
             required_schema,
             Some(data_schema),
             Some(partition_schema),
+            virtual_fields,
             object_store_url,
             object_store_backend,
             file_groups,

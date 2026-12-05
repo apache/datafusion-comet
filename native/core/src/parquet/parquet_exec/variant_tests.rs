@@ -148,6 +148,7 @@ async fn scan_variant_file(filename: PathBuf) -> VariantArray {
         required_variant_schema(),
         None,
         None,
+        vec![],
         ObjectStoreUrl::local_filesystem(),
         ObjectStoreBackend::Local,
         vec![vec![partitioned_file]],
@@ -213,6 +214,7 @@ async fn unread_variant_does_not_override_arrow_schema_hint() {
         required,
         None,
         None,
+        vec![],
         ObjectStoreUrl::local_filesystem(),
         ObjectStoreBackend::Local,
         vec![vec![PartitionedFile::from_path(
@@ -249,6 +251,7 @@ fn encrypted_projected_variant_is_rejected_before_reader_creation() {
         required_variant_schema(),
         None,
         None,
+        vec![],
         ObjectStoreUrl::local_filesystem(),
         ObjectStoreBackend::Local,
         vec![],
