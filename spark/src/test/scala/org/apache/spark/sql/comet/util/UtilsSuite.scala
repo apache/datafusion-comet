@@ -146,10 +146,22 @@ class UtilsSuite extends CometTestBase {
     assert(CometArrowAllocator.getAllocatedMemory == before)
   }
 
+  test("parallel coalescing compares decoded Arrow allocations for skewed and balanced groups") {
+    val schema = new StructType().add("key", IntegerType)
+    val rowsPerMiB = 1024L * 1024 / IntegerType.defaultSize
+
+    // With Arrow's default rounding, the three small bodies grow to 16 MiB each.
+    // The split retains over 20 MiB more than the single body.
+    val skewed = Array(9, 9, 9, 43).map(_ * rowsPerMiB)
+    assert(!ParallelBroadcastCoalescer.fitsDecodedBudget(schema, skewed))
+
+    // Each body exceeds the rounding threshold. Both layouts retain 66 MiB including nulls.
+    val balanced = Array.fill(4)(16 * rowsPerMiB)
+    assert(ParallelBroadcastCoalescer.fitsDecodedBudget(schema, balanced))
+  }
+
   test("parallel coalescing releases live buffers and the driver slot on cancellation") {
-    // Reuse one compressed stream. The values total just over 64 MiB, so the four
-    // rounded IPC bodies cost as much as the single rounded body on the serial path.
-    val n = 128 * 1024 + 1
+    val n = 128 * 1024
     val vector = new IntVector("key", CometArrowAllocator)
     vector.allocateNew(n)
     vector.set(0, 42)

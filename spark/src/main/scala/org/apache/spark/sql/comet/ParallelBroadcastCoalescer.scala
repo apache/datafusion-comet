@@ -27,6 +27,7 @@ import scala.util.control.NonFatal
 
 import org.apache.arrow.memory.OutOfMemoryException
 import org.apache.arrow.vector.types.pojo.Schema
+import org.apache.arrow.vector.util.DataSizeRoundingUtil.roundUpTo8Multiple
 import org.apache.spark.SparkEnv
 import org.apache.spark.sql.comet.util.Utils
 import org.apache.spark.sql.types.{BooleanType, DoubleType, FloatType, IntegerType, LongType, StructType}
@@ -68,6 +69,23 @@ private[comet] object ParallelBroadcastCoalescer {
     }
   }
 
+  private[comet] def fitsDecodedBudget(schema: StructType, rows: Array[Long]): Boolean = {
+    // IPC pads each buffer to 8 bytes. The reader allocates the whole body at once,
+    // so apply Arrow's rounding policy only after adding the validity and value buffers.
+    def capacity(n: Long): Long = {
+      val bitmap = roundUpTo8Multiple((n + 7) / 8)
+      val body = schema.iterator.map { field =>
+        val values = field.dataType match {
+          case BooleanType => bitmap
+          case dataType => roundUpTo8Multiple(n * dataType.defaultSize)
+        }
+        bitmap + values
+      }.sum
+      CometArrowAllocator.getRoundingPolicy.getRoundedSize(body)
+    }
+    rows.iterator.map(capacity).sum <= capacity(rows.sum) + MiB
+  }
+
   private def tryParallel(
       inputs: Array[Input],
       schema: StructType,
@@ -94,15 +112,7 @@ private[comet] object ParallelBroadcastCoalescer {
     val width = schema.filterNot(_.dataType == BooleanType).map(_.dataType.defaultSize).sum
     def bytes(n: Long): Long = width * n + bitmaps * ((n + 7) / 8)
     val total = bytes(rows.sum)
-    if (total < 64 * MiB) return None
-
-    // The executor allocates a rounded IPC body for each group. Avoid splits where four
-    // independently rounded allocations would cost much more than the single serial body.
-    def capacity(n: Long): Long =
-      java.lang.Long.highestOneBit(bytes(n) + 16 * schema.length - 1) * 2
-    val valueBytes = total - schema.length * ((rows.sum + 7) / 8)
-    val serialCapacity = java.lang.Long.highestOneBit(valueBytes - 1) * 2
-    if (rows.iterator.map(capacity).sum > serialCapacity + MiB) return None
+    if (total < 64 * MiB || !fitsDecodedBudget(schema, rows)) return None
 
     // Preallocate the destination vectors. Allow for Arrow rounding, the largest input
     // being decoded alongside them and small vector buffers. The child allocator enforces
