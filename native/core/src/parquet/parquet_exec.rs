@@ -430,7 +430,6 @@ fn get_options(
     table_parquet_options.global.coerce_int96_tz = Some("UTC".to_string());
     let mut spark_parquet_options = SparkParquetOptions::new(EvalMode::Legacy, session_timezone);
     spark_parquet_options.allow_cast_unsigned_ints = true;
-    spark_parquet_options.reject_fixed_binary_as_string = true;
     spark_parquet_options.case_sensitive = case_sensitive;
     spark_parquet_options.return_null_struct_if_all_fields_missing =
         return_null_struct_if_all_fields_missing;

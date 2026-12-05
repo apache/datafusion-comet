@@ -478,7 +478,7 @@ fn spark_has_updater(
     options: &SparkParquetOptions,
     nanos_timestamp: bool,
 ) -> bool {
-    if options.reject_fixed_binary_as_string
+    if !options.render_fixed_binary_as_uuid
         && matches!(physical_type, DataType::FixedSizeBinary(_))
         && target_type.is_string()
     {
@@ -2096,18 +2096,52 @@ pub(crate) mod test {
         let batch = RecordBatch::try_new(Arc::new(file_schema), vec![Arc::new(values)])?;
         let required = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
 
-        let mut parquet_options = default_options();
-        parquet_options.reject_fixed_binary_as_string = true;
-        let mut plain = scan_parquet(&batch, Arc::clone(&required), parquet_options)?;
+        let mut plain = scan_parquet(&batch, Arc::clone(&required), default_options())?;
         let error = plain.next().await.unwrap().unwrap_err().to_string();
         assert!(error.contains("Found: FIXED_LEN_BYTE_ARRAY"), "{error}");
 
-        let mut iceberg = scan_parquet(&batch, required, default_options())?;
+        let mut options = default_options();
+        options.render_fixed_binary_as_uuid = true;
+        let mut iceberg = scan_parquet(&batch, required, options)?;
         let result = iceberg.next().await.unwrap()?;
         assert_eq!(
             result.column(0).as_string::<i32>().value(0),
             "00000000-0000-0000-0000-000000000000"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn nested_fixed_binary_string_read_depends_on_scan_type() -> Result<(), DataFusionError> {
+        let plain = default_options();
+        let mut iceberg = default_options();
+        iceberg.render_fixed_binary_as_uuid = true;
+        let bytes = DataType::FixedSizeBinary(16);
+        for (physical, target, path) in [
+            (
+                struct_type(vec![("id", bytes.clone())]),
+                struct_type(vec![("id", DataType::Utf8)]),
+                "s, id",
+            ),
+            (
+                list_type(bytes),
+                list_type(DataType::Utf8),
+                "s, list, element",
+            ),
+        ] {
+            assert!(matches!(
+                check_conversion(&physical, &target, "s", &plain)?,
+                ConversionCheck::RejectOnNonEmpty {
+                    column,
+                    physical_type: DataType::FixedSizeBinary(16),
+                    target_type: DataType::Utf8,
+                } if column == path
+            ));
+            assert!(matches!(
+                check_conversion(&physical, &target, "s", &iceberg)?,
+                ConversionCheck::Accept
+            ));
+        }
         Ok(())
     }
 
