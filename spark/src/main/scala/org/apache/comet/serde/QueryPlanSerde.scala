@@ -1459,6 +1459,16 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
   }
 
   /**
+   * Whether the operator's expressions share `expr` and Spark eliminates it, so Spark evaluates
+   * it for every row. Only shared subexpressions that can raise are tracked.
+   */
+  def isEliminated(expr: Expression): Boolean =
+    sharedSubexpressions.value.exists { s =>
+      val promoted = DecimalPrecision.promote(expr)
+      s.raising.exists(_.semanticEquals(promoted))
+    }
+
+  /**
    * Whether `expr` cannot raise an error for any row, so Comet may evaluate it for rows that
    * Spark skips. It answers from Spark's semantics, independently of the Rust function
    * `cannot_fail` in `case_when.rs`, which judges the physical expressions it is given. It is

@@ -205,6 +205,19 @@ SELECT d + CAST(n AS INTERVAL DAY) FROM test_date_day_overflow
 query expect_dispatch(extractansiintervaldays)
 SELECT d - CAST(n AS INTERVAL DAY) FROM test_date_day_overflow
 
+query expect_dispatch(extractansiintervaldays)
+SELECT date_sub(d, extract(DAY FROM CAST(n AS INTERVAL DAY))) FROM test_date_day_overflow
+
+query expect_fallback(requires Spark evaluation)
+SELECT year(d) + extract(DAY FROM CAST(n AS INTERVAL DAY)) FROM test_date_day_overflow
+
+query expect_fallback(requires Spark evaluation)
+SELECT year(d) = extract(DAY FROM CAST(n AS INTERVAL DAY)) FROM test_date_day_overflow
+
+-- Spark shares only n + 1 and still skips the cast on the NULL date
+query expect_fallback(requires Spark evaluation)
+SELECT n + 1, d + CAST(n + 1 AS INTERVAL DAY) FROM test_date_day_overflow
+
 -- with both signs in one projection, Spark computes the shared interval for every row before
 -- checking the date, so the NULL row still overflows
 query expect_error_class(CAST_OVERFLOW)

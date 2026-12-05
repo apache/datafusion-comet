@@ -21,7 +21,7 @@ package org.apache.comet.serde
 
 import java.util.Locale
 
-import org.apache.spark.sql.catalyst.expressions.{Add, AddMonths, Attribute, BinaryComparison, CaseWhen, Cast, Coalesce, ConvertTimezone, CreateArray, CreateNamedStruct, DateAdd, DateDiff, DateFormatClass, DateFromUnixDate, DateSub, DayOfMonth, DayOfWeek, DayOfYear, Days, DivideDTInterval, EqualNullSafe, Expression, ExtractANSIIntervalDays, ExtractANSIIntervalHours, ExtractANSIIntervalMinutes, ExtractANSIIntervalMonths, ExtractANSIIntervalSeconds, ExtractANSIIntervalYears, ExtractIntervalDays, ExtractIntervalHours, ExtractIntervalMinutes, ExtractIntervalMonths, ExtractIntervalSeconds, ExtractIntervalYears, FromUTCTimestamp, GetDateField, GetTimestamp, Greatest, HashExpression, Hour, Hours, If, In, InSet, LastDay, LeafExpression, Least, Literal, MakeDate, MakeDTInterval, MakeInterval, MakeTimestamp, MakeYMInterval, MicrosToTimestamp, MillisToTimestamp, Minute, Month, MonthsBetween, Multiply, MultiplyDTInterval, MultiplyYMInterval, NextDay, PreciseTimestampConversion, Quarter, Second, SecondsToTimestamp, SortOrder, Subtract, TimestampAdd, TimestampDiff, ToUnixTimestamp, ToUTCTimestamp, TruncDate, TruncTimestamp, UnixDate, UnixMicros, UnixMillis, UnixSeconds, UnixTimestamp, WeekDay, WeekOfYear, Year}
+import org.apache.spark.sql.catalyst.expressions.{Add, AddMonths, Attribute, BinaryComparison, CaseWhen, Cast, Coalesce, ConvertTimezone, CreateArray, CreateNamedStruct, DateAdd, DateDiff, DateFormatClass, DateFromUnixDate, DateSub, DayOfMonth, DayOfWeek, DayOfYear, Days, DivideDTInterval, EqualNullSafe, Expression, ExtractANSIIntervalDays, ExtractANSIIntervalHours, ExtractANSIIntervalMinutes, ExtractANSIIntervalMonths, ExtractANSIIntervalSeconds, ExtractANSIIntervalYears, ExtractIntervalDays, ExtractIntervalHours, ExtractIntervalMinutes, ExtractIntervalMonths, ExtractIntervalPart, ExtractIntervalSeconds, ExtractIntervalYears, FromUTCTimestamp, GetDateField, GetTimestamp, Greatest, HashExpression, Hour, Hours, If, In, InSet, LastDay, LeafExpression, Least, Literal, MakeDate, MakeDTInterval, MakeInterval, MakeTimestamp, MakeYMInterval, MicrosToTimestamp, MillisToTimestamp, Minute, Month, MonthsBetween, Multiply, MultiplyDTInterval, MultiplyYMInterval, NextDay, PreciseTimestampConversion, Quarter, Second, SecondsToTimestamp, SortOrder, Subtract, TimestampAdd, TimestampDiff, ToUnixTimestamp, ToUTCTimestamp, TruncDate, TruncTimestamp, UnixDate, UnixMicros, UnixMillis, UnixSeconds, UnixTimestamp, WeekDay, WeekOfYear, Year}
 import org.apache.spark.sql.comet.util.Utils.equalsIgnoreCompatibleNullability
 import org.apache.spark.sql.types.{CalendarIntervalType, DataType, DateType, DoubleType, FloatType, IntegerType, LongType, StringType, TimestampNTZType, TimestampType}
 import org.apache.spark.unsafe.types.UTF8String
@@ -318,7 +318,11 @@ object CometDateAdd extends CometScalarFunction[DateAdd]("date_add") {
   }
 }
 
-object CometDateSub extends CometScalarFunction[DateSub]("date_sub")
+object CometDateSub extends CometScalarFunction[DateSub]("date_sub") {
+  override def convert(expr: DateSub, inputs: Seq[Attribute], binding: Boolean): Option[Expr] = {
+    withNullShortCircuit(expr, super.convert(expr, inputs, binding))
+  }
+}
 
 private object UTCTimestampSerde {
   val tzParseIncompatReason: String =
@@ -470,7 +474,18 @@ object CometMakeDate extends CometExpressionSerde[MakeDate] {
     case _ => false
   }
 
-  /** A native parent must preserve Spark's evaluation of a date and its sibling expressions. */
+  /** Whether evaluating `expr`, if it is an interval extractor, can raise an error. */
+  private def extractCanFail(expr: Expression): Boolean = expr match {
+    // IntervalUtils.getDays adds the days in the microseconds with Math.addExact
+    case _: ExtractIntervalDays => true
+    case e: ExtractIntervalPart[_] => !cannotFail(e.child)
+    case _ => false
+  }
+
+  /**
+   * A native parent must preserve Spark's evaluation of a date and its sibling expressions, and
+   * must not evaluate an interval extractor that can fail on rows Spark skips.
+   */
   private[serde] def unsupportedParentReason(expr: Expression): Option[String] = {
     var pending: List[(Expression, Option[String])] = (expr, None) :: Nil
     while (pending.nonEmpty) {
@@ -478,6 +493,9 @@ object CometMakeDate extends CometExpressionSerde[MakeDate] {
       pending = pending.tail
       if (current.isInstanceOf[MakeDate] && parent.isDefined) {
         return Some(s"make_date requires Spark evaluation under ${parent.get}")
+      }
+      if (parent.isDefined && extractCanFail(current) && !isEliminated(current)) {
+        return Some(s"${current.prettyName} requires Spark evaluation under ${parent.get}")
       }
       def pushChildren(mask: Option[String]): Unit = {
         current.children.reverseIterator.foreach(child => pending = (child, mask) :: pending)
@@ -502,6 +520,9 @@ object CometMakeDate extends CometExpressionSerde[MakeDate] {
             val rightMask = if (left.nullable) Some(current.nodeName) else None
             val leftMask = if (left.nullable && !canEvaluateEagerly(right)) rightMask else None
             pending = (left, leftMask) :: (right, rightMask) :: pending
+          // The NULL guard evaluates the right operand only where the left is not NULL, as Spark
+          // does.
+          case _: DateAdd | _: DateSub if canShortCircuitNulls(current) => pushChildren(None)
           // These parents evaluate left first and skip right only when left is NULL.
           case _: BinaryComparison | _: DateAdd | _: DateSub | _: DateDiff | _: DateFormatClass =>
             val left = current.children.head
