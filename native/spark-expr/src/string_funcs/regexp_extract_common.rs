@@ -38,9 +38,9 @@ pub(super) enum ParsedArgs<'a> {
         group_idx: usize,
         subject: &'a ColumnarValue,
     },
-    /// A scalar pattern or idx was null; the result is null for every input row. `len` is
-    /// `Some(n)` when the subject is an array (one null per row) and `None` for a scalar
-    /// subject.
+    /// A scalar pattern or idx was null, or the subject has no non-null row; the result is
+    /// null for every input row. `len` is `Some(n)` when the subject is an array (one null per
+    /// row) and `None` for a scalar subject.
     NullResult { len: Option<usize> },
     /// `idx` is out of range but no non-null row matches, so the caller returns an empty
     /// result for every non-null row and null for every null row. `subject` is a `Utf8` or
@@ -92,6 +92,14 @@ pub(super) fn parse_args<'a>(
         }
     };
 
+    // Spark compiles the pattern only on a row whose subject is non-null, so an invalid
+    // pattern is not an error when every subject row is null.
+    if !has_non_null_row(&args[0]) {
+        return Ok(ParsedArgs::NullResult {
+            len: subject_len(&args[0]),
+        });
+    }
+
     // The pattern is a plan-time literal, so the cache makes this compile a one-time cost
     // for the expression instead of a per-batch cost.
     let regex = regex_cache.get_or_compile(pattern).map_err(|e| {
@@ -103,6 +111,7 @@ pub(super) fn parse_args<'a>(
     // Spark checks `idx` only on a row where the pattern matches, so an out-of-range index is
     // an error only when some row matches. Checking per batch fails the same query: Spark
     // fails the task on the first matching row and this fails the batch that contains it.
+    // A non-null scalar subject is still evaluated in a batch with no rows (#7725).
     let group_count = regex.captures_len() as i32 - 1;
     if !(0..=group_count).contains(&idx) {
         if any_row_matches(fn_name, &regex, &args[0])? {
@@ -146,10 +155,84 @@ fn any_row_matches(
     }
 }
 
+/// Returns `false` only for a `Utf8` or `LargeUtf8` subject whose rows are all null. Other
+/// subject types return `true` so the caller still reports them as unsupported.
+fn has_non_null_row(subject: &ColumnarValue) -> bool {
+    match subject {
+        ColumnarValue::Array(array) => {
+            !matches!(array.data_type(), DataType::Utf8 | DataType::LargeUtf8)
+                || array.null_count() < array.len()
+        }
+        ColumnarValue::Scalar(ScalarValue::Utf8(s))
+        | ColumnarValue::Scalar(ScalarValue::LargeUtf8(s)) => s.is_some(),
+        ColumnarValue::Scalar(_) => true,
+    }
+}
+
 /// Returns `Some(row_count)` for an array subject and `None` for a scalar.
 pub(super) fn subject_len(value: &ColumnarValue) -> Option<usize> {
     match value {
         ColumnarValue::Array(a) => Some(a.len()),
         ColumnarValue::Scalar(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::{Int32Array, LargeStringArray, StringArray};
+    use std::sync::Arc;
+
+    fn pattern(p: &str) -> ColumnarValue {
+        ColumnarValue::Scalar(ScalarValue::Utf8(Some(p.to_string())))
+    }
+
+    fn idx(i: i32) -> ColumnarValue {
+        ColumnarValue::Scalar(ScalarValue::Int32(Some(i)))
+    }
+
+    fn utf8(values: Vec<Option<&str>>) -> ColumnarValue {
+        ColumnarValue::Array(Arc::new(StringArray::from(values)))
+    }
+
+    /// Spark compiles the pattern only on a row whose subject is non-null, so a subject with no
+    /// such row gives a null result without compiling the pattern.
+    #[test]
+    fn invalid_regex_without_a_non_null_subject_returns_null() {
+        let cache = PatternCache::new();
+        let large_nulls =
+            ColumnarValue::Array(Arc::new(LargeStringArray::from(vec![None::<&str>, None])));
+        let sliced_nulls = ColumnarValue::Array(Arc::new(
+            StringArray::from(vec![Some("abc"), None, None]).slice(1, 2),
+        ));
+        for (subject, expected_len) in [
+            (utf8(vec![None, None]), Some(2)),
+            (large_nulls, Some(2)),
+            (sliced_nulls, Some(2)),
+            (utf8(vec![]), Some(0)),
+            (ColumnarValue::Scalar(ScalarValue::Utf8(None)), None),
+            (ColumnarValue::Scalar(ScalarValue::LargeUtf8(None)), None),
+        ] {
+            let args = [subject, pattern(r"(unclosed"), idx(1)];
+            assert!(matches!(
+                parse_args("regexp_extract", &args, &cache),
+                Ok(ParsedArgs::NullResult { len }) if len == expected_len
+            ));
+        }
+        assert_eq!(cache.compile_count(), 0);
+
+        // One non-null row compiles the pattern, and an invalid one fails as Spark does there.
+        let args = [utf8(vec![None, Some("abc")]), pattern(r"(unclosed"), idx(1)];
+        let err = parse_args("regexp_extract", &args, &cache).err().unwrap();
+        assert!(err.to_string().contains("`regexp`"), "{err}");
+
+        // A subject that is not a string is not short-circuited, so the caller still reports
+        // its type.
+        let ints = ColumnarValue::Array(Arc::new(Int32Array::from(vec![None::<i32>])));
+        let args = [ints, pattern(r"\d+"), idx(0)];
+        assert!(!matches!(
+            parse_args("regexp_extract", &args, &cache),
+            Ok(ParsedArgs::NullResult { .. })
+        ));
     }
 }
