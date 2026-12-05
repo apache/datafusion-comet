@@ -15,51 +15,79 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Move ordinary grouping masks into DataFusion's partial aggregate. A single detail
-//! batch supplies the aggregate arguments for all masks. Reject grand totals because
-//! synthesizing a group for empty input would change Spark's partial output.
+//! Evaluate invariant aggregate arguments before Expand. Keep one batch per
+//! projection so the partial aggregate checks its reservation at the same
+//! points. Moving the masks into the aggregate can split a checked sum at a
+//! different row and overflow a partial that used to fit.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, SchemaRef};
 use datafusion::{
-    common::{tree_node::TreeNode, ScalarValue},
     physical_expr::{
-        aggregate::AggregateFunctionExpr,
-        expressions::{Column, Literal, TryCastExpr},
+        aggregate::{AggregateExprBuilder, AggregateFunctionExpr},
+        expressions::{Column, Literal},
         PhysicalExpr,
     },
-    physical_plan::{aggregates::PhysicalGroupBy, projection::ProjectionExec, ExecutionPlan},
+    physical_plan::{projection::ProjectionExec, ExecutionPlan},
 };
 use datafusion_comet_operators::ExpandExec;
-use datafusion_comet_proto::{
-    spark_expression::agg_expr::ExprStruct, spark_operator::HashAggregate,
-};
+use datafusion_comet_proto::spark_expression::{agg_expr::ExprStruct, AggExpr};
 use datafusion_comet_spark_expr::{jvm_udf::JvmScalarUdfExpr, ShuffleExpr};
 
-use super::PhysicalPlanner;
 use crate::execution::spark_plan::SparkPlan;
 
 type Expr = Arc<dyn PhysicalExpr>;
 
-// DataFusion checks the partial hash table reservation after all masks for one
-// batch. Bound the number of batches' worth of new groups it can insert between
-// checks. Expand checks after each copy and remains preferable for large sets.
-const MAX_MASKS: usize = 8;
+fn column(schema: &SchemaRef, i: usize) -> Expr {
+    Arc::new(Column::new(schema.field(i).name(), i))
+}
 
-/// Replace the copies with a single detail projection. The partial aggregate
-/// updates all masks from the same argument arrays. Return the grouping ID column
-/// to restore before passing the partial states to Spark's shuffle.
-pub(super) fn rewrite(
-    planner: &PhysicalPlanner,
-    agg: &HashAggregate,
+/// Rebind an argument to the input of Expand. A masked key, grouping ID,
+/// or other expression that differs across projections cannot move.
+fn before_expand(arg: &Expr, expand: &ExpandExec, input: &SchemaRef) -> Option<Expr> {
+    let data_type = arg.data_type(&expand.schema()).ok()?;
+    if !data_type.is_numeric() && data_type != DataType::Boolean {
+        return None;
+    }
+    if let Some(c) = arg.downcast_ref::<Column>() {
+        let i = c.index();
+        let branches = expand.projections();
+        let first = &branches[0][i];
+        let source = first.downcast_ref::<Column>()?;
+        if input.field(source.index()).data_type() != &data_type
+            || !branches.iter().all(|p| p[i].eq(first))
+        {
+            return None;
+        }
+        return Some(Arc::clone(first));
+    }
+    if arg.is::<Literal>() {
+        return Some(Arc::clone(arg));
+    }
+    // Some Comet expressions have state even when DataFusion reports them as immutable.
+    if arg.is_volatile_node()
+        || arg.snapshot_generation() != 0
+        || arg.is::<JvmScalarUdfExpr>()
+        || arg.is::<ShuffleExpr>()
+        || arg.children().is_empty()
+    {
+        return None;
+    }
+    let children = arg
+        .children()
+        .into_iter()
+        .map(|e| before_expand(e, expand, input))
+        .collect::<Option<Vec<_>>>()?;
+    Arc::clone(arg).with_new_children(children).ok()
+}
+
+pub(super) fn share_arguments(
     child: &mut Arc<SparkPlan>,
-    group_by: &mut PhysicalGroupBy,
-    aggregates: &[Arc<AggregateFunctionExpr>],
-) -> Option<(usize, String)> {
-    let expand = child.native_plan.downcast_ref::<ExpandExec>()?;
-    if !agg.agg_exprs.iter().all(|a| {
+    proto: &[AggExpr],
+    aggregates: &mut Vec<Arc<AggregateFunctionExpr>>,
+) -> Option<Arc<dyn ExecutionPlan>> {
+    if !proto.iter().all(|a| {
         a.filter.is_none()
             && matches!(
                 a.expr_struct.as_ref(),
@@ -74,288 +102,153 @@ pub(super) fn rewrite(
     }) {
         return None;
     }
-    // DataFusion only probes for partial aggregation bypass on single grouping
-    // sets. Preserve the probe when this session allows it.
-    let config = planner.session_ctx.copied_config();
-    if config
-        .options()
-        .execution
-        .skip_partial_aggregation_probe_ratio_threshold
-        < 1.0
-    {
-        return None;
-    }
-    let groups = group_by.expr();
-    let masks = match_masks(expand, groups, aggregates)?;
-    let (index, name) = (groups.len() - 1, groups.last()?.1.clone());
-    let detail = expand.projections().first()?.clone();
-    let input = Arc::new(ExpandExec::new(
-        vec![detail],
-        Arc::clone(expand.children()[0]),
-        expand.schema(),
-    ));
-    Arc::make_mut(child).native_plan = input;
-    *group_by = masks;
-    Some((index, name))
+    let expand = child.native_plan.downcast_ref::<ExpandExec>()?;
+    let rewritten = project_arguments(expand, aggregates)?;
+    // Attribute the argument evaluation time to the aggregate as before.
+    let projection = Arc::clone(rewritten.children()[0]);
+    Arc::make_mut(child).native_plan = Arc::new(rewritten);
+    Some(projection)
 }
 
-// The hash table retains the keys and accumulator states of all masks until the
-// next reservation check. Even two masks can overflow Arrow's 32-bit offsets
-// for a large string or binary column. COUNT(string) is safe because only the
-// fixed-width count is retained, whereas MIN(string) retains the string itself.
-fn fixed_width(data_type: &DataType) -> bool {
-    data_type.primitive_width().is_some() || matches!(data_type, DataType::Boolean)
-}
-
-fn match_masks(
+fn project_arguments(
     expand: &ExpandExec,
-    groups: &[(Expr, String)],
-    aggregates: &[Arc<AggregateFunctionExpr>],
-) -> Option<PhysicalGroupBy> {
-    let schema = expand.schema();
+    aggregates: &mut Vec<Arc<AggregateFunctionExpr>>,
+) -> Option<ExpandExec> {
     let branches = expand.projections();
-    let detail = branches.first()?;
-    let ((id, _), keys) = groups.split_last()?;
-    let id = id.downcast_ref::<Column>()?.index();
-    if aggregates.is_empty()
-        || !(2..=MAX_MASKS).contains(&branches.len())
-        || !(1..=63).contains(&keys.len())
-        || detail.get(id)?.downcast_ref::<Literal>()?.value() != &ScalarValue::Int64(Some(0))
-        || detail
+    if branches.len() < 2
+        || branches
             .iter()
-            .enumerate()
-            .any(|(i, e)| i != id && !e.is::<Column>())
+            .flatten()
+            .any(|e| !e.is::<Column>() && !e.is::<Literal>())
     {
         return None;
     }
-    // Map each Expand column back to its position in Spark's grouping ID.
-    let mut slots = vec![None; detail.len()];
-    let mut nulls = Vec::with_capacity(keys.len());
-    for (k, (expr, name)) in keys.iter().enumerate() {
-        let slot = expr.downcast_ref::<Column>()?.index();
-        if slot == id || slots.get_mut(slot)?.replace(k).is_some() {
+    let input = Arc::clone(expand.children()[0]);
+    let schema = input.schema();
+    let mut computed = Vec::<Expr>::new();
+    let mut arguments = Vec::with_capacity(aggregates.len());
+    for agg in aggregates.iter() {
+        if agg.is_distinct() || !agg.order_bys().is_empty() {
             return None;
         }
-        let data_type = schema.field(slot).data_type();
-        if !fixed_width(data_type) {
-            return None;
-        }
-        let value = ScalarValue::try_from(data_type).ok()?;
-        nulls.push((Arc::new(Literal::new(value)) as Expr, name.clone()));
-    }
-    // An expression such as COUNT(masked_key) must see the projected null.
-    // Only reuse arguments that read invariant columns and are repeatable.
-    for agg in aggregates {
-        if agg.is_distinct()
-            || !agg.order_bys().is_empty()
-            || !agg
-                .state_fields()
-                .ok()?
-                .iter()
-                .all(|f| fixed_width(f.data_type()))
-        {
-            return None;
-        }
-        for arg in agg.expressions() {
-            if arg
-                .exists(|node| {
-                    // Comet also has stateful expressions (e.g. rand and shuffle)
-                    // that do not advertise volatility to DataFusion.
-                    Ok(node.is_volatile_node()
-                        || node.snapshot_generation() != 0
-                        || node.is::<JvmScalarUdfExpr>()
-                        || node.is::<ShuffleExpr>()
-                        || (node.children().is_empty()
-                            && !node.is::<Column>()
-                            && !node.is::<Literal>())
-                        || node.downcast_ref::<Column>().is_some_and(|col| {
-                            col.index() == id || !matches!(slots.get(col.index()), Some(None))
-                        }))
-                })
-                .ok()?
-            {
-                return None;
-            }
-        }
-    }
-    let mut seen = HashSet::with_capacity(branches.len());
-    let mut masks = Vec::with_capacity(branches.len());
-    for branch in branches {
-        if branch.len() != detail.len() {
-            return None;
-        }
-        let mut mask = vec![false; keys.len()];
-        for (i, expr) in branch.iter().enumerate() {
-            if i == id || expr.eq(&detail[i]) {
+        let mut args = agg.expressions();
+        for arg in &mut args {
+            if arg.is::<Column>() || arg.is::<Literal>() {
                 continue;
             }
-            let k = slots[i]?;
-            let value = expr.downcast_ref::<Literal>()?.value();
-            if !value.is_null() || &value.data_type() != schema.field(i).data_type() {
-                return None;
-            }
-            mask[k] = true;
+            let expr = before_expand(arg, expand, &schema)?;
+            let slot = branches[0].len() + computed.len();
+            computed.push(expr);
+            *arg = Arc::new(Column::new(&format!("col_{slot}"), slot));
         }
-        let bits = mask.iter().fold(0i64, |n, &b| (n << 1) | i64::from(b));
-        if mask.iter().all(|&b| b)
-            || !seen.insert(bits)
-            || branch[id].downcast_ref::<Literal>()?.value() != &ScalarValue::Int64(Some(bits))
-        {
-            return None;
-        }
-        masks.push(mask);
+        arguments.push(args);
     }
-    Some(PhysicalGroupBy::new(keys.to_vec(), nulls, masks, true))
-}
+    if computed.is_empty() {
+        return None;
+    }
 
-/// Spark expects the original column name and nullable Int64 type. DataFusion
-/// emits a non-null unsigned ID. The 63-key limit proves this cast always fits.
-pub(super) fn restore(
-    input: Arc<dyn ExecutionPlan>,
-    index: usize,
-    name: String,
-) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
-    let columns: Vec<_> = input
-        .schema()
+    let width = schema.fields().len();
+    let passthrough = schema
         .fields()
         .iter()
         .enumerate()
-        .map(|(i, field)| {
-            let col = Arc::new(Column::new(field.name(), i)) as Expr;
-            if i == index {
-                (
-                    Arc::new(TryCastExpr::new(col, DataType::Int64)) as Expr,
-                    name.clone(),
-                )
-            } else {
-                (col, field.name().clone())
-            }
+        .map(|(i, f)| (column(&schema, i), f.name().clone()));
+    let extra = computed
+        .into_iter()
+        .enumerate()
+        .map(|(i, e)| (e, format!("grouping_arg_{i}")));
+    let projection = ProjectionExec::try_new(passthrough.chain(extra), input).ok()?;
+    let projected = projection.schema();
+    let mut projections = branches.to_vec();
+    for branch in &mut projections {
+        branch.extend((width..projected.fields().len()).map(|i| column(&projected, i)));
+    }
+    let output = ExpandExec::build_schema(&projections, &projected).ok()?;
+    let rewritten = aggregates
+        .iter()
+        .zip(arguments)
+        .map(|(agg, args)| {
+            AggregateExprBuilder::new(Arc::new(agg.fun().clone()), args)
+                .schema(Arc::clone(&output))
+                .alias(agg.name())
+                .with_ignore_nulls(agg.ignore_nulls())
+                .build()
+                .map(Arc::new)
         })
-        .collect();
-    Ok(Arc::new(ProjectionExec::try_new(columns, input)?))
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    *aggregates = rewritten;
+    Some(ExpandExec::new(projections, Arc::new(projection), output))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::datatypes::{Field, Schema};
-    use datafusion::functions_aggregate::{count::count_udaf, min_max::min_udaf};
-    use datafusion::logical_expr::AggregateUDF;
-    use datafusion::physical_expr::aggregate::AggregateExprBuilder;
-    use datafusion::physical_plan::empty::EmptyExec;
+    use arrow::array::{ArrayRef, Int32Array, RecordBatch};
+    use datafusion::{
+        common::ScalarValue, datasource::memory::MemorySourceConfig, execution::TaskContext,
+        functions_aggregate::count::count_udaf, logical_expr::Operator,
+        physical_expr::expressions::BinaryExpr, physical_plan::collect,
+    };
 
-    fn col(index: usize) -> Expr {
-        Arc::new(Column::new(&format!("col_{index}"), index))
-    }
-
-    fn id(value: i64) -> Expr {
-        Arc::new(Literal::new(ScalarValue::Int64(Some(value))))
-    }
-
-    fn null() -> Expr {
-        Arc::new(Literal::new(ScalarValue::Int32(None)))
-    }
-
-    fn eligible(projections: Vec<Vec<Expr>>, num_keys: usize, argument: usize) -> bool {
-        eligible_for(
-            projections,
-            vec![DataType::Int32; num_keys + 1],
-            count_udaf(),
-            argument,
-        )
-    }
-
-    fn eligible_for(
-        projections: Vec<Vec<Expr>>,
-        types: Vec<DataType>,
-        function: Arc<AggregateUDF>,
-        argument: usize,
-    ) -> bool {
-        let num_keys = types.len() - 1;
-        let schema = Arc::new(Schema::new(
-            types
-                .into_iter()
-                .enumerate()
-                .map(|(i, t)| Field::new(format!("col_{i}"), t, true))
-                .collect::<Vec<_>>(),
-        ));
-        let output = ExpandExec::build_schema(&projections, &schema).unwrap();
-        let input = ExpandExec::new(
-            projections,
-            Arc::new(EmptyExec::new(schema)),
-            Arc::clone(&output),
-        );
-        let mut keys: Vec<_> = (0..num_keys).map(|i| (col(i), format!("k{i}"))).collect();
-        keys.push((col(num_keys + 1), "id".into()));
-        let aggregate = AggregateExprBuilder::new(function, vec![col(argument)])
-            .schema(output)
-            .alias("aggregate")
-            .build()
-            .unwrap();
-        match_masks(&input, &keys, &[Arc::new(aggregate)]).is_some()
-    }
-
-    #[test]
-    fn require_fixed_width_keys_and_states() {
-        use DataType::{Binary, Boolean, Int32, Utf8};
-
-        let eligible = |key, argument, function| {
-            eligible_for(
-                vec![
-                    vec![col(0), col(1), col(2), id(0)],
-                    vec![col(0), null(), col(2), id(1)],
-                ],
-                vec![key, Int32, argument],
-                function,
-                2,
+    #[tokio::test]
+    async fn shares_only_unchanged_arguments_and_keeps_separate_batches() {
+        let batch = RecordBatch::try_from_iter([
+            ("key", Arc::new(Int32Array::from(vec![4])) as ArrayRef),
+            ("value", Arc::new(Int32Array::from(vec![7]))),
+        ])
+        .unwrap();
+        let schema = batch.schema();
+        let input =
+            MemorySourceConfig::try_new_exec(&[vec![batch]], Arc::clone(&schema), None).unwrap();
+        // Expand reorders the input. Only the second output is masked.
+        let branches = vec![
+            vec![column(&schema, 1), column(&schema, 0)],
+            vec![
+                column(&schema, 1),
+                Arc::new(Literal::new(ScalarValue::Int32(None))),
+            ],
+        ];
+        let output = ExpandExec::build_schema(&branches, &schema).unwrap();
+        let expand = ExpandExec::new(branches, input, Arc::clone(&output));
+        let count = |index| {
+            let arg = Arc::new(BinaryExpr::new(
+                column(&output, index),
+                Operator::Plus,
+                Arc::new(Literal::new(ScalarValue::Int32(Some(1)))),
+            ));
+            Arc::new(
+                AggregateExprBuilder::new(count_udaf(), vec![arg])
+                    .schema(Arc::clone(&output))
+                    .alias("count")
+                    .build()
+                    .unwrap(),
             )
         };
-        assert!(eligible(Boolean, Utf8, count_udaf()));
-        assert!(eligible(Int32, Int32, min_udaf()));
-        for variable in [Utf8, Binary] {
-            assert!(!eligible(variable.clone(), Int32, count_udaf()));
-            assert!(!eligible(Int32, variable, min_udaf()));
-        }
-    }
+        let mut mixed = vec![count(0), count(1)];
+        assert!(project_arguments(&expand, &mut mixed).is_none());
+        assert!(mixed[0].expressions()[0].is::<BinaryExpr>());
 
-    #[test]
-    fn bound_groups_created_before_a_memory_check() {
-        let mut projections: Vec<_> = (0..=8)
-            .map(|bits| {
-                let mut row: Vec<_> = (0..4)
-                    .map(|i| {
-                        if bits & (1 << (3 - i)) == 0 {
-                            col(i)
-                        } else {
-                            null()
-                        }
-                    })
-                    .collect();
-                row.extend([col(4), id(bits)]);
-                row
-            })
-            .collect();
-        assert!(!eligible(projections.clone(), 4, 4));
-        projections.pop();
-        assert!(eligible(projections, 4, 4));
-    }
-
-    #[test]
-    fn require_exact_masks_and_unchanged_arguments() {
-        let eligible = |copies: Vec<Vec<Expr>>, argument| {
-            let mut projections = vec![vec![col(0), col(1), col(2), id(0)]];
-            projections.extend(copies);
-            eligible(projections, 2, argument)
-        };
-        let subtotal = vec![col(0), null(), col(2), id(1)];
-        assert!(eligible(vec![subtotal.clone()], 2));
-        // A grand total can synthesize a row on empty input. Duplicate masks
-        // get extra ID bits in DataFusion. Neither preserves Spark's output.
-        assert!(!eligible(vec![vec![null(), null(), col(2), id(3)]], 2));
-        assert!(!eligible(vec![subtotal.clone(), subtotal.clone()], 2));
-        assert!(!eligible(vec![vec![col(0), null(), col(2), id(2)]], 2));
-        assert!(!eligible(vec![vec![col(0), null(), col(1), id(1)]], 2));
-        assert!(!eligible(vec![subtotal.clone()], 1));
-        assert!(!eligible(vec![subtotal], 3));
+        let mut aggregates = vec![count(0)];
+        let shared = project_arguments(&expand, &mut aggregates).unwrap();
+        let args = aggregates[0].expressions();
+        assert_eq!(args[0].downcast_ref::<Column>().unwrap().index(), 2);
+        let batches = collect(Arc::new(shared), Arc::new(TaskContext::default()))
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].column(1).null_count(), 0);
+        assert_eq!(batches[1].column(1).null_count(), 1);
+        assert_eq!(batches[0].column(2).data_type(), &DataType::Int32);
+        assert_eq!(
+            batches[0]
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .value(0),
+            8
+        );
+        assert!(Arc::ptr_eq(batches[0].column(2), batches[1].column(2)));
     }
 }

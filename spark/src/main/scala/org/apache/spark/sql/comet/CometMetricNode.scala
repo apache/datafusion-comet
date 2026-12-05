@@ -282,7 +282,7 @@ case class CometMetricNode(metrics: Map[String, SQLMetric], children: Seq[CometM
 object CometMetricNode {
 
   private val aggregateMetricNames =
-    Set("spill_count", "spilled_bytes", "spilled_rows", "peak_mem_used", "reduction_factor_total")
+    Set("spill_count", "spilled_bytes", "spilled_rows", "peak_mem_used")
 
   // High-water marks that native code reports, which [[CometMetricNode.set]] keeps the maximum
   // of rather than adding up. A gauge missing here would be summed across the native plans that

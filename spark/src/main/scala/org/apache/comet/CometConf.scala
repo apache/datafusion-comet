@@ -784,10 +784,9 @@ object CometConf extends ShimCometConf {
     conf(s"$COMET_EXEC_CONFIG_PREFIX.aggregate.groupingSets.enabled")
       .category(CATEGORY_EXEC)
       .doc(
-        "Share aggregate inputs across eligible grouping sets with fixed-width keys and " +
-          "aggregate states. This avoids repeated expression evaluation but can increase peak " +
-          "memory when many keys are distinct. Disable to process each grouping set separately " +
-          s"in the same Comet partial aggregate. $TUNING_GUIDE.")
+        "Compute repeatable numeric or Boolean arguments once before Expand when all " +
+          "grouping sets use the same inputs. Each set still updates its own partial " +
+          s"aggregate states. $TUNING_GUIDE.")
       .booleanConf
       .createWithDefault(true)
 

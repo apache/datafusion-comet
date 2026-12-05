@@ -152,7 +152,7 @@ impl OperatorBuilder for HashAggBuilder {
                 .map(|r| (r, format!("col_{idx}")))
             })
             .collect();
-        let mut group_by = PhysicalGroupBy::new_single(group_exprs?);
+        let group_by = PhysicalGroupBy::new_single(group_exprs?);
         let schema = child.schema();
 
         let proto_mode = ProtoAggregateMode::try_from(agg.mode).map_err(|_| {
@@ -184,7 +184,7 @@ impl OperatorBuilder for HashAggBuilder {
             })
             .collect();
 
-        let aggr_expr: Vec<Arc<AggregateFunctionExpr>> = if has_partial_merge {
+        let mut aggr_expr: Vec<Arc<AggregateFunctionExpr>> = if has_partial_merge {
             // Wrap PartialMerge expressions with MergeAsPartial.
             // State fields in the child's output start at initial_input_buffer_offset.
             let mut state_offset = agg.initial_input_buffer_offset as usize;
@@ -282,22 +282,21 @@ impl OperatorBuilder for HashAggBuilder {
             mode
         };
 
-        let restore_id = if agg.grouping_sets_enabled
-            && mode == DFAggregateMode::Partial
-            && !has_partial_merge
-        {
-            grouping_sets::rewrite(planner, agg, &mut child, &mut group_by, &aggr_expr)
-        } else {
-            None
-        };
-
+        let mut additional_native_plans = vec![];
+        if agg.grouping_sets_enabled && mode == DFAggregateMode::Partial && !has_partial_merge {
+            additional_native_plans.extend(grouping_sets::share_arguments(
+                &mut child,
+                &agg.agg_exprs,
+                &mut aggr_expr,
+            ));
+        }
         let aggregate = datafusion::physical_plan::aggregates::AggregateExec::try_new(
             mode,
             group_by,
             aggr_expr,
             filter_exprs?,
             Arc::clone(&child.native_plan),
-            Arc::clone(&schema),
+            child.schema(),
         )?;
         let aggregate: Arc<dyn ExecutionPlan> = if agg.dynamic_filter_enabled {
             match MinMaxReaderFilterExec::try_new(
@@ -312,11 +311,6 @@ impl OperatorBuilder for HashAggBuilder {
         };
 
         let mut output = aggregate;
-        let mut additional_native_plans = vec![];
-        if let Some((index, name)) = restore_id {
-            additional_native_plans.push(Arc::clone(&output));
-            output = grouping_sets::restore(output, index, name)?;
-        }
         if proto_mode == ProtoAggregateMode::PartialMerge {
             additional_native_plans.push(Arc::clone(&output));
             output = crate::execution::merge_as_partial::unpack_state_structs(

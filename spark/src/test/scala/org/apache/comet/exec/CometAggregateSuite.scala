@@ -66,55 +66,53 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
       .selectExpr(
         "id % 4 AS region",
         "IF(id % 7 = 0, NULL, id % 9) AS category",
-        "IF(id % 3 = 0, NULL, CAST(id % 17 AS STRING)) AS label",
         "CAST(id % 19 AS DECIMAL(8, 2)) AS price",
         "CAST(id % 5 AS INT) AS quantity")
     withParquetTable(input, "events") {
-      withSQLConf(
-        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
-        SQLConf.SHUFFLE_PARTITIONS.key -> "4",
-        CometConf.COMET_SHUFFLE_ENABLED.key -> "true",
-        CometConf.COMET_SHUFFLE_MODE.key -> "native") {
-        def checkInputs(query: String, expected: Long): Unit = {
-          val (_, plan) = checkSparkAnswerAndOperator(query)
-          val inputs = collect(plan) {
-            case a: CometBaseAggregateExec if a.modes.contains(Partial) =>
-              a.metrics("reduction_factor_total").value
-          }
-          assert(inputs == Seq(expected), plan.toString)
+      val query =
+        """SELECT region, category, grouping_id(), sum(price * quantity), count(*)
+          |FROM events
+          |GROUP BY GROUPING SETS ((region, category), (region), (category), ())""".stripMargin
+      for (enabled <- Seq(true, false)) {
+        withSQLConf(
+          CometConf.COMET_EXEC_AGGREGATE_GROUPING_SETS_ENABLED.key -> enabled.toString) {
+          checkSparkAnswerAndOperator(query)
         }
+      }
+    }
+  }
 
-        val groups = "((region, category), (region), (category))"
-        val select =
-          "SELECT region, category, grouping_id(), sum(price * quantity), count(*) " +
-            "FROM events GROUP BY GROUPING SETS "
-        checkInputs(select + groups, 4096L)
-        withSQLConf(CometConf.COMET_EXEC_AGGREGATE_GROUPING_SETS_ENABLED.key -> "false") {
-          checkInputs(select + groups, 12288L)
-        }
-
-        // Variable-width keys and states can grow too large before the next memory check.
-        // COUNT only retains a fixed-width counter even when its argument is a string.
-        checkInputs(
-          "SELECT label, region, count(*) FROM events GROUP BY GROUPING SETS " +
-            "((label, region), (label), (region))",
-          12288L)
-        checkInputs(
-          "SELECT region, category, min(label) FROM events GROUP BY GROUPING SETS " + groups,
-          12288L)
-        checkInputs(
-          "SELECT region, category, count(label) FROM events GROUP BY GROUPING SETS " + groups,
-          4096L)
-
-        // A grand total can generate a row on empty input in DataFusion. Keep Spark's Expand.
-        checkInputs(select + "((region, category), ())", 8192L)
-
-        // Native shuffle can skip partial COUNT for many distinct groups. Grouping masks
-        // would disable this choice, so keep both the probe and the original copies.
-        withSQLConf(CometConf.COMET_EXEC_AGGREGATE_SKIP_PARTIAL_ENABLED.key -> "true") {
-          checkInputs(
-            "SELECT region, category, count(*) FROM events GROUP BY GROUPING SETS " + groups,
-            12288L)
+  test("grouping sets share partial aggregate inputs without splitting checked sums") {
+    // With a 384 KiB task limit the detail groups fill the table. Expand can emit them
+    // before processing the subtotal. Emitting both together loses the subtotal's -1
+    // from the next partial, where MaxValue + 1 would then overflow.
+    withSQLConf(
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      SQLConf.SHUFFLE_PARTITIONS.key -> "16",
+      CometConf.COMET_EXEC_RANGE_ENABLED.key -> "true",
+      CometConf.COMET_BATCH_SIZE.key -> "8192",
+      CometConf.COMET_SHUFFLE_ENABLED.key -> "true",
+      CometConf.COMET_SHUFFLE_MODE.key -> "jvm",
+      CometConf.COMET_OFFHEAP_MEMORY_POOL_FRACTION.key -> (0.375 / 2048).toString) {
+      for ((dataType, maximum, function, ansi) <- Seq(
+          ("DECIMAL(38,0)", "9" * 38, "sum", false),
+          ("BIGINT", Long.MaxValue.toString, "try_sum", false),
+          ("BIGINT", Long.MaxValue.toString, "sum", true))) {
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi.toString) {
+          // The adjustment is zero for every row. Keep a computed argument so this
+          // also exercises sharing, even though a plain SUM(v) needs no projection.
+          val query =
+            s"""SELECT r, c, grouping_id(), $function(v + adjustment)
+               |FROM (
+               |  SELECT r, IF(i < 8192, i % 4096, i) AS c, i DIV 8194 AS adjustment,
+               |         CASE i WHEN 8191 THEN CAST(-1 AS $dataType)
+               |                WHEN 8192 THEN CAST('$maximum' AS $dataType)
+               |                WHEN 8193 THEN CAST(1 AS $dataType)
+               |                ELSE CAST(0 AS $dataType) END AS v
+               |  FROM (SELECT id DIV 8194 AS r, id % 8194 AS i FROM range(0, 16388, 1, 2))
+               |)
+               |GROUP BY GROUPING SETS ((r, c), (r))""".stripMargin
+          checkSparkAnswerAndOperator(sql(query), Seq(classOf[CometHashAggregateExec]))
         }
       }
     }

@@ -2406,7 +2406,8 @@ trait CometBaseAggregate[T <: BaseAggregateExec] extends CometOperatorSerde[T] {
         val hashAggBuilder = OperatorOuterClass.HashAggregate.newBuilder()
         hashAggBuilder.setGroupingSetsEnabled(
           modeSet == Set(Partial) && childOp.head.hasExpand &&
-            CometConf.COMET_EXEC_AGGREGATE_GROUPING_SETS_ENABLED.get(aggregate.conf))
+            CometConf.COMET_EXEC_AGGREGATE_GROUPING_SETS_ENABLED.get(aggregate.conf) &&
+            aggregateExpressions.forall(_.deterministic))
         hashAggBuilder.setDynamicFilterEnabled(
           groupingExpressions.isEmpty && modeSet == Set(Partial) &&
             CometConf.COMET_EXEC_AGGREGATE_DYNAMIC_FILTER_ENABLED.get(aggregate.conf))
@@ -2812,14 +2813,7 @@ abstract class CometBaseAggregateExec
   override lazy val metrics: Map[String, SQLMetric] = {
     val baseline = CometMetricNode.baselineMetrics(sparkContext)
     val aggregateMetrics = if (groupingExpressions.nonEmpty) {
-      val grouped = baseline ++ CometMetricNode.aggregateMetrics(sparkContext)
-      if (modes.contains(Partial)) {
-        grouped + ("reduction_factor_total" -> SQLMetrics.createMetric(
-          sparkContext,
-          "rows processed by partial aggregation"))
-      } else {
-        grouped
-      }
+      baseline ++ CometMetricNode.aggregateMetrics(sparkContext)
     } else {
       baseline
     }

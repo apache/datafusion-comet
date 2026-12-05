@@ -195,17 +195,15 @@ FROM sales
 GROUP BY GROUPING SETS ((region, category), (region), (category));
 ```
 
-Comet can share inputs for two to eight distinct grouping sets. The first set must contain
-all grouping keys, and no set can be the grand total. The partial aggregate must have
-fixed-width keys and states and use unfiltered `COUNT`, `SUM`, `MIN`, `MAX` or `AVG` with
-repeatable arguments that stay the same across sets. For example, `COUNT` of a string can
-share inputs because it retains only a count. Comet keeps the original plan for `MIN` of a
-string because it retains a variable-width value. Comet also keeps the original plan when
-the partial aggregate can [skip aggregation adaptively](#adaptive-partial-aggregation).
+Comet can share a deterministic calculation that uses numeric or Boolean expressions
+when every grouping set passes through the same input columns. For example, it can share
+a multiplication of two measures. It keeps the original plan if the calculation uses
+a key that one set replaces with null. Plain columns and literals need no projection.
+The partial aggregate must use unfiltered `COUNT`, `SUM`, `MIN`, `MAX` or `AVG`.
 
-DataFusion checks the hash table's memory reservation after updating all sets for a batch.
-This can increase peak memory when many keys are distinct. To make Comet process each set's
-copy of the batch separately, set `spark.comet.exec.aggregate.groupingSets.enabled=false`.
+Each grouping set still produces its own batch. The partial aggregate checks memory
+between sets, preserving when it can emit partial sums under pressure.
+Set `spark.comet.exec.aggregate.groupingSets.enabled=false` to disable sharing.
 
 ## Adaptive Partial Aggregation
 
