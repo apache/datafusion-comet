@@ -338,6 +338,82 @@ class IcebergReflectionSuite extends AnyFunSuite {
     assert(IcebergReflection.getLocationProvider(new NoLocationProviderTable).isEmpty)
   }
 
+  class ProviderTable(provider: org.apache.iceberg.io.LocationProvider) {
+    def locationProvider(): org.apache.iceberg.io.LocationProvider = provider
+  }
+
+  test("write location resolver and Java provider match the shared object storage fixtures") {
+    import scala.jdk.CollectionConverters._
+    val source =
+      scala.io.Source.fromResource("iceberg-object-storage-layout.tsv")(scala.io.Codec.UTF8)
+    try {
+      val schema = new Schema(Types.NestedField.optional(1, "p /+%日本", Types.StringType.get()))
+      val spec = PartitionSpec.builderFor(schema).identity("p /+%日本").build()
+      val cases = source.getLines().filterNot(_.startsWith("#")).filter(_.nonEmpty).toVector
+      assert(cases.size == 108)
+      cases.foreach { line =>
+        val Array(root, context, include, value, filename, expected) = line.split("\t", -1)
+        val provider = org.apache.iceberg.LocationProviders.locationsFor(
+          "s3://tables/db/table",
+          Map(
+            "write.object-storage.enabled" -> "true",
+            "write.object-storage.partitioned-paths" -> include,
+            "write.data.path" -> (root + "///")).asJava)
+        val resolved = IcebergReflection.resolveWriteLocationLayout(new ProviderTable(provider))
+        assert(
+          resolved == Right(
+            IcebergReflection.WriteLocationLayout(
+              root,
+              Some(IcebergReflection
+                .ObjectStorageLayout(include.toBoolean, Option(context).filterNot(_ == "~"))))),
+          line)
+        val data = new org.apache.iceberg.PartitionData(spec.partitionType())
+        data.set(0, if (value == "NULL") null else value)
+        val actual =
+          if (value == "~") provider.newDataLocation(filename)
+          else provider.newDataLocation(spec, data, filename)
+        assert(actual == expected, line)
+      }
+    } finally source.close()
+  }
+
+  test("write location resolver fails closed for custom, missing and unreadable providers") {
+    assert(IcebergReflection.resolveWriteLocationLayout(new CustomLocationProviderTable).isLeft)
+    assert(IcebergReflection.resolveWriteLocationLayout(new NoLocationProviderTable).isLeft)
+    val provider = org.apache.iceberg.LocationProviders
+      .locationsFor("file:/tmp/table", Collections.emptyMap[String, String]())
+    val field = provider.getClass.getDeclaredField("dataLocation")
+    field.setAccessible(true)
+    field.set(provider, null)
+    val reason = IcebergReflection.resolveWriteLocationLayout(new ProviderTable(provider))
+    assert(reason.left.toOption.exists(_.contains("invalid dataLocation")))
+  }
+
+  test("write location resolver preserves the provider's versioned property precedence") {
+    import scala.jdk.CollectionConverters._
+    val base = Map("write.object-storage.enabled" -> "true")
+    val properties = base ++ Map(
+      "write.data.path" -> "s3://preferred/data///",
+      "write.object-storage.path" -> "s3://legacy/object",
+      "write.folder-storage.path" -> "s3://legacy/folder")
+    def resolve(props: Map[String, String]): IcebergReflection.WriteLocationLayout = {
+      val provider =
+        org.apache.iceberg.LocationProviders.locationsFor("s3://tables/db/table", props.asJava)
+      IcebergReflection.resolveWriteLocationLayout(new ProviderTable(provider)).toOption.get
+    }
+    assert(resolve(properties).dataLocation == "s3://preferred/data")
+    Seq("write.object-storage.path", "write.folder-storage.path").foreach { key =>
+      val props = base + (key -> "s3://legacy/data///")
+      if (IcebergReflection.icebergVersion().startsWith("1.8.")) {
+        assert(resolve(props).dataLocation == "s3://legacy/data")
+      } else {
+        intercept[IllegalArgumentException](resolve(props))
+      }
+    }
+    assert(resolve(Map.empty).dataLocation == "s3://tables/db/table/data")
+    assert(resolve(Map.empty).objectStorage.isEmpty)
+  }
+
   test("executor-side reflection surface resolves against the linked Iceberg") {
     // The eligibility gate declines a native write when any class, method, or constructor used
     // by the executor-side commit-message assembly fails to resolve (it would otherwise be a

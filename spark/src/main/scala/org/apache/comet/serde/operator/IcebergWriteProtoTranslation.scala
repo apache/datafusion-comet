@@ -178,7 +178,9 @@ object IcebergWriteProtoTranslation {
       targetFileSizeBytes: Long,
       writerMode: IcebergWriterMode,
       parquetSettings: IcebergParquetWriteSettings,
-      catalogName: Option[String]): IcebergWriteCommon = {
+      catalogName: Option[String],
+      objectStorageLayout: Option[IcebergReflection.ObjectStorageLayout] = None)
+      : IcebergWriteCommon = {
     val builder = IcebergWriteCommon
       .newBuilder()
       .setMetadataLocation(metadataLocation)
@@ -192,6 +194,13 @@ object IcebergWriteProtoTranslation {
       .setParquetSettings(parquetSettings)
     if (catalogProperties.nonEmpty) builder.putAllCatalogProperties(catalogProperties.asJava)
     catalogName.foreach(builder.setCatalogName)
+    objectStorageLayout.foreach { layout =>
+      val storage = IcebergObjectStorageLayout
+        .newBuilder()
+        .setIncludePartitionPaths(layout.includePartitionPaths)
+      layout.context.foreach(storage.setContext)
+      builder.setObjectStorageLayout(storage)
+    }
     builder.build()
   }
   // scalastyle:on argcount
