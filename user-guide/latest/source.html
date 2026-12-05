@@ -936,19 +936,19 @@ To use this version of Comet, see the following section on building from the Git
 </section>
 <section id="building-with-the-jemalloc-allocator">
 <h2>Building with the jemalloc allocator<a class="headerlink" href="#building-with-the-jemalloc-allocator" title="Link to this heading">#</a></h2>
-<p>The native library allocates its memory with the system allocator, which is glibc malloc on Linux.
-In a long-running executor, glibc can keep several GiB of freed native memory resident (see
-<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/7108">#7108</a>). The published jars use the system
-allocator, and each release also publishes a jar with the <code class="docutils literal notranslate"><span class="pre">jemalloc</span></code> classifier that uses
-<a class="reference external" href="https://jemalloc.net/">jemalloc</a>. To build Comet with jemalloc yourself, add the <code class="docutils literal notranslate"><span class="pre">jemalloc</span></code> profile:</p>
-<div class="highlight-console notranslate"><div class="highlight"><pre><span></span><span class="go">make release PROFILES="-Pspark-4.1 -Pjemalloc"</span>
+<p>Comet builds its native library with the <a class="reference external" href="https://jemalloc.net/">jemalloc</a> allocator by default,
+instead of the system allocator, which is glibc malloc on Linux. In a long-running executor, glibc
+can keep several GiB of freed native memory resident until the container exceeds its memory limit
+(see <a class="reference external" href="https://github.com/apache/datafusion-comet/issues/7108">#7108</a>). jemalloc returns freed memory
+to the operating system, so the executor’s resident memory stays closer to what Comet uses. In one
+measurement, TPC-H query 18 at scale factor 1000 ran without executors being killed in pods half the
+size (see <a class="reference external" href="https://github.com/apache/datafusion-comet/issues/7344#issuecomment-6830733603">#7344</a>).</p>
+<p>To build Comet with the system allocator instead, turn off the default Cargo features and keep the
+others when you build the native library:</p>
+<div class="highlight-console notranslate"><div class="highlight"><pre><span></span><span class="go">cd native &amp;&amp; cargo build --release --no-default-features --features hdfs-opendal,delta &amp;&amp; cd ..</span>
+<span class="go">./mvnw install -Prelease -DskipTests -Pspark-4.1</span>
 </pre></div>
 </div>
-<p><code class="docutils literal notranslate"><span class="pre">make</span> <span class="pre">release-nogit</span></code> accepts it too. The profile itself has no settings, because Maven does not
-build the native library. <code class="docutils literal notranslate"><span class="pre">make</span></code> is what adds the <code class="docutils literal notranslate"><span class="pre">jemalloc</span></code> Cargo feature when <code class="docutils literal notranslate"><span class="pre">PROFILES</span></code> names
-the profile. The feature cannot be combined with <code class="docutils literal notranslate"><span class="pre">mimalloc</span></code>. If you build the native library
-yourself with <code class="docutils literal notranslate"><span class="pre">cargo</span> <span class="pre">build</span></code>, pass <code class="docutils literal notranslate"><span class="pre">--features</span> <span class="pre">jemalloc</span></code> there. Running <code class="docutils literal notranslate"><span class="pre">./mvnw</span> <span class="pre">install</span> <span class="pre">-Pjemalloc</span></code>
-after a plain <code class="docutils literal notranslate"><span class="pre">cargo</span> <span class="pre">build</span></code> packages a library that uses the system allocator, with no warning.</p>
 <p>jemalloc replaces the allocator of the Rust code in the native library. C code linked into it, such
 as zstd, the JVM and any other native library in the executor still allocate through glibc. To use
 jemalloc for the whole executor process instead, preload a jemalloc library installed on the
@@ -958,13 +958,13 @@ executors, for example with <code class="docutils literal notranslate"><span cla
 with <code class="docutils literal notranslate"><span class="pre">spark.executorEnv._RJEM_MALLOC_CONF</span></code>, for example
 <code class="docutils literal notranslate"><span class="pre">--conf</span> <span class="pre">spark.executorEnv._RJEM_MALLOC_CONF=background_thread:true</span></code>.</p>
 <p>jemalloc fails every allocation on a kernel whose memory pages are larger than those of the machine
-it was built on. The jemalloc jars that Comet publishes are built for 4 KiB pages, which is what
+it was built on. The jars that Comet publishes are built for 4 KiB pages, which is what
 x86_64 always uses and what the default arm64 kernels of Ubuntu, Debian, Fedora, RHEL 9 and 10 and
 Oracle Linux use. Some arm64 kernels use 64 KiB pages: RHEL 8 and its rebuilds, RHEL 9 and 10 when
 the optional <code class="docutils literal notranslate"><span class="pre">kernel-64k</span></code> is installed, and NVIDIA Grace systems running the 64 KiB kernel that NVIDIA
 recommends, for example Ubuntu’s <code class="docutils literal notranslate"><span class="pre">linux-nvidia-64k</span></code>.</p>
-<p><code class="docutils literal notranslate"><span class="pre">getconf</span> <span class="pre">PAGESIZE</span></code> prints the page size of a machine. On executors with 64 KiB pages, use the jar with
-the system allocator, or build Comet from source with <code class="docutils literal notranslate"><span class="pre">JEMALLOC_SYS_WITH_LG_PAGE=16</span></code> set in the
+<p><code class="docutils literal notranslate"><span class="pre">getconf</span> <span class="pre">PAGESIZE</span></code> prints the page size of a machine. On executors with 64 KiB pages, build Comet
+from source with the system allocator, or with <code class="docutils literal notranslate"><span class="pre">JEMALLOC_SYS_WITH_LG_PAGE=16</span></code> set in the
 environment, which builds jemalloc for 64 KiB pages. That library works on kernels with 4 KiB and
 64 KiB pages, but can raise memory use on the smaller ones.</p>
 </section>

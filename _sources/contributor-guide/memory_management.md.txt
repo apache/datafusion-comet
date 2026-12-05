@@ -631,9 +631,9 @@ diverge for several structural reasons:
   pulled in by the default `hdfs-opendal` feature), and the TLS stack used for cloud object stores
   (`aws-lc-sys`). With the `python-udf` feature, the embedded Python interpreter and PyArrow also
   allocate outside `GlobalAlloc`; their memory is absent from the executor's native `allocated`
-  figure, and Python working allocations are not reserved in Comet's pool. Building with the
-  `jemalloc` or `mimalloc` feature adds the allocator itself (`tikv-jemalloc-sys`,
-  `libmimalloc-sys`). It is worth knowing which dependencies are _not_ C, because several names
+  figure, and Python working allocations are not reserved in Comet's pool. The allocator is C code
+  too: `tikv-jemalloc-sys` for the default `jemalloc` feature, or `libmimalloc-sys` for the
+  `mimalloc` feature. It is worth knowing which dependencies are _not_ C, because several names
   suggest otherwise: the other Parquet codecs are pure Rust in this build, `snap` for Snappy,
   `lz4_flex` for LZ4 and `zlib-rs` for gzip, as is `libbz2-rs-sys` despite its name, so those
   allocations do pass through `GlobalAlloc` and are counted.
