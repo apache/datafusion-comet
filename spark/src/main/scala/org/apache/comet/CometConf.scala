@@ -755,6 +755,18 @@ object CometConf extends ShimCometConf {
       .booleanConf
       .createWithDefault(false)
 
+  val COMET_BROADCAST_PARALLEL_COALESCE_ENABLED: ConfigEntry[Boolean] =
+    conf(s"$COMET_EXEC_CONFIG_PREFIX.broadcastExchange.parallelCoalesce.enabled")
+      .category(CATEGORY_EXEC)
+      .doc(
+        "Allow four driver threads to combine Arrow IPC streams for large, fixed-width " +
+          "broadcast hash joins. This can shorten the build when many small batches reach " +
+          "the driver, but can increase executor memory and join time when the build arrives " +
+          "in several batches. At most one exchange per driver uses the threads at a time. " +
+          s"$TUNING_GUIDE.")
+      .booleanConf
+      .createWithDefault(false)
+
   val COMET_FORCE_SHJ: ConfigEntry[Boolean] =
     conf(s"$COMET_EXEC_CONFIG_PREFIX.forceShuffledHashJoin")
       .withAlternative(s"$COMET_EXEC_CONFIG_PREFIX.replaceSortMergeJoin")

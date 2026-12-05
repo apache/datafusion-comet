@@ -20,7 +20,7 @@
 package org.apache.spark.sql.comet
 
 import java.util.UUID
-import java.util.concurrent.{Future, TimeoutException, TimeUnit}
+import java.util.concurrent.{CancellationException, Future, TimeoutException, TimeUnit}
 
 import scala.concurrent.{ExecutionContext, Promise}
 import scala.concurrent.duration.NANOSECONDS
@@ -37,6 +37,7 @@ import org.apache.spark.sql.comet.util.Utils
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.{ColumnarToRowExec, SparkPlan, SQLExecution}
 import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, BroadcastExchangeLike}
+import org.apache.spark.sql.execution.joins.HashedRelationBroadcastMode
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.types.{BinaryType, BooleanType, IntegerType, LongType, StringType}
@@ -79,6 +80,9 @@ case class CometBroadcastExchangeExec(
     "collectTime" -> SQLMetrics.createTimingMetric(sparkContext, "time to collect"),
     "buildTime" -> SQLMetrics.createTimingMetric(sparkContext, "time to build"),
     "broadcastTime" -> SQLMetrics.createTimingMetric(sparkContext, "time to broadcast"),
+    "numParallelCoalesceGroups" -> SQLMetrics.createMetric(
+      sparkContext,
+      "number of parallel coalescing groups published"),
     "numCoalescedBatches" -> SQLMetrics.createMetric(
       sparkContext,
       "number of coalesced batches for broadcast"),
@@ -149,7 +153,6 @@ case class CometBroadcastExchangeExec(
         val countsAndBytes = getByteArrayRdd(child).collect()
 
         val numRows = countsAndBytes.map(_._1).sum
-        val input = countsAndBytes.iterator.map(countAndBytes => countAndBytes._2)
 
         longMetric("numOutputRows") += numRows
         if (numRows >= maxBroadcastRows) {
@@ -166,14 +169,26 @@ case class CometBroadcastExchangeExec(
         // shuffle block (one per writer task per partition), which is very expensive
         // when there are hundreds of writer tasks and partitions. See the scaladoc
         // on coalesceBroadcastBatches for details.
-        val (batches, coalescedBatches, coalescedRows) = Utils.coalesceBroadcastBatches(input)
+        val maxBytes = maxBroadcastTableBytes(conf)
+        val (batches, coalescedBatches, coalescedRows) =
+          if (CometConf.COMET_BROADCAST_PARALLEL_COALESCE_ENABLED.get(conf) &&
+            mode.isInstanceOf[HashedRelationBroadcastMode]) {
+            val (result, groups) = ParallelBroadcastCoalescer.coalesce(
+              countsAndBytes,
+              schema,
+              maxBytes,
+              () => relationFuture.isCancelled)
+            longMetric("numParallelCoalesceGroups") += groups.toLong
+            result
+          } else {
+            Utils.coalesceBroadcastBatches(countsAndBytes.iterator.map(_._2))
+          }
         longMetric("numCoalescedBatches") += coalescedBatches
         longMetric("numCoalescedRows") += coalescedRows
 
         val dataSize = batches.map(_.size).sum
 
         longMetric("dataSize") += dataSize
-        val maxBytes = maxBroadcastTableBytes(conf)
         if (dataSize >= maxBytes) {
           throw QueryExecutionErrors.cannotBroadcastTableOverMaxTableBytesError(
             maxBytes,
@@ -184,6 +199,10 @@ case class CometBroadcastExchangeExec(
         longMetric("buildTime") += NANOSECONDS.toMillis(beforeBroadcast - beforeBuild)
 
         // SPARK-39983 - Broadcast the relation without caching the unserialized object.
+        // Cancelling Spark's future need not interrupt the thread doing a serial retry.
+        if (relationFuture.isCancelled) {
+          throw new CancellationException("Broadcast exchange cancelled")
+        }
         val broadcasted = sparkContext
           .broadcastInternal(new CometBroadcastValue(batches), true)
           .asInstanceOf[broadcast.Broadcast[Any]]
