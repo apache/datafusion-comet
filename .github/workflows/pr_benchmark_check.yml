@@ -55,10 +55,20 @@ jobs:
           cd native
           cargo clippy --color=never --all-targets --workspace -- -D warnings
 
+      - name: Lint nested compaction benchmark
+        run: |
+          cd native
+          cargo clippy --color=never -p datafusion-comet-spark-expr --bench nested_compaction_query -- -D warnings
+
       - name: Check benchmark compilation
         run: |
           cd native
           cargo check --benches
+
+      - name: Check nested compaction benchmark compilation
+        run: |
+          cd native
+          cargo check --color=never -p datafusion-comet-spark-expr --bench nested_compaction_query
 
       - name: Restore Maven dependencies
         id: maven-cache
