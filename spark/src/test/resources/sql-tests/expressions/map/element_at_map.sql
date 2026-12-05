@@ -25,7 +25,7 @@ INSERT INTO test_element_at_map VALUES
   (NULL, NULL)
 
 -- key found
-query
+query expect_native(element_at)
 SELECT element_at(m, 'a'), element_at(m, 'b') FROM test_element_at_map
 
 -- key not found → NULL

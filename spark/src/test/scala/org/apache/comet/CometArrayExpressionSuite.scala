@@ -29,6 +29,7 @@ import org.apache.spark.sql.CometTestBase
 import org.apache.spark.sql.catalyst.expressions.{ArrayAppend, ArrayDistinct, ArrayExcept, ArrayInsert, ArrayIntersect, ArrayJoin, ArrayMax, ArrayMin, ArrayRepeat, ArraysOverlap, ArrayUnion}
 import org.apache.spark.sql.catalyst.expressions.{ArrayContains, ArrayRemove}
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Cast, CreateArray, ElementAt, Literal, MonotonicallyIncreasingID, Sequence}
+import org.apache.spark.sql.comet.CometProjectExec
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
@@ -1430,6 +1431,30 @@ class CometArrayExpressionSuite extends CometTestBase with AdaptiveSparkPlanHelp
         assert(
           errorMessage.contains("select element_at(arr, 10) from test_element_at_invalid"),
           s"Error message should contain SQL query text but got: $errorMessage")
+      }
+    }
+  }
+
+  test("ANSI element_at preserves invalid-index errors through codegen dispatch") {
+    withSQLConf(
+      SQLConf.ANSI_ENABLED.key -> "true",
+      CometConf.COMET_SCALA_UDF_CODEGEN_ENABLED.key -> "true") {
+      withParquetTable(Seq(Tuple1(1), Tuple1(2), Tuple1(3)), "tbl") {
+        // Keep the bound per-row so Spark's OptimizeRand rule cannot remove rand.
+        Seq("_1 <> 2" -> false, "_1 <> 2 AND rand(7L) < _1" -> true)
+          .foreach { case (condition, dispatch) =>
+            val query = sql(
+              s"SELECT element_at(IF($condition, array(1), CAST(NULL AS ARRAY<INT>)), 5) " +
+                "FROM tbl")
+            val plan = stripAQEPlan(query.queryExecution.executedPlan)
+            assert(plan.exists(_.isInstanceOf[CometProjectExec]))
+            if (dispatch) {
+              assertExpressionImpl(plan, native = Seq.empty, dispatched = Seq("element_at"))
+            } else {
+              assertExpressionImpl(plan, native = Seq("element_at"), dispatched = Seq.empty)
+            }
+            checkSparkError(query, "INVALID_ARRAY_INDEX_IN_ELEMENT_AT")
+          }
       }
     }
   }

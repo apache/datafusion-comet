@@ -415,6 +415,13 @@ The type-name conversion functions (`bigint`, `binary`, `boolean`, `date`, `deci
 | `str_to_map` | ✅ | Hybrid |  |
 | `try_element_at` | ✅ | — | Lowers to `element_at` |
 
+Lookups using `map[key]` or `element_at(map, key)` with floating-point keys, keys with a non-default
+collation, or supported complex keys stay in Comet through the JVM codegen dispatcher. A projection
+that does little besides the lookup can take longer than
+the Spark fallback used by Comet 1.1. Set `spark.comet.exec.scalaUDF.codegen.enabled=false` to restore
+that fallback for these lookups. This setting disables the JVM codegen dispatcher for every
+expression.
+
 ---
 
 ## math_funcs

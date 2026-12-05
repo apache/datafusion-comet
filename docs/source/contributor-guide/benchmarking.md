@@ -43,6 +43,49 @@ These can also be run as a suite on a dedicated machine, see
 [Micro Benchmarking on AWS EC2](benchmarking_micro_ec2.md). Published results are in
 [benchmarks/results/micro](https://github.com/apache/datafusion-comet/tree/main/benchmarks/results/micro).
 
+## Map lookup dispatch
+
+`CometCodegenDispatchBenchmark --map-lookups` compares the JVM codegen dispatcher, a Spark
+projection over a Comet scan, and pure Spark. It checks results and the executing lookup route
+for `m[k]` and `element_at(m, k)` over persisted DOUBLE and STRUCT keys, 4- and 64-entry
+maps, and lookup-only and mixed projections.
+
+Use a supported `JAVA_HOME` for the selected Spark profile. For an answer and route check through
+the Make entry point, run:
+
+```shell
+make benchmark-org.apache.spark.sql.benchmark.CometCodegenDispatchBenchmark PROFILES=-Pspark-4.1 -- --map-lookups --check-only
+```
+
+To reuse one release build across timing runs, launch a separate Java process per invocation.
+This also gives Spark and Hadoop a regular JVM lifecycle:
+
+```shell
+make release PROFILES=-Pspark-4.1
+comet_bench_opts=$(make -s print-benchmark-args BENCH_HEAP=4g PROFILES=-Pspark-4.1 | sed -n 's/^MAVEN_OPTS=//p')
+export COMET_CONF_DIR="$PWD/conf"
+cd spark
+../mvnw exec:exec -Pspark-4.1 -Dexec.classpathScope=test \
+  -Dexec.executable="$JAVA_HOME/bin/java" \
+  -Dexec.args="$comet_bench_opts -classpath %classpath org.apache.spark.sql.benchmark.CometCodegenDispatchBenchmark --map-lookups"
+```
+
+Warmed tables use 1,024 and 65,536 rows, two seconds of untimed warmup and at least two seconds
+of timing per arm, with a repeated dispatcher-off baseline to show drift. The harness reports
+individual samples and creates new tasks for each query. Map generation runs outside the timed
+queries, which include planning, the Parquet scan, projection, and the noop sink.
+
+For first use, replace the final `--map-lookups` with
+`--map-lookups --case=get_map_value-double-4-lookup --first-use=dispatch`. Case IDs combine
+`get_map_value` or `element_at`, `double` or `struct`, `4` or `64`, and `lookup` or `mixed`.
+Run each selected case with `dispatch`, `fallback`, and `spark` in separate JVMs.
+The harness warms common machinery on an unrelated regex and verifies that the regex dispatched.
+It then times the first two lookup executions on 1,024 rows and checks answers and routes.
+Discard measurements from failed runs. Spark's source cache is shared within each JVM.
+Wall time, JVM-wide Spark compilation metrics, and task kernel initializations measure different
+costs. The timing difference between the two executions also includes effects from I/O,
+class loading, JIT compilation, and scheduling.
+
 ## MIN/MAX Reader Filtering
 
 `CometMinMaxBenchmark` compares one `MIN(k)` or `MAX(k)` over an `INT` Parquet column with

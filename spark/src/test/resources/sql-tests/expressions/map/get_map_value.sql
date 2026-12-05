@@ -21,7 +21,7 @@ CREATE TABLE test_map(m map<string, int>) USING parquet
 statement
 INSERT INTO test_map VALUES (map('a', 1, 'b', 2, 'c', 3)), (map('x', 10)), (NULL)
 
-query spark_answer_only
+query expect_native(getmapvalue)
 SELECT m['a'], m['b'], m['c'] FROM test_map
 
 query spark_answer_only

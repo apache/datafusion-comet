@@ -34,3 +34,13 @@ INSERT INTO test_element_at_nested_ansi VALUES (1), (2), (3)
 query
 SELECT id, element_at(element_at(map(1, map(0, 7)), id), id % (id - 2)) AS v
 FROM test_element_at_nested_ansi
+
+-- The nullable nondeterministic map must be evaluated once inside the dispatcher.
+query expect_dispatch(element_at)
+SELECT id, element_at(IF(monotonically_increasing_id() % 2 = 0, CAST(NULL AS MAP<INT, INT>), map(1, 7)), 1)
+FROM test_element_at_nested_ansi
+
+-- Every id is positive. The per-row bound stops OptimizeRand from folding the NULL map away.
+query expect_dispatch(element_at)
+SELECT id, element_at(IF(rand(7L) < id, CAST(NULL AS MAP<INT, INT>), map(1, 7)), id % (id - 2))
+FROM test_element_at_nested_ansi
