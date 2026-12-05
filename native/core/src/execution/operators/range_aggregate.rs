@@ -353,8 +353,9 @@ mod tests {
         )?;
         for (batches, rows) in [(vec![], 0), (vec![batch], 2)] {
             let aggregate = partial_avg(input_schema(), batches)?;
-            let ranges = Arc::new(RangeAggregateExec::try_new(aggregate, 2)?);
-            let output = collect(ranges.clone(), Arc::new(TaskContext::default())).await?;
+            let ranges: Arc<dyn ExecutionPlan> =
+                Arc::new(RangeAggregateExec::try_new(aggregate, 2)?);
+            let output = collect(Arc::clone(&ranges), Arc::new(TaskContext::default())).await?;
             assert_eq!(output.len(), 1);
             let metrics = ranges.metrics().unwrap();
             let value = |name: &str| {
