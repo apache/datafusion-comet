@@ -61,7 +61,7 @@ use arrow::compute::CastOptions;
 use arrow::datatypes::{
     DataType, Field, FieldRef, Fields, IntervalUnit, Schema, TimeUnit, DECIMAL128_MAX_PRECISION,
 };
-use arrow::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
+use arrow::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
 use datafusion::{
     arrow::{compute::SortOptions, datatypes::SchemaRef},
     config::ConfigOptions,
@@ -1925,7 +1925,7 @@ impl PhysicalPlanner {
 
                 // Consumes the first input source for the scan. The Java side passes an
                 // `org.apache.arrow.c.ArrowArrayStream` whose `memoryAddress` points at the C
-                // struct; native takes ownership via `ArrowArrayStreamReader::from_raw`.
+                // struct; native takes ownership via `RecordBatchStreamReader::from_raw`.
                 let input_source = if self.exec_context_id == TEST_EXEC_CONTEXT_ID
                     && inputs.is_empty()
                 {
@@ -1937,7 +1937,7 @@ impl PhysicalPlanner {
                         jni_call!(env, arrow_array_stream(java_stream.as_obj()).memory_address() -> i64)
                     })?;
                     let reader = unsafe {
-                        ArrowArrayStreamReader::from_raw(address as *mut FFI_ArrowArrayStream)
+                        RecordBatchStreamReader::from_raw(address as *mut FFI_ArrowArrayStream)
                     }
                     .map_err(|e| {
                         GeneralError(format!("Failed to import ArrowArrayStream from JVM: {e}"))
@@ -4941,8 +4941,8 @@ mod tests {
     async fn partial_merge_over_sorted_input_runs_as_final() {
         use arrow::array::Int64Array;
         use datafusion::assert_batches_sorted_eq;
+        use datafusion::physical_plan::aggregates::GroupClusteringMode;
         use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
-        use datafusion::physical_plan::InputOrderMode;
         use spark_expression::agg_expr::ExprStruct as AggExprStruct;
 
         // A Spark PartialMerge grouped by (g, k) over a native sort on g, which DataFusion 55's
@@ -5012,8 +5012,8 @@ mod tests {
             .unwrap();
         assert_eq!(&AggregateMode::Final, final_agg.mode());
         assert_eq!(
-            &InputOrderMode::PartiallySorted(vec![0]),
-            final_agg.input_order_mode()
+            &GroupClusteringMode::Partial(vec![0]),
+            final_agg.group_clustering_mode()
         );
 
         let input_schema = planned.children[0].schema();
@@ -5096,7 +5096,11 @@ mod tests {
                 .downcast_ref::<AggregateExec>()
                 .unwrap();
             assert_eq!(&AggregateMode::Single, single.mode(), "{case}");
-            assert_ne!(&InputOrderMode::Linear, single.input_order_mode(), "{case}");
+            assert_ne!(
+                &GroupClusteringMode::None,
+                single.group_clustering_mode(),
+                "{case}"
+            );
         }
     }
 
@@ -5199,6 +5203,95 @@ mod tests {
                     assert!(metrics.children[0].metrics["elapsed_compute"] > 0);
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn projection_prunes_sort_merge_join_output() {
+        use datafusion::physical_plan::joins::SortMergeJoinExec;
+
+        // Join columns: left key, left value, right key, right value. Output columns come from
+        // the pruned join under their projection order, also when repeated or when none is read.
+        for (indices, pruned) in [
+            (vec![3, 0], Some(vec![0, 3])),
+            (vec![1, 1], Some(vec![1])),
+            (vec![], Some(vec![])),
+            (vec![0, 1, 2, 3], None),
+        ] {
+            let scan = |plan_id| Operator {
+                plan_id,
+                op_struct: Some(OpStruct::Scan(spark_operator::Scan {
+                    fields: vec![create_proto_datatype(); 2],
+                    source: String::new(),
+                })),
+                ..Default::default()
+            };
+            let join = Operator {
+                plan_id: 3,
+                children: vec![scan(1), scan(2)],
+                op_struct: Some(OpStruct::SortMergeJoin(spark_operator::SortMergeJoin {
+                    left_join_keys: vec![create_bound_reference(0)],
+                    right_join_keys: vec![create_bound_reference(0)],
+                    join_type: spark_operator::JoinType::Inner as i32,
+                    sort_options: vec![create_sort_order(
+                        0,
+                        create_proto_datatype().type_id,
+                        false,
+                        true,
+                    )],
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            let project = Operator {
+                plan_id: 4,
+                children: vec![join],
+                op_struct: Some(OpStruct::Projection(spark_operator::Projection {
+                    project_list: indices.iter().map(|&i| create_bound_reference(i)).collect(),
+                })),
+                ..Default::default()
+            };
+            let (mut scans, _, planned) = PhysicalPlanner::default()
+                .create_plan(&project, &mut vec![], 1)
+                .unwrap();
+            let join = planned.native_plan.children()[0]
+                .downcast_ref::<SortMergeJoinExec>()
+                .unwrap();
+            assert_eq!(join.projection.as_deref(), pruned.as_deref());
+            let ints = |values: Vec<i32>| Arc::new(Int32Array::from(values)) as ArrayRef;
+            let mut inputs = [
+                vec![
+                    InputBatch::Batch(vec![ints(vec![1, 2, 2]), ints(vec![10, 20, 21])], 3),
+                    InputBatch::EOF,
+                ]
+                .into_iter(),
+                vec![
+                    InputBatch::Batch(vec![ints(vec![2, 3]), ints(vec![200, 300])], 2),
+                    InputBatch::EOF,
+                ]
+                .into_iter(),
+            ];
+            let stream = planned
+                .native_plan
+                .execute(0, SessionContext::new().task_ctx())
+                .unwrap();
+            let mut rows = vec![];
+            for batch in collect_with_inputs(stream, &mut scans, &mut inputs).await {
+                for row in 0..batch.num_rows() {
+                    rows.push(
+                        batch
+                            .columns()
+                            .iter()
+                            .map(|c| c.as_any().downcast_ref::<Int32Array>().unwrap().value(row))
+                            .collect::<Vec<_>>(),
+                    );
+                }
+            }
+            let expected: Vec<Vec<i32>> = [[2, 20, 2, 200], [2, 21, 2, 200]]
+                .iter()
+                .map(|pair| indices.iter().map(|&i| pair[i as usize]).collect())
+                .collect();
+            assert_eq!(rows, expected, "projection {indices:?}");
         }
     }
 
@@ -5378,9 +5471,9 @@ mod tests {
             .slice(1, 4);
             let fields: Fields = vec![
                 Field::new("key", DataType::Int32, false)
-                    .with_metadata([("PARQUET:field_id".to_string(), "10".to_string())].into()),
+                    .with_metadata([("PARQUET:field_id".to_string(), "10".to_string())]),
                 Field::new("value", DataType::Int32, true)
-                    .with_metadata([("PARQUET:field_id".to_string(), "11".to_string())].into()),
+                    .with_metadata([("PARQUET:field_id".to_string(), "11".to_string())]),
             ]
             .into();
             let entries = StructArray::new(
