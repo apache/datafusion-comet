@@ -196,10 +196,14 @@ GROUP BY GROUPING SETS ((region, category), (region), (category));
 ```
 
 Comet can share a deterministic calculation that uses numeric or Boolean expressions
-when every grouping set passes through the same input columns. For example, it can share
-a multiplication of two measures. It keeps the original plan if the calculation uses
-a key that one set replaces with null. Plain columns and literals need no projection.
-The partial aggregate must use unfiltered `COUNT`, `SUM`, `MIN`, `MAX` or `AVG`.
+when every grouping set passes through the same input columns. The partial aggregate
+must use unfiltered `COUNT`, `SUM`, `MIN`, `MAX` or `AVG`. If any calculation depends
+on a key that one set replaces with null, Comet keeps the original plan.
+
+Direct column references and literals need no extra projection. A SQL column can still
+require a calculation. For example, Comet can share the cast to `DOUBLE` that it inserts
+for `AVG` of an integer column. The computed arrays stay live until the last grouping
+set uses them.
 
 Each grouping set still produces its own batch. The partial aggregate checks memory
 between sets, preserving when it can emit partial sums under pressure.

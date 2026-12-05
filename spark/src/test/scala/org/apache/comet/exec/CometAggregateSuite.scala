@@ -76,7 +76,14 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
       for (enabled <- Seq(true, false)) {
         withSQLConf(
           CometConf.COMET_EXEC_AGGREGATE_GROUPING_SETS_ENABLED.key -> enabled.toString) {
-          checkSparkAnswerAndOperator(query)
+          val (_, plan) = checkSparkAnswerAndOperator(query)
+          val partials = collect(plan) {
+            case agg: CometBaseAggregateExec if agg.modes == Seq(Partial) => agg.nativeOp
+          }
+          assert(partials.size == 1, plan)
+          val partial = partials.head
+          assert(partial.getChildren(0).hasExpand, plan)
+          assert(partial.getHashAgg.getGroupingSetsEnabled == enabled, plan)
         }
       }
     }
