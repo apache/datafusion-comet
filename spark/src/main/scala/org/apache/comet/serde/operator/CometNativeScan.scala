@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.analysis.Resolver
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, Literal}
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns.getExistenceDefaultValues
 import org.apache.spark.sql.comet.{CometNativeExec, CometNativeScanExec, CometScanExec, CometScanUtils}
+import org.apache.spark.sql.comet.shims.ShimParquetErrors
 import org.apache.spark.sql.execution.FileSourceScanExec
 import org.apache.spark.sql.execution.datasources.parquet.ParquetUtils
 import org.apache.spark.sql.internal.SQLConf
@@ -438,6 +439,11 @@ object CometNativeScan extends CometOperatorSerde[CometScanExec] with CometTypeS
     val hasFieldIds = ParquetUtils.hasFieldIds(requiredSchema)
     val useFieldId = conf.getConf(SQLConf.PARQUET_FIELD_ID_READ_ENABLED) && hasFieldIds
     commonBuilder.setUseFieldId(useFieldId)
+    // SPARK-60262: a Spark that has it fails a read where two requested fields select one file
+    // column. Whether they do depends on the file's own schema, so only the native reader can
+    // tell. Earlier releases read the column for the id match and give the other field NULL.
+    commonBuilder.setFailOnFieldRequestedMoreThanOnce(
+      useFieldId && ShimParquetErrors.failsOnFieldRequestedMoreThanOnce)
     // Spark's ParquetReadSupport refuses a file without field ids whenever the requested
     // schema carries one, whatever the read flag says, unless ignoreMissing is set.
     commonBuilder.setRequireFieldIds(
