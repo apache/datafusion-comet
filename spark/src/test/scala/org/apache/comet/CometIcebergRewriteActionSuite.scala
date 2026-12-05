@@ -27,9 +27,9 @@ import org.apache.hadoop.fs.Path
 import org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.parquet.hadoop.util.HadoopInputFile
 import org.apache.spark.CometListenerBusUtils
-import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent}
+import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent, SparkListenerJobStart}
 import org.apache.spark.sql.{CometTestBase, SparkSession}
-import org.apache.spark.sql.execution.SparkPlanInfo
+import org.apache.spark.sql.execution.{SparkPlanInfo, SQLExecution}
 import org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionStart
 
 import org.apache.comet.iceberg.IcebergReflection
@@ -53,6 +53,7 @@ class CometIcebergRewriteActionSuite extends CometTestBase with CometIcebergTest
         verifyPlans = { rewritePlans =>
           assertReadsAreComet(rewritePlans)
           assertWritesAreComet(rewritePlans)
+          assertScanRunsInWritePlan(rewritePlans, expected = true)
         }))
   }
 
@@ -68,6 +69,8 @@ class CometIcebergRewriteActionSuite extends CometTestBase with CometIcebergTest
           assertWritesAreComet(rewritePlans)
           assertOperator(rewritePlans, "CometExchange")
           assertOperator(rewritePlans, "CometSort")
+          // The sort between the scan and the write keeps the scan in a plan of its own.
+          assertScanRunsInWritePlan(rewritePlans, expected = false)
         }))
   }
 
@@ -87,6 +90,7 @@ class CometIcebergRewriteActionSuite extends CometTestBase with CometIcebergTest
           assertWritesAreComet(rewritePlans)
           assertOperator(rewritePlans, "CometExchange")
           assertOperator(rewritePlans, "CometSort")
+          assertScanRunsInWritePlan(rewritePlans, expected = false)
         }))
   }
 
@@ -216,6 +220,7 @@ class CometIcebergRewriteActionSuite extends CometTestBase with CometIcebergTest
           assert(rewritePlans.nonEmpty, "Expected at least one rewrite plan")
           assertReadsAreComet(rewritePlans)
           assertWritesAreComet(rewritePlans)
+          assertScanRunsInWritePlan(rewritePlans, expected = true)
           assertCurrentDataFilesWrittenByCometNative(table)
 
           val rowsAfter = spark.sql(s"SELECT * FROM $table ORDER BY id").collect().toSeq
@@ -349,24 +354,41 @@ class CometIcebergRewriteActionSuite extends CometTestBase with CometIcebergTest
   // -- Plan capture ----------------------------------------------------------
 
   /**
-   * One captured SQL execution: the human-readable plan string (for failure diagnostics) plus the
-   * exact set of plan-node names from `SparkPlanInfo` (for typed assertions). We use
-   * `SparkListener` rather than `QueryExecutionListener` because the rewrite action uses
-   * `cloneSession()`, and `listenerManager` is per-session — only the SparkContext-level event
-   * bus survives the clone.
+   * One captured SQL execution: the human-readable plan string (for failure diagnostics), the
+   * exact set of plan-node names from `SparkPlanInfo` (for typed assertions), and the names of
+   * the RDDs its jobs ran. We use `SparkListener` rather than `QueryExecutionListener` because
+   * the rewrite action uses `cloneSession()`, and `listenerManager` is per-session — only the
+   * SparkContext-level event bus survives the clone.
    */
-  private case class CapturedPlan(physicalDescription: String, nodeNames: Set[String]) {
+  private case class CapturedPlan(
+      physicalDescription: String,
+      nodeNames: Set[String],
+      rddNames: Set[String]) {
     def hasNode(name: String): Boolean = nodeNames.contains(name)
     def containsCometOperator: Boolean = nodeNames.exists(_.startsWith("Comet"))
   }
 
   private def captureSqlPlans(body: => Unit): Seq[CapturedPlan] = {
-    val plans = mutable.ArrayBuffer[CapturedPlan]()
+    val plans = mutable.ArrayBuffer[(Long, String, Set[String])]()
+    val rddNames = mutable.Map[Long, Set[String]]()
     val listener = new SparkListener {
+      override def onJobStart(jobStart: SparkListenerJobStart): Unit =
+        Option(jobStart.properties)
+          .flatMap(properties => Option(properties.getProperty(SQLExecution.EXECUTION_ID_KEY)))
+          .foreach { id =>
+            val names = jobStart.stageInfos.flatMap(_.rddInfos.map(_.name)).toSet
+            rddNames.synchronized {
+              rddNames(id.toLong) = rddNames.getOrElse(id.toLong, Set.empty[String]) ++ names
+            }
+          }
+
       override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
         case s: SparkListenerSQLExecutionStart =>
           plans.synchronized {
-            plans += CapturedPlan(s.physicalPlanDescription, collectNodeNames(s.sparkPlanInfo))
+            plans += ((
+              s.executionId,
+              s.physicalPlanDescription,
+              collectNodeNames(s.sparkPlanInfo)))
           }
         case _ =>
       }
@@ -379,7 +401,12 @@ class CometIcebergRewriteActionSuite extends CometTestBase with CometIcebergTest
     } finally {
       spark.sparkContext.removeSparkListener(listener)
     }
-    plans.synchronized { plans.toSeq }
+    val captured = plans.synchronized { plans.toSeq }
+    rddNames.synchronized {
+      captured.map { case (id, description, nodes) =>
+        CapturedPlan(description, nodes, rddNames.getOrElse(id, Set.empty[String]))
+      }
+    }
   }
 
   private def collectNodeNames(info: SparkPlanInfo): Set[String] = {
@@ -416,6 +443,24 @@ class CometIcebergRewriteActionSuite extends CometTestBase with CometIcebergTest
    */
   private def assertWritesAreComet(plans: Seq[CapturedPlan]): Unit = {
     assertOperator(plans, "CometIcebergWrite")
+  }
+
+  /**
+   * The RDD of a native Iceberg write that runs the native scan of its file group inside its own
+   * native plan. A write that reads the scan's batches over FFI has the same plan nodes, so only
+   * the RDDs its jobs ran tell the two apart.
+   */
+  private val ScanInWritePlanRdd = "CometIcebergScanWriteRDD"
+
+  private def assertScanRunsInWritePlan(plans: Seq[CapturedPlan], expected: Boolean): Unit = {
+    val wrong = plans.filter(_.rddNames.contains(ScanInWritePlanRdd) != expected)
+    assert(
+      wrong.isEmpty,
+      s"Expected ${if (expected) "every" else "no"} rewrite write to run its scan in the " +
+        s"write's native plan ($ScanInWritePlanRdd), but ${wrong.size} of ${plans.size} " +
+        s"${if (expected) "did not" else "did"}. Their RDDs: " +
+        wrong.map(_.rddNames.toSeq.sorted.mkString("[", ", ", "]")).mkString(", ") + "\n" +
+        dumpPlans(wrong))
   }
 
   /**
