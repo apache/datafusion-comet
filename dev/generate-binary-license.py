@@ -19,20 +19,16 @@
 
 """Generate the LICENSE shipped in Comet's main and sources JARs.
 
-    cargo install cargo-about --version 0.9.3 --locked --features cli
-    cargo fetch --locked --manifest-path native/Cargo.toml
-    dev/generate-binary-license.py           # refresh the file
-    dev/generate-binary-license.py --check   # verify the file without writing it
-
-The inventory is the union of the default libcomet dependency graphs for Linux amd64
-and arm64, resolved with Cargo.lock. Cargo-about reads the packaged crate licenses.
-Vendored license files that it cannot discover are handled explicitly.
+Maven supplies a staging directory. A JAR containing libcomet gets the union of
+the default Linux amd64 and arm64 dependency graphs, resolved with Cargo.lock.
+JVM-only builds get the project and shaded JVM licenses.
 """
 
 import argparse
-import difflib
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -40,7 +36,8 @@ ROOT = Path(__file__).resolve().parents[1]
 LICENSES = ROOT / "dev/licenses"
 RULE = "\n" + "-" * 80 + "\n\n"
 TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
-CARGO_ABOUT_VERSION = "cargo-about 0.9.3"
+CARGO_ABOUT_VERSION = "0.9.3"
+NATIVE_LIBRARY_NAMES = {"libcomet.so", "libcomet.dylib", "comet.dll"}
 
 # Cargo-about can extract just one opinion from a file with several license texts.
 WHOLE_FILES = {
@@ -70,24 +67,44 @@ REPOSITORY_FILES = {
 }
 
 
-def cargo(*args):
-    result = subprocess.run(["cargo", *args], cwd=ROOT / "native", capture_output=True, text=True)
-    if result.returncode:
-        sys.exit(f"cargo {args[0]} failed:\n{result.stderr}")
-    return result.stdout
+def run(*command):
+    try:
+        return subprocess.run(command, cwd=ROOT / "native", check=True, capture_output=True,
+                              text=True).stdout
+    except FileNotFoundError:
+        sys.exit(f"{command[0]} is required to generate the native binary LICENSE.")
+    except subprocess.CalledProcessError as error:
+        sys.exit(f"{command[0]} {command[1]} failed:\n{error.stderr}")
 
 
-def dependency_licenses():
-    if cargo("about", "--version").strip() != CARGO_ABOUT_VERSION:
-        sys.exit(f"Install {CARGO_ABOUT_VERSION} with the command in this script's help.")
-    about = json.loads(cargo(
-        "about", "generate", "--frozen", "--fail", "--format", "json",
+def cargo_about(offline):
+    executable = "cargo-about.exe" if os.name == "nt" else "cargo-about"
+    install_dir = ROOT / "native/target" / f"cargo-about-{CARGO_ABOUT_VERSION}"
+    installed = install_dir / "bin" / executable
+    for candidate in (shutil.which(executable), str(installed) if installed.is_file() else None):
+        if candidate and run(candidate, "--version").strip() == f"cargo-about {CARGO_ABOUT_VERSION}":
+            return candidate
+    if offline:
+        sys.exit(f"Install cargo-about {CARGO_ABOUT_VERSION} before an offline native JAR build. "
+                 f"Run cargo install cargo-about --locked --version {CARGO_ABOUT_VERSION} --features cli.")
+    print(f"Installing cargo-about {CARGO_ABOUT_VERSION} in {install_dir}", flush=True)
+    run("cargo", "install", "cargo-about", "--locked", "--version", CARGO_ABOUT_VERSION,
+        "--features", "cli", "--root", str(install_dir))
+    return str(installed)
+
+
+def dependency_licenses(offline):
+    about_tool = cargo_about(offline)
+    targets = [arg for target in TARGETS for arg in ("--target", target)]
+    if not offline:
+        run("cargo", "fetch", "--locked")
+    about = json.loads(run(
+        about_tool, "about", "generate", "--frozen", "--fail", "--format", "json",
         "--manifest-path", str(ROOT / "native/core/Cargo.toml"),
-        "--config", str(LICENSES / "about.toml"),
-        *(arg for target in TARGETS for arg in ("--target", target))))
+        "--config", str(LICENSES / "about.toml"), *targets))
     linked = set()
     for target in TARGETS:
-        tree = cargo("tree", "--frozen", "-p", "datafusion-comet", "-e", "normal",
+        tree = run("cargo", "tree", "--frozen", "-p", "datafusion-comet", "-e", "normal",
                      "--target", target, "--prefix", "none", "--format", "{p}")
         linked.update(tuple(line.split()[:2]) for line in tree.splitlines() if line)
     packages = (crate["package"] for crate in about["crates"])
@@ -175,25 +192,23 @@ def native_sections(about):
             yield f"{label} — upstream license:\n\n" + read_text(LICENSES / "crates" / path)
 
 
+def ships_native_library(classes_dir):
+    return any(path.name in NATIVE_LIBRARY_NAMES and path.is_file()
+               for path in classes_dir.glob("org/apache/comet/*/*/*"))
+
+
 def main():
-    parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--check", action="store_true", help="compare the generated file")
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--classes-dir", type=Path,
+                        help="directory of staged Maven classes and native libraries")
+    parser.add_argument("--offline", choices=("true", "false"), default="false")
     args = parser.parse_args()
-    about = dependency_licenses()
     license_parts = [read_text(ROOT / "LICENSE.txt"), read_text(LICENSES / "LICENSE-binary-jvm.txt")]
-    license_parts.extend(native_sections(about))
-    path = LICENSES / "LICENSE-binary.txt"
-    generated = RULE.join(license_parts)
-    encoded = generated.encode("utf-8")
-    if not args.check:
-        path.write_bytes(encoded)
-    elif not path.exists() or path.read_bytes() != encoded:
-        current = read_text(path) if path.exists() else ""
-        sys.stdout.writelines(difflib.unified_diff(
-            current.splitlines(keepends=True), generated.splitlines(keepends=True),
-            str(path.relative_to(ROOT)), "generated"))
-        sys.exit("The binary LICENSE is out of date. Run dev/generate-binary-license.py.")
+    if args.classes_dir is None or ships_native_library(args.classes_dir):
+        license_parts.extend(native_sections(dependency_licenses(args.offline == "true")))
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    (args.output_dir / "LICENSE-binary.txt").write_bytes(RULE.join(license_parts).encode("utf-8"))
 
 
 if __name__ == "__main__":

@@ -108,6 +108,7 @@ under the License.
                                 <argument>${comet-artifacts}</argument>
                                 <argument>${comet.spark.sources.jar}</argument>
                                 <argument>${maven.source.skip}</argument>
+                                <argument>${comet.binary.legal.dir}</argument>
                             </arguments>
                         </configuration>
                     </execution>

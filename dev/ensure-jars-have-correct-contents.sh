@@ -18,7 +18,7 @@
 
 # Borrowed from Hadoop
 
-# Usage: $0 'main.jar;other.jar' [sources.jar] [skip-sources=false]
+# Usage: $0 'main.jar;other.jar' [sources.jar] [skip-sources=false] [binary-legal-dir]
 #
 # The first argument is a semicolon-separated list of JARs to check. An optional
 # sources JAR is also checked unless the third argument is true (maven.source.skip).
@@ -36,7 +36,7 @@ set -e
 set -o pipefail
 
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-binary_license="${script_dir}/licenses/LICENSE-binary.txt"
+binary_license="${4:-${script_dir}/../spark/target/binary-legal}/LICENSE-binary.txt"
 
 bundled_protobuf_version ()
 {
@@ -209,6 +209,11 @@ for artifact_index in "${!artifact_list[@]}"; do
   if [[ -n "${2:-}" && "${artifact_index}" -eq 0 ]] ||
       [ "${artifact_index}" -eq "${sources_index}" ] ||
       grep -q -E '^org/apache/comet/[^/]+/[^/]+/(libcomet\.(so|dylib)|comet\.dll)$' <<< "${entries}"; then
+    if [ ! -s "${binary_license}" ]; then
+      echo "[ERROR] Generated binary LICENSE is missing or empty: '${binary_license}'."
+      bad_artifacts+=1
+      continue
+    fi
     if ! check_license_versions; then
       bad_artifacts+=1
       continue

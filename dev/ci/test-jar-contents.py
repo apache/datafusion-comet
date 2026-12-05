@@ -19,14 +19,15 @@
 
 """Test dev/ensure-jars-have-correct-contents.sh against real ZIP files.
 
-The checker reads pom.xml and dev/licenses/LICENSE-binary.txt
-relative to itself. Only test_license_matches_pom reads the repository POM.
+Each test provides the checker with a generated resource directory.
+Only test_license_matches_pom reads the repository POM.
 """
 
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 import warnings
@@ -34,7 +35,13 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 CHECKER = ROOT / "dev/ensure-jars-have-correct-contents.sh"
-LICENSE = (ROOT / "dev/licenses/LICENSE-binary.txt").read_bytes()
+LICENSE = (
+    (ROOT / "LICENSE.txt").read_bytes()
+    + b"\n"
+    + (ROOT / "dev/licenses/LICENSE-binary-jvm.txt").read_bytes()
+    + b"\nCopyright example for a native dependency\n"
+)
+GENERATOR = ROOT / "dev/generate-binary-license.py"
 NATIVE_LIB = "org/apache/comet/linux/amd64/libcomet.so"
 
 
@@ -62,9 +69,11 @@ class JarContents(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.checker = self.root / "dev" / CHECKER.name
-        (self.root / "dev/licenses").mkdir(parents=True)
+        self.legal = self.root / "binary-legal"
+        self.legal.mkdir()
+        self.checker.parent.mkdir()
         shutil.copy(CHECKER, self.checker)
-        (self.root / "dev/licenses/LICENSE-binary.txt").write_bytes(LICENSE)
+        (self.legal / "LICENSE-binary.txt").write_bytes(LICENSE)
         self.pom(pom(PROTOBUF))
         self.main = self.jar("main.jar")
 
@@ -86,8 +95,9 @@ class JarContents(unittest.TestCase):
         return str(path)
 
     def check(self, *args, checker=None):
+        arguments = [*args, *([""] * (3 - len(args))), str(self.legal)]
         return subprocess.run(
-            ["bash", str(checker or self.checker), *args], capture_output=True, text=True)
+            ["bash", str(checker or self.checker), *arguments], capture_output=True, text=True)
 
     def passed(self, *args, checker=None):
         result = self.check(*args, checker=checker)
@@ -165,6 +175,22 @@ class JarContents(unittest.TestCase):
         output = self.passed(common)
         self.assertNotIn("Binary LICENSE", output)
 
+    def test_missing_generated_license(self):
+        (self.legal / "LICENSE-binary.txt").unlink()
+        self.failed([self.main], "Generated binary LICENSE is missing or empty")
+
+    def test_generate_jvm_license_without_cargo(self):
+        classes = self.root / "classes"
+        output = self.root / "jvm-legal"
+        subprocess.run(
+            [sys.executable, str(GENERATOR), "--classes-dir", str(classes),
+             "--output-dir", str(output), "--offline", "true"],
+            check=True, env={"PATH": ""})
+        text = (output / "LICENSE-binary.txt").read_bytes()
+        self.assertIn(b"Apache License", text)
+        self.assertIn(b"protobuf-java", text)
+        self.assertNotIn(b"Native dependencies of libcomet", text)
+
     def test_missing_or_duplicate_license(self):
         for licenses in [(), (LICENSE, LICENSE)]:
             with self.subTest(count=len(licenses)):
@@ -176,9 +202,7 @@ class JarContents(unittest.TestCase):
             "truncated": LICENSE[: len(LICENSE) // 2],
             # What 1.2.0-rc1 shipped: the Apache license alone.
             "apache only": (ROOT / "LICENSE.txt").read_bytes(),
-            "no lz4_flex copyright": without_line(LICENSE, b"Copyright (c) 2020 Pascal Seitz"),
-            "no AWS-LC copyright": without_line(
-                LICENSE, b"Copyright (c) 2015-2020 the fiat-crypto"),
+            "no native copyright": without_line(LICENSE, b"Copyright example"),
             "no protobuf-java copyright": without_line(
                 LICENSE, b"Copyright 2008 Google Inc.  All rights"),
         }
