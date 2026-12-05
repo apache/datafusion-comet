@@ -37,7 +37,9 @@ use datafusion::{
         aggregates::{AggregateExec, AggregateMode},
         apply_expression_roots,
         execution_plan::{Boundedness, EmissionType},
-        metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet},
+        metrics::{
+            BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet, RecordOutput,
+        },
         stream::RecordBatchStreamAdapter,
         DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
         PlanProperties, SendableRecordBatchStream,
@@ -158,6 +160,8 @@ impl ExecutionPlan for RangeAggregateExec {
         let mut input = self.input.execute(partition, Arc::clone(&context))?;
         let reservation = MemoryConsumer::new(self.name()).register(context.memory_pool());
         let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let peak_mem_used =
+            MetricBuilder::new(&self.metrics).peak_memory_usage("peak_mem_used", partition);
         let ranges = self.ranges;
         let key = Arc::clone(&self.key);
         let aggregates = self.aggregates.clone();
@@ -170,6 +174,7 @@ impl ExecutionPlan for RangeAggregateExec {
                 .map(|a| if a.fun().inner().is::<Avg>() { 3 } else { 1 })
                 .sum();
             reservation.try_resize(ranges * (1 + slots * size_of::<i64>()))?;
+            peak_mem_used.set_max(reservation.size());
             let mut seen = vec![false; ranges];
             let mut states: Vec<_> = aggregates
                 .iter()
@@ -215,7 +220,7 @@ impl ExecutionPlan for RangeAggregateExec {
 
             let _timer = metrics.elapsed_compute().timer();
             if !seen.iter().any(|&v| v) {
-                return Ok(RecordBatch::new_empty(schema));
+                return Ok(RecordBatch::new_empty(schema).record_output(&metrics));
             }
             let mut columns: Vec<ArrayRef> =
                 vec![Arc::new(Int32Array::from_iter_values(0..ranges as i32))];
@@ -227,8 +232,7 @@ impl ExecutionPlan for RangeAggregateExec {
             }
             let batch = RecordBatch::try_new(schema, columns)?;
             let output = filter_record_batch(&batch, &BooleanArray::from(seen))?;
-            metrics.record_output(output.num_rows());
-            Ok(output)
+            Ok(output.record_output(&metrics))
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             self.schema(),
@@ -303,12 +307,75 @@ mod tests {
     use super::*;
     use arrow::datatypes::{Field, Int64Type, Schema};
     use datafusion::{
+        common::utils::memory::get_record_batch_memory_size,
         datasource::memory::MemorySourceConfig,
         execution::{memory_pool::GreedyMemoryPool, runtime_env::RuntimeEnvBuilder},
         logical_expr::AggregateUDF,
         physical_expr::{aggregate::AggregateExprBuilder, expressions::col},
         physical_plan::{aggregates::PhysicalGroupBy, collect},
     };
+
+    fn input_schema() -> Arc<Schema> {
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("v", DataType::Float64, false),
+        ]))
+    }
+
+    fn partial_avg(schema: Arc<Schema>, batches: Vec<RecordBatch>) -> Result<AggregateExec> {
+        let input = MemorySourceConfig::try_new_exec(&[batches], Arc::clone(&schema), None)?;
+        let avg = Avg::new("avg", DataType::Float64);
+        let expression = AggregateExprBuilder::new(
+            Arc::new(AggregateUDF::new_from_impl(avg)),
+            vec![col("v", &schema)?],
+        )
+        .schema(Arc::clone(&schema))
+        .alias("avg")
+        .build()?;
+        AggregateExec::try_new(
+            AggregateMode::Partial,
+            PhysicalGroupBy::new_single(vec![(col("id", &schema)?, "id".into())]),
+            vec![Arc::new(expression)],
+            vec![None],
+            input,
+            schema,
+        )
+    }
+
+    #[tokio::test]
+    async fn reports_output_and_peak_reservation() -> Result<()> {
+        let batch = RecordBatch::try_new(
+            input_schema(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1])),
+                Arc::new(Float64Array::from(vec![1.0, 2.0])),
+            ],
+        )?;
+        for (batches, rows) in [(vec![], 0), (vec![batch], 2)] {
+            let aggregate = partial_avg(input_schema(), batches)?;
+            let ranges = Arc::new(RangeAggregateExec::try_new(aggregate, 2)?);
+            let output = collect(ranges.clone(), Arc::new(TaskContext::default())).await?;
+            assert_eq!(output.len(), 1);
+            let metrics = ranges.metrics().unwrap();
+            let value = |name: &str| {
+                metrics
+                    .iter()
+                    .find(|m| m.value().name() == name)
+                    .unwrap()
+                    .value()
+                    .as_usize()
+            };
+            assert_eq!(value("output_rows"), rows);
+            assert_eq!(value("output_batches"), 1);
+            assert_eq!(
+                value("output_bytes"),
+                get_record_batch_memory_size(&output[0])
+            );
+            // Each range reserves a presence flag, a count, a sum and a batch subtotal.
+            assert_eq!(value("peak_mem_used"), 2 * (1 + 3 * 8));
+        }
+        Ok(())
+    }
 
     #[test]
     fn oversized_batch_matches_filtered_arrow_sum() -> Result<()> {
@@ -342,10 +409,7 @@ mod tests {
         const ROWS: usize = 4096;
         const RANGES: usize = 256;
         const REPEATS: usize = (1 << 23) / ROWS;
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int32, false),
-            Field::new("v", DataType::Float64, false),
-        ]));
+        let schema = input_schema();
         let batch = |ids: Vec<i32>, values: Vec<f64>| {
             RecordBatch::try_new(
                 Arc::clone(&schema),
@@ -360,23 +424,7 @@ mod tests {
         batches.push(batch((0..RANGES as i32).collect(), vec![0.0; RANGES])?);
         batches.push(batch(vec![0], vec![1.0])?);
         batches.extend(vec![batch(vec![0; ROWS], vec![-large; ROWS])?; REPEATS]);
-        let input = MemorySourceConfig::try_new_exec(&[batches], Arc::clone(&schema), None)?;
-        let avg = Avg::new("avg", DataType::Float64);
-        let expression = AggregateExprBuilder::new(
-            Arc::new(AggregateUDF::new_from_impl(avg)),
-            vec![col("v", &schema)?],
-        )
-        .schema(Arc::clone(&schema))
-        .alias("avg")
-        .build()?;
-        let aggregate = AggregateExec::try_new(
-            AggregateMode::Partial,
-            PhysicalGroupBy::new_single(vec![(col("id", &schema)?, "id".into())]),
-            vec![Arc::new(expression)],
-            vec![None],
-            input,
-            schema,
-        )?;
+        let aggregate = partial_avg(schema, batches)?;
 
         // The ordinary partial needs 32 KiB for row indices. Its hash table no
         // longer fits when the other ranges arrive. The fixed arrays need < 7 KiB.
