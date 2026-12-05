@@ -3289,6 +3289,144 @@ class CometIcebergWriteActionSuite
     }
   }
 
+  test("native acceleration: parquet.enable.dictionary=false matches iceberg-java") {
+    assumeNativeAcceleration()
+    withIcebergCatalog { warehouseDir =>
+      val source = new File(warehouseDir, "dict_disabled_src").getAbsolutePath
+      withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+        spark
+          .range(0, 5000, 1, 1)
+          .selectExpr(
+            "cast(id % 3 AS INT) AS p",
+            "cast(id % 10 AS INT) AS small_int",
+            "cast((id % 7) * 1000000000L AS BIGINT) AS big_num",
+            "cast((id % 9) * 1.25 AS DECIMAL(10, 2)) AS price",
+            "cast((id % 6) * 0.5 AS DOUBLE) AS ratio",
+            "(id % 2 = 0) AS flag",
+            "concat('category_', cast(id % 5 AS STRING)) AS category",
+            "CASE WHEN id % 4 = 0 THEN NULL ELSE concat('v', cast(id % 7 AS STRING)) END AS opt_str",
+            "CASE WHEN id % 5 = 0 THEN NULL ELSE named_struct('tag', concat('t', cast(id % 4 AS STRING)), 'code', cast(id % 8 AS INT)) END AS nested")
+          .write
+          .parquet(source)
+      }
+
+      val columnsDdl =
+        "p INT, small_int INT, big_num BIGINT, price DECIMAL(10, 2), ratio DOUBLE, " +
+          "flag BOOLEAN, category STRING, opt_str STRING, nested STRUCT<tag: STRING, code: INT>"
+
+      def assertNoDictionaryPagesOrEncodings(table: String): Unit = {
+        val dictPages = dataFileDictionaryPages(table)
+        assert(dictPages.nonEmpty, s"expected at least one data file for $table")
+        dictPages.foreach { case (path, columns) =>
+          assert(columns.nonEmpty, s"expected columns in $path")
+          columns.foreach { case (col, hasDict) =>
+            assert(!hasDict, s"expected no dictionary pages for $col in $path ($table)")
+          }
+        }
+        dataFileFooters(table).foreach { case (path, footer) =>
+          footer.getBlocks.asScala.foreach { block =>
+            block.getColumns.asScala.foreach { chunk =>
+              val encodings = chunk.getEncodings.asScala.toSet
+              val col = chunk.getPath.toDotString
+              assert(
+                !encodings.exists(_.usesDictionary()),
+                s"expected no dictionary encodings for $col in $path ($table), got $encodings")
+            }
+          }
+        }
+      }
+
+      Seq(
+        ("dict_off_unpart", "", "'parquet.enable.dictionary'='false'"),
+        ("dict_off_clustered", "PARTITIONED BY (p)", "'parquet.enable.dictionary'='false'"),
+        (
+          "dict_off_fanout",
+          "PARTITIONED BY (p)",
+          "'parquet.enable.dictionary'='false', 'write.spark.fanout.enabled'='true'")).foreach {
+        case (base, partSpec, tblProps) =>
+          val nativeTable = s"${base}_native"
+          val jvmTable = s"${base}_jvm"
+          Seq(nativeTable, jvmTable).foreach { t =>
+            spark.sql(s"""
+              CREATE TABLE $catalog.$ns.$t (
+                $columnsDdl
+              ) USING iceberg $partSpec TBLPROPERTIES ($tblProps)
+            """)
+          }
+          def insert(t: String): Unit =
+            spark.read.parquet(source).coalesce(1).writeTo(s"$catalog.$ns.$t").append()
+
+          val snapshot = withNativeEnabled { captureWrite(nativeTable)(insert(nativeTable)) }
+          assert(snapshot.snapshotDelta == 1L)
+          val nativeExecs = snapshot.plans.flatMap { p =>
+            collectWithSubqueries(p) { case e: CometIcebergWriteExec => e }
+          }
+          assert(nativeExecs.nonEmpty, s"expected $nativeTable to engage the native writer")
+          insert(jvmTable)
+
+          checkAnswer(
+            spark.table(s"$catalog.$ns.$nativeTable"),
+            spark.table(s"$catalog.$ns.$jvmTable").collect().toSeq)
+          assertNoDictionaryPagesOrEncodings(nativeTable)
+          assertNoDictionaryPagesOrEncodings(jvmTable)
+      }
+
+      // Explicit parquet.enable.dictionary=true still writes dictionary pages like iceberg-java.
+      Seq("dict_on_native", "dict_on_jvm").foreach { t =>
+        spark.sql(s"""
+          CREATE TABLE $catalog.$ns.$t (
+            $columnsDdl
+          ) USING iceberg TBLPROPERTIES ('parquet.enable.dictionary'='true')
+        """)
+      }
+      val onSnap = withNativeEnabled {
+        captureWrite("dict_on_native") {
+          spark.read.parquet(source).coalesce(1).writeTo(s"$catalog.$ns.dict_on_native").append()
+        }
+      }
+      assert(onSnap.snapshotDelta == 1L)
+      assert(
+        onSnap.plans
+          .flatMap(p => collectWithSubqueries(p) { case e: CometIcebergWriteExec => e })
+          .nonEmpty)
+      spark.read.parquet(source).coalesce(1).writeTo(s"$catalog.$ns.dict_on_jvm").append()
+      assert(
+        dataFileDictionaryPages("dict_on_native").values.toSeq ==
+          dataFileDictionaryPages("dict_on_jvm").values.toSeq)
+      assert(dataFileDictionaryPages("dict_on_native").values.head("category"))
+
+      // Hadoop conf parquet.enable.dictionary=false is ignored by both writers.
+      Seq("dict_hadoop_native", "dict_hadoop_jvm").foreach { t =>
+        spark.sql(s"""
+          CREATE TABLE $catalog.$ns.$t (
+            $columnsDdl
+          ) USING iceberg
+        """)
+      }
+      withSQLConf("parquet.enable.dictionary" -> "false") {
+        val hadoopSnap = withNativeEnabled {
+          captureWrite("dict_hadoop_native") {
+            spark.read
+              .parquet(source)
+              .coalesce(1)
+              .writeTo(s"$catalog.$ns.dict_hadoop_native")
+              .append()
+          }
+        }
+        assert(hadoopSnap.snapshotDelta == 1L)
+        assert(
+          hadoopSnap.plans
+            .flatMap(p => collectWithSubqueries(p) { case e: CometIcebergWriteExec => e })
+            .nonEmpty)
+        spark.read.parquet(source).coalesce(1).writeTo(s"$catalog.$ns.dict_hadoop_jvm").append()
+      }
+      assert(
+        dataFileDictionaryPages("dict_hadoop_native").values.toSeq ==
+          dataFileDictionaryPages("dict_hadoop_jvm").values.toSeq)
+      assert(dataFileDictionaryPages("dict_hadoop_native").values.head("category"))
+    }
+  }
+
   /** The footer of every data file of `table`, by path. */
   private def dataFileFooters(table: String): Map[String, ParquetMetadata] =
     spark
@@ -3358,9 +3496,10 @@ class CometIcebergWriteActionSuite
       "parquet.write.support.class" -> "org.apache.parquet.hadoop.example.GroupWriteSupport",
       "parquet.writer.max-padding" -> "8388608",
       "parquet.writer.version" -> "PARQUET_2_0")
-    // UnsupportedParquetMrKeys falls back on the first, and parquet.enable.dictionary is read
-    // from the table properties under its own rule.
-    val gated = Set("parquet.columnindex.truncate.length", "parquet.enable.dictionary")
+    // UnsupportedParquetMrKeys falls back on this key.
+    val gated = Set("parquet.columnindex.truncate.length")
+    // Iceberg table properties translated into IcebergParquetWriteSettings.
+    val translated = Set("parquet.enable.dictionary")
     // Codec-level side channels, which change only compressed bytes.
     val sideChannels =
       Set("parquet.compression.codec.zstd.level", "parquet.compression.codec.zstd.workers")
@@ -3378,7 +3517,7 @@ class CometIcebergWriteActionSuite
       }
       .filter(_.startsWith("parquet."))
       .toSet
-    val unclassified = declared -- inert.keySet -- gated -- sideChannels
+    val unclassified = declared -- inert.keySet -- gated -- translated -- sideChannels
     assert(
       unclassified.isEmpty,
       "classify these parquet-mr keys here, and add any that iceberg-java's writer reads to " +

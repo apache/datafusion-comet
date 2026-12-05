@@ -57,6 +57,7 @@ object IcebergWriteProtoTranslation {
       IcebergReflection.tablePropertyConstant("PARQUET_PAGE_ROW_LIMIT")
     lazy val ParquetDictSizeBytes: String =
       IcebergReflection.tablePropertyConstant("PARQUET_DICT_SIZE_BYTES")
+    val ParquetEnableDictionary: String = "parquet.enable.dictionary"
   }
 
   /** Iceberg's numeric defaults, pulled at runtime so they stay in lock-step with the runtime. */
@@ -138,6 +139,7 @@ object IcebergWriteProtoTranslation {
       parseJavaInt(props, Keys.ParquetDictSizeBytes, Defaults.DictSizeBytes.toInt).toLong
     val pageRowLimit = parseJavaInt(props, Keys.ParquetPageRowLimit, Defaults.PageRowLimit)
     val compression = resolveCompression(props)
+    val dictionaryEnabled = parseJavaBoolean(props, Keys.ParquetEnableDictionary, default = true)
     val builder = IcebergParquetWriteSettings
       .newBuilder()
       .setCompression(compression)
@@ -146,6 +148,7 @@ object IcebergWriteProtoTranslation {
       .setDictSizeBytes(dictSize)
       .setPageRowLimit(pageRowLimit)
       .setCreatedBy(createdBy)
+      .setDictionaryEnabled(dictionaryEnabled)
 
     resolveCompressionLevel(props, compression).foreach(builder.setCompressionLevel)
 
@@ -255,5 +258,12 @@ object IcebergWriteProtoTranslation {
    */
   private def parseJavaInt(props: Map[String, String], key: String, default: Int): Int =
     props.get(key).map(java.lang.Integer.parseInt).getOrElse(default)
+
+  // `PropertyUtil.propertyAsBoolean` delegates to `Boolean.parseBoolean` without trimming.
+  private def parseJavaBoolean(
+      props: Map[String, String],
+      key: String,
+      default: Boolean): Boolean =
+    props.get(key).flatMap(Option(_)).map(java.lang.Boolean.parseBoolean).getOrElse(default)
 
 }
