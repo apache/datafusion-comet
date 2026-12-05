@@ -23,6 +23,7 @@ use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
 use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder};
 use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion_comet_operators::ExplodeProjectionExec;
 use datafusion_comet_proto::spark_operator::Operator;
 use jni::objects::{Global, JObject};
 
@@ -80,7 +81,7 @@ impl OperatorBuilder for ProjectionBuilder {
                 }
             }
         }
-        let projection = Arc::new(ProjectionExec::try_new(
+        let projection = ExplodeProjectionExec::wrap(ProjectionExec::try_new(
             exprs.iter().cloned(),
             Arc::clone(&child.native_plan),
         )?);

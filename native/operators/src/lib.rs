@@ -36,7 +36,7 @@ mod rank_limit;
 mod sample;
 
 pub use expand::ExpandExec;
-pub use explode::ExplodeExec;
+pub use explode::{ExplodeExec, ExplodeProjectionExec};
 pub use filter::CometFilterExec;
 pub use membership_key_reduction::MembershipKeyReductionExec;
 pub use projection::CometProjectionExec;

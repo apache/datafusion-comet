@@ -26,12 +26,15 @@ import scala.collection.mutable.ListBuffer
 import scala.jdk.CollectionConverters._
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Expression, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Explode, Expression, LeafExpression, NamedExpression, PosExplode, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.UserDefinedExpression
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateMode, Final, Partial, PartialMerge}
+import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
+import org.apache.spark.sql.catalyst.expressions.objects.InvokeLike
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.catalyst.trees.TreeNodeTag
+import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, TreeNodeTag}
 import org.apache.spark.sql.catalyst.util.sideBySide
 import org.apache.spark.sql.comet._
 import org.apache.spark.sql.comet.execution.arrow.ArrowCachedBatchSerializer
@@ -67,6 +70,7 @@ import org.apache.comet.serde._
 import org.apache.comet.serde.OperatorOuterClass.Operator
 import org.apache.comet.serde.operator._
 import org.apache.comet.shims.{CometTypeShim, ShimCometMergeRows, ShimCometStreaming, ShimCometWindowGroupLimit, ShimSubqueryBroadcast}
+import org.apache.comet.udf.NativeUdfCall
 
 object CometExecRule {
 
@@ -774,13 +778,28 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
         }
     }
 
-    plan.transformUp { case op =>
-      val converted = convertNode(limitProjectionInput(refreshStaleShuffleScans(op)))
+    def convertOne(op: SparkPlan, finishExplode: Boolean): SparkPlan = {
+      val converted =
+        convertNode(limitProjectionInput(refreshStaleShuffleScans(op), finishExplode))
       // Replace SubqueryBroadcastExec with CometSubqueryBroadcastExec in DPP expressions
       // when the broadcast child has a Comet plan underneath. This enables exchange reuse
       // between the DPP subquery and the join's CometBroadcastExchangeExec because both
       // will have the same CometBroadcastExchangeExec type and canonical form.
       convertSubqueryBroadcasts(converted)
+    }
+
+    plan match {
+      // Only a collect limit at the root of the plan takes its rows from the projection's
+      // generated code, which Spark runs for a whole array at a time.
+      case limit: CollectLimitExec if limit.limit > 0 && fusedExplodeProjection(limit.child) =>
+        val child = limit.child.transformUp { case op => convertOne(op, finishExplode = false) }
+        val converted = CurrentOrigin.withOrigin(limit.origin) {
+          convertOne(limit.withNewChildren(Seq(child)), finishExplode = true)
+        }
+        converted.copyTagsFrom(limit)
+        converted
+      case _ =>
+        plan.transformUp { case op => convertOne(op, finishExplode = false) }
     }
   }
 
@@ -795,6 +814,66 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
     case _ => false
   }
 
+  private def fusedExplodeProjection(child: SparkPlan): Boolean = {
+    def original(p: SparkPlan): SparkPlan = p match {
+      case c: CometExec => c.originalPlan
+      case other => other
+    }
+
+    @tailrec
+    def singleInputRow(p: SparkPlan): Boolean = p match {
+      case c: CometExec => singleInputRow(c.originalPlan)
+      case f: FilterExec => singleInputRow(f.child)
+      case p: ProjectExec => singleInputRow(p.child)
+      case _: RangeExec | _: FileSourceScanExec | _: CometScanExec => true
+      case _ => false
+    }
+
+    // A chunk whose projection raises is projected again to find the first row that raises,
+    // so the projection must give the same answer twice.
+    def replayable(exprs: Seq[Expression]): Boolean =
+      exprs.forall(_.deterministic) && !exprs.exists(_.exists {
+        case _: UserDefinedExpression | _: NativeUdfCall | _: InvokeLike => true
+        case e => e.stateful
+      })
+
+    // A projection that cannot raise needs only the rows the limit returns.
+    def canRaise(exprs: Seq[NamedExpression]): Boolean = exprs.exists {
+      case a: Alias => !QueryPlanSerde.cannotFail(a.child)
+      case e => !QueryPlanSerde.cannotFail(e)
+    }
+
+    def canFuse(p: CodegenSupport): Boolean =
+      p.supportCodegen && !WholeStageCodegenExec.isTooManyFields(conf, p.schema) &&
+        !p.children.exists(c => WholeStageCodegenExec.isTooManyFields(conf, c.schema)) &&
+        !p.expressions.exists(_.exists {
+          case _: LeafExpression => false
+          case _: CodegenFallback => true
+          case _ => false
+        })
+
+    original(child) match {
+      case p: ProjectExec
+          if conf.ansiEnabled && conf.wholeStageEnabled &&
+            !conf
+              .getConfString(SQLConf.CODEGEN_FACTORY_MODE.key)
+              .equalsIgnoreCase("NO_CODEGEN") &&
+            // Spark runs a stage without codegen when its generated method is too large. A
+            // lower limit makes that likely, so only the default or higher is trusted.
+            conf.hugeMethodLimit >= SQLConf.WHOLESTAGE_HUGE_METHOD_LIMIT.defaultValue.get &&
+            canRaise(p.projectList) && replayable(p.projectList) && canFuse(p) =>
+        original(p.child) match {
+          case g: GenerateExec =>
+            g.generator match {
+              case _: Explode | _: PosExplode => canFuse(g) && singleInputRow(g.child)
+              case _ => false
+            }
+          case _ => false
+        }
+      case _ => false
+    }
+  }
+
   /**
    * Spark's limits stop consuming rows, but a Comet limit slices a projection's output after the
    * whole input batch has been evaluated. Cap the projection's input first so expressions on
@@ -806,8 +885,13 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
    * projection can require more input rows, and a blocking operator must consume its input.
    * Throwing filter predicates and other partial-consumption gaps remain tracked in
    * https://github.com/apache/datafusion-comet/issues/7147.
+   *
+   * With `finishExplode`, a projection directly over an explode gets the limit as the explode's
+   * fetch instead of a cap. Spark's generated code projects every element of the array that
+   * supplies the last row, so Comet projects that whole array too
+   * (https://github.com/apache/datafusion-comet/issues/7818).
    */
-  private def limitProjectionInput(op: SparkPlan): SparkPlan = {
+  private def limitProjectionInput(op: SparkPlan, finishExplode: Boolean): SparkPlan = {
     val rows = op match {
       case limit: CollectLimitExec => limit.limit
       case limit: LocalLimitExec => limit.limit
@@ -818,7 +902,10 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
       op
     } else {
       def capProjection(project: SparkPlan, original: SparkPlan): Option[SparkPlan] = {
-        val input = project.children.head
+        val input = project.children.head match {
+          case e: CometExplodeExec if e.sourceRowFetch.isDefined => e.withSourceRowFetch(None)
+          case other => other
+        }
         val cap = input match {
           case bounded: CometLocalLimitExec if bounded.limit <= rows => Some(bounded)
           case _ => convertToComet(LocalLimitExec(rows, input), CometLocalLimitExec)
@@ -848,6 +935,15 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
           }
           if (onlyColumns || alreadyCapped) {
             op
+          } else if (finishExplode && project.child.isInstanceOf[CometExplodeExec]) {
+            val explode = project.child.asInstanceOf[CometExplodeExec]
+            val bounded = explode.withSourceRowFetch(Some(rows))
+            val rebuilt = project.copy(
+              nativeOp = project.nativeOp.toBuilder.setChildren(0, bounded.nativeOp).build(),
+              child = bounded,
+              serializedPlanOpt = SerializedPlan(None))
+            rebuilt.copyTagsFrom(project)
+            op.withNewChildren(Seq(rebuilt))
           } else {
             capProjection(project, project.originalPlan)
               .map(rebuilt => op.withNewChildren(Seq(rebuilt)))
