@@ -4625,9 +4625,20 @@ mod tests {
 
         let invariant = count_negated(0);
         let masked = count_negated(1);
+        // MAX adds an identity cast to the integer column. There is no work to share.
+        let max = spark_expression::AggExpr {
+            expr_struct: Some(spark_expression::agg_expr::ExprStruct::Max(
+                spark_expression::Max {
+                    child: Some(create_bound_reference(0)),
+                    datatype: Some(create_proto_datatype()),
+                },
+            )),
+            ..Default::default()
+        };
         for (enabled, agg_exprs, shared) in [
             (false, vec![invariant.clone()], false),
             (true, vec![invariant.clone(), masked], false),
+            (true, vec![max], false),
             (true, vec![invariant], true),
         ] {
             let op = Operator {

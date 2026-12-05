@@ -26,7 +26,7 @@ use arrow::datatypes::{DataType, SchemaRef};
 use datafusion::{
     physical_expr::{
         aggregate::{AggregateExprBuilder, AggregateFunctionExpr},
-        expressions::{Column, Literal},
+        expressions::{CastExpr, Column, Literal},
         PhysicalExpr,
     },
     physical_plan::{projection::ProjectionExec, ExecutionPlan},
@@ -135,6 +135,15 @@ fn project_arguments(
         for arg in &mut args {
             if arg.is::<Column>() || arg.is::<Literal>() {
                 continue;
+            }
+            // Keep planner-added identity casts on the aggregate. They reuse the input.
+            if let Some(cast) = arg.downcast_ref::<CastExpr>() {
+                let input = cast.expr();
+                if (input.is::<Column>() || input.is::<Literal>())
+                    && input.data_type(&expand.schema()).ok()? == *cast.cast_type()
+                {
+                    continue;
+                }
             }
             let expr = before_expand(arg, expand, &schema)?;
             let slot = branches[0].len() + computed.len();
