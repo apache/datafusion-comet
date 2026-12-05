@@ -38,19 +38,6 @@ set -o pipefail
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 binary_license="${script_dir}/licenses/LICENSE-binary.txt"
 
-locked_version ()
-{
-  # Cargo generates these package/name/version records. Reject absent or ambiguous versions.
-  awk -v wanted="$1" '
-    /^\[\[package\]\]/ { name = "" }
-    $1 == "name" && $2 == "=" { name = $3; gsub(/["\r]/, "", name) }
-    $1 == "version" && $2 == "=" && name == wanted {
-      version = $3; gsub(/["\r]/, "", version); count++
-    }
-    END { if (count != 1) exit 1; print version }
-  ' "${script_dir}/../native/Cargo.lock"
-}
-
 bundled_protobuf_version ()
 {
   # The root pom sets the protobuf-java version that Maven Shade bundles. Reject absent or
@@ -70,41 +57,13 @@ licensed ()
 
 check_license_versions ()
 {
-  local lz4_version zstd_sys_version zstd_version protobuf_version
-  local jemalloc_sys_version jemalloc_version
-  if ! lz4_version=$(locked_version lz4_flex) || ! zstd_sys_version=$(locked_version zstd-sys); then
-    echo "[ERROR] Expected one lz4_flex and one zstd-sys version in native/Cargo.lock."
-    return 1
-  fi
-  case "${zstd_sys_version}" in
-    *+zstd.*) zstd_version=${zstd_sys_version##*+zstd.} ;;
-    *) echo "[ERROR] Cannot read the vendored Zstandard version from zstd-sys ${zstd_sys_version}."; return 1 ;;
-  esac
-  if ! licensed "The native Comet library bundles lz4_flex ${lz4_version} (MIT)." ||
-      ! licensed "The native Comet library bundles Zstandard ${zstd_version} (BSD-3-Clause)."; then
-    echo "[ERROR] Update LICENSE-binary.txt for locked lz4_flex ${lz4_version} / Zstandard ${zstd_version}."
-    return 1
-  fi
-  if ! jemalloc_sys_version=$(locked_version tikv-jemalloc-sys); then
-    echo "[ERROR] Expected one tikv-jemalloc-sys version in native/Cargo.lock."
-    return 1
-  fi
-  # tikv-jemalloc-sys versions name the jemalloc they vendor after the "+", for example
-  # 0.6.1+5.3.0-1-g<commit> for one commit after jemalloc 5.3.0.
-  case "${jemalloc_sys_version}" in
-    *+[0-9]*) jemalloc_version=${jemalloc_sys_version#*+}; jemalloc_version=${jemalloc_version%%-*} ;;
-    *) echo "[ERROR] Cannot read the vendored jemalloc version from tikv-jemalloc-sys ${jemalloc_sys_version}."; return 1 ;;
-  esac
-  if ! licensed "The native Comet library bundles jemalloc ${jemalloc_version} (BSD-2-Clause)."; then
-    echo "[ERROR] Update LICENSE-binary.txt for locked jemalloc ${jemalloc_version}."
-    return 1
-  fi
+  local protobuf_version
   if ! protobuf_version=$(bundled_protobuf_version); then
     echo "[ERROR] Expected one protobuf.version property in pom.xml."
     return 1
   fi
   if ! licensed "The Comet JAR bundles protobuf-java ${protobuf_version} (BSD-3-Clause)."; then
-    echo "[ERROR] Update LICENSE-binary.txt for bundled protobuf-java ${protobuf_version}."
+    echo "[ERROR] Update LICENSE-binary-jvm.txt for bundled protobuf-java ${protobuf_version} and regenerate."
     return 1
   fi
 }
@@ -246,22 +205,21 @@ for artifact_index in "${!artifact_list[@]}"; do
     echo "[INFO] Artifact looks correct: '$(basename "${artifact}")'"
   fi
 
-  # Check the complete license text in both main and sources jars containing libcomet.
-  # Common/test-only jars without the native library keep their existing legal resources.
-  # Here-strings rather than pipes: under pipefail, grep -q closing a pipe early could fail
-  # the writer and hide a match.
-  if grep -q -E '^org/apache/comet/[^/]+/[^/]+/(libcomet\.(so|dylib)|comet\.dll)$' <<< "${entries}"; then
+  # With a sources path, the first artifact is the shaded main JAR.
+  if [[ -n "${2:-}" && "${artifact_index}" -eq 0 ]] ||
+      [ "${artifact_index}" -eq "${sources_index}" ] ||
+      grep -q -E '^org/apache/comet/[^/]+/[^/]+/(libcomet\.(so|dylib)|comet\.dll)$' <<< "${entries}"; then
     if ! check_license_versions; then
-      bad_artifacts=${bad_artifacts}+1
+      bad_artifacts+=1
       continue
     fi
-    license_count=$(awk '$0 == "META-INF/LICENSE" { n++ } END { print n+0 }' <<< "${entries}")
-    if [ "${license_count}" -ne 1 ]; then
+    count=$(awk '$0 == "META-INF/LICENSE" { n++ } END { print n+0 }' <<< "${entries}")
+    if [ "${count}" -ne 1 ]; then
       echo "[ERROR] Expected exactly one META-INF/LICENSE in '${artifact}'."
-      bad_artifacts=${bad_artifacts}+1
+      bad_artifacts+=1
     elif ! unzip -p "${artifact}" META-INF/LICENSE | cmp -s "${binary_license}" -; then
-      echo "[ERROR] Binary LICENSE differs or is missing a bundled attribution in '${artifact}'."
-      bad_artifacts=${bad_artifacts}+1
+      echo "[ERROR] Binary LICENSE differs from the expected content in '${artifact}'."
+      bad_artifacts+=1
     else
       echo "[INFO] Binary LICENSE matches: '$(basename "${artifact}")'"
     fi

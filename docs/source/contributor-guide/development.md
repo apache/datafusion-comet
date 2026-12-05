@@ -765,6 +765,23 @@ Spark profile (4.1) only; the nightly run covers the other Spark profiles, and t
 only run in the merge queue by default. See [Continuous Integration](ci.md) for the three tiers
 and the labels that opt a pull request into a queue-only or nightly suite.
 
+### 7. Regenerate the Binary LICENSE
+
+When the locked native dependencies change, regenerate the LICENSE for the Linux release JARs
+with [cargo-about](https://github.com/EmbarkStudios/cargo-about).
+
+```sh
+cargo install cargo-about --version 0.9.3 --locked --features cli
+cargo fetch --locked --manifest-path native/Cargo.toml
+dev/generate-binary-license.py
+dev/generate-binary-license.py --check
+```
+
+Review the changed entries and include the generated LICENSE in the dependency update. The
+generator reads the locked release dependency graph and adds vendored license files that Cargo
+metadata cannot describe. CI regenerates the file to check for drift, and Maven verifies its
+contents in the main and sources JARs.
+
 ### Pre-PR Summary
 
 ```sh

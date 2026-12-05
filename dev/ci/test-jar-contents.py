@@ -19,10 +19,8 @@
 
 """Test dev/ensure-jars-have-correct-contents.sh against real ZIP files.
 
-The checker reads native/Cargo.lock, pom.xml and dev/licenses/LICENSE-binary.txt relative to
-itself. Each test runs a copy of it in a temporary tree whose lock file and pom pin the versions
-that LICENSE-binary.txt names, so only test_license_matches_cargo_lock_and_pom reads the real
-lock file and pom.
+The checker reads pom.xml and dev/licenses/LICENSE-binary.txt
+relative to itself. Only test_license_matches_pom reads the repository POM.
 """
 
 from pathlib import Path
@@ -40,24 +38,9 @@ LICENSE = (ROOT / "dev/licenses/LICENSE-binary.txt").read_bytes()
 NATIVE_LIB = "org/apache/comet/linux/amd64/libcomet.so"
 
 
-def licensed_version(name, license_id, bundler=b"native Comet library"):
-    line = rb"^The %s bundles %s (\S+) \(%s\)\.$" % (bundler, name, license_id)
-    return re.search(line, LICENSE, re.M).group(1).decode()
-
-
-LZ4 = licensed_version(b"lz4_flex", b"MIT")
-ZSTD = licensed_version(b"Zstandard", b"BSD-3-Clause")
-JEMALLOC = licensed_version(b"jemalloc", b"BSD-2-Clause")
-PROTOBUF = licensed_version(b"protobuf-java", b"BSD-3-Clause", b"Comet JAR")
-
-
-def cargo_lock(packages):
-    return "version = 4\n" + "".join(
-        f'\n[[package]]\nname = "{name}"\nversion = "{version}"\n' for name, version in packages)
-
-
-JEMALLOC_SYS = ("tikv-jemalloc-sys", f"0.6.1+{JEMALLOC}-1-ge13ca993e8")
-LOCK = cargo_lock([("lz4_flex", LZ4), ("zstd-sys", f"2.1.2+zstd.{ZSTD}"), JEMALLOC_SYS])
+PROTOBUF = re.search(
+    rb"^The Comet JAR bundles protobuf-java (\S+) \(BSD-3-Clause\)\.$", LICENSE, re.M
+).group(1).decode()
 
 
 def pom(*protobuf_versions):
@@ -80,15 +63,10 @@ class JarContents(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.checker = self.root / "dev" / CHECKER.name
         (self.root / "dev/licenses").mkdir(parents=True)
-        (self.root / "native").mkdir()
         shutil.copy(CHECKER, self.checker)
         (self.root / "dev/licenses/LICENSE-binary.txt").write_bytes(LICENSE)
-        self.lock(LOCK)
         self.pom(pom(PROTOBUF))
         self.main = self.jar("main.jar")
-
-    def lock(self, text):
-        (self.root / "native/Cargo.lock").write_text(text)
 
     def pom(self, text):
         (self.root / "pom.xml").write_text(text)
@@ -148,19 +126,27 @@ class JarContents(unittest.TestCase):
         self.rejected([artifact], entry)
         self.rejected([self.main, artifact], entry)
 
-    def test_license_matches_cargo_lock_and_pom(self):
-        """Run the checker in place, so it reads the repository's native/Cargo.lock and pom.xml.
+    def test_license_matches_pom(self):
+        """Run the checker in place, so it reads the repository's pom.xml.
 
-        A bump of lz4_flex, of zstd-sys to a new Zstandard release, of tikv-jemalloc-sys to a new
-        jemalloc release, or of protobuf.version fails here, ahead of the build's own JAR check,
-        until LICENSE-binary.txt names the new version and its text.
+        A bump of protobuf.version fails here, ahead of the build's own JAR check, until
+        LICENSE-binary.txt names the new version and its text.
         """
         self.assertIn("Binary LICENSE matches", self.passed(self.main, checker=CHECKER))
 
     def test_main_and_sources_licenses_match(self):
-        sources = self.jar("sources.jar")
+        sources = self.jar("sources.jar", native=False)
         output = self.passed(self.main, sources)
         self.assertEqual(output.count("Binary LICENSE matches"), 2, output)
+
+    def test_sources_jar_without_native_library_still_requires_license(self):
+        sources = self.jar("sources.jar", native=False, licenses=())
+        self.failed([self.main, sources], "Expected exactly one META-INF/LICENSE")
+
+    def test_main_jar_without_native_library_still_requires_license(self):
+        main = self.jar("main-without-native.jar", native=False, licenses=())
+        sources = self.jar("sources.jar", native=False)
+        self.failed([main, sources], "Expected exactly one META-INF/LICENSE")
 
     def test_large_jar_listing(self):
         # A listing far beyond a pipe buffer, with libcomet first, so a grep -q on a pipe
@@ -176,7 +162,8 @@ class JarContents(unittest.TestCase):
     def test_jar_without_native_library_keeps_its_license(self):
         # Common and test-only jars carry no libcomet, so the binary LICENSE does not apply.
         common = self.jar("common.jar", native=False, licenses=())
-        self.assertNotIn("Binary LICENSE", self.passed(common))
+        output = self.passed(common)
+        self.assertNotIn("Binary LICENSE", output)
 
     def test_missing_or_duplicate_license(self):
         for licenses in [(), (LICENSE, LICENSE)]:
@@ -190,48 +177,19 @@ class JarContents(unittest.TestCase):
             # What 1.2.0-rc1 shipped: the Apache license alone.
             "apache only": (ROOT / "LICENSE.txt").read_bytes(),
             "no lz4_flex copyright": without_line(LICENSE, b"Copyright (c) 2020 Pascal Seitz"),
-            "no Zstandard copyright": without_line(LICENSE, b"Copyright (c) Meta Platforms"),
-            "no jemalloc copyright": without_line(LICENSE, b"Copyright (C) 2002-present Jason"),
-            "no protobuf-java copyright": without_line(LICENSE, b"Copyright 2008 Google Inc."),
+            "no AWS-LC copyright": without_line(
+                LICENSE, b"Copyright (c) 2015-2020 the fiat-crypto"),
+            "no protobuf-java copyright": without_line(
+                LICENSE, b"Copyright 2008 Google Inc.  All rights"),
         }
         for case, text in cases.items():
             with self.subTest(case):
                 artifact = self.jar("native.jar", licenses=(text,))
                 self.failed([artifact], "Binary LICENSE differs")
 
-    def test_locked_version_drift(self):
-        cases = {
-            "lz4_flex": [("lz4_flex", "0.14.1"), ("zstd-sys", f"2.1.2+zstd.{ZSTD}")],
-            "Zstandard": [("lz4_flex", LZ4), ("zstd-sys", "2.1.3+zstd.1.5.8")],
-            "jemalloc": [("lz4_flex", LZ4), ("zstd-sys", f"2.1.2+zstd.{ZSTD}"),
-                         ("tikv-jemalloc-sys", "0.6.2+5.3.1")],
-        }
-        for case, packages in cases.items():
-            with self.subTest(case):
-                self.lock(cargo_lock(packages))
-                self.failed([self.main], "Update LICENSE-binary.txt")
-
-    def test_unreadable_lock_versions(self):
-        cases = {
-            "missing": ([("zstd-sys", f"2.1.2+zstd.{ZSTD}")], "Expected one lz4_flex"),
-            "ambiguous": ([("lz4_flex", LZ4), ("lz4_flex", "0.13.1"),
-                           ("zstd-sys", f"2.1.2+zstd.{ZSTD}")], "Expected one lz4_flex"),
-            "no Zstandard": ([("lz4_flex", LZ4), ("zstd-sys", "2.1.2")],
-                             "Cannot read the vendored Zstandard version"),
-            "no tikv-jemalloc-sys": ([("lz4_flex", LZ4), ("zstd-sys", f"2.1.2+zstd.{ZSTD}")],
-                                     "Expected one tikv-jemalloc-sys"),
-            "no jemalloc": ([("lz4_flex", LZ4), ("zstd-sys", f"2.1.2+zstd.{ZSTD}"),
-                             ("tikv-jemalloc-sys", "0.6.1")],
-                            "Cannot read the vendored jemalloc version"),
-        }
-        for case, (packages, message) in cases.items():
-            with self.subTest(case):
-                self.lock(cargo_lock(packages))
-                self.failed([self.main], message)
-
     def test_bundled_protobuf_version_drift(self):
         self.pom(pom("3.25.6"))
-        self.failed([self.main], "Update LICENSE-binary.txt for bundled protobuf-java 3.25.6")
+        self.failed([self.main], "Update LICENSE-binary-jvm.txt for bundled protobuf-java 3.25.6")
 
     def test_unreadable_protobuf_version(self):
         for case, versions in {"missing": (), "ambiguous": (PROTOBUF, "3.25.6")}.items():

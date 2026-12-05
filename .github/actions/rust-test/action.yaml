@@ -33,6 +33,13 @@ runs:
         echo "PYO3_PYTHON=/tmp/comet-rust-python/bin/python" >> "$GITHUB_ENV"
         echo "PYTHONPATH=$(/tmp/comet-rust-python/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" >> "$GITHUB_ENV"
 
+    - name: Verify generated binary LICENSE
+      shell: bash
+      run: |
+        cargo install cargo-about --version 0.9.3 --locked --features cli
+        cargo fetch --locked --manifest-path native/Cargo.toml
+        python3 dev/generate-binary-license.py --check
+
     - name: Check Cargo clippy
       shell: bash
       run: |
