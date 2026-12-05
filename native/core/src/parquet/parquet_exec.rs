@@ -62,6 +62,7 @@ pub(crate) struct CometParquetScanOptions {
     /// Load the next file's footer and page index while the current file is read
     /// (`spark.comet.parquet.prefetchNextFileMetadata.enabled`).
     pub prefetch_next_file_metadata: bool,
+    pub account_page_memory: bool,
 }
 
 /// Initializes a DataSourceExec plan with a ParquetSource for Comet's native Parquet scan.
@@ -264,6 +265,13 @@ pub(crate) fn init_datasource_exec(
             metadata_cache,
             scan_io_source,
             parquet_source.metrics(),
+        )
+        .with_page_memory(
+            session_config
+                .get_extension::<CometParquetScanOptions>()
+                .filter(|options| options.account_page_memory)
+                .map(|_| &runtime_env.memory_pool),
+            session_config.batch_size(),
         )
         .with_spark_variant_schema(projects_variant)
         .with_require_field_ids(require_field_ids)
@@ -1605,13 +1613,157 @@ mod tests {
         let registered_metrics = metrics.clone_inner();
         let scan_io_metrics = registered_metrics
             .iter()
-            .filter(|metric| metric.value().name().starts_with("scan_io_"))
+            .filter(|metric| {
+                let name = metric.value().name();
+                name.starts_with("scan_io_") || name.starts_with("scan_decode_")
+            })
             .collect::<Vec<_>>();
-        assert_eq!(scan_io_metrics.len(), 12);
+        assert_eq!(scan_io_metrics.len(), 15);
         for metric in scan_io_metrics {
             assert!(metric.labels().is_empty());
             assert_eq!(metric.partition(), None);
         }
+    }
+
+    #[tokio::test]
+    async fn exported_string_batch_does_not_pin_page_memory() {
+        use arrow::array::{StringArray, StringViewArray};
+
+        let values = vec![
+            "skipped",
+            "long enough to reference an uncompressed Parquet page",
+        ];
+        check_export_releases_pages(
+            Arc::new(StringViewArray::from(values.clone())),
+            Arc::new(StringArray::from(values)),
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn exported_nested_strings_do_not_pin_plain_or_dictionary_pages() {
+        use arrow::array::{ArrayRef, ListArray, StringArray};
+        use arrow::buffer::{NullBuffer, OffsetBuffer};
+
+        let first = "first string stored outside an inline view";
+        let second = "second string stored outside an inline view";
+        let values = StringArray::from(vec![Some(first), Some(second), None, Some(first)]);
+        // After skipping the first row the fixture has a null list, an empty list,
+        // and a three-element list containing a null and a repeated dictionary value.
+        let make_list = |values: ArrayRef| {
+            Arc::new(ListArray::new(
+                Arc::new(Field::new("element", values.data_type().clone(), true)),
+                OffsetBuffer::new(vec![0, 1, 1, 1, 4].into()),
+                values,
+                Some(NullBuffer::from(vec![true, false, true, true])),
+            )) as ArrayRef
+        };
+        for (element, dictionary_encoded) in [
+            (DataType::Utf8View, false),
+            (
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                true,
+            ),
+        ] {
+            let physical = arrow::compute::cast(&values, &element).unwrap();
+            check_export_releases_pages(
+                make_list(physical),
+                make_list(Arc::new(values.clone())),
+                dictionary_encoded,
+            )
+            .await;
+        }
+    }
+
+    async fn check_export_releases_pages(
+        physical: arrow::array::ArrayRef,
+        expected: arrow::array::ArrayRef,
+        dictionary_encoded: bool,
+    ) {
+        use crate::execution::utils::SparkArrowConvert;
+        use arrow::ffi::{from_ffi, FFI_ArrowArray, FFI_ArrowSchema};
+        use datafusion::execution::memory_pool::{
+            MemoryPool, PeakRecordingPool, UnboundedMemoryPool,
+        };
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::prelude::SessionConfig;
+
+        let file_schema = Arc::new(Schema::new(vec![Field::new(
+            "s",
+            physical.data_type().clone(),
+            true,
+        )]));
+        let input = RecordBatch::try_new(Arc::clone(&file_schema), vec![physical]).unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let properties = WriterProperties::builder()
+            .set_dictionary_enabled(dictionary_encoded)
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(file.reopen().unwrap(), file_schema, Some(properties)).unwrap();
+        writer.write(&input).unwrap();
+        let metadata = writer.close().unwrap();
+        assert_eq!(
+            metadata
+                .row_group(0)
+                .column(0)
+                .dictionary_page_offset()
+                .is_some(),
+            dictionary_encoded
+        );
+
+        let pool = Arc::new(PeakRecordingPool::new(Arc::new(
+            UnboundedMemoryPool::default(),
+        )));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(pool.clone())
+            .build_arc()
+            .unwrap();
+        let config = SessionConfig::new().with_extension(Arc::new(CometParquetScanOptions {
+            prefetch_next_file_metadata: false,
+            account_page_memory: true,
+        }));
+        let ctx = Arc::new(SessionContext::new_with_config_rt(config, runtime));
+        let output = Arc::new(Schema::new(vec![Field::new(
+            "s",
+            expected.data_type().clone(),
+            true,
+        )]));
+        let scan = init_test_scan(
+            output.clone(),
+            output.clone(),
+            PartitionedFile::from_path(file.path().to_string_lossy().into_owned()).unwrap(),
+            None,
+            None,
+            &ctx,
+        );
+        let mut stream = scan.execute(0, ctx.task_ctx()).unwrap();
+        let batch = stream.next().await.unwrap().unwrap();
+        let mut array = FFI_ArrowArray::empty();
+        let mut schema = FFI_ArrowSchema::empty();
+        batch
+            .column(0)
+            .slice(1, expected.len() - 1)
+            .to_data()
+            .move_to_spark(
+                output.field(0),
+                &mut array as *mut _ as i64,
+                &mut schema as *mut _ as i64,
+            )
+            .unwrap();
+        drop(batch);
+        assert!(stream.next().await.is_none());
+        drop(stream);
+        drop(scan);
+        assert!(pool.peak_reserved() > 0);
+        assert_eq!(pool.reserved(), 0, "Spark still owns the exported array");
+        assert_eq!(array.offset(), 0);
+        for i in 0..array.num_children() {
+            assert_eq!(array.child(i).offset(), 0);
+        }
+        // SAFETY: move_to_spark initialized both C data objects from this batch.
+        let imported = unsafe { from_ffi(array, &schema) }.unwrap();
+        assert_eq!(imported, expected.slice(1, expected.len() - 1).to_data());
     }
 
     #[tokio::test]
@@ -1630,12 +1782,14 @@ mod tests {
             .cache_manager
             .get_file_metadata_cache();
         let metrics = ExecutionPlanMetricsSet::new();
+        let pool = Arc::clone(&session_ctx.runtime_env().memory_pool);
         let factory = EagerPageIndexReaderFactory::new(
             store,
             metadata_cache,
             ScanIoSource::ObjectStore,
             &metrics,
-        );
+        )
+        .with_page_memory(Some(&pool), 8192);
         let mut reader = factory
             .create_reader(
                 0,
@@ -1650,6 +1804,14 @@ mod tests {
             .unwrap();
 
         assert_eq!(buffers.iter().map(Bytes::len).sum::<usize>(), 128);
+        assert_eq!(pool.reserved(), file_size);
+        let last_byte = buffers[1].slice(1..2);
+        drop(buffers);
+        drop(reader);
+        drop(factory);
+        assert_eq!(pool.reserved(), file_size);
+        drop(last_byte);
+        assert_eq!(pool.reserved(), 0);
         assert_eq!(reader_metric(&metrics, "bytes_scanned"), 128);
         assert_eq!(reader_metric(&metrics, "scan_io_data_bytes"), 128);
         assert_eq!(reader_metric(&metrics, "scan_io_metadata_bytes"), 0);

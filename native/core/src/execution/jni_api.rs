@@ -144,7 +144,7 @@ use crate::execution::memory_pools::logging_pool::LoggingMemoryPool;
 use crate::execution::spark_config::{
     SparkConfig, COMET_DEBUG_ENABLED, COMET_DEBUG_MEMORY,
     COMET_EXEC_AGGREGATE_SKIP_PARTIAL_ENABLED, COMET_EXEC_SPILL_COMPRESSION_CODEC,
-    COMET_EXPLAIN_NATIVE_ENABLED, COMET_MAX_TEMP_DIRECTORY_SIZE,
+    COMET_EXPLAIN_NATIVE_ENABLED, COMET_MAX_TEMP_DIRECTORY_SIZE, COMET_PARQUET_PAGE_MEMORY_ENABLED,
     COMET_PARQUET_PREFETCH_NEXT_FILE_METADATA_ENABLED, COMET_PARQUET_ROW_FILTER_PUSHDOWN_ENABLED,
     COMET_STRICT_TIMESTAMP_LABELS, COMET_TRACING_ENABLED, SPARK_EXECUTOR_CORES,
 };
@@ -1117,6 +1117,7 @@ fn prepare_datafusion_session_context(
     // Native Parquet scan options that DataFusion has no setting for travel as a session config
     // extension, which every scan in the plan reads.
     session_config = session_config.with_extension(Arc::new(CometParquetScanOptions {
+        account_page_memory: spark_config.get_bool(COMET_PARQUET_PAGE_MEMORY_ENABLED),
         prefetch_next_file_metadata: spark_config
             .get_bool(COMET_PARQUET_PREFETCH_NEXT_FILE_METADATA_ENABLED),
     }));
