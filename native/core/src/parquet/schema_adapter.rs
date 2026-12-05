@@ -389,6 +389,8 @@ fn reject_on_non_empty_expr(
 enum ConversionCheck {
     /// Spark has an updater for the pair (for a same-shape complex pair: for every leaf).
     Accept,
+    /// Accepted, with at least one requested timestamp requiring checked scaling.
+    ScaleMillis,
     /// Spark rejects the pair, but only while decoding a row group, so the rejection is
     /// deferred to runtime via [`RejectOnNonEmpty`] (SPARK-26709). A file with nothing to
     /// decode, empty or with every row group pruned, reads. Carries the offending
@@ -457,6 +459,15 @@ fn check_leaf_conversion(
             ));
         }
     } else if spark_has_updater(physical_type, target_type, options, nanos_timestamp) {
+        if matches!(
+            (physical_type, target_type),
+            (
+                DataType::Timestamp(TimeUnit::Millisecond, _),
+                DataType::Timestamp(TimeUnit::Microsecond, _)
+            )
+        ) {
+            return Ok(ConversionCheck::ScaleMillis);
+        }
         return Ok(ConversionCheck::Accept);
     }
     Ok(ConversionCheck::RejectOnNonEmpty {
@@ -661,7 +672,9 @@ fn combine_checks(
     let mut combined = ConversionCheck::Accept;
     for check in checks {
         let check = check?;
-        if matches!(combined, ConversionCheck::Accept) {
+        if !matches!(combined, ConversionCheck::RejectOnNonEmpty { .. })
+            && !matches!(check, ConversionCheck::Accept)
+        {
             combined = check;
         }
     }
@@ -706,6 +719,33 @@ fn check_field_conversion(
         options,
         is_nanos_timestamp(physical_field),
     )
+}
+
+// Reuse the decoder's field matching. A millisecond sibling of a projected
+// microsecond leaf must not change batching when that sibling was pruned.
+// Once a scan opts in, a projected flat timestamp can fail in the same batch.
+pub(super) fn projects_millis(
+    physical: &Schema,
+    required: &Schema,
+    options: &SparkParquetOptions,
+) -> bool {
+    let Ok(indices) = match_struct_fields(physical.fields(), required.fields(), options) else {
+        // Leave schema errors to the reader.
+        return false;
+    };
+    required
+        .fields()
+        .iter()
+        .zip(indices.into_owned())
+        .any(|(field, index)| {
+            index.is_some_and(|i| {
+                let source = physical.field(i);
+                matches!(
+                    check_field_conversion(source, field.data_type(), source.name(), options),
+                    Ok(ConversionCheck::ScaleMillis)
+                )
+            })
+        })
 }
 
 /// Whether the footer check marked `field` as a `TIMESTAMP(NANOS)` leaf.
@@ -1301,7 +1341,7 @@ impl SparkPhysicalExprAdapter {
                             physical_field.name(),
                             &self.parquet_options,
                         )? {
-                            ConversionCheck::Accept => {}
+                            ConversionCheck::Accept | ConversionCheck::ScaleMillis => {}
                             ConversionCheck::RejectOnNonEmpty {
                                 column,
                                 physical_type: leaf_physical_type,
@@ -1421,7 +1461,7 @@ impl SparkPhysicalExprAdapter {
                 input_field.name(),
                 &self.parquet_options,
             )? {
-                ConversionCheck::Accept => {}
+                ConversionCheck::Accept | ConversionCheck::ScaleMillis => {}
                 ConversionCheck::RejectOnNonEmpty {
                     column,
                     physical_type: leaf_physical_type,
@@ -3048,6 +3088,7 @@ pub(crate) mod test {
     ) -> Result<RecordBatch, DataFusionError> {
         let mut spark_parquet_options = SparkParquetOptions::new(EvalMode::Legacy, "UTC");
         spark_parquet_options.allow_cast_unsigned_ints = true;
+        spark_parquet_options.spark_timestamp_batches = true;
         let mut stream = scan_parquet(batch, required_schema, spark_parquet_options)?;
         stream.next().await.unwrap()
     }
@@ -4572,6 +4613,69 @@ pub(crate) mod test {
             values.values().to_vec(),
             vec![1_000_000i64, 2_000_000, 3_000_000]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn only_projected_millis_need_spark_batches() {
+        let millis = DataType::Timestamp(TimeUnit::Millisecond, None);
+        let micros = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let schema =
+            |fields| Schema::new(vec![Field::new("s", list_type(struct_type(fields)), true)]);
+        let required = schema(vec![("ts", micros.clone())]);
+        let options = default_options();
+        let unused = schema(vec![("ts", micros.clone()), ("unused", millis.clone())]);
+        assert!(!super::projects_millis(&unused, &required, &options));
+        let dictionary = DataType::Dictionary(Box::new(DataType::Int32), Box::new(millis.clone()));
+        for ty in [millis, dictionary] {
+            let selected = schema(vec![("unused", micros.clone()), ("ts", ty)]);
+            assert!(super::projects_millis(&selected, &required, &options));
+        }
+    }
+
+    #[tokio::test]
+    async fn nested_dictionary_timestamp_millis_checks_overflow() -> Result<(), DataFusionError> {
+        use datafusion_comet_common::{error_chain, SparkError};
+
+        let millis: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![Some(0), None, Some(0), Some(1)]),
+            Arc::new(TimestampMillisecondArray::from(vec![7, i64::MAX])),
+        )?);
+        let batch = struct_batch(Field::new("ts", millis.data_type().clone(), true), millis)?;
+        let schema = struct_schema(vec![Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            true,
+        )]);
+
+        let valid = roundtrip(&batch.slice(0, 3), Arc::clone(&schema)).await?;
+        let values = valid.column(0).as_struct().column(0);
+        assert_eq!(
+            values.as_primitive::<TimestampMicrosecondType>(),
+            &TimestampMicrosecondArray::from(vec![Some(7_000), None, Some(7_000)])
+        );
+
+        let err = roundtrip(&batch, Arc::clone(&schema)).await.unwrap_err();
+        assert!(
+            matches!(
+                error_chain(&err).find_map(|e| e.downcast_ref::<SparkError>()),
+                Some(SparkError::ParquetTimestampOverflow { .. })
+            ),
+            "{err}"
+        );
+
+        let mut filtered = default_options();
+        filtered.spark_timestamp_batches = true;
+        filtered.checked_timestamp_overflow = false;
+        for options in [default_options(), filtered] {
+            let mut stream = scan_parquet(&batch, Arc::clone(&schema), options)?;
+            let unchecked = stream.next().await.unwrap()?;
+            let values = unchecked.column(0).as_struct().column(0);
+            assert_eq!(
+                values.as_primitive::<TimestampMicrosecondType>(),
+                &TimestampMicrosecondArray::from(vec![Some(7_000), None, Some(7_000), None])
+            );
+        }
         Ok(())
     }
 
