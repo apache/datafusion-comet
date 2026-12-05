@@ -65,7 +65,7 @@ use super::{
 };
 use crate::{
     execution::{
-        operators::{ExecutionError, MinMaxReaderFilterExec},
+        operators::{ExecutionError, MinMaxReaderFilterExec, RangeAggregateExec},
         serde::to_arrow_datatype,
         spark_plan::SparkPlan,
     },
@@ -290,7 +290,18 @@ impl OperatorBuilder for HashAggBuilder {
             Arc::clone(&child.native_plan),
             Arc::clone(&schema),
         )?;
-        let aggregate: Arc<dyn ExecutionPlan> = if agg.dynamic_filter_enabled {
+        // The range rewrite gives every AVG the same finite domain. Keep one running
+        // sum per range for the entire partition, even under memory pressure.
+        let ranges = agg
+            .agg_exprs
+            .iter()
+            .find_map(|expr| match &expr.expr_struct {
+                Some(AggExprStruct::Avg(avg)) if avg.range_count > 0 => Some(avg.range_count),
+                _ => None,
+            });
+        let aggregate: Arc<dyn ExecutionPlan> = if let Some(ranges) = ranges {
+            Arc::new(RangeAggregateExec::try_new(aggregate, ranges as usize)?)
+        } else if agg.dynamic_filter_enabled {
             match MinMaxReaderFilterExec::try_new(
                 &aggregate,
                 planner.session_ctx.copied_config().options(),
