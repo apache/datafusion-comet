@@ -780,6 +780,17 @@ object CometConf extends ShimCometConf {
       .bytesConf(ByteUnit.BYTE)
       .createOptional
 
+  val COMET_EXEC_AGGREGATE_GROUPING_SETS_ENABLED: ConfigEntry[Boolean] =
+    conf(s"$COMET_EXEC_CONFIG_PREFIX.aggregate.groupingSets.enabled")
+      .category(CATEGORY_EXEC)
+      .doc(
+        "Share aggregate inputs across eligible grouping sets with fixed-width keys and " +
+          "aggregate states. This avoids repeated expression evaluation but can increase peak " +
+          "memory when many keys are distinct. Disable to process each grouping set separately " +
+          s"in the same Comet partial aggregate. $TUNING_GUIDE.")
+      .booleanConf
+      .createWithDefault(true)
+
   val COMET_EXEC_AGGREGATE_SKIP_PARTIAL_ENABLED: ConfigEntry[Boolean] =
     conf(s"$COMET_EXEC_CONFIG_PREFIX.aggregate.skipPartial.enabled")
       .category(CATEGORY_EXEC)
