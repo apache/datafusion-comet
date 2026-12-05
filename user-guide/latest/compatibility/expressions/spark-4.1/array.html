@@ -916,9 +916,9 @@ under the License.
 <!--BEGIN:EXPR_COMPAT[array]-->
 <section id="arrayappend">
 <h2>ArrayAppend<a class="headerlink" href="#arrayappend" title="Link to this heading">#</a></h2>
-<p>The following cases are not supported by Comet and always fall back to Spark, regardless of any <code class="docutils literal notranslate"><span class="pre">allowIncompatible</span></code> setting:</p>
+<p>The following cases have no native implementation and always run in the JVM using Spark’s code-generated implementation (inside the Comet pipeline):</p>
 <ul class="simple">
-<li><p>array_append with a nullable array and a nondeterministic operand such as <code class="docutils literal notranslate"><span class="pre">rand()</span></code>: the native NULL guard evaluates the operands more than once, on subsets of the rows</p></li>
+<li><p>With a nullable array, Comet has no native path for a nondeterministic operand such as <code class="docutils literal notranslate"><span class="pre">rand()</span></code> or <code class="docutils literal notranslate"><span class="pre">monotonically_increasing_id()</span></code>, because the native <code class="docutils literal notranslate"><span class="pre">NULL</span></code> guard would evaluate it twice.</p></li>
 </ul>
 </section>
 <section id="arraycontains">
@@ -992,9 +992,20 @@ under the License.
 </section>
 <section id="arrayszip">
 <h2>ArraysZip<a class="headerlink" href="#arrayszip" title="Link to this heading">#</a></h2>
-<p>The following cases are not supported by Comet and always fall back to Spark, regardless of any <code class="docutils literal notranslate"><span class="pre">allowIncompatible</span></code> setting:</p>
+<p>The following cases have no native implementation and always run in the JVM using Spark’s code-generated implementation (inside the Comet pipeline):</p>
 <ul class="simple">
-<li><p>Not all input data types are supported; falls back to Spark for unsupported types</p></li>
+<li><p>An array whose element type is a map, a day-time or year-month interval, a variant, a <code class="docutils literal notranslate"><span class="pre">TIME</span></code> value or a user-defined type has no native <code class="docutils literal notranslate"><span class="pre">arrays_zip</span></code> kernel, and neither does a struct or inner array that holds one of those.</p></li>
+<li><p>Comet has no native path for a nondeterministic operand such as <code class="docutils literal notranslate"><span class="pre">rand()</span></code> or <code class="docutils literal notranslate"><span class="pre">monotonically_increasing_id()</span></code>, because the native <code class="docutils literal notranslate"><span class="pre">NULL</span></code> guard would evaluate it twice.</p></li>
+</ul>
+</section>
+<section id="elementat">
+<h2>ElementAt<a class="headerlink" href="#elementat" title="Link to this heading">#</a></h2>
+<p>The following cases have no native implementation and always run in the JVM using Spark’s code-generated implementation (inside the Comet pipeline):</p>
+<ul class="simple">
+<li><p>ANSI mode with a nullable nondeterministic array or map operand: a native lookup evaluates the index over the whole batch, where Spark skips it on the rows whose operand is NULL</p></li>
+<li><p>Spark looks a key up in its SQL ordering, so <code class="docutils literal notranslate"><span class="pre">-0.0</span></code> matches a <code class="docutils literal notranslate"><span class="pre">+0.0</span></code> key and all <code class="docutils literal notranslate"><span class="pre">NaN</span></code>s match each other; Comet’s native map lookup compares the raw Arrow values.</p></li>
+<li><p>Comet’s native map lookup compares string keys as <code class="docutils literal notranslate"><span class="pre">UTF8_BINARY</span></code> and cannot honour a non-default collation.</p></li>
+<li><p>Comet’s native <code class="docutils literal notranslate"><span class="pre">map_extract</span></code> casts the lookup key to the map’s exact Arrow key type, which cannot reproduce Spark’s equality for a complex key type (for example a <code class="docutils literal notranslate"><span class="pre">NULL</span></code> inside the lookup key aborts the cast against a non-nullable nested component).</p></li>
 </ul>
 </section>
 <section id="sequence">
@@ -1014,6 +1025,13 @@ under the License.
 <p>The following cases are not supported by Comet and always fall back to Spark, regardless of any <code class="docutils literal notranslate"><span class="pre">allowIncompatible</span></code> setting:</p>
 <ul class="simple">
 <li><p>shuffle requires a resolved random seed</p></li>
+</ul>
+</section>
+<section id="size">
+<h2>Size<a class="headerlink" href="#size" title="Link to this heading">#</a></h2>
+<p>The following cases have no native implementation and always run in the JVM using Spark’s code-generated implementation (inside the Comet pipeline):</p>
+<ul class="simple">
+<li><p>Comet has no native path for a nondeterministic operand such as <code class="docutils literal notranslate"><span class="pre">rand()</span></code> or <code class="docutils literal notranslate"><span class="pre">monotonically_increasing_id()</span></code>, because the native <code class="docutils literal notranslate"><span class="pre">NULL</span></code> guard would evaluate it twice.</p></li>
 </ul>
 <!--END:EXPR_COMPAT-->
 </section>
@@ -1077,8 +1095,10 @@ under the License.
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#arrayunion">ArrayUnion</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#arraysoverlap">ArraysOverlap</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#arrayszip">ArraysZip</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#elementat">ElementAt</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#sequence">Sequence</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#shuffle">Shuffle</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#size">Size</a></li>
 </ul>
   </nav></div>
 

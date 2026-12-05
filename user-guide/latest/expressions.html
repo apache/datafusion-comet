@@ -1335,8 +1335,8 @@ expressions. The following function families are <strong>not currently planned</
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">array_append</span></code></p></td>
 <td><p>✅</p></td>
-<td><p>Native</p></td>
-<td><p></p></td>
+<td><p>Hybrid</p></td>
+<td><p>On Spark 3.x, a nondeterministic operand over a nullable array routes through the JVM codegen dispatcher. Spark 4.0+ rewrites <code class="docutils literal notranslate"><span class="pre">array_append</span></code> to <code class="docutils literal notranslate"><span class="pre">array_insert</span></code>.</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">array_compact</span></code></p></td>
 <td><p>✅</p></td>
@@ -1415,13 +1415,13 @@ expressions. The following function families are <strong>not currently planned</
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">arrays_zip</span></code></p></td>
 <td><p>✅</p></td>
-<td><p>Native</p></td>
-<td><p></p></td>
+<td><p>Hybrid</p></td>
+<td><p>A nondeterministic child, and an array whose elements hold a map, a day-time or year-month interval, or a <code class="docutils literal notranslate"><span class="pre">TIME</span></code> value, route through the JVM codegen dispatcher. Variant and user-defined type elements fall back to Spark.</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">element_at</span></code></p></td>
 <td><p>✅</p></td>
-<td><p>Native</p></td>
-<td><p></p></td>
+<td><p>Hybrid</p></td>
+<td><p>Under ANSI mode, a nondeterministic nullable array routes through the JVM codegen dispatcher</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">flatten</span></code></p></td>
 <td><p>✅</p></td>
@@ -1552,8 +1552,8 @@ expressions. The following function families are <strong>not currently planned</
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">cardinality</span></code></p></td>
 <td><p>✅</p></td>
-<td><p>Native</p></td>
-<td><p></p></td>
+<td><p>Hybrid</p></td>
+<td><p>A nondeterministic child routes through the JVM codegen dispatcher</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">concat</span></code></p></td>
 <td><p>✅</p></td>
@@ -1567,8 +1567,8 @@ expressions. The following function families are <strong>not currently planned</
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">size</span></code></p></td>
 <td><p>✅</p></td>
-<td><p>Native</p></td>
-<td><p></p></td>
+<td><p>Hybrid</p></td>
+<td><p>A nondeterministic child routes through the JVM codegen dispatcher</p></td>
 </tr>
 </tbody>
 </table>
@@ -2345,8 +2345,8 @@ expressions. The following function families are <strong>not currently planned</
 <tbody>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">element_at</span></code></p></td>
 <td><p>✅</p></td>
-<td><p>Native</p></td>
-<td><p></p></td>
+<td><p>Hybrid</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">FLOAT</span></code>, <code class="docutils literal notranslate"><span class="pre">DOUBLE</span></code>, array, map, and struct keys, keys with a non-default string collation, and a nondeterministic nullable map under ANSI mode, route through the JVM codegen dispatcher. <code class="docutils literal notranslate"><span class="pre">map[key]</span></code> does the same for those key types.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">map</span></code></p></td>
 <td><p>✅</p></td>
@@ -2371,7 +2371,7 @@ expressions. The following function families are <strong>not currently planned</
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">map_from_arrays</span></code></p></td>
 <td><p>✅</p></td>
 <td><p>Hybrid</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">FLOAT</span></code> or <code class="docutils literal notranslate"><span class="pre">DOUBLE</span></code> keys and <code class="docutils literal notranslate"><span class="pre">spark.sql.mapKeyDedupPolicy=LAST_WIN</span></code> route through the JVM codegen dispatcher (<a class="reference internal" href="#compatibility/expressions/map.md"><span class="xref myst">details</span></a>)</p></td>
+<td><p>A nondeterministic operand, <code class="docutils literal notranslate"><span class="pre">FLOAT</span></code> or <code class="docutils literal notranslate"><span class="pre">DOUBLE</span></code> keys, and <code class="docutils literal notranslate"><span class="pre">spark.sql.mapKeyDedupPolicy=LAST_WIN</span></code> route through the JVM codegen dispatcher (<a class="reference internal" href="#compatibility/expressions/map.md"><span class="xref myst">details</span></a>)</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">map_from_entries</span></code></p></td>
 <td><p>✅</p></td>

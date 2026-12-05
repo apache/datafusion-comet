@@ -23,9 +23,9 @@ under the License.
 
 ## ArrayAppend
 
-The following cases are not supported by Comet and always fall back to Spark, regardless of any `allowIncompatible` setting:
+The following cases have no native implementation and always run in the JVM using Spark's code-generated implementation (inside the Comet pipeline):
 
-- array_append with a nullable array and a nondeterministic operand such as `rand()`: the native NULL guard evaluates the operands more than once, on subsets of the rows
+- With a nullable array, Comet has no native path for a nondeterministic operand such as `rand()` or `monotonically_increasing_id()`, because the native `NULL` guard would evaluate it twice.
 
 ## ArrayContains
 
@@ -89,9 +89,19 @@ For applicable cases that are not selected for native execution automatically, `
 
 ## ArraysZip
 
-The following cases are not supported by Comet and always fall back to Spark, regardless of any `allowIncompatible` setting:
+The following cases have no native implementation and always run in the JVM using Spark's code-generated implementation (inside the Comet pipeline):
 
-- Not all input data types are supported; falls back to Spark for unsupported types
+- An array whose element type is a map, a day-time or year-month interval, a variant, a `TIME` value or a user-defined type has no native `arrays_zip` kernel, and neither does a struct or inner array that holds one of those.
+- Comet has no native path for a nondeterministic operand such as `rand()` or `monotonically_increasing_id()`, because the native `NULL` guard would evaluate it twice.
+
+## ElementAt
+
+The following cases have no native implementation and always run in the JVM using Spark's code-generated implementation (inside the Comet pipeline):
+
+- ANSI mode with a nullable nondeterministic array or map operand: a native lookup evaluates the index over the whole batch, where Spark skips it on the rows whose operand is NULL
+- Spark looks a key up in its SQL ordering, so `-0.0` matches a `+0.0` key and all `NaN`s match each other; Comet's native map lookup compares the raw Arrow values.
+- Comet's native map lookup compares string keys as `UTF8_BINARY` and cannot honour a non-default collation.
+- Comet's native `map_extract` casts the lookup key to the map's exact Arrow key type, which cannot reproduce Spark's equality for a complex key type (for example a `NULL` inside the lookup key aborts the cast against a non-nullable nested component).
 
 ## Sequence
 
@@ -109,4 +119,10 @@ The following cases have no native implementation and always run in the JVM usin
 The following cases are not supported by Comet and always fall back to Spark, regardless of any `allowIncompatible` setting:
 
 - shuffle requires a resolved random seed
+
+## Size
+
+The following cases have no native implementation and always run in the JVM using Spark's code-generated implementation (inside the Comet pipeline):
+
+- Comet has no native path for a nondeterministic operand such as `rand()` or `monotonically_increasing_id()`, because the native `NULL` guard would evaluate it twice.
 <!--END:EXPR_COMPAT-->

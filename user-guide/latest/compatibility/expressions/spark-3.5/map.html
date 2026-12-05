@@ -924,6 +924,15 @@ IEEE total ordering for floating-point, which differs from Spark’s <code class
 <code class="docutils literal notranslate"><span class="pre">NaN</span></code> and <code class="docutils literal notranslate"><span class="pre">-0.0</span></code>.</p>
 <!--BEGIN:EXPR_COMPAT[map]-->
 </section>
+<section id="getmapvalue">
+<h2>GetMapValue<a class="headerlink" href="#getmapvalue" title="Link to this heading">#</a></h2>
+<p>The following cases have no native implementation and always run in the JVM using Spark’s code-generated implementation (inside the Comet pipeline):</p>
+<ul class="simple">
+<li><p>Spark looks a key up in its SQL ordering, so <code class="docutils literal notranslate"><span class="pre">-0.0</span></code> matches a <code class="docutils literal notranslate"><span class="pre">+0.0</span></code> key and all <code class="docutils literal notranslate"><span class="pre">NaN</span></code>s match each other; Comet’s native map lookup compares the raw Arrow values.</p></li>
+<li><p>Comet’s native map lookup compares string keys as <code class="docutils literal notranslate"><span class="pre">UTF8_BINARY</span></code> and cannot honour a non-default collation.</p></li>
+<li><p>Comet’s native <code class="docutils literal notranslate"><span class="pre">map_extract</span></code> casts the lookup key to the map’s exact Arrow key type, which cannot reproduce Spark’s equality for a complex key type (for example a <code class="docutils literal notranslate"><span class="pre">NULL</span></code> inside the lookup key aborts the cast against a non-nullable nested component).</p></li>
+</ul>
+</section>
 <section id="mapfromarrays">
 <h2>MapFromArrays<a class="headerlink" href="#mapfromarrays" title="Link to this heading">#</a></h2>
 <p>The following differences from Spark are always present and do not require any additional configuration:</p>
@@ -934,6 +943,10 @@ IEEE total ordering for floating-point, which differs from Spark’s <code class
 <ul class="simple">
 <li><p>Spark finds duplicate map keys that hold a <code class="docutils literal notranslate"><span class="pre">FLOAT</span></code> or <code class="docutils literal notranslate"><span class="pre">DOUBLE</span></code> by value, so NaNs with different bits are one key, and so are <code class="docutils literal notranslate"><span class="pre">-0.0</span></code> and <code class="docutils literal notranslate"><span class="pre">0.0</span></code> inside a struct or array key. From Spark 4.0, a <code class="docutils literal notranslate"><span class="pre">-0.0</span></code> key is also normalized to <code class="docutils literal notranslate"><span class="pre">0.0</span></code>, unless <code class="docutils literal notranslate"><span class="pre">spark.sql.legacy.disableMapKeyNormalization</span></code> is set. Comet’s native map construction compares the keys’ bits (<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/6549">#6549</a>).</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">spark.sql.mapKeyDedupPolicy</span></code> is set to <code class="docutils literal notranslate"><span class="pre">LAST_WIN</span></code>; Comet’s native map construction does not implement LAST_WIN dedup semantics.</p></li>
+</ul>
+<p>The following cases have no native implementation and always run in the JVM using Spark’s code-generated implementation (inside the Comet pipeline):</p>
+<ul class="simple">
+<li><p>Comet has no native path for a nondeterministic operand such as <code class="docutils literal notranslate"><span class="pre">rand()</span></code> or <code class="docutils literal notranslate"><span class="pre">monotonically_increasing_id()</span></code>, because the native <code class="docutils literal notranslate"><span class="pre">NULL</span></code> guard would evaluate it twice.</p></li>
 </ul>
 </section>
 <section id="mapfromentries">
@@ -1009,6 +1022,7 @@ IEEE total ordering for floating-point, which differs from Spark’s <code class
   <nav class="bd-toc-nav page-toc" aria-labelledby="pst-page-navigation-heading-2">
     <ul class="visible nav section-nav flex-column">
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mapsort-spark-4-0">MapSort (Spark 4.0+)</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#getmapvalue">GetMapValue</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mapfromarrays">MapFromArrays</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mapfromentries">MapFromEntries</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#stringtomap">StringToMap</a></li>

@@ -32,6 +32,14 @@ IEEE total ordering for floating-point, which differs from Spark's `Double.compa
 
 <!--BEGIN:EXPR_COMPAT[map]-->
 
+## GetMapValue
+
+The following cases have no native implementation and always run in the JVM using Spark's code-generated implementation (inside the Comet pipeline):
+
+- Spark looks a key up in its SQL ordering, so `-0.0` matches a `+0.0` key and all `NaN`s match each other; Comet's native map lookup compares the raw Arrow values.
+- Comet's native map lookup compares string keys as `UTF8_BINARY` and cannot honour a non-default collation.
+- Comet's native `map_extract` casts the lookup key to the map's exact Arrow key type, which cannot reproduce Spark's equality for a complex key type (for example a `NULL` inside the lookup key aborts the cast against a non-nullable nested component).
+
 ## MapFromArrays
 
 The following differences from Spark are always present and do not require any additional configuration:
@@ -42,6 +50,10 @@ By default, `MapFromArrays` is evaluated in the JVM using Spark's own code-gener
 
 - Spark finds duplicate map keys that hold a `FLOAT` or `DOUBLE` by value, so NaNs with different bits are one key, and so are `-0.0` and `0.0` inside a struct or array key. From Spark 4.0, a `-0.0` key is also normalized to `0.0`, unless `spark.sql.legacy.disableMapKeyNormalization` is set. Comet's native map construction compares the keys' bits ([#6549](https://github.com/apache/datafusion-comet/issues/6549)).
 - `spark.sql.mapKeyDedupPolicy` is set to `LAST_WIN`; Comet's native map construction does not implement LAST_WIN dedup semantics.
+
+The following cases have no native implementation and always run in the JVM using Spark's code-generated implementation (inside the Comet pipeline):
+
+- Comet has no native path for a nondeterministic operand such as `rand()` or `monotonically_increasing_id()`, because the native `NULL` guard would evaluate it twice.
 
 ## MapFromEntries
 
