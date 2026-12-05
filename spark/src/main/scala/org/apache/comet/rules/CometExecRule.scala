@@ -1002,20 +1002,13 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
       case sub: SubqueryBroadcastExec =>
         sub.child match {
           case b: BroadcastExchangeExec =>
-            // The BroadcastExchangeExec child is a Comet columnar-to-row transition wrapping
-            // a Comet plan. Strip the row transition to get the columnar Comet plan.
-            // CometColumnarToRowExec is CodegenSupport, so by the time this rule sees the
-            // subquery plan it is compiled into WholeStageCodegenExec(CometColumnarToRowExec(
-            // InputAdapter(cometPlan))).
-            val cometChild = b.child match {
-              case c2r: CometColumnarToRowExec => c2r.child
-              case WholeStageCodegenExec(c2r: CometColumnarToRowExec) =>
-                c2r.child match {
-                  case InputAdapter(child) => child
-                  case other => other
-                }
+            // Spark prepares the pruning subquery's build as a separate plan. Its broadcast
+            // never calls executeCollect, so discard the collection wrapper before matching.
+            val build = b.child match {
+              case CometParquetResultExec(child) => child
               case other => other
             }
+            val cometChild = CometColumnarToRowExec.columnarInput(build).getOrElse(build)
             if (cometChild.isInstanceOf[CometNativeExec]) {
               logInfo(
                 "Converting SubqueryBroadcastExec to " +
