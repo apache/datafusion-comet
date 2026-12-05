@@ -73,13 +73,33 @@ import org.apache.comet.udf.codegen.CometScalaUDFCodegen
  * }}}
  * Results will be written to "spark/benchmarks/CometCodegenDispatchBenchmark-**results.txt".
  *
- * Map lookups have a separate, strict-checked matrix. Pass `--map-lookups` for warmed tables,
- * optionally `--case=get_map_value-double-4-lookup` to select one case or `--check-only` to
- * validate without timing. For first use, launch a fresh JVM per case and arm with, for example,
- * `--map-lookups --case=get_map_value-double-4-lookup --first-use=dispatch`. The other arms are
- * `fallback` and `spark`. This measures first and second query execution on 1024 rows before
- * answer/route checks; it does not run the warmed tables. Never combine cold cases in one JVM:
- * map sizes and native sibling expressions can share the same compiled lookup source.
+ * Pass the bare flags `--map-lookups` for warmed timing or `--map-lookups --check-only` for
+ * validation after the Make target's `--`. GNU Make treats `--case=...` and `--first-use=...` as
+ * variable assignments.
+ *
+ * To select a case or measure first use, run these commands from the repository root with a
+ * supported `JAVA_HOME`. Each invocation launches a fresh JVM.
+ * {{{
+ * make release PROFILES=-Pspark-4.1
+ * comet_bench_opts=$(make -s print-benchmark-args BENCH_HEAP=4g PROFILES=-Pspark-4.1 | sed -n 's/^MAVEN_OPTS=//p')
+ * export COMET_CONF_DIR="$PWD/conf"
+ * run_map_lookup_benchmark() (
+ *   cd spark &&
+ *     ../mvnw exec:exec -Pspark-4.1 -Dexec.classpathScope=test \
+ *       -Dexec.executable="$JAVA_HOME/bin/java" \
+ *       -Dexec.args="$comet_bench_opts -classpath %classpath org.apache.spark.sql.benchmark.CometCodegenDispatchBenchmark --map-lookups $*"
+ * )
+ * run_map_lookup_benchmark --case=get_map_value-double-4-lookup --check-only
+ * for arm in dispatch fallback spark; do
+ *   run_map_lookup_benchmark --case=get_map_value-double-4-lookup "--first-use=$arm"
+ * done
+ * }}}
+ *
+ * Check-only prints `PASS map answers/routes` for the selected case and all three arms at 1024
+ * and 65536 rows. First-use prints `FIRST_USE` for the selected `case` and `arm`, with `run=1`
+ * and `run=2` for the first and second executions before answer and route checks at 1024 rows.
+ * Neither mode prints warmed timing tables. Map sizes and native sibling expressions can share
+ * compiled lookup source, so use a separate JVM for every first-use case and arm.
  */
 object CometCodegenDispatchBenchmark extends CometBenchmarkBase {
 
