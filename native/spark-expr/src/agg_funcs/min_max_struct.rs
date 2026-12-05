@@ -73,6 +73,13 @@ impl AggregateUDFImpl for SparkStructMinMax {
         Ok(arg_types[0].clone())
     }
 
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        Ok(Arc::new(
+            Field::new(self.name(), arg_fields[0].data_type().clone(), true)
+                .with_metadata(arg_fields[0].metadata().clone()),
+        ))
+    }
+
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
         Ok(Box::new(StructMinMaxAccumulator::try_new(
             args.return_field.data_type(),
@@ -383,8 +390,9 @@ impl GroupsAccumulator for StructMinMaxGroupsAccumulator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::{AsArray, Int64Array, StringArray, StructArray};
+    use arrow::array::{AsArray, BinaryArray, Int64Array, StringArray, StructArray};
     use arrow::datatypes::{Fields, Int64Type};
+    use std::collections::HashMap;
 
     fn fields(nullable: bool) -> Fields {
         Fields::from(vec![
@@ -528,6 +536,46 @@ mod tests {
     }
 
     /// Non-nullable fields decode with the declared type.
+    #[test]
+    fn return_field_keeps_struct_metadata() -> Result<()> {
+        let tag = HashMap::from([(
+            "ARROW:extension:name".to_string(),
+            "geoarrow.wkb".to_string(),
+        )]);
+        let data_type = DataType::Struct(Fields::from(vec![
+            Field::new("k", DataType::Int64, true),
+            Field::new("g", DataType::Binary, true).with_metadata(tag.clone()),
+        ]));
+        let input = Arc::new(Field::new("s", data_type.clone(), true).with_metadata(tag.clone()));
+        for (udf, name) in [
+            (SparkStructMinMax::new(true), "max"),
+            (SparkStructMinMax::new(false), "min"),
+        ] {
+            let field = udf.return_field(&[Arc::clone(&input)])?;
+            assert_eq!(field.name(), name);
+            assert_eq!(field.data_type(), &data_type);
+            assert!(field.is_nullable());
+            assert_eq!(field.metadata(), &tag);
+        }
+
+        let DataType::Struct(fields) = &data_type else {
+            unreachable!()
+        };
+        let values: ArrayRef = Arc::new(StructArray::new(
+            fields.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![2, 1])),
+                Arc::new(BinaryArray::from_vec(vec![b"a", b"b"])),
+            ],
+            None,
+        ));
+        let mut acc = StructMinMaxGroupsAccumulator::try_new(&data_type, true)?;
+        acc.update_batch(&[values], &[0, 0], None, 1)?;
+        let result = acc.evaluate(EmitTo::All)?;
+        assert_eq!(result.data_type(), &data_type);
+        Ok(())
+    }
+
     #[test]
     fn keeps_non_nullable_field_types() -> Result<()> {
         let data_type = DataType::Struct(fields(false));
