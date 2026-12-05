@@ -177,6 +177,7 @@ case class CometBroadcastExchangeExec(
               countsAndBytes,
               schema,
               maxBytes,
+              conf,
               () => relationFuture.isCancelled)
             longMetric("numParallelCoalesceGroups") += groups.toLong
             result

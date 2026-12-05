@@ -2147,6 +2147,38 @@ class CometJoinSuite extends CometTestBase {
     }
   }
 
+  test("Parallel broadcast coalescing honors both thresholds for nullable fixed-width columns") {
+    val query =
+      """SELECT /*+ BROADCAST(d) */ d.*
+        |FROM range(0, 5, 1, 2) p JOIN (
+        |  SELECT id % 5 AS k,
+        |    IF(id % 7 = 0, NULL, CAST(id AS BYTE)) AS b,
+        |    IF(id % 7 = 1, NULL, CAST(id AS SHORT)) AS s,
+        |    IF(id % 7 = 2, NULL, DATE'2024-06-01') AS dt,
+        |    IF(id % 7 = 3, NULL, TIMESTAMP'2024-06-01 12:00:00') AS ts,
+        |    IF(id % 7 = 4, NULL, TIMESTAMP_NTZ'2024-06-01 12:00:00') AS ntz,
+        |    IF(id % 7 = 5, NULL, CAST(id AS DECIMAL(9, 2))) AS amount
+        |  FROM range(0, 40, 1, 8)
+        |) d ON p.id = d.k""".stripMargin
+
+    // The eight range slices produce eight batches and less than 4 KiB of decoded data.
+    for ((batches, size, groups) <- Seq((8, "0", 4), (9, "0", 0), (8, "4k", 0))) {
+      withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles",
+        CometConf.COMET_EXEC_RANGE_ENABLED.key -> "true",
+        CometConf.COMET_BROADCAST_PARALLEL_COALESCE_ENABLED.key -> "true",
+        CometConf.COMET_BROADCAST_PARALLEL_COALESCE_MIN_INPUT_BATCHES.key -> batches.toString,
+        CometConf.COMET_BROADCAST_PARALLEL_COALESCE_MIN_DECODED_SIZE.key -> size) {
+        val (_, plan) = checkSparkAnswerAndOperator(
+          sql(query),
+          Seq(classOf[CometBroadcastExchangeExec], classOf[CometBroadcastHashJoinExec]))
+        val exchange = collect(plan) { case b: CometBroadcastExchangeExec => b }.head
+        assert(exchange.metrics("numParallelCoalesceGroups").value == groups)
+      }
+    }
+  }
+
   test("Broadcast coalescing handles union children with different nullability") {
     withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
       withParquetTable(Seq((1, 10), (2, 20), (3, 30)), "t") {

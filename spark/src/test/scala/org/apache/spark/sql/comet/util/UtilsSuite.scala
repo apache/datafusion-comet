@@ -35,15 +35,16 @@ import org.apache.arrow.vector.complex.{ListVector, StructVector}
 import org.apache.arrow.vector.dictionary.{Dictionary, DictionaryProvider}
 import org.apache.arrow.vector.ipc.message.ArrowFieldNode
 import org.apache.arrow.vector.types.pojo.{ArrowType, DictionaryEncoding, Field, FieldType}
-import org.apache.spark.SparkException
+import org.apache.spark.{SparkConf, SparkException}
 import org.apache.spark.sql.CometTestBase
 import org.apache.spark.sql.comet.ParallelBroadcastCoalescer
 import org.apache.spark.sql.execution.vectorized.ConstantColumnVector
-import org.apache.spark.sql.types.{BinaryType, IntegerType, StringType, StructField, StructType, TimestampType}
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.{BinaryType, DecimalType, IntegerType, StringType, StructField, StructType, TimestampType}
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
 import org.apache.spark.util.io.ChunkedByteBuffer
 
-import org.apache.comet.CometArrowAllocator
+import org.apache.comet.{CometArrowAllocator, CometConf, CometSparkSessionExtensions}
 import org.apache.comet.vector.CometVector
 
 class UtilsSuite extends CometTestBase {
@@ -158,9 +159,53 @@ class UtilsSuite extends CometTestBase {
     // Each body exceeds the rounding threshold. Both layouts retain 66 MiB including nulls.
     val balanced = Array.fill(4)(16 * rowsPerMiB)
     assert(ParallelBroadcastCoalescer.fitsDecodedBudget(schema, balanced))
+
+    // Decimal128 also exceeds the rounding threshold here. Using Spark's 8-byte estimate
+    // for low-precision decimals would round each group up and reject this split.
+    val decimal = new StructType().add("amount", DecimalType(9, 2))
+    assert(ParallelBroadcastCoalescer.fitsDecodedBudget(decimal, Array.fill(4)(1024L * 1024)))
+  }
+
+  test("parallel coalescing validates the two minimums independently") {
+    val conf = new SQLConf
+    val batches = CometConf.COMET_BROADCAST_PARALLEL_COALESCE_MIN_INPUT_BATCHES
+    val size = CometConf.COMET_BROADCAST_PARALLEL_COALESCE_MIN_DECODED_SIZE
+    assert(batches.get(conf) == 16)
+    assert(size.get(conf) == 64L * 1024 * 1024)
+    conf.setConfString(batches.key, "3")
+    conf.setConfString(size.key, "-1")
+    intercept[IllegalArgumentException](batches.get(conf))
+    intercept[IllegalArgumentException](size.get(conf))
+    conf.setConfString(batches.key, "4")
+    conf.setConfString(size.key, "32m")
+    assert(batches.get(conf) == 4)
+    assert(size.get(conf) == 32L * 1024 * 1024)
+  }
+
+  test("parallel coalescing uses the driver container overhead when available") {
+    import ParallelBroadcastCoalescer.driverOverheadMiB
+
+    val conf = new SparkConf(false).setMaster("yarn").set("spark.driver.memory", "8g")
+    assert(driverOverheadMiB(conf) == 384) // Client driver has no YARN container.
+    conf.set("spark.submit.deployMode", "cluster")
+    assert(driverOverheadMiB(conf) == 819)
+    conf.set("spark.driver.minMemoryOverhead", "1g")
+    assert(
+      driverOverheadMiB(conf) == (if (CometSparkSessionExtensions.isSpark40Plus) 1024 else 819))
+
+    conf.setMaster("k8s://example").set("spark.submit.deployMode", "client")
+    conf.set("spark.kubernetes.memoryOverheadFactor", "0.4")
+    assert(driverOverheadMiB(conf) == 384)
+    conf.set("spark.kubernetes.submitInDriver", "true")
+    assert(driverOverheadMiB(conf) == 3276)
+    conf.set("spark.driver.memoryOverheadFactor", "0.2")
+    assert(driverOverheadMiB(conf) == 1638)
+    conf.set("spark.driver.memoryOverhead", "256m")
+    assert(driverOverheadMiB(conf) == 256)
   }
 
   test("parallel coalescing releases live buffers and the driver slot on cancellation") {
+    val conf = new SQLConf
     val n = 128 * 1024
     val vector = new IntVector("key", CometArrowAllocator)
     vector.allocateNew(n)
@@ -177,13 +222,13 @@ class UtilsSuite extends CometTestBase {
 
     // The callback runs between streams, while the worker still owns its destination.
     intercept[CancellationException] {
-      ParallelBroadcastCoalescer.coalesce(inputs, schema, Long.MaxValue, () => hasBuffers)
+      ParallelBroadcastCoalescer.coalesce(inputs, schema, Long.MaxValue, conf, () => hasBuffers)
     }
     assert(CometArrowAllocator.getAllocatedMemory == before)
 
     // A subsequent exchange must be able to acquire the slot and publish all four groups.
     val ((streams, batches, rows), groups) =
-      ParallelBroadcastCoalescer.coalesce(inputs, schema, Long.MaxValue, () => false)
+      ParallelBroadcastCoalescer.coalesce(inputs, schema, Long.MaxValue, conf, () => false)
     assert(groups == 4 && streams.length == 4)
     assert(batches == inputs.length && rows == n.toLong * inputs.length)
 
@@ -195,11 +240,12 @@ class UtilsSuite extends CometTestBase {
         inputs,
         schema,
         limit,
+        conf,
         () => (Thread.currentThread() eq driver) && hasBuffers)
     }
     assert(CometArrowAllocator.getAllocatedMemory == before)
     val ((serial, count, total), used) =
-      ParallelBroadcastCoalescer.coalesce(inputs, schema, limit, () => false)
+      ParallelBroadcastCoalescer.coalesce(inputs, schema, limit, conf, () => false)
     assert(used == 0 && serial.length == 1)
     assert(count == batches && total == rows)
     assert(CometArrowAllocator.getAllocatedMemory == before)
