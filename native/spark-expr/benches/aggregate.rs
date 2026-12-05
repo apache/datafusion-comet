@@ -38,6 +38,7 @@ use datafusion_comet_spark_expr::{
     HllPlusPlus, SparkPercentile, Stddev, SumDecimal, SumInteger, Variance, ZeroOrder,
 };
 use futures::StreamExt;
+use rand::{rngs::StdRng, RngExt, SeedableRng};
 use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Duration;
@@ -640,6 +641,56 @@ fn create_int64_record_batch(num_rows: usize) -> RecordBatch {
     RecordBatch::try_new(Arc::new(schema), columns).unwrap()
 }
 
+fn bench_avg_merge(c: &mut Criterion) {
+    const ROWS: usize = 8192;
+    let field = Arc::new(Field::new("v", DataType::Float64, true));
+    let schema = Schema::new(vec![field.clone()]);
+    let avg = Avg::new("avg", DataType::Float64);
+    let partials: Vec<ArrayRef> = vec![
+        Arc::new(arrow::array::Float64Array::from_iter_values(
+            (0..ROWS).map(|i| i as f64),
+        )),
+        Arc::new(Int64Array::from(vec![1; ROWS])),
+    ];
+    let mut rng = StdRng::seed_from_u64(42);
+    let mut group = c.benchmark_group("avg_merge");
+    for (name, groups, indices) in [
+        ("single", 1, vec![0; ROWS]),
+        ("sequential", ROWS, (0..ROWS).collect()),
+        (
+            "random_64",
+            64,
+            (0..ROWS).map(|_| rng.random_range(0..64)).collect(),
+        ),
+        (
+            "random_8192",
+            ROWS,
+            (0..ROWS).map(|_| rng.random_range(0..ROWS)).collect(),
+        ),
+    ] {
+        let mut acc = avg
+            .create_groups_accumulator(AccumulatorArgs {
+                return_field: field.clone(),
+                schema: &schema,
+                ignore_nulls: false,
+                order_bys: &[],
+                name: "avg",
+                is_distinct: false,
+                is_reversed: false,
+                exprs: &[],
+                expr_fields: schema.fields(),
+            })
+            .unwrap();
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                acc.merge_batch(black_box(&partials), black_box(&indices), groups)
+                    .unwrap()
+            })
+        });
+    }
+    group.finish();
+}
+
 fn config() -> Criterion {
     Criterion::default()
         .measurement_time(Duration::from_millis(500))
@@ -649,6 +700,6 @@ fn config() -> Criterion {
 criterion_group! {
     name = benches;
     config = config();
-    targets = criterion_benchmark
+    targets = criterion_benchmark, bench_avg_merge
 }
 criterion_main!(benches);
