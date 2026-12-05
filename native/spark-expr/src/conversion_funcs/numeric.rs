@@ -965,7 +965,8 @@ pub(crate) fn decimal128_to_f64(unscaled: i128, scale: i8) -> f64 {
     // Fast path (also Java's): when the unscaled value and the power of ten are both exact
     // doubles, a single IEEE division or multiplication is correctly rounded.
     if unscaled.unsigned_abs() <= F64_EXACT_INT_LIMIT {
-        let m = unscaled as f64;
+        // The exactness bound also lets us use a native-width integer conversion.
+        let m = (unscaled as i64) as f64;
         match scale {
             1..=22 => return m / F64_EXACT_POW10[scale as usize],
             -22..=-1 => return m * F64_EXACT_POW10[scale.unsigned_abs() as usize],
@@ -987,7 +988,8 @@ pub(crate) fn decimal128_to_f32(unscaled: i128, scale: i8) -> f32 {
     }
 
     if unscaled.unsigned_abs() <= F32_EXACT_INT_LIMIT {
-        let m = unscaled as f32;
+        // The exactness bound also lets us use a native-width integer conversion.
+        let m = (unscaled as i32) as f32;
         match scale {
             1..=10 => return m / F32_EXACT_POW10[scale as usize],
             -10..=-1 => return m * F32_EXACT_POW10[scale.unsigned_abs() as usize],
@@ -2332,6 +2334,13 @@ mod tests {
                 -(magnitude as i128)
             };
             cases.push((unscaled, rng.random_range(-30_i8..=38)));
+        }
+        for limit in [1_i128 << 24, 1_i128 << 53] {
+            for value in [limit - 1, limit, limit + 1] {
+                for scale in [-2, 2] {
+                    cases.extend([(value, scale), (-value, scale)]);
+                }
+            }
         }
         // Values around the fast-path limits, where a wrong bound would show up.
         for _ in 0..10_000 {

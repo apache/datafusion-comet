@@ -154,12 +154,12 @@ use crate::parquet::parquet_support::CometObjectStoreRegistry;
 use datafusion_comet_proto::spark_operator::operator::OpStruct;
 use log::{info, warn};
 use std::sync::OnceLock;
-#[cfg(feature = "jemalloc")]
+#[cfg(all(feature = "jemalloc", not(feature = "mimalloc")))]
 use tikv_jemalloc_ctl::{epoch, stats};
 
 static TOKIO_RUNTIME: Mutex<Option<Runtime>> = Mutex::new(None);
 
-#[cfg(feature = "jemalloc")]
+#[cfg(all(feature = "jemalloc", not(feature = "mimalloc")))]
 fn log_jemalloc_usage() {
     let e = epoch::mib().unwrap();
     let allocated = stats::allocated::mib().unwrap();
@@ -1554,7 +1554,7 @@ pub unsafe extern "system" fn Java_org_apache_comet_Native_executePlan(
         });
 
         if exec_context.tracing_enabled {
-            #[cfg(feature = "jemalloc")]
+            #[cfg(all(feature = "jemalloc", not(feature = "mimalloc")))]
             log_jemalloc_usage();
             log_native_allocated();
             // Both totals come from one read of the registry, so the pair describes a single
