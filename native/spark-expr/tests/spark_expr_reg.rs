@@ -25,6 +25,57 @@ mod tests {
     use datafusion_comet_spark_expr::create_comet_physical_fun;
     use datafusion_comet_spark_expr::register_all_comet_functions;
 
+    #[tokio::test]
+    async fn sequence_reserves_the_complete_scalar_batch_without_folding() -> Result<()> {
+        use arrow::datatypes::Field;
+        use datafusion::execution::memory_pool::{
+            GreedyMemoryPool, MemoryPool, TrackConsumersPool,
+        };
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::prelude::SessionConfig;
+        use std::num::NonZeroUsize;
+        use std::sync::Arc;
+        let data_type = DataType::List(Arc::new(Field::new_list_field(DataType::Int64, false)));
+        // One row fits, while the values and offsets for eight rows exceed the pool.
+        let pool = Arc::new(TrackConsumersPool::new(
+            GreedyMemoryPool::new(128),
+            NonZeroUsize::new(10).unwrap(),
+        ));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool) as _)
+            .build_arc()?;
+        let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), runtime);
+        for name in ["spark_sequence", "spark_sequence_recomputed"] {
+            let udf = create_comet_physical_fun(name, data_type.clone(), &ctx.state(), None)?;
+            assert_eq!(udf.name(), name);
+            ctx.register_udf(udf.as_ref().clone());
+            let query = format!("SELECT {name}(1::BIGINT, 4::BIGINT)");
+            let frame = ctx
+                .sql(&format!(
+                    "{query} FROM (VALUES (1), (2), (3), (4), (5), (6), (7), (8)) t(x)"
+                ))
+                .await?;
+            assert!(frame
+                .clone()
+                .into_optimized_plan()?
+                .to_string()
+                .contains(name));
+            assert_eq!(pool.reserved(), 0);
+            let message = frame.collect().await.unwrap_err().to_string();
+            assert!(message.contains("Sequence"), "{message}");
+            assert!(message.contains("top memory consumers"), "{message}");
+            assert!(
+                message.contains("Lower `spark.comet.batchSize`"),
+                "{message}"
+            );
+            assert_eq!(pool.reserved(), 0);
+            let output = ctx.sql(&query).await?.collect().await?;
+            assert_eq!(output[0].num_rows(), 1);
+            assert_eq!(pool.reserved(), 0);
+        }
+        Ok(())
+    }
+
     #[test]
     fn test_concat_ws_runtime_scalars() -> Result<()> {
         use arrow::datatypes::Field;

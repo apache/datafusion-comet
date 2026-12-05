@@ -26,7 +26,7 @@ anyone debugging an out-of-memory report. For user-facing tuning advice, see the
 
 This page covers off-heap mode (`spark.memory.offHeap.enabled=true`) only. Comet also has an
 on-heap mode, but it exists so that the Spark SQL test suite can run against Comet without changing
-Spark's memory configuration. Comet performs no memory accounting in it: the native side gets
+Spark's memory configuration. Comet enforces no native pool limit in it: the native side gets
 DataFusion's `UnboundedMemoryPool` and the JVM shuffle allocator
 (`CometUnboundedShuffleMemoryAllocator`) hands out `Unsafe` pages against no budget. Native memory
 is not on the JVM heap, so there is no Spark pool it could honestly be charged to, and the
@@ -516,6 +516,43 @@ Native operators reserve through DataFusion's `MemoryConsumer` / `MemoryReservat
 - `shrink(n)` returns bytes to the pool.
 
 An operator that never calls `try_grow` is invisible to the pool no matter how much memory it uses.
+
+### Integral sequence construction
+
+Both `spark_sequence` and `spark_sequence_recomputed` register a temporary non-spillable consumer
+with the executing session's memory pool, including its per-plan tracking and task-shared policy
+wrappers. For column inputs, Comet calls `try_grow` first for offsets, the length cache and
+validity-union capacity. It validates and caches every row length before growing the reservation
+for values. If the initial request or scratch allocation reports resource exhaustion, Comet
+validates the rows without allocating. This preserves the first Spark error for the selected
+overflow mode and the Arrow batch-offset ceiling. Other pool errors propagate immediately.
+
+When all arguments are non-null scalars, Comet computes the length once and reserves only values
+and offsets for the batch. Empty batches and inputs known to be all null also use one admission.
+Validity unions allocate one accumulator and apply the remaining masks in place. Its allowance
+of two 64-byte-rounded bitmap sizes covers capacity doubling for a trailing chunk; borrowed sliced
+input bitmap backing allocations are not charged. No additional memory setting is
+introduced. The `sequence_pooled` group in `native/spark-expr/benches/sequence.rs` measures the
+complete UDF invocation against a real bounded pool, including scalar batch expansion.
+
+The reservation and consumer registration end when construction returns, including allocation
+errors and unwinding. The returned array, its clones, and FFI exports do not keep this reservation.
+A downstream buffering operator is responsible for its own reservation. Creating an expression
+without evaluating it registers no consumer.
+
+If the total element count exceeds the `i32` offset limit or `try_reserve_exact` fails for the
+values buffer, Comet reports `SparkError::SequenceBatchTooLarge` with the element count. Task-pool
+refusals and failed `try_reserve_exact` calls for offsets, cached lengths or the all-null bitmap
+keep their resource diagnostics. These errors suggest lowering `spark.comet.batchSize` to group
+fewer rows in each batch. Arrow allocates the validity-union accumulator internally and cannot
+return an allocation error to Comet for that buffer.
+
+A refusal fails the expression. It does not trigger native reclamation: a sort or aggregate that
+already holds memory may not receive this next batch, and therefore may fail before reaching its
+own reservation/spill step. The Spark bridge may itself wait or spill Spark consumers according to
+its existing policy. This construction check does not guarantee a container RSS ceiling or bound
+all retained outputs, and it does not fix the FFI lifetime accounting gap below. In on-heap mode
+the existing `UnboundedMemoryPool` supplies no enforced limit.
 
 ### Native writers
 
