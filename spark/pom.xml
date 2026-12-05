@@ -343,7 +343,7 @@ under the License.
       </build>
     </profile>
 
-    <!-- Iceberg dependencies vary by Spark version (Iceberg 1.8.1 for Spark 3.x, 1.10.0 for Spark 4.0, 1.11.0 for Spark 4.1) -->
+    <!-- Iceberg dependencies vary by Spark version (Iceberg 1.8.1 for Spark 3.x, 1.10.1 for Spark 4.0, 1.11.0 for Spark 4.1) -->
     <profile>
       <id>spark-3.5</id>
       <!--
@@ -430,7 +430,7 @@ under the License.
         <dependency>
           <groupId>org.apache.iceberg</groupId>
           <artifactId>iceberg-spark-runtime-${spark.version.short}_${scala.binary.version}</artifactId>
-          <version>1.10.0</version>
+          <version>1.10.1</version>
           <scope>test</scope>
         </dependency>
         <!-- Jetty 11.x for Spark 4.0 (jakarta.servlet) -->
@@ -510,7 +510,7 @@ under the License.
         <dependency>
           <groupId>org.apache.iceberg</groupId>
           <artifactId>iceberg-spark-runtime-4.0_${scala.binary.version}</artifactId>
-          <version>1.10.0</version>
+          <version>1.10.1</version>
           <scope>test</scope>
         </dependency>
         <!-- Jetty 11.x for Spark 4.2 (jakarta.servlet). Spark 4.2.0 itself ships Jetty 12, but

@@ -605,7 +605,16 @@ case class CometScanRule(session: SparkSession)
           return withFallbackReasons(scanExec, fallbackReasons.toSet)
         }
 
-        val typeChecker = CometScanTypeChecker()
+        // iceberg-rust reads shredded and unshredded Variant columns at any depth. DataTypeSupport
+        // recursively dispatches back to this override for struct fields, array elements, and map
+        // entries.
+        val typeChecker = new CometScanTypeChecker() {
+          override def isTypeSupported(
+              dt: DataType,
+              name: String,
+              reasons: ListBuffer[String]): Boolean =
+            isVariantType(dt) || super.isTypeSupported(dt, name, reasons)
+        }
         // Filter out metadata columns from schema check -- their types are handled
         // by iceberg-rust directly (e.g., _partition can be an empty struct for
         // unpartitioned tables which the general type checker rejects).
@@ -836,8 +845,8 @@ case class CometScanRule(session: SparkSession)
 
         // Check Iceberg table format version
 
-        // V3 adds column types iceberg-rust cannot read (variant, geometry, geography, unknown)
-        // and column default values; those are handled by the allow-list and default-value checks
+        // V3 adds column types iceberg-rust cannot read (geometry, geography, unknown) and
+        // column default values; those are handled by the allow-list and default-value checks
         // below, which fall back per-table. This gate only bounds the format version. Deletion
         // vectors (a V3 delete feature) are read natively; the delete-file gate accepts their
         // Puffin format.
@@ -921,34 +930,13 @@ case class CometScanRule(session: SparkSession)
             "by Comet's native reader (#6790)"
         }
 
-        // The full task schema can be serialized to native, but iceberg-rust can represent
-        // Variant in that schema as long as no projected field contains one. Check projected
-        // roots strictly, and allow Variant only under entirely unprojected roots. Other
-        // unsupported types still fail closed everywhere. An empty data projection is also strict
-        // because iceberg-rust currently interprets an empty field-id list as a request for every
-        // column.
+        // The full task schema is serialized to native, so its types must be supported too.
         val fullTaskSchema = metadata.fullTaskSchema.getOrElse(metadata.tableSchema)
         val schemaTypesSupported =
           try {
             val fullSchema = IcebergReflection.toSparkSchema(fullTaskSchema)
-            // DataTypeSupport recursively dispatches back to this override for struct fields,
-            // array elements, and map entries, so Variant is allowed at any nesting depth only
-            // when its entire top-level Iceberg field is unprojected.
-            val unprojectedTypeChecker = new CometScanTypeChecker() {
-              override def isTypeSupported(
-                  dt: DataType,
-                  name: String,
-                  reasons: ListBuffer[String]): Boolean =
-                isVariantType(dt) || super.isTypeSupported(dt, name, reasons)
-            }
-            val tableFieldIds = IcebergReflection.buildFieldIdMapping(fullTaskSchema)
-
             fullSchema.fields.forall { field =>
-              val isProjected = projectedDataColumns.isEmpty ||
-                hasUnresolvedProjectedFieldIds ||
-                tableFieldIds.get(field.name).forall(resolvedProjectedFieldIds.contains)
-              val checker = if (isProjected) typeChecker else unprojectedTypeChecker
-              checker.isTypeSupported(field.dataType, field.name, fallbackReasons)
+              typeChecker.isTypeSupported(field.dataType, field.name, fallbackReasons)
             }
           } catch {
             case e: Exception =>

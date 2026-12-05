@@ -261,12 +261,11 @@ The following scenarios will fall back to the JVM Iceberg reader:
 
 - Iceberg table spec v4 or newer
 - v3 tables with columns that declare an initial default value
-- v3 column types the native reader cannot read (`geometry`, `geography`, `unknown`), and
-  `variant` columns the query reads (on Spark 4.0+, a table whose `variant` columns are not
-  projected is read natively)
+- v3 column types the native reader cannot read (`geometry`, `geography`, `unknown`)
 - Encrypted tables with 192-bit data keys (no AES-192-GCM in the underlying crypto)
 - Delete files in a format other than Parquet or Puffin (Avro or ORC positional/equality deletes)
 - Equality deletes keyed on a field nested in a struct
+- Equality deletes keyed on a `variant` column
 - Tables backed by Avro or ORC data files (only Parquet is accelerated)
 - Queries that use `input_file_name()`, `input_file_block_start()` or `input_file_block_length()`
 - Scans whose data or delete files span more than one S3 bucket (the native reader uses one
@@ -1011,7 +1010,12 @@ Which entries apply depends on which native paths are enabled:
   differ: Spark's reader returns NULL for an optional struct itself, where the native scan
   returns a struct of NULL fields, and an empty list for a list of structs, where the native scan
   returns the list with each element's fields NULL
-  ([#6794](https://github.com/apache/datafusion-comet/issues/6794)).
+  ([#6794](https://github.com/apache/datafusion-comet/issues/6794)). A query that reads a
+  `variant` column from such a file fails in the native scan with
+  `Reading variant columns from Parquet files without field ids is not supported yet`. The
+  planner does not open data files, so it cannot fall back to Spark. Iceberg's `add_files` procedure sets a name mapping, so this
+  affects files that other tools added without one
+  ([apache/iceberg-rust#3808](https://github.com/apache/iceberg-rust/issues/3808)).
 - **`VERSION AS OF` reads of a column renamed after the snapshot.** The renamed column reads as
   NULL, and two columns that swapped names return each other's values
   ([#6822](https://github.com/apache/datafusion-comet/issues/6822)).

@@ -50,8 +50,12 @@ import org.apache.comet.objectstore.NativeConfig
 import org.apache.comet.serde.{CometOperatorSerde, OperatorOuterClass}
 import org.apache.comet.serde.OperatorOuterClass.{Operator, SparkStructField}
 import org.apache.comet.serde.QueryPlanSerde.serializeDataType
+import org.apache.comet.shims.CometTypeShim
 
-object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] with Logging {
+object CometIcebergNativeScan
+    extends CometOperatorSerde[CometBatchScanExec]
+    with Logging
+    with CometTypeShim {
 
   override def enabledConfig: Option[ConfigEntry[Boolean]] = None
 
@@ -941,11 +945,13 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
         attributeMap.get(columnName).flatMap { attribute =>
           import Constants.Operations._
           import OperatorOuterClass.IcebergPredicateOperator
-          // iceberg-rust binds accessors only for primitive fields. Containers cannot be partition
-          // columns, so exact partition selection cannot remove their null checks from the
-          // post-scan filter. That filter also enforces predicates unsupported by the page index.
+          // iceberg-rust binds accessors only for primitive fields, which excludes containers and
+          // Variant (https://github.com/apache/iceberg-rust/issues/3809). Neither can be a
+          // partition column, so exact partition selection cannot remove their null checks from
+          // the post-scan filter. That filter also enforces predicates unsupported by the page
+          // index. https://github.com/apache/datafusion-comet/issues/7838 tracks pushing them.
           if (pageIndexUnsupportedColumns.contains(columnName) ||
-            isComplexType(attribute.dataType)) {
+            isComplexType(attribute.dataType) || isVariantType(attribute.dataType)) {
             None
           } else {
             operation match {
