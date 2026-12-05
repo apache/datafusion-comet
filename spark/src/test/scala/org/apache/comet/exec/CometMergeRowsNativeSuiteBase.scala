@@ -302,7 +302,11 @@ abstract class CometMergeRowsNativeSuiteBase extends CometTestBase with Adaptive
   // JVM WriteDelta to convert natively. The final table contents are then compared with a pure
   // Spark run of the same statement. For split updates we also assert that Spark actually planned
   // a Split instruction, so the test cannot silently stop exercising delete+reinsert semantics.
-  private def deltaMergeCase(name: String, splitUpdates: Boolean, matchedClause: String): Unit = {
+  private def deltaMergeCase(
+      name: String,
+      splitUpdates: Boolean,
+      matchedClause: String,
+      cometConfs: Seq[(String, String)] = Nil): Unit = {
     test(s"delta-backed MERGE: $name") {
       val target = s"$catalog.default.delta_t_${name.replaceAll("\\W", "_")}"
       val source = s"$catalog.default.delta_s_${name.replaceAll("\\W", "_")}"
@@ -326,7 +330,7 @@ abstract class CometMergeRowsNativeSuiteBase extends CometTestBase with Adaptive
            |""".stripMargin
 
       reset()
-      val mergeExec = runAndCaptureMergeExec(mergeSql)
+      val mergeExec = withSQLConf(cometConfs: _*)(runAndCaptureMergeExec(mergeSql))
       assert(
         mergeExec.isDefined,
         s"delta MERGE '$name' must execute its MergeRows child natively under WriteDelta")
@@ -359,6 +363,13 @@ abstract class CometMergeRowsNativeSuiteBase extends CometTestBase with Adaptive
     splitUpdates = true,
     "WHEN MATCHED THEN UPDATE SET t.amount = s.amount")
   deltaMergeCase("matched delete", splitUpdates = false, "WHEN MATCHED THEN DELETE")
+  // A split emits two rows per input row, so at a batch size of 1 each matched row is written
+  // out as two output batches.
+  deltaMergeCase(
+    "split update at a batch size of 1",
+    splitUpdates = true,
+    "WHEN MATCHED THEN UPDATE SET t.amount = s.amount",
+    Seq(CometConf.COMET_BATCH_SIZE.key -> "1"))
 
   /** Drops the supplied row-level test tables when they exist. */
   private def dropTables(names: String*): Unit =

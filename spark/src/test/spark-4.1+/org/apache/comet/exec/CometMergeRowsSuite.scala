@@ -102,15 +102,20 @@ class CometMergeRowsSuite extends CometTestBase with AdaptiveSparkPlanHelper {
             } == expected)
             rows
           }
-          withSQLConf(CometConf.COMET_EXEC_MERGE_ROWS_ENABLED.key -> "true") {
-            val df = datasetOfRows(spark, ShimCometMergeRows.withNativeMergeSummary(plan))
-            assert(df.collect().map(_.toString).sorted.toSeq == baseline)
-            val merge = find(df.queryExecution.executedPlan)(_.isInstanceOf[CometMergeRowsExec])
-              .getOrElse(
-                fail(s"native MergeRows did not engage: ${df.queryExecution.executedPlan}"))
-            assert(expected.map { case (key, _) =>
-              key -> MergeRowsMetricsShim.value(merge.metrics(key))
-            } == expected)
+          // At a batch size of 1, the Split row's two output rows leave in separate batches.
+          Seq(CometConf.COMET_BATCH_SIZE.defaultValueString, "1").foreach { batchSize =>
+            withSQLConf(
+              CometConf.COMET_EXEC_MERGE_ROWS_ENABLED.key -> "true",
+              CometConf.COMET_BATCH_SIZE.key -> batchSize) {
+              val df = datasetOfRows(spark, ShimCometMergeRows.withNativeMergeSummary(plan))
+              assert(df.collect().map(_.toString).sorted.toSeq == baseline)
+              val merge = find(df.queryExecution.executedPlan)(_.isInstanceOf[CometMergeRowsExec])
+                .getOrElse(
+                  fail(s"native MergeRows did not engage: ${df.queryExecution.executedPlan}"))
+              assert(expected.map { case (key, _) =>
+                key -> MergeRowsMetricsShim.value(merge.metrics(key))
+              } == expected)
+            }
           }
         }
       }
