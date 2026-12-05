@@ -129,7 +129,7 @@ opendal = { version = "0.58.1", features = ["services-memory"] }
 
 [features]
 backtrace = ["datafusion/backtrace"]
-default = ["hdfs-opendal", "delta"]
+default = ["hdfs-opendal", "delta", "jemalloc"]
 python-udf = ["dep:pyo3", "dep:libc"]
 contrib-lance = ["dep:comet-contrib-lance"]
 hdfs-opendal = ["opendal/services-hdfs", "object_store_opendal", "hdfs-sys"]
