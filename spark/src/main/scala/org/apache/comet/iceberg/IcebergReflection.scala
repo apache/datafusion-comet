@@ -1399,6 +1399,46 @@ object IcebergReflection extends Logging {
     }
   }
 
+  /**
+   * Field ids of the top-level columns that some data file may store in a narrower type than the
+   * table does, which iceberg-rust mishandles in an equality delete (apache/iceberg-rust#3122).
+   * That is every column whose type changed in the schema history. Where the history cannot show
+   * it, every column of a type a promotion can produce counts as well: after expired schemas (a
+   * gap in the schema ids), and when `filesMayBeNarrower` because a name mapping, which
+   * `add_files`, `migrate` and `snapshot` set, means imported files, which can hold `int` as Hive
+   * TINYINT or SMALLINT.
+   *
+   * Throws on reflection failure.
+   */
+  def promotedFieldIds(table: Any, filesMayBeNarrower: Boolean): Set[Int] = {
+    import scala.jdk.CollectionConverters._
+    val schemasById = getMethod(table.getClass, "schemas")
+      .invoke(table)
+      .asInstanceOf[java.util.Map[_, _]]
+      .asScala
+    val schemaIds = schemasById.keys.map(_.asInstanceOf[Integer].intValue).toSet
+    val assumeNarrower = filesMayBeNarrower || schemaIds != (0 until schemaIds.size).toSet
+    val promotable = Set("long", "double", "timestamp", "timestamp_ns")
+    def mayBeNarrower(tpe: String): Boolean =
+      tpe.startsWith("decimal(") || promotable(tpe) || (filesMayBeNarrower && tpe == "int")
+
+    schemasById.values.toSeq
+      .flatMap { schema =>
+        getMethod(schema.getClass, "columns")
+          .invoke(schema)
+          .asInstanceOf[java.util.List[Any]]
+          .asScala
+      }
+      .groupBy(fieldIdOf)
+      .map { case (id, columns) => id -> columns.map(fieldTypeOf(_).toString) }
+      .collect {
+        case (id, types)
+            if types.toSet.size > 1 || (assumeNarrower && types.exists(mayBeNarrower)) =>
+          id
+      }
+      .toSet
+  }
+
   private def fieldName(field: Any): String =
     getMethod(field.getClass, "name").invoke(field).asInstanceOf[String]
 

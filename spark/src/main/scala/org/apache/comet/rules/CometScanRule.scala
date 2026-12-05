@@ -1184,6 +1184,11 @@ case class CometScanRule(session: SparkSession)
               val topLevelIds = (metadata.tableSchema +: historicSchemas)
                 .flatMap(IcebergReflection.buildFieldIdMapping(_).values)
                 .toSet
+              // By field id: a dropped key exists only in the history, and a later column may
+              // reuse its name.
+              lazy val promotedKeyIds = IcebergReflection.promotedFieldIds(
+                metadata.table,
+                filesMayBeNarrower = metadata.nameMapping.isDefined)
               val contentFileClass =
                 IcebergReflection.loadClass(IcebergReflection.ClassNames.CONTENT_FILE)
               val deleteFileClass =
@@ -1236,6 +1241,12 @@ case class CometScanRule(session: SparkSession)
                           s"Equality delete on nested field '$fieldName' (id $fid) is not yet " +
                             "supported by iceberg-rust, which resolves equality field ids " +
                             "among top-level columns only."
+                      case Some((fieldName, _)) if promotedKeyIds.contains(fid) =>
+                        hasUnsupportedDeletes = true
+                        fallbackReasons +=
+                          s"Equality delete on column '$fieldName', which data files may store " +
+                            "in a narrower type, is not supported by iceberg-rust " +
+                            "(apache/iceberg-rust#3122)."
                       case Some((fieldName, fieldType)) =>
                         if (fieldType.contains("struct") || fieldType.equalsIgnoreCase(
                             "variant")) {
