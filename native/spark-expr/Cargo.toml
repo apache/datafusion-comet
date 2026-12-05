@@ -63,6 +63,9 @@ rand = { workspace = true}
 tokio = { version = "1", features = ["rt-multi-thread"] }
 datafusion = { workspace = true, features = ["sql"] }
 
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
 # `paste` is only used through macro expansion, which cargo machete cannot see
 [package.metadata.cargo-machete]
 ignored = ["paste"]
@@ -254,6 +257,11 @@ harness = false
 [[bench]]
 name = "map_extract"
 harness = false
+
+[[bench]]
+name = "nested_compaction_query"
+harness = false
+bench = false
 
 [[bench]]
 name = "to_time"
