@@ -34,7 +34,7 @@ runs:
       run: |
         apt-get update
         apt-get install -y protobuf-compiler
-        apt-get install -y clang
+        apt-get install -y clang python3
 
     - name: Install JDK ${{inputs.jdk-version}}
       uses: actions/setup-java@v4
