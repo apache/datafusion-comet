@@ -380,7 +380,7 @@ differences go in these directions:
   consumers that can spill can add up to more than Spark grants. That is
   [issue #7088](https://github.com/apache/datafusion-comet/issues/7088) again, so look here first
   when a stage that mixes JVM and native operators still fails a sort's merge.
-- A task that holds a native pool but no memory, such as a native scan that feeds a JVM shuffle,
+- A task that has opened its Comet pool but has yet to acquire any Spark execution memory
   is in Comet's count and not Spark's. Comet then divides by more tasks than Spark does, and its
   consumers that can spill spill earlier than Spark requires. Look here when a mixed workload
   spills more under `fair_unified` than under `greedy_unified`.
@@ -615,7 +615,7 @@ diverge for several structural reasons:
   its estimate misses (see [Native writers](#native-writers)), `object_store` request buffers, and
   tokio's own machinery all allocate without reserving. Only operators that were explicitly written
   to reserve show up in the pool.
-  With `spark.comet.parquet.pageMemory.enabled`, the Parquet scan also reserves compressed
+  With `spark.comet.parquet.pageMemory.enabled=true`, the Parquet scan also reserves compressed
   page buffers. For cloud stores it charges the merged range before splitting it into pages.
   For local and custom stores it charges each range the store returns. A separate reservation
   estimates decoder memory on the first data fetch. For each fetched leaf in the current row
@@ -624,7 +624,7 @@ diverge for several structural reasons:
   value count and repetition and definition levels. Later fetches of other leaves, including
   predicate columns, can raise this estimate. The reader retains its highest granted estimate
   until close. The estimate excludes footer, page index, and Bloom filter allocations.
-  Set `spark.comet.parquet.pageMemory.enabled=false` to disable both reservations.
+  Both reservations are disabled by default.
 - **Rounding and padding.** Arrow buffers are padded to 64-byte boundaries and builders grow by
   doubling, so a reservation of exactly `n` bytes routinely corresponds to more than `n` bytes of
   heap.

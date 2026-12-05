@@ -473,7 +473,7 @@ object CometMetricNode {
       "scan_decode_unreserved_bytes_total" ->
         SQLMetrics.createSizeMetric(sc, "Cumulative refused Parquet decode estimates"),
       "scan_io_unreserved_page_bytes_total" ->
-        SQLMetrics.createSizeMetric(sc, "Cumulative page bytes skipped after memory refusal"),
+        SQLMetrics.createSizeMetric(sc, "Parquet page bytes read without a memory reservation"),
       "scan_io_data_bytes" ->
         SQLMetrics.createSizeMetric(
           sc,

@@ -260,7 +260,7 @@ object CometConf extends ShimCometConf {
           "decoding fetched columns and building one batch. Cloud reads include fetched gaps. " +
           "A refused reservation allows the scan to continue.")
       .booleanConf
-      .createWithDefault(true)
+      .createWithDefault(false)
 
   val COMET_PARQUET_PREFETCH_NEXT_FILE_METADATA_ENABLED: ConfigEntry[Boolean] =
     conf("spark.comet.parquet.prefetchNextFileMetadata.enabled")
