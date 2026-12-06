@@ -48,6 +48,7 @@ class NativeCacheKeyTests(unittest.TestCase):
                        "native/lib.rs": "fn native() {}\n", "native/proto/expr.proto": "message Expr {}\n",
                        "native/proto/src/proto/expr.proto": "message Expr {}\n",
                        "native/core/README.md": "Native documentation\n",
+                       "native/comet-test-udfs/src/lib.rs": "fn udf() {}\n",
                        "spark/Plan.scala": "object Plan {}\n", "README.md": "Comet\n",
                        ".github/workflows/README.md": "CI documentation\n",
                        ".github/workflows/pr_build_linux.yml": "jobs: {}\n",
@@ -176,6 +177,7 @@ class NativeCacheKeyTests(unittest.TestCase):
             self.write(name, "generated protobuf Rust\n")
         (self.root / "jdk/lib/server").mkdir(parents=True, exist_ok=True)
         path = self.depinfo("native/lib.rs", "native/proto/src/proto",
+                            "native/core/../comet-test-udfs/src/lib.rs",
                             *sorted(CACHE.GENERATED_PROTO_FILES), "jdk/lib/server")
         CACHE.check_depinfo(self.root, path, self.env)
 
@@ -184,6 +186,7 @@ class NativeCacheKeyTests(unittest.TestCase):
         self.write("native/untracked.rs", "not tracked\n")
         self.write("native/proto/src/generated/extra.rs", "not a declared generated module\n")
         for name in ("native/core/README.md", "native/core/benches/perf.rs", "native/untracked.rs",
+                     "native/core/../untracked.rs",
                      "contrib/delta/native/src/lib.rs", "native/proto/src/generated/extra.rs"):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "missing from"):
                 CACHE.check_depinfo(self.root, self.depinfo("native/lib.rs", name), self.env)

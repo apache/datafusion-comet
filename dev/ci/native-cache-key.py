@@ -151,6 +151,13 @@ def check_depinfo(root, depinfo, env):
         if resolved.is_relative_to(java_home):
             return (resolved.is_relative_to(java_home / "include")
                     or resolved in {java_home / "lib/server", java_home / "lib/server/libjvm.so"})
+        # Cargo preserves the spelling of build-script inputs such as
+        # native/core/../comet-test-udfs/src/lib.rs. Git indexes the shorter
+        # name. Collapse parent components only when that names the same file.
+        if ".." in path.parts:
+            if Path(os.path.normpath(path)) != resolved:
+                return False
+            path = resolved
         # Check both the named and resolved location. In particular, a symlink
         # below the generated directory must not admit an arbitrary input.
         if not path.is_relative_to(root) or not resolved.is_relative_to(root):
