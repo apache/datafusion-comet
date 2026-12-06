@@ -19,6 +19,8 @@
 
 package org.apache.comet.exec
 
+import scala.util.Try
+
 import org.scalactic.source.Position
 import org.scalatest.Tag
 
@@ -1335,6 +1337,56 @@ class CometNativeReaderSuite extends CometTestBase with AdaptiveSparkPlanHelper 
       nullable = true,
       new MetadataBuilder().putLong("parquet.field.id", id.toLong).build())
 
+  /**
+   * The message of the PARQUET_FIELD_REQUESTED_MORE_THAN_ONCE error in `error`'s cause chain, if
+   * it holds one. Spark raises it when two requested fields of a struct, or of the top-level
+   * schema, select the same Parquet field. SPARK-60262 added it in 4.0.5, 4.1.4, 4.2.1 and 4.3.0.
+   * The message of the innermost exception is used, because the job failure above it carries the
+   * stack trace of the task.
+   */
+  private def fieldRequestedMoreThanOnce(error: Throwable): Option[String] =
+    causeChain(error).reverse
+      .flatMap(e => Option(e.getMessage))
+      .find(_.contains("PARQUET_FIELD_REQUESTED_MORE_THAN_ONCE"))
+
+  /**
+   * Runs `compareRows`, the comparison of Comet's answer with Spark's, when Spark can read
+   * `query`. A Spark with SPARK-60262 fails a read where two requested fields select the same
+   * file field, so there is no answer to compare. Comet's scan has to fail the same way then,
+   * with the same error, and that is all there is to check. It is the native reader that has to
+   * raise it, unless `native` is false because the test expects the scan to fall back to Spark.
+   * An earlier Spark reads the file, or fails in some other way that the test asserts itself, and
+   * `compareRows` runs as it always did.
+   */
+  private def whenSparkReads(query: => DataFrame, native: Boolean = true)(
+      compareRows: => Unit): Unit = {
+    // Read the way fieldClaimReference does. Spark's vectorized reader returns garbage for this
+    // conflict on a Spark without SPARK-60262 (#6994), and some of the garbage throws.
+    // Spark 3.5's withSQLConf returns Unit, so the error is captured instead of returned.
+    var sparkError: Option[Throwable] = None
+    withSQLConf(
+      CometConf.COMET_ENABLED.key -> "false",
+      SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "false",
+      SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "false") {
+      sparkError = Try(query.collect()).failed.toOption
+    }
+    sparkError.flatMap(fieldRequestedMoreThanOnce) match {
+      case None => compareRows
+      case Some(expected) =>
+        val df = query
+        val scans = collect(df.queryExecution.executedPlan) { case scan: CometNativeScanExec =>
+          scan
+        }
+        assert(
+          scans.nonEmpty == native,
+          s"expected ${if (native) "a" else "no"} native scan:\n${df.queryExecution.executedPlan}")
+        val actual = intercept[Exception](df.collect())
+        assert(
+          fieldRequestedMoreThanOnce(actual).contains(expected),
+          s"Comet's error differs from Spark's:\n${causeMessages(actual)}\nSpark's:\n$expected")
+    }
+  }
+
   private def withFieldClaimFile(nested: Boolean, empty: Boolean = false)(
       f: (String, StructType) => Unit): Unit = {
     val id10 = new MetadataBuilder().putLong("parquet.field.id", 10L).build()
@@ -1405,8 +1457,10 @@ class CometNativeReaderSuite extends CometTestBase with AdaptiveSparkPlanHelper 
             }
             df.select(names.map(name => col(prefix + name)): _*)
           }
-          val expected = fieldClaimReference(query)
-          checkNativeFieldClaimAnswer(query, expected)
+          whenSparkReads(query) {
+            val expected = fieldClaimReference(query)
+            checkNativeFieldClaimAnswer(query, expected)
+          }
         }
       }
     }
@@ -1435,24 +1489,26 @@ class CometNativeReaderSuite extends CometTestBase with AdaptiveSparkPlanHelper 
             }
             df.where(condition).select(x, a)
           }
-          val expected = fieldClaimReference(query)
-          val values = predicate match {
-            case "missing is null" => Seq(1L, 2L, 3L)
-            case "missing is not null" => Seq.empty[Long]
-            case "id greater than one" => Seq(2L, 3L)
-          }
-          assert(expected.sortBy(_.toString) == values.map(value => Row(value, null)))
-          val df = query
-          checkNativeFieldClaimAnswer(df, expected)
-          if (!nested && pushdown && predicate == "id greater than one") {
-            val scans = collect(df.queryExecution.executedPlan) {
-              case scan: CometNativeScanExec =>
-                scan
+          whenSparkReads(query) {
+            val expected = fieldClaimReference(query)
+            val values = predicate match {
+              case "missing is null" => Seq(1L, 2L, 3L)
+              case "missing is not null" => Seq.empty[Long]
+              case "id greater than one" => Seq(2L, 3L)
             }
-            assert(
-              scans.exists(scan =>
-                scan.metrics("pushdown_rows_pruned").value +
-                  scan.metrics("pushdown_rows_matched").value > 0))
+            assert(expected.sortBy(_.toString) == values.map(value => Row(value, null)))
+            val df = query
+            checkNativeFieldClaimAnswer(df, expected)
+            if (!nested && pushdown && predicate == "id greater than one") {
+              val scans = collect(df.queryExecution.executedPlan) {
+                case scan: CometNativeScanExec =>
+                  scan
+              }
+              assert(
+                scans.exists(scan =>
+                  scan.metrics("pushdown_rows_pruned").value +
+                    scan.metrics("pushdown_rows_matched").value > 0))
+            }
           }
         }
       }
@@ -1504,17 +1560,20 @@ class CometNativeReaderSuite extends CometTestBase with AdaptiveSparkPlanHelper 
               .parquet(path.getCanonicalPath)
           }
           def query: DataFrame = spark.read.schema(readSchema).parquet(path.getCanonicalPath)
-          withSQLConf(
-            CometConf.COMET_ENABLED.key -> "false",
-            SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "false") {
-            val df = query
-            val scans = collect(df.queryExecution.executedPlan) { case scan: FileSourceScanExec =>
-              scan
+          whenSparkReads(query) {
+            withSQLConf(
+              CometConf.COMET_ENABLED.key -> "false",
+              SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "false") {
+              val df = query
+              val scans = collect(df.queryExecution.executedPlan) {
+                case scan: FileSourceScanExec =>
+                  scan
+              }
+              assert(scans.nonEmpty && scans.forall(!_.supportsColumnar))
+              checkAnswer(df, expected)
             }
-            assert(scans.nonEmpty && scans.forall(!_.supportsColumnar))
-            checkAnswer(df, expected)
+            checkNativeFieldClaimAnswer(query, expected)
           }
-          checkNativeFieldClaimAnswer(query, expected)
         }
       }
     }
@@ -1527,19 +1586,86 @@ class CometNativeReaderSuite extends CometTestBase with AdaptiveSparkPlanHelper 
         val aliases = StructType(Seq(withFieldId("x", 1), withFieldId("y", 1)))
         val schema = if (nested) new StructType().add("s", aliases) else aliases
         def query: DataFrame = spark.read.schema(schema).parquet(path)
-        val expected =
-          (1L to 3L).map(value => if (nested) Row(Row(null, value)) else Row(null, value))
-        assert(fieldClaimReference(query).sortBy(_.toString) == expected.sortBy(_.toString))
-        withSQLConf(
-          SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "false",
-          CometConf.COMET_SCAN_ALLOW_DISABLED_PARQUET_VECTORIZED_READER.key -> "true") {
-          val df = query
-          val plan = df.queryExecution.executedPlan
-          assert(collect(plan) { case scan: CometNativeScanExec => scan }.isEmpty)
-          val reasons = new ExtendedExplainInfo().getFallbackReasons(plan)
-          assert(reasons.exists(_.contains("duplicate Parquet field ids")), s"$reasons\n$plan")
-          checkAnswer(df, expected)
+        whenSparkReads(query, native = false) {
+          val expected =
+            (1L to 3L).map(value => if (nested) Row(Row(null, value)) else Row(null, value))
+          assert(fieldClaimReference(query).sortBy(_.toString) == expected.sortBy(_.toString))
+          withSQLConf(
+            SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "false",
+            CometConf.COMET_SCAN_ALLOW_DISABLED_PARQUET_VECTORIZED_READER.key -> "true") {
+            val df = query
+            val plan = df.queryExecution.executedPlan
+            assert(collect(plan) { case scan: CometNativeScanExec => scan }.isEmpty)
+            val reasons = new ExtendedExplainInfo().getFallbackReasons(plan)
+            assert(reasons.exists(_.contains("duplicate Parquet field ids")), s"$reasons\n$plan")
+            checkAnswer(df, expected)
+          }
         }
+      }
+    }
+  }
+
+  test("Parquet field claims - the error names the file that holds the conflict") {
+    // A read that spans two files fails on the one where a requested id and a requested name
+    // select the same file field. `x` reads field id 1 and `a` reads the field named `a` in any
+    // case, which is one field of `conflict` and two of `clean`. Spark names the file that
+    // failed in FAILED_READ_FILE, and the native reader has to as well.
+    withSQLConf(
+      SQLConf.CASE_SENSITIVE.key -> "false",
+      SQLConf.PARQUET_FIELD_ID_WRITE_ENABLED.key -> "true",
+      SQLConf.PARQUET_FIELD_ID_READ_ENABLED.key -> "true") {
+      withTempPath { dir =>
+        def write(name: String, schema: StructType): java.io.File = {
+          val path = new java.io.File(dir, name)
+          withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+            spark
+              .createDataFrame(spark.sparkContext.parallelize((1L to 3L).map(Row(_)), 1), schema)
+              .write
+              .parquet(path.getCanonicalPath)
+          }
+          path
+        }
+        def dataFile(directory: java.io.File): String =
+          directory
+            .listFiles()
+            .map(_.getName)
+            .filter(name => name.endsWith(".parquet") && !name.startsWith("."))
+            .head
+        val clean = write("clean", StructType(Seq(withFieldId("x", 1))))
+        val conflict = write("conflict", StructType(Seq(withFieldId("A", 1))))
+        val readSchema =
+          StructType(Seq(withFieldId("x", 1), StructField("a", LongType, nullable = true)))
+        def query: DataFrame =
+          spark.read.schema(readSchema).parquet(clean.getCanonicalPath, conflict.getCanonicalPath)
+        def readFailure(error: Throwable): String =
+          causeChain(error)
+            .flatMap(e => Option(e.getMessage))
+            .find(_.contains("FAILED_READ_FILE"))
+            .getOrElse(fail(s"no FAILED_READ_FILE error:\n${causeMessages(error)}"))
+
+        var sparkError: Option[Throwable] = None
+        withSQLConf(
+          CometConf.COMET_ENABLED.key -> "false",
+          SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "false",
+          SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "false") {
+          sparkError = Try(query.collect()).failed.toOption
+        }
+        // Spark fails the read only from 4.0.5, 4.1.4 and 4.2.1.
+        assume(sparkError.exists(fieldRequestedMoreThanOnce(_).isDefined))
+
+        val failing = dataFile(conflict)
+        assert(readFailure(sparkError.get).contains(failing), causeMessages(sparkError.get))
+
+        val df = query
+        val scans = collect(df.queryExecution.executedPlan) { case scan: CometNativeScanExec =>
+          scan
+        }
+        assert(scans.nonEmpty, s"expected a native scan:\n${df.queryExecution.executedPlan}")
+        val actual = intercept[Exception](df.collect())
+        assert(fieldRequestedMoreThanOnce(actual).isDefined, causeMessages(actual))
+        assert(
+          readFailure(actual).contains(failing),
+          s"the error does not name $failing:\n${causeMessages(actual)}")
       }
     }
   }
@@ -1572,42 +1698,46 @@ class CometNativeReaderSuite extends CometTestBase with AdaptiveSparkPlanHelper 
         val readSchema = StructType(Seq(schema("s").copy(dataType = readType)))
         def query: DataFrame = spark.read.schema(readSchema).parquet(path)
 
-        def checkDeferredRejection(df: DataFrame): Unit = {
-          if (empty) {
-            checkAnswer(df, Seq.empty[Row])
-          } else {
-            val error = intercept[Exception](df.collect())
-            val messages = causeMessages(error)
-            assert(
-              causeChain(error).exists(_.isInstanceOf[SchemaColumnConvertNotSupportedException]),
-              messages)
-            assert(messages.contains("[s, A]") && messages.contains("INT64"), messages)
-          }
-        }
-
-        withSQLConf(SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true") {
-          withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
-            val df = query
-            val scans = collect(df.queryExecution.executedPlan) { case scan: FileSourceScanExec =>
-              scan
+        whenSparkReads(query) {
+          def checkDeferredRejection(df: DataFrame): Unit = {
+            if (empty) {
+              checkAnswer(df, Seq.empty[Row])
+            } else {
+              val error = intercept[Exception](df.collect())
+              val messages = causeMessages(error)
+              assert(
+                causeChain(error).exists(
+                  _.isInstanceOf[SchemaColumnConvertNotSupportedException]),
+                messages)
+              assert(messages.contains("[s, A]") && messages.contains("INT64"), messages)
             }
-            assert(scans.nonEmpty && scans.forall(_.supportsColumnar))
+          }
+
+          withSQLConf(SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true") {
+            withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+              val df = query
+              val scans = collect(df.queryExecution.executedPlan) {
+                case scan: FileSourceScanExec =>
+                  scan
+              }
+              assert(scans.nonEmpty && scans.forall(_.supportsColumnar))
+              checkDeferredRejection(df)
+            }
+            val df = query
+            assert(
+              collect(df.queryExecution.executedPlan) { case scan: CometNativeScanExec =>
+                scan
+              }.nonEmpty,
+              s"expected native losing-leaf validation:\n${df.queryExecution.executedPlan}")
             checkDeferredRejection(df)
           }
-          val df = query
-          assert(
-            collect(df.queryExecution.executedPlan) { case scan: CometNativeScanExec =>
-              scan
-            }.nonEmpty,
-            s"expected native losing-leaf validation:\n${df.queryExecution.executedPlan}")
-          checkDeferredRejection(df)
-        }
 
-        // parquet-mr has no deferred updater check on the losing leaf and returns NULL.
-        val expected =
-          if (empty) Seq.empty[Row]
-          else (1L to 3L).map(value => Row(if (reverse) Row(null, value) else Row(value, null)))
-        assert(fieldClaimReference(query).sortBy(_.toString) == expected.sortBy(_.toString))
+          // parquet-mr has no deferred updater check on the losing leaf and returns NULL.
+          val expected =
+            if (empty) Seq.empty[Row]
+            else (1L to 3L).map(value => Row(if (reverse) Row(null, value) else Row(value, null)))
+          assert(fieldClaimReference(query).sortBy(_.toString) == expected.sortBy(_.toString))
+        }
       }
     }
   }
@@ -1796,23 +1926,25 @@ class CometNativeReaderSuite extends CometTestBase with AdaptiveSparkPlanHelper 
           }
           for (useFieldId <- Seq(true, false)) {
             withSQLConf(SQLConf.PARQUET_FIELD_ID_READ_ENABLED.key -> useFieldId.toString) {
-              val df = spark.read.schema(readSchema).parquet(path.getCanonicalPath)
-              assert(
-                collect(df.queryExecution.executedPlan) { case scan: CometNativeScanExec =>
-                  scan
-                }.nonEmpty,
-                "expected a native scan to exercise Comet's field claim arbitration")
-              val expected = values.map { value =>
-                val fields = if (useFieldId) Seq(value, null) else Seq(null, value)
-                wrapRow(Row.fromSeq(if (reverse) fields.reverse else fields))
-              } ++ parentNulls
-              // Spark's vectorized reader can return zeros or stale values for this conflict
-              // (#6994). Compare with parquet-mr, whose losing field is defined to be NULL.
-              val reference = fieldClaimReference {
-                spark.read.schema(readSchema).parquet(path.getCanonicalPath)
+              whenSparkReads(spark.read.schema(readSchema).parquet(path.getCanonicalPath)) {
+                val df = spark.read.schema(readSchema).parquet(path.getCanonicalPath)
+                assert(
+                  collect(df.queryExecution.executedPlan) { case scan: CometNativeScanExec =>
+                    scan
+                  }.nonEmpty,
+                  "expected a native scan to exercise Comet's field claim arbitration")
+                val expected = values.map { value =>
+                  val fields = if (useFieldId) Seq(value, null) else Seq(null, value)
+                  wrapRow(Row.fromSeq(if (reverse) fields.reverse else fields))
+                } ++ parentNulls
+                // Spark's vectorized reader can return zeros or stale values for this conflict
+                // (#6994). Compare with parquet-mr, whose losing field is defined to be NULL.
+                val reference = fieldClaimReference {
+                  spark.read.schema(readSchema).parquet(path.getCanonicalPath)
+                }
+                assert(reference.sortBy(_.toString) == expected.sortBy(_.toString))
+                checkAnswer(df, expected)
               }
-              assert(reference.sortBy(_.toString) == expected.sortBy(_.toString))
-              checkAnswer(df, expected)
             }
           }
         }

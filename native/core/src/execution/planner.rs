@@ -538,6 +538,7 @@ impl PhysicalPlanner {
             common.encryption_enabled,
             common.use_field_id,
             common.require_field_ids,
+            common.fail_on_field_requested_more_than_once,
             rebase_from_file_metadata,
             datetime_rebase_mode_in_read,
             int96_rebase_mode_in_read,
