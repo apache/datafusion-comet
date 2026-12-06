@@ -908,8 +908,21 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
                 IcebergReflection.classNameInHierarchy(cls, Set(S3AFileSystemClass)))) {
           Some(s"$scheme data location requires an S3A-based Hadoop FileSystem for that alias")
         } else {
-          None
+          aliasS3AFileSystemReason(scheme, ctx.s3HadoopConf)
         }
+    }
+
+  private[comet] def aliasS3AFileSystemReason(
+      scheme: String,
+      conf: Configuration): Option[String] =
+    try {
+      val filesystem = FileSystem.getFileSystemClass(scheme, conf)
+      if (HadoopS3ACredentialProviderAdapter.sharesProviderFactory(filesystem)) None
+      else Some("S3 alias filesystem and credential adapter use different Hadoop S3A classes")
+    } catch {
+      case NonFatal(_) => Some("could not verify the S3 alias filesystem's Hadoop S3A classes")
+      case _: LinkageError =>
+        Some("could not verify the S3 alias filesystem's Hadoop S3A classes")
     }
 
   // Keep in step with valid_write_alias_location in iceberg_common.rs. The stock JVM S3A
@@ -1114,11 +1127,8 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
               !AnonymousS3ACredentialProviders.contains(name) &&
               !AnonymousS3ACredentialProviders.contains(effective)
             }
-          } && (!alias || bucket.exists { dataBucket =>
-            val settings = Seq(S3ACredentialProviderSuffix -> names) ++
-              mappingSuffix.map(_ -> entries)
-            aliasS3AProviderSettingsMatch(hadoopConf, dataBucket, settings)
-          })
+          } && (!alias || bucket.exists(dataBucket =>
+            aliasS3AProviderSettingsReason(hadoopConf, dataBucket).isEmpty))
         }
       }
     }
@@ -1126,19 +1136,30 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
 
   // The proto forwards expanded values from the original configuration. Hadoop expands these
   // settings after promoting bucket options, so a different expansion cannot use the adapter.
-  private def aliasS3AProviderSettingsMatch(
+  private def aliasS3AProviderSettingsReason(
       conf: Configuration,
-      bucket: String,
-      settings: Seq[(String, Seq[String])]): Boolean =
+      bucket: String): Option[String] =
     try {
+      val suffixes = Seq(S3ACredentialProviderSuffix) ++
+        s3aProviderMappingSupport.filter(identity).map(_ => S3ACredentialProviderMappingSuffix)
       val effective = HadoopS3ACredentialProviderAdapter.providerConfiguration(conf, bucket)
-      settings.forall { case (suffix, forwarded) =>
-        !forwarded.exists(_.contains("${")) &&
-        effective.getTrimmedStrings(FsS3aPrefix + suffix).toSeq.filter(_.nonEmpty) == forwarded
+      val changed = suffixes.filter { suffix =>
+        s3aKeys(Some(bucket), Seq(suffix)).find(hasExplicitSource(conf, _)).exists { key =>
+          val forwarded = conf.getTrimmedStrings(key).toSeq.filter(_.nonEmpty)
+          forwarded.exists(_.contains("${")) ||
+          effective.getTrimmedStrings(FsS3aPrefix + suffix).toSeq.filter(_.nonEmpty) != forwarded
+        }
       }
+      Option(changed)
+        .filter(_.nonEmpty)
+        .map(keys =>
+          "S3 alias bucket overrides change variable expansion for " +
+            keys.map(FsS3aPrefix + _).mkString(", ") +
+            "; replace variable references with their intended values")
     } catch {
-      case NonFatal(_) => false
-      case _: LinkageError => false
+      case NonFatal(_) => Some("could not verify S3 alias credential provider variable expansion")
+      case _: LinkageError =>
+        Some("could not verify S3 alias credential provider variable expansion")
     }
 
   // The keys S3A's providers read: their own `fs.s3a.*` settings, and the credential-store
@@ -1202,21 +1223,27 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
       val alias = isS3Alias(storageScheme(location), ctx.s3CompliantSchemes)
       val s3aCredentials =
         usesS3ACredentialAdapter(ctx.s3HadoopConf, ctx.fileIOProperties, dataBucket, alias)
-      unsupportedSettingsReason(
-        "Hadoop S3A",
-        unsupportedHadoopS3Settings(ctx.s3HadoopConf, dataBucket, s3aCredentials)).orElse {
-        if (alias) {
-          if (ctx.fileIOProperties
-              .get(CometS3CredentialProviderClassProperty)
-              .exists(_.trim == HadoopS3ACredentialAdapterClass)) {
-            Some("S3 alias writes require Comet to resolve the S3A credential provider list")
+      val expansionReason = if (alias) {
+        dataBucket.flatMap(aliasS3AProviderSettingsReason(ctx.s3HadoopConf, _))
+      } else None
+      expansionReason
+        .orElse(
+          unsupportedSettingsReason(
+            "Hadoop S3A",
+            unsupportedHadoopS3Settings(ctx.s3HadoopConf, dataBucket, s3aCredentials)))
+        .orElse {
+          if (alias) {
+            if (ctx.fileIOProperties
+                .get(CometS3CredentialProviderClassProperty)
+                .exists(_.trim == HadoopS3ACredentialAdapterClass)) {
+              Some("S3 alias writes require Comet to resolve the S3A credential provider list")
+            } else {
+              hadoopS3WriteProperties(ctx.s3HadoopConf, uri, dataBucket, alias).left.toOption
+            }
           } else {
-            hadoopS3WriteProperties(ctx.s3HadoopConf, uri, dataBucket, alias).left.toOption
+            None
           }
-        } else {
-          None
         }
-      }
     }
 
   private def hadoopS3WriteProperties(

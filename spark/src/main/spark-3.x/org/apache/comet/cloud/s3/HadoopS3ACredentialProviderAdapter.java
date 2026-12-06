@@ -83,6 +83,11 @@ public class HadoopS3ACredentialProviderAdapter implements CometS3CredentialProv
     }
   }
 
+  /** Verifies that an alias filesystem inherits the S3A implementation linked by this adapter. */
+  public static boolean sharesProviderFactory(Class<?> fileSystemClass) {
+    return org.apache.hadoop.fs.s3a.S3AFileSystem.class.isAssignableFrom(fileSystemClass);
+  }
+
   /** Checks the provider factory linked by this adapter, without creating any providers. */
   public static boolean supportsProviderMapping() throws NoSuchMethodException {
     Class<?> providerList =

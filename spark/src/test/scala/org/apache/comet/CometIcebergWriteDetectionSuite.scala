@@ -86,6 +86,74 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
     }
   }
 
+  test("S3 alias filesystems must share the adapter's Hadoop classes") {
+    val conf = new Configuration(false)
+    val alias = classOf[BlobSchemeFileSystem].getName
+    conf.set("fs.blob.impl", alias)
+    assert(CometIcebergNativeWrite.aliasS3AFileSystemReason("blob", conf).isEmpty)
+    val isolated = Set(alias, "org.apache.hadoop.fs.s3a.S3AFileSystem")
+    val parent = classOf[BlobSchemeFileSystem].getClassLoader
+    val loader = new ClassLoader(parent) {
+      override protected def loadClass(name: String, resolve: Boolean): Class[_] = synchronized {
+        if (!isolated.contains(name)) super.loadClass(name, resolve)
+        else {
+          val loaded = findLoadedClass(name)
+          if (loaded != null) loaded
+          else {
+            val stream = parent.getResourceAsStream(name.replace('.', '/') + ".class")
+            val bytes =
+              try stream.readAllBytes()
+              finally stream.close()
+            defineClass(name, bytes, 0, bytes.length)
+          }
+        }
+      }
+    }
+    conf.setClassLoader(loader)
+    assert(
+      CometIcebergNativeWrite
+        .aliasS3AFileSystemReason("blob", conf)
+        .contains("S3 alias filesystem and credential adapter use different Hadoop S3A classes"))
+  }
+
+  test("S3 alias writes explain changes to provider variable expansion without values") {
+    val simple = "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider"
+    val provider = "fs.s3a.aws.credentials.provider"
+    val mapping = "fs.s3a.aws.credentials.provider.mapping"
+    val custom = "com.example.SecretProvider"
+    val cases = Seq(
+      Seq(
+        provider -> simple,
+        "fs.s3a.bucket.target.aws.credentials.provider" -> custom,
+        mapping -> s"$custom=$${fs.s3a.aws.credentials.provider}") -> mapping,
+      Seq(
+        provider -> "${fs.s3a.provider.source}",
+        "fs.s3a.provider.source" -> simple,
+        "fs.s3a.bucket.target.provider.source" -> custom) -> provider)
+    cases
+      .filter { case (_, key) =>
+        key != mapping || !VersionInfo.getVersion.startsWith("3.3.")
+      }
+      .foreach { case (settings, key) =>
+        withDetectionCatalog { _ =>
+          withSQLConf(
+            (settings ++ Seq(
+              CometConf.COMET_S3_COMPLIANT_SCHEMES_KEY -> "blob",
+              "fs.blob.impl" -> classOf[BlobSchemeFileSystem].getName)): _*) {
+            createTable("alias_expansion", "", Some("'write.data.path'='blob://target/data'"))
+            val write = planInsertWriteExec(s"$catalog.$ns.alias_expansion")
+            assertUnsupportedContains(
+              write,
+              "alias_expansion",
+              "S3 alias bucket overrides change variable expansion for " + key,
+              "replace variable references with their intended values")
+            val level = CometIcebergNativeWrite.getSupportLevel(write).toString
+            assert(!level.contains(custom) && !level.contains(simple), level)
+          }
+        }
+      }
+  }
+
   test("Hadoop configurations are built lazily and share the session configuration") {
     var sessionBuilds = 0
     var effectiveBuilds = 0
