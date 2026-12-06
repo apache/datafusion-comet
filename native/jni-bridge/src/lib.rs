@@ -352,8 +352,8 @@ impl JVMClasses<'_> {
         F: FnOnce(&mut Env) -> Result<T, E>,
         E: From<CometError>,
     {
-        // A process that never started a JVM, such as a Comet Native Executor, has no VM to attach
-        // to, so a path that reaches this fails instead of being undefined behavior.
+        // A process that never started a JVM has no VM to attach to, so a path that reaches this
+        // fails instead of being undefined behavior.
         let java_vm = JAVA_VM.get().ok_or_else(|| {
             E::from(CometError::Internal(
                 "JVMClasses::with_env: there is no JVM in this process".to_string(),
@@ -490,7 +490,7 @@ pub fn convert_exception(env: &mut Env, throwable: &JThrowable) -> CometResult<C
 mod tests {
     use super::*;
 
-    /// A process with no JVM, such as a Comet Native Executor, gets an error, not undefined behavior.
+    /// A process with no JVM gets an error, not undefined behavior.
     #[test]
     fn with_env_fails_without_a_jvm() {
         assert!(JAVA_VM.get().is_none());
