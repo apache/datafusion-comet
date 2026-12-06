@@ -415,21 +415,24 @@ fn s3_configs_for_log(
     let mut shown = configs.clone();
     if let Some(endpoint) = shown.get_mut(&AmazonS3ConfigKey::Endpoint) {
         let base = endpoint.split(['?', '#']).next().unwrap_or_default();
-        // normalize_endpoint always supplies http(s)://. If it prepended HTTPS to
-        // another scheme, the apparent authority ends in ':' and userinfo is in the path.
-        let authority = base.split('/').nth(2).unwrap_or_default();
         *endpoint = Url::parse(base)
             .ok()
-            .filter(|_| {
-                !authority.is_empty()
-                    && !authority.ends_with(':')
-                    && !base.contains('\\')
-                    && !base.contains(char::is_control)
-            })
+            .filter(|_| has_plain_authority(endpoint))
             .map(|url| without_credentials(&url).to_string())
             .unwrap_or_else(|| "<redacted>".to_string());
     }
     shown
+}
+
+/// Whether the text between `//` and the next `/` is the authority `Url` parses. Any backslash
+/// or control character fails it, since `Url` reads `\` as `/` and drops tabs and newlines.
+fn has_plain_authority(endpoint: &str) -> bool {
+    let base = endpoint.split(['?', '#']).next().unwrap_or_default();
+    let authority = base.split('/').nth(2).unwrap_or_default();
+    !authority.is_empty()
+        && !authority.ends_with(':')
+        && !base.contains('\\')
+        && !base.contains(char::is_control)
 }
 
 /// Mirrors how the AWS SDK's S3 endpoint rules apply `isVirtualHostableS3Bucket`: the check
@@ -501,8 +504,11 @@ fn normalize_endpoint(
         return path_style(endpoint);
     }
 
-    // Pass an unparseable endpoint through so object_store reports it as written
-    let Ok(url) = Url::parse(&endpoint) else {
+    // Pass an endpoint through as written when `Url` cannot parse it or misreads its authority
+    let Some(url) = Url::parse(&endpoint)
+        .ok()
+        .filter(|_| has_plain_authority(&endpoint))
+    else {
         return path_style(endpoint);
     };
     // The AWS SDK addresses IP-literal hosts path-style; like Hadoop, `localhost` is not special
@@ -2727,6 +2733,62 @@ mod tests {
             assert_eq!(
                 s3_configs_for_log(&resolved)[&AmazonS3ConfigKey::Endpoint],
                 "<redacted>"
+            );
+        }
+    }
+
+    #[test]
+    fn s3_endpoint_with_misread_authority_stays_path_style_and_redacted() {
+        for (endpoint, expected) in [
+            (
+                "HTTPS://reader:password@store",
+                "https://HTTPS://reader:password@store",
+            ),
+            (
+                "s3://reader:password@store",
+                "https://s3://reader:password@store",
+            ),
+            (
+                "https://HTTPS://reader:password@store",
+                "https://HTTPS://reader:password@store",
+            ),
+            (
+                "https://store:/reader:password@x",
+                "https://store:/reader:password@x",
+            ),
+            (
+                "http:/reader:password@store",
+                "https://http:/reader:password@store",
+            ),
+            (
+                "HTTPS:\\\\reader:password@store",
+                "https://HTTPS:\\\\reader:password@store",
+            ),
+            (
+                "http://HTTPS:\t//reader:password@store",
+                "http://HTTPS:\t//reader:password@store",
+            ),
+            (
+                "//HTTPS://reader:password@store",
+                "https:////HTTPS://reader:password@store",
+            ),
+        ] {
+            let configs = HashMap::from([("fs.s3a.endpoint".into(), endpoint.into())]);
+            let resolved = extract_s3_config_options(&configs, "example");
+            assert_eq!(
+                resolved[&AmazonS3ConfigKey::Endpoint],
+                expected,
+                "endpoint {endpoint:?}"
+            );
+            assert_eq!(
+                resolved[&AmazonS3ConfigKey::VirtualHostedStyleRequest],
+                "false",
+                "endpoint {endpoint:?}"
+            );
+            assert_eq!(
+                s3_configs_for_log(&resolved)[&AmazonS3ConfigKey::Endpoint],
+                "<redacted>",
+                "endpoint {endpoint:?}"
             );
         }
     }
