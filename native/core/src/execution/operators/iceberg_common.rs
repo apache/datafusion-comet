@@ -70,11 +70,18 @@ pub(crate) fn storage_factory_for(
     // time, so admitting `S3://` here would only defer the failure. Aliases are held to the same
     // rule (`is_iceberg_alias_scheme`). The JVM gates match verbatim.
     let scheme = scheme_of(path);
+    let writing = matches!(access_mode, AccessMode::Write);
+    let alias = is_iceberg_alias_scheme(scheme, catalog_properties);
     if !builtin_storage_schemes(access_mode).contains(&scheme)
-        && !is_s3_family_scheme(scheme, catalog_properties)
+        && (!alias || (writing && matches!(scheme, "s3n" | "abfs" | "abfss" | "wasb" | "wasbs")))
     {
         return Err(DataFusionError::Execution(format!(
             "Unsupported storage scheme: {scheme}"
+        )));
+    }
+    if alias && writing && !valid_write_alias_location(path) {
+        return Err(DataFusionError::Execution(format!(
+            "{scheme} data location requires a valid URI with a bucket in its authority"
         )));
     }
     match scheme {
@@ -85,20 +92,21 @@ pub(crate) fn storage_factory_for(
         "hdfs" => Ok((Arc::new(OpenDalStorageFactory::HdfsNative), true)),
         // s3, s3a, and any opted-in s3-compliant alias (e.g. blob) route to the S3 backend. Listed
         // last so the built-in backends above stay authoritative even if one of their schemes is
-        // also named in `fs.comet.s3Compliant.schemes`. An alias additionally gets a wrapper that
+        // also named in `fs.comet.s3Compliant.schemes`. A read alias gets a wrapper that
         // promotes a HOSTLESS `blob:///bucket/key` into the host at the open boundary -- see
         // s3_blob_fs_support for why that never touches the recorded delete-matching string. A
         // location-scoped provider gets a storage that serves each file with the credential of
         // its policy location -- see iceberg_location_scoped.
-        s if is_s3_family_scheme(s, catalog_properties) => {
-            let alias = is_iceberg_alias_scheme(s, catalog_properties);
+        s if matches!(s, "s3" | "s3a") || alias => {
+            let promote_hostless = alias && !writing;
             let (access, cacheable) =
                 build_s3_access(path, catalog_properties, catalog_name, access_mode)?;
             let factory: Arc<dyn StorageFactory> = match access {
-                S3Access::LocationScoped(shared) => {
-                    Arc::new(LocationScopedS3StorageFactory::new(shared, alias))
-                }
-                S3Access::Loader(customized_credential_load) if alias => Arc::new(
+                S3Access::LocationScoped(shared) => Arc::new(LocationScopedS3StorageFactory::new(
+                    shared,
+                    promote_hostless,
+                )),
+                S3Access::Loader(customized_credential_load) if promote_hostless => Arc::new(
                     BlobHostPromotingS3StorageFactory::new(customized_credential_load),
                 ),
                 S3Access::Loader(customized_credential_load) => {
@@ -663,8 +671,39 @@ fn is_s3_family_scheme(scheme: &str, catalog_properties: &HashMap<String, String
 /// `BLOB://bucket/key` would pass a case-insensitive gate here and fail at open time. The JVM
 /// Iceberg gate matches the same way.
 fn is_iceberg_alias_scheme(scheme: &str, catalog_properties: &HashMap<String, String>) -> bool {
-    !scheme.bytes().any(|b| b.is_ascii_uppercase())
+    !builtin_storage_schemes(AccessMode::Read).contains(&scheme)
+        && !builtin_storage_schemes(AccessMode::Write).contains(&scheme)
+        && !scheme.bytes().any(|b| b.is_ascii_uppercase())
         && is_s3_compliant_alias_scheme(scheme, catalog_properties)
+}
+
+// Keep in step with the JVM write gate. Only scan aliases can use bucket promotion.
+fn valid_write_alias_location(path: &str) -> bool {
+    let Ok(url) = url::Url::parse(path) else {
+        return false;
+    };
+    let Some(bucket) = url.host_str() else {
+        return false;
+    };
+    let Some((_, authority_and_key)) = path.split_once("://") else {
+        return false;
+    };
+    let bucket_char = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    let key = url.path();
+    url.as_str() == path
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && authority_and_key.strip_suffix(key) == Some(bucket)
+        && bucket.split('.').all(|label| {
+            label.starts_with(bucket_char)
+                && label.ends_with(bucket_char)
+                && label.chars().all(|c| bucket_char(c) || c == '-')
+        })
+        && !key.contains(['[', ']', '|', '^', '\\'])
+        && !key.contains("//")
+        && key.split('%').skip(1).all(|escape| {
+            escape.len() >= 2 && escape.as_bytes()[..2].iter().all(u8::is_ascii_hexdigit)
+        })
 }
 
 #[cfg(test)]
@@ -1373,6 +1412,81 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn write_alias_requires_a_valid_bucket_authority() {
+        let key = "fs.comet.s3Compliant.schemes";
+        let props = HashMap::from([(key.into(), "blob".into())]);
+        for path in ["blob://target.bucket", "blob://target.bucket/data%20set"] {
+            let file_io = load_file_io(&props, path, "test_cat", AccessMode::Write).unwrap();
+            assert!(file_io.config().get(key).is_none());
+            assert!(load_file_io(&HashMap::new(), path, "test_cat", AccessMode::Write).is_err());
+        }
+        for path in [
+            "blob:///target.bucket/data",
+            "blob:/target.bucket/data",
+            "blob:target.bucket/data",
+            "blob://target.bucket:9000/data",
+            "blob://user@target.bucket/data",
+            "blob://target.bucket/data?query",
+            "blob://target.bucket/data#fragment",
+            "blob://target.bucket/data%xx",
+            "blob://target.bucket/path/../data",
+            "blob://target.bucket/path//data",
+            "blob://target..bucket/data",
+        ] {
+            let err = load_file_io(&props, path, "test_cat", AccessMode::Write).unwrap_err();
+            assert!(
+                err.to_string().contains("valid URI with a bucket"),
+                "{path}: {err}"
+            );
+        }
+        assert!(load_file_io(
+            &props,
+            "blob:///target.bucket/data",
+            "test_cat",
+            AccessMode::Read
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn listing_builtin_schemes_preserves_backends_and_access_modes() {
+        let props = HashMap::from([
+            (
+                "fs.comet.s3Compliant.schemes".into(),
+                "file,gs,oss,hdfs,memory,s3,s3a,abfs".into(),
+            ),
+            // Opening an S3 alias would try to initialize this provider and fail.
+            (
+                ICEBERG_PROVIDER_CLASS_PROPERTY.into(),
+                "invalid.Provider".into(),
+            ),
+        ]);
+        for (path, mode) in [
+            ("file:///tmp/x", AccessMode::Write),
+            ("gs://bucket/key", AccessMode::Write),
+            ("oss://bucket/key", AccessMode::Read),
+            ("hdfs://nn:8020/key", AccessMode::Read),
+        ] {
+            assert!(
+                storage_factory_for(path, &props, "test_cat", mode).is_ok(),
+                "{path}"
+            );
+        }
+        for (path, mode) in [
+            ("oss://bucket/key", AccessMode::Write),
+            ("hdfs://nn:8020/key", AccessMode::Write),
+            ("abfs://bucket/key", AccessMode::Write),
+            ("memory://bucket/key", AccessMode::Read),
+        ] {
+            let error = load_file_io(&props, path, "test_cat", mode).unwrap_err();
+            assert!(
+                error.to_string().contains("Unsupported storage scheme"),
+                "{path}: {error}"
+            );
         }
     }
 

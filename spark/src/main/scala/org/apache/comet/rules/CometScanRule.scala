@@ -1658,6 +1658,12 @@ object CometScanRule extends Logging {
    * loads its own set (`CometIcebergNativeWrite.SupportedStorageSchemes`).
    */
   private lazy val icebergReadableSchemes: Set[String] = IcebergStorageSchemes.read
+  private lazy val icebergReservedAliasSchemes: Set[String] =
+    icebergReadableSchemes ++ IcebergStorageSchemes.write ++
+      Set("http", "https", "ftp", "ws", "wss")
+
+  private def isIcebergReadAlias(scheme: String, s3CompliantSchemes: Set[String]): Boolean =
+    s3CompliantSchemes.contains(scheme) && !icebergReservedAliasSchemes.contains(scheme)
 
   /**
    * True when the Iceberg scan gate admits `scheme`, written exactly as recorded. Native opens a
@@ -1669,14 +1675,16 @@ object CometScanRule extends Logging {
    * before anything opens them.
    */
   private def isAdmittedIcebergScheme(scheme: String, s3CompliantSchemes: Set[String]): Boolean =
-    icebergReadableSchemes.contains(scheme) || s3CompliantSchemes.contains(scheme)
+    icebergReadableSchemes.contains(scheme) || isIcebergReadAlias(scheme, s3CompliantSchemes)
 
   /**
    * "Supported schemes: ..." suffix shared by the Iceberg scheme-fallback messages. Lists the
    * built-in Iceberg-readable allowlist plus the opt-in S3-compliant aliases.
    */
   private[rules] def icebergSupportedSchemesMessage(s3CompliantSchemes: Set[String]): String = {
-    val schemes = (icebergReadableSchemes ++ s3CompliantSchemes).toSeq.sorted.mkString(", ")
+    val schemes =
+      (icebergReadableSchemes ++ (s3CompliantSchemes -- icebergReservedAliasSchemes)).toSeq.sorted
+        .mkString(", ")
     s"Supported schemes: $schemes"
   }
 
@@ -1706,11 +1714,11 @@ object CometScanRule extends Logging {
    * `blob:///bucket/key.parquet` IS openable when it carries a promotable bucket segment.
    */
   private[rules] def hasOpenableAuthority(uri: URI, s3CompliantSchemes: Set[String]): Boolean = {
-    val scheme = NativeConfig.lowerScheme(uri)
+    val scheme = Option(uri.getScheme)
     scheme.isEmpty || scheme.contains("file") || uri.getRawAuthority != null ||
     // Hostless: only an opt-in alias is openable, by promoting the bucket from the first path
     // segment natively. Other schemes still need a host.
-    (scheme.exists(s3CompliantSchemes.contains) &&
+    (scheme.exists(isIcebergReadAlias(_, s3CompliantSchemes)) &&
       NativeConfig.bucketForUri(uri, s3CompliantSchemes).isDefined)
   }
 

@@ -19,11 +19,19 @@
 
 package org.apache.comet
 
+import java.util.concurrent.atomic.AtomicReference
+
+import scala.jdk.CollectionConverters._
+
+import org.apache.hadoop.util.VersionInfo
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.comet.{CometIcebergNativeScanExec, CometIcebergWriteExec}
 import org.apache.spark.sql.execution.SparkPlan
 
+import org.apache.comet.hadoop.fs.BlobSchemeFileSystem.BlobOnlyCredentialsProvider
 import org.apache.comet.iceberg.RESTCatalogHelper
+
+import software.amazon.awssdk.services.s3.model.ListObjectsV2Request
 
 class IcebergReadFromS3Suite
     extends CometS3TestBase
@@ -362,6 +370,193 @@ class IcebergReadFromS3Suite
 
       spark.sql(s"DROP TABLE $providerCatalog.db.native_write")
       spark.sql(s"DROP TABLE $providerCatalog.db.jvm_write")
+    }
+  }
+
+  private def wroteWithComet(plans: Seq[SparkPlan]): Boolean =
+    plans.exists(p => collectWithSubqueries(p) { case w: CometIcebergWriteExec => w }.nonEmpty)
+
+  test("S3-compatible Iceberg writes use the S3A credential provider mapping") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    assume(
+      !VersionInfo.getVersion.startsWith("3.3."),
+      "S3A provider mappings require Hadoop 3.4+")
+    val bucket = "alias-mapped-provider"
+    createBucketIfNotExists(bucket)
+    withTempIcebergDir { warehouse =>
+      val catalog = "alias_mapped_provider_cat"
+      val credentials = s"spark.sql.catalog.$catalog.hadoop.fs.s3a.bucket.$bucket.aws.credentials"
+      val original = classOf[BlobOnlyCredentialsProvider].getName
+      val simple = "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider"
+      val nativeTable = s"$catalog.db.native_write"
+      val jvmTable = s"$catalog.db.jvm_write"
+
+      withSQLConf(
+        s"spark.sql.catalog.$catalog" -> "org.apache.iceberg.spark.SparkCatalog",
+        s"spark.sql.catalog.$catalog.type" -> "hadoop",
+        s"spark.sql.catalog.$catalog.warehouse" -> warehouse.getAbsolutePath,
+        s"$credentials.provider" -> original,
+        s"$credentials.provider.mapping" -> s"$original=$simple",
+        CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "false",
+        CometConf.COMET_ICEBERG_NATIVE_WRITE_ENABLED.key -> "true",
+        CometConf.COMET_EXEC_LOCAL_TABLE_SCAN_ENABLED.key -> "true") {
+        spark.sql(
+          s"CREATE TABLE $nativeTable (id INT) USING iceberg " +
+            s"TBLPROPERTIES ('write.data.path'='blob://$bucket/native')")
+        spark.sql(
+          s"CREATE TABLE $jvmTable (id INT) USING iceberg " +
+            s"TBLPROPERTIES ('write.data.path'='blob://$bucket/jvm')")
+        val plans = capturePlans(spark) { spark.sql(s"INSERT INTO $nativeTable VALUES (1), (2)") }
+        assert(wroteWithComet(plans), plans.mkString("\n--\n"))
+        withSQLConf(CometConf.COMET_ICEBERG_NATIVE_WRITE_ENABLED.key -> "false") {
+          spark.sql(s"INSERT INTO $jvmTable VALUES (1), (2)")
+        }
+        checkAnswer(spark.table(nativeTable), spark.table(jvmTable))
+      }
+    }
+  }
+
+  test("S3-compatible Iceberg writes fall back for unsupported endpoints or providers") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    val uriAwareProvider = classOf[BlobOnlyCredentialsProvider].getName
+    Seq("endpoint", "provider", "expanded-provider").foreach { name =>
+      val bucket = s"alias-$name-bucket"
+      createBucketIfNotExists(bucket)
+      withTempIcebergDir { warehouse =>
+        val catalog = s"alias_${name.replace('-', '_')}_cat"
+        val table = s"$catalog.db.target"
+        val hadoop = s"spark.sql.catalog.$catalog.hadoop"
+        val bucketProvider = s"$hadoop.fs.s3a.bucket.$bucket.aws.credentials.provider"
+        val settings = name match {
+          case "endpoint" => Seq(s"$hadoop.fs.blob.$bucket.endpoint" -> "http://127.0.0.1:1")
+          case "provider" => Seq(bucketProvider -> uriAwareProvider)
+          case "expanded-provider" =>
+            Seq(
+              s"$hadoop.fs.s3a.aws.credentials.provider" ->
+                "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider",
+              bucketProvider -> uriAwareProvider,
+              s"$bucketProvider.mapping" ->
+                s"$uriAwareProvider=$${fs.s3a.aws.credentials.provider}")
+        }
+        withSQLConf(
+          (settings ++ Seq(
+            s"spark.sql.catalog.$catalog" -> "org.apache.iceberg.spark.SparkCatalog",
+            s"spark.sql.catalog.$catalog.type" -> "hadoop",
+            s"spark.sql.catalog.$catalog.warehouse" -> warehouse.getAbsolutePath,
+            s"$hadoop.fs.s3a.bucket.$bucket.endpoint" -> minioContainer.getS3URL,
+            CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "false",
+            CometConf.COMET_ICEBERG_NATIVE_WRITE_ENABLED.key -> "true",
+            CometConf.COMET_EXEC_LOCAL_TABLE_SCAN_ENABLED.key -> "true")): _*) {
+          spark.sql(
+            s"CREATE TABLE $table (id INT) USING iceberg " +
+              s"TBLPROPERTIES ('write.data.path'='blob://$bucket/data')")
+          val plans = capturePlans(spark) {
+            spark.sql(s"INSERT INTO $table VALUES (1)")
+          }
+          assert(!wroteWithComet(plans), plans.mkString("\n--\n"))
+          assert(spark.table(table).collect().map(_.getInt(0)).toSeq == Seq(1))
+        }
+      }
+    }
+  }
+
+  test("S3-compatible Iceberg writes preserve alias paths and clean up failed attempts") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    val bucket = "alias.write-bucket"
+    createBucketIfNotExists(bucket)
+    withTempIcebergDir { warehouse =>
+      val catalog = "alias_write_cat"
+      val hadoop = s"spark.sql.catalog.$catalog.hadoop"
+      val nativeTable = s"$catalog.db.alias_native"
+      val jvmTable = s"$catalog.db.alias_jvm"
+      val nativeData = s"blob://$bucket/native/data"
+      val optIn = s"$hadoop.${CometConf.COMET_S3_COMPLIANT_SCHEMES_KEY}"
+
+      def parquetKeys: Set[String] = withS3Client { client =>
+        val request = ListObjectsV2Request.builder().bucket(bucket).build()
+        client
+          .listObjectsV2Paginator(request)
+          .contents()
+          .iterator()
+          .asScala
+          .map(_.key())
+          .filter(_.endsWith(".parquet"))
+          .toSet
+      }
+
+      withSQLConf(
+        s"spark.sql.catalog.$catalog" -> "org.apache.iceberg.spark.SparkCatalog",
+        s"spark.sql.catalog.$catalog.type" -> "hadoop",
+        s"spark.sql.catalog.$catalog.warehouse" -> warehouse.getAbsolutePath,
+        optIn -> " BLOB ",
+        s"$hadoop.fs.s3a.endpoint" -> "http://127.0.0.1:1",
+        s"$hadoop.fs.s3a.bucket.$bucket.endpoint" -> minioContainer.getS3URL,
+        s"$hadoop.fs.s3a.bucket.$bucket.other.endpoint" -> "http://127.0.0.1:2",
+        s"$hadoop.fs.s3a.bucket.$bucket.aws.credentials.provider" ->
+          "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider",
+        CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "false",
+        CometConf.COMET_ICEBERG_NATIVE_WRITE_ENABLED.key -> "true",
+        CometConf.COMET_EXEC_LOCAL_TABLE_SCAN_ENABLED.key -> "true") {
+        spark.sql(
+          s"CREATE TABLE $nativeTable (id INT, name STRING) USING iceberg " +
+            s"TBLPROPERTIES ('write.data.path'='$nativeData')")
+        spark.sql(
+          s"CREATE TABLE $jvmTable (id INT, name STRING) USING iceberg " +
+            s"TBLPROPERTIES ('write.data.path'='blob://$bucket/jvm/data')")
+
+        for ((command, rows) <- Seq(
+            "INSERT INTO" -> "(1, 'Alice')",
+            "INSERT OVERWRITE" -> "(2, 'Bob')")) {
+          val plans = capturePlans(spark) {
+            spark.sql(s"$command $nativeTable VALUES $rows")
+          }
+          assert(wroteWithComet(plans), plans.mkString("\n--\n"))
+          withSQLConf(CometConf.COMET_ICEBERG_NATIVE_WRITE_ENABLED.key -> "false") {
+            spark.sql(s"$command $jvmTable VALUES $rows")
+          }
+          checkAnswer(spark.table(nativeTable), spark.table(jvmTable))
+          val paths = spark.sql(s"SELECT file_path FROM $nativeTable.files").collect()
+          assert(paths.nonEmpty && paths.forall(_.getString(0).startsWith(s"$nativeData/")))
+        }
+
+        val before = parquetKeys
+        val keysBeforeHandoff = new AtomicReference[Set[String]](Set.empty)
+        val (nativeAbortPlans, nativeAbortError) = CometIcebergWriteExec
+          .withPreNativeHandoffFailpoint { () =>
+            keysBeforeHandoff.set(parquetKeys)
+            throw new IllegalStateException("injected alias write failure before handoff")
+          } {
+            captureFailedPlans(spark) {
+              spark.sql(s"INSERT OVERWRITE $nativeTable VALUES (3, 'Carol')")
+            }
+          }
+        assert(nativeAbortError.nonEmpty && wroteWithComet(nativeAbortPlans))
+        assert((keysBeforeHandoff.get() -- before).exists(_.startsWith("native/data/")))
+        assert(parquetKeys == before)
+
+        val writtenPaths = new AtomicReference[Seq[String]](Seq.empty)
+        val (failedPlans, error) = CometIcebergWriteExec.withPostNativeHandoffFailpoint { paths =>
+          writtenPaths.set(paths)
+          throw new IllegalStateException("injected alias write failure")
+        } {
+          captureFailedPlans(spark) {
+            spark.sql(s"INSERT OVERWRITE $nativeTable VALUES (3, 'Carol')")
+          }
+        }
+        assert(error.nonEmpty && wroteWithComet(failedPlans))
+        assert(
+          writtenPaths.get().nonEmpty && writtenPaths.get().forall(_.startsWith(s"$nativeData/")))
+        assert(parquetKeys == before)
+        checkAnswer(spark.table(nativeTable), spark.table(jvmTable))
+
+        withSQLConf(optIn -> "") {
+          val plans = capturePlans(spark) {
+            spark.sql(s"INSERT INTO $nativeTable VALUES (4, 'Dana')")
+          }
+          assert(!wroteWithComet(plans), plans.mkString("\n--\n"))
+        }
+        assert(spark.table(nativeTable).count() == 2L)
+      }
     }
   }
 }

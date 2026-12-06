@@ -19,7 +19,12 @@
 
 package org.apache.comet.hadoop.fs;
 
+import java.io.IOException;
+import java.net.URI;
+
+import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.s3a.S3AFileSystem;
+import org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider;
 
 /**
  * An {@link S3AFileSystem} that reports the {@code blob} scheme, so a test can read/write a {@code
@@ -36,5 +41,18 @@ public class BlobSchemeFileSystem extends S3AFileSystem {
   @Override
   public String getScheme() {
     return "blob";
+  }
+
+  public static final class BlobOnlyCredentialsProvider extends SimpleAWSCredentialsProvider {
+    public BlobOnlyCredentialsProvider(URI uri, Configuration conf) throws IOException {
+      super(requireBlobUri(uri), conf);
+    }
+
+    private static URI requireBlobUri(URI uri) throws IOException {
+      if (!"blob".equals(uri.getScheme())) {
+        throw new IOException("Credential provider requires a blob:// URI");
+      }
+      return uri;
+    }
   }
 }

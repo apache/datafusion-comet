@@ -83,15 +83,37 @@ public class HadoopS3ACredentialProviderAdapter implements CometS3CredentialProv
     }
   }
 
-  private AWSCredentialsProvider buildDelegate(String bucket) throws Exception {
-    Configuration conf =
-        S3AUtils.propagateBucketOptions(AdapterSupport.toConfiguration(properties), bucket);
+  /** Verifies that an alias filesystem inherits the S3A implementation linked by this adapter. */
+  public static boolean sharesProviderFactory(Class<?> fileSystemClass) {
+    return org.apache.hadoop.fs.s3a.S3AFileSystem.class.isAssignableFrom(fileSystemClass);
+  }
+
+  /** Checks the provider factory linked by this adapter, without creating any providers. */
+  public static boolean supportsProviderMapping() throws NoSuchMethodException {
+    Class<?> providerList =
+        S3AUtils.class
+            .getMethod("createAWSCredentialProviderSet", URI.class, Configuration.class)
+            .getReturnType();
+    if (!AWSCredentialsProvider.class.isAssignableFrom(providerList)) {
+      throw new NoSuchMethodException("Incompatible S3A credential provider factory");
+    }
+    return false;
+  }
+
+  /** Prepares the same bucket configuration for planning and provider construction. */
+  public static Configuration providerConfiguration(Configuration source, String bucket) {
+    Configuration conf = S3AUtils.propagateBucketOptions(source, bucket);
     // Mirror S3AFileSystem.initialize (HADOOP-17372): load named providers through hadoop-aws's
     // own loader, not the task's context loader, so a userClassPathFirst jar's bundled SDK copy
     // can't shadow the interface and make the factory reject the provider.
     conf.setClassLoader(S3AFileSystem.class.getClassLoader());
     AdapterSupport.patchSecurityCredentialProviders(conf);
     AdapterSupport.checkNoDelegationTokenBinding(conf);
+    return conf;
+  }
+
+  private AWSCredentialsProvider buildDelegate(String bucket) throws Exception {
+    Configuration conf = providerConfiguration(AdapterSupport.toConfiguration(properties), bucket);
     URI uri = new URI("s3a://" + bucket + "/");
     try {
       return S3AUtils.createAWSCredentialProviderSet(uri, conf);

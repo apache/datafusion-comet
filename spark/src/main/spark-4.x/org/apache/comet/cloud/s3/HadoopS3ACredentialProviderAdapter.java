@@ -82,11 +82,33 @@ public class HadoopS3ACredentialProviderAdapter implements CometS3CredentialProv
     }
   }
 
-  private AwsCredentialsProvider buildDelegate(String bucket) throws Exception {
-    Configuration conf =
-        S3AUtils.propagateBucketOptions(AdapterSupport.toConfiguration(properties), bucket);
+  /** Verifies that an alias filesystem inherits the S3A implementation linked by this adapter. */
+  public static boolean sharesProviderFactory(Class<?> fileSystemClass) {
+    return org.apache.hadoop.fs.s3a.S3AFileSystem.class.isAssignableFrom(fileSystemClass);
+  }
+
+  /** Checks the provider factory linked by this adapter, without creating any providers. */
+  public static boolean supportsProviderMapping() throws NoSuchMethodException {
+    Class<?> providerList =
+        CredentialProviderListFactory.class
+            .getMethod("createAWSCredentialProviderList", URI.class, Configuration.class)
+            .getReturnType();
+    if (!AwsCredentialsProvider.class.isAssignableFrom(providerList)) {
+      throw new NoSuchMethodException("Incompatible S3A credential provider factory");
+    }
+    return true;
+  }
+
+  /** Prepares the same bucket configuration for planning and provider construction. */
+  public static Configuration providerConfiguration(Configuration source, String bucket) {
+    Configuration conf = S3AUtils.propagateBucketOptions(source, bucket);
     AdapterSupport.patchSecurityCredentialProviders(conf);
     AdapterSupport.checkNoDelegationTokenBinding(conf);
+    return conf;
+  }
+
+  private AwsCredentialsProvider buildDelegate(String bucket) throws Exception {
+    Configuration conf = providerConfiguration(AdapterSupport.toConfiguration(properties), bucket);
     URI uri = new URI("s3a://" + bucket + "/");
     try {
       return CredentialProviderListFactory.createAWSCredentialProviderList(uri, conf);
