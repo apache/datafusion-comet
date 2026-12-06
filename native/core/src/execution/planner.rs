@@ -20,6 +20,7 @@
 mod aggregate;
 mod explode;
 pub mod expression_registry;
+mod grouping_sets;
 mod join;
 mod literal;
 pub mod macros;
@@ -4628,6 +4629,132 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn grouping_sets_share_only_invariant_arguments_when_enabled() {
+        use datafusion::physical_plan::aggregates::AggregateExec;
+
+        // Expand (key, value) into (value, key) and (value, NULL). Only the value
+        // can be evaluated once for both sets, and its input ordinal changes.
+        let string = spark_expression::DataType {
+            type_id: spark_expression::data_type::DataTypeId::String as i32,
+            type_info: None,
+        };
+        let text = |index| Expr {
+            expr_struct: Some(Bound(spark_expression::BoundReference {
+                index,
+                datatype: Some(string.clone()),
+            })),
+            ..Default::default()
+        };
+        let scan = Operator {
+            op_struct: Some(OpStruct::Scan(spark_operator::Scan {
+                fields: vec![create_proto_datatype(), string.clone()],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let null = Expr {
+            expr_struct: Some(Literal(spark_expression::Literal {
+                datatype: Some(create_proto_datatype()),
+                is_null: true,
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let value = text(1);
+        let key = create_bound_reference(0);
+        let expand = Operator {
+            children: vec![scan],
+            op_struct: Some(OpStruct::Expand(spark_operator::Expand {
+                project_list: vec![value.clone(), key, value, null],
+                num_expr_per_project: 2,
+            })),
+            ..Default::default()
+        };
+        // BIT_OR(CAST(value AS INT)) shares the integer result across both sets,
+        // even though the input to the cast is a string.
+        let cast = Expr {
+            expr_struct: Some(Cast(Box::new(spark_expression::Cast {
+                child: Some(Box::new(text(0))),
+                datatype: Some(create_proto_datatype()),
+                timezone: "UTC".to_string(),
+                ..Default::default()
+            }))),
+            ..Default::default()
+        };
+        let invariant = spark_expression::AggExpr {
+            expr_struct: Some(spark_expression::agg_expr::ExprStruct::BitOrAgg(
+                spark_expression::BitOrAgg {
+                    child: Some(cast),
+                    datatype: Some(create_proto_datatype()),
+                },
+            )),
+            ..Default::default()
+        };
+        let masked = create_count_agg(&Expr {
+            expr_struct: Some(UnaryMinus(Box::new(spark_expression::UnaryMinus {
+                child: Some(Box::new(create_bound_reference(1))),
+                fail_on_error: false,
+            }))),
+            ..Default::default()
+        });
+        // MAX adds an identity cast to the masked key. Leave it on the aggregate
+        // so it neither triggers sharing by itself nor prevents sharing the cast above.
+        let max = spark_expression::AggExpr {
+            expr_struct: Some(spark_expression::agg_expr::ExprStruct::Max(
+                spark_expression::Max {
+                    child: Some(create_bound_reference(1)),
+                    datatype: Some(create_proto_datatype()),
+                },
+            )),
+            ..Default::default()
+        };
+        for (enabled, agg_exprs, shared) in [
+            (false, vec![invariant.clone()], false),
+            (true, vec![invariant.clone(), masked], false),
+            (true, vec![max.clone()], false),
+            (true, vec![invariant, max], true),
+        ] {
+            let op = Operator {
+                children: vec![expand.clone()],
+                op_struct: Some(OpStruct::HashAgg(spark_operator::HashAggregate {
+                    grouping_exprs: vec![create_bound_reference(1)],
+                    agg_exprs,
+                    mode: spark_operator::AggregateMode::Partial as i32,
+                    grouping_sets_share_inputs_enabled: enabled,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            let (mut scans, _, planned) = PhysicalPlanner::default()
+                .create_plan(&op, &mut vec![], 1)
+                .unwrap();
+            let agg = planned.native_plan.downcast_ref::<AggregateExec>().unwrap();
+            let expand = agg.input();
+            assert_eq!(expand.name(), "CometExpandExec");
+            assert_eq!(expand.children()[0].name() == "ProjectionExec", shared);
+            let arg = &agg.aggr_expr()[0].expressions()[0];
+            if !shared {
+                assert!(!arg.is::<Column>());
+                continue;
+            }
+            assert_eq!(arg.downcast_ref::<Column>().unwrap().index(), 2);
+            let columns = vec![
+                Arc::new(Int32Array::from(vec![4])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["-7"])) as ArrayRef,
+            ];
+            let mut inputs = [vec![InputBatch::Batch(columns, 1), InputBatch::EOF].into_iter()];
+            let stream = expand.execute(0, SessionContext::new().task_ctx()).unwrap();
+            let batches = collect_with_inputs(stream, &mut scans, &mut inputs).await;
+            assert_eq!(batches.len(), 2);
+            assert_eq!(batches[0].column(1).null_count(), 0);
+            assert_eq!(batches[1].column(1).null_count(), 1);
+            let expected: ArrayRef = Arc::new(Int32Array::from(vec![-7]));
+            assert_eq!(batches[0].column(2), &expected);
+            assert!(Arc::ptr_eq(batches[0].column(2), batches[1].column(2)));
+        }
+    }
+
     #[test]
     fn projection_rolls_up_same_plan_id_child_metrics() {
         let op_scan = Operator {
@@ -4646,6 +4773,7 @@ mod tests {
                 initial_input_buffer_offset: 0,
                 ordered_by_grouping_keys: false,
                 dynamic_filter_enabled: false,
+                grouping_sets_share_inputs_enabled: false,
             })),
         };
         let projection = Operator {

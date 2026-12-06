@@ -780,6 +780,16 @@ object CometConf extends ShimCometConf {
       .bytesConf(ByteUnit.BYTE)
       .createOptional
 
+  val COMET_EXEC_AGGREGATE_GROUPING_SETS_SHARE_INPUTS_ENABLED: ConfigEntry[Boolean] =
+    conf(s"$COMET_EXEC_CONFIG_PREFIX.aggregate.groupingSets.shareInputs.enabled")
+      .category(CATEGORY_EXEC)
+      .doc(
+        "Compute repeatable numeric or Boolean arguments once before Expand when all " +
+          "grouping sets use the same inputs. Each set still updates its own partial " +
+          s"aggregate states. $TUNING_GUIDE.")
+      .booleanConf
+      .createWithDefault(true)
+
   val COMET_EXEC_AGGREGATE_SKIP_PARTIAL_ENABLED: ConfigEntry[Boolean] =
     conf(s"$COMET_EXEC_CONFIG_PREFIX.aggregate.skipPartial.enabled")
       .category(CATEGORY_EXEC)

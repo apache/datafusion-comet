@@ -60,7 +60,7 @@ use datafusion_comet_spark_expr::{
 use jni::objects::{Global, JObject};
 
 use super::{
-    from_protobuf_eval_mode, operator_registry::OperatorBuilder, PhysicalPlanner,
+    from_protobuf_eval_mode, grouping_sets, operator_registry::OperatorBuilder, PhysicalPlanner,
     PlanCreationResult,
 };
 use crate::{
@@ -93,7 +93,7 @@ impl OperatorBuilder for HashAggBuilder {
         let children = &spark_plan.children;
 
         assert_eq!(children.len(), 1);
-        let (scans, shuffle_scans, child) =
+        let (scans, shuffle_scans, mut child) =
             planner.create_plan(&children[0], inputs, partition_count)?;
 
         // For `df.agg(sum($"a")).count()`, Spark plans a global aggregate with neither
@@ -184,7 +184,7 @@ impl OperatorBuilder for HashAggBuilder {
             })
             .collect();
 
-        let aggr_expr: Vec<Arc<AggregateFunctionExpr>> = if has_partial_merge {
+        let mut aggr_expr: Vec<Arc<AggregateFunctionExpr>> = if has_partial_merge {
             // Wrap PartialMerge expressions with MergeAsPartial.
             // State fields in the child's output start at initial_input_buffer_offset.
             let mut state_offset = agg.initial_input_buffer_offset as usize;
@@ -282,13 +282,22 @@ impl OperatorBuilder for HashAggBuilder {
             mode
         };
 
+        let mut additional_native_plans = vec![];
+        if agg.grouping_sets_share_inputs_enabled
+            && mode == DFAggregateMode::Partial
+            && !has_partial_merge
+            && agg.agg_exprs.iter().all(|a| a.filter.is_none())
+        {
+            additional_native_plans
+                .extend(grouping_sets::share_arguments(&mut child, &mut aggr_expr));
+        }
         let aggregate = datafusion::physical_plan::aggregates::AggregateExec::try_new(
             mode,
             group_by,
             aggr_expr,
             filter_exprs?,
             Arc::clone(&child.native_plan),
-            Arc::clone(&schema),
+            child.schema(),
         )?;
         let aggregate: Arc<dyn ExecutionPlan> = if agg.dynamic_filter_enabled {
             match MinMaxReaderFilterExec::try_new(
@@ -303,7 +312,6 @@ impl OperatorBuilder for HashAggBuilder {
         };
 
         let mut output = aggregate;
-        let mut additional_native_plans = vec![];
         if proto_mode == ProtoAggregateMode::PartialMerge {
             additional_native_plans.push(Arc::clone(&output));
             output = crate::execution::merge_as_partial::unpack_state_structs(
