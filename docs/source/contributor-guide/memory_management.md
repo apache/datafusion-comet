@@ -383,7 +383,7 @@ differences go in these directions:
   consumers that can spill can add up to more than Spark grants. That is
   [issue #7088](https://github.com/apache/datafusion-comet/issues/7088) again, so look here first
   when a stage that mixes JVM and native operators still fails a sort's merge.
-- A task that holds a native pool but no memory, such as a native scan that feeds a JVM shuffle,
+- A task that has opened its Comet pool but has yet to acquire any Spark execution memory
   is in Comet's count and not Spark's. Comet then divides by more tasks than Spark does, and its
   consumers that can spill spill earlier than Spark requires. Look here when a mixed workload
   spills more under `fair_unified` than under `greedy_unified`.
@@ -618,6 +618,16 @@ diverge for several structural reasons:
   its estimate misses (see [Native writers](#native-writers)), `object_store` request buffers, and
   tokio's own machinery all allocate without reserving. Only operators that were explicitly written
   to reserve show up in the pool.
+  With `spark.comet.parquet.pageMemory.enabled=true`, the Parquet scan also reserves compressed
+  page buffers. For cloud stores it charges the merged range before splitting it into pages.
+  For local and custom stores it charges each range the store returns. A separate reservation
+  estimates decoder memory on the first data fetch. For each fetched leaf in the current row
+  group it includes up to 1 MiB of uncompressed pages and one batch of values, scaled to the
+  smaller of the configured batch size and the group's row count. Nested estimates use the leaf
+  value count and repetition and definition levels. Later fetches of other leaves, including
+  predicate columns, can raise this estimate. The reader retains its highest granted estimate
+  until close. The estimate excludes footer, page index, and Bloom filter allocations.
+  Both reservations are disabled by default.
 - **Rounding and padding.** Arrow buffers are padded to 64-byte boundaries and builders grow by
   doubling, so a reservation of exactly `n` bytes routinely corresponds to more than `n` bytes of
   heap.
@@ -703,10 +713,10 @@ flowchart TB
       HEAP["JVM heap<br>execution and storage<br>spark.executor.memory"]
       TUNG["Spark Tungsten off-heap<br>TaskMemoryManager"]
       SHUFP["Comet JVM shuffle pages<br>CometUnifiedShuffleMemoryAllocator"]
-      NATRES["Comet native heap, reserved<br>operators that call try_grow<br>declared to Spark over JNI, never measured"]
+      NATRES["Comet native heap, reserved<br>operators that call try_grow<br>includes granted Parquet page and decode estimates"]
     end
     subgraph NONE["accounted by nobody"]
-      NATUND["Comet native heap, undeclared<br>kernels, array builders, decompression<br>Parquet metadata, object_store, tokio"]
+      NATUND["Comet native heap, undeclared<br>kernels, array builders, decompression<br>Parquet metadata, unreserved I/O buffers, tokio"]
       ARROWR["Comet JVM Arrow<br>CometArrowAllocator, unbounded"]
       NONHEAP["JVM non-heap<br>metaspace, code cache, thread stacks<br>GC structures, Netty direct buffers"]
       PAGEC["page cache charged to the cgroup<br>file I/O, including spill files"]
@@ -717,10 +727,11 @@ flowchart TB
 
 Spark's accounting covers the first group, though not in the same sense throughout it. The JVM
 heap, Tungsten pages and Comet's shuffle pages are allocated by JVM code that reports what it
-allocated. A native reservation is a number an operator declared before allocating: `try_grow`
+allocated. Most native operators declare a reservation before allocating. Parquet scans with
+page accounting enabled request the length of a buffer after storage returns it. A `try_grow`
 succeeds only once `CometTaskMemoryManager` has charged Spark's off-heap execution pool over JNI, so
-the budget really is spent, but nothing measured the bytes and the reservation is only a lower bound
-on them. The second group is outside every accounting layer.
+the budget is spent. A reservation measures neither allocator overhead nor unreserved buffers.
+The second group is outside every accounting layer.
 
 When the total crosses `memory.max`, the kernel OOM killer kills the process. The failure mode is
 significantly worse than a task-level OOM: every task running on that executor dies, every cached

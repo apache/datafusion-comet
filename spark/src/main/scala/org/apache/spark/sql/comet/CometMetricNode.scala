@@ -468,6 +468,12 @@ object CometMetricNode {
         SQLMetrics.createMetric(sc, "Number of row groups matched by limit pruning (not pruned)"),
       "bytes_scanned" ->
         SQLMetrics.createSizeMetric(sc, "Number of bytes scanned"),
+      "scan_decode_reserved_bytes_total" ->
+        SQLMetrics.createSizeMetric(sc, "Cumulative granted Parquet decode estimates"),
+      "scan_decode_unreserved_bytes_total" ->
+        SQLMetrics.createSizeMetric(sc, "Cumulative refused Parquet decode estimates"),
+      "scan_io_unreserved_page_bytes_total" ->
+        SQLMetrics.createSizeMetric(sc, "Parquet page bytes read without a memory reservation"),
       "scan_io_data_bytes" ->
         SQLMetrics.createSizeMetric(
           sc,
