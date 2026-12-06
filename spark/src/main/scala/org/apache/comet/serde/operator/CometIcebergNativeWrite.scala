@@ -20,16 +20,20 @@
 package org.apache.comet.serde.operator
 
 import java.lang.reflect.Modifier
+import java.net.URI
 import java.util.Locale
 
 import scala.jdk.CollectionConverters._
+import scala.util.Try
 import scala.util.control.NonFatal
 
 import org.apache.hadoop.conf.Configuration
+import org.apache.hadoop.fs.FileSystem
 import org.apache.spark.sql.comet.{CometIcebergWriteExec, CometNativeExec, IcebergWriteExec}
 import org.apache.spark.sql.types.NullType
 
 import org.apache.comet.{CometConf, ConfigEntry}
+import org.apache.comet.CometConf.COMET_S3_COMPLIANT_SCHEMES_KEY
 import org.apache.comet.CometSparkSessionExtensions.withFallbackReason
 import org.apache.comet.iceberg.{IcebergReflection, IcebergStorageSchemes, PositionDeltaWrite, ReplaceDataWrite}
 import org.apache.comet.objectstore.NativeConfig
@@ -96,6 +100,10 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
   // scheme reads its bucket from the URL host (`requireSupportedStorageScheme`).
   private val LocalStorageSchemes: Set[String] = Set("file", "memory")
   private val S3StorageSchemes: Set[String] = Set("s3", "s3a")
+  private lazy val ReservedAliasSchemes: Set[String] =
+    IcebergStorageSchemes.read ++ SupportedStorageSchemes ++
+      Set("http", "https", "ftp", "ws", "wss", "s3n", "abfs", "abfss", "wasb", "wasbs")
+  private val AliasBucketLabel = "[a-z0-9](?:[a-z0-9-]*[a-z0-9])?".r
   private val MaxSupportedFormatVersion = 3
   private val ParquetWritePropertyPrefix = "write.parquet."
   private val CometS3CredentialProviderClassProperty =
@@ -474,6 +482,8 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
       hadoopConfs: LazyHadoopConfs) {
     def hadoopConf: Configuration = hadoopConfs.session
     def s3HadoopConf: Configuration = hadoopConfs.effective
+    lazy val s3CompliantSchemes: Set[String] =
+      NativeConfig.resolveS3CompliantSchemes(s3HadoopConf)
     lazy val fileIOProperties: Map[String, String] =
       IcebergReflection.getFileIOProperties(table).getOrElse(Map.empty)
   }
@@ -529,6 +539,14 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
             fileIOValue == coreDefaults.getRaw(key)) {
             effectiveConf.set(key, fileIOValue, "core-default.xml")
           }
+        }
+        // The opt-in governs Comet planning, so a cached catalog's FileIO must not keep it
+        // enabled after it is removed. Its storage settings still come from the initialized FileIO.
+        catalogOverrides
+          .get(COMET_S3_COMPLIANT_SCHEMES_KEY)
+          .orElse(Option(sessionConf.get(COMET_S3_COMPLIANT_SCHEMES_KEY))) match {
+          case Some(value) => effectiveConf.set(COMET_S3_COMPLIANT_SCHEMES_KEY, value)
+          case None => effectiveConf.unset(COMET_S3_COMPLIANT_SCHEMES_KEY)
         }
         effectiveConf
     }
@@ -839,10 +857,6 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
    * True when `location` carries a non-empty authority (`scheme://host/...`). iceberg-rust's S3
    * and GCS backends take the bucket from the URL host and never from the path, so a hostless
    * `s3:/bucket/key` or `s3:///bucket/key` fails natively with a missing-bucket error.
-   *
-   * The write-side counterpart of `CometScanRule.hasOpenableAuthority`, which additionally admits
-   * hostless S3-compliant aliases because the native reader promotes their bucket from the path.
-   * The write gate admits no aliases, so it needs no such exception.
    */
   private[comet] def hasBucketAuthority(location: String): Boolean = {
     val rest = location.substring(location.indexOf(':') + 1)
@@ -854,20 +868,51 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
       case None => Some("could not resolve the table data location")
       case Some(location) =>
         val scheme = storageScheme(location)
-        if (!SupportedStorageSchemes.contains(scheme)) {
+        if (SupportedStorageSchemes.contains(scheme)) {
+          if (!LocalStorageSchemes.contains(scheme) && !hasBucketAuthority(location)) {
+            Some(s"$scheme data location has no bucket in its authority: $location")
+          } else {
+            None
+          }
+        } else if (!isS3Alias(scheme, ctx.s3CompliantSchemes)) {
           Some(s"unsupported storage scheme: $scheme")
-        } else if (!LocalStorageSchemes.contains(scheme) && !hasBucketAuthority(location)) {
-          Some(s"$scheme data location has no bucket in its authority: $location")
+        } else if (!hasValidS3AliasLocation(location)) {
+          Some(s"$scheme data location requires a valid URI with a bucket in its authority")
+        } else if (!Try(FileSystem.getFileSystemClass(scheme, ctx.s3HadoopConf)).toOption
+            .exists(_.getName != S3AFileSystemClass)) {
+          Some(s"$scheme data location requires a Hadoop FileSystem for that alias")
         } else {
           None
         }
     }
 
-  private def isS3Location(location: String): Boolean =
-    S3StorageSchemes.contains(storageScheme(location))
+  // Keep in step with valid_write_alias_location in iceberg_common.rs. The stock JVM S3A
+  // connector takes the bucket from the authority, so writes require that form even though
+  // the Rust storage adapter can open hostless alias paths for scans.
+  private def hasValidS3AliasLocation(location: String): Boolean =
+    Try(new URI(location)).toOption.exists { uri =>
+      Option(uri.getRawAuthority).exists(bucket =>
+        bucket
+          .split("\\.", -1)
+          .forall(label => AliasBucketLabel.pattern.matcher(label).matches())) &&
+      uri.getRawQuery == null && uri.getRawFragment == null &&
+      uri.toASCIIString == location && uri.normalize() == uri &&
+      !uri.getRawPath
+        .split('/')
+        .exists(segment =>
+          Set(".", "..").contains(segment.toLowerCase(Locale.ROOT).replace("%2e", ".")))
+    }
+
+  private def isS3Alias(scheme: String, s3CompliantSchemes: => Set[String]): Boolean =
+    !ReservedAliasSchemes.contains(scheme) && s3CompliantSchemes.contains(scheme)
+
+  private def isS3Location(location: String, s3CompliantSchemes: => Set[String]): Boolean = {
+    val scheme = storageScheme(location)
+    S3StorageSchemes.contains(scheme) || isS3Alias(scheme, s3CompliantSchemes)
+  }
 
   private def s3DataLocation(ctx: TriggerContext): Option[String] =
-    IcebergReflection.getDataLocation(ctx.table).filter(isS3Location)
+    IcebergReflection.getDataLocation(ctx.table).filter(isS3Location(_, ctx.s3CompliantSchemes))
 
   private def unsupportedSettingsReason(namespace: String, keys: Seq[String]): Option[String] =
     keys match {
@@ -1095,7 +1140,7 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
 
   private val requireSupportedHadoopS3Settings: TriggerRule = ctx =>
     s3DataLocation(ctx).flatMap { location =>
-      val dataBucket = NativeConfig.bucketForUri(new java.net.URI(location), Set.empty)
+      val dataBucket = NativeConfig.bucketForUri(new URI(location), ctx.s3CompliantSchemes)
       val s3aCredentials =
         usesS3ACredentialAdapter(ctx.s3HadoopConf, ctx.fileIOProperties, dataBucket)
       unsupportedSettingsReason(
@@ -1476,25 +1521,26 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
     // includes SparkCatalog's catalog-specific `hadoop.*` overrides.
     val writeHadoopConf =
       effectiveHadoopConf(op, table, op.session.sessionState.newHadoopConf())
-    val dataUri = new java.net.URI(dataLocation)
+    val s3CompliantSchemes = NativeConfig.resolveS3CompliantSchemes(writeHadoopConf)
+    val isS3DataLocation = isS3Location(dataLocation, s3CompliantSchemes)
     // Promote the data bucket's per-bucket `fs.s3a.bucket.<b>.*` settings to global, mirroring the
     // scan path: iceberg-rust's pinned S3 parser reads only global `s3.*`. Only an S3-family data
     // location yields a bucket (None for a local/GCS/OSS write, which needs no promotion).
-    //
-    // No opt-in S3-compliant aliases here: `requireSupportedStorageScheme` already declined any
-    // data location outside `SupportedStorageSchemes`, so an alias scheme never reaches this
-    // point. Alias support is scan-only. Enabling it would also mean forwarding
-    // `fs.comet.s3Compliant.schemes` into `catalogProperties`, as the scan does, since
-    // `storage_factory_for` reads the opt-in from there.
-    val dataBucket = NativeConfig.bucketForUri(dataUri, Set.empty)
-    val hadoopDerivedProperties = CometIcebergNativeScan.hadoopToIcebergS3Properties(
-      NativeConfig.extractObjectStoreOptions(writeHadoopConf, dataUri),
-      dataBucket)
+    val dataUri = new URI(dataLocation)
+    val dataBucket =
+      if (isS3DataLocation) NativeConfig.bucketForUri(dataUri, s3CompliantSchemes) else None
+    val hadoopDerivedProperties =
+      if (isS3DataLocation) {
+        CometIcebergNativeScan.hadoopToIcebergS3Properties(
+          NativeConfig.extractObjectStoreOptions(writeHadoopConf, dataUri),
+          dataBucket)
+      } else {
+        Map.empty[String, String]
+      }
     // iceberg-java writes an S3 data location through S3A, so the native write also takes the
     // server-side encryption S3A applies and, when S3A's provider chain supplies the credentials,
     // the adapter that runs that chain. The gate checked both. A core-default.xml value, which
     // the gate does not count as a setting, is translated too, and declines here if it cannot be.
-    val isS3DataLocation = isS3Location(dataLocation)
     val s3aEncryption =
       if (isS3DataLocation) {
         hadoopS3EncryptionProperties(writeHadoopConf, dataBucket).getOrElse(
@@ -1515,8 +1561,12 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
     val storageFileIOProperties =
       if (s3aEncryption.isEmpty) fileIOProperties
       else fileIOProperties.filter { case (k, _) => !k.startsWith("s3.sse.") }
-    val catalogProperties = hadoopDerivedProperties ++ storageFileIOProperties ++
-      s3aEncryption ++ s3aCredentials + CometIcebergNativeScan.ioTimeoutProperty()
+    val catalogProperties =
+      hadoopDerivedProperties ++ (storageFileIOProperties - COMET_S3_COMPLIANT_SCHEMES_KEY) ++
+        s3aEncryption ++ s3aCredentials ++
+        Option(writeHadoopConf.get(COMET_S3_COMPLIANT_SCHEMES_KEY))
+          .map(COMET_S3_COMPLIANT_SCHEMES_KEY -> _) +
+        CometIcebergNativeScan.ioTimeoutProperty()
 
     val common = IcebergWriteProtoTranslation.buildCommon(
       catalogProperties = catalogProperties,

@@ -292,6 +292,8 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
     assert(
       !openable("s3:///bucket/k.parquet"),
       "authorityless s3:/// has no host and no alias promotion")
+    assert(!openable("gs:///bucket/k.parquet", Set("gs")))
+    assert(!CometScanRule.isIcebergReadableScheme(new URI("memory:///data"), Set("memory")))
     assert(
       !openable("hdfs:///warehouse/k.parquet"),
       "authorityless hdfs:/// needs a default NameNode, which Comet does not pass to native")

@@ -214,6 +214,9 @@ on the driver. Almost all of it is the per-write `IcebergWriteCommon`:
   `FileIO`, including SparkCatalog's catalog-specific `hadoop.*` overrides at initialization.
   Later session or catalog changes do not replace values in that FileIO snapshot. Hadoop's
   built-in default-source metadata is recovered separately for the S3 eligibility gate.
+  The Comet-only `fs.comet.s3Compliant.schemes` setting is refreshed from the current Hadoop
+  configuration at planning time, with catalog Hadoop overrides taking precedence. The Rust
+  factory reads this setting before filtering the properties it forwards to iceberg-rust.
   FileIO implementations without a Hadoop configuration, such as `S3FileIO`, use only their
   initialized properties; session and catalog Hadoop options are neither checked nor forwarded.
   For `ResolvingFileIO`, this decision uses the instantiated delegate for the data location,
@@ -334,9 +337,11 @@ the task fails rather than writing with the default credential chain. A storage 
 supported for writes also needs its entry in `StorageWrites::for_location`, which treats an unknown
 scheme as one that uploads in parts.
 
-The JVM eligibility gate fails closed before building that `FileIO` for an `s3` or `s3a` data
-location. It checks effective `fs.s3a.*` Hadoop settings against the six keys translated by
-`NativeConfig`, and separately checks `table.io().properties()` for `s3.*` / `client.*` keys
+The JVM eligibility gate fails closed before building that `FileIO` for an `s3`, `s3a`, or
+opted-in S3-compatible data location. An alias write requires a bucket in the URI authority
+and a Hadoop filesystem registered for the alias. The original location is carried through
+the task output and commit. The gate checks effective `fs.s3a.*` Hadoop settings against the
+six keys translated by `NativeConfig` and checks `table.io().properties()` for `s3.*` / `client.*` keys
 against the properties consumed by the pinned iceberg-rust S3 parser and Comet credential bridge.
 That bridge set includes the explicit provider class and the built-in web-identity tuning
 properties documented in the S3 credential-provider guide. The `s3.sse.type` value is also

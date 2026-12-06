@@ -43,6 +43,7 @@ import org.apache.spark.sql.types.{BinaryType, IntegerType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 import org.apache.comet.CometSparkSessionExtensions.isSpark40Plus
+import org.apache.comet.hadoop.fs.BlobSchemeFileSystem
 import org.apache.comet.iceberg.IcebergReflection
 import org.apache.comet.rules.EliminateRedundantTransitions
 import org.apache.comet.serde.{Compatible, SupportLevel, Unsupported}
@@ -810,6 +811,112 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
         partitionSpec = "",
         properties = Some("'write.data.path'='s3://nonexistent-bucket/iceberg/db/s3_scheme'"))
       assertSupportLevelIs[Compatible]("s3_scheme", allowWriteFailure = true)
+    }
+  }
+
+  test("S3-compatible write aliases require the current Hadoop opt-in and a JVM filesystem") {
+    val key = CometConf.COMET_S3_COMPLIANT_SCHEMES_KEY
+    withSQLConf(
+      "fs.blob.impl" -> classOf[BlobSchemeFileSystem].getName,
+      "fs.plain.impl" -> "org.apache.hadoop.fs.s3a.S3AFileSystem") {
+      withDetectionCatalog { _ =>
+        def check(table: String, reason: Option[String]): Unit = {
+          val write = planInsertWriteExec(s"$catalog.$ns.$table")
+          reason match {
+            case Some(expected) => assertUnsupportedContains(write, table, expected)
+            case None =>
+              assert(CometIcebergNativeWrite.getSupportLevel(write).isInstanceOf[Compatible])
+          }
+        }
+
+        withSQLConf(key -> " BLOB, minio, plain, gs, oss, hdfs ") {
+          val locations = Seq(
+            "alias_write" -> "blob://target.bucket/data",
+            "missing_fs" -> "minio://target.bucket/data",
+            "plain_s3a" -> "plain://target.bucket/data",
+            "mixed_case" -> "BLOB://target.bucket/data",
+            "hostless" -> "blob:///target.bucket/data",
+            "opaque" -> "blob:target.bucket/data",
+            "empty_bucket" -> "blob:///data",
+            "port" -> "blob://target.bucket:9000/data",
+            "invalid_path" -> "blob://target.bucket/data%xx",
+            "gs" -> "gs://target.bucket/data",
+            "oss" -> "oss://target.bucket/data",
+            "hdfs" -> "hdfs://nn:8020/data")
+          locations.foreach { case (table, location) =>
+            createTable(table, "", Some(s"'write.data.path'='$location'"))
+          }
+          check("alias_write", None)
+          check("missing_fs", Some("requires a Hadoop FileSystem for that alias"))
+          check("plain_s3a", Some("requires a Hadoop FileSystem for that alias"))
+          check("mixed_case", Some("unsupported storage scheme: BLOB"))
+          Seq("hostless", "opaque", "empty_bucket", "port", "invalid_path").foreach { table =>
+            check(table, Some("requires a valid URI with a bucket in its authority"))
+          }
+          check("gs", Some("whose fs.gs.* Hadoop configuration is not forwarded"))
+          check("oss", Some("unsupported storage scheme: oss"))
+          check("hdfs", Some("unsupported storage scheme: hdfs"))
+        }
+        check("alias_write", Some("unsupported storage scheme: blob"))
+      }
+    }
+  }
+
+  test("the alias write proto promotes the exact data bucket and preserves FileIO precedence") {
+    val key = CometConf.COMET_S3_COMPLIANT_SCHEMES_KEY
+    val location = "blob://target.bucket/data"
+    withDetectionCatalog { _ =>
+      withSQLConf(
+        s"spark.sql.catalog.$catalog.hadoop.$key" -> "BLOB",
+        "fs.blob.impl" -> classOf[BlobSchemeFileSystem].getName,
+        "fs.s3a.endpoint" -> "http://global:9000",
+        "fs.s3a.bucket.target.bucket.endpoint" -> "http://target:9000",
+        "fs.s3a.bucket.target.bucket.other.endpoint" -> "http://other:9000",
+        "fs.s3a.bucket.target.bucket.other.encryption.algorithm" -> "unsupported",
+        "fs.s3a.bucket.target.bucket.access.key" -> "target-key",
+        s"spark.sql.catalog.$catalog.s3.access-key-id" -> "file-io-key",
+        CometConf.COMET_EXEC_LOCAL_TABLE_SCAN_ENABLED.key -> "true") {
+        createTable("alias_props", "", Some(s"'write.data.path'='$location'"))
+        val insert = spark.sessionState.sqlParser.parsePlan(
+          s"INSERT INTO $catalog.$ns.alias_props VALUES (1, 'us', 1.0)")
+        val plan = spark.sessionState.executePlan(insert, CommandExecutionMode.SKIP).executedPlan
+        val write = findCometWriteExec(plan)
+          .getOrElse(fail(s"expected CometIcebergWriteExec in:\n$plan"))
+        val common = write.nativeOp.getIcebergWrite.getCommon
+        val props = common.getCatalogPropertiesMap
+        assert(common.getDataLocation == location)
+        assert(props.get(key) == "BLOB")
+        assert(props.get("s3.endpoint") == "http://target:9000")
+        assert(props.get("s3.access-key-id") == "file-io-key")
+      }
+    }
+  }
+
+  test("S3-compatible write aliases apply the S3A and S3 FileIO property gates") {
+    val prefix = "fs.s3a.bucket.target.bucket."
+    val cases = Seq(
+      Seq(s"${prefix}encryption.algorithm" -> "DSSE-KMS") -> "encryption.algorithm",
+      Seq(s"${prefix}aws.credentials.provider" ->
+        "org.apache.hadoop.fs.s3a.AnonymousAWSCredentialsProvider") -> "aws.credentials.provider",
+      Seq("s3.acl" -> "public-read") -> "unsupported S3 FileIO setting: s3.acl")
+    cases.foreach { case (settings, reason) =>
+      withDetectionCatalog { _ =>
+        val config = settings.map {
+          case (key, value) if key.startsWith("s3.") =>
+            s"spark.sql.catalog.$catalog.$key" -> value
+          case setting => setting
+        }
+        withSQLConf(
+          (config ++ Seq(
+            CometConf.COMET_S3_COMPLIANT_SCHEMES_KEY -> "blob",
+            "fs.blob.impl" -> classOf[BlobSchemeFileSystem].getName)): _*) {
+          createTable("alias_gate", "", Some("'write.data.path'='blob://target.bucket/data'"))
+          assertUnsupportedContains(
+            planInsertWriteExec(s"$catalog.$ns.alias_gate"),
+            "alias_gate",
+            reason)
+        }
+      }
     }
   }
 
