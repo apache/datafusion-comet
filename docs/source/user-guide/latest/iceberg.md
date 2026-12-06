@@ -430,13 +430,13 @@ An S3 location handled by `S3FileIO` uses its initialized FileIO properties, so 
 on the wrapper do not change the native endpoint or encryption settings. If that delegate cannot
 be resolved, the write falls back to iceberg-java.
 
-Before a task opens a partition's first file, it holds the partition's initial rows in memory
-to choose which columns to dictionary-encode using parquet-mr's size accounting (see the
-accepted divergences below). It normally waits for at least `write.parquet.page-row-limit`
-rows (at least 100 when the configured limit is lower), or until the partition ends. The
-buffering threshold is `write.parquet.row-group-size-bytes`, shared across all partitions in
-a fanout write. Reaching it makes each partition still holding rows choose from the rows it
-already has, even if they do not fill its first page.
+When dictionary encoding is enabled, before a task opens a partition's first file, it holds the
+partition's initial rows in memory to choose which columns to dictionary-encode using parquet-mr's
+size accounting (see the accepted divergences below). It normally waits for at least
+`write.parquet.page-row-limit` rows (at least 100 when the configured limit is lower), or until
+the partition ends. The buffering threshold is `write.parquet.row-group-size-bytes`, shared across
+all partitions in a fanout write. Reaching it makes each partition still holding rows choose from
+the rows it already has, even if they do not fill its first page.
 
 ### Configuration
 
@@ -558,6 +558,7 @@ A write is eligible only when ALL of the following hold:
 | `write.parquet.shred-variants`                                                                                                              | any value (iceberg-java shreds only top-level `variant` columns, and a `variant` column falls back on its type)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `write.parquet.variant-inference-buffer-size`                                                                                               | any value (only meaningful when shredding a `variant` column, which falls back)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `write.parquet.bloom-filter-enabled.column.<col>`                                                                                           | unset or `false`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `parquet.enable.dictionary`                                                                                                                 | Iceberg table property. Defaults to `true`. `Boolean.parseBoolean` matches `true` case-insensitively without trimming. Other values disable dictionary encoding for all columns.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `write.metadata.metrics.*`                                                                                                                  | any value (manifest metrics are re-derived on the JVM with Iceberg's own logic)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `write.spark.fanout.enabled`                                                                                                                | any value (the native writer implements both clustered and fanout modes)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `write.target-file-size-bytes`                                                                                                              | any value (the two writers can choose different roll points; see accepted divergences)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
@@ -571,11 +572,13 @@ A write is eligible only when ALL of the following hold:
 Within `write.parquet.*`, everything not listed above must be absent: unvetted keys (e.g.
 `bloom-filter-max-bytes`, `stats-enabled.column.*`, keys added by future Iceberg versions) fall
 back. iceberg-java builds its Parquet writer's settings from `write.parquet.*` keys. Of the
-`parquet.*` keys, only `parquet.columnindex.truncate.length` changes its data files beyond their
-compressed bytes, whether it is set as a table or write property or in the Hadoop configuration
-that reaches the writer. That key falls back, and so does `parquet.enable.dictionary` as a table
-or write property. The zstd level and worker count (`parquet.compression.codec.zstd.level` and
-`.workers`) are codec-level side channels, which the accepted divergences below cover. Every other
+`parquet.*` keys, `parquet.columnindex.truncate.length` changes its data files beyond their
+compressed bytes whether it is set as a table or write property or in the Hadoop configuration
+that reaches the writer, so it falls back. Set `parquet.enable.dictionary` as an Iceberg table
+property. Spark's Iceberg writer ignores this key in DataFrame write options and Hadoop
+configuration, and Comet follows the same behavior. The zstd level and
+worker count (`parquet.compression.codec.zstd.level` and `.workers`) are codec-level side
+channels, which the accepted divergences below cover. Every other
 `parquet.*` key, such as `parquet.block.size` or the reader-only
 `parquet.hadoop.vectored.io.enabled`, is ignored, because iceberg-java's writer ignores it too. The
 Hadoop configuration checked is the session's and, for a `HadoopFileIO`, the FileIO's own, which
@@ -742,9 +745,9 @@ Planned to be lifted:
 - Azure (`abfs`, `abfss`, `wasb`, `wasbs`) and `oss` data locations, S3-compatible scheme
   aliases, and a `gs` data location opened through `HadoopFileIO`
   ([#6958](https://github.com/apache/datafusion-comet/issues/6958))
-- `parquet.enable.dictionary`, `parquet.columnindex.truncate.length`,
-  `write.parquet.page-version=v2`, `write.parquet.stats-enabled.column.*`, non-default
-  `row-group-check-*` counts, and a zstd level of `0`
+- `parquet.columnindex.truncate.length`, `write.parquet.page-version=v2`,
+  `write.parquet.stats-enabled.column.*`, non-default `row-group-check-*` counts, and a zstd level
+  of `0`
   ([#6954](https://github.com/apache/datafusion-comet/issues/6954))
 - `uuid` and `unknown` columns
   ([#6959](https://github.com/apache/datafusion-comet/issues/6959))
@@ -880,9 +883,10 @@ a data file but not what any reader computes from it:
   Neither writer puts statistics in page headers; page pruning uses the column index, which both
   writers produce.
 - Dictionary-encoded pages are labeled `RLE_DICTIONARY` (parquet-mr v1 files: `PLAIN_DICTIONARY`).
-- The native writer uses parquet-mr's size accounting to choose dictionary encoding: a column
-  whose sampled rows show the dictionary saving no space is written plain, with no dictionary page,
-  instead of carrying a dictionary page that every selective read of it would have to fetch
+- When dictionary encoding is enabled, the native writer uses parquet-mr's size accounting to
+  choose dictionary encoding: a column whose sampled rows show the dictionary saving no space is
+  written plain, with no dictionary page, instead of carrying a dictionary page that every
+  selective read of it would have to fetch
   ([#6114](https://github.com/apache/datafusion-comet/issues/6114)). The native writer decides
   once per partition, normally from that partition's first page of rows in the task, and keeps the
   decision for every file and row group it writes for the partition; parquet-mr decides again
