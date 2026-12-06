@@ -899,24 +899,12 @@ fn spark_exception(spark_error: &SparkError) -> JvmException<'static> {
     }
 }
 
-/// Classify a `DataFusionError` as a per-file read failure by TYPED variant (not message text),
-/// returning `SparkError::CannotReadFile` if so. This is the structured replacement for the
-/// previous JVM-side substring matching on error prose.
+/// Map Parquet and object-store read failures to Spark errors, including Parquet errors
+/// wrapped by Arrow. Missing files have their own Spark error. A bare I/O error can also
+/// come from shuffle or spill, so it cannot identify a scan failure.
 ///
-/// A file-read failure is any of:
-///   - `ParquetError` (corrupt footer/page, EOF, "failed to fill whole buffer", etc.)
-///   - `ObjectStore` (truncated/empty/deleted file, range errors) -- `NotFound` carries the path
-///   - `ArrowError`, when it wraps a `ParquetError` (the parquet reader surfaces some failures as
-///     `ArrowError::ParquetError`)
-///   - `IoError` (filesystem read failures)
-///
-/// `Context`/`Shared` wrappers are unwrapped recursively. Note we do NOT match `Execution`/
-/// `Internal`/`External`-string or `object_store::Error::Generic`: those also carry non-file
-/// errors (e.g. "Hdfs support is not enabled in this build") that must surface as-is.
-///
-/// `file_path` is left empty: the native Parquet scan names the failing file
-/// ([`with_scan_file_path`]), and the JVM names a single-file task's file for a read failure
-/// raised outside that scan.
+/// Leave `CannotReadFile.file_path` empty for [`with_scan_file_path`] to fill in. Outside
+/// the per-file scan, the JVM can infer the path only for a single-file task.
 fn try_classify_file_read_error(error: &DataFusionError) -> Option<SparkError> {
     use datafusion::common::DataFusionError as DFE;
     match error {
@@ -981,13 +969,11 @@ fn try_classify_file_read_error(error: &DataFusionError) -> Option<SparkError> {
     }
 }
 
-/// Names `file_path` in an error raised while scanning that one file, when the error is a
-/// per-file failure that does not name its file yet. Other errors are returned unchanged.
+/// Attach the original Spark path to per-file errors during planning and streaming.
+/// At the JNI boundary a task may already have combined several files (#4316, #7213).
 ///
-/// The native Parquet scan calls this inside each file's planning and stream, where the file is
-/// still known. Without it, a schema-conversion error names no file, and a read failure reaches
-/// the JVM without a path, which then names every file of the task (#4316, #7213). A read
-/// failure is classified here exactly as at the JNI boundary, so only its path changes.
+/// Use the same read-error classification as JNI. Preserve errors that have no per-file
+/// path field, including predicate failures and missing-file errors.
 pub fn with_scan_file_path(error: DataFusionError, file_path: &str) -> DataFusionError {
     let named = match extract_spark_payload(&error) {
         Some(SparkPayload::Bare(spark_error)) => spark_error_with_file_path(spark_error, file_path),
@@ -999,11 +985,10 @@ pub fn with_scan_file_path(error: DataFusionError, file_path: &str) -> DataFusio
     named.map(DataFusionError::from).unwrap_or(error)
 }
 
-/// `error` naming `file_path`, if it is a per-file scan error. The scan's path replaces any path
-/// the error carries: the readers below the scan know at most the file's object-store key, never
-/// the original Spark path.
 fn spark_error_with_file_path(error: &SparkError, file_path: &str) -> Option<SparkError> {
     let mut named = error.clone();
+    // Replace even a nonempty path. A reader may have supplied just the object-store
+    // key, which drops the scheme and authority from Spark's path.
     *scan_file_path_mut(&mut named)? = file_path.to_string();
     Some(named)
 }

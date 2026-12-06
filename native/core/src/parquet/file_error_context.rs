@@ -291,8 +291,7 @@ mod tests {
     }
 
     /// A corrupt footer fails while the file is planned, and a corrupt page while it streams.
-    /// Both name the file that failed rather than leaving the JVM to name every file of the
-    /// task (#7213).
+    /// Both must name the file before streams from a multi-file task are combined (#7213).
     #[tokio::test]
     async fn read_failures_name_their_file() {
         let path = "file:///data/part-00001.parquet";
