@@ -118,6 +118,10 @@ trait CometExpressionSerde[T <: Expression] {
  * flag is off, or the kernel rejects the bound tree), or an expression that
  * `dispatchDeclineReason` declines.
  *
+ * A serde may override [[isCodegenDispatchEnabled]] so that this mixin is a no-op until the user
+ * opts in. When that method returns `false`, `Unsupported` and (non-opt-in) `Incompatible` fall
+ * back to Spark the same way a serde without this mixin would.
+ *
  * Contract for `Unsupported` reasons on a `CodegenDispatchFallback` serde: the case must be
  * something `Expression.doGenCode` can compile. If you mark something `Unsupported` because Spark
  * also rejects it, that is fine -- the dispatcher will surface the same error Spark would have.
@@ -127,6 +131,25 @@ trait CometExpressionSerde[T <: Expression] {
  * `Unsupported` expression falls back to Spark.
  */
 trait CodegenDispatchFallback extends NativeOptInAvailable { self: CometExpressionSerde[_] =>
+
+  /**
+   * Whether `Unsupported` / non-opt-in `Incompatible` cases should run through the JVM codegen
+   * dispatcher. Defaults to true. Override to gate the dispatcher behind a config; when false,
+   * those cases fall back to Spark.
+   */
+  def isCodegenDispatchEnabled: Boolean = true
+
+  /**
+   * Whether [[isCodegenDispatchEnabled]] is true at the config default. Documentation metadata
+   * only; does not affect runtime routing.
+   */
+  def codegenDispatchEnabledByDefault: Boolean = true
+
+  /**
+   * Config key the user sets to enable codegen dispatch when [[codegenDispatchEnabledByDefault]]
+   * is false. Documentation metadata only.
+   */
+  def codegenDispatchConfigKey: Option[String] = None
 
   /** Why `expr` must fall back to Spark rather than run through the dispatcher, or `None`. */
   def dispatchDeclineReason(expr: Expression): Option[String] = None
