@@ -1514,7 +1514,9 @@ class CometExecRuleSuite extends CometTestBase {
       val sqlText = "SELECT e + 1L FROM (SELECT explode(array(a.id, b.id)) AS e " +
         "FROM range(4) a JOIN range(4) b ON a.id = b.id) LIMIT 2"
       val result = applyCometExecRule(spark.sql(sqlText).queryExecution.sparkPlan)
+      val project = result.collectFirst { case p: CometProjectExec => p }.get
       val explode = result.collectFirst { case e: CometExplodeExec => e }.get
+      assert(project.child.isInstanceOf[CometLocalLimitExec], result.treeString)
       assert(!explode.nativeOp.getExplode.hasFetch, result.treeString)
     }
   }

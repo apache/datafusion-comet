@@ -332,6 +332,18 @@ class QueryPlanSerdeSuite extends AnyFunSuite {
     }
   }
 
+  test("canFail counts a constant index that fails to fold with ANSI off") {
+    val array = AttributeReference("a", ArrayType(IntegerType))()
+    val conf = new SQLConf
+    conf.setConf(SQLConf.ANSI_ENABLED, false)
+    SQLConf.withExistingConf(conf) {
+      // Spark leaves this in place inside a conditional branch, where folding it raises.
+      val zeroIndex = ElementAt(Literal.create(Seq(1), ArrayType(IntegerType)), Literal(0))
+      assert(QueryPlanSerde.canFail(ElementAt(array, zeroIndex)))
+      assert(!QueryPlanSerde.canFail(ElementAt(array, Literal(1))))
+    }
+  }
+
   test("canSkipEvaluation recognizes shared subexpressions across decimal promotion") {
     val left = AttributeReference("a", DecimalType(10, 0))()
     val right = AttributeReference("b", DecimalType(10, 0))()

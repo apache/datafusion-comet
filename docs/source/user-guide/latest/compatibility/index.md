@@ -182,15 +182,16 @@ enough rows. Comet finishes the array too when all of these hold:
   more than `spark.sql.codegen.maxFields` fields, or when either uses an expression without
   generated code, such as a higher-order function.
 - The projection can raise an error, is deterministic, and has no user-defined or stateful
-  expressions.
+  expressions, nor ones that Spark evaluates by calling a method, such as `url_decode`.
 - The generator does not read from a join, another generator or an expand in the same codegen
   stage. Spark finishes every row those give for one input row, which Comet does not do yet.
 
 ANSI mode is not required. With it off, a projection still qualifies when it holds an expression
-that raises in every mode, such as `element_at` with an index of zero. Other plans can still
-return a result where Spark raises, such as a filter over a generator, a join with several matches
-for one input row, and a `LIMIT` below an aggregate or sort in the same codegen stage. These are
-tracked in [#7818](https://github.com/apache/datafusion-comet/issues/7818).
+that Comet knows to raise in every mode, such as `element_at` with an index of zero. That list is
+not complete. Other plans can still return a result where Spark raises, such as a filter over a
+generator, a join with several matches for one input row, and a `LIMIT` below an aggregate or sort
+in the same codegen stage. These are tracked in
+[#7818](https://github.com/apache/datafusion-comet/issues/7818).
 
 An error on a row absent from the final result is not always a mismatch: Spark can also need to
 evaluate that row, for example to sort the input or process an `OFFSET` prefix. The projection

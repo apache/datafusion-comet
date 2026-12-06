@@ -24,7 +24,7 @@ import java.util.concurrent.atomic.AtomicLong
 import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
 import scala.jdk.CollectionConverters._
-import scala.util.DynamicVariable
+import scala.util.{DynamicVariable, Success, Try}
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.expressions._
@@ -1631,10 +1631,12 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
    * (https://github.com/apache/datafusion-comet/issues/7471).
    */
   private def raisesInAnyMode(expr: Expression): Boolean = {
+    // Spark leaves a constant that fails to fold in place inside a conditional branch. It
+    // raises when the branch runs, so it is not a constant that `ok` can accept.
     def constantWhere(e: Expression)(ok: Int => Boolean): Boolean =
-      e.foldable && (e.eval() match {
-        case null => true
-        case v: Int => ok(v)
+      e.foldable && (Try(e.eval()) match {
+        case Success(null) => true
+        case Success(v: Int) => ok(v)
         case _ => false
       })
     expr.find {
@@ -1642,7 +1644,7 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
       case _: RaiseError | _: UserDefinedExpression => true
       // element_at(array, 0) raises INVALID_INDEX_OF_ZERO in every mode
       case e: ElementAt =>
-        e.left.dataType.isInstanceOf[ArrayType] && !(e.right.foldable && e.right.eval() != 0)
+        e.left.dataType.isInstanceOf[ArrayType] && !constantWhere(e.right)(_ != 0)
       // an invalid pattern raises in every mode
       case r: RLike => !r.right.foldable
       // slice raises for a start of 0 or a negative length in every mode
