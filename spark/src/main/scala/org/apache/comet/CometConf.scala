@@ -171,6 +171,21 @@ object CometConf extends ShimCometConf {
       .checkValue(v => v > 0, "Data file concurrency limit must be positive")
       .createWithEnvVarOrDefault("COMET_ICEBERG_DATA_FILE_CONCURRENCY_LIMIT", 2)
 
+  val COMET_ICEBERG_NARROW_TYPE_CHECK_ENABLED: ConfigEntry[Boolean] =
+    conf("spark.comet.scan.icebergNative.narrowTypeCheck.enabled")
+      .category(CATEGORY_SCAN)
+      .doc(
+        "Whether the native Iceberg scan checks a data file's column types before it pushes a " +
+          "range, `IN`, or `!=` filter on an `int`, `long`, or `double` column into the file " +
+          "read. A file can store such a column with a narrower type, for example when it was " +
+          "written before a type promotion or added by `add_files`. For such a file, the scan " +
+          "applies the filter only after reading, because pushing it can drop matching rows. " +
+          "The check decodes the file's Parquet footer one extra time, which takes longer for " +
+          "files with many columns. Disable it only for tables whose data files all store each " +
+          "column with the table's type.")
+      .booleanConf
+      .createWithDefault(true)
+
   val COMET_ICEBERG_NESTED_SCHEMA_PRUNING_ENABLED: ConfigEntry[Boolean] =
     conf("spark.comet.scan.icebergNative.nestedSchemaPruning.enabled")
       .category(CATEGORY_SCAN)
@@ -704,11 +719,30 @@ object CometConf extends ShimCometConf {
       .doc(
         "Whether the tasks of an executor that read a Comet broadcast at the same time share " +
           "one decoded copy of it. The first of them decodes the broadcast, and the others " +
-          "wait for it instead of decoding it themselves. The copy is freed when the last of " +
-          "them completes. When disabled, every task decodes the whole broadcast for itself. " +
-          s"$TUNING_GUIDE.")
+          "wait for it instead of decoding it themselves. When the last of them completes, the " +
+          "executor keeps the copy for later tasks until Spark removes the broadcast from it, " +
+          s"within $COMET_EXEC_CONFIG_PREFIX.broadcastExchange.shareDecoded.maxIdleSize. When " +
+          s"disabled, every task decodes the whole broadcast for itself. $TUNING_GUIDE.")
       .booleanConf
       .createWithDefault(true)
+
+  val COMET_EXEC_BROADCAST_SHARE_DECODED_MAX_IDLE_SIZE: ConfigEntry[Long] =
+    conf(s"$COMET_EXEC_CONFIG_PREFIX.broadcastExchange.shareDecoded.maxIdleSize")
+      .category(CATEGORY_EXEC)
+      .doc(
+        "The most bytes of shared decoded copies of Comet broadcasts that an executor keeps " +
+          "for later tasks once no task holds them, over all broadcasts, when " +
+          s"${COMET_EXEC_BROADCAST_SHARE_DECODED_ENABLED.key} is true. A kept copy is freed " +
+          "when Spark removes its broadcast from the executor, as when the broadcast is " +
+          "unpersisted or destroyed, or when the driver cleans up a broadcast that nothing " +
+          "references any more. A copy larger than this is freed as soon as no task holds it, " +
+          "and keeping a copy frees the copies kept longest until the rest fit. The kept " +
+          "copies are JVM-side Arrow memory that neither Spark nor Comet's memory pools " +
+          "account for. Set to 0 to free every copy as soon as no task holds it. " +
+          s"$TUNING_GUIDE.")
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(_ >= 0, "The idle size of shared broadcast decodes must not be negative")
+      .createWithDefault(32L * 1024 * 1024)
 
   val COMET_BROADCAST_PRODUCER_COALESCE_ENABLED: ConfigEntry[Boolean] =
     conf("spark.comet.exec.broadcastExchange.producerCoalesce.enabled")

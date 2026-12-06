@@ -17,13 +17,15 @@
 
 //! Fused wide-decimal binary expression for Decimal128 add/sub/mul that may overflow.
 //!
-//! Instead of building a 4-node expression tree (Cast→BinaryExpr→Cast→Cast), this performs
-//! exact intermediate arithmetic in a single expression, producing only one output array.
+//! Fusing the casts and arithmetic avoids materializing intermediate arrays.
+//! Addition and subtraction align both coefficients before rounding once to Spark's
+//! output scale. If the operand types and output scale cannot guarantee that the
+//! intermediates fit in `i256`, the whole batch uses `BigInt`.
 
 use crate::error::unwrap_arrow_external_error;
 use crate::math_funcs::utils::get_precision_scale;
 use crate::{EvalMode, SparkError};
-use arrow::array::{Array, ArrayRef, AsArray, Decimal128Array};
+use arrow::array::{Array, AsArray, Decimal128Array};
 use arrow::datatypes::{format_decimal_str, i256, DataType, Decimal128Type, Schema};
 use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatch;
@@ -54,9 +56,8 @@ impl Display for WideDecimalOp {
     }
 }
 
-/// A fused expression that evaluates Decimal128 add/sub/mul using exact intermediate arithmetic,
-/// applies scale adjustment with HALF_UP rounding, checks precision bounds, and outputs
-/// a single Decimal128 array.
+/// Evaluates Decimal128 add/sub/mul with HALF_UP rounding and checks the output precision.
+/// Two scalar operands produce a scalar. Otherwise the result has the input array length.
 #[derive(Debug, Eq)]
 pub struct WideDecimalBinaryExpr {
     left: Arc<dyn PhysicalExpr>,
@@ -271,30 +272,16 @@ impl PhysicalExpr for WideDecimalBinaryExpr {
         let left_val = self.left.evaluate(batch)?;
         let right_val = self.right.evaluate(batch)?;
 
-        // Track scalar-ness so we can return a Scalar when both inputs are scalars.
-        // Without this, a (Scalar op Scalar) result would be returned as a length-1
-        // Array, and downstream comparisons against full batches would incorrectly
-        // see two Array operands with mismatched lengths instead of (Array, Scalar),
-        // crashing arrow-ord's compare_op with "Cannot compare arrays of different
-        // lengths". This pattern appears, for example, in TPC-DS q23's BHJ filter
-        // `0.95 * scalar_subquery > ssales`.
+        // values_to_arrays turns two scalars into length-one arrays. Remember the
+        // input shape so the result can still broadcast against a full column, as
+        // in the TPC-DS q23 filter `0.95 * scalar_subquery > ssales`.
         let both_scalar = matches!(
             (&left_val, &right_val),
             (ColumnarValue::Scalar(_), ColumnarValue::Scalar(_))
         );
-        let (left_arr, right_arr): (ArrayRef, ArrayRef) = match (&left_val, &right_val) {
-            (ColumnarValue::Array(l), ColumnarValue::Array(r)) => (Arc::clone(l), Arc::clone(r)),
-            (ColumnarValue::Scalar(l), ColumnarValue::Array(r)) => {
-                (l.to_array_of_size(r.len())?, Arc::clone(r))
-            }
-            (ColumnarValue::Array(l), ColumnarValue::Scalar(r)) => {
-                (Arc::clone(l), r.to_array_of_size(l.len())?)
-            }
-            (ColumnarValue::Scalar(l), ColumnarValue::Scalar(r)) => (l.to_array()?, r.to_array()?),
-        };
-
-        let left = left_arr.as_primitive::<Decimal128Type>();
-        let right = right_arr.as_primitive::<Decimal128Type>();
+        let arrays = ColumnarValue::values_to_arrays(&[left_val, right_val])?;
+        let left = arrays[0].as_primitive::<Decimal128Type>();
+        let right = arrays[1].as_primitive::<Decimal128Type>();
         let (p1, s1) = get_precision_scale(left.data_type());
         let (p2, s2) = get_precision_scale(right.data_type());
 
@@ -473,7 +460,7 @@ fn spark_multiply_overflow_value(unscaled: &str, scale: i8) -> Result<String, Ar
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::Decimal128Array;
+    use arrow::array::{ArrayRef, Decimal128Array};
     use arrow::datatypes::{Field, Schema};
     use arrow::record_batch::RecordBatch;
     use datafusion::common::DataFusionError;
