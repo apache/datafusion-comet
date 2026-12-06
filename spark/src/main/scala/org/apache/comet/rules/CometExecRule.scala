@@ -201,6 +201,16 @@ object CometExecRule {
   private val TYPED_DATASET_PARTIAL_READER: TreeNodeTag[String] =
     TreeNodeTag[String]("comet.typedDatasetPartialReader")
 
+  /**
+   * Tag set on a projection holding `AssertNotNull` that an OFFSET in the same stage skips rows
+   * of. See `tagOffsetSkippedChecks`.
+   */
+  private val OFFSET_SKIPPED_CHECK: TreeNodeTag[Unit] =
+    TreeNodeTag[Unit]("comet.offsetSkippedCheck")
+
+  private[comet] val OffsetSkippedCheckReason: String =
+    "AssertNotNull under an OFFSET stays in Spark, which checks only the rows the OFFSET keeps"
+
   /** Why Comet does not convert rows to Arrow in a plan that reads `InputFileBlockHolder`. */
   private val INPUT_FILE_BLOCK_FALLBACK_REASON: String =
     "Spark to Arrow conversion is not compatible with input_file_name, " +
@@ -454,10 +464,15 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
     if (CometConf.COMET_CONVERT_FROM_TYPED_DATASET_ENABLED.get(conf)) {
       tagPartiallyReadTypedDatasetOutputs(plan)
     }
+    tagOffsetSkippedChecks(plan)
 
     def convertNode(op: SparkPlan): SparkPlan = op match {
       case op if MakeDateEvaluation.reason(op).isDefined =>
         withFallbackReason(op, MakeDateEvaluation.reason(op).get)
+
+      case project: ProjectExec
+          if project.getTagValue(CometExecRule.OFFSET_SKIPPED_CHECK).isDefined =>
+        withFallbackReason(project, CometExecRule.OffsetSkippedCheckReason)
 
       // Scan marker produced by an optional, out-of-tree scan contrib (e.g. contrib/delta).
       // Matched by trait (no compile-time dependency on the contrib) and present only when that
@@ -1195,6 +1210,7 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
       // corresponding Final or PartialMerge cannot be converted and the intermediate buffer
       // formats are incompatible. This runs before transform() so the tags are checked
       // during the bottom-up conversion. Tags persist through AQE stage creation.
+      tagLimitedAggregateChecks(planWithJoinRewritten)
       tagUnsafePartialAggregates(planWithJoinRewritten)
 
       // Tag leaves on broadcast join build sides so shouldApplySparkToColumnar can bridge an
@@ -1519,6 +1535,52 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
 
   private def hasEnabledHandler(op: SparkPlan): Boolean =
     allExecs.get(op.getClass).exists(_.enabledConfig.forall(_.get(op.conf)))
+
+  /**
+   * Tags each projection holding `AssertNotNull` directly under a global limit with an OFFSET, or
+   * under the local limit right below it, so `transform` leaves it in Spark. With no exchange in
+   * between, Spark computes the projection in the same stage as the OFFSET, only for the rows the
+   * OFFSET keeps, while a native projection would check the skipped rows too. Conversion is
+   * bottom-up, so this runs first.
+   */
+  private def tagOffsetSkippedChecks(plan: SparkPlan): Unit = plan.foreach {
+    case limit: GlobalLimitExec if limit.offset > 0 =>
+      val project = limit.child match {
+        case p: ProjectExec => Some(p)
+        case LocalLimitExec(_, p: ProjectExec) => Some(p)
+        case _ => None
+      }
+      project
+        .filter(p => CometAssertNotNull.containsCheck(p.projectList))
+        .foreach(_.setTagValue(CometExecRule.OFFSET_SKIPPED_CHECK, ()))
+    case _ =>
+  }
+
+  /**
+   * Tags each aggregate whose result expressions hold `AssertNotNull` when a limit in the same
+   * stage reads its output, directly or through filters and projections, which pass rows through
+   * one at a time. Spark folds a write's NOT NULL checks into the aggregate (`CollapseProject`)
+   * and evaluates them only for the groups the limit reads, while a native aggregate would check
+   * every group. An aggregate with no limit over it checks every group in Spark too, so it is
+   * left alone. Runs before `tagUnsafePartialAggregates`, whose conversion check reads the tag.
+   */
+  private def tagLimitedAggregateChecks(plan: SparkPlan): Unit = {
+    def rowSource(op: SparkPlan): SparkPlan = op match {
+      case filter: FilterExec => rowSource(filter.child)
+      case project: ProjectExec => rowSource(project.child)
+      case other => other
+    }
+    plan.foreach {
+      case limit @ (_: LocalLimitExec | _: CollectLimitExec | _: GlobalLimitExec) =>
+        rowSource(limit.children.head) match {
+          case agg: BaseAggregateExec
+              if CometAssertNotNull.containsCheck(agg.resultExpressions) =>
+            agg.setTagValue(CometAssertNotNull.LimitedAggregateCheck, ())
+          case _ =>
+        }
+      case _ =>
+    }
+  }
 
   /**
    * Tags each `SerializeFromObjectExec` whose output an operator above it can stop reading early
@@ -2170,6 +2232,11 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
 
     val aggregateExpressions = agg.aggregateExpressions
     val groupingExpressions = agg.groupingExpressions
+
+    // The aggregate serde leaves these to Spark; see CometAssertNotNull.LimitedAggregateCheck.
+    if (agg.getTagValue(CometAssertNotNull.LimitedAggregateCheck).isDefined) {
+      return false
+    }
 
     if (groupingExpressions.exists(e =>
         SupportLevel.containsType(e.dataType, classOf[MapType]))) {
