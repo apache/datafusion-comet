@@ -38,9 +38,11 @@ use datafusion::{
         SendableRecordBatchStream,
     },
 };
+use datafusion_comet_common::offset_limit::{concat_batches_within, BatchLimits};
 use datafusion_comet_common::{cast_and_stamp_schema, SparkError};
 use futures::{Stream, StreamExt};
 use std::{
+    collections::VecDeque,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -390,6 +392,8 @@ impl ExecutionPlan for MergeRowsExec {
             reservation,
             baseline: BaselineMetrics::new(&self.metrics, partition),
             semantic_metrics,
+            limits: BatchLimits::new(context.session_config().batch_size()),
+            pending: VecDeque::new(),
         }))
     }
 
@@ -415,6 +419,10 @@ pub struct MergeRowsStream {
     reservation: Option<MemoryReservation>,
     baseline: BaselineMetrics,
     semantic_metrics: Option<MergeSemanticMetrics>,
+    limits: BatchLimits,
+    /// Output of the last input batch not yet returned. A split instruction emits two rows per
+    /// input row, so one input batch can produce more than one output batch.
+    pending: VecDeque<RecordBatch>,
 }
 
 const SEEN_FIXED_BYTES: usize = std::mem::size_of::<HashSet<i64>>();
@@ -617,7 +625,8 @@ fn process_batch_with_metrics(
     reservation: Option<&mut MemoryReservation>,
     schema: &SchemaRef,
     metrics: Option<&MergeSemanticMetrics>,
-) -> Result<RecordBatch, DataFusionError> {
+    limits: BatchLimits,
+) -> Result<Vec<RecordBatch>, DataFusionError> {
     let source_present = eval_bool(&config.is_source_row_present, &batch)?;
     let target_present = eval_bool(&config.is_target_row_present, &batch)?;
 
@@ -658,11 +667,7 @@ fn process_batch_with_metrics(
         )?);
     }
 
-    if batches.is_empty() {
-        return Ok(RecordBatch::new_empty(Arc::clone(schema)));
-    }
-
-    arrow::compute::concat_batches(schema, &batches).map_err(|e| e.into())
+    Ok(concat_batches_within(schema, &batches, limits)?)
 }
 
 #[cfg(test)]
@@ -673,7 +678,16 @@ fn process_batch(
     reservation: Option<&mut MemoryReservation>,
     schema: &SchemaRef,
 ) -> Result<RecordBatch, DataFusionError> {
-    process_batch_with_metrics(batch, config, seen, reservation, schema, None)
+    let batches = process_batch_with_metrics(
+        batch,
+        config,
+        seen,
+        reservation,
+        schema,
+        None,
+        BatchLimits::new(usize::MAX),
+    )?;
+    Ok(arrow::compute::concat_batches(schema, &batches)?)
 }
 
 // Bound synchronous all-discard processing so a delete-heavy stream yields cooperatively.
@@ -686,6 +700,9 @@ impl Stream for MergeRowsStream {
         let this = self.get_mut();
         let mut discarded_budget = MAX_DISCARDED_BATCHES_PER_POLL;
         loop {
+            if let Some(batch) = this.pending.pop_front() {
+                return this.baseline.record_poll(Poll::Ready(Some(Ok(batch))));
+            }
             let poll = match this.child_stream.poll_next_unpin(cx) {
                 Poll::Ready(Some(Ok(batch))) => {
                     // Keep elapsed_compute scoped to this operator, not the upstream poll.
@@ -697,9 +714,10 @@ impl Stream for MergeRowsStream {
                         this.reservation.as_mut(),
                         &this.schema,
                         this.semantic_metrics.as_ref(),
+                        this.limits,
                     );
                     match result {
-                        Ok(batch) if batch.num_rows() == 0 => {
+                        Ok(batches) if batches.is_empty() => {
                             discarded_budget -= 1;
                             if discarded_budget == 0 {
                                 cx.waker().wake_by_ref();
@@ -707,7 +725,11 @@ impl Stream for MergeRowsStream {
                             }
                             continue;
                         }
-                        other => Poll::Ready(Some(other)),
+                        Ok(batches) => {
+                            this.pending.extend(batches);
+                            continue;
+                        }
+                        Err(e) => Poll::Ready(Some(Err(e))),
                     }
                 }
                 other => other,
@@ -1401,6 +1423,131 @@ mod tests {
         assert_eq!(got, vec![1, 2]);
     }
 
+    fn string_split_output(max_rows: usize, offset_limit: usize) -> Vec<RecordBatch> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("val", DataType::Int32, true),
+            Field::new("s", DataType::Utf8, true),
+        ]));
+        let split = MergeInstructionExec {
+            condition: lit(true),
+            outputs: vec![
+                vec![col("val", &test_schema()).unwrap(), lit("xxxx")],
+                vec![col("val", &test_schema()).unwrap(), lit("yy")],
+            ],
+            context: None,
+        };
+        let config = test_config(vec![split], vec![], vec![], None);
+        let batch = test_batch(
+            vec![1, 2, 3, 4],
+            vec![10, 11, 12, 13],
+            vec![true; 4],
+            vec![true; 4],
+        );
+        process_batch_with_metrics(
+            batch,
+            &config,
+            &mut HashSet::new(),
+            None,
+            &schema,
+            None,
+            BatchLimits {
+                max_rows,
+                offset_limit,
+            },
+        )
+        .unwrap()
+    }
+
+    fn vals_and_strings(batches: &[RecordBatch]) -> Vec<Vec<(i32, String)>> {
+        use arrow::array::AsArray;
+        batches
+            .iter()
+            .map(|batch| {
+                let vals = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap();
+                let strings = batch.column(1).as_string::<i32>();
+                vals.values()
+                    .iter()
+                    .zip(strings.iter())
+                    .map(|(v, s)| (*v, s.unwrap().to_string()))
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn split_output_keeps_one_batch_within_the_limits() {
+        let out = string_split_output(8, i32::MAX as usize);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].num_rows(), 8);
+    }
+
+    #[test]
+    fn split_output_is_cut_by_batch_size_and_offset_limit() {
+        // The first output's rows hold 16 bytes of strings and the second's 8. A batch takes at
+        // most 3 rows and 10 bytes, so the first output's rows go out two at a time.
+        let out = string_split_output(3, 10);
+        let x = |v| (v, "xxxx".to_string());
+        let y = |v| (v, "yy".to_string());
+        assert_eq!(
+            vals_and_strings(&out),
+            vec![
+                vec![x(10), x(11)],
+                vec![x(12), x(13)],
+                vec![y(10), y(11), y(12)],
+                vec![y(13)],
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_returns_every_batch_of_one_input() {
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::prelude::{SessionConfig, SessionContext};
+
+        let batch = test_batch(
+            vec![1, 2, 3],
+            vec![10, 11, 12],
+            vec![true; 3],
+            vec![true; 3],
+        );
+        let source = MemorySourceConfig::try_new_exec(&[vec![batch]], test_schema(), None).unwrap();
+        let split = MergeInstructionExec {
+            condition: lit(true),
+            outputs: vec![vec![col("val", &test_schema()).unwrap()], vec![lit(0i32)]],
+            context: None,
+        };
+        let exec = MergeRowsExec::try_new(
+            col("source_present", &test_schema()).unwrap(),
+            col("target_present", &test_schema()).unwrap(),
+            vec![split],
+            vec![],
+            vec![],
+            None,
+            source,
+            out_schema(),
+        )
+        .unwrap();
+
+        let ctx = SessionContext::new_with_config(SessionConfig::new().with_batch_size(4));
+        let mut stream = exec.execute(0, ctx.task_ctx()).unwrap();
+        let mut batches = Vec::new();
+        while let Some(batch) = stream.next().await {
+            batches.push(batch.unwrap());
+        }
+        let vals: Vec<Vec<i32>> = batches
+            .iter()
+            .map(|b| {
+                let vals = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+                vals.values().to_vec()
+            })
+            .collect();
+        assert_eq!(vals, vec![vec![10, 11, 12], vec![0, 0, 0]]);
+    }
+
     #[test]
     fn semantic_metrics_count_all_merge_actions_once_per_input_row() {
         let batch = test_batch(
@@ -1456,10 +1603,11 @@ mod tests {
             Some(&mut test_reservation()),
             &out_schema(),
             Some(&metrics),
+            BatchLimits::new(8192),
         )
         .unwrap();
 
-        assert_eq!(output.num_rows(), 6);
+        assert_eq!(output.iter().map(RecordBatch::num_rows).sum::<usize>(), 6);
         assert_eq!(metrics.copied.value(), 1);
         assert_eq!(metrics.inserted.value(), 1);
         assert_eq!(metrics.deleted.value(), 2);
