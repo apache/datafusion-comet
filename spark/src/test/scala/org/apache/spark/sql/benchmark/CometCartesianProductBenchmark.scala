@@ -23,7 +23,6 @@ import org.apache.spark.SparkConf
 import org.apache.spark.benchmark.Benchmark
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.comet.{CometCartesianProductExec, CometExec, CometPlan}
-import org.apache.spark.sql.execution.adaptive.{AQEShuffleReadExec, QueryStageExec}
 import org.apache.spark.sql.execution.joins.CartesianProductExec
 import org.apache.spark.sql.internal.SQLConf
 
@@ -168,14 +167,8 @@ object CometCartesianProductBenchmark extends CometBenchmarkBase {
           case _ => fail(s"expected one ${expected.getSimpleName}")
         }
         if (arm == CometCaseName) {
-          // Query stages are leaves to the checker, so check the plan inside each one as well.
-          val stagePlans = collect(plan) { case s: QueryStageExec => s.plan }
-          val wrappers = Seq(classOf[QueryStageExec], classOf[AQEShuffleReadExec])
-          (plan +: stagePlans)
-            .flatMap(findFirstNonCometOperator(_, wrappers: _*))
-            .headOption
-            .foreach(op =>
-              fail(s"the plan is not fully native, first non-Comet operator: ${op.nodeName}"))
+          findFirstNonCometOperator(plan).foreach(op =>
+            fail(s"the plan is not fully native, first non-Comet operator: ${op.nodeName}"))
         }
         if (arm == ProductInSparkCaseName && collect(plan) { case p: CometPlan => p }.isEmpty) {
           fail("Comet runs no operator")

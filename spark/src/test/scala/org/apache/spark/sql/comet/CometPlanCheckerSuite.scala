@@ -25,7 +25,7 @@ import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, IdentityB
 import org.apache.spark.sql.comet.execution.shuffle.{CometNativeShuffle, CometShuffleExchangeExec}
 import org.apache.spark.sql.execution.{CoalescedPartitionSpec, FilterExec, LocalTableScanExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AQEShuffleReadExec, BroadcastQueryStageExec, QueryStageExec, ShuffleQueryStageExec}
-import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ShuffleExchangeExec}
+import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ReusedExchangeExec, ShuffleExchangeExec}
 import org.apache.spark.sql.internal.SQLConf
 
 import org.apache.comet.CometConf
@@ -112,6 +112,47 @@ class CometPlanCheckerSuite extends CometTestBase {
     val aqeRead = AQEShuffleReadExec(shuffleStage, Seq(CoalescedPartitionSpec(0, 2)))
 
     assert(findFirstNonCometOperator(aqeRead).isEmpty)
+  }
+
+  test("findFirstNonCometOperator follows ReusedExchangeExec to Comet and Spark exchanges") {
+    val leaf = sparkLeafPlan
+    val cometScan = cometScanOver(leaf)
+
+    val cometShuffle = cometShuffleOver(cometScan)
+    val reusedCometShuffle = ReusedExchangeExec(cometShuffle.output, cometShuffle)
+    val reusedCometStage =
+      ShuffleQueryStageExec(0, reusedCometShuffle, reusedCometShuffle.canonicalized)
+    val reusedCometRead =
+      AQEShuffleReadExec(reusedCometStage, Seq(CoalescedPartitionSpec(0, 2)))
+    assert(findFirstNonCometOperator(CometColumnarToRowExec(reusedCometRead)).isEmpty)
+
+    val cometBroadcast = cometBroadcastOver(cometScan)
+    val reusedCometBroadcast = ReusedExchangeExec(cometBroadcast.output, cometBroadcast)
+    val reusedBroadcastStage =
+      BroadcastQueryStageExec(1, reusedCometBroadcast, reusedCometBroadcast.canonicalized)
+    assert(findFirstNonCometOperator(reusedBroadcastStage).isEmpty)
+
+    val sparkFilter = FilterExec(GreaterThan(leaf.output.head, Literal(0)), cometScan)
+    val cometShuffleOverSpark = cometShuffleOver(sparkFilter)
+    val reusedCometOverSpark =
+      ReusedExchangeExec(cometShuffleOverSpark.output, cometShuffleOverSpark)
+    val reusedMixedStage =
+      ShuffleQueryStageExec(2, reusedCometOverSpark, reusedCometOverSpark.canonicalized)
+    assert(findFirstNonCometOperator(reusedMixedStage).contains(sparkFilter))
+
+    val sparkShuffle = ShuffleExchangeExec(HashPartitioning(leaf.output, 2), cometScan)
+    val reusedSparkShuffle = ReusedExchangeExec(sparkShuffle.output, sparkShuffle)
+    val reusedSparkStage =
+      ShuffleQueryStageExec(3, reusedSparkShuffle, reusedSparkShuffle.canonicalized)
+    val reusedSparkRead =
+      AQEShuffleReadExec(reusedSparkStage, Seq(CoalescedPartitionSpec(0, 2)))
+    assert(findFirstNonCometOperator(reusedSparkRead).contains(sparkShuffle))
+
+    val sparkBroadcast = BroadcastExchangeExec(IdentityBroadcastMode, cometScan)
+    val reusedSparkBroadcast = ReusedExchangeExec(sparkBroadcast.output, sparkBroadcast)
+    val reusedSparkBroadcastStage =
+      BroadcastQueryStageExec(4, reusedSparkBroadcast, reusedSparkBroadcast.canonicalized)
+    assert(findFirstNonCometOperator(reusedSparkBroadcastStage).contains(sparkBroadcast))
   }
 
   test("findFirstNonCometOperator descends through AdaptiveSparkPlanExec on finalized plans") {

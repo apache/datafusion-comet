@@ -44,7 +44,7 @@ import org.apache.spark.sql.catalyst.util.sideBySide
 import org.apache.spark.sql.comet.{CometInMemoryTableScanExec, CometPlanChecker}
 import org.apache.spark.sql.comet.execution.shuffle.{CometColumnarShuffle, CometNativeShuffle, CometShuffleExchangeExec}
 import org.apache.spark.sql.execution._
-import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AdaptiveSparkPlanHelper, AQEShuffleReadExec, QueryStageExec}
+import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AdaptiveSparkPlanHelper, QueryStageExec}
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
 import org.apache.spark.sql.internal._
@@ -687,17 +687,17 @@ abstract class CometTestBase
 
   /**
    * [[checkCometOperators]] for an adaptive query that has run. `checkSparkAnswerAndOperator`
-   * inspects a DataFrame that has not run, which for an adaptive query is its initial plan, and
-   * `checkCometOperators` treats query stages as leaves, so this checks the final plan and the
-   * plan inside each of its stages.
+   * inspects a DataFrame that has not run, which for an adaptive query is its initial plan; this
+   * asserts the plan is final, checks operators across the final plan and its query stages, and
+   * runs [[checkPlanNotMissingInput]] on each stage's inner plan.
    */
   protected def checkCometOperatorsInFinalPlan(
       plan: SparkPlan,
       excludedClasses: Class[_]*): Unit = {
     assert(plan.asInstanceOf[AdaptiveSparkPlanExec].isFinalPlan, s"The query has not run:\n$plan")
-    val stagePlans = collect(plan) { case s: QueryStageExec => s.plan }
-    val excluded = excludedClasses :+ classOf[QueryStageExec] :+ classOf[AQEShuffleReadExec]
-    (stripAQEPlan(plan) +: stagePlans).foreach(checkCometOperators(_, excluded: _*))
+    val finalPlan = stripAQEPlan(plan)
+    checkCometOperators(finalPlan, excludedClasses: _*)
+    collect(finalPlan) { case s: QueryStageExec => s.plan }.foreach(checkPlanNotMissingInput)
   }
 
   // Matched by name so this shared helper does not bind to a minor-version implementation class.

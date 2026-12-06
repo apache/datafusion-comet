@@ -40,9 +40,11 @@ import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, Exp
 import org.apache.spark.sql.catalyst.optimizer.ConstantFolding
 import org.apache.spark.sql.comet.CometPlanChecker
 import org.apache.spark.sql.comet.util.Utils
-import org.apache.spark.sql.execution.{ColumnarToRowExec, InputAdapter, LeafExecNode, ProjectExec, QueryExecution, SparkPlan, SQLExecution, WholeStageCodegenExec}
+import org.apache.spark.sql.execution.{ColumnarToRowExec, CommandResultExec, InputAdapter, LeafExecNode, ProjectExec, QueryExecution, SparkPlan, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.benchmark.SqlBasedBenchmark
+import org.apache.spark.sql.execution.command.DataWritingCommandExec
+import org.apache.spark.sql.execution.datasources.v2.V2TableWriteExec
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.DecimalType
@@ -213,13 +215,13 @@ trait CometBenchmarkBase
       cometConfigs: Seq[(String, String)]): SparkPlan = {
     var executedPlan: SparkPlan = null
     withSQLConf(cometConfigs: _*) {
-      val df = spark.sql(query)
-      // Execute df's own plan rather than df.noop(), which runs a separate write query and leaves
-      // df's AdaptiveSparkPlanExec unfinalized (isFinalPlan=false).
-      SQLExecution.withNewExecutionId(df.queryExecution) {
-        df.queryExecution.executedPlan.execute().foreach(_ => ())
+      // Capture and inspect the query subtree of the same noop() write that the benchmark times.
+      // Calling df.noop() leaves df's own plan unfinalized, and executing df directly can plan
+      // differently from the noop write (e.g. CollectLimit instead of GlobalLimit).
+      val plans = capturePlans {
+        spark.sql(query).noop()
       }
-      executedPlan = df.queryExecution.executedPlan
+      executedPlan = noopQueryPlan(plans)
       val plan = stripAQEPlan(executedPlan)
       findFirstNonCometOperator(plan).foreach { op =>
         warn(
@@ -231,6 +233,20 @@ trait CometBenchmarkBase
       }
     }
     executedPlan
+  }
+
+  private def noopQueryPlan(plans: Seq[SparkPlan]): SparkPlan = {
+    def extract(plan: SparkPlan): Option[SparkPlan] = plan match {
+      case c: CommandResultExec => extract(c.commandPhysicalPlan)
+      case w: V2TableWriteExec => Some(w.query)
+      case w: DataWritingCommandExec => Some(w.child)
+      case _ => None
+    }
+    plans.flatMap(extract).lastOption.getOrElse {
+      throw new IllegalStateException(
+        s"Expected a noop write plan, captured ${plans.size} plan(s):\n" +
+          plans.map(_.treeString).mkString("\n--\n"))
+    }
   }
 
   /**

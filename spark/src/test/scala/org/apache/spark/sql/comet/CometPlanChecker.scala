@@ -19,9 +19,12 @@
 
 package org.apache.spark.sql.comet
 
+import java.util.IdentityHashMap
+
 import org.apache.spark.sql.comet.execution.shuffle.CometShuffleExchangeExec
 import org.apache.spark.sql.execution.{ColumnarToRowExec, InputAdapter, SparkPlan, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AdaptiveSparkPlanHelper, AQEShuffleReadExec, QueryStageExec}
+import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
 
 /**
  * Trait providing utilities to check if a Spark plan is fully running on Comet native operators.
@@ -31,7 +34,8 @@ trait CometPlanChecker extends AdaptiveSparkPlanHelper {
 
   /**
    * Finds the first non-Comet operator in the plan, if any. Descends into materialized AQE query
-   * stages and allows AQE wrapper nodes.
+   * stages, follows [[ReusedExchangeExec]] to its underlying exchange, and allows AQE wrapper
+   * nodes.
    *
    * @param plan
    *   The SparkPlan to check
@@ -43,41 +47,50 @@ trait CometPlanChecker extends AdaptiveSparkPlanHelper {
   protected def findFirstNonCometOperator(
       plan: SparkPlan,
       excludedClasses: Class[_]*): Option[SparkPlan] = {
-    def find(node: SparkPlan): Option[SparkPlan] = node match {
-      // Stop at CometSparkToColumnarExec (and CometScanWrapper) so Spark scans bridged into
-      // Comet columnar execution are not checked.
-      case _: CometSparkToColumnarExec | _: CometScanWrapper =>
+    val visited = new IdentityHashMap[SparkPlan, java.lang.Boolean]()
+    def find(node: SparkPlan): Option[SparkPlan] = {
+      if (visited.put(node, java.lang.Boolean.TRUE) != null) {
         None
-      case _ =>
-        val isAllowed = node match {
-          case _: CometNativeScanExec | _: CometScanExec | _: CometBatchScanExec |
-              _: CometIcebergNativeScanExec =>
-            true
-          case _: CometSinkPlaceHolder =>
-            true
-          case _: CometColumnarToRowExec =>
-            true
-          case _: CometExec | _: CometShuffleExchangeExec =>
-            true
-          case _: CometBroadcastExchangeExec =>
-            true
-          case _: WholeStageCodegenExec | _: ColumnarToRowExec | _: InputAdapter =>
-            true
-          case _: AdaptiveSparkPlanExec | _: QueryStageExec | _: AQEShuffleReadExec =>
-            true
-          case op =>
-            excludedClasses.exists(c => c.isAssignableFrom(op.getClass))
+      } else {
+        node match {
+          // Stop at CometSparkToColumnarExec (and CometScanWrapper) so Spark scans bridged into
+          // Comet columnar execution are not checked.
+          case _: CometSparkToColumnarExec | _: CometScanWrapper =>
+            None
+          case r: ReusedExchangeExec =>
+            find(r.child)
+          case _ =>
+            val isAllowed = node match {
+              case _: CometNativeScanExec | _: CometScanExec | _: CometBatchScanExec |
+                  _: CometIcebergNativeScanExec =>
+                true
+              case _: CometSinkPlaceHolder =>
+                true
+              case _: CometColumnarToRowExec =>
+                true
+              case _: CometExec | _: CometShuffleExchangeExec =>
+                true
+              case _: CometBroadcastExchangeExec =>
+                true
+              case _: WholeStageCodegenExec | _: ColumnarToRowExec | _: InputAdapter =>
+                true
+              case _: AdaptiveSparkPlanExec | _: QueryStageExec | _: AQEShuffleReadExec =>
+                true
+              case op =>
+                excludedClasses.exists(c => c.isAssignableFrom(op.getClass))
+            }
+            if (!isAllowed) {
+              Some(node)
+            } else {
+              var result: Option[SparkPlan] = None
+              val children = allChildren(node).iterator
+              while (children.hasNext && result.isEmpty) {
+                result = find(children.next())
+              }
+              result
+            }
         }
-        if (!isAllowed) {
-          Some(node)
-        } else {
-          var result: Option[SparkPlan] = None
-          val children = allChildren(node).iterator
-          while (children.hasNext && result.isEmpty) {
-            result = find(children.next())
-          }
-          result
-        }
+      }
     }
     find(plan)
   }
