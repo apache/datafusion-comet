@@ -1128,7 +1128,7 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
               !AnonymousS3ACredentialProviders.contains(effective)
             }
           } && (!alias || bucket.exists(dataBucket =>
-            aliasS3AProviderSettingsReason(hadoopConf, dataBucket).isEmpty))
+            aliasS3AProviderSettingsReason(hadoopConf, dataBucket).exists(_.isEmpty)))
         }
       }
     }
@@ -1138,28 +1138,36 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
   // settings after promoting bucket options, so a different expansion cannot use the adapter.
   private def aliasS3AProviderSettingsReason(
       conf: Configuration,
-      bucket: String): Option[String] =
+      bucket: String): Either[String, Option[String]] =
     try {
-      val suffixes = Seq(S3ACredentialProviderSuffix) ++
-        s3aProviderMappingSupport.filter(identity).map(_ => S3ACredentialProviderMappingSuffix)
+      val suffixes =
+        if (s3aKeys(Some(bucket), Seq(S3ACredentialProviderSuffix))
+            .exists(hasExplicitSource(conf, _))) {
+          Seq(S3ACredentialProviderSuffix) ++
+            s3aProviderMappingSupport
+              .filter(identity)
+              .map(_ => S3ACredentialProviderMappingSuffix)
+        } else Nil
       val effective = HadoopS3ACredentialProviderAdapter.providerConfiguration(conf, bucket)
       val changed = suffixes.filter { suffix =>
-        s3aKeys(Some(bucket), Seq(suffix)).find(hasExplicitSource(conf, _)).exists { key =>
-          val forwarded = conf.getTrimmedStrings(key).toSeq.filter(_.nonEmpty)
-          forwarded.exists(_.contains("${")) ||
-          effective.getTrimmedStrings(FsS3aPrefix + suffix).toSeq.filter(_.nonEmpty) != forwarded
-        }
+        val forwarded = s3aKeys(Some(bucket), Seq(suffix))
+          .find(hasExplicitSource(conf, _))
+          .map(conf.getTrimmedStrings(_).toSeq.filter(_.nonEmpty))
+          .getOrElse(Nil)
+        forwarded.exists(_.contains("${")) ||
+        effective.getTrimmedStrings(FsS3aPrefix + suffix).toSeq.filter(_.nonEmpty) != forwarded
       }
-      Option(changed)
-        .filter(_.nonEmpty)
-        .map(keys =>
-          "S3 alias bucket overrides change variable expansion for " +
-            keys.map(FsS3aPrefix + _).mkString(", ") +
-            "; replace variable references with their intended values")
+      Right(
+        Option(changed)
+          .filter(_.nonEmpty)
+          .map(keys =>
+            "S3 alias bucket overrides change variable expansion for " +
+              keys.map(FsS3aPrefix + _).mkString(", ") +
+              "; replace variable references with their intended values"))
     } catch {
-      case NonFatal(_) => Some("could not verify S3 alias credential provider variable expansion")
+      case NonFatal(_) => Left("could not verify S3 alias credential provider variable expansion")
       case _: LinkageError =>
-        Some("could not verify S3 alias credential provider variable expansion")
+        Left("could not verify S3 alias credential provider variable expansion")
     }
 
   // The keys S3A's providers read: their own `fs.s3a.*` settings, and the credential-store
@@ -1223,14 +1231,16 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
       val alias = isS3Alias(storageScheme(location), ctx.s3CompliantSchemes)
       val s3aCredentials =
         usesS3ACredentialAdapter(ctx.s3HadoopConf, ctx.fileIOProperties, dataBucket, alias)
-      val expansionReason = if (alias) {
-        dataBucket.flatMap(aliasS3AProviderSettingsReason(ctx.s3HadoopConf, _))
-      } else None
-      expansionReason
-        .orElse(
-          unsupportedSettingsReason(
-            "Hadoop S3A",
-            unsupportedHadoopS3Settings(ctx.s3HadoopConf, dataBucket, s3aCredentials)))
+      val unsupported = unsupportedSettingsReason(
+        "Hadoop S3A",
+        unsupportedHadoopS3Settings(ctx.s3HadoopConf, dataBucket, s3aCredentials))
+      val expansion = if (alias) {
+        dataBucket.map(aliasS3AProviderSettingsReason(ctx.s3HadoopConf, _)).getOrElse(Right(None))
+      } else Right(None)
+      expansion
+        .fold(
+          failure => unsupported.orElse(Some(failure)),
+          difference => difference.orElse(unsupported))
         .orElse {
           if (alias) {
             if (ctx.fileIOProperties

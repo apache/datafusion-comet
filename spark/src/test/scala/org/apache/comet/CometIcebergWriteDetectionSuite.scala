@@ -154,6 +154,60 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
       }
   }
 
+  test("S3 alias writes compare effective provider mappings from core defaults") {
+    val provider = "fs.s3a.aws.credentials.provider"
+    val mapping = "fs.s3a.aws.credentials.provider.mapping"
+    val simple = "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider"
+    val custom = "com.example.DistributionProvider"
+    for (key <- Seq(mapping, "fs.s3a.bucket.target.aws.credentials.provider.mapping")) {
+      val conf = new Configuration(false)
+      conf.addResource(
+        new java.io.ByteArrayInputStream(s"""<configuration>
+           |<property><name>$key</name><value>$simple=$custom</value></property>
+           |</configuration>""".stripMargin.getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+        "core-default.xml")
+      conf.set(provider, simple)
+      assert(!CometIcebergNativeWrite.s3aCredentialAdapterProperties(conf).contains(key))
+      assert(
+        CometIcebergNativeWrite
+          .usesS3ACredentialAdapter(conf, Map.empty, Some("target"), alias = true) ==
+          VersionInfo.getVersion.startsWith("3.3."))
+      conf.set(key, s"$simple=$simple")
+      assert(
+        CometIcebergNativeWrite
+          .usesS3ACredentialAdapter(conf, Map.empty, Some("target"), alias = true))
+    }
+  }
+
+  test("S3 alias writes preserve the delegation token fallback reason") {
+    val binding = "fs.s3a.delegation.token.binding"
+    for (providers <- Seq(
+        Seq.empty,
+        Seq("fs.s3a.aws.credentials.provider" ->
+          "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider"))) {
+      withDetectionCatalog { _ =>
+        withSQLConf(
+          (providers ++ Seq(
+            binding -> "org.apache.hadoop.fs.s3a.auth.delegation.SessionTokenBinding",
+            CometConf.COMET_S3_COMPLIANT_SCHEMES_KEY -> "blob",
+            "fs.blob.impl" -> classOf[BlobSchemeFileSystem].getName)): _*) {
+          createTable("alias_tokens", "", Some("'write.data.path'='blob://target/data'"))
+          val write = planInsertWriteExec(s"$catalog.$ns.alias_tokens")
+          assertUnsupportedContains(
+            write,
+            "alias_tokens",
+            "unsupported Hadoop S3A setting",
+            binding)
+          assert(
+            !CometIcebergNativeWrite
+              .getSupportLevel(write)
+              .toString
+              .contains("could not verify S3 alias credential provider variable expansion"))
+        }
+      }
+    }
+  }
+
   test("Hadoop configurations are built lazily and share the session configuration") {
     var sessionBuilds = 0
     var effectiveBuilds = 0
