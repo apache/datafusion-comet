@@ -2747,6 +2747,8 @@ abstract class CometBaseAggregateExec
 
   def dynamicFilterEnabled: Boolean = nativeOp.getHashAgg.getDynamicFilterEnabled
 
+  def droppedInputSort: Option[Seq[SortOrder]] = None
+
   // The aggExprs could be empty. For example, if the aggregate functions only have
   // distinct aggregate functions or only have group by, the aggExprs is empty and
   // modes is empty too.
@@ -2787,6 +2789,7 @@ abstract class CometBaseAggregateExec
         this.input == other.input &&
         this.modes == other.modes &&
         this.dynamicFilterEnabled == other.dynamicFilterEnabled &&
+        this.droppedInputSort == other.droppedInputSort &&
         this.child == other.child &&
         this.serializedPlanOpt == other.serializedPlanOpt
       case _ =>
@@ -2804,6 +2807,7 @@ abstract class CometBaseAggregateExec
       input,
       modes,
       Boolean.box(dynamicFilterEnabled),
+      droppedInputSort,
       child)
 
   override lazy val metrics: Map[String, SQLMetric] = {
@@ -2844,6 +2848,13 @@ case class CometHashAggregateExec(
     this.copy(child = newChild)
 }
 
+/**
+ * `droppedInputSort` holds the order of the `SortExec` on the grouping keys that Spark planned
+ * below a partial aggregate under a shuffle, when `CometExecRule` has run the aggregate without
+ * it (see `CometConf.COMET_EXEC_SORT_AGGREGATE_DROP_INPUT_SORT_ENABLED`). A partial aggregate
+ * without its sort no longer orders its output, and `sparkFallback` puts the `SortExec` back if
+ * the stage reverts to Spark.
+ */
 case class CometSortAggregateExec(
     override val nativeOp: Operator,
     override val originalPlan: SparkPlan,
@@ -2854,8 +2865,20 @@ case class CometSortAggregateExec(
     resultExpressions: Seq[NamedExpression],
     input: Seq[Attribute],
     child: SparkPlan,
-    override val serializedPlanOpt: SerializedPlan)
+    override val serializedPlanOpt: SerializedPlan,
+    override val droppedInputSort: Option[Seq[SortOrder]] = None)
     extends CometBaseAggregateExec {
+
+  override def outputOrdering: Seq[SortOrder] =
+    if (droppedInputSort.isDefined) Nil else super.outputOrdering
+
+  // Spark's sort aggregate reads its input in grouping-key order, so put the sort back.
+  override def sparkFallback(newChildren: Seq[SparkPlan]): SparkPlan =
+    droppedInputSort match {
+      case Some(order) =>
+        super.sparkFallback(newChildren.map(SortExec(order, global = false, _)))
+      case None => super.sparkFallback(newChildren)
+    }
 
   override protected def withNewChildInternal(newChild: SparkPlan): SparkPlan =
     this.copy(child = newChild)
