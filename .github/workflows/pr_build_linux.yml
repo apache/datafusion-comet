@@ -577,6 +577,8 @@ jobs:
               org.apache.comet.rules.CometMultiStoreScanSuite
               org.apache.comet.rules.CometExecRuleSuite
               org.apache.spark.sql.comet.CometPlanEqualitySuite
+              org.apache.spark.sql.comet.CometPlanCheckerSuite
+              org.apache.spark.sql.benchmark.CometBenchmarkBaseSuite
               org.apache.comet.rules.CometEmptyRelationExecRuleSuite
               org.apache.comet.rules.EliminateRedundantTransitionsSuite
               org.apache.comet.rules.RevertNativeForTransitionHeavyStagesSuite
