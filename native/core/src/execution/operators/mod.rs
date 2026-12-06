@@ -17,6 +17,9 @@
 
 //! Operators
 
+use std::collections::HashMap;
+use std::fmt::{self, Debug, Formatter};
+
 pub use crate::errors::ExecutionError;
 
 pub use iceberg_scan::*;
@@ -33,6 +36,7 @@ pub(crate) use dynamic_filter::{
 pub(crate) mod iceberg_common;
 pub use iceberg_common::clear_file_io_cache;
 mod iceberg_dictionary;
+mod iceberg_narrow_types;
 /// Reached by `benches/iceberg_dictionary_chooser.rs` only.
 #[doc(hidden)]
 pub use iceberg_dictionary::DictionaryChooser;
@@ -56,3 +60,19 @@ pub use csv_scan::init_csv_datasource_exec;
 pub use shuffle_scan::ShuffleScanExec;
 pub use sorted_input::SortedInputExec;
 pub use text_scan::init_text_datasource_exec;
+
+/// Shows a map's keys but not its values, which can hold object store credentials, bearer tokens
+/// or OAuth secrets.
+pub(crate) struct RedactedValues<'a>(pub(crate) &'a HashMap<String, String>);
+
+impl Debug for RedactedValues<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let mut keys: Vec<_> = self.0.keys().collect();
+        keys.sort();
+        let mut m = f.debug_map();
+        for k in keys {
+            m.key(k).value(&"<redacted>");
+        }
+        m.finish()
+    }
+}

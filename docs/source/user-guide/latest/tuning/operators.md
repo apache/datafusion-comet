@@ -44,7 +44,8 @@ limit, or to a non-positive value to convert every eligible join regardless of s
 A left-semi join returns each left row if any right row matches. For an unfiltered batch join
 on a single integer equality key (`=`), set `spark.comet.exec.sortMergeJoin.rightKeyReduction.enabled=true`
 to keep one copy of each repeated key per batch before the native sort. The option is off by
-default. The right sort must read the key column directly from a Comet shuffle. With the
+default. The right sort must read from a Comet shuffle. Its key can be a single shuffled integer column
+or a `coalesce` of same-type integer columns and literals, such as `coalesce(r.primary_id, r.backup_id)`. With the
 `fair_unified` memory pool, the native planner checks at first execution for memory held by another
 Spark consumer in the task and skips reduction if it finds any, logging the reason at
 debug level. This best-effort check does not cover consumers that allocate memory later.
@@ -52,8 +53,13 @@ debug level. This best-effort check does not cover consumers that allocate memor
 The reducer skips reduction until it has seen 8,192 rows in a partition and forwards
 batches smaller than 1,024 rows. Many small shuffle blocks can therefore bypass reduction even in a large
 partition. Batches with too few repeated keys also pass through; after an unprofitable
-batch, reduction is only tried again on a larger batch in the same partition. The join
-reports rows entering, leaving, and bypassing reduction, plus time spent on all attempts.
+batch, reduction is only tried again on a larger batch in the same partition.
+
+The right sort's compute time includes evaluating `coalesce`. The join reports rows entering,
+leaving, and bypassing reduction. Its reduction time includes all deduplication attempts.
+When the JVM shuffle reader supplies multiple columns, the reducer also copies the projected key
+for each bypassed batch so the sort can release the other columns. The reduction time includes
+these copies.
 
 Left-anti joins and joins with residual conditions keep their ordinary native sort.
 Extending reduction to those joins or across small batches is separate follow-up work.
@@ -63,10 +69,20 @@ Extending reduction to those joins or across small batches is separate follow-up
 Comet broadcasts the build side of a broadcast join as Arrow IPC batches, which each task that reads the broadcast
 decodes before building its hash table. By default, the tasks of an executor that read a broadcast at the same time
 share one decoded copy of it. The first of them decodes the broadcast, and the others wait for that decode and read the
-same buffers. The copy is freed when the last of these tasks completes, so a task that starts after that decodes the
-broadcast again. Each task still builds its own hash table.
+same buffers. When the last of these tasks completes, the executor keeps the copy, so that a task that starts later,
+such as one of the next wave of tasks of the same stage, reads it instead of decoding the broadcast again. The executor
+frees the copy when Spark removes the broadcast from it: when the broadcast is unpersisted or destroyed, or when the
+driver cleans it up. The driver cleans up a broadcast only after it garbage-collects it, which can be long after the
+query that used it. Each task still builds its own hash table.
 
-Set `spark.comet.exec.broadcastExchange.shareDecoded.enabled=false` to have every task decode the whole broadcast for
+The kept copies are JVM-side Arrow memory that neither Spark nor Comet's memory pools account for. The kept copies of
+all broadcasts on an executor are capped by `spark.comet.exec.broadcastExchange.shareDecoded.maxIdleSize`, 32 MiB by
+default, which is what bounds them in a long-running application. A copy larger than the cap is freed as soon as no
+task holds it, and keeping a copy frees the copies that have been kept longest until the rest fit. Each query builds
+its own broadcasts, so the copies that save decodes are those of the stage that is running. Raise the cap when the
+broadcasts that one stage reads together decode to more than it, if the executor's memory overhead has room for them.
+Set the cap to `0` to free the copy as soon as no task holds it. Set
+`spark.comet.exec.broadcastExchange.shareDecoded.enabled=false` to have every task decode the whole broadcast for
 itself.
 
 #### Broadcast compression
