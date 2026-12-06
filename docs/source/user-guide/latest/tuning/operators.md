@@ -195,19 +195,19 @@ FROM sales
 GROUP BY GROUPING SETS ((region, category), (region), (category));
 ```
 
-Comet can share a deterministic calculation that uses numeric or Boolean expressions
-when every grouping set passes through the same input columns. The partial aggregate
-must use unfiltered `COUNT`, `SUM`, `MIN`, `MAX` or `AVG`. If any calculation depends
-on a key that one set replaces with null, Comet keeps the original plan.
+Comet can share deterministic arguments of unfiltered partial aggregates when
+the result is numeric or Boolean and every grouping set uses the same input columns.
+For example, `SUM(CASE WHEN status = 'A' THEN amount END)` can share a numeric result
+even when `status` is a string. If a calculation depends on a key that one set replaces
+with null, Comet keeps the original plan.
 
 Direct column references and literals need no extra projection. A SQL column can still
 require a calculation. For example, Comet can share the cast to `DOUBLE` that it inserts
-for `AVG` of an integer column. The computed arrays stay live until the last grouping
-set uses them.
+for `AVG` of an integer column.
 
-Each grouping set still produces its own batch. The partial aggregate checks memory
-between sets, preserving when it can emit partial sums under pressure.
-Set `spark.comet.exec.aggregate.groupingSets.enabled=false` to disable sharing.
+Comet keeps each computed array in memory until the last grouping set uses it. If this
+increases memory pressure, set `spark.comet.exec.aggregate.groupingSets.shareInputs.enabled=false`
+to evaluate the arguments separately for each set. Grouping sets still run in Comet.
 
 ## Adaptive Partial Aggregation
 

@@ -4588,9 +4588,20 @@ mod tests {
 
         // Expand (key, value) into (value, key) and (value, NULL). Only the value
         // can be evaluated once for both sets, and its input ordinal changes.
+        let string = spark_expression::DataType {
+            type_id: spark_expression::data_type::DataTypeId::String as i32,
+            type_info: None,
+        };
+        let text = |index| Expr {
+            expr_struct: Some(Bound(spark_expression::BoundReference {
+                index,
+                datatype: Some(string.clone()),
+            })),
+            ..Default::default()
+        };
         let scan = Operator {
             op_struct: Some(OpStruct::Scan(spark_operator::Scan {
-                fields: vec![create_proto_datatype(); 2],
+                fields: vec![create_proto_datatype(), string.clone()],
                 ..Default::default()
             })),
             ..Default::default()
@@ -4603,7 +4614,7 @@ mod tests {
             })),
             ..Default::default()
         };
-        let value = create_bound_reference(1);
+        let value = text(1);
         let key = create_bound_reference(0);
         let expand = Operator {
             children: vec![scan],
@@ -4613,23 +4624,39 @@ mod tests {
             })),
             ..Default::default()
         };
-        let count_negated = |index| {
-            create_count_agg(&Expr {
-                expr_struct: Some(UnaryMinus(Box::new(spark_expression::UnaryMinus {
-                    child: Some(Box::new(create_bound_reference(index))),
-                    fail_on_error: false,
-                }))),
+        // BIT_OR(CAST(value AS INT)) shares the integer result across both sets,
+        // even though the input to the cast is a string.
+        let cast = Expr {
+            expr_struct: Some(Cast(Box::new(spark_expression::Cast {
+                child: Some(Box::new(text(0))),
+                datatype: Some(create_proto_datatype()),
+                timezone: "UTC".to_string(),
                 ..Default::default()
-            })
+            }))),
+            ..Default::default()
         };
-
-        let invariant = count_negated(0);
-        let masked = count_negated(1);
-        // MAX adds an identity cast to the integer column. There is no work to share.
+        let invariant = spark_expression::AggExpr {
+            expr_struct: Some(spark_expression::agg_expr::ExprStruct::BitOrAgg(
+                spark_expression::BitOrAgg {
+                    child: Some(cast),
+                    datatype: Some(create_proto_datatype()),
+                },
+            )),
+            ..Default::default()
+        };
+        let masked = create_count_agg(&Expr {
+            expr_struct: Some(UnaryMinus(Box::new(spark_expression::UnaryMinus {
+                child: Some(Box::new(create_bound_reference(1))),
+                fail_on_error: false,
+            }))),
+            ..Default::default()
+        });
+        // MAX adds an identity cast to the masked key. Leave it on the aggregate
+        // so it neither triggers sharing by itself nor prevents sharing the cast above.
         let max = spark_expression::AggExpr {
             expr_struct: Some(spark_expression::agg_expr::ExprStruct::Max(
                 spark_expression::Max {
-                    child: Some(create_bound_reference(0)),
+                    child: Some(create_bound_reference(1)),
                     datatype: Some(create_proto_datatype()),
                 },
             )),
@@ -4638,8 +4665,8 @@ mod tests {
         for (enabled, agg_exprs, shared) in [
             (false, vec![invariant.clone()], false),
             (true, vec![invariant.clone(), masked], false),
-            (true, vec![max], false),
-            (true, vec![invariant], true),
+            (true, vec![max.clone()], false),
+            (true, vec![invariant, max], true),
         ] {
             let op = Operator {
                 children: vec![expand.clone()],
@@ -4647,7 +4674,7 @@ mod tests {
                     grouping_exprs: vec![create_bound_reference(1)],
                     agg_exprs,
                     mode: spark_operator::AggregateMode::Partial as i32,
-                    grouping_sets_enabled: enabled,
+                    grouping_sets_share_inputs_enabled: enabled,
                     ..Default::default()
                 })),
                 ..Default::default()
@@ -4667,7 +4694,7 @@ mod tests {
             assert_eq!(arg.downcast_ref::<Column>().unwrap().index(), 2);
             let columns = vec![
                 Arc::new(Int32Array::from(vec![4])) as ArrayRef,
-                Arc::new(Int32Array::from(vec![7])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["-7"])) as ArrayRef,
             ];
             let mut inputs = [vec![InputBatch::Batch(columns, 1), InputBatch::EOF].into_iter()];
             let stream = expand.execute(0, SessionContext::new().task_ctx()).unwrap();
@@ -4699,7 +4726,7 @@ mod tests {
                 initial_input_buffer_offset: 0,
                 ordered_by_grouping_keys: false,
                 dynamic_filter_enabled: false,
-                grouping_sets_enabled: false,
+                grouping_sets_share_inputs_enabled: false,
             })),
         };
         let projection = Operator {

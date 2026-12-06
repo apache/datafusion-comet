@@ -16,9 +16,8 @@
 // under the License.
 
 //! Evaluate invariant aggregate arguments before Expand. Keep one batch per
-//! projection so the partial aggregate checks its reservation at the same
-//! points. Moving the masks into the aggregate can split a checked sum at a
-//! different row and overflow a partial that used to fit.
+//! grouping set so the partial aggregate can still emit between sets under
+//! memory pressure. Changing those boundaries can overflow a checked sum.
 
 use std::sync::Arc;
 
@@ -32,8 +31,6 @@ use datafusion::{
     physical_plan::{projection::ProjectionExec, ExecutionPlan},
 };
 use datafusion_comet_operators::ExpandExec;
-use datafusion_comet_proto::spark_expression::{agg_expr::ExprStruct, AggExpr};
-use datafusion_comet_spark_expr::{jvm_udf::JvmScalarUdfExpr, ShuffleExpr};
 
 use crate::execution::spark_plan::SparkPlan;
 
@@ -46,16 +43,12 @@ fn column(schema: &SchemaRef, i: usize) -> Expr {
 /// Rebind an argument to the input of Expand. A masked key, grouping ID,
 /// or other expression that differs across projections cannot move.
 fn before_expand(arg: &Expr, expand: &ExpandExec, input: &SchemaRef) -> Option<Expr> {
-    let data_type = arg.data_type(&expand.schema()).ok()?;
-    if !data_type.is_numeric() && data_type != DataType::Boolean {
-        return None;
-    }
     if let Some(c) = arg.downcast_ref::<Column>() {
         let i = c.index();
         let branches = expand.projections();
         let first = &branches[0][i];
         let source = first.downcast_ref::<Column>()?;
-        if input.field(source.index()).data_type() != &data_type
+        if input.field(source.index()).data_type() != expand.schema().field(i).data_type()
             || !branches.iter().all(|p| p[i].eq(first))
         {
             return None;
@@ -65,17 +58,13 @@ fn before_expand(arg: &Expr, expand: &ExpandExec, input: &SchemaRef) -> Option<E
     if arg.is::<Literal>() {
         return Some(Arc::clone(arg));
     }
-    // Some Comet expressions have state even when DataFusion reports them as immutable.
-    if arg.is_volatile_node()
-        || arg.snapshot_generation() != 0
-        || arg.is::<JvmScalarUdfExpr>()
-        || arg.is::<ShuffleExpr>()
-        || arg.children().is_empty()
-    {
+    // Spark checks determinism before serialization. Also reject volatile functions
+    // introduced by the physical planner and leaves we cannot bind to the input.
+    let children = arg.children();
+    if arg.is_volatile_node() || children.is_empty() {
         return None;
     }
-    let children = arg
-        .children()
+    let children = children
         .into_iter()
         .map(|e| before_expand(e, expand, input))
         .collect::<Option<Vec<_>>>()?;
@@ -84,24 +73,8 @@ fn before_expand(arg: &Expr, expand: &ExpandExec, input: &SchemaRef) -> Option<E
 
 pub(super) fn share_arguments(
     child: &mut Arc<SparkPlan>,
-    proto: &[AggExpr],
     aggregates: &mut Vec<Arc<AggregateFunctionExpr>>,
 ) -> Option<Arc<dyn ExecutionPlan>> {
-    if !proto.iter().all(|a| {
-        a.filter.is_none()
-            && matches!(
-                a.expr_struct.as_ref(),
-                Some(
-                    ExprStruct::Count(_)
-                        | ExprStruct::Sum(_)
-                        | ExprStruct::Avg(_)
-                        | ExprStruct::Min(_)
-                        | ExprStruct::Max(_)
-                )
-            )
-    }) {
-        return None;
-    }
     let expand = child.native_plan.downcast_ref::<ExpandExec>()?;
     let rewritten = project_arguments(expand, aggregates)?;
     // Attribute the argument evaluation time to the aggregate as before.
@@ -144,6 +117,12 @@ fn project_arguments(
                 {
                     continue;
                 }
+            }
+            // Only the result array stays live across grouping sets. Its inputs can
+            // be variable-width, for example a string comparison in a numeric CASE.
+            let data_type = arg.data_type(&expand.schema()).ok()?;
+            if !data_type.is_numeric() && data_type != DataType::Boolean {
+                return None;
             }
             let expr = before_expand(arg, expand, &schema)?;
             let slot = branches[0].len() + computed.len();

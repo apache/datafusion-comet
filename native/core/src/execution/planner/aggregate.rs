@@ -283,12 +283,13 @@ impl OperatorBuilder for HashAggBuilder {
         };
 
         let mut additional_native_plans = vec![];
-        if agg.grouping_sets_enabled && mode == DFAggregateMode::Partial && !has_partial_merge {
-            additional_native_plans.extend(grouping_sets::share_arguments(
-                &mut child,
-                &agg.agg_exprs,
-                &mut aggr_expr,
-            ));
+        if agg.grouping_sets_share_inputs_enabled
+            && mode == DFAggregateMode::Partial
+            && !has_partial_merge
+            && agg.agg_exprs.iter().all(|a| a.filter.is_none())
+        {
+            additional_native_plans
+                .extend(grouping_sets::share_arguments(&mut child, &mut aggr_expr));
         }
         let aggregate = datafusion::physical_plan::aggregates::AggregateExec::try_new(
             mode,
