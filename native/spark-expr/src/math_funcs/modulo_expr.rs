@@ -15,8 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::{create_comet_physical_fun, spark_comparison, FloatOperands, IfExpr};
-use crate::{remainder_by_zero_error, Cast, EvalMode, SparkCastOptions};
+use super::create_null_if_zero_expr;
+use crate::{create_comet_physical_fun, remainder_by_zero_error, Cast, EvalMode, SparkCastOptions};
 use arrow::array::{ArrayRef, ArrowNativeTypeOp, AsArray, PrimitiveArray};
 use arrow::compute::kernels::arity::try_binary;
 use arrow::compute::kernels::numeric::rem;
@@ -27,7 +27,6 @@ use datafusion::common::{
 };
 use datafusion::config::ConfigOptions;
 use datafusion::execution::FunctionRegistry;
-use datafusion::physical_expr::expressions::lit;
 use datafusion::physical_expr::ScalarFunctionExpr;
 use datafusion::physical_expr_common::datum::{apply, apply_cmp_for_nested};
 use datafusion::{
@@ -66,7 +65,7 @@ pub fn spark_modulo(args: &[ColumnarValue], fail_on_error: bool) -> Result<Colum
         && left_data_type == right_data_type
         && matches!(right_data_type, DataType::Float32 | DataType::Float64)
     {
-        return checked_float_modulo(lhs, rhs, &right_data_type);
+        return checked_float_modulo(args, &right_data_type);
     }
 
     match apply(lhs, rhs, rem) {
@@ -83,30 +82,18 @@ pub fn spark_modulo(args: &[ColumnarValue], fail_on_error: bool) -> Result<Colum
 /// `DivideByZero` when the divisor is zero. `-0.0` triggers the error too, since
 /// `mod_checked` compares the divisor against zero with IEEE 754 equality — matching
 /// Spark, which also treats `-0.0` as a zero divisor.
-fn checked_float_modulo(
-    lhs: &ColumnarValue,
-    rhs: &ColumnarValue,
-    data_type: &DataType,
-) -> Result<ColumnarValue> {
-    let (left, right): (ArrayRef, ArrayRef) = match (lhs, rhs) {
-        (ColumnarValue::Array(l), ColumnarValue::Array(r)) => (Arc::clone(l), Arc::clone(r)),
-        (ColumnarValue::Scalar(l), ColumnarValue::Array(r)) => {
-            (l.to_array_of_size(r.len())?, Arc::clone(r))
-        }
-        (ColumnarValue::Array(l), ColumnarValue::Scalar(r)) => {
-            (Arc::clone(l), r.to_array_of_size(l.len())?)
-        }
-        (ColumnarValue::Scalar(l), ColumnarValue::Scalar(r)) => (l.to_array()?, r.to_array()?),
-    };
+fn checked_float_modulo(args: &[ColumnarValue], data_type: &DataType) -> Result<ColumnarValue> {
+    let arrays = ColumnarValue::values_to_arrays(args)?;
+    let (left, right) = (&arrays[0], &arrays[1]);
 
     let result: ArrayRef = match data_type {
-        DataType::Float32 => Arc::new(checked_modulo_kernel::<Float32Type>(&left, &right)?),
-        DataType::Float64 => Arc::new(checked_modulo_kernel::<Float64Type>(&left, &right)?),
+        DataType::Float32 => Arc::new(checked_modulo_kernel::<Float32Type>(left, right)?),
+        DataType::Float64 => Arc::new(checked_modulo_kernel::<Float64Type>(left, right)?),
         _ => return not_impl_err!("checked_float_modulo doesn't support {data_type}"),
     };
 
     if matches!(
-        (lhs, rhs),
+        (&args[0], &args[1]),
         (ColumnarValue::Scalar(_), ColumnarValue::Scalar(_))
     ) {
         // Preserve `apply`'s behavior of returning a scalar when both operands are scalars.
@@ -159,7 +146,7 @@ pub fn create_modulo_expr(
     // For non-ANSI mode, wrap the right expression such that any zero value is replaced with `NULL`
     // to prevent divide by zero error.
     let right_non_ansi_safe = if !fail_on_error {
-        null_if_zero_primitive(right, &input_schema)?
+        create_null_if_zero_expr(right, &input_schema)?
     } else {
         right
     };
@@ -221,66 +208,6 @@ pub fn create_modulo_expr(
     }
 }
 
-fn null_if_zero_primitive(
-    expression: Arc<dyn PhysicalExpr>,
-    input_schema: &Schema,
-) -> Result<Arc<dyn PhysicalExpr>, DataFusionError> {
-    let expr_data_type = expression.data_type(input_schema)?;
-
-    if is_primitive_datatype(&expr_data_type) {
-        let zero = match expr_data_type {
-            DataType::Int8 => ScalarValue::Int8(Some(0)),
-            DataType::Int16 => ScalarValue::Int16(Some(0)),
-            DataType::Int32 => ScalarValue::Int32(Some(0)),
-            DataType::Int64 => ScalarValue::Int64(Some(0)),
-            DataType::UInt8 => ScalarValue::UInt8(Some(0)),
-            DataType::UInt16 => ScalarValue::UInt16(Some(0)),
-            DataType::UInt32 => ScalarValue::UInt32(Some(0)),
-            DataType::UInt64 => ScalarValue::UInt64(Some(0)),
-            DataType::Float32 => ScalarValue::Float32(Some(0.0)),
-            DataType::Float64 => ScalarValue::Float64(Some(0.0)),
-            DataType::Decimal128(s, p) => ScalarValue::Decimal128(Some(0), s, p),
-            DataType::Decimal256(s, p) => ScalarValue::Decimal256(Some(i256::from(0)), s, p),
-            _ => return Ok(expression),
-        };
-
-        // Create an expression like - `if (eval(expr) == Literal(0)) then NULL else eval(expr)`.
-        // This expression evaluates to null for rows with zero values to prevent divide by zero
-        // error. A float divisor is compared in Spark's ordering, where `-0.0` equals `0.0` as it
-        // does in Spark's own check, while Arrow's `eq` tells the two zeros apart.
-        let eq_expr = spark_comparison(
-            Arc::<dyn PhysicalExpr>::clone(&expression),
-            Operator::Eq,
-            lit(zero),
-            input_schema,
-            FloatOperands::Normalize,
-        )?;
-        let null_literal = lit(ScalarValue::try_new_null(&expr_data_type)?);
-        let if_expr = Arc::new(IfExpr::new(eq_expr, null_literal, expression));
-        Ok(if_expr)
-    } else {
-        Ok(expression)
-    }
-}
-
-fn is_primitive_datatype(dt: &DataType) -> bool {
-    matches!(
-        dt,
-        DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Float32
-            | DataType::Float64
-            | DataType::Decimal128(_, _)
-            | DataType::Decimal256(_, _)
-    )
-}
-
 fn create_modulo_scalar_function(
     left: Arc<dyn PhysicalExpr>,
     right: Arc<dyn PhysicalExpr>,
@@ -303,7 +230,6 @@ fn create_modulo_scalar_function(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SparkComparison;
     use arrow::array::{
         Array, ArrayRef, Decimal128Array, Decimal128Builder, Float32Array, Float64Array,
         Int32Array, PrimitiveArray, RecordBatch,
@@ -696,19 +622,6 @@ mod tests {
         .unwrap();
         let expected = Arc::new(Float32Array::from(vec![None]));
         verify_result(modulo_expr, batch, false, Some(expected));
-    }
-
-    #[test]
-    fn test_non_ansi_float_divisor_guard_compares_in_spark_ordering() {
-        // DataFusion 55 folds `-0.0` into `0.0` before Arrow's `eq`, so the test above would pass
-        // with a plain `BinaryExpr` guard too. The guard must not depend on that.
-        let schema = Schema::new(vec![Field::new("b", DataType::Float64, true)]);
-        let guard = null_if_zero_primitive(Arc::new(Column::new("b", 0)), &schema).unwrap();
-        let condition = guard.children()[0];
-        assert!(
-            condition.downcast_ref::<SparkComparison>().is_some(),
-            "unexpected guard condition: {condition}"
-        );
     }
 
     #[test]

@@ -31,7 +31,7 @@ import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeSeq, AttributeSet, CodegenObjectFactoryMode, Expression, ExpressionSet, Generator, LeafExpression, Literal, NamedExpression, SortOrder, XXH64}
+import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeSeq, AttributeSet, Coalesce, CodegenObjectFactoryMode, Expression, ExpressionSet, Generator, LeafExpression, Literal, NamedExpression, SortOrder, XXH64}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateMode, Average, CollectList, CollectSet, Final, ImperativeAggregate, Mode, Partial, PartialMerge, Percentile, Sum}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
@@ -2404,6 +2404,9 @@ trait CometBaseAggregate[T <: BaseAggregateExec] extends CometOperatorSerde[T] {
       if (childOp.nonEmpty && groupingExprs.forall(_.isDefined) &&
         aggExprs.forall(_.isDefined)) {
         val hashAggBuilder = OperatorOuterClass.HashAggregate.newBuilder()
+        hashAggBuilder.setDynamicFilterEnabled(
+          groupingExpressions.isEmpty && modeSet == Set(Partial) &&
+            CometConf.COMET_EXEC_AGGREGATE_DYNAMIC_FILTER_ENABLED.get(aggregate.conf))
         hashAggBuilder.addAllGroupingExprs(groupingExprs.map(_.get).asJava)
         hashAggBuilder.addAllAggExprs(aggExprs.map(_.get).asJava)
         hashAggBuilder.setModeValue(mode.getNumber)
@@ -2742,6 +2745,8 @@ abstract class CometBaseAggregateExec
   def resultExpressions: Seq[NamedExpression]
   def input: Seq[Attribute]
 
+  def dynamicFilterEnabled: Boolean = nativeOp.getHashAgg.getDynamicFilterEnabled
+
   // The aggExprs could be empty. For example, if the aggregate functions only have
   // distinct aggregate functions or only have group by, the aggExprs is empty and
   // modes is empty too.
@@ -2781,6 +2786,7 @@ abstract class CometBaseAggregateExec
         this.resultExpressions == other.resultExpressions &&
         this.input == other.input &&
         this.modes == other.modes &&
+        this.dynamicFilterEnabled == other.dynamicFilterEnabled &&
         this.child == other.child &&
         this.serializedPlanOpt == other.serializedPlanOpt
       case _ =>
@@ -2797,14 +2803,24 @@ abstract class CometBaseAggregateExec
       resultExpressions,
       input,
       modes,
+      Boolean.box(dynamicFilterEnabled),
       child)
 
   override lazy val metrics: Map[String, SQLMetric] = {
     val baseline = CometMetricNode.baselineMetrics(sparkContext)
-    if (groupingExpressions.nonEmpty) {
+    val aggregateMetrics = if (groupingExpressions.nonEmpty) {
       baseline ++ CometMetricNode.aggregateMetrics(sparkContext)
     } else {
       baseline
+    }
+    if (dynamicFilterEnabled) {
+      aggregateMetrics ++ Map(
+        "dynamic_filter_minmax_filters_attached" ->
+          SQLMetrics.createMetric(sparkContext, "MIN/MAX reader filters attached"),
+        "dynamic_filter_minmax_filters_skipped" ->
+          SQLMetrics.createMetric(sparkContext, "MIN/MAX reader filters skipped"))
+    } else {
+      aggregateMetrics
     }
   }
 
@@ -3676,9 +3692,18 @@ object CometSortMergeJoinExec extends CometOperatorSerde[SortMergeJoinExec] {
   // A sort on one integer column uses DataFusion's primitive merge cursor.
   private def canReduceRightKey(join: SortMergeJoinExec): Boolean =
     (join.right, join.rightKeys) match {
-      case (sort: CometSortExec, Seq(key: Attribute)) =>
-        key.dataType.isInstanceOf[IntegralType] && sort.output.size == 1 &&
-        key.semanticEquals(sort.output.head) && readsCometShuffle(sort.child)
+      case (sort: CometSortExec, Seq(key))
+          if key.dataType.isInstanceOf[IntegralType] && readsCometShuffle(sort.child) =>
+        key match {
+          case a: Attribute => sort.output.size == 1 && a.semanticEquals(sort.output.head)
+          // These operands have the key's type and are safe to evaluate before reduction.
+          case Coalesce(values) =>
+            values.forall {
+              case _: Attribute | _: Literal => true
+              case _ => false
+            }
+          case _ => false
+        }
       case _ => false
     }
 
