@@ -820,17 +820,19 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
       case other => other
     }
 
+    // A join, another generator or an expand in the same stage gives several rows for one
+    // input row, and Spark finishes all of them, not only the current array. Those keep the
+    // cap. Anything else hands the generator one row at a time, as a scan does.
     @tailrec
-    def singleInputRow(p: SparkPlan): Boolean = p match {
-      case c: CometExec => singleInputRow(c.originalPlan)
-      case f: FilterExec => singleInputRow(f.child)
-      case p: ProjectExec => singleInputRow(p.child)
-      case _: RangeExec | _: FileSourceScanExec | _: CometScanExec => true
-      case _ => false
+    def oneRowPerInput(p: SparkPlan): Boolean = original(p) match {
+      case f: FilterExec => oneRowPerInput(f.child)
+      case p: ProjectExec => oneRowPerInput(p.child)
+      case _: BaseJoinExec | _: GenerateExec | _: ExpandExec => false
+      case _ => true
     }
 
-    // A chunk whose projection raises is projected again to find the first row that raises,
-    // so the projection must give the same answer twice.
+    // Rows kept from an array that spans batches are projected once while checking the array
+    // and again when emitted, so the projection must give the same answer twice.
     def replayable(exprs: Seq[Expression]): Boolean =
       exprs.forall(_.deterministic) && !exprs.exists(_.exists {
         case _: UserDefinedExpression | _: NativeUdfCall | _: InvokeLike => true
@@ -839,8 +841,8 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
 
     // A projection that cannot raise needs only the rows the limit returns.
     def canRaise(exprs: Seq[NamedExpression]): Boolean = exprs.exists {
-      case a: Alias => !QueryPlanSerde.cannotFail(a.child)
-      case e => !QueryPlanSerde.cannotFail(e)
+      case a: Alias => QueryPlanSerde.canFail(a.child)
+      case e => QueryPlanSerde.canFail(e)
     }
 
     def canFuse(p: CodegenSupport): Boolean =
@@ -854,7 +856,7 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
 
     original(child) match {
       case p: ProjectExec
-          if conf.ansiEnabled && conf.wholeStageEnabled &&
+          if conf.wholeStageEnabled &&
             !conf
               .getConfString(SQLConf.CODEGEN_FACTORY_MODE.key)
               .equalsIgnoreCase("NO_CODEGEN") &&
@@ -865,7 +867,7 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
         original(p.child) match {
           case g: GenerateExec =>
             g.generator match {
-              case _: Explode | _: PosExplode => canFuse(g) && singleInputRow(g.child)
+              case _: Explode | _: PosExplode => canFuse(g) && oneRowPerInput(g.child)
               case _ => false
             }
           case _ => false
@@ -950,11 +952,25 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
               .getOrElse(op)
           }
         case (limit: CollectLimitExec, Seq(project: ProjectExec)) =>
-          // The date guard stays in place until both the cap and projection convert. This
-          // candidate excludes other lazy consumers and guarded producers below the projection.
+          // The date guard stays in place until the projection converts, with its cap or, over
+          // a fused explode, with the explode's fetch. This candidate excludes other lazy
+          // consumers and guarded producers below the projection.
           MakeDateEvaluation
             .collectLimitProjection(project, rows)
-            .flatMap(candidate => capProjection(candidate, candidate))
+            .flatMap { candidate =>
+              if (finishExplode && candidate.child.isInstanceOf[CometExplodeExec]) {
+                val bounded = candidate.child
+                  .asInstanceOf[CometExplodeExec]
+                  .withSourceRowFetch(Some(rows))
+                convertToComet(candidate.withNewChildren(Seq(bounded)), CometProjectExec).map {
+                  rebuilt =>
+                    copyLogicalLinks(project, rebuilt, clearMissing = false)
+                    rebuilt
+                }
+              } else {
+                capProjection(candidate, candidate)
+              }
+            }
             .map(rebuilt => MakeDateEvaluation.withCappedProjection(limit, rebuilt))
             .getOrElse(op)
         case _ => op

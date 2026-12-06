@@ -1505,20 +1505,23 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
     }
 
   /**
+   * Whether `expr` can raise an error under the session's ANSI setting. Under ANSI that is
+   * anything `cannotFail` does not accept. Otherwise it is an expression that `raisesInAnyMode`
+   * flags, or one that holds a node still in ANSI mode that `cannotFail` does not accept, such as
+   * `b + 1` from a view created with ANSI on.
+   */
+  def canFail(expr: Expression): Boolean =
+    if (SQLConf.get.ansiEnabled) !cannotFail(expr)
+    else raisesInAnyMode(expr) || expr.exists(n => hasAnsiEvalMode(n) && !cannotFail(n))
+
+  /**
    * The first sort key after the first that can fail. Spark's ordering evaluates a sort key only
    * for the rows whose earlier keys tie, but Comet evaluates every key over the whole batch, so
    * such a key may raise on a row that Spark skips
-   * (https://github.com/apache/datafusion-comet/issues/7246). Under ANSI any key that
-   * `cannotFail` does not accept counts. Otherwise a key counts when `raisesInAnyMode` flags it,
-   * or when it holds a node still in ANSI mode that `cannotFail` does not accept, such as `b + 1`
-   * in the ordering of a view created with ANSI on.
+   * (https://github.com/apache/datafusion-comet/issues/7246).
    */
-  def laterSortKeyThatCanFail(sortOrder: Seq[SortOrder]): Option[SortOrder] = {
-    val canFail: Expression => Boolean =
-      if (SQLConf.get.ansiEnabled) e => !cannotFail(e)
-      else e => raisesInAnyMode(e) || e.exists(n => hasAnsiEvalMode(n) && !cannotFail(n))
+  def laterSortKeyThatCanFail(sortOrder: Seq[SortOrder]): Option[SortOrder] =
     sortOrder.drop(1).find(s => canFail(s.child))
-  }
 
   /**
    * Whether `expr` was resolved in ANSI mode, whatever the session's setting is now. A view keeps

@@ -170,13 +170,24 @@ the first remain affected. These limitations and the investigation of already-or
 [#7147](https://github.com/apache/datafusion-comet/issues/7147).
 
 Spark can also evaluate rows that a `LIMIT` doesn't return. Under a root `LIMIT`, when Spark runs
-`explode` or `posexplode` and the projection above it in one codegen stage, it finishes the current
-array, so a later element of that array can raise an error even after the array supplied enough
-rows. Comet does the same for a deterministic projection without user-defined functions directly
-over `explode` or `posexplode`. Other plans can still return a result where Spark raises, such as a
-filter over a generator, a join with several matches for one input row, and a `LIMIT` below an
-aggregate or sort in the same codegen stage. These are tracked in
-[#7818](https://github.com/apache/datafusion-comet/issues/7818).
+`explode` or `posexplode` and the projection directly above it in one codegen stage, it finishes
+the current array or map, so a later element can raise an error even after the array supplied
+enough rows. Comet finishes the array too when all of these hold:
+
+- Whole-stage codegen is on: `spark.sql.codegen.wholeStage` is `true`,
+  `spark.sql.codegen.factoryMode` is not `NO_CODEGEN`, and `spark.sql.codegen.hugeMethodLimit` is
+  at least its default.
+- Spark runs both operators in generated code. It doesn't when the input or output of either has
+  more than `spark.sql.codegen.maxFields` fields, or when either uses an expression without
+  generated code, such as a higher-order function.
+- The projection can raise an error, is deterministic, and has no user-defined or stateful
+  expressions.
+
+ANSI mode is not required. With it off, a projection still qualifies when it holds an expression
+that raises in every mode, such as `element_at` with an index of zero. Other plans can still
+return a result where Spark raises, such as a filter over a generator, a join with several matches
+for one input row, and a `LIMIT` below an aggregate or sort in the same codegen stage. These are
+tracked in [#7818](https://github.com/apache/datafusion-comet/issues/7818).
 
 An error on a row absent from the final result is not always a mismatch: Spark can also need to
 evaluate that row, for example to sort the input or process an `OFFSET` prefix. The projection

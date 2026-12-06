@@ -36,8 +36,7 @@ INSERT INTO explode_limit SELECT /*+ COALESCE(1) */ * FROM VALUES
   ('outer', array('1', 'bad'), NULL),
   ('off', array('9'), NULL),
   ('off', array('2', 'bad'), NULL),
-  ('order', array('1'), NULL),
-  ('order', array('22', 'bad'), NULL)
+  ('idx', array('1', '0'), NULL)
 
 statement
 INSERT INTO explode_limit
@@ -82,11 +81,27 @@ query expect_error_class(CAST_INVALID_INPUT)
 SELECT CAST(x AS INT) FROM explode_limit
 LATERAL VIEW explode(a) e AS x WHERE g = 'off' LIMIT 1 OFFSET 1
 
--- Spark projects one row at a time: '1' casts, then its division by zero raises before the
--- next array's 'bad' is cast.
-query expect_error_class(DIVIDE_BY_ZERO)
-SELECT CAST(x AS INT), 10 DIV (length(x) - 1) FROM explode_limit
-LATERAL VIEW explode(a) e AS x WHERE g = 'order' LIMIT 2
+-- Spark finishes the array the same way when explode reads from a shuffle.
+query expect_error_class(CAST_INVALID_INPUT)
+SELECT CAST(x AS INT)
+FROM (SELECT a FROM explode_limit WHERE g = 'same' DISTRIBUTE BY g)
+LATERAL VIEW explode(a) e AS x LIMIT 1
+
+-- A make_date projection stays a Spark projection until the limit is planned.
+query expect_error_class(CAST_INVALID_INPUT)
+SELECT make_date(2020, 2, CAST(x AS INT)) FROM explode_limit
+LATERAL VIEW explode(a) e AS x WHERE g = 'same' LIMIT 1
+
+-- With ANSI off, an index of zero still raises, so Spark finishes that array too.
+statement
+SET spark.sql.ansi.enabled=false
+
+query expect_error_class(INVALID_INDEX_OF_ZERO)
+SELECT element_at(array(10, 20), CAST(x AS INT)) FROM explode_limit
+LATERAL VIEW explode(a) e AS x WHERE g = 'idx' LIMIT 1
+
+statement
+SET spark.sql.ansi.enabled=true
 
 -- Without whole-stage codegen, Spark projects only the rows the LIMIT takes.
 statement

@@ -1461,8 +1461,13 @@ class CometExecRuleSuite extends CometTestBase {
   test("collect limit completes a fused explode row below a computing projection") {
     val codegenOff = Seq(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false")
     val noCodegen = Seq(SQLConf.CODEGEN_FACTORY_MODE.key -> "NO_CODEGEN")
+    val ansiOff = Seq(SQLConf.ANSI_ENABLED.key -> "false")
     for ((confs, expr, fused) <- Seq(
         (Nil, "e + 1L", true),
+        // With ANSI off, an index of zero still raises. `~e` never does, though it is not on
+        // the list of expressions that cannot fail.
+        (ansiOff, "element_at(array(10, 20), CAST(e AS INT))", true),
+        (ansiOff, "~e", false),
         (codegenOff, "e + 1L", false),
         (noCodegen, "e + 1L", false),
         // Spark runs a stage without codegen when its method is over the limit.
@@ -1472,7 +1477,7 @@ class CometExecRuleSuite extends CometTestBase {
         // Spark doesn't fuse a CodegenFallback expression into the stage.
         (Nil, "exists(array(e), x -> x > 0L)", false),
         (Nil, "e + CAST(rand(1) * 10 AS BIGINT)", false),
-        // A projection that raises is evaluated again, which user code must not see.
+        // Kept rows from a split array are projected again, which user code must not see.
         (Nil, "limit_explode_udf(e)", false))) {
       spark.udf.register("limit_explode_udf", (x: Long) => x + 1)
       withSQLConf(
@@ -1498,6 +1503,19 @@ class CometExecRuleSuite extends CometTestBase {
           assert(!input.getChildren(0).getExplode.hasFetch)
         }
       }
+    }
+
+    // A join in the same stage gives several rows for one input row. Spark finishes all of
+    // them, which a fetch on the explode cannot do, so the cap stays.
+    withSQLConf(
+      SQLConf.ANSI_ENABLED.key -> "true",
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      CometConf.COMET_EXEC_RANGE_ENABLED.key -> "true") {
+      val sqlText = "SELECT e + 1L FROM (SELECT explode(array(a.id, b.id)) AS e " +
+        "FROM range(4) a JOIN range(4) b ON a.id = b.id) LIMIT 2"
+      val result = applyCometExecRule(spark.sql(sqlText).queryExecution.sparkPlan)
+      val explode = result.collectFirst { case e: CometExplodeExec => e }.get
+      assert(!explode.nativeOp.getExplode.hasFetch, result.treeString)
     }
   }
 
