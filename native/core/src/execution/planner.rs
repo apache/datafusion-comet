@@ -4585,6 +4585,7 @@ mod tests {
     #[tokio::test]
     async fn grouping_sets_share_only_invariant_arguments_when_enabled() {
         use datafusion::physical_plan::aggregates::AggregateExec;
+        use datafusion_comet_operators::ExpandExec;
 
         // Expand (key, value) into (value, key) and (value, NULL). Only the value
         // can be evaluated once for both sets, and its input ordinal changes.
@@ -4692,6 +4693,11 @@ mod tests {
                 continue;
             }
             assert_eq!(arg.downcast_ref::<Column>().unwrap().index(), 2);
+            let branches = expand.downcast_ref::<ExpandExec>().unwrap().projections();
+            assert_eq!(
+                expand.schema(),
+                ExpandExec::build_schema(branches, &expand.children()[0].schema()).unwrap()
+            );
             let columns = vec![
                 Arc::new(Int32Array::from(vec![4])) as ArrayRef,
                 Arc::new(StringArray::from(vec!["-7"])) as ArrayRef,

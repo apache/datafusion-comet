@@ -21,7 +21,7 @@
 
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, SchemaRef};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::{
     physical_expr::{
         aggregate::{AggregateExprBuilder, AggregateFunctionExpr},
@@ -104,6 +104,7 @@ fn project_arguments(
         if agg.is_distinct() || !agg.order_bys().is_empty() {
             return None;
         }
+        let start = computed.len();
         let mut args = agg.expressions();
         for arg in &mut args {
             if arg.is::<Column>() || arg.is::<Literal>() {
@@ -129,7 +130,7 @@ fn project_arguments(
             computed.push(expr);
             *arg = Arc::new(Column::new(&format!("col_{slot}"), slot));
         }
-        arguments.push(args);
+        arguments.push((computed.len() != start).then_some(args));
     }
     if computed.is_empty() {
         return None;
@@ -147,15 +148,31 @@ fn project_arguments(
         .map(|(i, e)| (e, format!("grouping_arg_{i}")));
     let projection = ProjectionExec::try_new(passthrough.chain(extra), input).ok()?;
     let projected = projection.schema();
-    let mut projections = branches.to_vec();
-    for branch in &mut projections {
-        branch.extend((width..projected.fields().len()).map(|i| column(&projected, i)));
+    // The original columns keep their types and positions. Every branch appends
+    // the same columns, so there are no new types to reconcile across branches.
+    let mut fields = expand.schema().fields().to_vec();
+    let mut extra = Vec::with_capacity(projected.fields().len() - width);
+    for i in width..projected.fields().len() {
+        let name = format!("col_{}", fields.len());
+        fields.push(Arc::new(Field::new(
+            name,
+            projected.field(i).data_type().clone(),
+            true,
+        )));
+        extra.push(column(&projected, i));
     }
-    let output = ExpandExec::build_schema(&projections, &projected).ok()?;
+    let output = Arc::new(Schema::new(fields));
+    let projections = branches
+        .iter()
+        .map(|branch| branch.iter().chain(&extra).cloned().collect())
+        .collect();
     let rewritten = aggregates
         .iter()
         .zip(arguments)
         .map(|(agg, args)| {
+            let Some(args) = args else {
+                return Ok(Arc::clone(agg));
+            };
             AggregateExprBuilder::new(Arc::new(agg.fun().clone()), args)
                 .schema(Arc::clone(&output))
                 .alias(agg.name())
