@@ -465,51 +465,11 @@ macro_rules! hash_list_with_primitive_elements {
             }
             DataType::Utf8 => {
                 let elem_array = $values.as_any().downcast_ref::<StringArray>().unwrap();
-                if $list_array.null_count() == 0 && elem_array.null_count() == 0 {
-                    for (row_idx, hash) in $hashes_buffer.iter_mut().enumerate() {
-                        let start = $offsets[row_idx] as usize;
-                        let end = $offsets[row_idx + 1] as usize;
-                        for elem_idx in start..end {
-                            *hash = $hash_method(elem_array.value(elem_idx), *hash);
-                        }
-                    }
-                } else {
-                    for (row_idx, hash) in $hashes_buffer.iter_mut().enumerate() {
-                        if !$list_array.is_null(row_idx) {
-                            let start = $offsets[row_idx] as usize;
-                            let end = $offsets[row_idx + 1] as usize;
-                            for elem_idx in start..end {
-                                if !elem_array.is_null(elem_idx) {
-                                    *hash = $hash_method(elem_array.value(elem_idx), *hash);
-                                }
-                            }
-                        }
-                    }
-                }
+                $crate::hash_list_primitive!(offsets: $offsets, $list_array, elem_array, $hashes_buffer, $hash_method, |v| v);
             }
             DataType::Binary => {
                 let elem_array = $values.as_any().downcast_ref::<BinaryArray>().unwrap();
-                if $list_array.null_count() == 0 && elem_array.null_count() == 0 {
-                    for (row_idx, hash) in $hashes_buffer.iter_mut().enumerate() {
-                        let start = $offsets[row_idx] as usize;
-                        let end = $offsets[row_idx + 1] as usize;
-                        for elem_idx in start..end {
-                            *hash = $hash_method(elem_array.value(elem_idx), *hash);
-                        }
-                    }
-                } else {
-                    for (row_idx, hash) in $hashes_buffer.iter_mut().enumerate() {
-                        if !$list_array.is_null(row_idx) {
-                            let start = $offsets[row_idx] as usize;
-                            let end = $offsets[row_idx + 1] as usize;
-                            for elem_idx in start..end {
-                                if !elem_array.is_null(elem_idx) {
-                                    *hash = $hash_method(elem_array.value(elem_idx), *hash);
-                                }
-                            }
-                        }
-                    }
-                }
+                $crate::hash_list_primitive!(offsets: $offsets, $list_array, elem_array, $hashes_buffer, $hash_method, |v| v);
             }
             DataType::Date32 => {
                 let elem_array = $values.as_any().downcast_ref::<Date32Array>().unwrap();
@@ -570,47 +530,11 @@ macro_rules! hash_list_with_primitive_elements {
             }
             DataType::Utf8 => {
                 let elem_array = $values.as_any().downcast_ref::<StringArray>().unwrap();
-                if $list_array.null_count() == 0 && elem_array.null_count() == 0 {
-                    for (row_idx, hash) in $hashes_buffer.iter_mut().enumerate() {
-                        let start = row_idx * $list_size;
-                        for elem_idx in 0..$list_size {
-                            *hash = $hash_method(elem_array.value(start + elem_idx), *hash);
-                        }
-                    }
-                } else {
-                    for (row_idx, hash) in $hashes_buffer.iter_mut().enumerate() {
-                        if !$list_array.is_null(row_idx) {
-                            let start = row_idx * $list_size;
-                            for elem_idx in 0..$list_size {
-                                if !elem_array.is_null(start + elem_idx) {
-                                    *hash = $hash_method(elem_array.value(start + elem_idx), *hash);
-                                }
-                            }
-                        }
-                    }
-                }
+                $crate::hash_list_primitive!(fixed_size: $list_size, $list_array, elem_array, $hashes_buffer, $hash_method, |v| v);
             }
             DataType::Binary => {
                 let elem_array = $values.as_any().downcast_ref::<BinaryArray>().unwrap();
-                if $list_array.null_count() == 0 && elem_array.null_count() == 0 {
-                    for (row_idx, hash) in $hashes_buffer.iter_mut().enumerate() {
-                        let start = row_idx * $list_size;
-                        for elem_idx in 0..$list_size {
-                            *hash = $hash_method(elem_array.value(start + elem_idx), *hash);
-                        }
-                    }
-                } else {
-                    for (row_idx, hash) in $hashes_buffer.iter_mut().enumerate() {
-                        if !$list_array.is_null(row_idx) {
-                            let start = row_idx * $list_size;
-                            for elem_idx in 0..$list_size {
-                                if !elem_array.is_null(start + elem_idx) {
-                                    *hash = $hash_method(elem_array.value(start + elem_idx), *hash);
-                                }
-                            }
-                        }
-                    }
-                }
+                $crate::hash_list_primitive!(fixed_size: $list_size, $list_array, elem_array, $hashes_buffer, $hash_method, |v| v);
             }
             DataType::Date32 => {
                 let elem_array = $values.as_any().downcast_ref::<Date32Array>().unwrap();
