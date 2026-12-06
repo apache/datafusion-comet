@@ -43,7 +43,7 @@ use futures::{stream::BoxStream, StreamExt, TryStreamExt};
 use object_store::ObjectStore;
 use std::{fmt, sync::Arc};
 
-/// The original URL-encoded Spark path, before object-store aliases and paths are normalized.
+/// The Spark file path to report in a timestamp overflow error.
 #[derive(Debug, Clone)]
 pub(crate) struct SparkFilePath(pub Arc<str>);
 
