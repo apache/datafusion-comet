@@ -1115,6 +1115,8 @@ struct SortedRowEncoder<'a> {
     buffer: Vec<u8>,
     /// Encode and compression time across all batches.
     ipc_time: Time,
+    /// Bytes of one encoded block past which a batch of several rows is encoded as two halves.
+    max_block_bytes: usize,
 }
 
 impl<'a> SortedRowEncoder<'a> {
@@ -1127,6 +1129,7 @@ impl<'a> SortedRowEncoder<'a> {
         codec: &'a CompressionCodec,
         offsets_as_lengths: bool,
         output_path: &str,
+        max_block_bytes: usize,
     ) -> Result<Self, CometError> {
         let data_builders = schema
             .iter()
@@ -1147,12 +1150,19 @@ impl<'a> SortedRowEncoder<'a> {
             output,
             buffer: Vec::new(),
             ipc_time: Time::default(),
+            max_block_bytes,
         })
     }
 
     /// Converts rows `row_start..row_end` of the rows at `row_addresses_ptr` and `row_sizes_ptr`
     /// to one batch and buffers its shuffle block, adding the block to `checksum`. Writes the
-    /// buffered blocks once they reach `OUTPUT_BUFFER_BYTES`. Returns the block's size.
+    /// buffered blocks once they reach `OUTPUT_BUFFER_BYTES`. Returns the bytes buffered.
+    ///
+    /// A batch's Arrow form can be far larger than its rows: Spark stores a null element of an
+    /// array of structs in one slot, while Arrow gives it a slot in every child array. When the
+    /// block of a batch of several rows passes `max_block_bytes`, which the block writer and the
+    /// JVM reader cannot take past `i32::MAX`, the block is dropped before it reaches `checksum`
+    /// or the file, and each half of the rows is encoded instead.
     ///
     /// # Safety
     ///
@@ -1164,7 +1174,53 @@ impl<'a> SortedRowEncoder<'a> {
         row_sizes_ptr: *mut jint,
         row_start: usize,
         row_end: usize,
-        checksum: Option<&mut Checksum>,
+        mut checksum: Option<&mut Checksum>,
+    ) -> Result<usize, CometError> {
+        let start = self.buffer.len();
+        let result = self.encode_block(row_addresses_ptr, row_sizes_ptr, row_start, row_end);
+        if self.buffer.len() - start > self.max_block_bytes && row_end - row_start > 1 {
+            self.buffer.truncate(start);
+            // The dropped block could be gigabytes; do not keep that capacity for the spill.
+            self.buffer.shrink_to(start.max(OUTPUT_BUFFER_BYTES));
+            let mid = row_start + (row_end - row_start) / 2;
+            let first = self.encode_batch(
+                row_addresses_ptr,
+                row_sizes_ptr,
+                row_start,
+                mid,
+                checksum.as_deref_mut(),
+            )?;
+            let second =
+                self.encode_batch(row_addresses_ptr, row_sizes_ptr, mid, row_end, checksum)?;
+            return Ok(first + second);
+        }
+        let written = match result {
+            Ok(written) => written,
+            Err(e) => {
+                self.buffer.truncate(start);
+                return Err(e);
+            }
+        };
+        if let Some(checksum) = checksum {
+            checksum.update(&self.buffer[start..]);
+        }
+        if self.buffer.len() >= OUTPUT_BUFFER_BYTES {
+            self.write_buffered()?;
+        }
+        Ok(written)
+    }
+
+    /// Converts rows `row_start..row_end` to one batch and appends its shuffle block to `buffer`.
+    ///
+    /// # Safety
+    ///
+    /// As for `encode_batch`.
+    fn encode_block(
+        &mut self,
+        row_addresses_ptr: *mut jlong,
+        row_sizes_ptr: *mut jint,
+        row_start: usize,
+        row_end: usize,
     ) -> Result<usize, CometError> {
         for (idx, builder) in self.data_builders.iter_mut().enumerate() {
             append_columns(
@@ -1220,15 +1276,7 @@ impl<'a> SortedRowEncoder<'a> {
         let start = self.buffer.len();
         let mut cursor = Cursor::new(&mut self.buffer);
         cursor.set_position(start as u64);
-        let written =
-            writer.write_batch(&batch, &mut cursor, &mut self.codec_context, &self.ipc_time)?;
-        if let Some(checksum) = checksum {
-            checksum.update(&self.buffer[start..]);
-        }
-        if self.buffer.len() >= OUTPUT_BUFFER_BYTES {
-            self.write_buffered()?;
-        }
-        Ok(written)
+        Ok(writer.write_batch(&batch, &mut cursor, &mut self.codec_context, &self.ipc_time)?)
     }
 
     /// Writes the blocks still buffered and returns the encode and compression time across all
@@ -1242,6 +1290,64 @@ impl<'a> SortedRowEncoder<'a> {
         self.output.write_all(&self.buffer)?;
         self.buffer.clear();
         Ok(())
+    }
+}
+
+/// The weighted bytes (see `row_weight`) one batch's rows may add up to. Arrow indexes the values
+/// of a string or binary column with `i32` offsets. A binary value is copied from its row, and a
+/// string value at most triples, as `get_string` replaces each invalid UTF-8 byte with the three
+/// bytes of `U+FFFD`, so a row's weighted size bounds what it adds to any one column, including
+/// values nested in arrays, maps and structs. The budget is half of `i32::MAX` so that the encoded
+/// block of most batches also fits, and `encode_batch` splits a block that does not.
+const MAX_BATCH_ROW_BYTES: usize = 1 << 30;
+
+/// The block writer and the JVM reader (`NativeBatchDecoderIterator`) take no block past
+/// `i32::MAX` bytes.
+const MAX_BLOCK_BYTES: usize = i32::MAX as usize;
+
+/// The factor a row's bytes can grow by in one Arrow column: 3 when the schema holds a string
+/// anywhere, for the `U+FFFD` replacement of invalid UTF-8, and 1 otherwise.
+fn row_weight(schema: &[DataType]) -> usize {
+    fn has_string(data_type: &DataType) -> bool {
+        match data_type {
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => true,
+            DataType::List(field) | DataType::LargeList(field) | DataType::Map(field, _) => {
+                has_string(field.data_type())
+            }
+            DataType::Struct(fields) => fields.iter().any(|field| has_string(field.data_type())),
+            DataType::Dictionary(_, value) => has_string(value),
+            _ => false,
+        }
+    }
+    if schema.iter().any(has_string) {
+        3
+    } else {
+        1
+    }
+}
+
+/// When a batch ends: at `rows` rows, before its weighted row bytes pass `row_bytes`, or, once
+/// encoded, when its block passes `block_bytes` (see `SortedRowEncoder::encode_batch`).
+#[derive(Clone, Copy, Debug)]
+struct BatchLimits {
+    rows: usize,
+    row_bytes: usize,
+    block_bytes: usize,
+}
+
+impl BatchLimits {
+    fn new(rows: usize) -> Self {
+        Self {
+            rows,
+            row_bytes: MAX_BATCH_ROW_BYTES,
+            block_bytes: MAX_BLOCK_BYTES,
+        }
+    }
+
+    /// Whether a batch of `rows` rows of `bytes` weighted bytes can take a row of `row_bytes`
+    /// weighted bytes. It always takes its first row.
+    fn has_room(&self, rows: usize, bytes: usize, row_bytes: usize) -> bool {
+        rows == 0 || (rows < self.rows && bytes + row_bytes <= self.row_bytes)
     }
 }
 
@@ -1265,6 +1371,38 @@ pub fn process_sorted_row_partition(
     codec: &CompressionCodec,
     offsets_as_lengths: bool,
 ) -> Result<(i64, Option<u32>, i64), CometError> {
+    process_sorted_row_partition_within(
+        row_num,
+        BatchLimits::new(batch_size),
+        row_addresses_ptr,
+        row_sizes_ptr,
+        schema,
+        output_path,
+        prefer_dictionary_ratio,
+        checksum_enabled,
+        checksum_algo,
+        initial_checksum,
+        codec,
+        offsets_as_lengths,
+    )
+}
+
+/// `process_sorted_row_partition`, ending each batch at `limits`.
+#[allow(clippy::too_many_arguments)]
+fn process_sorted_row_partition_within(
+    row_num: usize,
+    limits: BatchLimits,
+    row_addresses_ptr: *mut jlong,
+    row_sizes_ptr: *mut jint,
+    schema: &[DataType],
+    output_path: String,
+    prefer_dictionary_ratio: f64,
+    checksum_enabled: bool,
+    checksum_algo: i32,
+    initial_checksum: Option<u32>,
+    codec: &CompressionCodec,
+    offsets_as_lengths: bool,
+) -> Result<(i64, Option<u32>, i64), CometError> {
     // The current row number we are reading
     let mut current_row = 0;
     // Total number of bytes written
@@ -1278,23 +1416,35 @@ pub fn process_sorted_row_partition(
 
     let mut encoder = SortedRowEncoder::try_new(
         schema,
-        batch_size.min(row_num),
+        limits.rows.min(row_num),
         prefer_dictionary_ratio,
         codec,
         offsets_as_lengths,
         &output_path,
+        limits.block_bytes,
     )?;
+    let weight = row_weight(schema);
 
     while current_row < row_num {
-        let n = std::cmp::min(batch_size, row_num - current_row);
+        let mut end = current_row;
+        let mut bytes = 0;
+        while end < row_num {
+            // SAFETY: the caller passes `row_num` row sizes.
+            let row_bytes = (unsafe { *row_sizes_ptr.add(end) }.max(0) as usize) * weight;
+            if !limits.has_room(end - current_row, bytes, row_bytes) {
+                break;
+            }
+            bytes += row_bytes;
+            end += 1;
+        }
         written += encoder.encode_batch(
             row_addresses_ptr,
             row_sizes_ptr,
             current_row,
-            current_row + n,
+            end,
             current_checksum.as_mut(),
         )?;
-        current_row += n;
+        current_row = end;
     }
     let encode_nanos = encoder.finish()?;
 
@@ -1336,12 +1486,47 @@ pub unsafe fn process_sorted_partitions(
     codec: &CompressionCodec,
     offsets_as_lengths: bool,
 ) -> Result<i64, CometError> {
+    process_sorted_partitions_within(
+        record_pointers,
+        page_addresses,
+        uao_size,
+        schema,
+        output_path,
+        prefer_dictionary_ratio,
+        BatchLimits::new(batch_size),
+        checksum_algo,
+        partition_checksums,
+        partition_lengths,
+        codec,
+        offsets_as_lengths,
+    )
+}
+
+/// `process_sorted_partitions`, ending each batch at `limits`.
+///
+/// # Safety
+/// As for `process_sorted_partitions`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn process_sorted_partitions_within(
+    record_pointers: &[i64],
+    page_addresses: &[i64],
+    uao_size: usize,
+    schema: &[DataType],
+    output_path: &str,
+    prefer_dictionary_ratio: f64,
+    limits: BatchLimits,
+    checksum_algo: Option<i32>,
+    partition_checksums: &mut [i64],
+    partition_lengths: &mut [i64],
+    codec: &CompressionCodec,
+    offsets_as_lengths: bool,
+) -> Result<i64, CometError> {
     if uao_size != 4 && uao_size != 8 {
         return Err(CometError::Internal(format!(
             "Unsupported record length size {uao_size}"
         )));
     }
-    if batch_size == 0 {
+    if limits.rows == 0 {
         return Err(CometError::Internal(
             "Batch size must be positive".to_string(),
         ));
@@ -1355,7 +1540,7 @@ pub unsafe fn process_sorted_partitions(
     }
 
     // No batch holds more rows than this.
-    let capacity = batch_size.min(record_pointers.len());
+    let capacity = limits.rows.min(record_pointers.len());
     let mut encoder = SortedRowEncoder::try_new(
         schema,
         capacity,
@@ -1363,7 +1548,9 @@ pub unsafe fn process_sorted_partitions(
         codec,
         offsets_as_lengths,
         output_path,
+        limits.block_bytes,
     )?;
+    let weight = row_weight(schema);
 
     // The rows of one batch, resolved from their record pointers.
     let mut row_addresses: Vec<jlong> = Vec::with_capacity(capacity);
@@ -1392,22 +1579,35 @@ pub unsafe fn process_sorted_partitions(
             })
             .transpose()?;
         let mut written = 0;
-        for pointers in run.chunks(batch_size) {
-            row_addresses.clear();
-            row_sizes.clear();
-            for &pointer in pointers {
-                let (address, size) = resolve_record(pointer, page_addresses, uao_size)?;
-                row_addresses.push(address);
-                row_sizes.push(size);
+        let mut bytes = 0;
+        for &pointer in run {
+            let (address, size) = resolve_record(pointer, page_addresses, uao_size)?;
+            let row_bytes = (size.max(0) as usize) * weight;
+            if !limits.has_room(row_addresses.len(), bytes, row_bytes) {
+                written += encoder.encode_batch(
+                    row_addresses.as_mut_ptr(),
+                    row_sizes.as_mut_ptr(),
+                    0,
+                    row_addresses.len(),
+                    checksum.as_mut(),
+                )?;
+                row_addresses.clear();
+                row_sizes.clear();
+                bytes = 0;
             }
-            written += encoder.encode_batch(
-                row_addresses.as_mut_ptr(),
-                row_sizes.as_mut_ptr(),
-                0,
-                pointers.len(),
-                checksum.as_mut(),
-            )?;
+            row_addresses.push(address);
+            row_sizes.push(size);
+            bytes += row_bytes;
         }
+        written += encoder.encode_batch(
+            row_addresses.as_mut_ptr(),
+            row_sizes.as_mut_ptr(),
+            0,
+            row_addresses.len(),
+            checksum.as_mut(),
+        )?;
+        row_addresses.clear();
+        row_sizes.clear();
 
         partition_lengths[partition] = written as i64;
         if let Some(checksum) = checksum {
@@ -1920,6 +2120,375 @@ mod test {
             let actual: Vec<Option<i64>> = values.as_primitive::<Int64Type>().iter().collect();
             assert_eq!(actual, vec![Some(5), None, Some(9)]);
             assert!(lists.is_null(1) && lists.is_null(2));
+        }
+    }
+
+    /// Lays out an 8-byte-aligned `UnsafeRow` with one string field stored in the variable-length
+    /// region.
+    fn unsafe_row_with_string(value: &str) -> Vec<u64> {
+        unsafe_row_with_bytes(value.as_bytes())
+    }
+
+    /// As `unsafe_row_with_string`, for bytes that need not be valid UTF-8.
+    fn unsafe_row_with_bytes(bytes: &[u8]) -> Vec<u64> {
+        let mut row = vec![0, (16 << 32) | bytes.len() as u64];
+        let start = row.len();
+        row.resize(start + bytes.len().div_ceil(8), 0);
+        // SAFETY: the words from `start` on hold at least `bytes.len()` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                row[start..].as_mut_ptr() as *mut u8,
+                bytes.len(),
+            );
+        }
+        row
+    }
+
+    /// The strings of the first column of every block in `bytes`, in order, and the block count.
+    fn read_back_strings(bytes: &[u8]) -> (Vec<String>, usize) {
+        let batches = crate::writers::decode_blocks(bytes);
+        let strings = batches
+            .iter()
+            .flat_map(|batch| {
+                let column = arrow::compute::cast(batch.column(0), &DataType::Utf8).unwrap();
+                column
+                    .as_string::<i32>()
+                    .iter()
+                    .map(|v| v.unwrap().to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        (strings, batches.len())
+    }
+
+    /// Rows holding one 40-byte string each, as `UnsafeRow`s, with their strings.
+    fn string_rows(count: usize) -> (Vec<String>, Vec<Vec<u64>>) {
+        let values: Vec<String> = (0..count).map(|i| format!("{i:0>40}")).collect();
+        let rows = values.iter().map(|v| unsafe_row_with_string(v)).collect();
+        (values, rows)
+    }
+
+    /// Writes `rows` through `process_sorted_row_partition_within` with one column of
+    /// `data_type`, and returns the file's bytes and the returned checksum.
+    fn write_row_partition(
+        rows: &[Vec<u64>],
+        limits: BatchLimits,
+        data_type: DataType,
+        checksum_enabled: bool,
+    ) -> (Vec<u8>, Option<u32>) {
+        let mut row_addresses: Vec<jlong> = rows.iter().map(|r| r.as_ptr() as jlong).collect();
+        let mut row_sizes: Vec<jint> = rows.iter().map(|r| (r.len() * 8) as jint).collect();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (_, checksum, _) = process_sorted_row_partition_within(
+            rows.len(),
+            limits,
+            row_addresses.as_mut_ptr(),
+            row_sizes.as_mut_ptr(),
+            &[data_type],
+            file.path().to_str().unwrap().to_string(),
+            1.0,
+            checksum_enabled,
+            0,
+            None,
+            &CompressionCodec::None,
+            false,
+        )
+        .unwrap();
+        (std::fs::read(file.path()).unwrap(), checksum)
+    }
+
+    fn limits(rows: usize, row_bytes: usize, block_bytes: usize) -> BatchLimits {
+        BatchLimits {
+            rows,
+            row_bytes,
+            block_bytes,
+        }
+    }
+
+    #[test]
+    fn sorted_row_partition_ends_batches_at_the_byte_budget() {
+        // Binary columns weigh rows by their size, so the budget counts plain row bytes.
+        let (values, rows) = string_rows(10);
+        let row_bytes = rows[0].len() * 8;
+
+        // (batch size, byte budget, blocks written)
+        for (batch_size, budget, blocks) in [
+            (8192, MAX_BATCH_ROW_BYTES, 1),
+            (4, MAX_BATCH_ROW_BYTES, 3),
+            (8192, 3 * row_bytes, 4),
+            (8192, 3 * row_bytes + 1, 4),
+            (2, 3 * row_bytes, 5),
+            // A row larger than the budget still makes a batch of its own.
+            (8192, row_bytes - 1, 10),
+        ] {
+            let (bytes, _) = write_row_partition(
+                &rows,
+                limits(batch_size, budget, MAX_BLOCK_BYTES),
+                DataType::Binary,
+                false,
+            );
+            let (strings, written) = read_back_strings(&bytes);
+            assert_eq!(written, blocks, "batch size {batch_size}, budget {budget}");
+            assert_eq!(strings, values, "batch size {batch_size}, budget {budget}");
+        }
+    }
+
+    #[test]
+    fn row_weight_triples_rows_whose_schema_holds_a_string() {
+        let string = DataType::Utf8;
+        let list_of = |dt: DataType| DataType::List(Arc::new(Field::new("item", dt, true)));
+        let struct_of =
+            |dt: DataType| DataType::Struct(Fields::from(vec![Field::new("f", dt, true)]));
+        assert_eq!(row_weight(&[DataType::Int64, DataType::Binary]), 1);
+        assert_eq!(row_weight(&[DataType::Int64, string.clone()]), 3);
+        assert_eq!(row_weight(&[list_of(struct_of(string.clone()))]), 3);
+        assert_eq!(row_weight(&[list_of(struct_of(DataType::Binary))]), 1);
+        let map = DataType::Map(
+            Arc::new(Field::new("entries", struct_of(string), false)),
+            false,
+        );
+        assert_eq!(row_weight(&[map]), 3);
+    }
+
+    #[test]
+    fn string_columns_budget_for_invalid_utf8_tripling() {
+        // A budget of three rows holds three binary rows, but only one string row, whose invalid
+        // UTF-8 could triple when `get_string` replaces each byte with `U+FFFD`.
+        let (values, rows) = string_rows(10);
+        let budget = limits(8192, 3 * rows[0].len() * 8, MAX_BLOCK_BYTES);
+        for (data_type, blocks) in [(DataType::Binary, 4), (DataType::Utf8, 10)] {
+            let (bytes, _) = write_row_partition(&rows, budget, data_type.clone(), false);
+            let (strings, written) = read_back_strings(&bytes);
+            assert_eq!(written, blocks, "{data_type}");
+            assert_eq!(strings, values, "{data_type}");
+        }
+    }
+
+    #[test]
+    fn oversized_blocks_are_split_before_the_checksum_and_the_file() {
+        let (values, rows) = string_rows(10);
+        let (whole, _) = write_row_partition(
+            &rows,
+            limits(8192, MAX_BATCH_ROW_BYTES, MAX_BLOCK_BYTES),
+            DataType::Binary,
+            false,
+        );
+        assert_eq!(read_back_strings(&whole).1, 1);
+
+        // (block limit, blocks written): one byte under the whole block halves it; a limit no
+        // block meets splits down to single rows, which are written even though they pass it.
+        for (block_bytes, blocks) in [(whole.len() - 1, 2), (1, 10)] {
+            let (bytes, checksum) = write_row_partition(
+                &rows,
+                limits(8192, MAX_BATCH_ROW_BYTES, block_bytes),
+                DataType::Binary,
+                true,
+            );
+            let (strings, written) = read_back_strings(&bytes);
+            assert_eq!(written, blocks, "block limit {block_bytes}");
+            assert_eq!(strings, values, "block limit {block_bytes}");
+            // The checksum covers exactly the blocks in the file, not the dropped oversized ones.
+            let mut expected = Checksum::try_new(0, None).unwrap();
+            expected.update(&bytes);
+            assert_eq!(
+                checksum,
+                Some(expected.finalize()),
+                "block limit {block_bytes}"
+            );
+        }
+    }
+
+    #[test]
+    fn sorted_partitions_end_batches_at_the_byte_budget() {
+        // Five rows for partition 0 and three for partition 2, stored in one page the way Spark's
+        // sorter stores records: a 4-byte record length, the row's 4-byte size, then the row.
+        let (values, rows) = string_rows(8);
+        let partitions = [0_i64, 0, 0, 0, 0, 2, 2, 2];
+        let mut page: Vec<u8> = Vec::new();
+        let mut offsets = Vec::new();
+        for row in &rows {
+            let row_len = row.len() * 8;
+            offsets.push(page.len());
+            page.extend(((4 + row_len) as i32).to_le_bytes());
+            page.extend((row_len as i32).to_be_bytes());
+            page.extend(row.iter().flat_map(|word| word.to_le_bytes()));
+        }
+        let mut words = vec![0_u64; page.len().div_ceil(8)];
+        // SAFETY: `words` holds at least `page.len()` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(page.as_ptr(), words.as_mut_ptr() as *mut u8, page.len())
+        };
+        let page_addresses = [0, words.as_ptr() as i64];
+        let pointers: Vec<i64> = partitions
+            .iter()
+            .zip(&offsets)
+            .map(|(&partition, &offset)| (partition << 40) | (1 << 27) | offset as i64)
+            .collect();
+        let row_bytes = rows[0].len() * 8;
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut lengths = [0_i64; 3];
+        // SAFETY: every pointer resolves to a record in the page.
+        unsafe {
+            process_sorted_partitions_within(
+                &pointers,
+                &page_addresses,
+                4,
+                &[DataType::Binary],
+                file.path().to_str().unwrap(),
+                1.0,
+                limits(8192, 2 * row_bytes, MAX_BLOCK_BYTES),
+                None,
+                &mut [],
+                &mut lengths,
+                &CompressionCodec::None,
+                false,
+            )
+        }
+        .unwrap();
+
+        let bytes = std::fs::read(file.path()).unwrap();
+        assert_eq!(lengths[1], 0);
+        assert_eq!((lengths[0] + lengths[2]) as usize, bytes.len());
+        let (first, first_blocks) = read_back_strings(&bytes[..lengths[0] as usize]);
+        let (last, last_blocks) = read_back_strings(&bytes[lengths[0] as usize..]);
+        assert_eq!((first_blocks, last_blocks), (3, 2));
+        assert_eq!(first, values[..5]);
+        assert_eq!(last, values[5..]);
+    }
+
+    /// Rows the way `write_row_partition` passes them, for tests that need the raw call.
+    fn row_pointers(rows: &[Vec<u64>]) -> (Vec<jlong>, Vec<jint>) {
+        (
+            rows.iter().map(|r| r.as_ptr() as jlong).collect(),
+            rows.iter().map(|r| (r.len() * 8) as jint).collect(),
+        )
+    }
+
+    /// The case from the review of #7787: 8,192 distinct 96 KiB strings of `0xff` but for an
+    /// 8-digit ID take about 768 MiB as rows, and more than 2 GiB once each invalid byte becomes
+    /// `U+FFFD`.
+    #[test]
+    #[ignore = "allocates several GiB; run with --ignored"]
+    fn invalid_utf8_strings_tripled_past_2_gib_do_not_overflow() {
+        let rows: Vec<Vec<u64>> = (0..8192)
+            .map(|i| {
+                let mut value = vec![0xff_u8; 96 * 1024];
+                value[..8].copy_from_slice(format!("{i:08}").as_bytes());
+                unsafe_row_with_bytes(&value)
+            })
+            .collect();
+        let (mut addresses, mut sizes) = row_pointers(&rows);
+        let write = |limits: BatchLimits, addresses: &mut Vec<jlong>, sizes: &mut Vec<jint>| {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            process_sorted_row_partition_within(
+                rows.len(),
+                limits,
+                addresses.as_mut_ptr(),
+                sizes.as_mut_ptr(),
+                &[DataType::Utf8],
+                file.path().to_str().unwrap().to_string(),
+                1.0,
+                false,
+                0,
+                None,
+                &CompressionCodec::None,
+                false,
+            )
+            .map(|_| std::fs::read(file.path()).unwrap())
+        };
+
+        // Cut by rows alone, as before the byte budget, the batch overflows.
+        let unweighted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            write(
+                limits(8192, usize::MAX / 4, MAX_BLOCK_BYTES),
+                &mut addresses,
+                &mut sizes,
+            )
+        }));
+        assert!(
+            !matches!(unweighted, Ok(Ok(_))),
+            "expected the rows-only cut to overflow"
+        );
+
+        let bytes = write(BatchLimits::new(8192), &mut addresses, &mut sizes).unwrap();
+        let batches = crate::writers::decode_blocks(&bytes);
+        assert!(batches.len() >= 3, "got {} blocks", batches.len());
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 8192);
+        let first = arrow::compute::cast(batches[0].column(0), &DataType::Utf8).unwrap();
+        let expected = format!("00000000{}", "\u{fffd}".repeat(96 * 1024 - 8));
+        assert_eq!(first.as_string::<i32>().value(0), expected);
+    }
+
+    /// The case from the review of #7787: 8,192 rows, each an array of 10,000 null structs of four
+    /// `BIGINT` fields, take 665,845,760 bytes as rows. Spark stores a null element in one slot;
+    /// Arrow gives it one in each of the four child arrays, so the block passes `i32::MAX` bytes
+    /// with compression off.
+    #[test]
+    #[ignore = "allocates several GiB; run with --ignored"]
+    fn blocks_past_i32_max_from_null_structs_are_split() {
+        const ELEMENTS: usize = 10_000;
+        let null_words = ELEMENTS.div_ceil(64);
+        let array_bytes = 8 * (1 + null_words + ELEMENTS);
+        let mut row = vec![0_u64, (16 << 32) | array_bytes as u64, ELEMENTS as u64];
+        row.extend((0..null_words).map(|w| {
+            let bits = (ELEMENTS - 64 * w).min(64);
+            if bits == 64 {
+                u64::MAX
+            } else {
+                (1_u64 << bits) - 1
+            }
+        }));
+        row.extend(std::iter::repeat_n(0_u64, ELEMENTS));
+        let rows = vec![row; 8192];
+        assert_eq!(rows.iter().map(|r| r.len() * 8).sum::<usize>(), 665_845_760);
+
+        let fields = Fields::from(
+            ["a", "b", "c", "d"]
+                .map(|name| Field::new(name, DataType::Int64, true))
+                .to_vec(),
+        );
+        let data_type =
+            DataType::List(Arc::new(Field::new("item", DataType::Struct(fields), true)));
+        let (mut addresses, mut sizes) = row_pointers(&rows);
+        let write = |limits: BatchLimits, addresses: &mut Vec<jlong>, sizes: &mut Vec<jint>| {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            process_sorted_row_partition_within(
+                rows.len(),
+                limits,
+                addresses.as_mut_ptr(),
+                sizes.as_mut_ptr(),
+                std::slice::from_ref(&data_type),
+                file.path().to_str().unwrap().to_string(),
+                1.0,
+                false,
+                0,
+                None,
+                &CompressionCodec::None,
+                false,
+            )
+            .map(|_| std::fs::read(file.path()).unwrap())
+        };
+
+        // Without the split, the block writer rejects the block.
+        let error = write(
+            limits(8192, MAX_BATCH_ROW_BYTES, usize::MAX),
+            &mut addresses,
+            &mut sizes,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("exceeds maximum size"), "{error}");
+
+        let bytes = write(BatchLimits::new(8192), &mut addresses, &mut sizes).unwrap();
+        let batches = crate::writers::decode_blocks(&bytes);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 8192);
+        for batch in &batches {
+            let lists = batch.column(0).as_list::<i32>();
+            assert_eq!(lists.values().len(), lists.len() * ELEMENTS);
+            assert_eq!(lists.values().null_count(), lists.values().len());
         }
     }
 }

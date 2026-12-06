@@ -566,7 +566,7 @@ independently compressed, allowing parallel decompression during reads.
 | `spark.comet.shuffle.native.partitioning.roundrobin.maxHashColumns`       | `0`     | Columns to hash for round robin. `0` hashes all of them                       |
 | `spark.comet.shuffle.native.partitioning.roundrobin.positional.enabled`   | `false` | Place round-robin rows by position where the plan allows it                   |
 | `spark.comet.shuffle.native.partitioning.roundrobin.positional.groupRows` | `0`     | Rows per positional group. `0` derives it from batch size and partition count |
-| `spark.comet.shuffle.jvm.batchSize`                                       | `8192`  | Target rows per batch                                                         |
+| `spark.comet.shuffle.jvm.batchSize`                                       | `8192`  | Maximum rows per batch                                                        |
 
 ## Comparison with JVM Shuffle
 
