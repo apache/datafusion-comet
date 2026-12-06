@@ -16,7 +16,7 @@
 # under the License.
 
 name: Build or restore the Linux CI native library
-description: 'Reuse an exact-input native library, otherwise build it with the CI profile'
+description: 'Reuse matching Linux libraries or build them with the CI profile'
 runs:
   using: composite
   steps:
@@ -32,11 +32,15 @@ runs:
         # Keep one flag definition without changing later steps in the caller.
         echo "rustflags=$RUSTFLAGS" >> "$GITHUB_OUTPUT"
 
+    # A cache hit skips the workspace build. Restore both libraries uploaded by
+    # pr_build_linux.yml so CometNativeUdfSuite loads the matching test UDFs.
     - name: Look up native library cache
       id: library-cache
       uses: actions/cache/restore@v6
       with:
-        path: native/target/ci/libcomet.so
+        path: |
+          native/target/ci/libcomet.so
+          native/target/ci/libcomet_test_udfs.so
         key: ${{ steps.key.outputs.library-key }}
         lookup-only: true
 
@@ -48,14 +52,16 @@ runs:
         path: native/target
         key: ${{ steps.key.outputs.cargo-key }}
 
-    # A dependency-scoped target can contain an older libcomet.so. Restore the
-    # exact library after Cargo so the target cannot overwrite it on two hits.
+    # The dependency cache may contain older copies of either library. Restore
+    # the exact pair last so it wins when both caches hit.
     - name: Restore exact native library
       id: library-restore
       if: steps.library-cache.outputs.cache-hit == 'true'
       uses: actions/cache/restore@v6
       with:
-        path: native/target/ci/libcomet.so
+        path: |
+          native/target/ci/libcomet.so
+          native/target/ci/libcomet_test_udfs.so
         key: ${{ steps.key.outputs.library-key }}
 
     - name: Build native library (CI profile)
@@ -69,13 +75,16 @@ runs:
         # hit. Two hits use the separately restored exact library above.
         (cd native && cargo build --locked --profile ci)
         # Git trusts the checkout root, not its native/ subdirectory.
-        python3 dev/ci/native-cache-key.py --check-depinfo native/target/ci/libcomet.d
+        python3 dev/ci/native-cache-key.py --check-depinfo \
+          native/target/ci/libcomet.d native/target/ci/libcomet_test_udfs.d
 
     - name: Save native library cache
       if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.library-restore.outputs.cache-hit != 'true'
       uses: actions/cache/save@v6
       with:
-        path: native/target/ci/libcomet.so
+        path: |
+          native/target/ci/libcomet.so
+          native/target/ci/libcomet_test_udfs.so
         key: ${{ steps.key.outputs.library-key }}
 
     - name: Save incremental Cargo cache

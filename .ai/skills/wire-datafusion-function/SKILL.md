@@ -33,7 +33,7 @@ Pick the lightest one that satisfies the Spark contract.
 | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **A** — passthrough            | DF built-in (e.g. `acos`), or `datafusion-spark` UDF already registered in `register_datafusion_spark_function`                                                                                                                                                          | one line in the right map of `QueryPlanSerde.scala`: `classOf[Foo] -> CometScalarFunction("foo")`                                                                                |
 | **B** — register + passthrough | `datafusion-spark` UDF, _not_ yet registered, semantics already match Spark                                                                                                                                                                                              | Pattern A line **plus** `session_ctx.register_udf(ScalarUDF::new_from_impl(SparkFoo::default()));` in `native/core/src/execution/jni_api.rs::register_datafusion_spark_function` |
-| **C** — custom serde           | Inputs need preprocessing (cast, `nullIfNegative`, `+0.0` flip), or you need to set return type / `failOnError`, restrict input types via `getSupportLevel`, enforce foldable-only args, or attach `getCompatibleNotes`/`getIncompatibleReasons`/`getUnsupportedReasons` | new `CometXxx` object in the topic file (`math.scala`, `strings.scala`, …); see `CometCeil`, `CometAtan2`, `CometLog`, `CometSha2`, `CometAbs`                                   |
+| **C** — custom serde           | Inputs need preprocessing (a cast or `+0.0` as in `CometAtan2`), or you need to set return type / `failOnError`, restrict input types via `getSupportLevel`, enforce foldable-only args, or attach `getCompatibleNotes`/`getIncompatibleReasons`/`getUnsupportedReasons` | new `CometXxx` object in the topic file (`math.scala`, `strings.scala`, …) following `CometCeil`, `CometSha2` or `CometAbs`                                                      |
 
 Function names must match: the string passed to `CometScalarFunction("xyz")` equals `SparkXyz::name()` upstream.
 
@@ -102,6 +102,8 @@ Helpers from `QueryPlanSerde`:
 - `optExprWithInfo(optExpr, expr, children*)` — wrap final result; propagates "why we couldn't convert" tags.
 - `withInfo(expr, "reason")` — tag a fallback when returning `None`.
 
+If the Spark behavior you are matching varies by Spark version, resolve the version in Scala and pass the native side a parameter, or pick a function name, that describes the behavior rather than the version (see "Name the behavior, not the Spark version" in `adding_a_new_expression.md`).
+
 `getSupportLevel` returning `Incompatible(Some("…"))` gates behind `spark.comet.expr.<name>.allowIncompatible=true`. `Unsupported(…)` always falls back.
 
 ### 4. Register the UDF (Pattern B only)
@@ -139,7 +141,7 @@ make
 cd native && cargo clippy --all-targets --workspace -- -D warnings
 ```
 
-Then run `audit-comet-expression` on `$ARGUMENTS` to compare against Spark 3.4.3 / 3.5.8 / 4.0.1 and surface coverage gaps; iterate on tests.
+Then run `audit-comet-expression` on `$ARGUMENTS` to compare against Spark 3.5.8 / 4.0.1 / 4.1.1 and surface coverage gaps; iterate on tests.
 
 The user generally runs tests themselves. If asked for a smoke test:
 

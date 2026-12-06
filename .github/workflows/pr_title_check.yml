@@ -18,7 +18,7 @@
 name: Check PR Title
 
 concurrency:
-  group: ${{ github.repository }}-${{ github.head_ref || github.sha }}-${{ github.workflow }}
+  group: ${{ github.repository }}-${{ github.event.pull_request.number || github.sha }}-${{ github.workflow }}
   cancel-in-progress: true
 
 on:
@@ -28,6 +28,7 @@ on:
 jobs:
   check-pr-title:
     runs-on: ubuntu-slim
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - name: Check PR title

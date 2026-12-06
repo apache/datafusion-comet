@@ -23,12 +23,12 @@
 set -e
 
 REPO=$1
-BRANCH=$2
+COMMIT=$2
 ARCH=$3
 
 function usage {
   local NAME=$(basename $0)
-  echo "Usage: ${NAME} [git repo] [branch] [arm64 | amd64]"
+  echo "Usage: ${NAME} [git repo] [commit] [arm64 | amd64]"
   exit 1
 }
 
@@ -44,12 +44,16 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null && pwd)"
 
-echo "Building architecture: ${ARCH} for ${REPO}/${BRANCH}"
+echo "Building architecture: ${ARCH} for ${REPO} at commit ${COMMIT}"
 rm -fr comet
 git clone "$REPO" comet
 cd comet
-git checkout "$BRANCH"
+git checkout "$COMMIT"
 
-# build comet binaries
+# jemalloc takes the page size of the machine it is built on, and fails every allocation on a
+# kernel whose pages are larger. Fix it at 4 KiB so that the published library does not depend on the
+# machine that built it. Kernels with 64 KiB pages, which some arm64 distributions use, need a
+# library built from source with JEMALLOC_SYS_WITH_LG_PAGE=16. The user guide says so.
+export JEMALLOC_SYS_WITH_LG_PAGE=12
 
 make core-${ARCH}-libs

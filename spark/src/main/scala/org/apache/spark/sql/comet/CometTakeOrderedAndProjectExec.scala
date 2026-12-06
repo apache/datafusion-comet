@@ -33,8 +33,8 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
 
 import org.apache.comet.{CometConf, ConfigEntry}
 import org.apache.comet.CometSparkSessionExtensions.isCometShuffleEnabled
-import org.apache.comet.serde.{Compatible, OperatorOuterClass, SupportLevel, Unsupported}
-import org.apache.comet.serde.QueryPlanSerde.{exprToProto, supportedSortType}
+import org.apache.comet.serde.{Compatible, Incompatible, OperatorOuterClass, SupportLevel, Unsupported}
+import org.apache.comet.serde.QueryPlanSerde.{exprToProto, laterSortKeyThatCanFail, supportedSortType, withSharedSubexpressions}
 import org.apache.comet.serde.operator.CometSink
 
 object CometTakeOrderedAndProjectExec extends CometSink[TakeOrderedAndProjectExec] {
@@ -46,22 +46,26 @@ object CometTakeOrderedAndProjectExec extends CometSink[TakeOrderedAndProjectExe
     if (!isCometShuffleEnabled(op.conf)) {
       return Unsupported(Some("TakeOrderedAndProject requires shuffle to be enabled"))
     }
-    op.projectList.foreach { p =>
-      val o = exprToProto(p, op.child.output)
-      if (o.isEmpty) {
-        return Unsupported(Some(s"unsupported projection: $p"))
-      }
-      o
+    // The same scope as `finalNativePlan`, which serializes the projection at execution
+    val unsupportedProjection = withSharedSubexpressions(op.projectList, certain = true) {
+      op.projectList.find(p => exprToProto(p, op.child.output).isEmpty)
     }
-    op.sortOrder.foreach { s =>
-      val o = exprToProto(s, op.child.output)
-      if (o.isEmpty) {
-        return Unsupported(Some(s"unsupported sort order: $s"))
-      }
-      o
+    if (unsupportedProjection.isDefined) {
+      return Unsupported(Some(s"unsupported projection: ${unsupportedProjection.get}"))
+    }
+    // The same scope as `topKNativePlan`
+    val unsupportedSortOrder = withSharedSubexpressions(Seq.empty, certain = false) {
+      op.sortOrder.find(s => exprToProto(s, op.child.output).isEmpty)
+    }
+    if (unsupportedSortOrder.isDefined) {
+      return Unsupported(Some(s"unsupported sort order: ${unsupportedSortOrder.get}"))
     }
     if (!supportedSortType(op, op.sortOrder)) {
       return Unsupported(Some("unsupported data type in sort order"))
+    }
+    laterSortKeyThatCanFail(op.sortOrder).foreach { s =>
+      return Incompatible(
+        Some(s"sort key ${s.child.sql} can fail on rows that Spark's ordering skips"))
     }
     Compatible()
   }
@@ -135,16 +139,27 @@ case class CometTakeOrderedAndProjectExec(
       // physical limit includes the offset; the native limit applies that offset once.
       CometExecUtils.getLimitNativePlan(child.output, limit, offset)
     } else {
+      topKNativePlan(offset)
+    }
+    // Spark's projection runs on its own over the rows the sort keeps, so only its list can share
+    // a subexpression (see QueryPlanSerde.canShortCircuitNulls)
+    withSharedSubexpressions(projectList, certain = true) {
+      selection.flatMap(CometExecUtils.getProjectionNativePlan(projectList, child.output, _))
+    }
+  }
+
+  // Spark's ordering evaluates each sort key on its own, without subexpression elimination
+  private def topKNativePlan(offset: Int): Option[OperatorOuterClass.Operator] =
+    withSharedSubexpressions(Seq.empty, certain = false) {
       CometExecUtils.getTopKNativePlan(child.output, sortOrder, child, limit, offset)
     }
-    selection.flatMap(CometExecUtils.getProjectionNativePlan(projectList, child.output, _))
-  }
 
   protected override def doExecuteColumnar(): RDD[ColumnarBatch] = {
     val childRDD = child.executeColumnar()
     if (childRDD.getNumPartitions == 0 || limit == 0) {
       new ParallelCollectionRDD(sparkContext, Seq.empty[ColumnarBatch], 1, Map.empty)
     } else {
+      val sqlConf = CapturedSQLConf.capture()
       val singlePartitionRDD = if (childRDD.getNumPartitions == 1) {
         childRDD
       } else {
@@ -157,10 +172,7 @@ case class CometTakeOrderedAndProjectExec(
         } else {
           val numParts = childRDD.getNumPartitions
           // Serialize the plan once before mapping to avoid repeated serialization per partition
-          val topK =
-            CometExecUtils
-              .getTopKNativePlan(child.output, sortOrder, child, limit)
-              .get
+          val topK = topKNativePlan(offset = 0).get
           val serializedTopK = CometExec.serializeNativePlan(topK)
           val numOutputCols = child.output.length
           val inputSchema = CometUtils.fromAttributes(child.output)
@@ -170,7 +182,9 @@ case class CometTakeOrderedAndProjectExec(
               numOutputCols,
               serializedTopK,
               numParts,
-              idx)
+              idx,
+              sqlConf,
+              child.output.map(_.dataType))
           }
         }
 
@@ -189,16 +203,18 @@ case class CometTakeOrderedAndProjectExec(
       // Serialize the plan once before mapping to avoid repeated serialization per partition
       val serializedFinalPlan =
         CometExec.serializeNativePlan(finalNativePlan(childRDD.getNumPartitions).get)
-      val finalOutputLength = output.length
+      val finalOutputTypes = output.map(_.dataType)
       val finalInputSchema = CometUtils.fromAttributes(child.output)
       singlePartitionRDD.mapPartitionsInternal { iter =>
         val it = CometExec.getCometIterator(
           CometArrowStream
             .inputObjects(iter, finalInputSchema, "CometTakeOrderedAndProject-final"),
-          finalOutputLength,
+          finalOutputTypes.length,
           serializedFinalPlan,
           1,
-          0)
+          0,
+          sqlConf,
+          finalOutputTypes)
         setSubqueries(it.id, this)
 
         Option(TaskContext.get()).foreach { context =>

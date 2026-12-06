@@ -104,7 +104,8 @@ class NativeCacheWorkflowTests(unittest.TestCase):
             (root / "bin").mkdir()
             cargo = root / "bin/cargo"
             cargo.write_text('#!/bin/sh\nmkdir -p target/ci\n'
-                             'printf "target/ci/libcomet.so: %s\\n" "$TEST_DEPENDENCY" > target/ci/libcomet.d\n')
+                             'printf "libcomet.so: %s\\n" "$COMET_INPUT" > target/ci/libcomet.d\n'
+                             'printf "libcomet_test_udfs.so: %s\\n" "$UDF_INPUT" > target/ci/libcomet_test_udfs.d\n')
             cargo.chmod(0o755)
             subprocess.run(["git", "init", "--quiet"], cwd=root, check=True)
             subprocess.run(["git", "add", "native"], cwd=root, check=True)
@@ -113,13 +114,28 @@ class NativeCacheWorkflowTests(unittest.TestCase):
                    "GIT_TEST_ASSUME_DIFFERENT_OWNER": "1",
                    "GIT_CONFIG_GLOBAL": str(root / "isolated.gitconfig"),
                    "GIT_CONFIG_NOSYSTEM": "1"}
-            for dependency, success in (("native/src/lib.rs", True), ("native/README.md", False)):
-                with self.subTest(dependency=dependency):
+            tracked, excluded = str(root / "native/src/lib.rs"), str(root / "native/README.md")
+            for comet, udf, success in ((tracked, tracked, True), (excluded, tracked, False), (tracked, excluded, False)):
+                with self.subTest(comet=comet, udf=udf):
                     result = subprocess.run(
                         ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script],
-                        cwd=root, env={**env, "TEST_DEPENDENCY": str(root / dependency)},
+                        cwd=root, env={**env, "COMET_INPUT": comet, "UDF_INPUT": udf},
                         capture_output=True, text=True)
                     self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+
+    def test_cache_covers_linux_artifact(self):
+        """On a hit Linux uploads the restored libraries without running Cargo."""
+        github = Path(__file__).resolve().parents[2] / ".github"
+        linux = (github / "workflows/pr_build_linux.yml").read_text()
+        upload = linux.split("name: native-lib-linux\n", 1)[1].split("retention-days:", 1)[0]
+        libraries = re.findall(r"native/target/ci/\S+\.so", upload)
+        self.assertIn("native/target/ci/libcomet_test_udfs.so", libraries)
+        action = (github / "actions/build-native-ci/action.yaml").read_text()
+        steps = [step for step in re.split(r"^    - name: ", action, flags=re.MULTILINE)
+                 if "steps.key.outputs.library-key" in step]
+        self.assertEqual(len(steps), 3)  # Lookup, restore and save use the same cache paths.
+        for step in steps:
+            self.assertEqual(re.findall(r"native/target/ci/\S+\.so", step), libraries)
 
     def test_cache_hit_decisions(self):
         """Protect compilation, exact-library restores, and main-only publication."""

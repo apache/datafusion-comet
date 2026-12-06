@@ -15,15 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::comet_partitioning::positional_runs;
+use crate::comet_partitioning::{hash_partition_ids, positional_runs};
 use crate::metrics::ShufflePartitionerMetrics;
 use crate::partitioners::partitioned_batch_iterator::{
     BufferedRun, PartitionIndices, PartitionedBatchesProducer,
 };
 use crate::partitioners::ShufflePartitioner;
 use crate::writers::PartitionWriter;
-use crate::{comet_partitioning, CometPartitioning, RoundRobinStrategy};
-use arrow::array::{Array, ArrayData, ArrayRef, RecordBatch};
+use crate::{CometPartitioning, RoundRobinStrategy};
+use arrow::array::{Array, ArrayData, RecordBatch};
 use datafusion::common::utils::proxy::VecAllocExt;
 use datafusion::common::{DataFusionError, HashSet};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
@@ -299,13 +299,8 @@ impl<T: PartitionWriter> MultiPartitionShuffleRepartitioner<T> {
                     {
                         // Hash arrays and compute partition ids based on number of partitions.
                         let partition_ids = &mut scratch.partition_ids[..num_rows];
-                        create_murmur3_hashes(&arrays, hashes_buf)?
-                            .iter()
-                            .enumerate()
-                            .for_each(|(idx, hash)| {
-                                partition_ids[idx] =
-                                    comet_partitioning::pmod(*hash, *num_output_partitions) as u32;
-                            });
+                        let hashes = create_murmur3_hashes(&arrays, hashes_buf)?;
+                        hash_partition_ids(hashes, *num_output_partitions, partition_ids);
                     }
 
                     // We now have partition ids for every input row, map that to partition starts
@@ -424,23 +419,18 @@ impl<T: PartitionWriter> MultiPartitionShuffleRepartitioner<T> {
                     } else {
                         (*max_hash_columns).min(input.num_columns())
                     };
-                    let columns_to_hash: Vec<ArrayRef> = (0..num_columns_to_hash)
-                        .map(|i| Arc::clone(input.column(i)))
-                        .collect();
+                    let columns_to_hash = &input.columns()[..num_columns_to_hash];
 
                     // Use identical seed as Spark hash partitioning.
                     let hashes_buf = &mut scratch.hashes_buf[..num_rows];
                     hashes_buf.fill(42_u32);
 
                     // Compute hash for selected columns
-                    create_murmur3_hashes(&columns_to_hash, hashes_buf)?;
+                    create_murmur3_hashes(columns_to_hash, hashes_buf)?;
 
                     // Assign partition IDs based on hash (same as hash partitioning)
                     let partition_ids = &mut scratch.partition_ids[..num_rows];
-                    hashes_buf.iter().enumerate().for_each(|(idx, hash)| {
-                        partition_ids[idx] =
-                            comet_partitioning::pmod(*hash, *num_output_partitions) as u32;
-                    });
+                    hash_partition_ids(hashes_buf, *num_output_partitions, partition_ids);
 
                     // We now have partition ids for every input row, map that to partition
                     // starts and partition indices to eventually write these rows to
@@ -736,7 +726,7 @@ impl<T: PartitionWriter> Debug for MultiPartitionShuffleRepartitioner<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::Int64Array;
+    use arrow::array::{ArrayRef, Int64Array};
     use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 
     #[derive(Default)]

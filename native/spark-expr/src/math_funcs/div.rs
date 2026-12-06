@@ -21,10 +21,7 @@ use crate::{divide_by_zero_error, integral_divide_overflow_error, EvalMode};
 use arrow::array::{Array, Decimal128Array};
 use arrow::datatypes::{DataType, DECIMAL128_MAX_PRECISION};
 use arrow::error::ArrowError;
-use arrow::{
-    array::{ArrayRef, AsArray},
-    datatypes::Decimal128Type,
-};
+use arrow::{array::AsArray, datatypes::Decimal128Type};
 use datafusion::common::DataFusionError;
 use datafusion::physical_plan::ColumnarValue;
 use num::{BigInt, Signed, ToPrimitive, Zero};
@@ -80,24 +77,25 @@ fn spark_decimal_div_internal(
     // Spark captures rather than throws overflow errors in TRY mode, and never checks
     // in legacy mode, so the overflow check only ever throws under ANSI
     let check_divide_overflow = check_divide_overflow && eval_mode == EvalMode::Ansi;
-    let left = &args[0];
-    let right = &args[1];
     let (p3, s3) = get_precision_scale(data_type);
 
-    let (left, right): (ArrayRef, ArrayRef) = match (left, right) {
-        (ColumnarValue::Array(l), ColumnarValue::Array(r)) => (Arc::clone(l), Arc::clone(r)),
-        (ColumnarValue::Scalar(l), ColumnarValue::Array(r)) => {
-            (l.to_array_of_size(r.len())?, Arc::clone(r))
-        }
-        (ColumnarValue::Array(l), ColumnarValue::Scalar(r)) => {
-            (Arc::clone(l), r.to_array_of_size(l.len())?)
-        }
-        (ColumnarValue::Scalar(l), ColumnarValue::Scalar(r)) => (l.to_array()?, r.to_array()?),
-    };
+    let arrays = ColumnarValue::values_to_arrays(args)?;
+    let (left, right) = (&arrays[0], &arrays[1]);
     let left = left.as_primitive::<Decimal128Type>();
     let right = right.as_primitive::<Decimal128Type>();
     let (p1, s1) = get_precision_scale(left.data_type());
     let (p2, s2) = get_precision_scale(right.data_type());
+
+    // The exponents below are computed in `u32`, so a negative scale wraps to roughly 4.29e9 and
+    // the BigInt branch would evaluate `10.pow(~4.29e9)`. That is an unbounded allocation rather
+    // than an overflow, so it hangs instead of failing. Comet's serde reports negative-scale
+    // decimal arithmetic as unsupported, which keeps this unreachable from a Spark plan, but
+    // reject it here too so any other caller gets a diagnosable error. See issue #5013.
+    if s1 < 0 || s2 < 0 || s3 < 0 {
+        return Err(DataFusionError::Execution(format!(
+            "spark_decimal_div: negative decimal scale left={s1} right={s2} result={s3}"
+        )));
+    }
 
     let l_exp = ((s2 + s3 + 1) as u32).saturating_sub(s1 as u32);
     let r_exp = (s1 as u32).saturating_sub((s2 + s3 + 1) as u32);
@@ -120,7 +118,7 @@ fn spark_decimal_div_internal(
                 return Err(ArrowError::ExternalError(Box::new(divide_by_zero_error())));
             }
             // Non-ANSI: zero divisors have already been replaced with null by the
-            // `nullIfWhenPrimitive` wrapper applied in the Scala serde layer, so
+            // `spark_null_if_zero` guard applied by the planner, so
             // `try_binary` will never invoke this closure for a zero `r` in legacy/try mode.
             // The fallback `zero.clone()` is therefore unreachable in practice.
             let div = if r.eq(&zero) { zero.clone() } else { &l / &r };
@@ -147,7 +145,7 @@ fn spark_decimal_div_internal(
                 return Err(ArrowError::ExternalError(Box::new(divide_by_zero_error())));
             }
             // Non-ANSI: zero divisors have already been replaced with null by the
-            // `nullIfWhenPrimitive` wrapper applied in the Scala serde layer, so
+            // `spark_null_if_zero` guard applied by the planner, so
             // `try_binary` will never invoke this closure for a zero `r` in legacy/try mode.
             // The fallback `0` is therefore unreachable in practice.
             let div = if r == 0 { 0 } else { l / r };
@@ -197,6 +195,51 @@ mod tests {
                 EvalMode::Ansi,
             );
             assert!(matches!(spark_error(result), SparkError::DivideByZero));
+        }
+    }
+
+    #[test]
+    fn test_decimal_div_rejects_negative_scale() {
+        // `spark_decimal_div` computes its scale-alignment exponents in `u32`, so a negative
+        // scale wraps to roughly 4.29e9, clears the precision check and sends the BigInt branch
+        // into `10.pow(~4.29e9)`, an unbounded allocation that hangs rather than failing. The
+        // guard turns that into an error. Comet's serde keeps a Spark plan away from this, so
+        // the guard is for any other caller.
+        for (left, right, result) in [
+            (
+                DataType::Decimal128(10, -1),
+                DataType::Decimal128(10, 0),
+                DataType::Decimal128(10, 0),
+            ),
+            (
+                DataType::Decimal128(10, 0),
+                DataType::Decimal128(10, -1),
+                DataType::Decimal128(10, 0),
+            ),
+            (
+                DataType::Decimal128(10, 0),
+                DataType::Decimal128(10, 0),
+                DataType::Decimal128(10, -1),
+            ),
+        ] {
+            let (lp, ls) = match left {
+                DataType::Decimal128(p, s) => (p, s),
+                _ => unreachable!(),
+            };
+            let (rp, rs) = match right {
+                DataType::Decimal128(p, s) => (p, s),
+                _ => unreachable!(),
+            };
+            let err = spark_decimal_div(
+                &[decimal(100, lp, ls), decimal(3, rp, rs)],
+                &result,
+                EvalMode::Legacy,
+            )
+            .expect_err("a negative scale must be rejected");
+            assert!(
+                err.to_string().contains("negative decimal scale"),
+                "unexpected error: {err}"
+            );
         }
     }
 

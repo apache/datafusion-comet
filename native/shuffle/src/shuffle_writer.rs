@@ -128,6 +128,8 @@ pub struct ShuffleWriterExec {
     write_buffer_size: usize,
     /// Maximum bytes buffered in memory before spilling; `None` disables the limit
     max_buffer_bytes: Option<usize>,
+    /// Whether local blocks store offsets as lengths
+    offsets_as_lengths: bool,
 }
 
 impl ShuffleWriterExec {
@@ -195,7 +197,15 @@ impl ShuffleWriterExec {
             tracing_enabled,
             write_buffer_size,
             max_buffer_bytes,
+            offsets_as_lengths: false,
         })
+    }
+
+    /// Store offsets as lengths in local shuffle blocks where the writer can; see
+    /// [`ShuffleBlockWriter::try_new_with_offsets_as_lengths`]. Remote (RSS) blocks keep offsets.
+    pub fn with_offsets_as_lengths(mut self, enabled: bool) -> Self {
+        self.offsets_as_lengths = enabled;
+        self
     }
 }
 
@@ -257,15 +267,18 @@ impl ExecutionPlan for ShuffleWriterExec {
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         match children.len() {
-            1 => Ok(Arc::new(ShuffleWriterExec::try_new_with_destination(
-                Arc::clone(&children[0]),
-                self.partitioning.clone(),
-                self.codec.clone(),
-                self.destination.clone(),
-                self.tracing_enabled,
-                self.write_buffer_size,
-                self.max_buffer_bytes,
-            )?)),
+            1 => Ok(Arc::new(
+                ShuffleWriterExec::try_new_with_destination(
+                    Arc::clone(&children[0]),
+                    self.partitioning.clone(),
+                    self.codec.clone(),
+                    self.destination.clone(),
+                    self.tracing_enabled,
+                    self.write_buffer_size,
+                    self.max_buffer_bytes,
+                )?
+                .with_offsets_as_lengths(self.offsets_as_lengths),
+            )),
             _ => panic!("ShuffleWriterExec wrong number of children"),
         }
     }
@@ -294,6 +307,7 @@ impl ExecutionPlan for ShuffleWriterExec {
                 self.tracing_enabled,
                 self.write_buffer_size,
                 self.max_buffer_bytes,
+                self.offsets_as_lengths,
             ))
             .try_flatten(),
         )))
@@ -312,6 +326,7 @@ async fn external_shuffle(
     tracing_enabled: bool,
     write_buffer_size: usize,
     max_buffer_bytes: Option<usize>,
+    offsets_as_lengths: bool,
 ) -> Result<SendableRecordBatchStream> {
     let schema = input.schema();
 
@@ -320,7 +335,11 @@ async fn external_shuffle(
             output_data_file,
             partition_offsets,
         } => {
-            let shuffle_block_writer = ShuffleBlockWriter::try_new(schema.as_ref(), codec.clone())?;
+            let shuffle_block_writer = ShuffleBlockWriter::try_new_with_offsets_as_lengths(
+                schema.as_ref(),
+                codec.clone(),
+                offsets_as_lengths,
+            )?;
             let writer = LocalPartitionWriter::try_new(
                 output_data_file,
                 partition_offsets,
@@ -392,15 +411,17 @@ async fn external_shuffle(
 /// Arrow's IPC writer truncates a sliced array's buffers per type — numeric and temporal values
 /// through `get_or_truncate_buffer`, byte arrays through `reencode_offsets`, list children through
 /// `get_list_array_buffers`, boolean bitmaps through `bit_slice`, and struct children because
-/// `ArrayData::slice` pushes the slice down into them. The view types are the exception: it slices
+/// `ArrayData::slice` pushes the slice down into them. The view types are one exception: it slices
 /// the views buffer but serializes every shared data buffer in full, since proving that no
-/// surviving view references a buffer is not cheap.
+/// surviving view references a buffer is not cheap. The other is a dictionary, whose whole values
+/// array it writes.
 ///
-/// [`RoundRobinStrategy::RowGroups`] is the only placement that can hand the writer a sliced
-/// array; everything else materializes a fresh batch through `interleave_record_batch`. So a view
-/// column anywhere in the schema would let a short run drag a whole batch's data buffers into the
-/// shuffle output, which is the opposite of what the strategy is for.
-fn contains_view_type(data_type: &DataType) -> bool {
+/// [`RoundRobinStrategy::RowGroups`], which records runs, hands the writer sliced arrays, and so
+/// does a row-indexed gather whose rows already sit in long runs. So a view column anywhere in the
+/// schema would let a run drag a whole batch's data buffers into the shuffle output. Positional
+/// placement falls back to hashing for such a schema (see `partitioning_for_schema`), and the row
+/// gather interleaves rather than slices, as it does for dictionaries (see `always_gathered`).
+pub(crate) fn contains_view_type(data_type: &DataType) -> bool {
     match data_type {
         DataType::Utf8View | DataType::BinaryView => true,
         DataType::List(field)
@@ -498,6 +519,7 @@ fn contextualize_shuffle_error(error: DataFusionError, phase: &str) -> DataFusio
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::writers::decode_blocks;
     use crate::{read_ipc_compressed, RoundRobinStrategy, ShuffleBlockWriter, ShuffleCodecContext};
     use arrow::array::{Array, Int64Array, StringArray, StringBuilder};
     use arrow::datatypes::{DataType, Field, Schema};
@@ -1102,7 +1124,7 @@ mod test {
         let stream = exec.execute(0, ctx.task_ctx()).unwrap();
         Runtime::new().unwrap().block_on(collect(stream)).unwrap();
 
-        read_all_ipc_batches(&std::fs::read(&data_file).unwrap())
+        decode_blocks(&std::fs::read(&data_file).unwrap())
             .iter()
             .flat_map(|batch| {
                 let column = batch
@@ -1443,33 +1465,9 @@ mod test {
         );
     }
 
-    /// Decode every IPC block in a byte buffer written by BufBatchWriter/ShuffleBlockWriter,
-    /// in file order.
-    fn read_all_ipc_batches(data: &[u8]) -> Vec<RecordBatch> {
-        let mut offset = 0;
-        let mut batches = vec![];
-        while offset < data.len() {
-            // First 8 bytes are the IPC length (little-endian u64)
-            let ipc_length =
-                u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap()) as usize;
-            // Skip the 8-byte length prefix; the next 8 bytes are field_count + codec header
-            let block_start = offset + 8;
-            let block_end = block_start + ipc_length;
-            // read_ipc_compressed expects data starting after the 16-byte header
-            // (i.e., after length + field_count), at the codec tag
-            let ipc_data = &data[block_start + 8..block_end];
-            batches.push(read_ipc_compressed(ipc_data).unwrap());
-            offset = block_end;
-        }
-        batches
-    }
-
     /// Total number of rows across all IPC blocks in a byte buffer.
     fn read_all_ipc_blocks(data: &[u8]) -> usize {
-        read_all_ipc_batches(data)
-            .iter()
-            .map(|b| b.num_rows())
-            .sum()
+        decode_blocks(data).iter().map(|b| b.num_rows()).sum()
     }
 
     /// Batches that are already at least `batch_size` rows should bypass the
@@ -1538,7 +1536,7 @@ mod test {
                 .unwrap();
         }
 
-        let blocks = read_all_ipc_batches(&output);
+        let blocks = decode_blocks(&output);
 
         // The full and oversized batches are emitted verbatim as their own blocks,
         // then the partial+full pair coalesces into a full block plus a 30-row tail.
@@ -1619,7 +1617,7 @@ mod test {
         partitioner.shuffle_write().unwrap();
 
         let data = fs::read(&data_file).unwrap();
-        let blocks = read_all_ipc_batches(&data);
+        let blocks = decode_blocks(&data);
 
         // The oversized batch passes through as one 250-row block; the 30 buffered rows
         // then coalesce with the following 100-row batch into a 100-row block plus a

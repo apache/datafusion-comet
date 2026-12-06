@@ -311,7 +311,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--profile", choices=("ci", "debug"))
-    mode.add_argument("--check-depinfo", type=Path)
+    mode.add_argument("--check-depinfo", type=Path, nargs="+")
     parser.add_argument("--github-output", type=Path)
     args = parser.parse_args()
     if args.check_depinfo and args.github_output:
@@ -321,7 +321,8 @@ def main():
                          "rev-parse", "--show-toplevel"], cwd))
     if args.check_depinfo:
         try:
-            check_depinfo(root, args.check_depinfo, os.environ)
+            for depinfo in args.check_depinfo:
+                check_depinfo(root, depinfo, os.environ)
         except (ValueError, OSError, KeyError) as error:
             parser.exit(1, f"{error}\n")
         print("Cargo dependency inputs are covered by the native cache fingerprint.")

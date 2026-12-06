@@ -16,8 +16,8 @@
 // under the License.
 
 use arrow::array::{
-    Array, ArrayBuilder, ArrayRef, BooleanBufferBuilder, GenericStringArray, ListArray,
-    OffsetSizeTrait, StringArray, StringBuilder,
+    Array, ArrayBuilder, ArrayRef, GenericStringArray, ListArray, OffsetSizeTrait, StringArray,
+    StringBuilder,
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer};
 use arrow::datatypes::{DataType, Field};
@@ -37,7 +37,7 @@ use super::regexp_extract_common::{parse_args, ParsedArgs};
 /// non-overlapping match of `pattern`. `idx = 0` returns the entire match. An unmatched
 /// optional group contributes the empty string. No matches yields an empty array. Returns
 /// null when any input is null. Errors when `idx` is out of range for the pattern's group
-/// count.
+/// count and some row matches, as Spark does.
 ///
 /// Note: this uses the Rust `regex` crate, whose syntax differs from Java's regex engine in
 /// some ways. The expression is therefore reported as Incompatible.
@@ -52,6 +52,7 @@ pub fn spark_regexp_extract_all(
             subject,
         } => (regex, group_idx, subject),
         ParsedArgs::NullResult { len } => return Ok(null_result(len)),
+        ParsedArgs::NoMatch { subject } => return Ok(empty_result(subject)),
     };
 
     match subject {
@@ -99,33 +100,28 @@ fn extract_all_array<O: OffsetSizeTrait>(
 ) -> ArrayRef {
     let mut values_builder = StringBuilder::new();
     let mut offsets: Vec<i32> = Vec::with_capacity(array.len() + 1);
-    let mut null_buffer = BooleanBufferBuilder::new(array.len());
     offsets.push(0);
 
     // One set of capture locations serves the whole batch, so no per-match allocation
     // touches the compiled regex's shared group-info Arc from several threads at once.
     let mut locations = regex.capture_locations();
     for i in 0..array.len() {
-        if array.is_null(i) {
-            offsets.push(values_builder.len() as i32);
-            null_buffer.append(false);
-        } else {
+        if !array.is_null(i) {
             for_each_group_match(regex, &mut locations, array.value(i), group_idx, |s| {
                 values_builder.append_value(s)
             });
-            offsets.push(values_builder.len() as i32);
-            null_buffer.append(true);
         }
+        offsets.push(values_builder.len() as i32);
     }
 
     let values = Arc::new(values_builder.finish()) as ArrayRef;
     let field = Arc::new(Field::new("item", DataType::Utf8, true));
-    let nulls = NullBuffer::new(null_buffer.finish());
+    // The result is null exactly where the subject is, so reuse its validity.
     Arc::new(ListArray::new(
         field,
         OffsetBuffer::new(offsets.into()),
         values,
-        Some(nulls),
+        array.nulls().cloned(),
     ))
 }
 
@@ -178,6 +174,25 @@ fn null_result(len: Option<usize>) -> ColumnarValue {
     match len {
         Some(n) => ColumnarValue::Array(null_list_array(n)),
         None => ColumnarValue::Scalar(scalar_null_list()),
+    }
+}
+
+/// An empty list for every non-null row of `subject` and null for every null row.
+fn empty_result(subject: &ColumnarValue) -> ColumnarValue {
+    let field = Arc::new(Field::new("item", DataType::Utf8, true));
+    let values = Arc::new(StringArray::from(Vec::<&str>::new())) as ArrayRef;
+    match subject {
+        ColumnarValue::Array(array) => ColumnarValue::Array(Arc::new(ListArray::new(
+            field,
+            OffsetBuffer::new_zeroed(array.len()),
+            values,
+            array.nulls().cloned(),
+        ))),
+        ColumnarValue::Scalar(s) if s.is_null() => ColumnarValue::Scalar(scalar_null_list()),
+        ColumnarValue::Scalar(_) => {
+            let list = ListArray::new(field, OffsetBuffer::new_zeroed(1), values, None);
+            ColumnarValue::Scalar(ScalarValue::List(Arc::new(list)))
+        }
     }
 }
 
@@ -412,6 +427,72 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("group index"), "{msg}");
         assert!(msg.contains("but got -1"), "{msg}");
+    }
+
+    #[test]
+    fn out_of_range_index_without_a_match_returns_empty_array() {
+        for i in [1, -1] {
+            let result = run(vec![
+                array(vec![Some("abc"), None, Some("def")]),
+                pattern(r"\d+"),
+                idx(i),
+            ])
+            .unwrap();
+            assert_eq!(result, vec![Some(vec![]), None, Some(vec![])]);
+        }
+    }
+
+    #[test]
+    fn out_of_range_index_errors_when_one_row_matches() {
+        let err = call_raw(&[
+            array(vec![Some("abc"), Some("a1"), None]),
+            pattern(r"\d+"),
+            idx(1),
+        ])
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("but got 1"), "{err}");
+    }
+
+    #[test]
+    fn out_of_range_index_on_large_utf8_subject() {
+        let large =
+            |v: Vec<Option<&str>>| ColumnarValue::Array(Arc::new(LargeStringArray::from(v)));
+        let result = run(vec![
+            large(vec![Some("abc"), None]),
+            pattern(r"\d+"),
+            idx(1),
+        ])
+        .unwrap();
+        assert_eq!(result, vec![Some(vec![]), None]);
+        assert!(call_raw(&[large(vec![Some("a1")]), pattern(r"\d+"), idx(1)]).is_err());
+    }
+
+    #[test]
+    fn out_of_range_index_on_all_null_subject_returns_null() {
+        let result = run(vec![array(vec![None, None]), pattern(r"\d+"), idx(1)]).unwrap();
+        assert_eq!(result, vec![None, None]);
+    }
+
+    #[test]
+    fn out_of_range_index_on_scalar_subject() {
+        let scalar = |s: &str| ColumnarValue::Scalar(ScalarValue::Utf8(Some(s.to_string())));
+        let result = run(vec![scalar("abc"), pattern(r"\d+"), idx(1)]).unwrap();
+        assert_eq!(result, vec![Some(vec![])]);
+        let null = ColumnarValue::Scalar(ScalarValue::Utf8(None));
+        let result = run(vec![null, pattern(r"\d+"), idx(1)]).unwrap();
+        assert_eq!(result, vec![None]);
+        assert!(call_raw(&[scalar("a1"), pattern(r"\d+"), idx(1)]).is_err());
+    }
+
+    #[test]
+    fn out_of_range_index_on_unsupported_subject_errors() {
+        let ints = ColumnarValue::Array(Arc::new(arrow::array::Int32Array::from(vec![1])));
+        let err = call_raw(&[ints, pattern(r"\d+"), idx(1)]).err().unwrap();
+        assert!(
+            err.to_string().contains("expects Utf8 or LargeUtf8"),
+            "{err}"
+        );
     }
 
     #[test]

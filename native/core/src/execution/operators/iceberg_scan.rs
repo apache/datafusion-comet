@@ -35,7 +35,8 @@ use datafusion::physical_plan::metrics::{
     BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
 };
 use datafusion::physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
+    DisplayAs, DisplayFormatType, EmptyRecordBatchStream, ExecutionPlan, Partitioning,
+    PlanProperties,
 };
 use futures::{Stream, StreamExt, TryStreamExt};
 use iceberg::arrow::ScanMetrics;
@@ -46,11 +47,16 @@ use iceberg::{Error, ErrorKind};
 use crate::cloud::s3::credential_bridge::AccessMode;
 use crate::execution::jni_api::get_runtime;
 use crate::execution::operators::iceberg_common::load_file_io;
+use crate::execution::operators::iceberg_narrow_types::{
+    stores_narrow_filter_column, FileSchemas, SharedFooters,
+};
 use crate::execution::operators::ExecutionError;
+use crate::parquet::parquet_exec::METADATA_SIZE_HINT;
 use crate::parquet::parquet_support::SparkParquetOptions;
 use crate::parquet::schema_adapter::SparkPhysicalExprAdapterFactory;
 use datafusion_comet_spark_expr::EvalMode;
 use datafusion_physical_expr_adapter::{PhysicalExprAdapter, PhysicalExprAdapterFactory};
+use iceberg::expr::BoundPredicate;
 use iceberg::scan::{FileScanTask, FileScanTaskDeleteFile};
 use iceberg::spec::DataFileFormat;
 
@@ -83,6 +89,9 @@ pub struct IcebergScanExec {
     tasks: Vec<FileScanTask>,
     /// Number of data files to read concurrently
     data_file_concurrency_limit: usize,
+    /// Whether to check each data file's column types before pushing its residual (see
+    /// iceberg_narrow_types)
+    narrow_type_check: bool,
     /// Metrics
     metrics: ExecutionPlanMetricsSet,
 }
@@ -95,6 +104,7 @@ impl IcebergScanExec {
         catalog_name: String,
         tasks: Vec<FileScanTask>,
         data_file_concurrency_limit: usize,
+        narrow_type_check: bool,
     ) -> Result<Self, ExecutionError> {
         let output_schema = schema;
         let plan_properties = Self::compute_properties(Arc::clone(&output_schema), 1);
@@ -109,6 +119,7 @@ impl IcebergScanExec {
             catalog_name,
             tasks,
             data_file_concurrency_limit,
+            narrow_type_check,
             metrics,
         })
     }
@@ -178,6 +189,11 @@ impl IcebergScanExec {
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
         let output_schema = Arc::clone(&self.output_schema);
+        // DPP can leave an empty execution partition so that global aggregates still run.
+        // No files need reading, so do not initialize storage or request catalog credentials.
+        if tasks.is_empty() {
+            return Ok(Box::pin(EmptyRecordBatchStream::new(output_schema)));
+        }
         let file_io = load_file_io(
             &self.catalog_properties,
             &self.metadata_location,
@@ -191,13 +207,39 @@ impl IcebergScanExec {
 
         // Fill delete-file sizes as the first step of the task stream so the stats run on the
         // iceberg runtime alongside the reads, not on the calling executor thread (see
-        // fill_delete_file_sizes).
-        let fill_io = file_io.clone();
+        // fill_delete_file_sizes). Then drop the residual of each data file that stores a
+        // filtered column with a narrower type (see iceberg_narrow_types).
+        let task_io = Arc::new(file_io.clone());
         let concurrency_limit = self.data_file_concurrency_limit;
+        let narrow_type_check = self.narrow_type_check;
+        let narrow_type_splits = metrics.narrow_type_splits.clone();
+        let footers = Arc::new(SharedFooters::new(&tasks));
+        let reader_io = if narrow_type_check {
+            footers.file_io(file_io)
+        } else {
+            file_io
+        };
         let task_stream = futures::stream::once(async move {
             let mut tasks = tasks;
-            Self::fill_delete_file_sizes(&mut tasks, &fill_io, concurrency_limit).await?;
-            Ok::<_, Error>(futures::stream::iter(tasks.into_iter().map(Ok::<_, Error>)))
+            Self::fill_delete_file_sizes(&mut tasks, &task_io, concurrency_limit).await?;
+            let schemas = Arc::new(FileSchemas::new(&tasks, footers));
+            let checked = futures::stream::iter(tasks)
+                .map(move |task| {
+                    let task_io = Arc::clone(&task_io);
+                    let schemas = Arc::clone(&schemas);
+                    let narrow_type_splits = narrow_type_splits.clone();
+                    async move {
+                        if !narrow_type_check
+                            || !stores_narrow_filter_column(&task, &task_io, &schemas).await?
+                        {
+                            return Ok(task);
+                        }
+                        narrow_type_splits.add(1);
+                        Self::rebuild_task(&task, task.deletes().to_vec(), None)
+                    }
+                })
+                .buffer_unordered(concurrency_limit.max(1));
+            Ok::<_, Error>(checked)
         })
         .try_flatten()
         .boxed();
@@ -214,11 +256,11 @@ impl IcebergScanExec {
                 DataFusionError::Execution(format!("Failed to build Iceberg runtime: {e}"))
             })?
         };
-        let reader = iceberg::arrow::ArrowReaderBuilder::new(file_io, iceberg_runtime)
+        let reader = iceberg::arrow::ArrowReaderBuilder::new(reader_io, iceberg_runtime)
             .with_batch_size(batch_size)
             .with_data_file_concurrency_limit(self.data_file_concurrency_limit)
             .with_row_selection_enabled(true)
-            .with_metadata_size_hint(512 * 1024) // Same as DataFusion's default
+            .with_metadata_size_hint(METADATA_SIZE_HINT)
             .build();
 
         // Pass all tasks to iceberg-rust at once to utilize its flatten_unordered
@@ -230,7 +272,7 @@ impl IcebergScanExec {
         let scan_metrics = scan_result.metrics().clone();
         let stream = scan_result.stream();
 
-        let spark_options = SparkParquetOptions::new(EvalMode::Legacy, "UTC", false);
+        let spark_options = SparkParquetOptions::new(EvalMode::Legacy, "UTC");
         let adapter_factory = SparkPhysicalExprAdapterFactory::new(spark_options, None);
 
         let adapted_stream =
@@ -272,14 +314,14 @@ impl IcebergScanExec {
                 // Delete-file sizes are never serialized, so they always arrive as 0. If we ever
                 // trust manifest sizes (pending the unreleased apache/iceberg#12554 fix), skip
                 // already-sized files here instead of asserting.
-                debug_assert_eq!(delete.file_size_in_bytes, 0);
+                debug_assert_eq!(delete.file_size_in_bytes(), 0);
                 // A deletion vector is range-read from content_offset, and iceberg-rust consults
                 // file_size_in_bytes only on the Parquet delete path. Statting the Puffin file
                 // would be one HEAD per file per Spark partition for a value nothing reads.
-                if delete.file_format == DataFileFormat::Puffin {
+                if delete.file_format() == DataFileFormat::Puffin {
                     continue;
                 }
-                needed.insert(delete.file_path.clone());
+                needed.insert(delete.file_path().to_string());
             }
         }
         if needed.is_empty() {
@@ -336,27 +378,50 @@ impl IcebergScanExec {
             let deletes = task
                 .deletes()
                 .iter()
-                .map(|delete| {
-                    let mut delete = delete.clone();
-                    if let Some(&size) = size_map.get(&delete.file_path) {
-                        delete.file_size_in_bytes = size;
-                    }
-                    delete
+                .map(|delete| match size_map.get(delete.file_path()) {
+                    Some(&size) => Self::sized_delete_file(delete, size),
+                    None => Ok(delete.clone()),
                 })
-                .collect::<Vec<_>>();
-            *task = Self::rebuild_task_with_deletes(task, deletes)?;
+                .collect::<Result<Vec<_>, Error>>()?;
+            *task = Self::rebuild_task(task, deletes, task.predicate().cloned())?;
         }
         Ok(())
     }
 
-    /// Rebuilds a [`FileScanTask`] carrying a new set of delete files.
+    /// Copies a delete file with its size set to `size`.
     ///
-    /// `FileScanTask::deletes` is private with no mutator, so the only way to change a task's
-    /// delete files is to construct a fresh task via the builder, forwarding every other field
-    /// through its public accessors. The builder runs `FileScanTask`'s validation on `build()`.
-    fn rebuild_task_with_deletes(
+    /// `FileScanTaskDeleteFile`'s fields are private with no mutator, so, as for the task in
+    /// [`Self::rebuild_task`], the copy goes through the builder, forwarding every other field
+    /// through its public accessors. The builder repeats the delete file's validation on `build()`.
+    fn sized_delete_file(
+        delete: &FileScanTaskDeleteFile,
+        size: u64,
+    ) -> Result<FileScanTaskDeleteFile, Error> {
+        FileScanTaskDeleteFile::builder()
+            .with_file_path(delete.file_path().to_string())
+            .with_file_size_in_bytes(size)
+            .with_file_type(delete.file_type())
+            .with_file_format(delete.file_format())
+            .with_partition_spec_id(delete.partition_spec_id())
+            .with_equality_ids(delete.equality_ids().map(<[i32]>::to_vec))
+            .with_referenced_data_file(delete.referenced_data_file().map(str::to_string))
+            .with_content_offset(delete.content_offset())
+            .with_content_size_in_bytes(delete.content_size_in_bytes())
+            .with_record_count(delete.record_count())
+            .with_key_metadata(delete.key_metadata().map(Box::from))
+            .build()
+    }
+
+    /// Rebuilds a [`FileScanTask`] carrying a new set of delete files and a new residual.
+    ///
+    /// `FileScanTask`'s fields are private with no mutator, so the only way to change a task's
+    /// delete files or predicate is to construct a fresh task via the builder, forwarding every
+    /// other field through its public accessors. The builder runs `FileScanTask`'s validation on
+    /// `build()`.
+    fn rebuild_task(
         task: &FileScanTask,
         deletes: Vec<FileScanTaskDeleteFile>,
+        predicate: Option<BoundPredicate>,
     ) -> Result<FileScanTask, Error> {
         FileScanTask::builder()
             .with_file_size_in_bytes(task.file_size_in_bytes())
@@ -369,7 +434,7 @@ impl IcebergScanExec {
             .with_data_file_format(task.data_file_format())
             .with_schema(task.schema_ref())
             .with_project_field_ids(task.project_field_ids().to_vec())
-            .with_predicate(task.predicate().cloned())
+            .with_predicate(predicate)
             .with_deletes(deletes)
             .with_partition(task.partition().cloned())
             .with_partition_spec(task.partition_spec().cloned())
@@ -389,6 +454,9 @@ struct IcebergScanMetrics {
     num_splits: Count,
     /// Total bytes read from storage
     bytes_scanned: Count,
+    /// Splits whose residual was not pushed because their data file stores a filtered column
+    /// with a narrower type (see iceberg_narrow_types)
+    narrow_type_splits: Count,
 }
 
 impl IcebergScanMetrics {
@@ -397,6 +465,7 @@ impl IcebergScanMetrics {
             baseline: BaselineMetrics::new(metrics, 0),
             num_splits: MetricBuilder::new(metrics).counter("num_splits", 0),
             bytes_scanned: MetricBuilder::new(metrics).counter("bytes_scanned", 0),
+            narrow_type_splits: MetricBuilder::new(metrics).counter("narrow_type_splits", 0),
         }
     }
 }
@@ -523,28 +592,15 @@ impl fmt::Debug for IcebergScanExec {
             .field("catalog_name", &self.catalog_name)
             .field(
                 "catalog_properties",
-                &RedactedProperties(&self.catalog_properties),
+                &super::RedactedValues(&self.catalog_properties),
             )
             .field("num_tasks", &self.tasks.len())
             .field(
                 "data_file_concurrency_limit",
                 &self.data_file_concurrency_limit,
             )
+            .field("narrow_type_check", &self.narrow_type_check)
             .finish_non_exhaustive()
-    }
-}
-
-/// Wraps a property map so `Debug` shows keys but elides values, since the unfiltered FileIO bag
-/// may contain bearer tokens and OAuth secrets.
-struct RedactedProperties<'a>(&'a HashMap<String, String>);
-
-impl fmt::Debug for RedactedProperties<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut m = f.debug_map();
-        for k in self.0.keys() {
-            m.key(k).value(&"<redacted>");
-        }
-        m.finish()
     }
 }
 
@@ -630,7 +686,7 @@ mod tests {
             Field::new("a", DataType::Int64, false),
             Field::new("b", DataType::Int64, false),
         ]));
-        let mut options = super::SparkParquetOptions::new(super::EvalMode::Legacy, "UTC", false);
+        let mut options = super::SparkParquetOptions::new(super::EvalMode::Legacy, "UTC");
         options.case_sensitive = true;
         let factory = super::SparkPhysicalExprAdapterFactory::new(options, None);
         for name in ["a", "b"] {
@@ -690,19 +746,42 @@ mod tests {
     }
 
     fn delete_file(path: &str) -> FileScanTaskDeleteFile {
-        FileScanTaskDeleteFile {
-            file_path: path.to_string(),
-            file_type: DataContentType::PositionDeletes,
-            file_format: DataFileFormat::Parquet,
-            file_size_in_bytes: 0,
-            partition_spec_id: 0,
-            equality_ids: None,
-            referenced_data_file: None,
-            content_offset: None,
-            content_size_in_bytes: None,
-            record_count: None,
-            key_metadata: None,
-        }
+        FileScanTaskDeleteFile::builder()
+            .with_file_path(path.to_string())
+            .with_file_type(DataContentType::PositionDeletes)
+            .with_file_format(DataFileFormat::Parquet)
+            .with_file_size_in_bytes(0)
+            .with_partition_spec_id(0)
+            .build()
+            .unwrap()
+    }
+
+    // The sized copy differs from the original in its size alone. Every optional field is set, so
+    // one the copy failed to forward would show up as a difference.
+    #[test]
+    fn sized_delete_file_keeps_every_other_field() {
+        let original = FileScanTaskDeleteFile::builder()
+            .with_file_path("s3://bucket/eq-delete.parquet".to_string())
+            .with_file_type(DataContentType::EqualityDeletes)
+            .with_file_format(DataFileFormat::Parquet)
+            .with_file_size_in_bytes(0)
+            .with_partition_spec_id(3)
+            .with_equality_ids(Some(vec![1, 4]))
+            .with_referenced_data_file(Some("s3://bucket/data.parquet".to_string()))
+            .with_content_offset(Some(4))
+            .with_content_size_in_bytes(Some(40))
+            .with_record_count(Some(7))
+            .with_key_metadata(Some(Box::from(&b"key"[..])))
+            .build()
+            .unwrap();
+
+        let sized = IcebergScanExec::sized_delete_file(&original, 1234).unwrap();
+
+        assert_eq!(sized.file_size_in_bytes(), 1234);
+        assert_eq!(
+            IcebergScanExec::sized_delete_file(&sized, 0).unwrap(),
+            original
+        );
     }
 
     // A delete file we cannot stat must fail the scan, not be silently read with a missing/0 size.
@@ -720,7 +799,7 @@ mod tests {
             result.is_err(),
             "expected an error when a delete file cannot be statted"
         );
-        assert_eq!(tasks[0].deletes()[0].file_size_in_bytes, 0);
+        assert_eq!(tasks[0].deletes()[0].file_size_in_bytes(), 0);
     }
 
     // The real on-disk size is filled in from the FileIO, replacing the 0 placeholder.
@@ -738,7 +817,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(tasks[0].deletes()[0].file_size_in_bytes, bytes.len() as u64);
+        assert_eq!(
+            tasks[0].deletes()[0].file_size_in_bytes(),
+            bytes.len() as u64
+        );
     }
 
     // A present-but-undersized delete file (0-byte object, truncated write, or a HEAD with no
@@ -757,7 +839,7 @@ mod tests {
             result.is_err(),
             "expected an error when a delete file is below the Parquet footer minimum"
         );
-        assert_eq!(tasks[0].deletes()[0].file_size_in_bytes, 0);
+        assert_eq!(tasks[0].deletes()[0].file_size_in_bytes(), 0);
     }
 
     // No deletes means no stats and no error.

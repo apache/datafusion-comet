@@ -38,6 +38,12 @@ To assign yourself an issue, comment `take` on the issue. To unassign yourself, 
 
 We use [GitHub issues](https://github.com/apache/datafusion-comet/issues) for bug reports and feature requests.
 
+## Using AI tools
+
+AI coding tools are welcome. See [AI-Assisted Contributions](ai_assisted_contributions.md) for what
+the project expects when you use them. In short, you are responsible for what you submit, and a
+human must approve every pull request.
+
 ## Asking for Help
 
 The Comet project uses the same Slack and Discord channels as the main Apache DataFusion project. See details at
@@ -48,8 +54,8 @@ The Comet project uses the same Slack and Discord channels as the main Apache Da
 The Comet contributors hold regular video calls where new and current contributors are welcome to ask questions and
 coordinate on issues that they are working on.
 
-The call is held weekly on Thursdays from 4:00 PM to 5:00 PM PST (America/Los_Angeles). Join via the
-[Google Meet video call link](https://meet.google.com/hjb-waqs-hfv), or add the meeting to your
+The call is held weekly on Fridays at 10:00 AM Pacific Time (America/Los_Angeles). Join via the
+[Google Meet video call link](https://meet.google.com/bxo-sozo-ttr), or add the meeting to your
 calendar by subscribing to the [Comet community meeting Google Calendar].
 
 See the [Comet community meeting notes] for more information.

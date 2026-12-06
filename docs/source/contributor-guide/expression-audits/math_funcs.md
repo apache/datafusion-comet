@@ -39,13 +39,14 @@
 
 ## `/`
 
-- Spark 3.4.3, 3.5.8, 4.0.1, 4.1.1 (audited 2026-05-27): `Divide(left, right, evalMode)`. Non-ANSI mode wraps the divisor in `If(EqualTo(right, 0), null, right)` so DataFusion never throws. Decimal output is wrapped in `CheckOverflow(failOnError = ANSI)`; ANSI surfaces `NUMERIC_VALUE_OUT_OF_RANGE`, non-ANSI returns NULL.
+- Spark 3.4.3, 3.5.8, 4.0.1, 4.1.1 (audited 2026-05-27): `Divide(left, right, evalMode)`. In non-ANSI mode, Comet evaluates the divisor once and replaces zero with NULL before division. For decimal results, `CheckOverflow(failOnError = ANSI)` raises `NUMERIC_VALUE_OUT_OF_RANGE` on overflow in ANSI mode and returns NULL otherwise.
 
 ## CheckOverflow (internal)
 
 Internal decimal wrapper emitted around every decimal `+ - * /`, `sum`, and `avg` result to null out (non-ANSI) or raise on (ANSI) values that exceed the declared precision. Native impl: `math_funcs/internal/checkoverflow.rs`.
 
 - Performance (tuned 2026-07-15, PR [#4937](https://github.com/apache/datafusion-comet/pull/4937)): both the ANSI and non-ANSI paths share a no-overflow fast path built on `is_valid_decimal_precision`, a small inlined bounds check scanned with `all` (short-circuits at the first overflow). When nothing overflows (the common shape) the input buffers are reused via `to_data()` (cheap Arc metadata clone) instead of allocating through `null_if_overflow_precision` (non-ANSI) or running the heavier per-value `validate_decimal_precision` (ANSI). The ANSI path only falls back to `validate_decimal_precision` when an overflow is present, to build the precise Spark error. ~10% faster on the no-overflow shape, ~17% with nulls, and ~69% faster for ANSI no-overflow (down to parity with non-ANSI); overflow shapes unchanged. Benchmark: `benches/check_overflow.rs`.
+- Performance (tuned 2026-11-16, PR [#7658](https://github.com/apache/datafusion-comet/pull/7658)): the no-overflow scan reads every slot of the values buffer, null or not, with one unsigned comparison per value against the shifted precision bounds, instead of iterating `Option`s through the null bitmap. A null slot can hold any value, so the scan reads a slot's validity bit only at a value that doesn't fit and resumes after a null one. Benchmark: `benches/check_overflow.rs`, which gains dense-null, ANSI-with-nulls, last-row-overflow and out-of-range-null-slot shapes.
 
 ## abs
 
@@ -149,7 +150,7 @@ Internal fused expression that replaces the `CheckOverflow(Cast(expr, Decimal128
 ## greatest
 
 - Spark 3.4.3, 3.5.8, 4.0.1, 4.1.1 (audited 2026-05-27): NULL-skipping variadic. Wired as `CometScalarFunction("greatest")` to DataFusion's `GreatestFunc`. Comet does not gate input types, so interval inputs and other Spark-only orderings rely on the native UDF accepting them; no explicit fallback path.
-- Current status: `FLOAT` and `DOUBLE` arguments, and arrays and structs with a floating-point leaf, use the native `SparkGreatestLeast` UDF in both floating-point modes. It follows `SQLOrderingUtil` at any depth (all NaNs equal and greater than non-NaN values, signed zeros equal) and replaces its result only with a strictly greater argument, so the first of equal arguments is returned. Other types use DataFusion's `GreatestFunc`.
+- Current status: `FLOAT` and `DOUBLE` arguments, and all arrays and structs, use the native `SparkGreatestLeast` UDF in both floating-point modes. It follows `SQLOrderingUtil` at any depth (all NaNs equal and greater than non-NaN values, signed zeros equal), orders a null inside an array or struct before every other value, and replaces its result only with a strictly greater argument, so the first of equal arguments is returned. Other types use DataFusion's `GreatestFunc`.
 
 ## hex
 
@@ -158,11 +159,11 @@ Internal fused expression that replaces the `CheckOverflow(Cast(expr, Decimal128
 ## least
 
 - Spark 3.4.3, 3.5.8, 4.0.1, 4.1.1 (audited 2026-05-27): mirror of `greatest`; same caveats. Spark 4.1.1 adds `contextIndependentFoldable` (no Comet impact).
-- Current status: mirror of `greatest`. Floating-point arguments, including nested ones, use `SparkGreatestLeast` and return the first of equal arguments; other types use DataFusion's `LeastFunc`.
+- Current status: mirror of `greatest`. Floating-point arguments and all arrays and structs use `SparkGreatestLeast`, which returns the first of equal arguments and, as Spark does, orders a null inside an array or struct first. DataFusion's `LeastFunc` orders such a null last, so it is used only for other types.
 
 ## ln
 
-- Spark 3.4.3, 3.5.8, 4.0.1, 4.1.1 (audited 2026-05-27): registry alias for `Log`. Comet wires through `CometLog` to DataFusion `ln` with a `nullIfNegative` rewrite to match Spark's NULL behaviour for `x <= 0`.
+- Spark 3.4.3, 3.5.8, 4.0.1, 4.1.1 (audited 2026-05-27): registry alias for `Log`. For `ln`, `log10` and `log2`, Comet evaluates the argument once and replaces non-positive values with NULL before calling the corresponding DataFusion function.
 
 ## log
 
@@ -264,7 +265,7 @@ Internal fused expression that replaces the `CheckOverflow(Cast(expr, Decimal128
 
 ## try_divide
 
-- Spark 3.4.3, 3.5.8, 4.0.1, 4.1.1 (audited 2026-05-27): `TryDivide` rewrites to `Divide(.., EvalMode.TRY)`. The `nullIfWhenPrimitive` wrapper swaps zero divisors to NULL; integer / float divide uses `checked_div`; decimal uses `decimal_div` + `CheckOverflow(failOnError = false)` returning NULL.
+- Spark 3.4.3, 3.5.8, 4.0.1, 4.1.1 (audited 2026-05-27): `TryDivide` rewrites to `Divide(.., EvalMode.TRY)`. Comet evaluates the divisor once and returns NULL when it is zero. Integer and floating-point division use `checked_div`. Decimal division uses `decimal_div` and `CheckOverflow(failOnError = false)` to return NULL on overflow.
 
 ## try_multiply
 
