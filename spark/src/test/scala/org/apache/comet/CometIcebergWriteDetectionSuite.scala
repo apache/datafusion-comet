@@ -25,6 +25,8 @@ import org.scalactic.source.Position
 import org.scalatest.Tag
 
 import org.apache.hadoop.conf.Configuration
+import org.apache.hadoop.fs.LocalFileSystem
+import org.apache.hadoop.util.VersionInfo
 import org.apache.iceberg.{PartitionSpec, StructLike, TableMetadata, TableOperations}
 import org.apache.iceberg.aws.s3.S3FileIO
 import org.apache.iceberg.catalog.TableIdentifier
@@ -818,6 +820,7 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
     val key = CometConf.COMET_S3_COMPLIANT_SCHEMES_KEY
     withSQLConf(
       "fs.blob.impl" -> classOf[BlobSchemeFileSystem].getName,
+      "fs.localalias.impl" -> classOf[LocalFileSystem].getName,
       "fs.plain.impl" -> "org.apache.hadoop.fs.s3a.S3AFileSystem") {
       withDetectionCatalog { _ =>
         def check(table: String, reason: Option[String]): Unit = {
@@ -829,15 +832,17 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
           }
         }
 
-        withSQLConf(key -> " BLOB, minio, plain, gs, oss, hdfs ") {
+        withSQLConf(key -> " BLOB, minio, plain, localalias, gs, oss, hdfs ") {
           val locations = Seq(
             "alias_write" -> "blob://target.bucket/data",
             "missing_fs" -> "minio://target.bucket/data",
             "plain_s3a" -> "plain://target.bucket/data",
+            "non_s3a" -> "localalias://target.bucket/data",
             "mixed_case" -> "BLOB://target.bucket/data",
             "hostless" -> "blob:///target.bucket/data",
             "opaque" -> "blob:target.bucket/data",
             "empty_bucket" -> "blob:///data",
+            "no_java_host" -> "blob://target.123/data",
             "port" -> "blob://target.bucket:9000/data",
             "invalid_path" -> "blob://target.bucket/data%xx",
             "gs" -> "gs://target.bucket/data",
@@ -849,10 +854,12 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
           check("alias_write", None)
           check("missing_fs", Some("requires an S3A-based Hadoop FileSystem for that alias"))
           check("plain_s3a", Some("requires an S3A-based Hadoop FileSystem for that alias"))
+          check("non_s3a", Some("requires an S3A-based Hadoop FileSystem for that alias"))
           check("mixed_case", Some("unsupported storage scheme: BLOB"))
-          Seq("hostless", "opaque", "empty_bucket", "port", "invalid_path").foreach { table =>
-            check(table, Some("requires a valid URI with a bucket in its authority"))
-          }
+          Seq("hostless", "opaque", "empty_bucket", "no_java_host", "port", "invalid_path")
+            .foreach { table =>
+              check(table, Some("requires a valid URI with a bucket in its authority"))
+            }
           check("gs", Some("whose fs.gs.* Hadoop configuration is not forwarded"))
           check("oss", Some("unsupported storage scheme: oss"))
           check("hdfs", Some("unsupported storage scheme: hdfs"))
@@ -898,6 +905,10 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
       Seq(s"${prefix}encryption.algorithm" -> "DSSE-KMS") -> "encryption.algorithm",
       Seq(s"${prefix}aws.credentials.provider" ->
         "org.apache.hadoop.fs.s3a.AnonymousAWSCredentialsProvider") -> "aws.credentials.provider",
+      Seq(
+        "s3.comet.credential.provider.class" ->
+          "org.apache.comet.cloud.s3.HadoopS3ACredentialProviderAdapter") ->
+        "S3 alias writes require Comet to resolve the S3A credential provider list",
       Seq("s3.acl" -> "public-read") -> "unsupported S3 FileIO setting: s3.acl")
     cases.foreach { case (settings, reason) =>
       withDetectionCatalog { _ =>
@@ -1366,6 +1377,34 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
     assert(coreDefault.get("fs.s3a.aws.credentials.provider") == simple)
     assert(
       !CometIcebergNativeWrite.usesS3ACredentialAdapter(coreDefault, Map.empty, Some("target")))
+  }
+
+  test("S3 alias writes validate the provider class the running Hadoop version loads") {
+    val simple = "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider"
+    val legacy = "com.example.LegacyProvider"
+    val builtIn = "com.amazonaws.auth.EnvironmentVariableCredentialsProvider"
+    val mapping = "fs.s3a.aws.credentials.provider.mapping"
+    val bucketMapping = "fs.s3a.bucket.target.bucket.aws.credentials.provider.mapping"
+    val supportsMapping = !VersionInfo.getVersion.startsWith("3.3.")
+
+    def uses(provider: String, settings: (String, String)*): Boolean = {
+      val conf = new Configuration(false)
+      conf.set("fs.s3a.bucket.target.bucket.aws.credentials.provider", provider)
+      settings.foreach { case (key, value) => conf.set(key, value) }
+      CometIcebergNativeWrite.usesS3ACredentialAdapter(
+        conf,
+        Map.empty,
+        Some("target.bucket"),
+        alias = true)
+    }
+
+    assert(uses(simple))
+    assert(uses(legacy, mapping -> s"$legacy=$simple") == supportsMapping)
+    assert(
+      uses(legacy, mapping -> s"$legacy=$builtIn", bucketMapping -> s"$legacy=$simple") ==
+        supportsMapping)
+    assert(uses(simple, mapping -> s"$simple=$legacy") == !supportsMapping)
+    assert(!uses(builtIn, mapping -> s"$builtIn=$simple"))
   }
 
   test("the write proto signs through the S3A adapter and carries the translated encryption") {

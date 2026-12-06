@@ -250,6 +250,25 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
     "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider",
     "org.apache.hadoop.fs.s3a.TemporaryAWSCredentialsProvider")
 
+  // Hadoop's CredentialProviderListFactory tries these built-in mappings before user mappings.
+  // None of their targets is safe for alias writes.
+  private val S3ABuiltInProviderMappingSources: Set[String] = Set(
+    "com.amazonaws.auth.AnonymousAWSCredentials",
+    "com.amazonaws.auth.EC2ContainerCredentialsProviderWrapper",
+    "com.amazonaws.auth.InstanceProfileCredentialsProvider",
+    "com.amazonaws.auth.EnvironmentVariableCredentialsProvider",
+    "com.amazonaws.auth.profile.ProfileCredentialsProvider")
+
+  private lazy val s3aResolvesProviderMappings: Boolean =
+    try {
+      IcebergReflection
+        .loadClass("org.apache.hadoop.fs.s3a.Constants")
+        .getField("AWS_CREDENTIALS_PROVIDER_MAPPING")
+      true
+    } catch {
+      case _: ClassNotFoundException | _: NoSuchFieldException | _: LinkageError => false
+    }
+
   private val HadoopCredentialStoreKey = "hadoop.security.credential.provider.path"
 
   // Every suffix the gate can admit. Their per-bucket spellings resolve through this set even
@@ -1080,19 +1099,24 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
         .map(hadoopConf.getTrimmedStrings(_).toSeq.filter(_.nonEmpty))
     // Hadoop 3.4 resolves each name through this mapping, and fails the write on an entry that
     // is not one non-empty name and value.
-    val mapping = setting(S3ACredentialProviderMappingSuffix)
-      .getOrElse(Nil)
-      .map(_.split("=", -1).map(_.trim))
+    val mapping = if (alias && !s3aResolvesProviderMappings) {
+      Nil
+    } else {
+      setting(S3ACredentialProviderMappingSuffix).getOrElse(Nil).map(_.split("=", -1).map(_.trim))
+    }
     !fileIOProperties.get(CometS3CredentialProviderClassProperty).exists(_.trim.nonEmpty) &&
     mapping.forall(pair => pair.length == 2 && pair.forall(_.nonEmpty)) &&
     setting(S3ACredentialProviderSuffix).exists { names =>
       val mapped = mapping.map(pair => pair(0) -> pair(1)).toMap
       names.nonEmpty && names.forall { name =>
         val effective = mapped.getOrElse(name, name)
-        !AnonymousS3ACredentialProviders.contains(name) &&
-        !AnonymousS3ACredentialProviders.contains(effective) &&
-        (!alias || (AliasS3ACredentialProviders.contains(name) &&
-          AliasS3ACredentialProviders.contains(effective)))
+        if (alias) {
+          !S3ABuiltInProviderMappingSources.contains(name) &&
+          AliasS3ACredentialProviders.contains(effective)
+        } else {
+          !AnonymousS3ACredentialProviders.contains(name) &&
+          !AnonymousS3ACredentialProviders.contains(effective)
+        }
       }
     }
   }

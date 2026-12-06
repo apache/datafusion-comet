@@ -23,6 +23,7 @@ import java.util.concurrent.atomic.AtomicReference
 
 import scala.jdk.CollectionConverters._
 
+import org.apache.hadoop.util.VersionInfo
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.comet.{CometIcebergNativeScanExec, CometIcebergWriteExec}
 import org.apache.spark.sql.execution.SparkPlan
@@ -374,6 +375,46 @@ class IcebergReadFromS3Suite
 
   private def wroteWithComet(plans: Seq[SparkPlan]): Boolean =
     plans.exists(p => collectWithSubqueries(p) { case w: CometIcebergWriteExec => w }.nonEmpty)
+
+  test("S3-compatible Iceberg writes use the S3A credential provider mapping") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    assume(
+      !VersionInfo.getVersion.startsWith("3.3."),
+      "S3A provider mappings require Hadoop 3.4+")
+    val bucket = "alias-mapped-provider"
+    createBucketIfNotExists(bucket)
+    withTempIcebergDir { warehouse =>
+      val catalog = "alias_mapped_provider_cat"
+      val credentials = s"spark.sql.catalog.$catalog.hadoop.fs.s3a.bucket.$bucket.aws.credentials"
+      val original = classOf[BlobOnlyCredentialsProvider].getName
+      val simple = "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider"
+      val nativeTable = s"$catalog.db.native_write"
+      val jvmTable = s"$catalog.db.jvm_write"
+
+      withSQLConf(
+        s"spark.sql.catalog.$catalog" -> "org.apache.iceberg.spark.SparkCatalog",
+        s"spark.sql.catalog.$catalog.type" -> "hadoop",
+        s"spark.sql.catalog.$catalog.warehouse" -> warehouse.getAbsolutePath,
+        s"$credentials.provider" -> original,
+        s"$credentials.provider.mapping" -> s"$original=$simple",
+        CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "false",
+        CometConf.COMET_ICEBERG_NATIVE_WRITE_ENABLED.key -> "true",
+        CometConf.COMET_EXEC_LOCAL_TABLE_SCAN_ENABLED.key -> "true") {
+        spark.sql(
+          s"CREATE TABLE $nativeTable (id INT) USING iceberg " +
+            s"TBLPROPERTIES ('write.data.path'='blob://$bucket/native')")
+        spark.sql(
+          s"CREATE TABLE $jvmTable (id INT) USING iceberg " +
+            s"TBLPROPERTIES ('write.data.path'='blob://$bucket/jvm')")
+        val plans = capturePlans(spark) { spark.sql(s"INSERT INTO $nativeTable VALUES (1), (2)") }
+        assert(wroteWithComet(plans), plans.mkString("\n--\n"))
+        withSQLConf(CometConf.COMET_ICEBERG_NATIVE_WRITE_ENABLED.key -> "false") {
+          spark.sql(s"INSERT INTO $jvmTable VALUES (1), (2)")
+        }
+        checkAnswer(spark.table(nativeTable), spark.table(jvmTable))
+      }
+    }
+  }
 
   test(
     "S3-compatible Iceberg writes fall back with conflicting endpoints or URI-aware providers") {
