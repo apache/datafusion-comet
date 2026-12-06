@@ -62,10 +62,10 @@ import org.apache.comet.{CometConf, CometExecIterator, CometRuntimeException, Co
 import org.apache.comet.CometSparkSessionExtensions.{isCometShuffleEnabled, withFallbackReason}
 import org.apache.comet.parquet.{CometParquetUtils, HadoopFileOutput}
 import org.apache.comet.rules.CometExecRule
-import org.apache.comet.serde.{CometCollectBuffer, CometOperatorSerde, Compatible, OperatorOuterClass, QueryContextInterner, SupportLevel, Unsupported}
+import org.apache.comet.serde.{CometCollectBuffer, CometOperatorSerde, Compatible, Incompatible, OperatorOuterClass, QueryContextInterner, SupportLevel, Unsupported}
 import org.apache.comet.serde.OperatorOuterClass.{AggregateMode => CometAggregateMode, Operator}
 import org.apache.comet.serde.QueryPlanSerde
-import org.apache.comet.serde.QueryPlanSerde.{aggExprToProto, exprToProto, hasNonDefaultStringCollation, isStringCollationType, supportedSortType}
+import org.apache.comet.serde.QueryPlanSerde.{aggExprToProto, exprToProto, hasNonDefaultStringCollation, isStringCollationType, laterSortKeyThatCanFail, supportedSortType}
 import org.apache.comet.serde.operator.CometSink
 import org.apache.comet.shims.MergeRowsMetricsShim
 
@@ -1585,6 +1585,30 @@ object CometSortExec extends CometOperatorSerde[SortExec] {
 
   override def enabledConfig: Option[ConfigEntry[Boolean]] =
     Some(CometConf.COMET_EXEC_SORT_ENABLED)
+
+  /**
+   * Spark's sorter computes only the first sort key for every row and evaluates a later key only
+   * when the earlier keys tie, while the native sort evaluates every key over the whole batch
+   * (https://github.com/apache/datafusion-comet/issues/7470). A later key that the child's
+   * partitioning already computed, such as a key of the range exchange beneath a global sort, was
+   * evaluated by Spark for every row, so it does not count.
+   */
+  override def getSupportLevel(op: SortExec): SupportLevel = {
+    laterSortKeyThatCanFail(op.sortOrder, partitionedBy(op.child.outputPartitioning, _)).foreach {
+      s =>
+        return Incompatible(
+          Some(s"sort key ${s.child.sql} can fail on rows that Spark's ordering skips"))
+    }
+    Compatible()
+  }
+
+  private def partitionedBy(partitioning: Partitioning, key: Expression): Boolean =
+    partitioning match {
+      case RangePartitioning(ordering, _) => ordering.exists(_.child.semanticEquals(key))
+      case HashPartitioning(expressions, _) => expressions.exists(_.semanticEquals(key))
+      case PartitioningCollection(partitionings) => partitionings.exists(partitionedBy(_, key))
+      case _ => false
+    }
 
   override def convert(
       op: SortExec,
