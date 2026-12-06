@@ -1490,14 +1490,19 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
    * filter's or a join's condition, a join's keys and an aggregation's results are uncertain:
    * their sharing depends on the Spark version, whole-stage codegen or the join side. Other
    * operators, such as an expand, a generate or a window, are uncertain as a conservative
-   * default.
+   * default. Nothing is certain in the NO_CODEGEN factory mode, whose interpreted projections
+   * evaluate a shared subexpression only when an expression asks for it.
    */
   def withSharedSubexpressions[T](
       expressions: Seq[Expression],
       alwaysShared: Boolean = false,
-      certain: Boolean)(f: => T): T =
+      certain: Boolean)(f: => T): T = {
+    val interpreted = SQLConf.get
+      .getConfString(SQLConf.CODEGEN_FACTORY_MODE.key)
+      .equalsIgnoreCase(CodegenObjectFactoryMode.NO_CODEGEN.toString)
     sharedSubexpressions.withValue(
-      Some(new SharedSubexpressions(expressions, alwaysShared, certain)))(f)
+      Some(new SharedSubexpressions(expressions, alwaysShared, certain && !interpreted)))(f)
+  }
 
   /**
    * Why an expression falls back where it would skip an argument holding a shared subexpression
