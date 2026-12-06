@@ -220,6 +220,29 @@ class IcebergWriteProtoTranslationSuite extends AnyFunSuite {
     }
   }
 
+  // -- column index truncation length ----------------------------------------
+
+  test("column index truncate length defaults to iceberg-java's 64") {
+    assert(buildParquetSettings(Map.empty, TestCreatedBy).getColumnIndexTruncateLength == 64)
+  }
+
+  test("column index truncate length is read the way Configuration.getInt reads a decimal") {
+    Seq("8" -> 8, " 16 " -> 16, "+32" -> 32, "0064" -> 64).foreach { case (raw, expected) =>
+      val props = Map(Keys.ColumnIndexTruncateLength -> raw)
+      assert(columnIndexTruncateLengthRejection(props).isEmpty, raw)
+      assert(buildParquetSettings(props, TestCreatedBy).getColumnIndexTruncateLength == expected)
+    }
+  }
+
+  test("columnIndexTruncateLengthRejection declines what the native writer cannot read") {
+    Seq("0", "-1", "0x20", "${len}", "abc", "", "2147483648").foreach { raw =>
+      val props = Map(Keys.ColumnIndexTruncateLength -> raw)
+      assert(columnIndexTruncateLengthRejection(props).isDefined, raw)
+      intercept[IllegalArgumentException](buildParquetSettings(props, TestCreatedBy))
+    }
+    assert(columnIndexTruncateLengthRejection(Map.empty).isEmpty)
+  }
+
   // -- metrics modes are not translated --------------------------------------
 
   test("metrics-mode properties do not shape the parquet settings") {

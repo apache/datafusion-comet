@@ -21,6 +21,7 @@ package org.apache.comet
 
 import java.io.File
 import java.lang.reflect.Modifier
+import java.nio.charset.StandardCharsets
 import java.nio.file.{FileAlreadyExistsException, Files}
 import java.sql.Timestamp
 import java.util.concurrent.{ConcurrentHashMap, ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
@@ -3358,7 +3359,7 @@ class CometIcebergWriteActionSuite
       "parquet.write.support.class" -> "org.apache.parquet.hadoop.example.GroupWriteSupport",
       "parquet.writer.max-padding" -> "8388608",
       "parquet.writer.version" -> "PARQUET_2_0")
-    // UnsupportedParquetMrKeys falls back on the first, and parquet.enable.dictionary is read
+    // ParquetMrKeysReadByWriter translates the first, and parquet.enable.dictionary is read
     // from the table properties under its own rule.
     val gated = Set("parquet.columnindex.truncate.length", "parquet.enable.dictionary")
     // Codec-level side channels, which change only compressed bytes.
@@ -3381,8 +3382,8 @@ class CometIcebergWriteActionSuite
     val unclassified = declared -- inert.keySet -- gated -- sideChannels
     assert(
       unclassified.isEmpty,
-      "classify these parquet-mr keys here, and add any that iceberg-java's writer reads to " +
-        s"UnsupportedParquetMrKeys: ${unclassified.toSeq.sorted.mkString(", ")}")
+      "classify these parquet-mr keys here, and translate any that iceberg-java's writer reads " +
+        s"through ParquetMrKeysReadByWriter: ${unclassified.toSeq.sorted.mkString(", ")}")
 
     withIcebergCatalog { warehouseDir =>
       // One Parquet file read back as one task, so every write sees the same rows in the same
@@ -3600,6 +3601,142 @@ class CometIcebergWriteActionSuite
       assert(
         native.getString(1) == "zzzzzzzzzzzzzzz{",
         "upper bound is the truncated prefix with the last code point incremented")
+    }
+  }
+
+  /** The column index min/max bytes of `column` in every page of every data file of `table`. */
+  private def columnIndexBoundBytes(
+      table: String,
+      column: String): Seq[(Array[Byte], Array[Byte])] =
+    spark
+      .sql(s"SELECT file_path FROM $catalog.$ns.$table.files")
+      .collect()
+      .toSeq
+      .flatMap { row =>
+        val reader = ParquetFileReader.open(
+          HadoopInputFile
+            .fromPath(new HadoopPath(row.getString(0)), spark.sessionState.newHadoopConf()))
+        try {
+          reader.getFooter.getBlocks.asScala.toSeq.flatMap { block =>
+            block.getColumns.asScala.toSeq.filter(_.getPath.toDotString == column).flatMap {
+              chunk =>
+                val index = reader.readColumnIndex(chunk)
+                assert(index != null, s"$column has no column index")
+                def bytes(b: java.nio.ByteBuffer) = {
+                  val d = b.duplicate()
+                  val out = new Array[Byte](d.remaining())
+                  d.get(out)
+                  out
+                }
+                index.getMinValues.asScala.toSeq
+                  .map(bytes)
+                  .zip(index.getMaxValues.asScala.toSeq.map(bytes))
+            }
+          }
+        } finally reader.close()
+      }
+
+  private def columnIndexBounds(table: String, column: String): Seq[(String, String)] =
+    columnIndexBoundBytes(table, column).map { case (min, max) =>
+      (new String(min, StandardCharsets.UTF_8), new String(max, StandardCharsets.UTF_8))
+    }
+
+  test("native acceleration: parquet.columnindex.truncate.length matches the JVM writer") {
+    assumeNativeAcceleration()
+    withIcebergCatalog { _ =>
+      // Both values are longer than the 8-byte limit but shorter than the default 64, so the
+      // column index bounds show whether the setting reached each writer. The manifest metrics
+      // come from the footer statistics, which the setting does not touch.
+      val (native, jvm) = manifestMetricsParity(
+        "colidx",
+        t => Seq(s"""
+          CREATE TABLE $t (id INT, s STRING) USING iceberg
+          TBLPROPERTIES ('parquet.columnindex.truncate.length'='8')
+        """),
+        t => s"""
+          INSERT INTO $t VALUES
+            (1, 'aaaaaaaaaaaaAAAA'),
+            (2, 'zzzzzzzzzzzzZZZZ')
+        """,
+        f => s"""
+          SELECT
+            min(readable_metrics.s.lower_bound),
+            max(readable_metrics.s.upper_bound),
+            sum(readable_metrics.s.value_count)
+          FROM $f
+        """)
+      assert(native == jvm, s"native $native != jvm $jvm")
+      checkAnswer(
+        spark.table(s"$catalog.$ns.colidx_native"),
+        spark.table(s"$catalog.$ns.colidx_jvm").collect().toSeq)
+      // Spark may write each row to its own file, so compare the pages of all files, sorted.
+      val nativeBounds = columnIndexBounds("colidx_native", "s").sorted
+      assert(nativeBounds == columnIndexBounds("colidx_jvm", "s").sorted)
+      assert(
+        nativeBounds.forall { case (min, max) => min.length == 8 && max.length == 8 },
+        s"expected 8-byte truncated bounds, got $nativeBounds")
+      assert(nativeBounds.head._1 == "aaaaaaaa" && nativeBounds.last._2 == "zzzzzzz{")
+    }
+  }
+
+  test(
+    "native acceleration: parquet.columnindex.truncate.length keeps non-ASCII and binary " +
+      "column index bounds valid") {
+    assumeNativeAcceleration()
+    withIcebergCatalog { _ =>
+      // The two writers truncate these differently (see the accepted divergences in the user
+      // guide), so the bounds are not compared with each other. Each writer's bounds must still
+      // be truncated and contain every value of the page. Values: multi-byte UTF-8 strings,
+      // including a 4-byte code point that straddles the cut; binary that is valid UTF-8, binary
+      // that is not, and plain bytes.
+      val strings = Seq(
+        "\u00e9\u00e9\u00e9\u00e9\u00e9",
+        "\u65e5\u672c\u8a9e\u30c6\u30ad\u30b9\u30c8",
+        "abc\ud83d\ude00def")
+      val binaries = Seq("E697A5E69CACE8AA9E", "C3A9C3A9C3", "1020304050")
+      val rows = strings
+        .zip(binaries)
+        .map { case (s, b) => s"('$s', X'$b')" }
+        .mkString(", ")
+      def write(t: String): Unit = {
+        spark.sql(s"""
+          CREATE TABLE $catalog.$ns.$t (s STRING, b BINARY) USING iceberg
+          TBLPROPERTIES ('parquet.columnindex.truncate.length'='4')
+        """)
+        // One task, so each column chunk has one page whose bounds cover every value.
+        spark.sql(
+          s"INSERT INTO $catalog.$ns.$t " +
+            s"SELECT /*+ COALESCE(1) */ s, b FROM VALUES $rows AS v(s, b)")
+      }
+      val snapshot =
+        withNativeEnabled(captureWrite("colidx_utf8_native")(write("colidx_utf8_native")))
+      assert(snapshot.snapshotDelta == 1L)
+      assert(
+        snapshot.plans.exists(p =>
+          collectWithSubqueries(p) { case e: CometIcebergWriteExec => e }.nonEmpty),
+        "expected the write to engage the native path")
+      write("colidx_utf8_jvm")
+      checkAnswer(
+        spark.table(s"$catalog.$ns.colidx_utf8_native"),
+        spark.table(s"$catalog.$ns.colidx_utf8_jvm").collect().toSeq)
+
+      val values = Map(
+        "s" -> strings.map(_.getBytes(StandardCharsets.UTF_8)),
+        "b" -> binaries.map(h => h.grouped(2).map(Integer.parseInt(_, 16).toByte).toArray))
+      for (table <- Seq("colidx_utf8_native", "colidx_utf8_jvm"); (column, vs) <- values) {
+        val bounds = columnIndexBoundBytes(table, column)
+        assert(bounds.size == 1, s"expected one page for $table.$column, got ${bounds.size}")
+        val (min, max) = bounds.head
+        def hex(a: Array[Byte]) = a.map("%02X".format(_)).mkString
+        val context = s"$table.$column bounds ${hex(min)}..${hex(max)}"
+        assert(min.length <= 4 && max.length <= 4, s"$context are not truncated to 4 bytes")
+        vs.foreach { v =>
+          assert(
+            java.util.Arrays.compareUnsigned(min, v) <= 0 &&
+              java.util.Arrays.compareUnsigned(v, max) <= 0,
+            s"$context do not contain ${hex(v)}")
+        }
+      }
     }
   }
 

@@ -157,8 +157,10 @@ The gate has these properties, and a new rule has to keep them:
   Unknown `write.parquet.*` keys are declined, including keys a future Iceberg version adds. When you
   support a new setting, add it to the vetted set and translate it; do not widen a prefix. The one
   exception is `parquet.*`: iceberg-java's writer builds its Parquet settings from `write.parquet.*`
-  keys, so `UnsupportedParquetMrKeys` lists the few `parquet.*` keys it reads, from table
-  properties or its Hadoop configuration, that change more than compressed bytes, and every other
+  keys, so `ParquetMrKeysReadByWriter` lists the few `parquet.*` keys it reads, from table
+  properties or its Hadoop configuration, that change more than compressed bytes. Each is
+  translated from the table and write properties and falls back when only a Hadoop configuration
+  sets it, and every other
   `parquet.*` key is ignored. A test in `CometIcebergWriteActionSuite` classifies every key that
   `ParquetOutputFormat` and `ZstandardCodec` declare in the parquet-mr iceberg-java runs
   (iceberg-spark-runtime relocates its own copy), fails on a key it has not classified, and checks
