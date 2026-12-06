@@ -130,9 +130,9 @@ different rows than Spark:
 
 - Range comparisons on `FLOAT` and `DOUBLE` columns, and comparisons with `0.0`, `-0.0` or NaN.
 - `NOT` over equality on a nullable column, as in `NOT (id <=> 1)`, unless it is ANDed with an
-  `IS NOT NULL` check on that column, written in the query or inferred by Spark as for `id != 1`
-  or `b = false`. Spark also sends `!=` inside an `OR` in that form without an `IS NOT NULL`
-  check, so it is declined too.
+  `IS NOT NULL` check on that column. Spark pushes `id != 1` as `NOT (id = 1)` and by default adds
+  that check itself, as it does for `b = false`, so both are still pushed. Inside an `OR` Spark
+  adds no such check, so `id != 1 OR id = 2` is left to the filter above the scan.
 
 Iceberg still skips data files by their column bounds for these predicates, but the native scan
 does not prune row groups for them or for conjunctions containing them. Restoring range pruning

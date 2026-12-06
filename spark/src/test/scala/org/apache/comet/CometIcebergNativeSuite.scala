@@ -377,11 +377,10 @@ class CometIcebergNativeSuite
     "id > 0 OR d IN (1.5, 4.0)",
     "id > 0 AND d != 1.5")
 
-  // DOUBLE range predicates (#7136, #7588) and `!=` inside an OR without an enclosing IS NOT NULL
-  // (#7137) stay above the scan, so they still return Spark's rows without hitting the native
-  // narrow-type check.
+  // DOUBLE range predicates stay above the scan (#7136, #7588), so the narrow-type check never
+  // sees them.
   private val narrowFileUnpushedPredicates =
-    Seq("d > 0.1", "d < 2.0", "id > 0 OR d < 2.0", "id > 0 AND d >= 0", "id > 0 OR d != 1.5")
+    Seq("d > 0.1", "d < 2.0", "id > 0 OR d < 2.0", "id > 0 AND d >= 0")
 
   // Equality is safe on a narrower file, so it stays pushed.
   private val equalityPredicates = Seq("id = 2", "d = 1.5")
@@ -5245,8 +5244,8 @@ class CometIcebergNativeSuite
           checkResidualPredicates(table, predicates)
           // Spark pushes `id != 1` as `id IS NOT NULL AND NOT (id = 1)` and `b = false` as
           // `b IS NOT NULL AND NOT (b = true)`. The inferred null check covers the negated
-          // equality in both, so they stay pushed. A negated `<=>` (or `!=` under OR without a
-          // null check) has no such check and stays out.
+          // equality in both, so they stay pushed. A negated `<=>`, or a `!=` inside an OR, has
+          // no such check and stays out.
           // Planning commonData leaks manifest streams on Iceberg versions before 1.8.0.
           if (icebergVersionAtLeast(1, 8)) {
             for ((predicate, pushed) <- Seq(
