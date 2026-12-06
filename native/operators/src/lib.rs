@@ -39,7 +39,7 @@ pub use expand::ExpandExec;
 pub use explode::ExplodeExec;
 pub use filter::CometFilterExec;
 pub use membership_key_reduction::MembershipKeyReductionExec;
-pub use projection::CometProjectionExec;
+pub use projection::{CometProjectionExec, ExplodeProjectionExec};
 pub use range::{range_exec, range_sort_expr};
 pub use rank_limit::{PartitionedRankLimitExec, WindowFnKind};
 pub use sample::SampleExec;

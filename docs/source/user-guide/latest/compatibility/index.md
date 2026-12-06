@@ -170,6 +170,29 @@ the first remain affected. These limitations and the investigation of already-or
 `TakeOrderedAndProject` inputs are tracked in
 [#7147](https://github.com/apache/datafusion-comet/issues/7147).
 
+Spark can also evaluate rows that a `LIMIT` doesn't return. Under a root `LIMIT`, when Spark runs
+`explode` or `posexplode` and the projection directly above it in one codegen stage, it finishes
+the current array or map, so a later element can raise an error even after the array supplied
+enough rows. Comet finishes the array too when all of these hold:
+
+- Whole-stage codegen is on: `spark.sql.codegen.wholeStage` is `true`,
+  `spark.sql.codegen.factoryMode` is not `NO_CODEGEN`, and `spark.sql.codegen.hugeMethodLimit` is
+  at least its default.
+- Spark runs both operators in generated code. It doesn't when the input or output of either has
+  more than `spark.sql.codegen.maxFields` fields, or when either uses an expression without
+  generated code, such as a higher-order function.
+- The projection can raise an error, is deterministic, and has no user-defined or stateful
+  expressions, nor ones that Spark evaluates by calling a method, such as `url_decode`.
+- The generator does not read from a join, another generator or an expand in the same codegen
+  stage. Spark finishes every row those give for one input row, which Comet does not do yet.
+
+ANSI mode is not required. With it off, a projection still qualifies when it holds an expression
+that Comet knows to raise in every mode, such as `element_at` with an index of zero. That list is
+not complete. Other plans can still return a result where Spark raises, such as a filter over a
+generator, a join with several matches for one input row, and a `LIMIT` below an aggregate or sort
+in the same codegen stage. These are tracked in
+[#7818](https://github.com/apache/datafusion-comet/issues/7818).
+
 An error on a row absent from the final result is not always a mismatch: Spark can also need to
 evaluate that row, for example to sort the input or process an `OFFSET` prefix. The projection
 input cap includes that prefix. When `GlobalLimit` and the projection share a whole-stage codegen
