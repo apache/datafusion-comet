@@ -120,9 +120,12 @@ share (`SharedDecode`), and `CometSparkToColumnarExec`. These are real off-heap 
 container RSS that neither Spark's `TaskMemoryManager` nor Comet's native memory pool sees. In
 practice the volume is modest, a batch at a time per stream, but there is no ceiling and no
 backpressure. A broadcast is the largest case: a task that reads one holds all of it decoded, and
-the tasks of an executor that read it at the same time share one such copy. The executor's memory
-usage log reports the allocator's total, and the part of it charged to the import allocator
-described below, so that the overhead can be sized for it.
+the tasks of an executor that read it at the same time share one such copy. The executor keeps that
+copy after the last of those tasks completes, so that later tasks read it too, until Spark removes
+the broadcast from the executor and its memory store closes the `CometBroadcastValue`. It caps the
+kept copies of all broadcasts at `spark.comet.exec.broadcastExchange.shareDecoded.maxIdleSize`. The
+executor's memory usage log reports the allocator's total, and the part of it charged to the import
+allocator described below, so that the overhead can be sized for it.
 
 The opt-in broadcast producer batching path also retains native decoded shuffle arrays outside
 the execution pool. Each group is bounded by `min(spark.comet.batchSize, 65536)` rows, 8 MiB of
@@ -630,14 +633,14 @@ diverge for several structural reasons:
   `allocated`. It holds one between blocks only up to level 8. A larger context exceeds the 8 MiB
   the writer keeps, so `release_zstd_if_oversized` frees it after each block, and that workspace,
   about 15 MiB at level 9 and 90 MiB at level 19, is in neither figure. In a default build the C
-  dependencies are libzstd (`zstd-sys`, behind the Parquet
-  `zstd` codec and the shuffle writer's `zstd` codec), libhdfs (`hdfs-sys`, pulled in by the default
-  `hdfs-opendal` feature), and the TLS stack used for cloud object stores (`aws-lc-sys`). With the
-  `python-udf` feature, the embedded Python interpreter and PyArrow also allocate outside
-  `GlobalAlloc`; their memory is absent from the executor's native `allocated` figure, and Python
-  working allocations are not reserved in Comet's pool. Building with the `jemalloc` or `mimalloc`
-  feature adds the allocator itself (`tikv-jemalloc-sys`,
-  `libmimalloc-sys`). It is worth knowing which dependencies are _not_ C, because several names
+  dependencies are libzstd (`zstd-sys`, behind the Parquet `zstd` codec and the shuffle writer's
+  `zstd` codec), libhdfs (`hdfs-sys`, pulled in by the default `hdfs-opendal` feature), and the TLS
+  stack used for cloud object stores (`aws-lc-sys`). With the `python-udf` feature, the embedded
+  Python interpreter and PyArrow also allocate outside `GlobalAlloc`; their memory is absent from
+  the executor's native `allocated` figure, and Python working allocations are not reserved in
+  Comet's pool. The allocator is C code too: `tikv-jemalloc-sys` for the default `jemalloc`
+  feature, or `libmimalloc-sys` for the `mimalloc` feature. It is worth knowing which dependencies
+  are _not_ C, because several names
   suggest otherwise: the other Parquet codecs are pure Rust in this build, `snap` for Snappy,
   `lz4_flex` for LZ4 and `zlib-rs` for gzip, as is `libbz2-rs-sys` despite its name, so those
   allocations do pass through `GlobalAlloc` and are counted.

@@ -56,7 +56,8 @@ Memory that is not reserved is invisible to the pool no matter how much of it th
   encoding when `spark.comet.shuffle.compression.codec` is `zstd`,
 - decompression buffers and Parquet reader structures,
 - object store request buffers and the async runtime's own machinery,
-- Arrow buffers allocated on the JVM side, which no budget covers at all,
+- Arrow buffers allocated on the JVM side, which no budget covers at all, including the decoded broadcast copies
+  that an executor keeps for later tasks, up to `spark.comet.exec.broadcastExchange.shareDecoded.maxIdleSize`,
 - allocator overhead: buffer padding, size-class rounding, fragmentation, and pages the allocator retains after a
   free rather than returning to the operating system.
 
@@ -338,9 +339,10 @@ event log.
 
 An executor can be killed by the cluster manager for exceeding its container while every figure in
 the memory usage log stays well inside its limits. A common cause is native memory that Comet has
-already freed but the allocator has not returned to the operating system. Comet's release builds use
-the system allocator, which on Linux is usually glibc's `malloc`. glibc keeps freed memory in
-arenas so that it can reuse it, and a thread allocates from the arena it is attached to. A lot of
+already freed but the allocator has not returned to the operating system. Comet uses jemalloc by
+default, so this mostly affects builds of Comet with the system allocator, which on Linux is usually
+glibc's `malloc`. glibc keeps freed memory in arenas so that it can reuse it, and a thread allocates
+from the arena it is attached to. A lot of
 what Comet's operators free stays there: each spill drops the batches the operator buffered, and the
 next stage's native plans often run on different threads, attached to other arenas, so they reuse
 only part of what the previous stage left behind. The
@@ -377,18 +379,18 @@ configuration, `jcmd <pid> System.trim_native_heap` trims a running executor onc
 much memory it returned.
 
 A trim is not free: while it runs it takes each arena's lock in turn, so native allocations on that
-arena wait for it. On one workload, the nested TPC-H benchmark at scale factor 1000 with 64 GiB of
-off-heap memory per executor, an interval of 5 seconds kept the executors' resident memory at 61 to
+arena wait for it. On one workload, the nested TPC-H benchmark at scale factor 1000 with the system
+allocator and 64 GiB of off-heap memory per executor, an interval of 5 seconds kept the executors'
+resident memory at 61 to
 70 GiB in 106 GiB containers, where without it a query got 11 executors killed. A single trim
 returned up to 31.8 GiB, trims took 424 ms at the median, and the queries that had not needed it
 ran about 4% slower. A longer interval trims less often for less cost, but lets more memory build
 up between trims.
 
-Trimming only applies to glibc. In builds that use the `jemalloc` or `mimalloc` feature, the Rust
-allocations in Comet's native library do not come from glibc, and those allocators manage freed
-memory themselves. C code linked into the library, such as zstd, and the JVM still allocate through
-glibc, so trimming still helps with that memory. The `jemalloc` Maven profile makes such a build.
-See
+Trimming only applies to glibc. With jemalloc, which Comet uses by default, the Rust allocations in
+Comet's native library do not come from glibc, and jemalloc manages freed memory itself. C code
+linked into the library, such as zstd, and the JVM still allocate through glibc, so trimming still
+helps with that memory. See
 [Building with the jemalloc allocator](../source.md#building-with-the-jemalloc-allocator).
 Limiting the number of glibc arenas with the `MALLOC_ARENA_MAX` environment variable also keeps
 resident memory down, but it was markedly slower in the measurements in
