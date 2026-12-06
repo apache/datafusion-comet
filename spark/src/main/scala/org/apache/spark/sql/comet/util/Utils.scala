@@ -437,7 +437,13 @@ object Utils extends CometTypeShim with Logging {
       input: Iterator[ChunkedByteBuffer],
       target: Option[CoalesceTarget],
       maxValueBytes: Long = MaxCoalescedValueBytes,
-      checkCancelled: () => Unit = () => ()): (Array[ChunkedByteBuffer], Long, Long) = {
+      checkCancelled: () => Unit = () => (),
+      maxFixedWidthBytes: Int = Int.MaxValue): (Array[ChunkedByteBuffer], Long, Long) = {
+    // Arrow's VectorAppender computes the byte offset and copy length as signed Ints.
+    // Bit vectors have width zero, but their row count must still fit in an Int.
+    def tooWide(rows: Long, width: Int): Boolean =
+      rows * math.max(1, width) > maxFixedWidthBytes
+
     val buffers = input.filterNot(_.size == 0).toArray
     if (buffers.isEmpty) {
       return (Array.empty, 0L, 0L)
@@ -510,7 +516,11 @@ object Utils extends CometTypeShim with Logging {
             }
             while (reader.loadNextBatch()) {
               val sourceRoot = reader.getVectorSchemaRoot
-              if (targetRows > 0 && exceedsValueBytes(targetRoot, sourceRoot, maxValueBytes)) {
+              if (targetRows > 0 && existsVectorPair(targetRoot, sourceRoot) {
+                  case (t: BaseVariableWidthVector, s: BaseVariableWidthVector) =>
+                    t.sizeOfValueBuffer.toLong + s.sizeOfValueBuffer > maxValueBytes
+                  case _ => false
+                }) {
                 writeTarget()
               }
               if (targetRoot == null) {
@@ -525,7 +535,11 @@ object Utils extends CometTypeShim with Logging {
                 targetRoot = VectorSchemaRoot.create(schema, allocator)
                 try {
                   target.foreach { t =>
-                    targetRoot.getFieldVectors.asScala.foreach(_.setInitialCapacity(t.rows))
+                    targetRoot.getFieldVectors.asScala.foreach {
+                      case v: BaseFixedWidthVector if tooWide(t.rows, v.getTypeWidth) =>
+                        return (buffers, 0L, 0L)
+                      case v => v.setInitialCapacity(t.rows)
+                    }
                   }
                   targetRoot.allocateNew()
                 } catch {
@@ -534,6 +548,13 @@ object Utils extends CometTypeShim with Logging {
                   case _: OversizedAllocationException if target.isDefined =>
                     return (buffers, 0L, 0L)
                 }
+              }
+              if (existsVectorPair(targetRoot, sourceRoot) {
+                  case (t, s: BaseFixedWidthVector) =>
+                    tooWide(t.getValueCount.toLong + s.getValueCount, s.getTypeWidth)
+                  case _ => false
+                }) {
+                return (buffers, 0L, 0L)
               }
               try {
                 // Appending needs offsets that start at zero, which serializeBatches writes.
@@ -578,27 +599,16 @@ object Utils extends CometTypeShim with Logging {
     }
   }
 
-  /**
-   * Whether appending `source` to `target` would take a string or binary vector of `target`, at
-   * any depth, past `maxValueBytes` of values.
-   */
-  private def exceedsValueBytes(
-      target: VectorSchemaRoot,
-      source: VectorSchemaRoot,
-      maxValueBytes: Long): Boolean = {
-    def exceeds(t: FieldVector, s: FieldVector): Boolean = {
-      val valueBytes = (t, s) match {
-        case (tv: BaseVariableWidthVector, sv: BaseVariableWidthVector) =>
-          tv.sizeOfValueBuffer.toLong + sv.sizeOfValueBuffer
-        case _ => 0L
-      }
-      valueBytes > maxValueBytes ||
-      t.getChildrenFromFields.asScala.zip(s.getChildrenFromFields.asScala).exists {
-        case (tc, sc) => exceeds(tc, sc)
-      }
-    }
+  private def existsVectorPair(target: VectorSchemaRoot, source: VectorSchemaRoot)(
+      exceeds: (FieldVector, FieldVector) => Boolean): Boolean = {
+    def check(t: FieldVector, s: FieldVector): Boolean =
+      exceeds(t, s) || (!s.getChildrenFromFields.isEmpty &&
+        t.getChildrenFromFields.asScala.zip(s.getChildrenFromFields.asScala).exists {
+          case (tc, sc) => check(tc, sc)
+        })
+
     target.getFieldVectors.asScala.zip(source.getFieldVectors.asScala).exists { case (t, s) =>
-      exceeds(t, s)
+      check(t, s)
     }
   }
 

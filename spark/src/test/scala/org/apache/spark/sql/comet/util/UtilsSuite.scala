@@ -147,6 +147,26 @@ class UtilsSuite extends CometTestBase {
     assert(CometArrowAllocator.getAllocatedMemory == before)
   }
 
+  test("parallel coalescing declines fixed-width vectors beyond Arrow's signed copy limit") {
+    val inputs = Array(intStream(42)._2, intStream(43)._2)
+    val before = CometArrowAllocator.getAllocatedMemory
+    // Each input holds two Ints. Exercise the first copy and the next append at a small limit.
+    def serial(limit: Int) =
+      Utils.coalesceGroup(inputs.iterator, None, maxFixedWidthBytes = limit)
+    Seq(7, 15).foreach { limit =>
+      val (streams, batches, rows) = serial(limit)
+      assert(streams.sameElements(inputs) && batches == 0 && rows == 0)
+    }
+    val (combined, count, total) = serial(16)
+    assert(combined.length == 1 && count == 2 && total == 4)
+
+    // Reject a destination beyond the actual Int limit before allocating it.
+    val target = Utils.CoalesceTarget(Int.MaxValue / 4 + 1, 1024 * 1024, _ => true)
+    val (streams, batches, rows) = Utils.coalesceGroup(inputs.iterator, Some(target))
+    assert(streams.sameElements(inputs) && batches == 0 && rows == 0)
+    assert(CometArrowAllocator.getAllocatedMemory == before)
+  }
+
   test("parallel coalescing compares decoded Arrow allocations for skewed and balanced groups") {
     val schema = new StructType().add("key", IntegerType)
     val rowsPerMiB = 1024L * 1024 / IntegerType.defaultSize
