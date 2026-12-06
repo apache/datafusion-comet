@@ -302,11 +302,30 @@ for production, so do not turn it off to avoid an entry on this page.
   when the reader retains the binary dictionary type declared in `ARROW:schema`, or when Comet
   matches a binary field to the requested string field by a different name. Comet uses the same
   `U+FFFD` replacement as for nested values.
-- **`TIMESTAMP_MILLIS` values that overflow when converted to microseconds.** In nested fields, and
-  in every column of a scan that has data filters, Comet returns NULL where Spark fails with
-  `ArithmeticException: long overflow`
-  ([#5553](https://github.com/apache/datafusion-comet/issues/5553),
-  [#5739](https://github.com/apache/datafusion-comet/issues/5739)).
+- **`TIMESTAMP_MILLIS` values that overflow when converted to microseconds.** Spark raises
+  `ArithmeticException: long overflow` when its reader decodes such a value. For a V1 Parquet
+  query such as `SELECT s.ts FROM t WHERE id <=> match_id`, Spark decodes the timestamps
+  before comparing the columns. For eligible scans, Comet checks for overflow on `collect()`
+  in classic Spark, including PySpark. For each file where a requested timestamp needs this
+  conversion, Comet applies the filters after decoding.
+  Those filters cannot prune row groups or pages, even if all the timestamps fit.
+  Other filtered reads can still produce NULL on overflow. These include `show()`, writes,
+  `toLocalIterator()`, cached reads, Arrow-based `toPandas()` and Spark Connect `collect()`.
+  For scans with data filters, Comet skips the check for read schemas with Parquet field IDs,
+  queries with a `LIMIT`, and predicates Spark can push into Parquet, such as `WHERE s.k >= 0`
+  with nested filter pushdown enabled. The scan must qualify both when Comet plans the query
+  and when it builds the reader.
+  Comet also skips the check when the relation's Spark session and the Comet scan disagree
+  on `spark.sql.caseSensitive`, or when the reader ignores corrupt files
+  (`spark.sql.files.ignoreCorruptFiles=true` or the `ignoreCorruptFiles` read option).
+  Enabling this setting before planning normally makes the scan fall back to Spark
+  ([#5739](https://github.com/apache/datafusion-comet/issues/5739)).
+  Scans without data filters check decoded batches even on partial reads. For example, with
+  `spark.sql.parquet.filterPushdown=false`, the `id <=> match_id` comparison stays outside the scan.
+  Adding `LIMIT 1` can then raise an error if Comet's first batch includes an overflowing
+  timestamp that Spark never reads ([#7784](https://github.com/apache/datafusion-comet/issues/7784)).
+  A nested timestamp stored as an Arrow dictionary can also return NULL on overflow
+  ([#5553](https://github.com/apache/datafusion-comet/issues/5553)).
 - **Reads that Spark rejects.** Comet returns rows where Spark fails the read for `INT` columns
   read as `INTERVAL DAY TO SECOND` ([#5188](https://github.com/apache/datafusion-comet/issues/5188))
   and Variant-annotated fields read as a plain struct

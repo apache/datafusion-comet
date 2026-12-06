@@ -103,7 +103,7 @@ use datafusion::physical_expr::expressions::Literal;
 use datafusion::physical_expr::LexOrdering;
 use literal::literal_to_scalar;
 
-use crate::parquet::parquet_exec::init_datasource_exec;
+use crate::parquet::parquet_exec::{init_datasource_exec, ParquetScanFilters};
 use arrow::array::{
     Array, ArrayRef, BinaryBuilder, BooleanArray, Date32Array, Decimal128Array, Float32Array,
     Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, IntervalYearMonthArray, ListArray,
@@ -524,7 +524,10 @@ impl PhysicalPlanner {
             file_groups,
             Some(projection_vector),
             if common.has_data_filters || !common.data_filters.is_empty() {
-                Some(data_filters?)
+                Some(ParquetScanFilters {
+                    predicates: data_filters?,
+                    check_timestamp_overflow: common.check_filtered_timestamp_overflow,
+                })
             } else {
                 None
             },
