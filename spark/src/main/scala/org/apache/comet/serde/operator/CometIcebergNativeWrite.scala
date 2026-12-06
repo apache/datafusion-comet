@@ -35,6 +35,7 @@ import org.apache.spark.sql.types.NullType
 import org.apache.comet.{CometConf, ConfigEntry}
 import org.apache.comet.CometConf.COMET_S3_COMPLIANT_SCHEMES_KEY
 import org.apache.comet.CometSparkSessionExtensions.withFallbackReason
+import org.apache.comet.cloud.s3.HadoopS3ACredentialProviderAdapter
 import org.apache.comet.iceberg.{IcebergReflection, IcebergStorageSchemes, PositionDeltaWrite, ReplaceDataWrite}
 import org.apache.comet.objectstore.NativeConfig
 import org.apache.comet.serde.{CometOperatorSerde, Compatible, OperatorOuterClass, SupportLevel, Unsupported}
@@ -259,14 +260,12 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
     "com.amazonaws.auth.EnvironmentVariableCredentialsProvider",
     "com.amazonaws.auth.profile.ProfileCredentialsProvider")
 
-  private lazy val s3aResolvesProviderMappings: Boolean =
+  private lazy val s3aProviderMappingSupport: Option[Boolean] =
     try {
-      IcebergReflection
-        .loadClass("org.apache.hadoop.fs.s3a.Constants")
-        .getField("AWS_CREDENTIALS_PROVIDER_MAPPING")
-      true
+      Some(HadoopS3ACredentialProviderAdapter.supportsProviderMapping())
     } catch {
-      case _: ClassNotFoundException | _: NoSuchFieldException | _: LinkageError => false
+      case NonFatal(_) => None
+      case _: LinkageError => None
     }
 
   private val HadoopCredentialStoreKey = "hadoop.security.credential.provider.path"
@@ -1097,29 +1096,50 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
       s3aKeys(bucket, Seq(suffix))
         .find(hasExplicitSource(hadoopConf, _))
         .map(hadoopConf.getTrimmedStrings(_).toSeq.filter(_.nonEmpty))
-    // Hadoop 3.4 resolves each name through this mapping, and fails the write on an entry that
-    // is not one non-empty name and value.
-    val mapping = if (alias && !s3aResolvesProviderMappings) {
-      Nil
-    } else {
-      setting(S3ACredentialProviderMappingSuffix).getOrElse(Nil).map(_.split("=", -1).map(_.trim))
-    }
     !fileIOProperties.get(CometS3CredentialProviderClassProperty).exists(_.trim.nonEmpty) &&
-    mapping.forall(pair => pair.length == 2 && pair.forall(_.nonEmpty)) &&
     setting(S3ACredentialProviderSuffix).exists { names =>
-      val mapped = mapping.map(pair => pair(0) -> pair(1)).toMap
-      names.nonEmpty && names.forall { name =>
-        val effective = mapped.getOrElse(name, name)
-        if (alias) {
-          !S3ABuiltInProviderMappingSources.contains(name) &&
-          AliasS3ACredentialProviders.contains(effective)
-        } else {
-          !AnonymousS3ACredentialProviders.contains(name) &&
-          !AnonymousS3ACredentialProviders.contains(effective)
+      val mappingSupport = if (alias) s3aProviderMappingSupport else Some(true)
+      mappingSupport.exists { usesMapping =>
+        val mappingSuffix = Option(S3ACredentialProviderMappingSuffix).filter(_ => usesMapping)
+        val entries = mappingSuffix.flatMap(setting).getOrElse(Nil)
+        val mapping = entries.map(_.split("=", -1).map(_.trim))
+        names.nonEmpty && mapping.forall(pair => pair.length == 2 && pair.forall(_.nonEmpty)) && {
+          val mapped = mapping.map(pair => pair(0) -> pair(1)).toMap
+          names.forall { name =>
+            val effective = mapped.getOrElse(name, name)
+            if (alias) {
+              !S3ABuiltInProviderMappingSources.contains(name) &&
+              AliasS3ACredentialProviders.contains(effective)
+            } else {
+              !AnonymousS3ACredentialProviders.contains(name) &&
+              !AnonymousS3ACredentialProviders.contains(effective)
+            }
+          } && (!alias || bucket.exists { dataBucket =>
+            val settings = Seq(S3ACredentialProviderSuffix -> names) ++
+              mappingSuffix.map(_ -> entries)
+            aliasS3AProviderSettingsMatch(hadoopConf, dataBucket, settings)
+          })
         }
       }
     }
   }
+
+  // The proto forwards expanded values from the original configuration. Hadoop expands these
+  // settings after promoting bucket options, so a different expansion cannot use the adapter.
+  private def aliasS3AProviderSettingsMatch(
+      conf: Configuration,
+      bucket: String,
+      settings: Seq[(String, Seq[String])]): Boolean =
+    try {
+      val effective = HadoopS3ACredentialProviderAdapter.providerConfiguration(conf, bucket)
+      settings.forall { case (suffix, forwarded) =>
+        !forwarded.exists(_.contains("${")) &&
+        effective.getTrimmedStrings(FsS3aPrefix + suffix).toSeq.filter(_.nonEmpty) == forwarded
+      }
+    } catch {
+      case NonFatal(_) => false
+      case _: LinkageError => false
+    }
 
   // The keys S3A's providers read: their own `fs.s3a.*` settings, and the credential-store
   // settings Hadoop's password lookup reads for them. Other `hadoop.security.*` keys, such as an

@@ -608,8 +608,10 @@ vendor `fs.<scheme>.*` properties would change the effective S3A settings for th
 An explicit S3A credential provider list for an alias write can use
 `SimpleAWSCredentialsProvider` and `TemporaryAWSCredentialsProvider`. On Hadoop 3.4 and later,
 Comet checks the classes S3A resolves through its provider mappings. Other S3A providers fall
-back because they can depend on the URI that initialized the JVM filesystem. Comet must select
-`HadoopS3ACredentialProviderAdapter` from the effective S3A provider list. Setting that adapter
+back because they can depend on the URI that initialized the JVM filesystem. An alias write also
+falls back if Comet cannot verify which provider factory the adapter uses or if variable
+references in the provider list or mapping resolve differently after S3A applies bucket overrides.
+Comet selects `HadoopS3ACredentialProviderAdapter` from the effective S3A provider list. Setting it
 explicitly through `s3.comet.credential.provider.class` makes an alias write fall back, even when
 the Hadoop configuration has no explicit S3A provider list.
 
@@ -797,6 +799,9 @@ Not planned:
 - S3-compatible alias writes that explicitly set `s3.comet.credential.provider.class` to
   `HadoopS3ACredentialProviderAdapter`. Comet selects the adapter from the effective S3A provider
   list so it can check the provider classes and forward the Hadoop settings they need.
+- S3-compatible alias writes whose S3A provider list or mapping resolves differently after bucket
+  overrides. Falling back lets Hadoop resolve the provider on the same configuration it uses to
+  open the alias.
 - Any other `write.parquet.*` key, such as one a newer Iceberg version adds. The allowlist fails
   closed so that no key is silently ignored, and Comet vets each new key when it adds support for
   that Iceberg version.

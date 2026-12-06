@@ -67,6 +67,25 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
     }
   }
 
+  test("S3 alias provider mappings use the adapter's Hadoop classes") {
+    val conf = new Configuration(false)
+    val provider = "fs.s3a.aws.credentials.provider"
+    val mapping = "fs.s3a.aws.credentials.provider.mapping"
+    val simple = "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider"
+    val custom = "com.example.CustomProvider"
+    val supportsMapping = !VersionInfo.getVersion.startsWith("3.3.")
+    withContextClassLoaderResolving("org.apache.hadoop.fs.s3a.Constants") {
+      conf.set(provider, simple)
+      conf.set(mapping, s"$simple=$custom")
+      assert(
+        CometIcebergNativeWrite.usesS3ACredentialAdapter(
+          conf,
+          Map.empty,
+          Some("target"),
+          alias = true) == !supportsMapping)
+    }
+  }
+
   test("Hadoop configurations are built lazily and share the session configuration") {
     var sessionBuilds = 0
     var effectiveBuilds = 0
@@ -1400,6 +1419,14 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
 
     assert(uses(simple))
     assert(uses(legacy, mapping -> s"$legacy=$simple") == supportsMapping)
+    assert(
+      uses(legacy, mapping -> s"$legacy=$${test.provider}", "test.provider" -> simple) ==
+        supportsMapping)
+    assert(
+      !uses(
+        legacy,
+        "fs.s3a.aws.credentials.provider" -> simple,
+        bucketMapping -> s"$legacy=$${fs.s3a.aws.credentials.provider}"))
     assert(
       uses(legacy, mapping -> s"$legacy=$builtIn", bucketMapping -> s"$legacy=$simple") ==
         supportsMapping)

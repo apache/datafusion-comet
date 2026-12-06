@@ -416,33 +416,37 @@ class IcebergReadFromS3Suite
     }
   }
 
-  test(
-    "S3-compatible Iceberg writes fall back with conflicting endpoints or URI-aware providers") {
+  test("S3-compatible Iceberg writes fall back for unsupported endpoints or providers") {
     assume(icebergAvailable, "Iceberg not available in classpath")
-    val cases = Seq(
-      "endpoint" -> "http://127.0.0.1:1",
-      "provider" -> classOf[BlobOnlyCredentialsProvider].getName)
-    cases.foreach { case (name, configValue) =>
+    val uriAwareProvider = classOf[BlobOnlyCredentialsProvider].getName
+    Seq("endpoint", "provider", "expanded-provider").foreach { name =>
       val bucket = s"alias-$name-bucket"
       createBucketIfNotExists(bucket)
       withTempIcebergDir { warehouse =>
-        val catalog = s"alias_${name}_cat"
+        val catalog = s"alias_${name.replace('-', '_')}_cat"
         val table = s"$catalog.db.target"
         val hadoop = s"spark.sql.catalog.$catalog.hadoop"
-        val configKey = if (name == "endpoint") {
-          s"$hadoop.fs.blob.$bucket.endpoint"
-        } else {
-          s"$hadoop.fs.s3a.bucket.$bucket.aws.credentials.provider"
+        val bucketProvider = s"$hadoop.fs.s3a.bucket.$bucket.aws.credentials.provider"
+        val settings = name match {
+          case "endpoint" => Seq(s"$hadoop.fs.blob.$bucket.endpoint" -> "http://127.0.0.1:1")
+          case "provider" => Seq(bucketProvider -> uriAwareProvider)
+          case "expanded-provider" =>
+            Seq(
+              s"$hadoop.fs.s3a.aws.credentials.provider" ->
+                "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider",
+              bucketProvider -> uriAwareProvider,
+              s"$bucketProvider.mapping" ->
+                s"$uriAwareProvider=$${fs.s3a.aws.credentials.provider}")
         }
         withSQLConf(
-          s"spark.sql.catalog.$catalog" -> "org.apache.iceberg.spark.SparkCatalog",
-          s"spark.sql.catalog.$catalog.type" -> "hadoop",
-          s"spark.sql.catalog.$catalog.warehouse" -> warehouse.getAbsolutePath,
-          s"$hadoop.fs.s3a.bucket.$bucket.endpoint" -> minioContainer.getS3URL,
-          configKey -> configValue,
-          CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "false",
-          CometConf.COMET_ICEBERG_NATIVE_WRITE_ENABLED.key -> "true",
-          CometConf.COMET_EXEC_LOCAL_TABLE_SCAN_ENABLED.key -> "true") {
+          (settings ++ Seq(
+            s"spark.sql.catalog.$catalog" -> "org.apache.iceberg.spark.SparkCatalog",
+            s"spark.sql.catalog.$catalog.type" -> "hadoop",
+            s"spark.sql.catalog.$catalog.warehouse" -> warehouse.getAbsolutePath,
+            s"$hadoop.fs.s3a.bucket.$bucket.endpoint" -> minioContainer.getS3URL,
+            CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "false",
+            CometConf.COMET_ICEBERG_NATIVE_WRITE_ENABLED.key -> "true",
+            CometConf.COMET_EXEC_LOCAL_TABLE_SCAN_ENABLED.key -> "true")): _*) {
           spark.sql(
             s"CREATE TABLE $table (id INT) USING iceberg " +
               s"TBLPROPERTIES ('write.data.path'='blob://$bucket/data')")
