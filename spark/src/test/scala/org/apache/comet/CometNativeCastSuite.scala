@@ -1849,6 +1849,19 @@ class CometNativeCastSuite
     }
   }
 
+  test("(ansi) cast a long decimal coefficient with an extreme negative exponent") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      withTempPath { dir =>
+        val data = roundtripParquet(Seq("9" * 40 + "e-2147483647").toDF("s"), dir)
+        val df = data.select(col("s").cast(DecimalType(10, 2)))
+        checkCometOperators(stripAQEPlan(df.queryExecution.executedPlan))
+        // Before SPARK-60119 Spark throws a raw ArithmeticException (#6966).
+        val (sparkError, cometError) = checkSparkAnswerMaybeThrows(df)
+        assert(sparkError.isDefined == cometError.isDefined)
+      }
+    }
+  }
+
   test("(ansi) cast string to negative-scale decimal fails when rescaling overflows an int") {
     assume(
       !SparkFixes.castsTinyStringToDecimalZero(org.apache.spark.SPARK_VERSION),
@@ -2580,6 +2593,17 @@ class CometNativeCastSuite
       // testTry=false: try_cast uses SQL string interpolation (toType.sql → "DECIMAL(10,-4)")
       // which the SQL parser rejects regardless of allowNegativeScaleOfDecimal.
       castTest(values, DataTypes.createDecimalType(10, -4), testTry = false)
+      val fortyDigits = Seq("1" + "0" * 39).toDF("a")
+      castTest(fortyDigits, DataTypes.createDecimalType(10, -35), testTry = false)
+
+      withTempPath { dir =>
+        val data = roundtripParquet(Seq("1." + "0" * 50).toDF("s"), dir)
+        Seq(col("s"), col("s").cast(DecimalType(10, 0))).foreach { input =>
+          checkSparkAnswerAndFallbackReason(
+            data.filter(input.cast(DecimalType(10, -256)).cast("boolean")),
+            "Decimal scale -256 does not fit in a signed byte")
+        }
+      }
     }
   }
 
