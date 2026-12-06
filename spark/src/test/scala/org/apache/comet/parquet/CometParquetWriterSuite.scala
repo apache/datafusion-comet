@@ -722,34 +722,83 @@ class CometParquetWriterSuite extends CometParquetWriterTestBase {
     }
   }
 
-  test("parquet write stays native with int96RebaseModeInWrite=LEGACY for non-INT96 timestamps") {
-    Seq("TIMESTAMP_MICROS", "TIMESTAMP_MILLIS").foreach { outputTimestampType =>
-      withTempPath { dir =>
-        val cometPath = new File(dir, "comet.parquet").getAbsolutePath
-        val sparkPath = new File(dir, "spark.parquet").getAbsolutePath
-        // TIMESTAMP_MILLIS truncates sub-millisecond digits in Spark while the native writer
-        // keeps microseconds, so only include sub-millisecond digits for TIMESTAMP_MICROS.
-        val tsLiteral =
-          if (outputTimestampType == "TIMESTAMP_MICROS") {
-            "TIMESTAMP'1500-01-01 12:34:56.123456'"
-          } else {
-            "TIMESTAMP'1500-01-01 12:34:56.123000'"
-          }
+  test(
+    "parquet write stays native with int96RebaseModeInWrite=LEGACY for " +
+      "TIMESTAMP_MICROS in CORRECTED mode") {
+    withTempPath { dir =>
+      val cometPath = new File(dir, "comet.parquet").getAbsolutePath
+      val sparkPath = new File(dir, "spark.parquet").getAbsolutePath
+      withNativeWriter {
+        withSQLConf(
+          SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key -> "TIMESTAMP_MICROS",
+          SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key -> "CORRECTED",
+          SQLConf.PARQUET_INT96_REBASE_MODE_IN_WRITE.key -> "LEGACY") {
+          val df = spark
+            .range(0, 3)
+            .selectExpr("id", "TIMESTAMP'1500-01-01 12:34:56.123456' AS ts")
+          val plan = captureWritePlan(path => df.write.parquet(path), cometPath)
+          assertHasCometNativeWriteExec(plan)
 
-        withNativeWriter {
-          withSQLConf(
-            SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key -> outputTimestampType,
-            SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key -> "CORRECTED",
-            SQLConf.PARQUET_INT96_REBASE_MODE_IN_WRITE.key -> "LEGACY") {
-            val df = spark.range(0, 3).selectExpr("id", s"$tsLiteral AS ts")
-            val plan = captureWritePlan(path => df.write.parquet(path), cometPath)
-            assertHasCometNativeWriteExec(plan)
-
-            withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
-              df.write.parquet(sparkPath)
-              checkAnswer(spark.read.parquet(cometPath), spark.read.parquet(sparkPath))
-            }
+          withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+            df.write.parquet(sparkPath)
+            checkAnswer(spark.read.parquet(cometPath), spark.read.parquet(sparkPath))
           }
+        }
+      }
+    }
+  }
+
+  test(
+    "parquet write falls back to Spark with int96RebaseModeInWrite=LEGACY for " +
+      "TIMESTAMP_MILLIS") {
+    withTempPath { dir =>
+      val cometPath = new File(dir, "comet.parquet").getAbsolutePath
+      val sparkPath = new File(dir, "spark.parquet").getAbsolutePath
+      withNativeWriter {
+        withSQLConf(
+          SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key -> "TIMESTAMP_MILLIS",
+          SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key -> "CORRECTED",
+          SQLConf.PARQUET_INT96_REBASE_MODE_IN_WRITE.key -> "LEGACY") {
+          val df = spark
+            .range(0, 3)
+            .selectExpr("id", "TIMESTAMP'1500-01-01 12:34:56.123456' AS ts")
+          val plan = captureWritePlan(path => df.write.parquet(path), cometPath)
+          assertNoCometNativeWriteExec(plan)
+
+          withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+            df.write.parquet(sparkPath)
+            val actual = spark.read.parquet(cometPath)
+            checkAnswer(actual, spark.read.parquet(sparkPath))
+            // Spark truncates sub-millisecond digits for TIMESTAMP_MILLIS.
+            checkAnswer(
+              actual,
+              spark.range(0, 3).selectExpr("id", "TIMESTAMP'1500-01-01 12:34:56.123' AS ts"))
+          }
+        }
+      }
+    }
+  }
+
+  test(
+    "parquet write falls back to Spark with int96RebaseModeInWrite=LEGACY when " +
+      "datetimeRebaseModeInWrite is EXCEPTION") {
+    withTempPath { dir =>
+      val outputPath = new File(dir, "output.parquet").getAbsolutePath
+      withNativeWriter {
+        withSQLConf(
+          SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key -> "TIMESTAMP_MICROS",
+          SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key -> "EXCEPTION",
+          SQLConf.PARQUET_INT96_REBASE_MODE_IN_WRITE.key -> "LEGACY") {
+          val df = spark
+            .range(0, 3)
+            .selectExpr("id", "TIMESTAMP'1500-01-01 12:34:56.123456' AS ts")
+          val (plan, error) = captureFailedWritePlan(df.write.parquet(outputPath))
+          assertNoCometNativeWriteExec(plan)
+          assert(
+            causeChain(error).exists(e =>
+              e.getClass.getName == "org.apache.spark.SparkUpgradeException" &&
+                Option(e.getMessage).exists(_.contains("WRITE_ANCIENT_DATETIME"))),
+            s"Expected SparkUpgradeException (WRITE_ANCIENT_DATETIME), got: $error")
         }
       }
     }

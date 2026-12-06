@@ -40,42 +40,103 @@ class NativeWriteUtilsSuite extends AnyFunSuite {
   private val nestedTsAttr =
     AttributeReference("s", StructType(Seq(StructField("ts", ArrayType(TimestampType)))))()
 
-  test("int96RebaseModeInWrite=LEGACY does not fall back for non-INT96 outputTimestampType") {
-    Seq("TIMESTAMP_MICROS", "timestamp_micros", "TIMESTAMP_MILLIS", "timestamp_millis").foreach {
-      outputType =>
-        withConf(
-          SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key -> outputType,
-          SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key -> "CORRECTED",
-          SQLConf.PARQUET_INT96_REBASE_MODE_IN_WRITE.key -> "LEGACY") {
-          assert(
-            NativeWriteUtils.legacyDatetimeRebaseWriteReason(Seq(intAttr, tsAttr)).isEmpty,
-            s"expected no fallback for outputTimestampType=$outputType")
-          assert(
-            NativeWriteUtils.legacyDatetimeRebaseWriteReason(Seq(nestedTsAttr)).isEmpty,
-            s"expected no fallback for nested timestamp with outputTimestampType=$outputType")
-          assert(
-            NativeWriteUtils.legacyDatetimeRebaseWriteReason(Seq(dateAttr, tsAttr)).isEmpty,
-            s"expected no fallback for date+timestamp with outputTimestampType=$outputType")
-        }
+  test(
+    "int96RebaseModeInWrite=LEGACY does not fall back for TIMESTAMP_MICROS in CORRECTED mode") {
+    Seq("TIMESTAMP_MICROS", "timestamp_micros").foreach { outputType =>
+      withConf(
+        SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key -> outputType,
+        SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key -> "CORRECTED",
+        SQLConf.PARQUET_INT96_REBASE_MODE_IN_WRITE.key -> "LEGACY") {
+        assert(
+          NativeWriteUtils.legacyDatetimeRebaseWriteReason(Seq(intAttr, tsAttr)).isEmpty,
+          s"expected no fallback for outputTimestampType=$outputType")
+        assert(
+          NativeWriteUtils.legacyDatetimeRebaseWriteReason(Seq(nestedTsAttr)).isEmpty,
+          s"expected no fallback for nested timestamp with outputTimestampType=$outputType")
+        assert(
+          NativeWriteUtils.legacyDatetimeRebaseWriteReason(Seq(dateAttr, tsAttr)).isEmpty,
+          s"expected no fallback for date+timestamp with outputTimestampType=$outputType")
+      }
     }
   }
 
-  test("int96RebaseModeInWrite=LEGACY falls back only when writing INT96 timestamps") {
-    Seq(None, Some("INT96"), Some("int96")).foreach { outputTypeOpt =>
-      val baseConfs = Seq(
+  test("int96RebaseModeInWrite=LEGACY keeps fallback for TIMESTAMP_MILLIS") {
+    Seq("TIMESTAMP_MILLIS", "timestamp_millis").foreach { outputType =>
+      withConf(
+        SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key -> outputType,
         SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key -> "CORRECTED",
-        SQLConf.PARQUET_INT96_REBASE_MODE_IN_WRITE.key -> "LEGACY")
-      val confs = baseConfs ++
-        outputTypeOpt.map(SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key -> _).toSeq
-      withConf(confs: _*) {
-        Seq(Seq(intAttr, tsAttr), Seq(nestedTsAttr)).foreach { output =>
+        SQLConf.PARQUET_INT96_REBASE_MODE_IN_WRITE.key -> "LEGACY") {
+        Seq(Seq(intAttr, tsAttr), Seq(nestedTsAttr), Seq(dateAttr, tsAttr)).foreach { output =>
           val reason = NativeWriteUtils.legacyDatetimeRebaseWriteReason(output)
-          assert(reason.isDefined, s"expected fallback for outputTimestampType=$outputTypeOpt")
+          assert(reason.isDefined, s"expected fallback for outputTimestampType=$outputType")
           assert(reason.get.contains(SQLConf.PARQUET_INT96_REBASE_MODE_IN_WRITE.key))
-          assert(!reason.get.contains(SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key))
+          assert(
+            reason.get.contains(s"${SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key}=TIMESTAMP_MILLIS"))
         }
         assert(NativeWriteUtils.legacyDatetimeRebaseWriteReason(Seq(intAttr, dateAttr)).isEmpty)
         assert(NativeWriteUtils.legacyDatetimeRebaseWriteReason(Seq(intAttr, tsNtzAttr)).isEmpty)
+      }
+    }
+  }
+
+  test("int96RebaseModeInWrite=LEGACY keeps fallback when datetimeRebaseModeInWrite=EXCEPTION") {
+    Seq("TIMESTAMP_MICROS", "TIMESTAMP_MILLIS").foreach { outputType =>
+      withConf(
+        SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key -> outputType,
+        SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key -> "EXCEPTION",
+        SQLConf.PARQUET_INT96_REBASE_MODE_IN_WRITE.key -> "LEGACY") {
+        Seq(Seq(intAttr, tsAttr), Seq(nestedTsAttr), Seq(dateAttr, tsAttr)).foreach { output =>
+          val reason = NativeWriteUtils.legacyDatetimeRebaseWriteReason(output)
+          assert(
+            reason.isDefined,
+            s"expected fallback for outputTimestampType=$outputType with EXCEPTION mode")
+          assert(reason.get.contains(SQLConf.PARQUET_INT96_REBASE_MODE_IN_WRITE.key))
+          assert(reason.get.contains(s"${SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key}=EXCEPTION"))
+        }
+        assert(NativeWriteUtils.legacyDatetimeRebaseWriteReason(Seq(intAttr, dateAttr)).isEmpty)
+        assert(NativeWriteUtils.legacyDatetimeRebaseWriteReason(Seq(intAttr, tsNtzAttr)).isEmpty)
+      }
+    }
+  }
+
+  test("int96RebaseModeInWrite=LEGACY falls back when writing INT96 timestamps") {
+    Seq(None, Some("INT96"), Some("int96")).foreach { outputTypeOpt =>
+      Seq("CORRECTED", "EXCEPTION").foreach { datetimeMode =>
+        val baseConfs = Seq(
+          SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key -> datetimeMode,
+          SQLConf.PARQUET_INT96_REBASE_MODE_IN_WRITE.key -> "LEGACY")
+        val confs = baseConfs ++
+          outputTypeOpt.map(SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key -> _).toSeq
+        withConf(confs: _*) {
+          Seq(Seq(intAttr, tsAttr), Seq(nestedTsAttr)).foreach { output =>
+            val reason = NativeWriteUtils.legacyDatetimeRebaseWriteReason(output)
+            assert(
+              reason.isDefined,
+              s"expected fallback for outputTimestampType=$outputTypeOpt, mode=$datetimeMode")
+            assert(reason.get.contains(SQLConf.PARQUET_INT96_REBASE_MODE_IN_WRITE.key))
+            assert(!reason.get.contains(SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key))
+          }
+          assert(NativeWriteUtils.legacyDatetimeRebaseWriteReason(Seq(intAttr, dateAttr)).isEmpty)
+          assert(
+            NativeWriteUtils.legacyDatetimeRebaseWriteReason(Seq(intAttr, tsNtzAttr)).isEmpty)
+        }
+      }
+    }
+  }
+
+  test("non-LEGACY int96RebaseModeInWrite does not add fallbacks") {
+    Seq("INT96", "TIMESTAMP_MICROS", "TIMESTAMP_MILLIS").foreach { outputType =>
+      Seq("CORRECTED", "EXCEPTION").foreach { datetimeMode =>
+        Seq("CORRECTED", "EXCEPTION").foreach { int96Mode =>
+          withConf(
+            SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key -> outputType,
+            SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key -> datetimeMode,
+            SQLConf.PARQUET_INT96_REBASE_MODE_IN_WRITE.key -> int96Mode) {
+            assert(
+              NativeWriteUtils.legacyDatetimeRebaseWriteReason(Seq(dateAttr, tsAttr)).isEmpty,
+              s"unexpected fallback for $outputType / $datetimeMode / $int96Mode")
+          }
+        }
       }
     }
   }
@@ -98,14 +159,16 @@ class NativeWriteUtilsSuite extends AnyFunSuite {
   }
 
   test("both LEGACY modes report int96RebaseModeInWrite only when outputTimestampType is INT96") {
-    withConf(
-      SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key -> "TIMESTAMP_MICROS",
-      SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key -> "LEGACY",
-      SQLConf.PARQUET_INT96_REBASE_MODE_IN_WRITE.key -> "LEGACY") {
-      val reason = NativeWriteUtils.legacyDatetimeRebaseWriteReason(Seq(tsAttr))
-      assert(reason.isDefined)
-      assert(reason.get.contains(SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key))
-      assert(!reason.get.contains(SQLConf.PARQUET_INT96_REBASE_MODE_IN_WRITE.key))
+    Seq("TIMESTAMP_MICROS", "TIMESTAMP_MILLIS").foreach { outputType =>
+      withConf(
+        SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key -> outputType,
+        SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key -> "LEGACY",
+        SQLConf.PARQUET_INT96_REBASE_MODE_IN_WRITE.key -> "LEGACY") {
+        val reason = NativeWriteUtils.legacyDatetimeRebaseWriteReason(Seq(tsAttr))
+        assert(reason.isDefined)
+        assert(reason.get.contains(SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key))
+        assert(!reason.get.contains(SQLConf.PARQUET_INT96_REBASE_MODE_IN_WRITE.key))
+      }
     }
 
     withConf(
