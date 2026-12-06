@@ -61,6 +61,8 @@ object IcebergReflection extends Logging {
     val TABLE = "org.apache.iceberg.Table"
     val DEFAULT_LOCATION_PROVIDER =
       "org.apache.iceberg.LocationProviders$DefaultLocationProvider"
+    val OBJECT_STORE_LOCATION_PROVIDER =
+      "org.apache.iceberg.LocationProviders$ObjectStoreLocationProvider"
     val RESOLVING_FILE_IO = "org.apache.iceberg.io.ResolvingFileIO"
     val GCS_FILE_IO = "org.apache.iceberg.gcp.gcs.GCSFileIO"
     val PARTITIONING = "org.apache.iceberg.Partitioning"
@@ -640,9 +642,10 @@ object IcebergReflection extends Logging {
     getFileIO(table).flatMap { fileIO =>
       val resolved =
         if (classNameInHierarchy(fileIO.getClass, Set(ClassNames.RESOLVING_FILE_IO))) {
-          val location = getDataLocation(table)
-            .getOrElse(
-              throw new IllegalStateException("could not resolve the table data location"))
+          val location = resolveWriteLocationLayout(table) match {
+            case Right(layout) => layout.dataLocation
+            case Left(reason) => throw new IllegalStateException(reason)
+          }
           resolveFileIO(fileIO, location)
             .getOrElse(
               throw new IllegalStateException(s"could not resolve the FileIO for $location"))
@@ -1647,6 +1650,46 @@ object IcebergReflection extends Logging {
             s"${e.getMessage}",
           e)
         None
+    }
+
+  case class ObjectStorageLayout(includePartitionPaths: Boolean, context: Option[String])
+
+  case class WriteLocationLayout(dataLocation: String, objectStorage: Option[ObjectStorageLayout])
+
+  /** Resolve the instantiated provider, without deriving a root from a hashed empty filename. */
+  def resolveWriteLocationLayout(table: Any): Either[String, WriteLocationLayout] =
+    getLocationProvider(table) match {
+      case None => Left("could not resolve table.locationProvider() for native write")
+      case Some(provider) =>
+        try {
+          def field(name: String): Any = {
+            val member = provider.getClass.getDeclaredField(name)
+            member.setAccessible(true)
+            member.get(provider)
+          }
+          def root(name: String): String = field(name) match {
+            case value: String if value.nonEmpty => value
+            case _ => throw new IllegalStateException(s"invalid $name")
+          }
+          provider.getClass.getName match {
+            case ClassNames.DEFAULT_LOCATION_PROVIDER =>
+              Right(WriteLocationLayout(root("dataLocation"), None))
+            case ClassNames.OBJECT_STORE_LOCATION_PROVIDER =>
+              val context = Option(field("context")).map(_.asInstanceOf[String])
+              val includePartitions = field("includePartitionPaths").asInstanceOf[Boolean]
+              Right(
+                WriteLocationLayout(
+                  root("storageLocation"),
+                  Some(ObjectStorageLayout(includePartitions, context))))
+            case name =>
+              Left(s"table.locationProvider() is $name, which the native write path would bypass")
+          }
+        } catch {
+          case NonFatal(e) =>
+            Left(
+              s"could not resolve write location layout for ${provider.getClass.getName}: " +
+                s"${e.getClass.getSimpleName}: ${e.getMessage}")
+        }
     }
 
   def getDataLocation(table: Any): Option[String] =

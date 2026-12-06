@@ -53,6 +53,37 @@
 
 ## Native Iceberg writer
 
+### Object storage write locations (2026-11-29)
+
+- **Scope:** the built-in object storage provider's 20-bit binary layout, resolved roots,
+  context, partition escaping and write cleanup. The audited combinations are Spark 3.5 /
+  Iceberg 1.8.1, Spark 4.0 / Iceberg 1.10.0 and Spark 4.1 / Iceberg 1.11.0.
+- **Oracle:** `dev/IcebergObjectStorageFixtures.java` invokes the real provider on each version;
+  its 108 expected paths agree byte for byte. Shared JVM/Rust fixtures cover both partition-path
+  settings, internal/external roots, trailing slashes, string-prefix boundaries, NULLs, Unicode,
+  special characters and task-attempt filenames. The provider owns legacy-property behavior.
+- **Implementation:** write-only layout resolution reads the provider's private final fields;
+  the shared `getDataLocation` helper is unchanged. Rust hashes the existing Java-compatible partition path
+  with the shared Iceberg Murmur3 helper. Message presence distinguishes default layout from
+  object storage; explicit false and nullable context survive serialization.
+- **Checks:** action tests compare native and Java paths against their own provider, rows and
+  manifest metadata in all three writer modes, plus rolling and driver commit failure. A Rust
+  abort-guard test verifies physical files in hash directories are removed.
+- **Version validation:** the four related suites pass on Spark 3.5 (284 passed, 14 canceled),
+  Spark 4.0 (295 passed, 3 canceled) and Spark 4.1 (298 passed). Additional Iceberg 1.10 / Spark 3.5 / Scala
+  2.13 local CI shard 3 passes 1,182 JUnit cases (79 skipped, 0 failures/errors), including
+  `TestPartitionedWrites`, `TestSparkPartitioningWriters` and `TestSparkFileWriterFactory`.
+  Shard-wide reporting records 1,065 native writes; it does not attribute writes to test names.
+- **Deferred validation:** Spark 4.2 runtime compatibility and end-to-end verification are tracked
+  in [#7493](https://github.com/apache/datafusion-comet/issues/7493). The 4.2 attempt compiles and
+  passes 63 tests, with 235 cases canceled by the existing incompatible-runtime guard. These results
+  do not establish Spark 4.2 native-write support. After the relevant #7493 fixes land in `main`
+  and a compatible runtime is available, rerun the four suites on 4.2. Address any layout-specific
+  failures in a follow-up PR; otherwise update the support matrix and validation record.
+- **Limits:** this covers location layout on a local filesystem, without a throughput claim.
+  Custom providers, unrecognized storage/FileIO, authentication, encryption and other writer
+  settings retain their existing fallback rules; HDFS write support is outside this change.
+
 ### Nested types (audited 2026-10-16)
 
 - **Scope:** NULL structs, arrays and maps, NULLs inside them, field ids at every level, manifest
