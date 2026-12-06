@@ -355,7 +355,7 @@ object NativeConfig {
    * The options `extractObjectStoreOptions` forwards for `uri`, as the keys copied from the
    * Hadoop configuration and the alias settings translated over them.
    */
-  private def objectStoreOptionsAndAliasOptions(
+  private[comet] def objectStoreOptionsAndAliasOptions(
       hadoopConf: Configuration,
       uri: URI): (Map[String, String], Map[String, String]) = {
     val scheme = Option(uri.getScheme).map(_.toLowerCase(Locale.ROOT)).getOrElse("file")

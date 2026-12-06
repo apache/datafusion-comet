@@ -339,7 +339,11 @@ scheme as one that uploads in parts.
 
 The JVM eligibility gate fails closed before building that `FileIO` for an `s3`, `s3a`, or
 opted-in S3-compatible data location. An alias write requires a bucket in the URI authority
-and a Hadoop filesystem registered for the alias. The original location is carried through
+and an S3A-based Hadoop filesystem registered for the alias. The gate compares the effective
+S3A options for the data bucket before and after vendor alias translation. A difference causes
+fallback so that the JVM and Rust writers use the same storage configuration. Explicit S3A
+provider lists on aliases can use the built-in simple and temporary providers, whose identity
+selection is independent of the URI's scheme and path. The original location is carried through
 the task output and commit. The gate checks effective `fs.s3a.*` Hadoop settings against the
 six keys translated by `NativeConfig` and checks `table.io().properties()` for `s3.*` / `client.*` keys
 against the properties consumed by the pinned iceberg-rust S3 parser and Comet credential bridge.

@@ -847,8 +847,8 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
             createTable(table, "", Some(s"'write.data.path'='$location'"))
           }
           check("alias_write", None)
-          check("missing_fs", Some("requires a Hadoop FileSystem for that alias"))
-          check("plain_s3a", Some("requires a Hadoop FileSystem for that alias"))
+          check("missing_fs", Some("requires an S3A-based Hadoop FileSystem for that alias"))
+          check("plain_s3a", Some("requires an S3A-based Hadoop FileSystem for that alias"))
           check("mixed_case", Some("unsupported storage scheme: BLOB"))
           Seq("hostless", "opaque", "empty_bucket", "port", "invalid_path").foreach { table =>
             check(table, Some("requires a valid URI with a bucket in its authority"))
@@ -915,6 +915,34 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
             planInsertWriteExec(s"$catalog.$ns.alias_gate"),
             "alias_gate",
             reason)
+        }
+      }
+    }
+  }
+
+  test("S3 alias writes fall back if vendor settings change the data bucket's S3A options") {
+    val endpoint = "http://jvm-endpoint:9000"
+    for ((bucket, vendorEndpoint, fallback) <- Seq(
+        ("target.bucket", "http://vendor-endpoint:9000", true),
+        ("target.bucket", endpoint, false),
+        ("target.bucket.other", "http://other-endpoint:9000", false))) {
+      withDetectionCatalog { _ =>
+        withSQLConf(
+          CometConf.COMET_S3_COMPLIANT_SCHEMES_KEY -> "blob",
+          "fs.blob.impl" -> classOf[BlobSchemeFileSystem].getName,
+          s"fs.blob.$bucket.endpoint" -> vendorEndpoint,
+          "fs.s3a.bucket.target.bucket.endpoint" -> endpoint,
+          "fs.s3a.bucket.target.bucket.path.style.access" -> "true") {
+          createTable("alias_endpoint", "", Some("'write.data.path'='blob://target.bucket/data'"))
+          val write = planInsertWriteExec(s"$catalog.$ns.alias_endpoint")
+          if (fallback) {
+            assertUnsupportedContains(
+              write,
+              "alias_endpoint",
+              "vendor S3 alias settings change effective Hadoop S3A settings for the data bucket")
+          } else {
+            assert(CometIcebergNativeWrite.getSupportLevel(write).isInstanceOf[Compatible])
+          }
         }
       }
     }

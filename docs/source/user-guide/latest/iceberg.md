@@ -601,9 +601,13 @@ combination falls back; a `GCSFileIO` carries its `gcs.*` settings in `FileIO.pr
 which are forwarded.
 
 For a URI such as `blob://bucket/data`, list `blob` in `fs.comet.s3Compliant.schemes` and
-configure a JVM Hadoop filesystem that can write through that alias. The opt-in is checked
-at planning time. Hostless alias write locations such as `blob:///bucket/data` fall back.
-Iceberg records the original alias paths in its metadata.
+configure an S3A-based Hadoop filesystem that can write through that alias. Comet checks the
+opt-in at planning time. Hostless alias write locations such as `blob:///bucket/data` fall back.
+Iceberg records the original alias paths in its metadata. Alias writes fall back if translating
+vendor `fs.<scheme>.*` properties would change the effective S3A settings for the data bucket.
+An explicit S3A credential provider list for an alias write can use
+`SimpleAWSCredentialsProvider` and `TemporaryAWSCredentialsProvider`. Other S3A providers
+fall back because they can depend on the URI that initialized the JVM filesystem.
 
 For an `s3`, `s3a`, or opted-in S3-compatible data location, the gate also inspects both the
 table FileIO's effective Hadoop

@@ -27,6 +27,7 @@ import org.apache.spark.SparkConf
 import org.apache.spark.sql.comet.{CometIcebergNativeScanExec, CometIcebergWriteExec}
 import org.apache.spark.sql.execution.SparkPlan
 
+import org.apache.comet.hadoop.fs.BlobSchemeFileSystem.BlobOnlyCredentialsProvider
 import org.apache.comet.iceberg.RESTCatalogHelper
 
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request
@@ -371,6 +372,49 @@ class IcebergReadFromS3Suite
     }
   }
 
+  private def wroteWithComet(plans: Seq[SparkPlan]): Boolean =
+    plans.exists(p => collectWithSubqueries(p) { case w: CometIcebergWriteExec => w }.nonEmpty)
+
+  test(
+    "S3-compatible Iceberg writes fall back with conflicting endpoints or URI-aware providers") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    val cases = Seq(
+      "endpoint" -> "http://127.0.0.1:1",
+      "provider" -> classOf[BlobOnlyCredentialsProvider].getName)
+    cases.foreach { case (name, configValue) =>
+      val bucket = s"alias-$name-bucket"
+      createBucketIfNotExists(bucket)
+      withTempIcebergDir { warehouse =>
+        val catalog = s"alias_${name}_cat"
+        val table = s"$catalog.db.target"
+        val hadoop = s"spark.sql.catalog.$catalog.hadoop"
+        val configKey = if (name == "endpoint") {
+          s"$hadoop.fs.blob.$bucket.endpoint"
+        } else {
+          s"$hadoop.fs.s3a.bucket.$bucket.aws.credentials.provider"
+        }
+        withSQLConf(
+          s"spark.sql.catalog.$catalog" -> "org.apache.iceberg.spark.SparkCatalog",
+          s"spark.sql.catalog.$catalog.type" -> "hadoop",
+          s"spark.sql.catalog.$catalog.warehouse" -> warehouse.getAbsolutePath,
+          s"$hadoop.fs.s3a.bucket.$bucket.endpoint" -> minioContainer.getS3URL,
+          configKey -> configValue,
+          CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "false",
+          CometConf.COMET_ICEBERG_NATIVE_WRITE_ENABLED.key -> "true",
+          CometConf.COMET_EXEC_LOCAL_TABLE_SCAN_ENABLED.key -> "true") {
+          spark.sql(
+            s"CREATE TABLE $table (id INT) USING iceberg " +
+              s"TBLPROPERTIES ('write.data.path'='blob://$bucket/data')")
+          val plans = capturePlans(spark) {
+            spark.sql(s"INSERT INTO $table VALUES (1)")
+          }
+          assert(!wroteWithComet(plans), plans.mkString("\n--\n"))
+          assert(spark.table(table).collect().map(_.getInt(0)).toSeq == Seq(1))
+        }
+      }
+    }
+  }
+
   test("S3-compatible Iceberg writes preserve alias paths and clean up failed attempts") {
     assume(icebergAvailable, "Iceberg not available in classpath")
     val bucket = "alias.write-bucket"
@@ -394,10 +438,6 @@ class IcebergReadFromS3Suite
           .filter(_.endsWith(".parquet"))
           .toSet
       }
-
-      def wroteWithComet(plans: Seq[SparkPlan]): Boolean =
-        plans.exists(p =>
-          collectWithSubqueries(p) { case w: CometIcebergWriteExec => w }.nonEmpty)
 
       withSQLConf(
         s"spark.sql.catalog.$catalog" -> "org.apache.iceberg.spark.SparkCatalog",
