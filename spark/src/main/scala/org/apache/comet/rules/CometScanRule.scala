@@ -181,13 +181,14 @@ case class CometScanRule(session: SparkSession)
     // splits a file, which split reads a row group is a reader decision: DataFusion keeps a row
     // group in the split that holds its first page, while Spark's parquet-mr reader keeps it in
     // the split that holds its midpoint, so rows would report the wrong split
-    // (https://github.com/apache/datafusion-comet/issues/6505). Those two, and any other metadata
-    // column (currently only `_metadata.row_index`, generated per row by the reader), fall back.
+    // (https://github.com/apache/datafusion-comet/issues/6505). Those two still fall back.
     val constantMetadataColNames = scanExec.fileConstantMetadataColumns
       .map(_.name)
       .toSet -- Set("file_block_start", "file_block_length")
+    val rowIndexColNames = CometNativeScan.rowIndexAttribute(scanExec.output).map(_.name).toSet
     val unsupportedMetadataColNames =
-      metadataCols(scanExec).filterNot(constantMetadataColNames.contains)
+      metadataCols(scanExec).filterNot(name =>
+        constantMetadataColNames.contains(name) || rowIndexColNames.contains(name))
     if (unsupportedMetadataColNames.nonEmpty) {
       return withFallbackReason(
         scanExec,
@@ -297,11 +298,11 @@ case class CometScanRule(session: SparkSession)
           "input_file_block_start, or input_file_block_length")
       return None
     }
-    // Check the name directly instead of calling findRowIndexColumnIndexInSchema, which validates
-    // the temporary column's type and can throw a raw RuntimeException. Falling back lets Spark's
-    // Parquet reader wrap that validation failure as FAILED_READ_FILE.
+    // Spark's reader recognizes the reserved name even without generated metadata. Leave such
+    // schemas to Spark, including its error for a reserved field with the wrong type.
     if (scanExec.requiredSchema.fieldNames.contains(
-        ShimFileFormat.ROW_INDEX_TEMPORARY_COLUMN_NAME)) {
+        ShimFileFormat.ROW_INDEX_TEMPORARY_COLUMN_NAME) &&
+      CometNativeScan.rowIndexAttribute(scanExec.output).isEmpty) {
       withFallbackReason(scanExec, "Native Parquet scan does not support row index generation")
       return None
     }

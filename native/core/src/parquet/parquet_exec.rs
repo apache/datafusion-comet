@@ -88,6 +88,7 @@ pub(crate) fn init_datasource_exec(
     required_schema: SchemaRef,
     data_schema: Option<SchemaRef>,
     partition_schema: Option<SchemaRef>,
+    virtual_fields: Vec<FieldRef>,
     object_store_url: ObjectStoreUrl,
     object_store_backend: ObjectStoreBackend,
     file_groups: Vec<Vec<PartitionedFile>>,
@@ -200,6 +201,7 @@ pub(crate) fn init_datasource_exec(
         .collect();
     let table_schema = TableSchema::builder(base_schema)
         .with_table_partition_cols(partition_fields)
+        .with_virtual_columns(virtual_fields)
         .build();
 
     let mut parquet_source = ParquetSource::new(table_schema)
@@ -456,7 +458,7 @@ fn get_options(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::{Date32Array, Int32Array};
+    use arrow::array::{Date32Array, Int32Array, Int64Array};
     use arrow::datatypes::{DataType, Field, Schema};
     use arrow::record_batch::RecordBatch;
     use bytes::Bytes;
@@ -548,6 +550,67 @@ mod tests {
         (filename, schema)
     }
 
+    #[tokio::test]
+    async fn row_index_preserves_file_positions_after_parquet_filtering() {
+        let (filename, schema) = write_scan_io_fixture();
+        let file = PartitionedFile::from_path(filename).unwrap();
+        let row_index = Arc::new(
+            Field::new("row_index", DataType::Int64, true)
+                .with_extension_type(parquet::arrow::RowNumber),
+        );
+        let physical_filter: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("a", 0)),
+            Operator::Gt,
+            Arc::new(Literal::new(ScalarValue::Int32(Some(1100)))),
+        ));
+        let virtual_filter: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("row_index", 2)),
+            Operator::Eq,
+            Arc::new(Literal::new(ScalarValue::Int64(Some(750)))),
+        ));
+        let mut config = datafusion::prelude::SessionConfig::new();
+        config.options_mut().execution.parquet.pushdown_filters = true;
+        let session_ctx = Arc::new(SessionContext::new_with_config(config));
+        let scan = init_datasource_exec(
+            Arc::clone(&schema),
+            Some(schema),
+            None,
+            vec![row_index],
+            ObjectStoreUrl::local_filesystem(),
+            ObjectStoreBackend::Local,
+            vec![vec![file]],
+            Some(vec![2]),
+            Some(vec![physical_filter, virtual_filter]),
+            None,
+            "UTC",
+            true,
+            false,
+            false,
+            false,
+            &session_ctx,
+            false,
+            false,
+            false,
+            false,
+            "",
+            "",
+        )
+        .unwrap();
+
+        let mut positions = Vec::new();
+        let mut batches = scan.execute(0, session_ctx.task_ctx()).unwrap();
+        while let Some(batch) = batches.next().await {
+            let batch = batch.unwrap();
+            let indexes = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            positions.extend(indexes.iter().map(Option::unwrap));
+        }
+        assert_eq!(positions, (601..1000).collect::<Vec<_>>());
+    }
+
     fn init_test_scan(
         required_schema: SchemaRef,
         data_schema: SchemaRef,
@@ -560,6 +623,7 @@ mod tests {
             required_schema,
             Some(data_schema),
             None,
+            vec![],
             ObjectStoreUrl::local_filesystem(),
             ObjectStoreBackend::Local,
             vec![vec![partitioned_file]],
@@ -697,6 +761,7 @@ mod tests {
             Arc::clone(&schema),
             None,
             None,
+            vec![],
             ObjectStoreUrl::local_filesystem(),
             ObjectStoreBackend::Local,
             vec![vec![partitioned_file]],
@@ -773,6 +838,7 @@ mod tests {
             Arc::clone(&schema),
             None,
             None,
+            vec![],
             ObjectStoreUrl::local_filesystem(),
             ObjectStoreBackend::Local,
             vec![vec![partitioned_file]],
@@ -882,6 +948,7 @@ mod tests {
                 required_schema,
                 None,
                 None,
+                vec![],
                 ObjectStoreUrl::local_filesystem(),
                 ObjectStoreBackend::Local,
                 vec![vec![PartitionedFile::from_path(filename).unwrap()]],
@@ -978,6 +1045,7 @@ mod tests {
             Arc::clone(&schema),
             None,
             None,
+            vec![],
             ObjectStoreUrl::local_filesystem(),
             ObjectStoreBackend::Local,
             vec![vec![partitioned_file]],
@@ -1125,6 +1193,7 @@ mod tests {
             Arc::clone(&schema),
             None,
             None,
+            vec![],
             ObjectStoreUrl::local_filesystem(),
             ObjectStoreBackend::Local,
             vec![vec![partitioned_file]],
@@ -1394,6 +1463,7 @@ mod tests {
             Arc::clone(&schema),
             None,
             None,
+            vec![],
             ObjectStoreUrl::local_filesystem(),
             ObjectStoreBackend::Local,
             vec![vec![partitioned_file]],

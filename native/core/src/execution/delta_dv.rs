@@ -1574,6 +1574,7 @@ mod tests {
                 Arc::clone(&schema),
                 Some(schema),
                 None,
+                vec![],
                 ObjectStoreUrl::local_filesystem(),
                 crate::parquet::parquet_support::ObjectStoreBackend::Local,
                 vec![files],
