@@ -3538,8 +3538,9 @@ class CometIcebergNativeSuite
   // Data files written without Iceberg field ids and read with no name mapping: neither reader
   // can match such a file's nested fields to the table's, so a struct's fields read as NULL.
   // Spark's reader gives them fallback readers; iceberg-rust, since apache/iceberg-rust#3437,
-  // treats them as absent, whether the struct is read whole or pruned. Top-level columns still
-  // read. A list of structs is the one shape the readers still disagree on.
+  // treats them as absent, whether the struct is read whole or pruned, sits in a map value, or
+  // has field names that differ from the table's. Top-level columns still read. A list of
+  // structs is the one shape the readers still disagree on (#6794).
   test("nested fields of data files without field ids read as NULL, as in Spark") {
     assume(icebergAvailable, "Iceberg not available in classpath")
 
@@ -3559,7 +3560,9 @@ class CometIcebergNativeSuite
               CAST(id AS INT) AS id,
               named_struct('a', CAST(id AS INT), 'pad', repeat('x', 50), 'b', CAST(-id AS INT))
                 AS s,
-              array(named_struct('x', CAST(id AS INT), 'pad', repeat('y', 50))) AS items
+              array(named_struct('x', CAST(id AS INT), 'pad', repeat('y', 50))) AS items,
+              map('k', named_struct('v', CAST(id AS INT))) AS m,
+              named_struct('p', CAST(id AS INT), 'q', CAST(-id AS INT)) AS r
             FROM range(100)
           """)
           .coalesce(1)
@@ -3571,7 +3574,9 @@ class CometIcebergNativeSuite
           CREATE TABLE $table (
             id INT,
             s STRUCT<a: INT, pad: STRING, b: INT>,
-            items ARRAY<STRUCT<x: INT, pad: STRING>>
+            items ARRAY<STRUCT<x: INT, pad: STRING>>,
+            m MAP<STRING, STRUCT<v: INT>>,
+            r STRUCT<a: INT, b: INT>
           ) USING iceberg
         """)
         try {
@@ -3605,10 +3610,17 @@ class CometIcebergNativeSuite
             s"SELECT id, s FROM $table ORDER BY id",
             s"SELECT id, s.b FROM $table ORDER BY id",
             s"SELECT count(*) FROM $table WHERE s.a IS NULL",
-            s"SELECT count(*) FROM $table WHERE s IS NULL").foreach(checkPrunedAndFullReads)
+            s"SELECT count(*) FROM $table WHERE s IS NULL",
+            s"SELECT id, m FROM $table ORDER BY id",
+            s"SELECT id, m['k'].v FROM $table ORDER BY id",
+            s"SELECT id, r FROM $table ORDER BY id",
+            s"SELECT id, r.a, r.b FROM $table ORDER BY id").foreach(checkPrunedAndFullReads)
           // And NULL is what they agree on, not the file's values.
-          val rows = spark.sql(s"SELECT id, s.b FROM $table ORDER BY id").collect()
-          assert(rows.length == 100 && rows.forall(_.isNullAt(1)), rows.mkString(","))
+          val rows =
+            spark.sql(s"SELECT id, s.b, m['k'].v, r.a, r.b FROM $table ORDER BY id").collect()
+          assert(
+            rows.length == 100 && rows.forall(row => (1 to 4).forall(row.isNullAt)),
+            rows.take(3).mkString(","))
           // A list of structs: Spark's reader drops the elements and returns an empty list, the
           // native read keeps each element with its fields NULL.
           val listQuery = s"SELECT items.x FROM $table ORDER BY id"
