@@ -390,8 +390,11 @@ increase peak memory usage — a batch holds all projected columns in Arrow form
 if you see frequent spilling or out-of-memory errors on wide tables; increase it (for example to `16384`) on
 narrow tables when memory is plentiful.
 
-`spark.comet.shuffle.jvm.batchSize` controls the batch size used when the JVM columnar shuffle writer
-flushes sorted spill files. A value larger than `spark.comet.batchSize` is capped at `spark.comet.batchSize`.
+`spark.comet.shuffle.jvm.batchSize` is the maximum number of rows per batch when the JVM columnar shuffle
+writer flushes sorted spill files. A value larger than `spark.comet.batchSize` is capped at
+`spark.comet.batchSize`. A batch also ends early when its rows are large (about 1 GiB of row data, or
+a third of that when the schema has string columns), so batches of large values do not need a smaller
+setting.
 
 ## Limiting Spill Disk Usage
 
