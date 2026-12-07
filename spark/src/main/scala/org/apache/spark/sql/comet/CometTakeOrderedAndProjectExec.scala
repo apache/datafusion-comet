@@ -53,7 +53,8 @@ object CometTakeOrderedAndProjectExec extends CometSink[TakeOrderedAndProjectExe
     if (unsupportedProjection.isDefined) {
       return Unsupported(Some(s"unsupported projection: ${unsupportedProjection.get}"))
     }
-    // Before exprToProto: Extract* under SortOrder also fails serialization, which would hide this TopK reason.
+    // Before exprToProto: Extract* under SortOrder also fails serialization, which would hide
+    // this TopK reason.
     laterSortKeyThatCanFail(op.sortOrder).foreach { s =>
       return Incompatible(
         Some(s"sort key ${s.child.sql} can fail on rows that Spark's ordering skips"))
