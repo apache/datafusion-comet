@@ -23,9 +23,8 @@ use crate::partitioners::partitioned_batch_iterator::{
 use crate::partitioners::ShufflePartitioner;
 use crate::writers::PartitionWriter;
 use crate::{CometPartitioning, RoundRobinStrategy};
-use arrow::array::{make_array, Array, ArrayData, AsArray, MutableArrayData, RecordBatch};
-use arrow::buffer::OffsetBuffer;
-use arrow::datatypes::{ArrowNativeType, DataType};
+use arrow::array::{make_array, Array, ArrayData, MutableArrayData, RecordBatch};
+use arrow::datatypes::DataType;
 use arrow_data::transform::Capacities;
 use datafusion::common::utils::proxy::VecAllocExt;
 use datafusion::common::{DataFusionError, HashSet};
@@ -191,56 +190,6 @@ fn count_new_buffers(
         visit(&column.to_data(), seen, added, &mut total);
     }
     total
-}
-
-// Compaction can bring several large slices into one flush, including the input
-// whose reservation failed. Both Arrow offsets and local IPC blocks have a
-// signed 32-bit limit. Leave headroom for framing and codec expansion.
-fn output_batch_size(batches: &[RecordBatch], rows: usize) -> usize {
-    const TARGET: usize = 1 << 30;
-    if batches.len() < 2 {
-        return rows;
-    }
-
-    fn payload<T: ArrowNativeType>(o: &OffsetBuffer<T>, widest: bool) -> usize {
-        if widest {
-            o.lengths().max().unwrap_or(0)
-        } else {
-            o[o.len() - 1].as_usize() - o[0].as_usize()
-        }
-    }
-
-    let columns = batches[0].columns().iter().enumerate().filter(|(_, col)| {
-        matches!(
-            col.data_type(),
-            DataType::Utf8 | DataType::Binary | DataType::LargeUtf8 | DataType::LargeBinary
-        )
-    });
-    let sizes = |i: usize, widest: bool| {
-        batches.iter().map(move |b| {
-            let col = b.column(i);
-            match col.data_type() {
-                DataType::Utf8 => payload(col.as_string::<i32>().offsets(), widest),
-                DataType::Binary => payload(col.as_binary::<i32>().offsets(), widest),
-                DataType::LargeUtf8 => payload(col.as_string::<i64>().offsets(), widest),
-                _ => payload(col.as_binary::<i64>().offsets(), widest),
-            }
-        })
-    };
-    // Each input row is placed once. Scan individual lengths only if the
-    // combined payload could exceed the target.
-    if columns
-        .clone()
-        .flat_map(|(i, _)| sizes(i, false))
-        .sum::<usize>()
-        <= TARGET
-    {
-        return rows;
-    }
-    let row_bound: usize = columns
-        .map(|(i, _)| sizes(i, true).max().unwrap_or(0))
-        .sum();
-    rows.min((TARGET / row_bound).max(1))
 }
 
 impl<T: PartitionWriter> MultiPartitionShuffleRepartitioner<T> {
@@ -665,11 +614,8 @@ impl<T: PartitionWriter> MultiPartitionShuffleRepartitioner<T> {
         pinned: usize,
         index_bytes: usize,
     ) -> Option<(RecordBatch, usize)> {
-        if pinned == 0
-            || self
-                .max_buffer_bytes
-                .is_some_and(|limit| self.used().saturating_add(index_bytes) >= limit)
-        {
+        let mut required = self.used().checked_add(index_bytes)?;
+        if pinned == 0 || self.max_buffer_bytes.is_some_and(|limit| required >= limit) {
             return None;
         }
         let mut bound = 0usize;
@@ -686,6 +632,11 @@ impl<T: PartitionWriter> MultiPartitionShuffleRepartitioner<T> {
                 _ => return None,
             };
             let logical = data.get_slice_memory_size().ok()?;
+            // The grant includes padding that the copy may never use.
+            required = required.checked_add(logical)?;
+            if self.max_buffer_bytes.is_some_and(|limit| required >= limit) {
+                return None;
+            }
             let capacity = if offset_width == 0 {
                 Capacities::Array(n)
             } else {
@@ -751,8 +702,7 @@ impl<T: PartitionWriter> MultiPartitionShuffleRepartitioner<T> {
         let buffered_batches = std::mem::take(&mut self.buffered_batches);
         let empty = self.partition_indices.empty_like();
         let indices = std::mem::replace(&mut self.partition_indices, empty);
-        let batch_size = output_batch_size(&buffered_batches, self.batch_size);
-        PartitionedBatchesProducer::new(buffered_batches, indices, batch_size)
+        PartitionedBatchesProducer::new(buffered_batches, indices, self.batch_size)
     }
 
     pub(crate) fn spill(&mut self, unreserved_bytes: usize) -> datafusion::common::Result<()> {
@@ -1206,7 +1156,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compact_aligned_offsets_unless_indices_already_force_a_spill() {
+    async fn compact_aligned_offsets_unless_the_copy_must_spill() {
         use arrow::array::{LargeBinaryArray, StringArray};
         use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 
@@ -1256,32 +1206,16 @@ mod tests {
         assert!(writer.used() < pinned);
         writer.spill(0).unwrap();
 
-        writer.max_buffer_bytes = Some(indices);
-        let before = writer.data_size();
-        writer.insert_batch(input).await.unwrap();
-        assert_eq!(writer.spill_count(), 2);
-        assert_eq!(writer.data_size() - before, pinned);
-        assert_eq!(writer.used(), 0);
-    }
-
-    #[test]
-    fn limit_combined_binary_output_by_its_widest_value() {
-        use arrow::array::BinaryArray;
-
-        // Shared storage keeps the test small while the selected values exceed 2 GiB.
-        let value = vec![42u8; 512 * 1024];
-        let parent = BinaryArray::from(vec![value.as_slice(), value.as_slice(), &[]]);
-        let batch = RecordBatch::try_from_iter([("b", Arc::new(parent) as ArrayRef)])
-            .unwrap()
-            .slice(1, 2);
-        let batches = vec![batch; 4320];
-        assert_eq!(output_batch_size(&batches[..2048], 8192), 8192);
-        assert_eq!(output_batch_size(&batches, 8192), 2048);
-        assert_eq!(output_batch_size(&batches, 1024), 1024);
-
-        let col = batches[0].column(0);
-        let pair = RecordBatch::try_from_iter([("a", col.clone()), ("b", col.clone())]).unwrap();
-        assert_eq!(output_batch_size(&vec![pair; 1440], 8192), 1024);
+        // Indices alone, then indices plus the live values, force a spill.
+        for limit in [indices, indices + input.num_rows()] {
+            writer.max_buffer_bytes = Some(limit);
+            let before = writer.data_size();
+            let spills = writer.spill_count();
+            writer.insert_batch(input.clone()).await.unwrap();
+            assert_eq!(writer.spill_count(), spills + 1);
+            assert_eq!(writer.data_size() - before, pinned);
+            assert_eq!(writer.used(), 0);
+        }
     }
 
     #[tokio::test]
