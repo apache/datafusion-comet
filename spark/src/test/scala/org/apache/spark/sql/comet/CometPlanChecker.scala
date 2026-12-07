@@ -19,8 +19,6 @@
 
 package org.apache.spark.sql.comet
 
-import java.util.IdentityHashMap
-
 import org.apache.spark.sql.comet.execution.shuffle.CometShuffleExchangeExec
 import org.apache.spark.sql.execution.{ColumnarToRowExec, InputAdapter, SparkPlan, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AdaptiveSparkPlanHelper, AQEShuffleReadExec, QueryStageExec}
@@ -34,8 +32,8 @@ trait CometPlanChecker extends AdaptiveSparkPlanHelper {
 
   /**
    * Finds the first non-Comet operator in the plan, if any. Descends into materialized AQE query
-   * stages, follows [[ReusedExchangeExec]] to its underlying exchange, and allows AQE wrapper
-   * nodes.
+   * stages, follows [[ReusedExchangeExec]] to its underlying exchange unless excluded, and allows
+   * AQE wrapper nodes.
    *
    * @param plan
    *   The SparkPlan to check
@@ -47,51 +45,29 @@ trait CometPlanChecker extends AdaptiveSparkPlanHelper {
   protected def findFirstNonCometOperator(
       plan: SparkPlan,
       excludedClasses: Class[_]*): Option[SparkPlan] = {
-    val visited = new IdentityHashMap[SparkPlan, java.lang.Boolean]()
-    def find(node: SparkPlan): Option[SparkPlan] = {
-      if (visited.put(node, java.lang.Boolean.TRUE) != null) {
-        None
-      } else {
-        node match {
-          // Stop at CometSparkToColumnarExec (and CometScanWrapper) so Spark scans bridged into
-          // Comet columnar execution are not checked.
-          case _: CometSparkToColumnarExec | _: CometScanWrapper =>
-            None
-          case r: ReusedExchangeExec =>
-            find(r.child)
-          case _ =>
-            val isAllowed = node match {
-              case _: CometNativeScanExec | _: CometScanExec | _: CometBatchScanExec |
-                  _: CometIcebergNativeScanExec =>
-                true
-              case _: CometSinkPlaceHolder =>
-                true
-              case _: CometColumnarToRowExec =>
-                true
-              case _: CometExec | _: CometShuffleExchangeExec =>
-                true
-              case _: CometBroadcastExchangeExec =>
-                true
-              case _: WholeStageCodegenExec | _: ColumnarToRowExec | _: InputAdapter =>
-                true
-              case _: AdaptiveSparkPlanExec | _: QueryStageExec | _: AQEShuffleReadExec =>
-                true
-              case op =>
-                excludedClasses.exists(c => c.isAssignableFrom(op.getClass))
-            }
-            if (!isAllowed) {
-              Some(node)
-            } else {
-              var result: Option[SparkPlan] = None
-              val children = allChildren(node).iterator
-              while (children.hasNext && result.isEmpty) {
-                result = find(children.next())
-              }
-              result
-            }
-        }
-      }
+    def isExcluded(op: SparkPlan): Boolean =
+      excludedClasses.exists(_.isAssignableFrom(op.getClass))
+
+    def isAllowed(op: SparkPlan): Boolean = op match {
+      case _: CometNativeScanExec | _: CometScanExec | _: CometBatchScanExec |
+          _: CometIcebergNativeScanExec | _: CometSinkPlaceHolder | _: CometColumnarToRowExec |
+          _: CometExec | _: CometShuffleExchangeExec | _: CometBroadcastExchangeExec |
+          _: WholeStageCodegenExec | _: ColumnarToRowExec | _: InputAdapter |
+          _: AdaptiveSparkPlanExec | _: QueryStageExec | _: AQEShuffleReadExec =>
+        true
+      case _ => isExcluded(op)
     }
+
+    def find(node: SparkPlan): Option[SparkPlan] = node match {
+      // Stop at CometSparkToColumnarExec (and CometScanWrapper) so Spark scans bridged into
+      // Comet columnar execution are not checked.
+      case _: CometSparkToColumnarExec | _: CometScanWrapper => None
+      case r: ReusedExchangeExec if !isExcluded(r) => find(r.child)
+      case op if isAllowed(op) =>
+        allChildren(op).iterator.map(find).collectFirst { case Some(found) => found }
+      case op => Some(op)
+    }
+
     find(plan)
   }
 }

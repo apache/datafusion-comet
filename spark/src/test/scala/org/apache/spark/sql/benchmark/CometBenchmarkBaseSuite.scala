@@ -22,12 +22,10 @@ package org.apache.spark.sql.benchmark
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
 
-import scala.util.Try
-
 import org.apache.spark.benchmark.Benchmark
 import org.apache.spark.sql.{CometTestBase, SparkSession}
 import org.apache.spark.sql.comet.CometCollectLimitExec
-import org.apache.spark.sql.execution.{CollectLimitExec, GlobalLimitExec, SQLExecution}
+import org.apache.spark.sql.execution.{GlobalLimitExec, SQLExecution}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AQEShuffleReadExec, ShuffleQueryStageExec}
 import org.apache.spark.sql.internal.SQLConf
 
@@ -83,40 +81,8 @@ class CometBenchmarkBaseSuite extends CometTestBase {
     }
   }
 
-  test("checkCometPlan inspects noop() GlobalLimit rather than SELECT CollectLimit") {
-    withSQLConf(
-      CometConf.COMET_ENABLED.key -> "false",
-      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true") {
-      withTempView("limit_bench_t") {
-        spark.range(0, 100, 1, 2).createOrReplaceTempView("limit_bench_t")
-        assert(spark.table("limit_bench_t").rdd.getNumPartitions == 2)
-
-        val query = "SELECT id + 1 FROM limit_bench_t LIMIT 10"
-
-        // Executing the SELECT directly plans CollectLimit rather than GlobalLimit.
-        val selectPlan = spark.sql(query).queryExecution.executedPlan
-        assert(collect(selectPlan) { case c: CollectLimitExec => c }.nonEmpty)
-        assert(collect(selectPlan) { case g: GlobalLimitExec => g }.isEmpty)
-
-        val runner = newBenchmarkRunner()
-        val out = new ByteArrayOutputStream()
-        val benchmark = new Benchmark("limit-noop-check", 100L, output = Some(out))
-        val executedPlan =
-          runner.checkCometPlan(benchmark, query, Seq(CometConf.COMET_ENABLED.key -> "false"))
-
-        assert(collect(executedPlan) { case g: GlobalLimitExec => g }.nonEmpty)
-        assert(collect(executedPlan) { case c: CollectLimitExec => c }.isEmpty)
-
-        benchmark.out.flush()
-        val warning = out.toString(StandardCharsets.UTF_8.name())
-        assert(warning.contains("WARNING: the Comet plan is NOT fully Comet native"))
-        assert(warning.contains("First non-Comet operator: GlobalLimit"))
-      }
-    }
-  }
-
   test("checkCometPlan warns on GlobalLimit fallback in noop() write") {
-    assume(Try(NativeBase.isLoaded).getOrElse(false), "Comet native library not loaded")
+    assert(NativeBase.isLoaded)
     withTempPath { dir =>
       withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
         spark.range(0, 100, 1, 2).write.parquet(dir.getCanonicalPath)

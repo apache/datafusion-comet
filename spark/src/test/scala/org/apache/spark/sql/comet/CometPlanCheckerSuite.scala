@@ -139,6 +139,7 @@ class CometPlanCheckerSuite extends CometTestBase {
     val reusedMixedStage =
       ShuffleQueryStageExec(2, reusedCometOverSpark, reusedCometOverSpark.canonicalized)
     assert(findFirstNonCometOperator(reusedMixedStage).contains(sparkFilter))
+    assert(findFirstNonCometOperator(reusedMixedStage, classOf[ReusedExchangeExec]).isEmpty)
 
     val sparkShuffle = ShuffleExchangeExec(HashPartitioning(leaf.output, 2), cometScan)
     val reusedSparkShuffle = ReusedExchangeExec(sparkShuffle.output, sparkShuffle)
@@ -147,12 +148,15 @@ class CometPlanCheckerSuite extends CometTestBase {
     val reusedSparkRead =
       AQEShuffleReadExec(reusedSparkStage, Seq(CoalescedPartitionSpec(0, 2)))
     assert(findFirstNonCometOperator(reusedSparkRead).contains(sparkShuffle))
+    assert(findFirstNonCometOperator(reusedSparkRead, classOf[ReusedExchangeExec]).isEmpty)
 
     val sparkBroadcast = BroadcastExchangeExec(IdentityBroadcastMode, cometScan)
     val reusedSparkBroadcast = ReusedExchangeExec(sparkBroadcast.output, sparkBroadcast)
     val reusedSparkBroadcastStage =
       BroadcastQueryStageExec(4, reusedSparkBroadcast, reusedSparkBroadcast.canonicalized)
     assert(findFirstNonCometOperator(reusedSparkBroadcastStage).contains(sparkBroadcast))
+    assert(
+      findFirstNonCometOperator(reusedSparkBroadcastStage, classOf[ReusedExchangeExec]).isEmpty)
   }
 
   test("findFirstNonCometOperator descends through AdaptiveSparkPlanExec on finalized plans") {
