@@ -297,7 +297,7 @@ order:
      zero.
    - Within a section, list the new issues first, marked `**NEW**` and followed
      by a one-sentence rationale. Older issues are a title, an age and a link
-     only.
+     only, plus any open pull request lines.
    - Leave out `vs last week` from every heading, and the "fewer/more than last
      week" clause in the first line, when Step 6 says there is nothing to
      compare. Never write "n/a" or "first week".
@@ -308,7 +308,7 @@ order:
 
 3. **Needs a decision** — omit any part that is empty; omit the heading if all
    are empty. Each is a bullet per issue in `<title> (27 days) ([#N](url))` form
-   with one sub-bullet.
+   with one sub-bullet, followed by any open pull request lines.
    - **Escalations to consider**: the trigger from the guide.
    - **Skipped - needs more info**: what is missing.
    - **Failed to label**: the quoted `gh` error.
@@ -318,8 +318,8 @@ order:
 
    - `priority:high`: `<title> (27 days) ([#N](url))` with a one-sentence
      rationale sub-bullet.
-   - `priority:medium` and `priority:low`: title and link only, no sub-bullets,
-     inside a collapsed block:
+   - `priority:medium` and `priority:low`: title and link only, with no
+     sub-bullets other than open pull request lines, inside a collapsed block:
 
      ```
      <details>
@@ -332,11 +332,40 @@ order:
 
 5. **Enhancements** — omit if empty. The count in the summary line, then titles
    and links only inside a collapsed `<details>` block, with no area labels or
-   rationale.
+   rationale. Open pull request lines still apply.
 
 In every list the issue number is the link target and the title is plain text.
 The age goes right after the title, in the form shown above, on every issue in
 the report including the collapsed lists.
+
+**Open pull requests.** Under every issue in the report, including the
+collapsed lists, add one sub-bullet per open pull request that would close it,
+after any other sub-bullet:
+
+```
+- <title> (27 days) ([#1200](url))
+  - PR: <pull request title> (draft) ([#1201](url))
+```
+
+Write `(draft)` only for a draft. Find the pull requests from GitHub's closing
+references, which come from `Closes #N` and similar keywords:
+
+```bash
+gh api graphql -F n=<NUMBER> -f query='
+  query($n: Int!) {
+    repository(owner: "apache", name: "datafusion-comet") {
+      issue(number: $n) {
+        closedByPullRequestsReferences(first: 10, includeClosedPrs: false) {
+          nodes { number title state isDraft url }
+        }
+      }
+    }
+  }' --jq '.data.repository.issue.closedByPullRequestsReferences.nodes[] | select(.state == "OPEN")'
+```
+
+Do not add pull requests that only mention the issue, such as cross-references
+in the timeline. Those include release-branch backports and pull requests that
+cite the issue as related work, so they would link the wrong change.
 
 File the issue with `gh`. Use a temp file for the body to keep quoting sane:
 
