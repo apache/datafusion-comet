@@ -97,14 +97,15 @@ SELECT
   extract(SECOND FROM INTERVAL '-1 02:03:04.5' DAY TO SECOND),
   date_part('SECOND', CAST(NULL AS INTERVAL DAY TO SECOND))
 
+-- Distinct fractional seconds avoid a shared cast(...) that would force a CSE dispatch fallback
 query expect_dispatch(extractintervalyears,extractintervalmonths,extractintervaldays,extractintervalhours,extractintervalminutes,extractintervalseconds)
 SELECT
-  extract(YEAR FROM make_interval(1, 14, 0, 3, 4, 5, 6.5)),
-  extract(MONTH FROM make_interval(1, 14, 0, 3, 4, 5, 6.5)),
-  extract(DAY FROM make_interval(-1, 14, 0, -3, 4, 5, 6.5)),
-  extract(HOUR FROM make_interval(1, 14, 0, 3, -4, 5, 6.5)),
+  extract(YEAR FROM make_interval(1, 14, 0, 3, 4, 5, 6.1)),
+  extract(MONTH FROM make_interval(1, 14, 0, 3, 4, 5, 6.2)),
+  extract(DAY FROM make_interval(-1, 14, 0, -3, 4, 5, 6.3)),
+  extract(HOUR FROM make_interval(1, 14, 0, 3, -4, 5, 6.4)),
   extract(MINUTE FROM make_interval(1, 14, 0, 3, 4, -5, 6.5)),
-  extract(SECOND FROM make_interval(1, 14, 0, 3, 4, 5, -6.5)),
+  extract(SECOND FROM make_interval(1, 14, 0, 3, 4, 5, -6.6)),
   date_part('DAY', CAST(NULL AS INTERVAL))
 
 -- boundary values
@@ -117,13 +118,13 @@ SELECT
 
 query expect_dispatch(extractansiintervaldays,extractansiintervalhours,extractansiintervalminutes,extractansiintervalseconds)
 SELECT
-  extract(DAY FROM make_dt_interval(106751991, 4, 0, 54.775807)),
-  extract(HOUR FROM make_dt_interval(106751991, 4, 0, 54.775807)),
-  extract(MINUTE FROM make_dt_interval(106751991, 4, 0, 54.775807)),
+  extract(DAY FROM make_dt_interval(106751991, 4, 0, 54.775801)),
+  extract(HOUR FROM make_dt_interval(106751991, 4, 0, 54.775802)),
+  extract(MINUTE FROM make_dt_interval(106751991, 4, 0, 54.775803)),
   extract(SECOND FROM make_dt_interval(106751991, 4, 0, 54.775807)),
-  extract(DAY FROM make_dt_interval(-106751991, -4, 0, -54.775808)),
-  extract(HOUR FROM make_dt_interval(-106751991, -4, 0, -54.775808)),
-  extract(MINUTE FROM make_dt_interval(-106751991, -4, 0, -54.775808)),
+  extract(DAY FROM make_dt_interval(-106751991, -4, 0, -54.775804)),
+  extract(HOUR FROM make_dt_interval(-106751991, -4, 0, -54.775805)),
+  extract(MINUTE FROM make_dt_interval(-106751991, -4, 0, -54.775806)),
   extract(SECOND FROM make_dt_interval(-106751991, -4, 0, -54.775808))
 
 query expect_dispatch(extractintervalyears,extractintervalmonths,extractintervaldays)
@@ -222,3 +223,22 @@ SELECT n + 1, d + CAST(n + 1 AS INTERVAL DAY) FROM test_date_day_overflow
 -- checking the date, so the NULL row still overflows
 query expect_error_class(CAST_OVERFLOW)
 SELECT d + CAST(n AS INTERVAL DAY), d - CAST(n AS INTERVAL DAY) FROM test_date_day_overflow
+
+statement
+SET spark.sql.subexpressionElimination.enabled=true
+
+-- Spark computes the shared n * 24 for every row before make_ym_interval checks the NULL date,
+-- so the NULL row still overflows
+query expect_error(ARITHMETIC_OVERFLOW)
+SELECT extract(YEAR FROM make_ym_interval(year(d), n * 24)),
+  extract(MONTH FROM make_ym_interval(month(d), n * 24))
+FROM test_date_day_overflow
+
+statement
+SET spark.sql.subexpressionElimination.enabled=false
+
+-- without elimination Spark skips n * 24 on the NULL date too
+query expect_dispatch(extractansiintervalyears,extractansiintervalmonths)
+SELECT extract(YEAR FROM make_ym_interval(year(d), n * 24)),
+  extract(MONTH FROM make_ym_interval(month(d), n * 24))
+FROM test_date_day_overflow
