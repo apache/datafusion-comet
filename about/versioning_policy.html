@@ -546,10 +546,10 @@ JVM jar and the native library ship together and are versioned together; see
 <li><p>Every Scala, Java, and Rust type not on that list, including the internal structure of the
 classes that are on it. See <a class="reference internal" href="#everything-else-is-internal">Everything Else Is Internal</a>.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">EXPLAIN</span></code> output, and the shape of the plans Comet produces. Which operators are fused, how a
-native block is partitioned, and how a plan is rendered may all change between releases.</p></li>
+Rust plan is partitioned, and how a plan is rendered may all change between releases.</p></li>
 <li><p>Metric names and log output.</p></li>
-<li><p>Performance characteristics, including which expressions and operators run natively and which
-fall back to Spark. An expression that ran natively in one release may fall back in the next,
+<li><p>Performance characteristics, including which expressions and operators run in Comet and which
+fall back to Spark. An expression that ran in Comet in one release may fall back in the next,
 and vice versa. The results stay the same; only the speed changes.</p></li>
 </ul>
 <section id="testing-and-internal-configurations-are-exempt">
@@ -750,9 +750,9 @@ a major release. Their internal structure, by contrast, carries no guarantee.</p
 <section id="the-s3-credential-provider-spi">
 <h3>The S3 Credential Provider SPI<a class="headerlink" href="#the-s3-credential-provider-spi" title="Link to this heading">#</a></h3>
 <p>The classes in <code class="docutils literal notranslate"><span class="pre">org.apache.comet.cloud.s3</span></code> are a service provider interface. Vendors implement it to
-supply AWS credentials to Comet’s native S3 readers, compiling against Comet with <code class="docutils literal notranslate"><span class="pre">provided</span></code> scope
-and shipping their implementation as a separate jar. Both source and binary compatibility matter
-here, because a vendor jar built against one Comet release is loaded by another.</p>
+supply AWS credentials to Comet’s native readers for S3, compiling against Comet with <code class="docutils literal notranslate"><span class="pre">provided</span></code>
+scope and shipping their implementation as a separate jar. Both source and binary compatibility
+matter here, because a vendor jar built against one Comet release is loaded by another.</p>
 <p>The SPI consists of:</p>
 <ul class="simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">CometS3CredentialProvider</span></code>, the interface a vendor implements.</p></li>
@@ -782,7 +782,7 @@ full vendor contract.</p>
 <section id="everything-else-is-internal">
 <h3>Everything Else Is Internal<a class="headerlink" href="#everything-else-is-internal" title="Link to this heading">#</a></h3>
 <p>Every other Scala, Java, and Rust type Comet ships is internal. This includes the rest of
-<code class="docutils literal notranslate"><span class="pre">org.apache.comet.*</span></code>, everything Comet contributes to <code class="docutils literal notranslate"><span class="pre">org.apache.spark.*</span></code>, and all of the native
+<code class="docutils literal notranslate"><span class="pre">org.apache.comet.*</span></code>, everything Comet contributes to <code class="docutils literal notranslate"><span class="pre">org.apache.spark.*</span></code>, and all of the Rust
 crates. These types exist to make the plugin work, not to be programmed against. They may be
 renamed, changed, or removed in any release, including a patch release, with no deprecation cycle
 and no upgrade guide entry.</p>

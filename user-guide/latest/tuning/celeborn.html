@@ -926,7 +926,7 @@ implementation.</p>
 </tbody>
 </table>
 </div>
-<p>Admission includes Arrow encoding workspace and overlapping native, JNI, and client frame
+<p>Admission includes Arrow encoding workspace and overlapping Rust, JNI, and client frame
 copies. An ordinary uncompressed frame needs roughly seven times its size plus schema and
 codec overhead. The default 512 MiB budget accommodates ordinary frames up to the default
 64 MiB frame limit. Compression reduces transmitted bytes but still needs workspace for the
@@ -938,7 +938,7 @@ Increase the limiting setting if larger rows need to stay on the remote path, al
 encoding workspace as well as the encoded frame. Raising only <code class="docutils literal notranslate"><span class="pre">maxFrameBytes</span></code> may not help
 when <code class="docutils literal notranslate"><span class="pre">maxInFlightBytes</span></code> is the limiting budget. Larger budgets also increase potential
 executor memory use.</p>
-<p>Native frames use Comet’s <a class="reference internal" href="shuffle.html#shuffle-compression"><span class="std std-ref">shuffle compression settings</span></a>.
+<p>Native shuffle frames use Comet’s <a class="reference internal" href="shuffle.html#shuffle-compression"><span class="std std-ref">shuffle compression settings</span></a>.
 The raw Celeborn path bypasses Celeborn’s additional row compression and decompression, so
 frames are not compressed twice.</p>
 </section>

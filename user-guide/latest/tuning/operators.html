@@ -928,10 +928,10 @@ limit, or to a non-positive value to convert every eligible join regardless of s
 <h3>Left-semi sort-merge joins<a class="headerlink" href="#left-semi-sort-merge-joins" title="Link to this heading">#</a></h3>
 <p>A left-semi join returns each left row if any right row matches. For an unfiltered batch join
 on a single integer equality key (<code class="docutils literal notranslate"><span class="pre">=</span></code>), set <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.sortMergeJoin.rightKeyReduction.enabled=true</span></code>
-to keep one copy of each repeated key per batch before the native sort. The option is off by
+to keep one copy of each repeated key per batch before the Comet sort. The option is off by
 default. The right sort must read from a Comet shuffle. Its key can be a single shuffled integer column
 or a <code class="docutils literal notranslate"><span class="pre">coalesce</span></code> of same-type integer columns and literals, such as <code class="docutils literal notranslate"><span class="pre">coalesce(r.primary_id,</span> <span class="pre">r.backup_id)</span></code>. With the
-<code class="docutils literal notranslate"><span class="pre">fair_unified</span></code> memory pool, the native planner checks at first execution for memory held by another
+<code class="docutils literal notranslate"><span class="pre">fair_unified</span></code> memory pool, Comet’s Rust planner checks at first execution for memory held by another
 Spark consumer in the task and skips reduction if it finds any, logging the reason at
 debug level. This best-effort check does not cover consumers that allocate memory later.</p>
 <p>The reducer skips reduction until it has seen 8,192 rows in a partition and forwards
@@ -943,7 +943,7 @@ leaving, and bypassing reduction. Its reduction time includes all deduplication 
 When the JVM shuffle reader supplies multiple columns, the reducer also copies the projected key
 for each bypassed batch so the sort can release the other columns. The reduction time includes
 these copies.</p>
-<p>Left-anti joins and joins with residual conditions keep their ordinary native sort.
+<p>Left-anti joins and joins with residual conditions keep their ordinary Comet sort.
 Extending reduction to those joins or across small batches is separate follow-up work.</p>
 </section>
 <section id="broadcast-joins">
@@ -981,10 +981,10 @@ runs in Spark, are sent uncompressed too.</p>
 </section>
 <section id="join-runtime-filters">
 <h3>Join Runtime Filters<a class="headerlink" href="#join-runtime-filters" title="Link to this heading">#</a></h3>
-<p>Set <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.join.dynamicFilter.enabled=true</span></code> to try experimental native hash join runtime
+<p>Set <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.join.dynamicFilter.enabled=true</span></code> to try experimental Comet hash join runtime
 filtering. It is disabled by default. Eligible joins are inner joins with one direct signed integer
-key (<code class="docutils literal notranslate"><span class="pre">TINYINT</span></code>, <code class="docutils literal notranslate"><span class="pre">SMALLINT</span></code>, <code class="docutils literal notranslate"><span class="pre">INT</span></code>, or <code class="docutils literal notranslate"><span class="pre">BIGINT</span></code>) and one native partition per input within each task.
-Both broadcast and shuffled hash joins support either Spark build side. Unsupported joins keep
+key (<code class="docutils literal notranslate"><span class="pre">TINYINT</span></code>, <code class="docutils literal notranslate"><span class="pre">SMALLINT</span></code>, <code class="docutils literal notranslate"><span class="pre">INT</span></code>, or <code class="docutils literal notranslate"><span class="pre">BIGINT</span></code>) and one DataFusion partition per input within each
+task. Both broadcast and shuffled hash joins support either Spark build side. Unsupported joins keep
 their existing execution path.</p>
 <p>Once the build completes, its key domain filters probe batches before the hash probe. Eligible
 native Parquet readers also use the domain to prune row groups. Reader attachment can pass through
@@ -999,7 +999,7 @@ column mappings or literal values. This conservative check also disables reader 
 adaptations cannot fail. Nested column pruning still reads only the requested struct fields. Scans
 with supplied file statistics also skip reader attachment. These cases still use runtime filtering
 on decoded batches.</p>
-<p>Filters stay within the task’s native plan and do not propagate across Spark exchanges or JVM/Arrow
+<p>Filters stay within the task’s Rust plan and do not propagate across Spark exchanges or JVM/Arrow
 boundaries. A shuffled hash join can still filter probe batches after shuffle, but it cannot send
 its filter back to an earlier scan stage. Compare the <a class="reference internal" href="../metrics.html#hash-joins"><span class="std std-ref">runtime-filter and scan metrics</span></a>
 with the setting disabled to distinguish reduced hash-probe work from reader I/O savings.</p>
@@ -1028,7 +1028,7 @@ retain their own input/output metrics.</p>
 </section>
 <section id="join-runtime-filters-through-residual-predicates">
 <h4>Join runtime filters through residual predicates<a class="headerlink" href="#join-runtime-filters-through-residual-predicates" title="Link to this heading">#</a></h4>
-<p>Native join runtime filtering is enabled with
+<p>Comet’s join runtime filtering is enabled with
 <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.join.dynamicFilter.enabled</span></code>. It can reject probe rows whose keys
 are absent from the completed build side and use eligible Parquet readers to prune
 row groups. By default, an intervening residual filter permits reader propagation
@@ -1072,7 +1072,7 @@ check again, so a task whose keys repeat after a mostly distinct start, such as 
 files of the same keys packed into one split, can shuffle many times more rows than it would with
 skipping disabled. Compare the shuffle write metrics with the setting enabled and disabled before
 enabling it for a workload.</p>
-<p>Eligibility is conservative for the whole fused native plan: any unsupported partial accumulator,
+<p>Eligibility is conservative for the whole fused Rust plan: any unsupported partial accumulator,
 Spark <code class="docutils literal notranslate"><span class="pre">PartialMerge</span></code>, or mixed-mode aggregate disables skipping in that plan. Multi-argument
 <code class="docutils literal notranslate"><span class="pre">COUNT</span></code> and other accumulators are not admitted. Distribution-required grouping-only stages
 still fully deduplicate, and non-native-shuffle plans retain ordinary aggregation.</p>
@@ -1143,15 +1143,15 @@ no separate filter over decoded scan batches.</p>
 </section>
 <section id="local-topk-fusion">
 <h2>Local TopK Fusion<a class="headerlink" href="#local-topk-fusion" title="Link to this heading">#</a></h2>
-<p>Set <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.topK.fusion.enabled=true</span></code> to run an eligible local TopK in the same native
-execution as its Parquet scan. This experimental optimization is disabled by default. It currently
+<p>Set <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.topK.fusion.enabled=true</span></code> to run an eligible local TopK in the same Rust
+plan as its Parquet scan. This experimental optimization is disabled by default. It currently
 supports a direct native Parquet scan ordered by one signed integer column (<code class="docutils literal notranslate"><span class="pre">TINYINT</span></code>, <code class="docutils literal notranslate"><span class="pre">SMALLINT</span></code>,
 <code class="docutils literal notranslate"><span class="pre">INT</span></code>, or <code class="docutils literal notranslate"><span class="pre">BIGINT</span></code>). Both sort directions and null orderings are supported. Other inputs use the
 existing TopK execution path.</p>
 <p>Each scan partition keeps enough candidates for both <code class="docutils literal notranslate"><span class="pre">LIMIT</span></code> and <code class="docutils literal notranslate"><span class="pre">OFFSET</span></code>. With multiple partitions,
 Comet shuffles those candidates and performs the final TopK. With one partition, it reuses the local
 ordering without building a second heap. The final stage applies the offset and output projection.</p>
-<p>Fusion reduces the work of passing scan batches between native execution blocks. Fusion alone still
+<p>Fusion reduces the work of passing scan batches between separate Rust plans. Fusion alone still
 reads all input rows. <a class="reference internal" href="#topk-reader-pruning">TopK reader pruning</a> is enabled separately. Fusion can
 also reduce overlap between scan decoding
 and TopK processing, so some workloads may run slower. Compare enabled and disabled runs with your
@@ -1189,17 +1189,17 @@ See <a class="reference internal" href="../metrics.html#local-topk"><span class=
 <section id="optimizing-sorting-on-floating-point-values">
 <h2>Optimizing Sorting on Floating-Point Values<a class="headerlink" href="#optimizing-sorting-on-floating-point-values" title="Link to this heading">#</a></h2>
 <p>Comet normalizes NaN payloads and signed zeros in <code class="docutils literal notranslate"><span class="pre">FLOAT</span></code> and <code class="docutils literal notranslate"><span class="pre">DOUBLE</span></code> ordering keys, including floating-point values
-nested in arrays and structs, so <code class="docutils literal notranslate"><span class="pre">ORDER</span> <span class="pre">BY</span></code>, window ordering and range partitioning on them match Spark and stay native
-even with <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.strictFloatingPoint=true</span></code>. Only the comparison key is normalized; returned values keep their
-original NaN representation and zero sign.</p>
-<p>A key that nests values in an array or struct whose type can hold a null element or field stays native under
-<code class="docutils literal notranslate"><span class="pre">ASC</span> <span class="pre">NULLS</span> <span class="pre">LAST</span></code> and <code class="docutils literal notranslate"><span class="pre">DESC</span> <span class="pre">NULLS</span> <span class="pre">FIRST</span></code> too: Comet separates the key’s root null placement from its nested ordering
-(<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/6476">#6476</a>). A <code class="docutils literal notranslate"><span class="pre">RANGE</span></code> window frame that has to find a row’s
-peers over such a key still falls back to Spark
+nested in arrays and structs, so <code class="docutils literal notranslate"><span class="pre">ORDER</span> <span class="pre">BY</span></code>, window ordering and range partitioning on them match Spark and stay in
+the Comet pipeline even with <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.strictFloatingPoint=true</span></code>. Only the comparison key is normalized;
+returned values keep their original NaN representation and zero sign.</p>
+<p>A key that nests values in an array or struct whose type can hold a null element or field stays in the Comet pipeline
+under <code class="docutils literal notranslate"><span class="pre">ASC</span> <span class="pre">NULLS</span> <span class="pre">LAST</span></code> and <code class="docutils literal notranslate"><span class="pre">DESC</span> <span class="pre">NULLS</span> <span class="pre">FIRST</span></code> too: Comet separates the key’s root null placement from its nested
+ordering (<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/6476">#6476</a>). A <code class="docutils literal notranslate"><span class="pre">RANGE</span></code> window frame that has to find a
+row’s peers over such a key still falls back to Spark
 (<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/6477">#6477</a>).</p>
 <p><code class="docutils literal notranslate"><span class="pre">sort_array</span></code> sorts array elements rather than ordering rows. It follows Spark’s floating-point ordering as well, so it
-also stays native with <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.strictFloatingPoint=true</span></code>.</p>
-<p>The default <code class="docutils literal notranslate"><span class="pre">array_sort</span></code> comparator also runs natively. It puts null array elements last while comparing nulls
+also runs in Rust with <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.strictFloatingPoint=true</span></code>.</p>
+<p>The default <code class="docutils literal notranslate"><span class="pre">array_sort</span></code> comparator also runs in Rust. It puts null array elements last while comparing nulls
 inside nested arrays and structs below non-null values. A custom <code class="docutils literal notranslate"><span class="pre">array_sort</span></code> comparator or an
 array with a non-default string collation continues through the JVM codegen dispatcher.</p>
 </section>

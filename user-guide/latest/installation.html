@@ -1095,7 +1095,7 @@ per-task write, so the same message appears on <code class="docutils literal not
 names <code class="docutils literal notranslate"><span class="pre">DataWritingCommandExec</span></code>.</p>
 <p>Query the data from the test source and check:</p>
 <ul class="simple">
-<li><p>INFO message shows the native Comet library has been initialized.</p></li>
+<li><p>INFO message shows Comet’s native library has been initialized.</p></li>
 <li><p>The query plan reflects Comet operators being used for this query instead of Spark ones</p></li>
 </ul>
 <div class="highlight-scala notranslate"><div class="highlight"><pre><span></span><span class="n">scala</span><span class="o">&gt;</span><span class="w"> </span><span class="n">spark</span><span class="p">.</span><span class="n">read</span><span class="p">.</span><span class="n">parquet</span><span class="p">(</span><span class="s">"/tmp/test"</span><span class="p">).</span><span class="n">createOrReplaceTempView</span><span class="p">(</span><span class="s">"t1"</span><span class="p">)</span>
@@ -1144,7 +1144,7 @@ components which will then fail at runtime. For example:</p>
 <section id="memory-tuning">
 <h3>Memory tuning<a class="headerlink" href="#memory-tuning" title="Link to this heading">#</a></h3>
 <p>In addition to Apache Spark memory configuration parameters, Comet introduces additional parameters to configure memory
-allocation for native execution. See <a class="reference internal" href="tuning/memory.html"><span class="std std-doc">Comet Memory Tuning</span></a> for details.</p>
+allocation for Comet. See <a class="reference internal" href="tuning/memory.html"><span class="std std-doc">Comet Memory Tuning</span></a> for details.</p>
 </section>
 <section id="kryo-serialization">
 <h3>Kryo serialization<a class="headerlink" href="#kryo-serialization" title="Link to this heading">#</a></h3>
@@ -1153,7 +1153,7 @@ allocation for native execution. See <a class="reference internal" href="tuning/
 <div class="highlight-shell notranslate"><div class="highlight"><pre><span></span>--conf<span class="w"> </span>spark.kryo.registrator<span class="o">=</span>org.apache.comet.CometKryoRegistrator
 </pre></div>
 </div>
-<p>Without it, any query that uses Comet’s native broadcast exchange, which is enabled by default,
+<p>Without it, any query that uses Comet’s broadcast exchange, which is enabled by default,
 fails with Kryo’s “Class is not registered” error, for example on the first broadcast hash join.
 Comet’s <a class="reference internal" href="in-memory-cache.html#kryo"><span class="std std-ref">in-memory cache</span></a> format needs the same registrations, and while
 Kryo has not registered Comet’s cached batch, Comet’s plugin keeps caches in Spark’s format. Set it

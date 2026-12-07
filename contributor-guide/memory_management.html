@@ -664,7 +664,7 @@ page:</p>
 <td><p><code class="docutils literal notranslate"><span class="pre">spark.memory.offHeap.size</span></code> via <code class="docutils literal notranslate"><span class="pre">TaskMemoryManager</span></code></p></td>
 <td><p>Yes</p></td>
 </tr>
-<tr class="row-even"><td><p>Comet native (Rust global allocator)</p></td>
+<tr class="row-even"><td><p>Comet Rust code (global allocator)</p></td>
 <td><p>Native heap</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">memory_limit</span></code> (see below), enforced only via the memory pool</p></td>
 <td><p>Reservations only</p></td>
@@ -722,12 +722,12 @@ the broadcast from the executor and its memory store closes the <code class="doc
 kept copies of all broadcasts at <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.broadcastExchange.shareDecoded.maxIdleSize</span></code>. The
 executor’s memory usage log reports the allocator’s total, and the part of it charged to the import
 allocator described below, so that the overhead can be sized for it.</p>
-<p>The opt-in broadcast producer batching path also retains native decoded shuffle arrays outside
+<p>The opt-in broadcast producer batching path also retains shuffle arrays decoded in Rust outside
 the execution pool. Each group is bounded by <code class="docutils literal notranslate"><span class="pre">min(spark.comet.batchSize,</span> <span class="pre">65536)</span></code> rows, 8 MiB of
 retained/copy estimates, and 1,024 input batches, then concatenated once before Arrow export.
 Inputs and output coexist during that copy, and one decoded lookahead can be retained. The grouping
 limit therefore does not cap total reader RSS, and oversized input batches pass through unchanged.</p>
-<p>Sharing lowers the bytes that are resident, not the bytes that are reserved. Each task’s native
+<p>Sharing lowers the bytes that are resident, not the bytes that are reserved. Each task’s Comet
 join reserves its whole build side, because DataFusion skips only the buffers that the same plan
 has already counted, so with N tasks sharing one copy the pool holds N times the bytes that are
 resident, and spilling behaves as it did before. The memory usage log’s untracked figure,
@@ -738,10 +738,10 @@ it, and the figure falls by 700 MB, which can hide other untracked memory in the
 limit warning, or clamp it to zero.</p>
 <p>Charging these buffers to Spark’s off-heap pool instead was tried in
 <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/5998">#5998</a> and dropped. Spark cannot make
-Comet’s native consumer release anything, and native operators fill a task’s share before they
-spill, so the JVM allocation that decodes their next input batch is refused first. Refusing it
-fails the task where native would have spilled; not refusing it bounds nothing when the pool is
-full. It needs native reclaim first; see
+<code class="docutils literal notranslate"><span class="pre">NativeMemoryConsumer</span></code> release anything, and Rust-implemented operators fill a task’s share before
+they spill, so the JVM allocation that decodes their next input batch is refused first. Refusing it
+fails the task where those operators would have spilled; not refusing it bounds nothing when the
+pool is full. It needs Spark to be able to reclaim memory from the Rust side first; see
 <a class="reference external" href="https://github.com/apache/datafusion-comet/issues/3873">#3873</a>.</p>
 <p>One further child, <code class="docutils literal notranslate"><span class="pre">CometArrowImportAllocator</span></code> (<code class="docutils literal notranslate"><span class="pre">comet-ffi-imports</span></code>), is what the Arrow C Data
 Interface import path allocates from, so that tracing can report those charges apart from the rest
@@ -808,7 +808,7 @@ three ways and <code class="docutils literal notranslate"><span class="pre">NonF
 <code class="docutils literal notranslate"><span class="pre">SparkOutOfMemoryError</span></code>, which extends <code class="docutils literal notranslate"><span class="pre">OutOfMemoryError</span></code> and is therefore an <code class="docutils literal notranslate"><span class="pre">Error</span></code>. Separately,
 <code class="docutils literal notranslate"><span class="pre">ExecutionMemoryPool.acquireMemory</span></code> parks in <code class="docutils literal notranslate"><span class="pre">lock.wait()</span></code> when a task is below its fair share, so
 killing a task raises a plain <code class="docutils literal notranslate"><span class="pre">InterruptedException</span></code>, which <code class="docutils literal notranslate"><span class="pre">NonFatal</span></code> excludes by name. Comet
-reaches this method from native over JNI, so whatever escapes crosses the JNI boundary.</p>
+reaches this method from the Rust side over JNI, so whatever escapes crosses the JNI boundary.</p>
 <p><strong>Spark exposes no per-consumer usage figure.</strong> <code class="docutils literal notranslate"><span class="pre">TaskMemoryManager.getMemoryConsumptionForThisTask</span></code>
 is task-wide, and a consumer that reaches <code class="docutils literal notranslate"><span class="pre">acquireExecutionMemory</span></code> directly rather than through
 <code class="docutils literal notranslate"><span class="pre">MemoryConsumer.acquireMemory</span></code> keeps an inherited <code class="docutils literal notranslate"><span class="pre">used</span></code> of zero. That is why <code class="docutils literal notranslate"><span class="pre">NativeMemoryConsumer</span></code>
@@ -918,9 +918,10 @@ on) for the same <code class="docutils literal notranslate"><span class="pre">sp
 <li><p>Spark can force <em>Spark’s</em> consumers in the same task to spill to satisfy Comet’s request.</p></li>
 <li><p>The reverse does not hold. Comet registers a <code class="docutils literal notranslate"><span class="pre">NativeMemoryConsumer</span></code> with the <code class="docutils literal notranslate"><span class="pre">TaskMemoryManager</span></code>
 so that Spark has something to charge, but its <code class="docutils literal notranslate"><span class="pre">spill()</span></code> always returns <code class="docutils literal notranslate"><span class="pre">0</span></code>
-(<code class="docutils literal notranslate"><span class="pre">CometTaskMemoryManager.java</span></code>). A Spark allocation can therefore never make a native sorter or
-aggregate release its reservations. Native operators spill only when their <em>own</em> <code class="docutils literal notranslate"><span class="pre">try_grow</span></code>
-fails, so a JVM consumer that is blocked behind native reservations has no way to reclaim them.</p></li>
+(<code class="docutils literal notranslate"><span class="pre">CometTaskMemoryManager.java</span></code>). A Spark allocation can therefore never make a Comet sorter or
+aggregate release its reservations. Rust-implemented operators spill only when their <em>own</em>
+<code class="docutils literal notranslate"><span class="pre">try_grow</span></code> fails, so a JVM consumer that is blocked behind Comet’s reservations has no way to
+reclaim them.</p></li>
 <li><p>In <code class="docutils literal notranslate"><span class="pre">try_grow</span></code>, a partial grant (<code class="docutils literal notranslate"><span class="pre">acquired</span> <span class="pre">&lt;</span> <span class="pre">additional</span></code>) is released immediately and reported as
 <code class="docutils literal notranslate"><span class="pre">ResourcesExhausted</span></code>, which is the signal DataFusion uses to spill.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">grow</span></code> cannot fail, so when Spark grants less than asked the pool records the full amount anyway
@@ -930,11 +931,11 @@ granted. While overcommit is outstanding, <code class="docutils literal notransl
 is refused unless Spark can cover both, so operators spill until the debt is repaid. Both pools’
 <code class="docutils literal notranslate"><span class="pre">Display</span></code> output and their <code class="docutils literal notranslate"><span class="pre">try_grow</span></code> errors report the current overcommit.</p></li>
 </ul>
-<p><code class="docutils literal notranslate"><span class="pre">CometFairMemoryPool</span></code> exists because Spark cannot ask a native operator to spill. Spark limits each
-task to an even share of its off-heap pool among the tasks that hold memory from it. Once one
-operator holds its task’s share, Spark refuses the task’s other operators, and one that cannot
-spill, such as a sort’s merge or the build side of a hash join, fails the task. The pool keeps
-memory for those operators by limiting the ones that can spill to a share of the task’s, as
+<p><code class="docutils literal notranslate"><span class="pre">CometFairMemoryPool</span></code> exists because Spark cannot ask a Rust-implemented operator to spill. Spark
+limits each task to an even share of its off-heap pool among the tasks that hold memory from it.
+Once one operator holds its task’s share, Spark refuses the task’s other operators, and one that
+cannot spill, such as a sort’s merge or the build side of a hash join, fails the task. The pool
+keeps memory for those operators by limiting the ones that can spill to a share of the task’s, as
 DataFusion’s <code class="docutils literal notranslate"><span class="pre">FairSpillPool</span></code> does over its whole pool
 (<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/7088">issue #7088</a>).</p>
 <p>The task’s share is <code class="docutils literal notranslate"><span class="pre">off_heap_size</span></code> divided by the number of tasks on the executor that are running
@@ -968,8 +969,8 @@ operators of a mixed stage, are in Spark’s count and not Comet’s. Comet then
 tasks than Spark does, the task’s share is more than Spark will grant it, and the shares of its
 consumers that can spill can add up to more than Spark grants. That is
 <a class="reference external" href="https://github.com/apache/datafusion-comet/issues/7088">issue #7088</a> again, so look here first
-when a stage that mixes JVM and native operators still fails a sort’s merge.</p></li>
-<li><p>A task that holds a native pool but no memory, such as a native scan that feeds a JVM shuffle,
+when a stage that mixes JVM and Rust-implemented operators still fails a sort’s merge.</p></li>
+<li><p>A task that holds a Comet pool but no memory, such as a native scan that feeds a JVM shuffle,
 is in Comet’s count and not Spark’s. Comet then divides by more tasks than Spark does, and its
 consumers that can spill spill earlier than Spark requires. Look here when a mixed workload
 spills more under <code class="docutils literal notranslate"><span class="pre">fair_unified</span></code> than under <code class="docutils literal notranslate"><span class="pre">greedy_unified</span></code>.</p></li>
@@ -1000,7 +1001,7 @@ tight as unless the deprecated fraction is below <code class="docutils literal n
 <code class="docutils literal notranslate"><span class="pre">OrderedFinalAggregateStream</span></code> as able to spill even when its input is sorted on every grouping key,
 as a workaround for <a class="reference external" href="https://github.com/apache/datafusion/issues/17334">apache/datafusion#17334</a>, but
 builds a spill path only for partially sorted input. Fully sorted, as in a <code class="docutils literal notranslate"><span class="pre">CometSortAggregateExec</span></code>
-over a native sort, a refusal fails the query, so the pool checks its requests only against the
+over a Comet sort, a refusal fails the query, so the pool checks its requests only against the
 pool, as it does those of a consumer that cannot spill (<code class="docutils literal notranslate"><span class="pre">limited_to_its_share</span></code> in <code class="docutils literal notranslate"><span class="pre">fair_pool.rs</span></code>).
 It still counts as a consumer that can spill once it is active. A sort below it reads all of its
 input before the aggregate asks for any, so the sort can take the whole share, and it gives part of
@@ -1047,8 +1048,8 @@ avoids it, and the migration guide says so too.</p></li>
 <section id="task-shared-pools-and-their-lifetime">
 <h3>Task-shared pools and their lifetime<a class="headerlink" href="#task-shared-pools-and-their-lifetime" title="Link to this heading">#</a></h3>
 <p>A single Spark task can run more than one native plan at a time. A native shuffle is not one of
-these cases, because its writer is planned together with the native operators that feed it. These
-operators do split a task’s native work into separate plans:</p>
+these cases, because its writer is planned together with the operators that feed it. These
+operators do split a task’s work into separate native plans:</p>
 <ul class="simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">CometUnionExec</span></code> and <code class="docutils literal notranslate"><span class="pre">CometCoalesceExec</span></code> read their children through the JVM, so the native plan
 above them and the native plans below them are separate.</p></li>
@@ -1088,7 +1089,7 @@ removing it.</p>
 </section>
 <section id="how-datafusion-consumes-the-pool">
 <h2>How DataFusion consumes the pool<a class="headerlink" href="#how-datafusion-consumes-the-pool" title="Link to this heading">#</a></h2>
-<p>Native operators reserve through DataFusion’s <code class="docutils literal notranslate"><span class="pre">MemoryConsumer</span></code> / <code class="docutils literal notranslate"><span class="pre">MemoryReservation</span></code> API:</p>
+<p>Rust-implemented operators reserve through DataFusion’s <code class="docutils literal notranslate"><span class="pre">MemoryConsumer</span></code> / <code class="docutils literal notranslate"><span class="pre">MemoryReservation</span></code> API:</p>
 <ul class="simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">try_grow(n)</span></code> may fail. Spillable operators (<code class="docutils literal notranslate"><span class="pre">ExternalSorter</span></code>, the grouped hash aggregate,
 sort-merge join) respond to a <code class="docutils literal notranslate"><span class="pre">ResourcesExhausted</span></code> error by spilling to disk and retrying. This is
@@ -1149,19 +1150,19 @@ out of the share that the task’s operators that can spill divide.</p>
 </section>
 <section id="crossing-the-ffi-boundary">
 <h2>Crossing the FFI boundary<a class="headerlink" href="#crossing-the-ffi-boundary" title="Link to this heading">#</a></h2>
-<p>Batches move between the JVM and native over the Arrow C Data and C Stream interfaces, which are
-zero-copy. Nothing is copied, so the <em>allocator</em> that produced a batch and the <em>runtime</em> that
-decides when it dies can be on opposite sides of the boundary. See <a class="reference internal" href="ffi.html"><span class="std std-doc">Arrow FFI</span></a> for the
+<p>Batches move between the JVM and Rust over the Arrow C Data and C Stream interfaces, which let the
+JVM and Rust share compatible buffers without copying. So the <em>allocator</em> that produced a batch and
+the <em>runtime</em> that decides when it dies can be on opposite sides of the boundary. See <a class="reference internal" href="ffi.html"><span class="std std-doc">Arrow FFI</span></a> for the
 mechanics; what matters here is who is charged and who controls the lifetime.</p>
 <p>Two things are easy to conflate here. The <em>allocator</em> of a buffer determines which process-level
 accounting (if any) saw the bytes appear. Whether the buffer is <em>reserved</em> in Comet’s pool is a
 separate decision, made by whichever operator holds it, and that operator neither knows nor cares
 which side of the boundary the bytes came from.</p>
-<p><strong>JVM → native (<code class="docutils literal notranslate"><span class="pre">ScanExec</span></code>).</strong> The JVM allocates the Arrow buffers from a child of
+<p><strong>JVM → Rust (<code class="docutils literal notranslate"><span class="pre">ScanExec</span></code>).</strong> The JVM allocates the Arrow buffers from a child of
 <code class="docutils literal notranslate"><span class="pre">CometArrowAllocator</span></code> and exports the whole per-partition iterator once as an <code class="docutils literal notranslate"><span class="pre">ArrowArrayStream</span></code>.
-<code class="docutils literal notranslate"><span class="pre">ScanExec</span></code> imports each batch through arrow-rs’s <code class="docutils literal notranslate"><span class="pre">ArrowArrayStreamReader</span></code> and keeps every column as
-an <code class="docutils literal notranslate"><span class="pre">Arc</span></code> clone of the imported buffers; the JVM decodes dictionaries before export, so there is
-nothing to unpack. Those bytes stay where Java Arrow put them and are pinned for as long as any native
+<code class="docutils literal notranslate"><span class="pre">ScanExec</span></code> imports each batch through arrow-rs’s <code class="docutils literal notranslate"><span class="pre">ArrowArrayStreamReader</span></code> and retains compatible
+imported buffers without copying; the JVM decodes dictionaries before export, so there is nothing
+to unpack. Those shared bytes stay where Java Arrow put them and are pinned for as long as any Rust
 reference survives. They are invisible to Spark’s <code class="docutils literal notranslate"><span class="pre">TaskMemoryManager</span></code>, and <code class="docutils literal notranslate"><span class="pre">CometArrowAllocator</span></code> is
 unbounded, so nobody charged for them at allocation time. Whether they are charged <em>later</em> depends
 on who holds them. DataFusion’s <code class="docutils literal notranslate"><span class="pre">ExternalSorter</span></code> reserves <code class="docutils literal notranslate"><span class="pre">get_reserved_bytes_for_record_batch</span></code> for
@@ -1170,7 +1171,7 @@ each incoming batch; both read buffer sizes off the <code class="docutils litera
 buffers. So an imported batch that a sort or join has buffered <em>is</em> reserved in Comet’s pool, and
 through a unified pool is charged to Spark. The same batch held by an operator that does not reserve
 (a projection or filter, or <code class="docutils literal notranslate"><span class="pre">ScanExec</span></code> itself between polls) is charged to nothing.</p>
-<p><strong>Native → JVM (<code class="docutils literal notranslate"><span class="pre">CometExecIterator</span></code>).</strong> DataFusion produces the batch in Rust, and whether it is
+<p><strong>Rust → JVM (<code class="docutils literal notranslate"><span class="pre">CometExecIterator</span></code>).</strong> DataFusion produces the batch in Rust, and whether it is
 still reserved when it reaches the boundary depends on the producing operator. The sort’s output is
 wrapped in a <code class="docutils literal notranslate"><span class="pre">ReservationStream</span></code> that shrinks the reservation by the batch’s size as each batch is
 emitted, so by the time <code class="docutils literal notranslate"><span class="pre">prepare_output</span></code> sees a sorted batch its bytes are no longer reserved.
@@ -1316,7 +1317,7 @@ has bounds <em>declared reservations</em>, and the sections above describe sever
 declared reservations are a lower bound on physical usage. The known gaps, roughly in order of how
 much they matter:</p>
 <ul class="simple">
-<li><p><strong>Real native usage is observed but not acted on.</strong> Comet counts the bytes Rust’s allocator has
+<li><p><strong>Native memory usage is measured but not enforced.</strong> Comet counts the bytes Rust’s allocator has
 handed out, and each executor logs that count next to the pools’ reservations. Nothing reads it
 at runtime, though: no operator, metric, or policy responds to it, so an executor that outgrows
 its container is still stopped only by the kill.</p></li>
@@ -1327,9 +1328,8 @@ reports it, but nothing bounds it.</p></li>
 <li><p><strong>Buffer and reservation lifetimes are independent across the FFI boundary.</strong> A batch can be
 resident on either side with no reservation covering it, because reservations are made and
 withdrawn by individual operators while the bytes outlive them.</p></li>
-<li><p><strong>Spark cannot trigger native spilling.</strong> <code class="docutils literal notranslate"><span class="pre">NativeMemoryConsumer.spill()</span></code> returns <code class="docutils literal notranslate"><span class="pre">0</span></code>, so native
-reservations are released only when a native operator decides to spill on its own failed
-<code class="docutils literal notranslate"><span class="pre">try_grow</span></code>. JVM consumers in the same task can be starved behind them.</p></li>
+<li><p><strong>Spark cannot make Rust-implemented operators spill.</strong> <code class="docutils literal notranslate"><span class="pre">NativeMemoryConsumer.spill()</span></code> returns
+<code class="docutils literal notranslate"><span class="pre">0</span></code>, so Spark cannot ask these operators to release reservations by spilling. JVM consumers in the same task can be starved behind them.</p></li>
 </ul>
 <p><a class="reference external" href="https://github.com/apache/datafusion-comet/issues/4576">Issue #4576</a> tracks work on the first two.</p>
 </section>

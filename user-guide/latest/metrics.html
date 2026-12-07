@@ -926,11 +926,11 @@ under the License.
 </table>
 </div>
 <p>Parquet scans through the DataSource V1 API appear in plans as <code class="docutils literal notranslate"><span class="pre">CometNativeScan</span></code> and report the
-native metrics described under <a class="reference internal" href="#native-parquet-scans">Native Parquet scans</a> rather than <code class="docutils literal notranslate"><span class="pre">scan</span> <span class="pre">time</span></code>.</p>
+scan metrics described under <a class="reference internal" href="#native-parquet-scans">Native Parquet scans</a> rather than <code class="docutils literal notranslate"><span class="pre">scan</span> <span class="pre">time</span></code>.</p>
 </section>
 <section id="cometicebergnativescan">
 <h3>CometIcebergNativeScan<a class="headerlink" href="#cometicebergnativescan" title="Link to this heading">#</a></h3>
-<p>The native Iceberg scan reports two groups of metrics. The runtime metrics are produced natively
+<p>The native Iceberg scan reports two groups of metrics. The runtime metrics are produced in Rust
 during execution; the planning metrics are Iceberg’s own scan-report counters, computed by
 Iceberg’s Java planner on the driver and surfaced here so they show in the UI as they do for a
 plain Spark + Iceberg <code class="docutils literal notranslate"><span class="pre">BatchScan</span></code>.</p>
@@ -1020,12 +1020,12 @@ scan planning and do not change during execution.</p>
 </table>
 </div>
 <p>Iceberg’s <code class="docutils literal notranslate"><span class="pre">numDeletes</span></code> (deletes applied at read time) is not reported: it is a Java-reader runtime
-counter, and Comet reads natively through iceberg-rust, which exposes no deletes-applied count, so
+counter, and Comet reads through iceberg-rust, which exposes no deletes-applied count, so
 the value would always be 0.</p>
 </section>
 <section id="comethashaggregate">
 <h3>CometHashAggregate<a class="headerlink" href="#comethashaggregate" title="Link to this heading">#</a></h3>
-<p>Native aggregates with grouping keys report these additional metrics:</p>
+<p>Comet aggregates with grouping keys report these additional metrics:</p>
 <div class="pst-scrollable-table-container"><table class="table">
 <thead>
 <tr class="row-odd"><th class="head"><p>Metric</p></th>
@@ -1046,13 +1046,13 @@ the value would always be 0.</p>
 <td><p>Rows written to aggregate spill files.</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">peak</span> <span class="pre">native</span> <span class="pre">aggregate</span> <span class="pre">memory</span></code></p></td>
-<td><p>Peak memory used by the native aggregate. Not currently reported (<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/5703">#5703</a>).</p></td>
+<td><p>Peak memory used by the aggregate. Not currently reported (<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/5703">#5703</a>).</p></td>
 </tr>
 </tbody>
 </table>
 </div>
-<p>Spill bytes from native sorts, aggregates, and sort-merge joins are also added to Spark’s task-level
-<code class="docutils literal notranslate"><span class="pre">diskBytesSpilled</span></code> metric in every stage, not only in shuffle stages.</p>
+<p>Spill bytes from Rust-implemented sorts, aggregates, and sort-merge joins are also added to Spark’s
+task-level <code class="docutils literal notranslate"><span class="pre">diskBytesSpilled</span></code> metric in every stage, not only in shuffle stages.</p>
 <section id="min-max-reader-filtering">
 <h4>MIN/MAX Reader Filtering<a class="headerlink" href="#min-max-reader-filtering" title="Link to this heading">#</a></h4>
 <p>When <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.aggregate.dynamicFilter.enabled=true</span></code> is captured in an ungrouped partial
@@ -1089,7 +1089,7 @@ separate evaluated/pruned row counters on the aggregate.</p>
 </section>
 <section id="hash-joins">
 <h3>Hash Joins<a class="headerlink" href="#hash-joins" title="Link to this heading">#</a></h3>
-<p>With <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.join.dynamicFilter.enabled=true</span></code>, native broadcast and shuffled hash joins
+<p>With <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.join.dynamicFilter.enabled=true</span></code>, Comet’s broadcast and shuffled hash joins
 report these additional metric keys. See <a class="reference internal" href="tuning/operators.html#join-runtime-filters"><span class="std std-ref">Join Runtime Filters</span></a> for
 eligibility and reader restrictions.</p>
 <div class="pst-scrollable-table-container"><table class="table">
@@ -1112,7 +1112,7 @@ eligibility and reader restrictions.</p>
 <td><p>Time evaluating the runtime filter.</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">dynamic_filter_join_filters_attached</span></code></p></td>
-<td><p>Executions that attach their runtime filter to a native reader.</p></td>
+<td><p>Executions that attach their runtime filter to a native Parquet reader.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">dynamic_filter_join_filters_skipped</span></code></p></td>
 <td><p>Executions whose probe input is ineligible for reader attachment.</p></td>
@@ -1212,8 +1212,8 @@ This feature adds no separate decoded-batch filter or evaluated/pruned row count
 </tbody>
 </table>
 </div>
-<p>Comet exchanges also report Spark’s standard shuffle read and write metrics, including when native
-operators read shuffle blocks directly.</p>
+<p>Comet exchanges also report Spark’s standard shuffle read and write metrics, including when
+Rust-implemented operators read shuffle blocks directly.</p>
 <p>Disk and memory spilled bytes measure different representations of the same native shuffle spill.
 Disk spill bytes count the actual bytes written to disk: compressed when shuffle compression is
 enabled and uncompressed when <code class="docutils literal notranslate"><span class="pre">spark.shuffle.compress=false</span></code>. Memory spill bytes follow Spark’s
@@ -1238,14 +1238,14 @@ fetched from another executor also count as remote reads. See
 <a class="reference internal" href="celeborn.html#verifying-the-shuffle-path"><span class="std std-ref">Verifying the Shuffle Path</span></a> for plan and storage checks.</p>
 </section>
 </section>
-<section id="native-metrics">
-<h2>Native Metrics<a class="headerlink" href="#native-metrics" title="Link to this heading">#</a></h2>
-<p>Setting <code class="docutils literal notranslate"><span class="pre">spark.comet.explain.native.enabled=true</span></code> will cause native plans to be logged in each executor. Metrics are
-logged for each native plan (and there is usually one plan per task, so this is very verbose).</p>
-<p>The SQL metrics that native plans report accumulate per task. When one task runs several native plans, such as a
+<section id="rust-operator-metrics">
+<h2>Rust Operator Metrics<a class="headerlink" href="#rust-operator-metrics" title="Link to this heading">#</a></h2>
+<p>Setting <code class="docutils literal notranslate"><span class="pre">spark.comet.explain.native.enabled=true</span></code> will cause Rust plans to be logged in each executor. Metrics are
+logged for each Rust plan (and there is usually one plan per task, so this is very verbose).</p>
+<p>The SQL metrics that Rust plans report accumulate per task. When one task runs several Rust plans, such as a
 coalesce without a shuffle that reads several partitions, each metric reports their sum, while the two memory
 high-water marks, <code class="docutils literal notranslate"><span class="pre">peak_mem_used</span></code> and <code class="docutils literal notranslate"><span class="pre">build_mem_used</span></code>, report the largest value among them.</p>
-<p>Here is a guide to some of the native metrics.</p>
+<p>Here is a guide to some of these metrics.</p>
 <section id="scanexec">
 <h3>ScanExec<a class="headerlink" href="#scanexec" title="Link to this heading">#</a></h3>
 <div class="pst-scrollable-table-container"><table class="table">
@@ -1307,8 +1307,8 @@ high-water marks, <code class="docutils literal notranslate"><span class="pre">p
 </section>
 <section id="native-parquet-scans">
 <h3>Native Parquet scans<a class="headerlink" href="#native-parquet-scans" title="Link to this heading">#</a></h3>
-<p>Native Parquet scans expose these counters in the Spark SQL metric map as well as native
-execution metrics. Counters accumulate per scan operator; they do not instrument individual rows.</p>
+<p>Native Parquet scans expose these counters in the Spark SQL metric map as well as in the Rust
+plan’s metrics. Counters accumulate per scan operator; they do not instrument individual rows.</p>
 <div class="pst-scrollable-table-container"><table class="table">
 <thead>
 <tr class="row-odd"><th class="head"><p>Metric</p></th>
@@ -1329,7 +1329,7 @@ execution metrics. Counters accumulate per scan operator; they do not instrument
 <td><p>Serialized footer payload bytes, excluding the final eight-byte trailer. These bytes are already included in <code class="docutils literal notranslate"><span class="pre">scan_io_metadata_bytes</span></code>.</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">scan_io_object_store_get_calls</span></code></p></td>
-<td><p>Nonempty GET operations at the native remote <code class="docutils literal notranslate"><span class="pre">ObjectStore</span></code> API, after range coalescing. Does not count transport retries or HEAD requests.</p></td>
+<td><p>Nonempty GET operations at the remote <code class="docutils literal notranslate"><span class="pre">ObjectStore</span></code> API, after range coalescing. Does not count transport retries or HEAD requests.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">scan_io_object_store_get_requested_bytes</span></code></p></td>
 <td><p>Requested coalesced range bytes at that API. A failed or partly consumed request can contribute requested bytes without the same number of response bytes.</p></td>
@@ -1360,13 +1360,13 @@ scan stopped early or pruned the file before opening it, adds bytes with no matc
 no <code class="docutils literal notranslate"><span class="pre">scan_io_metadata_prefetches</span></code>.
 A valid plaintext footer followed by a page-index failure still contributes footer bytes; an
 invalid plaintext footer does not.</p>
-<p>Remote counters follow the backend selected during object-store construction, including native
+<p>Remote counters follow the backend selected during object-store construction, including Comet’s Rust
 S3 (<code class="docutils literal notranslate"><span class="pre">s3</span></code>/<code class="docutils literal notranslate"><span class="pre">s3a</span></code>), GCS (<code class="docutils literal notranslate"><span class="pre">gs</span></code>), Azure (<code class="docutils literal notranslate"><span class="pre">az</span></code>, <code class="docutils literal notranslate"><span class="pre">adl</span></code>, <code class="docutils literal notranslate"><span class="pre">azure</span></code>, <code class="docutils literal notranslate"><span class="pre">abfs</span></code>, <code class="docutils literal notranslate"><span class="pre">abfss</span></code>), and HTTP(S) stores.
 Configured S3-compatible aliases are normalized before this classification.
 Local files, in-memory stores, and HDFS/custom backends (including cloud-looking schemes selected
 through <code class="docutils literal notranslate"><span class="pre">fs.comet.libhdfs.schemes</span></code>) retain reader-level counters but have zero remote counters.
-The native cloud wrapper observes default range coalescing; custom <code class="docutils literal notranslate"><span class="pre">get_ranges</span></code> implementations
-require an explicit accounting contract before being composed with that wrapper.</p>
+The wrapper around these cloud stores observes default range coalescing; custom <code class="docutils literal notranslate"><span class="pre">get_ranges</span></code>
+implementations require an explicit accounting contract before being composed with that wrapper.</p>
 <p>For data-bearing scans, comparing remote response bytes with reader data bytes can reveal
 coalescing and metadata overhead. For a metadata-only scan, data bytes are zero: report the
 metadata and remote totals instead of dividing by zero. Cancellation can leave late asynchronous
@@ -1400,11 +1400,11 @@ re-routing after a permission error refreshes the credential locations. A nonzer
 can therefore reflect stale location credentials as well as S3 throttling or network failures.
 HEAD requests, credential requests, bucket-region lookups, and redirects or protocol retries
 handled inside reqwest are not counted.</p>
-<p>Only scans using the native S3 connector fill these counters. GCS, Azure, HTTP(S), local, and
+<p>Only scans using Comet’s Rust S3 connector fill these counters. GCS, Azure, HTTP(S), local, and
 HDFS scans always report zero, which does not mean their requests were never retried. This also
-applies to S3 paths routed through HDFS by <code class="docutils literal notranslate"><span class="pre">fs.comet.libhdfs.schemes</span></code>. For a native S3 scan,
-<code class="docutils literal notranslate"><span class="pre">scan_io_http_observed_gets</span></code> normally matches <code class="docutils literal notranslate"><span class="pre">scan_io_object_store_get_calls</span></code>, the number of
-GETs after range coalescing.</p>
+applies to S3 paths routed through HDFS by <code class="docutils literal notranslate"><span class="pre">fs.comet.libhdfs.schemes</span></code>. For a scan through Comet’s
+Rust S3 connector, <code class="docutils literal notranslate"><span class="pre">scan_io_http_observed_gets</span></code> normally matches
+<code class="docutils literal notranslate"><span class="pre">scan_io_object_store_get_calls</span></code>, the number of GETs after range coalescing.</p>
 </section>
 </section>
 <section id="task-level-input-metrics-on-spark-4-1">
@@ -1414,7 +1414,7 @@ counter. It counts requested data/Bloom-filter ranges through the Parquet reader
 methods, not all filesystem I/O. Footer and page-index reads through metadata loading bypass
 this counter, and range coalescing can fetch more bytes than the logical ranges request. The
 additional scan I/O metrics above expose those differences without changing <code class="docutils literal notranslate"><span class="pre">bytes_scanned</span></code>.
-The native <code class="docutils literal notranslate"><span class="pre">scan_efficiency_ratio</span></code> still uses <code class="docutils literal notranslate"><span class="pre">bytes_scanned</span></code> as its numerator and has the same
+DataFusion’s <code class="docutils literal notranslate"><span class="pre">scan_efficiency_ratio</span></code> still uses <code class="docutils literal notranslate"><span class="pre">bytes_scanned</span></code> as its numerator and has the same
 blind spots; it is not the remote read-amplification ratio described above.</p>
 <p>Spark 4.1 changed its own parquet reader to pre-open the <code class="docutils literal notranslate"><span class="pre">SeekableInputStream</span></code> and read the file
 footer outside the <code class="docutils literal notranslate"><span class="pre">FileScanRDD.compute()</span></code> thread. Spark’s <code class="docutils literal notranslate"><span class="pre">inputMetrics.bytesRead</span></code> is updated
@@ -1494,7 +1494,7 @@ filesystem or network traffic accounting.</p>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#celeborn-shuffle">Celeborn Shuffle</a></li>
 </ul>
 </li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#native-metrics">Native Metrics</a><ul class="nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#rust-operator-metrics">Rust Operator Metrics</a><ul class="nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#scanexec">ScanExec</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#shufflewriterexec">ShuffleWriterExec</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#native-parquet-scans">Native Parquet scans</a></li>

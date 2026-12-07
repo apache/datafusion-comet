@@ -756,8 +756,8 @@ session variables. Manage those separately.</p>
 mode controls how results are validated.</p>
 <section id="query-default-mode">
 <h4><code class="docutils literal notranslate"><span class="pre">query</span></code> (default mode)<a class="headerlink" href="#query-default-mode" title="Link to this heading">#</a></h4>
-<p>Checks that the query runs natively on Comet (not falling back to Spark) and that results
-match Spark exactly.</p>
+<p>Checks that results match Spark exactly and checks operator coverage. The coverage check allows
+Spark wrapper nodes and does not inspect the Spark input below <code class="docutils literal notranslate"><span class="pre">CometSparkToColumnarExec</span></code>.</p>
 <div class="highlight-sql notranslate"><div class="highlight"><pre><span></span><span class="n">query</span>
 <span class="k">SELECT</span><span class="w"> </span><span class="k">abs</span><span class="p">(</span><span class="n">v</span><span class="p">)</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">test_abs</span>
 </pre></div>
@@ -765,7 +765,7 @@ match Spark exactly.</p>
 </section>
 <section id="query-spark-answer-only">
 <h4><code class="docutils literal notranslate"><span class="pre">query</span> <span class="pre">spark_answer_only</span></code><a class="headerlink" href="#query-spark-answer-only" title="Link to this heading">#</a></h4>
-<p>Only checks that Comet results match Spark. Does not assert that the query runs natively.
+<p>Only checks that Comet results match Spark. Does not assert that the query runs in Comet.
 Use this for expressions that Comet may not fully support yet but should still produce
 correct results.</p>
 <div class="highlight-sql notranslate"><div class="highlight"><pre><span></span><span class="n">query</span><span class="w"> </span><span class="n">spark_answer_only</span>
@@ -802,16 +802,16 @@ given string.</p>
 <h4><code class="docutils literal notranslate"><span class="pre">query</span> <span class="pre">expect_dispatch(&lt;names&gt;)</span></code> / <code class="docutils literal notranslate"><span class="pre">query</span> <span class="pre">expect_native(&lt;names&gt;)</span></code><a class="headerlink" href="#query-expect-dispatch-names-query-expect-native-names" title="Link to this heading">#</a></h4>
 <p>Checks results and coverage like a plain <code class="docutils literal notranslate"><span class="pre">query</span></code>, and additionally asserts how Comet evaluated
 the named expressions.</p>
-<p>Comet runs an expression either natively (a DataFusion expression) or through the JVM codegen
-dispatcher (Spark’s own <code class="docutils literal notranslate"><span class="pre">doGenCode</span></code> compiled into an Arrow batch kernel). Both produce
-Spark-matching results, so a plain <code class="docutils literal notranslate"><span class="pre">query</span></code> cannot tell them apart. Use these modes on fixtures
-where the mechanism is the point of the test, typically an expression whose support depends on
-its argument type.</p>
-<div class="highlight-sql notranslate"><div class="highlight"><pre><span></span><span class="c1">-- BinaryType has no native path and must route through the dispatcher</span>
-<span class="n">query</span><span class="w"> </span><span class="n">expect_dispatch</span><span class="p">(</span><span class="k">bit_length</span><span class="p">)</span>
-<span class="k">SELECT</span><span class="w"> </span><span class="k">bit_length</span><span class="p">(</span><span class="n">b</span><span class="p">)</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">test_bit_length_binary</span>
+<p>Comet runs an expression either in Rust (a DataFusion expression) or through the JVM codegen
+dispatcher (Spark’s own <code class="docutils literal notranslate"><span class="pre">doGenCode</span></code> compiled into an Arrow batch kernel). Either can return the
+expected answer for the test input, so a plain <code class="docutils literal notranslate"><span class="pre">query</span></code> cannot tell them apart. Use these modes on
+fixtures where the mechanism is the point of the test, typically an expression whose support
+depends on its argument type.</p>
+<div class="highlight-sql notranslate"><div class="highlight"><pre><span></span><span class="c1">-- lower routes through the dispatcher unless spark.comet.caseConversion.enabled=true</span>
+<span class="n">query</span><span class="w"> </span><span class="n">expect_dispatch</span><span class="p">(</span><span class="k">lower</span><span class="p">)</span>
+<span class="k">SELECT</span><span class="w"> </span><span class="k">lower</span><span class="p">(</span><span class="n">s</span><span class="p">)</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">test_lower</span>
 
-<span class="c1">-- StringType must stay on the native path</span>
+<span class="c1">-- bit_length of a string runs in Rust</span>
 <span class="n">query</span><span class="w"> </span><span class="n">expect_native</span><span class="p">(</span><span class="k">bit_length</span><span class="p">)</span>
 <span class="k">SELECT</span><span class="w"> </span><span class="k">bit_length</span><span class="p">(</span><span class="n">s</span><span class="p">)</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">test_bit_length</span>
 </pre></div>
@@ -820,8 +820,8 @@ its argument type.</p>
 <code class="docutils literal notranslate"><span class="pre">octet_length</span></code>, <code class="docutils literal notranslate"><span class="pre">rlike</span></code>), which is not always the SQL alias used to invoke it. Naming an
 expression asserts both that it ran through the expected mechanism and that it did not run
 through the other one.</p>
-<p>A query carries one mode, so a query mixing a native and a dispatched expression has to be split
-into two queries, one per mode.</p>
+<p>A query carries one mode, so a query mixing a Rust-implemented and a dispatched expression has to
+be split into two queries, one per mode.</p>
 </section>
 <section id="query-ignore-reason">
 <h4><code class="docutils literal notranslate"><span class="pre">query</span> <span class="pre">ignore(&lt;reason&gt;)</span></code><a class="headerlink" href="#query-ignore-reason" title="Link to this heading">#</a></h4>
@@ -902,9 +902,9 @@ directives speculatively.</p></li>
 <li><p>Create tables and insert test data using <code class="docutils literal notranslate"><span class="pre">statement</span></code> blocks. Include edge cases such as
 <code class="docutils literal notranslate"><span class="pre">NULL</span></code>, boundary values, and negative numbers.</p></li>
 <li><p>Add <code class="docutils literal notranslate"><span class="pre">query</span></code> blocks for each expression or behavior to test. Use the default <code class="docutils literal notranslate"><span class="pre">query</span></code> mode
-when you expect Comet to run the expression natively. Use <code class="docutils literal notranslate"><span class="pre">query</span> <span class="pre">spark_answer_only</span></code> when
-native execution is not yet expected.</p>
-<p>If the expression’s serde routes some input types to a native DataFusion expression and
+when you expect the query to run in Comet. Use <code class="docutils literal notranslate"><span class="pre">query</span> <span class="pre">spark_answer_only</span></code> when Comet is not
+yet expected to run it.</p>
+<p>If the expression’s serde routes some input types to a DataFusion expression in Rust and
 others through the JVM codegen dispatcher, use <code class="docutils literal notranslate"><span class="pre">expect_native(...)</span></code> and <code class="docutils literal notranslate"><span class="pre">expect_dispatch(...)</span></code>
 for those queries. A plain <code class="docutils literal notranslate"><span class="pre">query</span></code> cannot tell the two mechanisms apart, so the split is
 otherwise untested.</p>
@@ -922,8 +922,8 @@ otherwise untested.</p>
 <p>Reach for <code class="docutils literal notranslate"><span class="pre">expect_native(...)</span></code> / <code class="docutils literal notranslate"><span class="pre">expect_dispatch(...)</span></code> whenever the fixture’s own comments
 explain which path an input takes. That comment is a claim about behavior, and these modes are
 what turn it into a test. Expressions worth annotating are the ones whose support level depends
-on argument type or on a config: <code class="docutils literal notranslate"><span class="pre">round</span></code> (float and double dispatch, decimal and integral stay
-native), <code class="docutils literal notranslate"><span class="pre">lower</span></code> / <code class="docutils literal notranslate"><span class="pre">upper</span></code> (dispatch by default), and anything mixing in <code class="docutils literal notranslate"><span class="pre">CodegenDispatchFallback</span></code>.</p>
+on argument type or on a config: <code class="docutils literal notranslate"><span class="pre">round</span></code> (float, double and negative-scale decimal dispatch; integral and other decimal inputs
+run in Rust), <code class="docutils literal notranslate"><span class="pre">lower</span></code> / <code class="docutils literal notranslate"><span class="pre">upper</span></code> (dispatch by default), and anything mixing in <code class="docutils literal notranslate"><span class="pre">CodegenDispatchFallback</span></code>.</p>
 <p>A query carries a single mode, so a query that mixes both mechanisms has to be split. That split
 is usually worth doing on its own: it forces you to say which argument takes which path.</p>
 </section>
@@ -958,12 +958,10 @@ as a column versus a literal, and similarly for the other arguments:</p>
 </div>
 <p><strong>Note on constant folding:</strong> Normally Spark constant-folds all-literal expressions during
 planning, so Comet would never see them. However, <code class="docutils literal notranslate"><span class="pre">CometSqlFileTestSuite</span></code> automatically
-disables constant folding (by excluding <code class="docutils literal notranslate"><span class="pre">ConstantFolding</span></code> from the optimizer rules), so
-all-literal queries are evaluated by Comet’s native engine. This means you can use the
-default <code class="docutils literal notranslate"><span class="pre">query</span></code> mode for all-literal cases and they will be tested natively just like
-column-based queries, subject to other optimizer rewrites such as <code class="docutils literal notranslate"><span class="pre">NullPropagation</span></code> and
-Comet’s own plan-time literal handling. <code class="docutils literal notranslate"><span class="pre">ConstantFolding:</span> <span class="pre">enabled</span></code> opts out of the default
-exclusion for fixtures that deliberately test folded literals.</p>
+disables constant folding (by excluding <code class="docutils literal notranslate"><span class="pre">ConstantFolding</span></code> from the optimizer rules), so that
+rule does not remove all-literal expressions before Comet sees them. Other optimizer rules, such
+as <code class="docutils literal notranslate"><span class="pre">NullPropagation</span></code>, and Comet’s own plan-time literal handling can still remove them, so an
+all-literal query is not guaranteed to exercise the expression in Comet. <code class="docutils literal notranslate"><span class="pre">ConstantFolding:</span> <span class="pre">enabled</span></code> opts out of the default exclusion for fixtures that deliberately test folded literals.</p>
 </section>
 <section id="cover-edge-cases">
 <h4>Cover edge cases<a class="headerlink" href="#cover-edge-cases" title="Link to this heading">#</a></h4>

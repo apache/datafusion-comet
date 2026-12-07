@@ -960,8 +960,8 @@ copies that remain.</p>
 </pre></div>
 </div>
 <p>The default is <code class="docutils literal notranslate"><span class="pre">false</span></code> while the feature stabilizes.</p>
-<section id="native-scalar-arrow-udfs-spark-4-1">
-<h3>Native scalar Arrow UDFs (Spark 4.1+)<a class="headerlink" href="#native-scalar-arrow-udfs-spark-4-1" title="Link to this heading">#</a></h3>
+<section id="scalar-arrow-udfs-in-embedded-python-spark-4-1">
+<h3>Scalar Arrow UDFs in Embedded Python (Spark 4.1+)<a class="headerlink" href="#scalar-arrow-udfs-in-embedded-python-spark-4-1" title="Link to this heading">#</a></h3>
 <p>Scalar <code class="docutils literal notranslate"><span class="pre">&#64;arrow_udf</span></code> in Spark 4.1 and later can run inside Comet’s Rust execution pipeline when
 the native library is built with the <code class="docutils literal notranslate"><span class="pre">python-udf</span></code> Cargo feature and this separate option is enabled:</p>
 <div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">spark</span><span class="o">.</span><span class="n">comet</span><span class="o">.</span><span class="n">exec</span><span class="o">.</span><span class="n">nativeArrowPythonUDF</span><span class="o">.</span><span class="n">enabled</span><span class="o">=</span><span class="n">true</span>
@@ -989,7 +989,7 @@ return anything <code class="docutils literal notranslate"><span class="pre">pya
 UTF-8 in a returned string array, which an unsafe PyArrow cast can produce, is replaced as it is for
 other strings that Comet imports. It splits larger input batches according to
 <code class="docutils literal notranslate"><span class="pre">spark.sql.execution.arrow.maxRecordsPerBatch</span></code> and
-<code class="docutils literal notranslate"><span class="pre">spark.sql.execution.arrow.maxBytesPerBatch</span></code>. A native worker is created per partition.</p>
+<code class="docutils literal notranslate"><span class="pre">spark.sql.execution.arrow.maxBytesPerBatch</span></code>. Comet loads each UDF once per partition.</p>
 <p>Each partition unpickles its own callable. Imported modules and their global state are shared by
 concurrent tasks in the executor’s embedded Python interpreter. Comet imports PyArrow and unpickles
 callables one at a time, but imports that a UDF performs while it runs can happen concurrently in
@@ -1002,17 +1002,17 @@ Python version differs from the embedded interpreter’s, for example after a Py
 rebuild of the native library, stays on Spark’s Python worker path. Install those packages
 into that Python environment and ensure the executor process can find them through the embedded
 interpreter’s <code class="docutils literal notranslate"><span class="pre">sys.path</span></code>, for example by setting <code class="docutils literal notranslate"><span class="pre">PYTHONPATH</span></code> in the executor’s environment. On a
-cluster manager, <code class="docutils literal notranslate"><span class="pre">spark.executorEnv.PYTHONPATH</span></code> does this and keeps the native path enabled. In
-local mode the executor runs in the driver process, which Spark does not launch with
+cluster manager, <code class="docutils literal notranslate"><span class="pre">spark.executorEnv.PYTHONPATH</span></code> does this and keeps the embedded Python path
+enabled. In local mode the executor runs in the driver process, which Spark does not launch with
 <code class="docutils literal notranslate"><span class="pre">spark.executorEnv.*</span></code>, so a query stays on Spark’s worker path unless the driver’s own environment
 already has the same value.
 <code class="docutils literal notranslate"><span class="pre">PYSPARK_PYTHON</span></code> selects the external worker executable; it does not select or configure the
 embedded interpreter. The worker-only <code class="docutils literal notranslate"><span class="pre">pyspark.zip</span></code> path is not automatically added to it. The
 feature and config are disabled by default. Without either, <code class="docutils literal notranslate"><span class="pre">ArrowEvalPythonExec</span></code> stays on Spark’s
 normal path.</p>
-<p>The initial native path accepts scalar <code class="docutils literal notranslate"><span class="pre">&#64;arrow_udf</span></code> calls with regular or named arguments and
-multiple independent UDFs in one <code class="docutils literal notranslate"><span class="pre">ArrowEvalPythonExec</span></code>. Chained Python UDFs, broadcast variables,
-Python includes, per-function environment overrides other than Spark’s default
+<p>The initial embedded Python path accepts scalar <code class="docutils literal notranslate"><span class="pre">&#64;arrow_udf</span></code> calls with regular or named arguments
+and multiple independent UDFs in one <code class="docutils literal notranslate"><span class="pre">ArrowEvalPythonExec</span></code>. Chained Python UDFs, broadcast
+variables, Python includes, per-function environment overrides other than Spark’s default
 <code class="docutils literal notranslate"><span class="pre">PYTHONHASHSEED=0</span></code> and <code class="docutils literal notranslate"><span class="pre">spark.executorEnv.*</span></code> entries, <code class="docutils literal notranslate"><span class="pre">spark.sql.pyspark.worker.logging.enabled</span></code>,
 and <code class="docutils literal notranslate"><span class="pre">spark.sql.execution.arrow.useLargeVarTypes=true</span></code> stay on Spark’s path.
 UDFs that capture a PySpark accumulator also stay on Spark’s worker path so their task updates
@@ -1024,8 +1024,8 @@ The embedded interpreter starts with the same default hash seed as Spark’s Pyt
 Iterator Arrow UDFs,
 ordinary <code class="docutils literal notranslate"><span class="pre">udf(...,</span> <span class="pre">useArrow=True)</span></code>, scalar pandas UDFs, and <code class="docutils literal notranslate"><span class="pre">mapInArrow</span></code> are separate execution
 types; <code class="docutils literal notranslate"><span class="pre">mapInArrow</span></code> retains the columnar runner described above.</p>
-<p>The native path accepts boolean, byte, short, integer, long, float, double, plain string, binary,
-decimal, date, and timestamp without time zone. Other input or result types and an
+<p>The embedded Python path accepts boolean, byte, short, integer, long, float, double, plain string,
+binary, decimal, date, and timestamp without time zone. Other input or result types and an
 enabled <code class="docutils literal notranslate"><span class="pre">spark.sql.pyspark.udf.profiler</span></code> stay on Spark’s path. Spark labels <code class="docutils literal notranslate"><span class="pre">TimestampType</span></code> with the
 session time zone, while Comet uses UTC; nested Arrow field names can also differ. This allow-list
 keeps types with unverified Arrow schemas on Spark’s path. <code class="docutils literal notranslate"><span class="pre">TimeType</span></code> also stays on Spark’s path:
@@ -1034,15 +1034,15 @@ Spark 4.2’s Arrow UDF row converter rejects it even though PySpark can describ
 lock, so multiple partitions may be slower than Spark’s separate Python workers; PyArrow kernels
 that release the lock can still run concurrently. Python execution stays synchronous on JVM input
 paths and hands off other async tasks when it runs on a Tokio worker. <code class="docutils literal notranslate"><span class="pre">pyspark.TaskContext.get()</span></code>
-returns <code class="docutils literal notranslate"><span class="pre">None</span></code> inside a native UDF. A native extension crash or <code class="docutils literal notranslate"><span class="pre">os._exit</span></code> terminates the executor
+returns <code class="docutils literal notranslate"><span class="pre">None</span></code> inside a UDF on this path. A C extension crash or <code class="docutils literal notranslate"><span class="pre">os._exit</span></code> terminates the executor
 process. Killing a task does not interrupt a running Python call: Spark stops its Python worker
-<code class="docutils literal notranslate"><span class="pre">spark.python.task.killTimeout</span></code> after interrupting the task, but a native UDF runs on the task
+<code class="docutils literal notranslate"><span class="pre">spark.python.task.killTimeout</span></code> after interrupting the task, but here the UDF runs on the task
 thread until it returns, so a cancelled job or the losing copy of a speculative task keeps its core
 and competes for the interpreter lock until then
 (<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/6811">#6811</a>). A failing UDF raises Spark’s
 <code class="docutils literal notranslate"><span class="pre">PythonException</span></code> with its Python traceback, which PySpark raises as
 <code class="docutils literal notranslate"><span class="pre">pyspark.errors.PythonException</span></code>. Errors outside the UDF’s own code, such as a result of the wrong
-length or type, are still reported as Comet native errors. The operator reports the time spent in
+length or type, are still reported as <code class="docutils literal notranslate"><span class="pre">CometNativeException</span></code>. The operator reports the time spent in
 Python as its <code class="docutils literal notranslate"><span class="pre">python_time</span></code> metric. The embedded Python interpreter and PyArrow allocate outside Comet’s memory pool. Those
 allocations are also absent from the executor’s <code class="docutils literal notranslate"><span class="pre">Comet</span> <span class="pre">native</span> <span class="pre">memory</span> <span class="pre">usage:</span> <span class="pre">allocated</span></code> figure and
 are not limited by <code class="docutils literal notranslate"><span class="pre">spark.executor.pyspark.memory</span></code>. Budget them in executor memory overhead in
@@ -1078,7 +1078,7 @@ worker. Both confs can be set independently.</p>
 </tr>
 <tr class="row-even"><td><p>scalar <code class="docutils literal notranslate"><span class="pre">&#64;arrow_udf</span></code> (Spark 4.1+)</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">ArrowEvalPythonExec</span></code></p></td>
-<td><p>Experimental native path</p></td>
+<td><p>Experimental, embedded Python</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">udf(...,</span> <span class="pre">useArrow=True)</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">ArrowEvalPythonExec</span></code></p></td>
@@ -1168,9 +1168,9 @@ on the unoptimized path.</p>
 <section id="limitations">
 <h2>Limitations<a class="headerlink" href="#limitations" title="Link to this heading">#</a></h2>
 <ul class="simple">
-<li><p>The columnar Python runner applies to <code class="docutils literal notranslate"><span class="pre">mapInArrow</span></code> and <code class="docutils literal notranslate"><span class="pre">mapInPandas</span></code>. The separate native path
-applies to scalar <code class="docutils literal notranslate"><span class="pre">&#64;arrow_udf</span></code> on Spark 4.1+. Scalar pandas UDFs (<code class="docutils literal notranslate"><span class="pre">&#64;pandas_udf</span></code>) and grouped
-operations (<code class="docutils literal notranslate"><span class="pre">applyInPandas</span></code>) are not yet supported.</p></li>
+<li><p>The columnar Python runner applies to <code class="docutils literal notranslate"><span class="pre">mapInArrow</span></code> and <code class="docutils literal notranslate"><span class="pre">mapInPandas</span></code>. The separate embedded
+Python path applies to scalar <code class="docutils literal notranslate"><span class="pre">&#64;arrow_udf</span></code> on Spark 4.1+. Scalar pandas UDFs (<code class="docutils literal notranslate"><span class="pre">&#64;pandas_udf</span></code>) and
+grouped operations (<code class="docutils literal notranslate"><span class="pre">applyInPandas</span></code>) are not yet supported.</p></li>
 <li><p>The optimization requires Arrow data on the input side. If a shuffle sits between the upstream
 Comet operator and the Python UDF, use Comet’s columnar shuffle for the optimization to apply.
 Both the <code class="docutils literal notranslate"><span class="pre">jvm</span></code> and <code class="docutils literal notranslate"><span class="pre">native</span></code> shuffle modes can feed <code class="docutils literal notranslate"><span class="pre">CometMapInBatch</span></code>. Set
@@ -1193,8 +1193,8 @@ UDF that reads the Arrow field’s time zone or localizes to wall-clock time (fo
 session time zone such a UDF can diverge from the unoptimized path. Set
 <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.pyarrowUDF.enabled=false</span></code> for those UDFs.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">spark.sql.execution.arrow.useLargeVarTypes=true</span></code> is not supported. With this conf enabled,
-Spark supplies <code class="docutils literal notranslate"><span class="pre">large_string</span></code> and <code class="docutils literal notranslate"><span class="pre">large_binary</span></code> input columns with 8-byte offsets. Native
-Comet vectors use 4-byte offsets, and direct serialization advertises their matching <code class="docutils literal notranslate"><span class="pre">string</span></code>
+Spark supplies <code class="docutils literal notranslate"><span class="pre">large_string</span></code> and <code class="docutils literal notranslate"><span class="pre">large_binary</span></code> input columns with 8-byte offsets. Comet’s
+vectors use 4-byte offsets, and direct serialization advertises their matching <code class="docutils literal notranslate"><span class="pre">string</span></code>
 and <code class="docutils literal notranslate"><span class="pre">binary</span></code> types. This produces a valid IPC stream, but does not preserve the input types
 requested by the configuration. <code class="docutils literal notranslate"><span class="pre">EliminateRedundantTransitions</span></code> therefore skips the rewrite
 and vanilla Spark handles the operation. Comet can read <code class="docutils literal notranslate"><span class="pre">large_string</span></code> and <code class="docutils literal notranslate"><span class="pre">large_binary</span></code>
@@ -1292,7 +1292,7 @@ given new ownership.</p></li>
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#configuration">Configuration</a><ul class="nav section-nav flex-column">
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#native-scalar-arrow-udfs-spark-4-1">Native scalar Arrow UDFs (Spark 4.1+)</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#scalar-arrow-udfs-in-embedded-python-spark-4-1">Scalar Arrow UDFs in Embedded Python (Spark 4.1+)</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#relationship-to-spark-s-pyspark-arrow-conversion-conf">Relationship to Spark’s PySpark Arrow conversion conf</a></li>
 </ul>
 </li>

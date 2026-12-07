@@ -670,7 +670,7 @@ sudo<span class="w"> </span>apt-get<span class="w"> </span>install<span class="w
 <ul class="simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">git</span></code> clones the repository</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">make</span></code> drives the build through the top level <code class="docutils literal notranslate"><span class="pre">Makefile</span></code></p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">gcc</span></code>, <code class="docutils literal notranslate"><span class="pre">gcc-c++</span></code>, <code class="docutils literal notranslate"><span class="pre">cmake</span></code> build the native dependencies of the Rust crates</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">gcc</span></code>, <code class="docutils literal notranslate"><span class="pre">gcc-c++</span></code>, <code class="docutils literal notranslate"><span class="pre">cmake</span></code> build the C and C++ dependencies of the Rust crates</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">protobuf-compiler</span></code> provides <code class="docutils literal notranslate"><span class="pre">protoc</span></code>, needed to generate the plan serialization code</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">java-17-amazon-corretto-devel</span></code> provides the JDK. JDK 17 or later is required for Spark 4.0 and
 above, which is the default build profile</p></li>
@@ -679,7 +679,7 @@ above, which is the default build profile</p></li>
 </section>
 <section id="protobuf-compiler">
 <h3>Protobuf Compiler<a class="headerlink" href="#protobuf-compiler" title="Link to this heading">#</a></h3>
-<p>The native build compiles the Comet protobuf definitions with <code class="docutils literal notranslate"><span class="pre">prost-build</span></code>, which needs a <code class="docutils literal notranslate"><span class="pre">protoc</span></code>
+<p>The Rust build compiles the Comet protobuf definitions with <code class="docutils literal notranslate"><span class="pre">prost-build</span></code>, which needs a <code class="docutils literal notranslate"><span class="pre">protoc</span></code>
 binary on the <code class="docutils literal notranslate"><span class="pre">PATH</span></code>. Without one, <code class="docutils literal notranslate"><span class="pre">make</span> <span class="pre">release</span></code> fails with:</p>
 <div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">Error</span><span class="p">:</span> <span class="n">Custom</span> <span class="p">{</span> <span class="n">kind</span><span class="p">:</span> <span class="n">NotFound</span><span class="p">,</span> <span class="n">error</span><span class="p">:</span> <span class="s2">"Could not find `protoc`. ..."</span> <span class="p">}</span>
 </pre></div>
@@ -917,7 +917,7 @@ compiler. Install one and rerun <code class="docutils literal notranslate"><span
 <div class="highlight-shell notranslate"><div class="highlight"><pre><span></span>sudo<span class="w"> </span>dnf<span class="w"> </span>install<span class="w"> </span>-y<span class="w"> </span>gcc<span class="w"> </span>gcc-c++<span class="w"> </span>make
 </pre></div>
 </div>
-<p><strong><code class="docutils literal notranslate"><span class="pre">Could</span> <span class="pre">not</span> <span class="pre">find</span> <span class="pre">protoc</span></code> during the native build.</strong> See
+<p><strong><code class="docutils literal notranslate"><span class="pre">Could</span> <span class="pre">not</span> <span class="pre">find</span> <span class="pre">protoc</span></code> during the Rust build.</strong> See
 <a class="reference internal" href="#protobuf-compiler">Protobuf Compiler</a> above, then rerun <code class="docutils literal notranslate"><span class="pre">make</span> <span class="pre">release</span></code>.</p>
 <p><strong><code class="docutils literal notranslate"><span class="pre">JAVA_HOME</span> <span class="pre">could</span> <span class="pre">not</span> <span class="pre">be</span> <span class="pre">determined</span></code>.</strong> Install a JDK and export <code class="docutils literal notranslate"><span class="pre">JAVA_HOME</span></code>, or pass a checkout
 that has one configured.</p>

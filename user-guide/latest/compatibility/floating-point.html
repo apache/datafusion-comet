@@ -912,7 +912,7 @@ However, one exception is comparison. Spark does not normalize NaN and zero when
 because they are handled well in Spark (e.g., <code class="docutils literal notranslate"><span class="pre">SQLOrderingUtil.compareFloats</span></code>). But the comparison
 functions of arrow-rs used by DataFusion do not normalize NaN and zero (e.g., <a class="reference external" href="https://docs.rs/arrow/latest/arrow/compute/kernels/cmp/fn.eq.html#">arrow::compute::kernels::cmp::eq</a>).
 For <code class="docutils literal notranslate"><span class="pre">FLOAT</span></code> and <code class="docutils literal notranslate"><span class="pre">DOUBLE</span></code> comparisons (<code class="docutils literal notranslate"><span class="pre">=</span></code>, <code class="docutils literal notranslate"><span class="pre">&lt;&gt;</span></code>, <code class="docutils literal notranslate"><span class="pre">&lt;=&gt;</span></code>, <code class="docutils literal notranslate"><span class="pre">&lt;</span></code>, <code class="docutils literal notranslate"><span class="pre">&lt;=</span></code>, <code class="docutils literal notranslate"><span class="pre">&gt;</span></code> and <code class="docutils literal notranslate"><span class="pre">&gt;=</span></code>), Comet
-compares the operands in Spark’s order natively, including noncanonical NaNs: <code class="docutils literal notranslate"><span class="pre">-0.0</span></code> equals
+compares the operands in Spark’s order in Rust, including noncanonical NaNs: <code class="docutils literal notranslate"><span class="pre">-0.0</span></code> equals
 <code class="docutils literal notranslate"><span class="pre">0.0</span></code>, all NaNs are equal, and NaN sorts above every other value. This applies wherever a
 comparison appears: projections, filters, aggregate arguments and <code class="docutils literal notranslate"><span class="pre">FILTER</span></code> clauses, join
 conditions, sort keys, and generator arguments.</p>
@@ -939,7 +939,7 @@ and pruning path, enumerating both signed-zero forms when a list contains zero.<
 or structs; see <a class="reference external" href="https://github.com/apache/datafusion-comet/issues/6019">#6019</a>.</p>
 <section id="nested-comparisons-and-membership">
 <h2>Nested comparisons and membership<a class="headerlink" href="#nested-comparisons-and-membership" title="Link to this heading">#</a></h2>
-<p>For arrays and structs containing <code class="docutils literal notranslate"><span class="pre">FLOAT</span></code> or <code class="docutils literal notranslate"><span class="pre">DOUBLE</span></code>, native <code class="docutils literal notranslate"><span class="pre">=</span></code>, <code class="docutils literal notranslate"><span class="pre">&lt;&gt;</span></code>, <code class="docutils literal notranslate"><span class="pre">IN</span></code>, and <code class="docutils literal notranslate"><span class="pre">NOT</span> <span class="pre">IN</span></code>
+<p>For arrays and structs containing <code class="docutils literal notranslate"><span class="pre">FLOAT</span></code> or <code class="docutils literal notranslate"><span class="pre">DOUBLE</span></code>, Comet’s <code class="docutils literal notranslate"><span class="pre">=</span></code>, <code class="docutils literal notranslate"><span class="pre">&lt;&gt;</span></code>, <code class="docutils literal notranslate"><span class="pre">IN</span></code>, and <code class="docutils literal notranslate"><span class="pre">NOT</span> <span class="pre">IN</span></code>
 compare signed zeros as equal and all NaN representations as equal, matching Spark. This also
 covers single-candidate membership that Spark rewrites into equality. <code class="docutils literal notranslate"><span class="pre">&lt;=&gt;</span></code>, <code class="docutils literal notranslate"><span class="pre">&lt;</span></code>, <code class="docutils literal notranslate"><span class="pre">&lt;=</span></code>, <code class="docutils literal notranslate"><span class="pre">&gt;</span></code>, and
 <code class="docutils literal notranslate"><span class="pre">&gt;=</span></code> follow Spark’s order too, in which NaN sorts above every other value.</p>
@@ -954,22 +954,22 @@ preserve SQL null semantics and do not change the values returned by projections
 <code class="docutils literal notranslate"><span class="pre">SQLOrderingUtil.compareDoubles</span></code> / <code class="docutils literal notranslate"><span class="pre">compareFloats</span></code>, which equate all NaN representations and
 define <code class="docutils literal notranslate"><span class="pre">-0.0</span> <span class="pre">==</span> <span class="pre">0.0</span></code>. NaN sorts above every non-NaN value.</p>
 <p>For <code class="docutils literal notranslate"><span class="pre">FLOAT</span></code> and <code class="docutils literal notranslate"><span class="pre">DOUBLE</span></code> keys, and for keys that nest them in arrays and structs at any depth,
-Comet normalizes NaNs and signed zeros before native sorting, window peer comparisons, and
-<code class="docutils literal notranslate"><span class="pre">WindowGroupLimitExec</span></code> rank comparisons. Native range partitioning normalizes its keys and
+Comet normalizes NaNs and signed zeros before sorting, window peer comparisons, and
+<code class="docutils literal notranslate"><span class="pre">WindowGroupLimitExec</span></code> rank comparisons. Native shuffle’s range partitioning normalizes its keys and
 sampled boundaries in the same way; it only accepts scalar keys. Only comparison keys are
 normalized; returned values retain their original NaN representations and zero signs.</p>
 <p>Because those comparison keys match Spark, <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.strictFloatingPoint=true</span></code> does not
 force a fallback for them: sort keys, window and rank order keys, and range partitioning keys all
-stay native under strict mode, whether the floats in them are scalar or nested.</p>
+stay in Comet under strict mode, whether the floats in them are scalar or nested.</p>
 <p>That includes a key that nests floats in an array or struct whose type can hold a null element or
 field. Spark orders such a null below every other value, whatever the key’s <code class="docutils literal notranslate"><span class="pre">NULLS</span> <span class="pre">FIRST</span></code> or
 <code class="docutils literal notranslate"><span class="pre">NULLS</span> <span class="pre">LAST</span></code>. Comet keeps the key’s root null placement separate from its nested comparison, so
-sorts and ranking windows stay native under either null order
+sorts and ranking windows stay in Comet under either null order
 (<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/6476">#6476</a>). A <code class="docutils literal notranslate"><span class="pre">RANGE</span></code> window frame that
 has to find a row’s peers over such a key still falls back to Spark
 (<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/6477">#6477</a>). The
 <a class="reference internal" href="operators.html"><span class="std std-doc">operator compatibility notes</span></a> describe both.</p>
-<p><code class="docutils literal notranslate"><span class="pre">array_min</span></code> and <code class="docutils literal notranslate"><span class="pre">array_max</span></code> use Spark-compatible native comparisons in both strict and non-strict
+<p><code class="docutils literal notranslate"><span class="pre">array_min</span></code> and <code class="docutils literal notranslate"><span class="pre">array_max</span></code> use Spark-compatible Rust comparisons in both strict and non-strict
 floating-point modes. Signed zeros compare equal, and all NaN representations compare equal and
 greater than non-NaN values. The original first equal element is retained: for example,
 <code class="docutils literal notranslate"><span class="pre">array_min(array(0.0D,</span> <span class="pre">-0.0D))</span></code> returns <code class="docutils literal notranslate"><span class="pre">0.0</span></code>, while reversing those elements returns <code class="docutils literal notranslate"><span class="pre">-0.0</span></code>.
@@ -982,7 +982,7 @@ expressions do not require Spark’s codegen dispatcher for floating-point compa
 <code class="docutils literal notranslate"><span class="pre">FLOAT</span></code> and <code class="docutils literal notranslate"><span class="pre">DOUBLE</span></code> values in the same order: NaN is larger than every other value and <code class="docutils literal notranslate"><span class="pre">-0.0</span></code>
 equals <code class="docutils literal notranslate"><span class="pre">0.0</span></code>. Of equal values the first one wins, as in Spark: <code class="docutils literal notranslate"><span class="pre">greatest(-0.0D,</span> <span class="pre">0.0D)</span></code> returns
 <code class="docutils literal notranslate"><span class="pre">-0.0</span></code>, and <code class="docutils literal notranslate"><span class="pre">max</span></code> returns whichever zero it reads first. <code class="docutils literal notranslate"><span class="pre">greatest</span></code> and <code class="docutils literal notranslate"><span class="pre">least</span></code> follow the same
-order inside arrays and structs. These run natively in strict floating-point mode too.</p>
+order inside arrays and structs. These run in Comet in strict floating-point mode too.</p>
 <p>Spark treats <code class="docutils literal notranslate"><span class="pre">greatest</span></code> and <code class="docutils literal notranslate"><span class="pre">least</span></code> as commutative when it matches expressions, so a projection
 that holds both <code class="docutils literal notranslate"><span class="pre">greatest(a,</span> <span class="pre">b)</span></code> and <code class="docutils literal notranslate"><span class="pre">greatest(b,</span> <span class="pre">a)</span></code> evaluates only one of them and returns the
 same value for both. Comet evaluates each one, so when <code class="docutils literal notranslate"><span class="pre">a</span></code> and <code class="docutils literal notranslate"><span class="pre">b</span></code> are zeros of different signs
@@ -991,17 +991,17 @@ the two can differ.</p>
 <section id="array-distinct-and-union">
 <h2>Array distinct and union<a class="headerlink" href="#array-distinct-and-union" title="Link to this heading">#</a></h2>
 <p>When their element type contains <code class="docutils literal notranslate"><span class="pre">FLOAT</span></code> or <code class="docutils literal notranslate"><span class="pre">DOUBLE</span></code>, <code class="docutils literal notranslate"><span class="pre">array_distinct</span></code> and <code class="docutils literal notranslate"><span class="pre">array_union</span></code> run
-natively on Spark 4.0.5+, 4.1.4+, and 4.2+. These releases treat <code class="docutils literal notranslate"><span class="pre">-0.0</span></code> and <code class="docutils literal notranslate"><span class="pre">0.0</span></code>, and every NaN
+in Rust on Spark 4.0.5+, 4.1.4+, and 4.2+. These releases treat <code class="docutils literal notranslate"><span class="pre">-0.0</span></code> and <code class="docutils literal notranslate"><span class="pre">0.0</span></code>, and every NaN
 representation, as one value in these functions, including inside nested arrays and structs, and
 return the normalized value. Spark 4.2.0 normalizes the arguments in the plan (SPARK-54918), and
 4.0.5, 4.1.4, and 4.2.1 normalize while these functions evaluate (SPARK-59602). Comet normalizes
 the elements the same way. Spark 3.5, 4.0.0 to 4.0.4, and 4.1.0 to 4.1.3 keep positive and
 negative zero distinct in flat arrays, so on those versions these functions fall back to Spark.
-Other element types remain native on every version.</p>
+Other element types run in Rust on every version.</p>
 <p>Elements that hold a string with a non-<code class="docutils literal notranslate"><span class="pre">UTF8_BINARY</span></code> collation fall back on every version,
 including a struct with a <code class="docutils literal notranslate"><span class="pre">DOUBLE</span></code> and a <code class="docutils literal notranslate"><span class="pre">STRING</span> <span class="pre">COLLATE</span> <span class="pre">UTF8_LCASE</span></code> field. Spark compares such
 strings under their collation, so <code class="docutils literal notranslate"><span class="pre">'a'</span></code> and <code class="docutils literal notranslate"><span class="pre">'A'</span></code> are one value under <code class="docutils literal notranslate"><span class="pre">UTF8_LCASE</span></code>, while the
-native kernels compare their bytes.</p>
+Rust kernels compare their bytes.</p>
 <p>Where these functions fall back, the check is based on the element type, not the values. It also
 applies to NULL or empty floating-point arrays and columns that never contain negative zero. The
 entire projection falls back to Spark, introducing a <code class="docutils literal notranslate"><span class="pre">CometColumnarToRow</span></code> transition and moving
@@ -1009,20 +1009,20 @@ unrelated expressions in the same projection out of Comet. For example,
 <code class="docutils literal notranslate"><span class="pre">SELECT</span> <span class="pre">id</span> <span class="pre">+</span> <span class="pre">1,</span> <span class="pre">array_distinct(a),</span> <span class="pre">i[0]</span> <span class="pre">+</span> <span class="pre">5</span></code> evaluates all three expressions in a Spark <code class="docutils literal notranslate"><span class="pre">Project</span></code>.</p>
 <p>This can have a substantial cost. A local Spark 4.1.3 benchmark of
 <code class="docutils literal notranslate"><span class="pre">sum(cardinality(array_distinct(d)))</span></code> over two million <code class="docutils literal notranslate"><span class="pre">array&lt;double&gt;</span></code> rows found the default
-projection fallback about 15 times slower than native opt-in (best of five runs).
-The slowdown depends on the workload.</p>
+projection fallback about 15 times slower than opting in to the native implementation (best of
+five runs). The slowdown depends on the workload.</p>
 <p>Setting <code class="docutils literal notranslate"><span class="pre">spark.comet.expression.ArrayDistinct.allowIncompatible=true</span></code> or
-<code class="docutils literal notranslate"><span class="pre">spark.comet.expression.ArrayUnion.allowIncompatible=true</span></code> restores native execution on the older
-versions, but signed-zero results may differ from Spark. Native execution treats <code class="docutils literal notranslate"><span class="pre">-0.0</span></code> and <code class="docutils literal notranslate"><span class="pre">0.0</span></code>
-as one value and returns <code class="docutils literal notranslate"><span class="pre">0.0</span></code>. The older versions keep both zeros in a flat floating-point array,
-and inside nested arrays or structs they return whichever zero came first. Only opt in if these
-differences are acceptable for your data.</p>
+<code class="docutils literal notranslate"><span class="pre">spark.comet.expression.ArrayUnion.allowIncompatible=true</span></code> restores the native implementation on the
+older versions, but signed-zero results may differ from Spark. The native implementation treats
+<code class="docutils literal notranslate"><span class="pre">-0.0</span></code> and <code class="docutils literal notranslate"><span class="pre">0.0</span></code> as one value and returns <code class="docutils literal notranslate"><span class="pre">0.0</span></code>. The older versions keep both zeros in a flat
+floating-point array, and inside nested arrays or structs they return whichever zero came first.
+Only opt in if these differences are acceptable for your data.</p>
 <p>The check uses the Spark version number, not the changes a build contains. A vendor build that
 reports an older version but includes SPARK-54918 or SPARK-59602 still falls back.</p>
 </section>
 <section id="arrays-overlap">
 <h2><code class="docutils literal notranslate"><span class="pre">arrays_overlap</span></code><a class="headerlink" href="#arrays-overlap" title="Link to this heading">#</a></h2>
-<p><code class="docutils literal notranslate"><span class="pre">arrays_overlap</span></code> runs natively on every Spark version and follows that version’s rule for <code class="docutils literal notranslate"><span class="pre">FLOAT</span></code>
+<p><code class="docutils literal notranslate"><span class="pre">arrays_overlap</span></code> runs in Rust on every Spark version and follows that version’s rule for <code class="docutils literal notranslate"><span class="pre">FLOAT</span></code>
 and <code class="docutils literal notranslate"><span class="pre">DOUBLE</span></code> elements in a flat array. Spark 4.0.5+, 4.1.4+, and 4.2+ treat <code class="docutils literal notranslate"><span class="pre">-0.0</span></code> and <code class="docutils literal notranslate"><span class="pre">0.0</span></code> as one
 value (SPARK-54918, SPARK-59602), and earlier releases keep them apart. Every NaN representation is
 one value on every version, and nested arrays and structs compare their elements in Spark’s order,
@@ -1035,8 +1035,7 @@ is a zero of opposite sign, where Spark returns <code class="docutils literal no
 <h2><code class="docutils literal notranslate"><span class="pre">array_contains</span></code>, <code class="docutils literal notranslate"><span class="pre">array_remove</span></code> and <code class="docutils literal notranslate"><span class="pre">sort_array</span></code><a class="headerlink" href="#array-contains-array-remove-and-sort-array" title="Link to this heading">#</a></h2>
 <p><code class="docutils literal notranslate"><span class="pre">array_contains</span></code> compares <code class="docutils literal notranslate"><span class="pre">FLOAT</span></code> and <code class="docutils literal notranslate"><span class="pre">DOUBLE</span></code> elements as Spark does: <code class="docutils literal notranslate"><span class="pre">-0.0</span></code> equals <code class="docutils literal notranslate"><span class="pre">0.0</span></code>, and all
 NaN representations are equal, inside nested arrays and structs too. The result keeps Spark’s
-three-valued form: null when nothing matches and the array holds a null element. Flat arrays run a
-native kernel; nested float elements go through the codegen dispatcher.</p>
+three-valued form: null when nothing matches and the array holds a null element.</p>
 <p><code class="docutils literal notranslate"><span class="pre">array_remove</span></code> compares <code class="docutils literal notranslate"><span class="pre">FLOAT</span></code> and <code class="docutils literal notranslate"><span class="pre">DOUBLE</span></code> elements as Spark does: <code class="docutils literal notranslate"><span class="pre">-0.0</span></code> equals <code class="docutils literal notranslate"><span class="pre">0.0</span></code>, and all
 NaN representations are equal, inside nested arrays too. The elements it keeps retain their
 original NaN representations and zero signs.</p>
@@ -1044,11 +1043,11 @@ original NaN representations and zero signs.</p>
 representations tie, and keeps equal elements in their original order. In an array whose elements
 can be null, such as one built from nullable columns, <code class="docutils literal notranslate"><span class="pre">-0.0</span></code> and <code class="docutils literal notranslate"><span class="pre">0.0</span></code> therefore tie. Sorting an
 array whose elements cannot be null in ascending order, Spark’s generated code puts <code class="docutils literal notranslate"><span class="pre">-0.0</span></code> before
-<code class="docutils literal notranslate"><span class="pre">0.0</span></code>, and so does Comet. All three expressions run natively in strict floating-point mode.</p>
+<code class="docutils literal notranslate"><span class="pre">0.0</span></code>, and so does Comet. All three expressions run in Comet in strict floating-point mode.</p>
 </section>
 <section id="map-construction">
 <h2>Map construction<a class="headerlink" href="#map-construction" title="Link to this heading">#</a></h2>
-<p><code class="docutils literal notranslate"><span class="pre">map_from_arrays</span></code> and <code class="docutils literal notranslate"><span class="pre">map_from_entries</span></code> don’t build a map natively when its key type holds a
+<p><code class="docutils literal notranslate"><span class="pre">map_from_arrays</span></code> and <code class="docutils literal notranslate"><span class="pre">map_from_entries</span></code> don’t build a map in Rust when its key type holds a
 <code class="docutils literal notranslate"><span class="pre">FLOAT</span></code> or <code class="docutils literal notranslate"><span class="pre">DOUBLE</span></code> at any depth. They run Spark’s code through the codegen dispatcher instead, so
 duplicate keys, including NaNs and zeros of either sign, behave as in Spark. <code class="docutils literal notranslate"><span class="pre">FLOAT</span></code> and <code class="docutils literal notranslate"><span class="pre">DOUBLE</span></code>
 values don’t affect either function. The expressions’ entries in the

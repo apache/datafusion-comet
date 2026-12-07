@@ -910,7 +910,7 @@ under the License.
 <section id="lambdas-and-higher-order-functions">
 <h2>Lambdas and Higher-Order Functions<a class="headerlink" href="#lambdas-and-higher-order-functions" title="Link to this heading">#</a></h2>
 <p>A higher-order function takes a lambda: <code class="docutils literal notranslate"><span class="pre">filter(arr,</span> <span class="pre">x</span> <span class="pre">-&gt;</span> <span class="pre">...)</span></code>, <code class="docutils literal notranslate"><span class="pre">transform</span></code>, <code class="docutils literal notranslate"><span class="pre">exists</span></code>, <code class="docutils literal notranslate"><span class="pre">forall</span></code>, <code class="docutils literal notranslate"><span class="pre">aggregate</span></code>,
-<code class="docutils literal notranslate"><span class="pre">zip_with</span></code> and <code class="docutils literal notranslate"><span class="pre">map_filter</span></code>. How fast Comet runs one depends on whether it can run the lambda natively.</p>
+<code class="docutils literal notranslate"><span class="pre">zip_with</span></code> and <code class="docutils literal notranslate"><span class="pre">map_filter</span></code>. How fast Comet runs one depends on whether it can run the lambda in Rust.</p>
 <div class="pst-scrollable-table-container"><table class="table">
 <thead>
 <tr class="row-odd"><th class="head"><p>Lambda</p></th>
@@ -919,26 +919,26 @@ under the License.
 </thead>
 <tbody>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">filter(arr,</span> <span class="pre">x</span> <span class="pre">-&gt;</span> <span class="pre">x</span> <span class="pre">IS</span> <span class="pre">NOT</span> <span class="pre">NULL)</span></code> (what <code class="docutils literal notranslate"><span class="pre">array_compact</span></code> expands to), and <code class="docutils literal notranslate"><span class="pre">filter(arr,</span> <span class="pre">x</span> <span class="pre">-&gt;</span> <span class="pre">nvl(x,</span> <span class="pre">'')</span> <span class="pre">!=</span> <span class="pre">'')</span></code> on an array of numbers, dates or timestamps</p></td>
-<td><p>Natively, as <code class="docutils literal notranslate"><span class="pre">array_compact</span></code>.</p></td>
+<td><p>In Rust, as <code class="docutils literal notranslate"><span class="pre">array_compact</span></code>.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">filter</span></code> and <code class="docutils literal notranslate"><span class="pre">exists</span></code> with a one-parameter lambda whose body uses only natively supported expressions, over an array of primitive, decimal, string, binary, date or timestamp elements</p></td>
-<td><p>Natively. The lambda runs once over all the elements of a batch, vectorized, instead of once per element.</p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">filter</span></code> and <code class="docutils literal notranslate"><span class="pre">exists</span></code> with an eligible one-parameter lambda (see the restrictions below), over an array of primitive, decimal, binary, date or timestamp elements, or strings with the default collation</p></td>
+<td><p>In Rust. The lambda runs once over all the elements of a batch, vectorized, instead of once per element.</p></td>
 </tr>
-<tr class="row-even"><td><p>Any other lambda, and every other higher-order function</p></td>
-<td><p>Through the <a class="reference internal" href="../scala_java_udfs.html"><span class="std std-doc">JVM codegen dispatcher</span></a>. Spark’s interpreter evaluates the lambda for each element inside a Comet kernel, so expect Spark’s speed, not more.</p></td>
+<tr class="row-even"><td><p>Any other lambda for the functions listed above</p></td>
+<td><p>Through the <a class="reference internal" href="../scala_java_udfs.html"><span class="std std-doc">JVM codegen dispatcher</span></a>. Spark’s interpreter evaluates the lambda for each element inside a Comet kernel, so expect Spark’s speed, not more. If the dispatcher is disabled or rejects the expression, the operator falls back to Spark.</p></td>
 </tr>
 </tbody>
 </table>
 </div>
-<p><code class="docutils literal notranslate"><span class="pre">exists</span></code> runs natively under DataFusion’s <code class="docutils literal notranslate"><span class="pre">array_any_match</span></code>, which returns what Spark’s three-valued logic returns: NULL
+<p><code class="docutils literal notranslate"><span class="pre">exists</span></code> runs in Rust as DataFusion’s <code class="docutils literal notranslate"><span class="pre">array_any_match</span></code>, which returns what Spark’s three-valued logic returns: NULL
 when no element matches but the lambda was NULL for some element. With
 <code class="docutils literal notranslate"><span class="pre">spark.sql.legacy.followThreeValuedLogicInArrayExists=false</span></code>, Spark returns false there, and <code class="docutils literal notranslate"><span class="pre">exists</span></code> stays on the
 dispatcher.</p>
 <p>The dispatcher has no advantage over Spark for a lambda, because Spark also evaluates a lambda one element at a time.
-It adds the cost of handing each batch to the JVM and back. The rest of the query stays native either way.</p>
+It adds the cost of handing each batch to the JVM and back. The rest of the query stays in the Comet pipeline either way.</p>
 <p>To get the most out of Comet when a query uses lambdas:</p>
 <ul class="simple">
-<li><p><strong>Prefer a built-in array function to a lambda.</strong> Most of them run natively with no per-element evaluation, for
+<li><p><strong>Prefer a built-in array function to a lambda.</strong> Most of them run in Rust with no lambda to evaluate, for
 example <code class="docutils literal notranslate"><span class="pre">array_compact</span></code>, <code class="docutils literal notranslate"><span class="pre">array_remove</span></code>, <code class="docutils literal notranslate"><span class="pre">array_distinct</span></code> and <code class="docutils literal notranslate"><span class="pre">array_position</span></code>. See the
 <a class="reference internal" href="../expressions.html"><span class="std std-doc">Supported Expressions</span></a> tables for the caveats of each.
 <code class="docutils literal notranslate"><span class="pre">array_compact(arr)</span></code> returns what <code class="docutils literal notranslate"><span class="pre">filter(arr,</span> <span class="pre">x</span> <span class="pre">-&gt;</span> <span class="pre">x</span> <span class="pre">IS</span> <span class="pre">NOT</span> <span class="pre">NULL)</span></code> does for any array, and
@@ -949,27 +949,29 @@ of <code class="docutils literal notranslate"><span class="pre">filter(int_arr,<
 not analyze. Comet recognizes exactly this form, with either operand first, and runs it as <code class="docutils literal notranslate"><span class="pre">array_compact</span></code>, which
 never casts. A variation, such as another default value or an extra condition, runs as a general lambda and does
 cast every element. Write <code class="docutils literal notranslate"><span class="pre">x</span> <span class="pre">IS</span> <span class="pre">NOT</span> <span class="pre">NULL</span></code>, or call <code class="docutils literal notranslate"><span class="pre">array_compact</span></code>.</p></li>
-<li><p><strong>Keep the lambda body to natively supported expressions.</strong> A body that calls a regular expression function, a
-UDF or another lambda cannot be split from the dispatcher, so the whole lambda runs there. Use
+<li><p><strong>Keep the lambda body deterministic, and limit it to expressions with a native implementation.</strong> A
+nondeterministic body, or one containing another higher-order function, takes the dispatcher route. So does a body
+in which a JVM UDF or another dispatched expression reads the lambda parameter, for example
+<code class="docutils literal notranslate"><span class="pre">regexp_extract(x,</span> <span class="pre">pattern,</span> <span class="pre">0)</span></code>, <code class="docutils literal notranslate"><span class="pre">regexp_replace</span></code>, <code class="docutils literal notranslate"><span class="pre">split</span></code>, or an <code class="docutils literal notranslate"><span class="pre">rlike</span></code> pattern outside the subset Comet runs in
+Rust, with the default settings. Use
 <a class="reference internal" href="../understanding-comet-plans.html#spark-comet-explain-codegen-enabled"><span class="std std-ref"><code class="docutils literal notranslate"><span class="pre">spark.comet.explain.codegen.enabled</span></code></span></a> to see which
 expressions of a query went through the dispatcher.</p></li>
 <li><p><strong>Keep <code class="docutils literal notranslate"><span class="pre">IN</span></code> away from operations that can raise.</strong> Spark evaluates <code class="docutils literal notranslate"><span class="pre">IN</span></code> lazily: it stops at the first candidate
-that matches and evaluates none when the value is <code class="docutils literal notranslate"><span class="pre">NULL</span></code>. The native <code class="docutils literal notranslate"><span class="pre">IN</span></code> evaluates every candidate when one can
+that matches and evaluates none when the value is <code class="docutils literal notranslate"><span class="pre">NULL</span></code>. Comet’s Rust <code class="docutils literal notranslate"><span class="pre">IN</span></code> evaluates every candidate when one can
 raise, so a body that combines <code class="docutils literal notranslate"><span class="pre">IN</span></code> with an operation that can raise stays on the dispatcher. That covers a
 division, an addition or a cast under ANSI mode, which raise only in that mode, and <code class="docutils literal notranslate"><span class="pre">element_at</span></code>, which raises for
-the index 0 in any mode. <code class="docutils literal notranslate"><span class="pre">AND</span></code>, <code class="docutils literal notranslate"><span class="pre">OR</span></code>, <code class="docutils literal notranslate"><span class="pre">CASE</span> <span class="pre">WHEN</span></code>, <code class="docutils literal notranslate"><span class="pre">IF</span></code> and <code class="docutils literal notranslate"><span class="pre">COALESCE</span></code> are lazy natively too, so
-<code class="docutils literal notranslate"><span class="pre">filter(arr,</span> <span class="pre">x</span> <span class="pre">-&gt;</span> <span class="pre">x</span> <span class="pre">!=</span> <span class="pre">0</span> <span class="pre">AND</span> <span class="pre">100</span> <span class="pre">/</span> <span class="pre">x</span> <span class="pre">&gt;</span> <span class="pre">1)</span></code> runs natively.</p></li>
+the index 0 in any mode. <code class="docutils literal notranslate"><span class="pre">AND</span></code>, <code class="docutils literal notranslate"><span class="pre">OR</span></code>, <code class="docutils literal notranslate"><span class="pre">CASE</span> <span class="pre">WHEN</span></code>, <code class="docutils literal notranslate"><span class="pre">IF</span></code> and <code class="docutils literal notranslate"><span class="pre">COALESCE</span></code> are lazy in Rust too, so
+<code class="docutils literal notranslate"><span class="pre">filter(arr,</span> <span class="pre">x</span> <span class="pre">-&gt;</span> <span class="pre">x</span> <span class="pre">!=</span> <span class="pre">0</span> <span class="pre">AND</span> <span class="pre">100</span> <span class="pre">/</span> <span class="pre">x</span> <span class="pre">&gt;</span> <span class="pre">1)</span></code> runs in Rust.</p></li>
 <li><p><strong>Keep operations that can raise out of an <code class="docutils literal notranslate"><span class="pre">exists</span></code> lambda.</strong> Spark stops at the first element that matches, so
-under ANSI mode <code class="docutils literal notranslate"><span class="pre">exists(array(1,</span> <span class="pre">0),</span> <span class="pre">x</span> <span class="pre">-&gt;</span> <span class="pre">100</span> <span class="pre">/</span> <span class="pre">x</span> <span class="pre">&gt;</span> <span class="pre">1)</span></code> returns true without dividing by zero, but the native lambda
+under ANSI mode <code class="docutils literal notranslate"><span class="pre">exists(array(1,</span> <span class="pre">0),</span> <span class="pre">x</span> <span class="pre">-&gt;</span> <span class="pre">100</span> <span class="pre">/</span> <span class="pre">x</span> <span class="pre">&gt;</span> <span class="pre">1)</span></code> returns true without dividing by zero, but the Rust lambda
 evaluates every element. An <code class="docutils literal notranslate"><span class="pre">exists</span></code> lambda that contains any operation that can raise stays on the dispatcher,
 whether or not it uses <code class="docutils literal notranslate"><span class="pre">AND</span></code>, <code class="docutils literal notranslate"><span class="pre">OR</span></code>, <code class="docutils literal notranslate"><span class="pre">IN</span></code> or <code class="docutils literal notranslate"><span class="pre">CASE</span> <span class="pre">WHEN</span></code>.</p></li>
-<li><p><strong>Keep date and timestamp functions out of the lambda.</strong> Native date and timestamp functions support years up to
-about 262,143, while Spark supports them up to year 294,247. Beyond that, a cast between a date or timestamp and a
-string, date or timestamp fails natively (<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/7471">#7471</a>), and
-<code class="docutils literal notranslate"><span class="pre">year</span></code>, <code class="docutils literal notranslate"><span class="pre">month</span></code> and the other date fields return <code class="docutils literal notranslate"><span class="pre">NULL</span></code>
+<li><p><strong>Keep date and timestamp functions out of the lambda.</strong> Some Rust date and timestamp functions use chrono, whose
+calendar range is smaller than Spark’s. Outside chrono’s range, some Rust casts can fail
+(<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/7471">#7471</a>) and some date-field functions can return <code class="docutils literal notranslate"><span class="pre">NULL</span></code>
 (<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/6843">#6843</a>). So a lambda that applies a function to a date or
 timestamp stays on the dispatcher. Comparing one, testing it for <code class="docutils literal notranslate"><span class="pre">NULL</span></code>, choosing it with <code class="docutils literal notranslate"><span class="pre">CASE</span> <span class="pre">WHEN</span></code>, <code class="docutils literal notranslate"><span class="pre">IF</span></code> or
-<code class="docutils literal notranslate"><span class="pre">COALESCE</span></code>, and casting it to a number still run natively. A lambda with a <code class="docutils literal notranslate"><span class="pre">try_cast</span></code> that can make a <code class="docutils literal notranslate"><span class="pre">NULL</span></code> map key
+<code class="docutils literal notranslate"><span class="pre">COALESCE</span></code>, and casting it to a number still run in Rust. A lambda with a <code class="docutils literal notranslate"><span class="pre">try_cast</span></code> that can make a <code class="docutils literal notranslate"><span class="pre">NULL</span></code> map key
 stays on the dispatcher too.</p></li>
 <li><p><strong>Capture only numeric, decimal, boolean, date or timestamp columns.</strong> DataFusion copies each column the lambda reads
 once per element of the array before it evaluates the lambda, so a captured string, binary, array, struct or map
@@ -977,7 +979,8 @@ column is copied as many times as the array has elements. A lambda that reads on
 <li><p><strong>Use a lambda of one parameter.</strong> <code class="docutils literal notranslate"><span class="pre">filter(arr,</span> <span class="pre">(x,</span> <span class="pre">i)</span> <span class="pre">-&gt;</span> <span class="pre">i</span> <span class="pre">&gt;</span> <span class="pre">0)</span></code>, which also receives the element’s index, runs
 through the dispatcher.</p></li>
 </ul>
-<p><code class="docutils literal notranslate"><span class="pre">spark.comet.exec.nativeLambda.enabled=false</span></code> makes Comet run every lambda through the dispatcher.</p>
+<p><code class="docutils literal notranslate"><span class="pre">spark.comet.exec.nativeLambda.enabled=false</span></code> disables Rust evaluation of general lambdas, so they take the dispatcher
+route in the table above. The two <code class="docutils literal notranslate"><span class="pre">filter</span></code> forms that Comet runs as <code class="docutils literal notranslate"><span class="pre">array_compact</span></code> are not affected.</p>
 <section id="example">
 <h3>Example<a class="headerlink" href="#example" title="Link to this heading">#</a></h3>
 <p><code class="docutils literal notranslate"><span class="pre">CometHigherOrderFunctionBenchmark</span></code> runs <code class="docutils literal notranslate"><span class="pre">filter</span></code> over 1 million rows of ten-element arrays, in which every fifth element is
@@ -1054,7 +1057,7 @@ through the dispatcher.</p></li>
 </tbody>
 </table>
 </div>
-<p>Rewriting a lambda to built-in functions is still the fastest form, but a native lambda gets most of the way there.</p>
+<p>Rewriting a lambda to built-in functions is still the fastest form, but a lambda that runs in Rust gets most of the way there.</p>
 </section>
 </section>
 </section>

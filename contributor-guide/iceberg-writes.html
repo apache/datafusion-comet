@@ -610,7 +610,7 @@ native writer off, which the suites use to compare the two writers under the sam
 criteria for turning the flag on by default are tracked in
 <a class="reference external" href="https://github.com/apache/datafusion-comet/issues/5644">#5644</a> under the epic
 <a class="reference external" href="https://github.com/apache/datafusion-comet/issues/5649">#5649</a>.</p>
-<p>One rule runs through the whole native path: <strong>the native writer must produce the outcome
+<p>One rule runs through the whole native writer: <strong>the native writer must produce the outcome
 iceberg-java would have produced, or decline.</strong> iceberg-java is the reference for every data file,
 manifest entry, partition value and failure behaviour. Where Comet cannot show that it reproduces
 iceberg-java for some table or setting, the write falls back to iceberg-java at plan time. The
@@ -690,8 +690,8 @@ is explicitly declined. Since the split plan gives such a write nothing over Spa
 </ul>
 <p>On Spark 4.1+, <code class="docutils literal notranslate"><span class="pre">IcebergWriteSummaryShim</span></code> finds either Spark’s <code class="docutils literal notranslate"><span class="pre">MergeRowsExec</span></code> or
 <code class="docutils literal notranslate"><span class="pre">CometMergeRowsExec</span></code> in the executed query and forwards its eight action counters to
-<code class="docutils literal notranslate"><span class="pre">BatchWrite.commit(messages,</span> <span class="pre">summary)</span></code>. Native instructions carry the context of each <code class="docutils literal notranslate"><span class="pre">Keep</span></code>;
-<code class="docutils literal notranslate"><span class="pre">Discard</span></code> counts a deletion and <code class="docutils literal notranslate"><span class="pre">Split</span></code> counts one update. Spark 4.2 uses last-attempt
+<code class="docutils literal notranslate"><span class="pre">BatchWrite.commit(messages,</span> <span class="pre">summary)</span></code>. Serialized <code class="docutils literal notranslate"><span class="pre">MergeInstruction</span></code>s carry the context of each
+<code class="docutils literal notranslate"><span class="pre">Keep</span></code>; <code class="docutils literal notranslate"><span class="pre">Discard</span></code> counts a deletion and <code class="docutils literal notranslate"><span class="pre">Split</span></code> counts one update. Spark 4.2 uses last-attempt
 accumulators, read through <code class="docutils literal notranslate"><span class="pre">IcebergSemanticMetricsShim</span></code>, so summary values come from the tasks that
 produced the committed output. Stock V2 writers still require the concrete Spark node, so
 <code class="docutils literal notranslate"><span class="pre">IcebergWriteStrategy</span></code> tags a copy of its logical MERGE query before planning and AQE. The
@@ -704,8 +704,8 @@ when <code class="docutils literal notranslate"><span class="pre">spark.comet.wr
 conversion by calling <code class="docutils literal notranslate"><span class="pre">convertToComet</span></code>. The converted node keeps the <code class="docutils literal notranslate"><span class="pre">IcebergWriteExec</span></code> as its
 <code class="docutils literal notranslate"><span class="pre">originalPlan</span></code>, so AQE re-plans the write from that node.</p>
 <p><code class="docutils literal notranslate"><span class="pre">CometIcebergNativeWrite.requiresNativeChildren</span></code> is <code class="docutils literal notranslate"><span class="pre">true</span></code>. The native writer consumes Arrow
-batches from its child over FFI, so the conversion is declined unless the child is already a Comet
-native operator. This is why a write fed by a <code class="docutils literal notranslate"><span class="pre">LocalTableScanExec</span></code> (<code class="docutils literal notranslate"><span class="pre">INSERT</span> <span class="pre">...</span> <span class="pre">VALUES</span></code>, a local
+batches from its child over FFI, so the conversion is declined unless the child is already a
+<code class="docutils literal notranslate"><span class="pre">CometNativeExec</span></code>. This is why a write fed by a <code class="docutils literal notranslate"><span class="pre">LocalTableScanExec</span></code> (<code class="docutils literal notranslate"><span class="pre">INSERT</span> <span class="pre">...</span> <span class="pre">VALUES</span></code>, a local
 DataFrame) stays on the JVM writer unless <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.localTableScan.enabled</span></code> is also set.</p>
 <p>A Comet shuffle directly under the write is the exception to the FFI path. When the child is a
 sink that reads the shuffle directly (see
@@ -723,7 +723,7 @@ below it and never inserts the transitions the rest of the plan needs
 (<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/5689">#5689</a>, visible only with AQE off).</p>
 <p><code class="docutils literal notranslate"><span class="pre">CometIcebergWriteExec</span></code> carries its own serialized plan (<code class="docutils literal notranslate"><span class="pre">serializedPlanOpt</span></code> serializes <code class="docutils literal notranslate"><span class="pre">nativeOp</span></code>
 on demand), so <code class="docutils literal notranslate"><span class="pre">CometExecRule</span></code> resets <code class="docutils literal notranslate"><span class="pre">firstNativeOp</span></code> at the write and lets its child start a
-separate native block.</p>
+separate native plan.</p>
 </section>
 <section id="the-eligibility-gate">
 <h2>The Eligibility Gate<a class="headerlink" href="#the-eligibility-gate" title="Link to this heading">#</a></h2>
@@ -774,8 +774,8 @@ planned to be lifted, waiting on another project, or not planned.</p>
 </section>
 <section id="what-crosses-the-boundary">
 <h2>What Crosses the Boundary<a class="headerlink" href="#what-crosses-the-boundary" title="Link to this heading">#</a></h2>
-<section id="jvm-to-native-the-icebergwrite-proto">
-<h3>JVM to native: the <code class="docutils literal notranslate"><span class="pre">IcebergWrite</span></code> proto<a class="headerlink" href="#jvm-to-native-the-icebergwrite-proto" title="Link to this heading">#</a></h3>
+<section id="jvm-to-rust-the-icebergwrite-proto">
+<h3>JVM to Rust: the <code class="docutils literal notranslate"><span class="pre">IcebergWrite</span></code> proto<a class="headerlink" href="#jvm-to-rust-the-icebergwrite-proto" title="Link to this heading">#</a></h3>
 <p><code class="docutils literal notranslate"><span class="pre">buildIcebergWriteProto</span></code> builds an <code class="docutils literal notranslate"><span class="pre">IcebergWrite</span></code> message (<code class="docutils literal notranslate"><span class="pre">native/proto/src/proto/operator.proto</span></code>)
 on the driver. Almost all of it is the per-write <code class="docutils literal notranslate"><span class="pre">IcebergWriteCommon</span></code>:</p>
 <ul class="simple">
@@ -816,8 +816,8 @@ and <code class="docutils literal notranslate"><span class="pre">_last_updated_s
 <code class="docutils literal notranslate"><span class="pre">requireNoMetadataColumns</span></code> declines any write schema with a field id in the range the spec
 reserves for metadata columns, so those writes stay on iceberg-java.</p>
 </section>
-<section id="native-execution">
-<h3>Native execution<a class="headerlink" href="#native-execution" title="Link to this heading">#</a></h3>
+<section id="execution-in-rust">
+<h3>Execution in Rust<a class="headerlink" href="#execution-in-rust" title="Link to this heading">#</a></h3>
 <p>The planner builds <code class="docutils literal notranslate"><span class="pre">IcebergWriteExec</span></code> (<code class="docutils literal notranslate"><span class="pre">native/core/src/execution/operators/iceberg_write.rs</span></code>) over
 the scan of the child: the FFI scan of its batches, or the <code class="docutils literal notranslate"><span class="pre">ShuffleScan</span></code> of a shuffle it reads
 directly. <code class="docutils literal notranslate"><span class="pre">run_write_task</span></code> builds iceberg-rust’s partitioning writer once per task, and
@@ -959,8 +959,8 @@ allowlists aligned when adding storage support. Reaching
 <code class="docutils literal notranslate"><span class="pre">FileIOBuilder.with_prop</span></code> is not proof of support: the builder accepts unknown properties and the
 backend ignores them. A fallback reason must contain property names only, never values.</p>
 </section>
-<section id="native-to-jvm-the-task-payload">
-<h3>Native to JVM: the task payload<a class="headerlink" href="#native-to-jvm-the-task-payload" title="Link to this heading">#</a></h3>
+<section id="rust-to-jvm-the-task-payload">
+<h3>Rust to JVM: the task payload<a class="headerlink" href="#rust-to-jvm-the-task-payload" title="Link to this heading">#</a></h3>
 <p>Each task emits exactly one batch with one row and two <code class="docutils literal notranslate"><span class="pre">BINARY</span></code> columns (<code class="docutils literal notranslate"><span class="pre">build_output_schema</span></code>):</p>
 <ol class="arabic simple">
 <li><p>The task’s <code class="docutils literal notranslate"><span class="pre">DataFile</span></code>s encoded as an Iceberg v2 data manifest, written by iceberg-rust’s
@@ -1005,11 +1005,11 @@ when the JVM polls the output stream to EOF:</p>
 </thead>
 <tbody>
 <tr class="row-even"><td><p>Writing, closing writers, encoding the manifest, building the batch</p></td>
-<td><p>Native</p></td>
+<td><p>Rust</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">TrackingLocationGenerator</span></code> records every location. <code class="docutils literal notranslate"><span class="pre">AbortOnDrop</span></code> deletes on error or plan drop and stays armed after yielding the batch.</p></td>
 </tr>
 <tr class="row-odd"><td><p>JVM has recorded locations, before its final EOF poll</p></td>
-<td><p>Native + JVM task</p></td>
+<td><p>Rust + JVM task</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">WrittenFileCleanup</span></code> owns the decoded locations while <code class="docutils literal notranslate"><span class="pre">AbortOnDrop</span></code> is still armed. A failure may make both sides attempt best-effort deletion.</p></td>
 </tr>
 <tr class="row-even"><td><p>After the JVM’s EOF poll, until the task succeeds</p></td>
@@ -1039,8 +1039,8 @@ rejected something the gate admitted is a bug in the gate, even if cleanup works
 </section>
 <section id="matching-iceberg-java">
 <h2>Matching iceberg-java<a class="headerlink" href="#matching-iceberg-java" title="Link to this heading">#</a></h2>
-<p>Changes to the native path are measured against iceberg-java’s output in three tiers, which are the
-same tiers the user guide’s “accepted divergences” section uses:</p>
+<p>Changes to the native writer are measured against iceberg-java’s output in three tiers, which are
+the same tiers the user guide’s “accepted divergences” section uses:</p>
 <ol class="arabic simple">
 <li><p><strong>Logical content and manifest metadata must match.</strong> Row data, partition values, record
 counts, metrics, spec ids and sort order ids. A difference here outlives the write, because later
@@ -1094,7 +1094,7 @@ the writer: run the write suites and the Iceberg Spark tests. The pin policy is 
 <td><p>Most eligibility rules, each accepted and declined.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">CometIcebergSystemFunctionSuite</span></code></p></td>
-<td><p>Native <code class="docutils literal notranslate"><span class="pre">bucket</span></code>, <code class="docutils literal notranslate"><span class="pre">truncate</span></code>, <code class="docutils literal notranslate"><span class="pre">years</span></code>/<code class="docutils literal notranslate"><span class="pre">months</span></code>/<code class="docutils literal notranslate"><span class="pre">days</span></code>/<code class="docutils literal notranslate"><span class="pre">hours</span></code>, which keep a partitioned write’s hash distribution and sort native end to end.</p></td>
+<td><p>Rust-implemented <code class="docutils literal notranslate"><span class="pre">bucket</span></code>, <code class="docutils literal notranslate"><span class="pre">truncate</span></code>, <code class="docutils literal notranslate"><span class="pre">years</span></code>/<code class="docutils literal notranslate"><span class="pre">months</span></code>/<code class="docutils literal notranslate"><span class="pre">days</span></code>/<code class="docutils literal notranslate"><span class="pre">hours</span></code>, which keep a partitioned write’s hash distribution and sort in Comet end to end.</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">CometIcebergRewriteActionSuite</span></code></p></td>
 <td><p>Iceberg’s <code class="docutils literal notranslate"><span class="pre">rewrite_data_files</span></code> with the split plan and the native writer.</p></td>
@@ -1112,7 +1112,7 @@ the writer: run the write suites and the Iceberg Spark tests. The pin policy is 
 <td><p>The time one partition’s dictionary choice takes, over primitive, struct, array, map and nested columns.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">CometIcebergWriteBenchmark</span></code></p></td>
-<td><p>Native versus iceberg-java for unpartitioned, clustered, fanout and copy-on-write delete writes. It checks each arm’s plan before timing it.</p></td>
+<td><p>The native writer versus iceberg-java for unpartitioned, clustered, fanout and copy-on-write delete writes. It checks each arm’s plan before timing it.</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">CometIcebergEndToEndBenchmark</span></code></p></td>
 <td><p>An Iceberg read, hash repartition and Iceberg write against stock Spark, over primitive, struct, array, map and nested columns. It checks each arm’s plan and the rows it wrote before timing it.</p></td>
@@ -1133,7 +1133,7 @@ which the <code class="docutils literal notranslate"><span class="pre">parquet.*
 <li><p><strong>Assert that the native writer ran.</strong> Every fallback is silent to the query, so a passing
 comparison can mean both sides used iceberg-java. Use <code class="docutils literal notranslate"><span class="pre">assertNativeWriteEngages</span></code>, or collect
 <code class="docutils literal notranslate"><span class="pre">CometIcebergWriteExec</span></code> from the captured plans. Enable the writer with <code class="docutils literal notranslate"><span class="pre">withNativeEnabled</span></code>, which
-also turns on <code class="docutils literal notranslate"><span class="pre">localTableScan</span></code> so <code class="docutils literal notranslate"><span class="pre">INSERT</span> <span class="pre">...</span> <span class="pre">VALUES</span></code> input is native.</p></li>
+also turns on <code class="docutils literal notranslate"><span class="pre">localTableScan</span></code> so <code class="docutils literal notranslate"><span class="pre">INSERT</span> <span class="pre">...</span> <span class="pre">VALUES</span></code> input runs in Comet.</p></li>
 <li><p><strong>Compare against iceberg-java, not against expected literals.</strong> Write the same rows through the
 JVM writer into a sibling table and compare.</p></li>
 <li><p><strong>Run plan-shape and transition changes with AQE off as well as on.</strong> The suites run with AQE on
@@ -1249,9 +1249,9 @@ drops the write, and AQE then treats the write as part of that child’s stage
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#from-icebergwrite-to-cometicebergwrite">From <code class="docutils literal notranslate"><span class="pre">IcebergWrite</span></code> to <code class="docutils literal notranslate"><span class="pre">CometIcebergWrite</span></code></a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#the-eligibility-gate">The Eligibility Gate</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#what-crosses-the-boundary">What Crosses the Boundary</a><ul class="nav section-nav flex-column">
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#jvm-to-native-the-icebergwrite-proto">JVM to native: the <code class="docutils literal notranslate"><span class="pre">IcebergWrite</span></code> proto</a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#native-execution">Native execution</a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#native-to-jvm-the-task-payload">Native to JVM: the task payload</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#jvm-to-rust-the-icebergwrite-proto">JVM to Rust: the <code class="docutils literal notranslate"><span class="pre">IcebergWrite</span></code> proto</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#execution-in-rust">Execution in Rust</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#rust-to-jvm-the-task-payload">Rust to JVM: the task payload</a></li>
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#failure-handling-and-cleanup-ownership">Failure Handling and Cleanup Ownership</a></li>

@@ -632,8 +632,8 @@ include a NaN with the sign bit set.</p>
 </tbody>
 </table>
 </div>
-<p>Some functions changed rules in a Spark release, so a native path has to follow the Spark version
-it runs against:</p>
+<p>Some functions changed rules in a Spark release, so a native implementation has to follow the
+Spark version it runs against:</p>
 <ul class="simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">collect_set</span></code> keys its buffer with Scala’s <code class="docutils literal notranslate"><span class="pre">==</span></code> before Spark 4.2, so <code class="docutils literal notranslate"><span class="pre">-0.0</span></code> and <code class="docutils literal notranslate"><span class="pre">0.0</span></code> are one
 value and every NaN is a value of its own. Spark 4.2 normalizes NaN and <code class="docutils literal notranslate"><span class="pre">-0.0</span></code> first and keys the
@@ -672,9 +672,9 @@ normalize the values, or compare them with the helpers below.</p>
 <p>NaNs with the sign bit set are the normal case on x86-64, not a corner case. Every NaN that
 arithmetic produces at run time, such as <code class="docutils literal notranslate"><span class="pre">sqrt(-1)</span></code> or <code class="docutils literal notranslate"><span class="pre">Infinity</span> <span class="pre">-</span> <span class="pre">Infinity</span></code>, is
 <code class="docutils literal notranslate"><span class="pre">0xfff8000000000000</span></code> in both Rust and the JVM on x86-64, while aarch64 produces
-<code class="docutils literal notranslate"><span class="pre">0x7ff8000000000000</span></code>. Spark hides the difference through <code class="docutils literal notranslate"><span class="pre">doubleToLongBits</span></code>. A native path that
-compares raw values puts those NaNs below every other value, so a query that passes on an Apple
-Silicon laptop can fail on a Linux x86 cluster.</p>
+<code class="docutils literal notranslate"><span class="pre">0x7ff8000000000000</span></code>. Spark hides the difference through <code class="docutils literal notranslate"><span class="pre">doubleToLongBits</span></code>. A native
+implementation that compares raw values puts those NaNs below every other value, so a query that
+passes on an Apple Silicon laptop can fail on a Linux x86 cluster.</p>
 </section>
 <section id="where-comet-applies-the-rules">
 <h2>Where Comet applies the rules<a class="headerlink" href="#where-comet-applies-the-rules" title="Link to this heading">#</a></h2>
@@ -762,10 +762,11 @@ through <code class="docutils literal notranslate"><span class="pre">hash_input<
 </section>
 <section id="spark-version-differences">
 <h3>Spark version differences<a class="headerlink" href="#spark-version-differences" title="Link to this heading">#</a></h3>
-<p>Rules that depend on the Spark version are decided in Scala. The serde either chooses the native
-path or passes a flag to native code, as <code class="docutils literal notranslate"><span class="pre">Mode</span></code>’s <code class="docutils literal notranslate"><span class="pre">normalize_neg_zero</span></code> does. Where a patch release
-changed the rule, add a predicate to <code class="docutils literal notranslate"><span class="pre">SparkFixes</span></code> that checks the version down to the patch with
-<code class="docutils literal notranslate"><span class="pre">Utils.majorMinorPatchVersion</span></code>, as <code class="docutils literal notranslate"><span class="pre">SparkFixes.arraySetFunctionsNormalizeFloats</span></code> does.</p>
+<p>Rules that depend on the Spark version are decided in Scala. The serde either decides whether to use
+the native implementation or passes a flag to native code, as <code class="docutils literal notranslate"><span class="pre">Mode</span></code>’s <code class="docutils literal notranslate"><span class="pre">normalize_neg_zero</span></code> does.
+Where a patch release changed the rule, add a predicate to <code class="docutils literal notranslate"><span class="pre">SparkFixes</span></code> that checks the version down
+to the patch with <code class="docutils literal notranslate"><span class="pre">Utils.majorMinorPatchVersion</span></code>, as <code class="docutils literal notranslate"><span class="pre">SparkFixes.arraySetFunctionsNormalizeFloats</span></code>
+does.</p>
 <p>Until an expression has a native implementation that follows its rule, report it <code class="docutils literal notranslate"><span class="pre">Incompatible</span></code>
 for floating-point input so that Spark evaluates it.</p>
 <p><code class="docutils literal notranslate"><span class="pre">spark.comet.exec.strictFloatingPoint=true</span></code> makes Comet fall back for floating-point operations
@@ -826,7 +827,7 @@ arguments, <code class="docutils literal notranslate"><span class="pre">FILTER</
 <li><p>Nest the values in arrays and structs, two levels deep, and make the nested NaN a sign-bit one.</p></li>
 <li><p>When arithmetic produces the NaN, run with ANSI mode both on and off
 (<code class="docutils literal notranslate"><span class="pre">--</span> <span class="pre">ConfigMatrix:</span> <span class="pre">spark.sql.ansi.enabled=false,true</span></code>), because division and remainder take
-different native paths.</p></li>
+different code paths in Rust.</p></li>
 <li><p>Where the rule changed in a Spark release, gate the fixtures with <code class="docutils literal notranslate"><span class="pre">MinSparkVersion</span></code> or
 <code class="docutils literal notranslate"><span class="pre">MaxSparkVersion</span></code>, and add the <code class="docutils literal notranslate"><span class="pre">run-all-spark-profiles</span></code> label to the pull request. CI pins one
 patch release per Spark line, so when a patch release changed the rule, also test the routing in
@@ -837,8 +838,8 @@ A new expression goes in <code class="docutils literal notranslate"><span class=
 query for <code class="docutils literal notranslate"><span class="pre">DOUBLE</span></code> and one for <code class="docutils literal notranslate"><span class="pre">FLOAT</span></code>. An expression that falls back in the default config,
 such as <code class="docutils literal notranslate"><span class="pre">mode</span></code> or the array set operations, goes in a file that turns on its
 <code class="docutils literal notranslate"><span class="pre">allowIncompatible</span></code> config and sets <code class="docutils literal notranslate"><span class="pre">MinSparkVersion</span></code> to the first release where it runs
-natively (<code class="docutils literal notranslate"><span class="pre">aggregates_mode.sql</span></code>, <code class="docutils literal notranslate"><span class="pre">array_set_operations_4_2.sql</span></code>), so that a plain <code class="docutils literal notranslate"><span class="pre">query</span></code> pins
-native execution. If one does not match Spark yet, add a strict test in
+in Rust (<code class="docutils literal notranslate"><span class="pre">aggregates_mode.sql</span></code>, <code class="docutils literal notranslate"><span class="pre">array_set_operations_4_2.sql</span></code>), so that a plain <code class="docutils literal notranslate"><span class="pre">query</span></code> checks
+that it stays in the Comet pipeline. If one does not match Spark yet, add a strict test in
 <code class="docutils literal notranslate"><span class="pre">CometFloatSemanticsSuite</span></code> that links the issue and fails once the answers match, like its
 <code class="docutils literal notranslate"><span class="pre">collect_set</span></code> test before Spark 4.2. A SQL file test cannot expect a difference.</p></li>
 </ul>

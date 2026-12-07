@@ -908,7 +908,7 @@ under the License.
 <section id="custom-rust-udfs">
 <h1>Custom Rust UDFs<a class="headerlink" href="#custom-rust-udfs" title="Link to this heading">#</a></h1>
 <p>Comet can load scalar user-defined functions written in Rust from a shared library and run them
-natively, inside the Comet pipeline, with no JVM round trip per row.</p>
+inside the Comet pipeline, with no JVM round trip per row.</p>
 <p>This is different from <a class="reference internal" href="scala_java_udfs.html"><span class="std std-doc">Scala UDF and Java UDF Support</span></a>, where the user
 function stays on the JVM and Comet dispatches into it. Here the function is compiled Rust that
 operates directly on Arrow arrays.</p>
@@ -1028,7 +1028,7 @@ Rust SDK as the way to write a UDF for now.</p>
 </div>
 <p>Registration loads the library on the driver and verifies that a function with that name exists, so
 a bad path or a missing function fails immediately with a clear error rather than at execution time.
-It also checks that Comet can carry the argument and return types natively.</p>
+It also checks that Comet can pass the argument and return types to Rust.</p>
 <p>The function is then callable from SQL or the DataFrame API like any other:</p>
 <div class="highlight-scala notranslate"><div class="highlight"><pre><span></span><span class="n">spark</span><span class="p">.</span><span class="n">range</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="mi">5</span><span class="p">).</span><span class="n">selectExpr</span><span class="p">(</span><span class="s">"add_one(id) AS y"</span><span class="p">).</span><span class="n">show</span><span class="p">()</span>
 </pre></div>
@@ -1060,7 +1060,7 @@ decision described under <a class="reference internal" href="#limitations">Limit
 <tbody>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">spark.comet.nativeUdf.enabled</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
-<td><p>When <code class="docutils literal notranslate"><span class="pre">false</span></code>, no native UDF library is loaded.</p></td>
+<td><p>When <code class="docutils literal notranslate"><span class="pre">false</span></code>, no Rust UDF library is loaded.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">spark.comet.nativeUdf.allowedPaths</span></code></p></td>
 <td><p>empty</p></td>
@@ -1081,7 +1081,7 @@ between the check and the load is not detected. List only directories that are w
 you trust.</p>
 <section id="when-spark-evaluates-the-call">
 <h3>When Spark evaluates the call<a class="headerlink" href="#when-spark-evaluates-the-call" title="Link to this heading">#</a></h3>
-<p>A call runs only inside Comet’s native execution. Spark cannot run the function, so wherever Spark
+<p>A call runs only in Comet’s Rust code. Spark cannot run the function, so wherever Spark
 has to evaluate the call itself, the query fails with <code class="docutils literal notranslate"><span class="pre">CometUdfNotEvaluatedException</span></code>. That happens:</p>
 <ul class="simple">
 <li><p>when Comet does not take the operator holding the call, for example because another expression
@@ -1241,7 +1241,7 @@ passes, say, an <code class="docutils literal notranslate"><span class="pre">int
 an explicit <code class="docutils literal notranslate"><span class="pre">cast</span></code> in the query. <code class="docutils literal notranslate"><span class="pre">return_field</span></code> should still reject anything it does not handle.
 Downcast defensively in <code class="docutils literal notranslate"><span class="pre">invoke</span></code> and return a clear <code class="docutils literal notranslate"><span class="pre">Err</span></code> rather than assuming a particular array
 layout.</p></li>
-<li><p><strong>Loading a library is loading native code.</strong> It runs with the full privileges of the executor
+<li><p><strong>Loading a library is loading machine code.</strong> It runs with the full privileges of the executor
 process and Comet cannot sandbox it: a bug in a UDF can corrupt memory or crash the executor.
 Only register libraries you trust and control. See
 <a class="reference internal" href="#restricting-which-libraries-can-be-loaded">Restricting which libraries can be loaded</a> for the

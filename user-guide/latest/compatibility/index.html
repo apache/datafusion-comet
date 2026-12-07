@@ -917,27 +917,27 @@ writing Parquet files and Iceberg tables. These live with the data source, on th
 <li><p><strong>Regular expressions</strong>: differences between the Rust regexp crate and Java’s regex engine.</p></li>
 <li><p><strong>Operators</strong>: operator-level compatibility notes, including window functions and round-robin partitioning.</p></li>
 <li><p><strong>Expressions</strong>: per-expression compatibility notes, including cast.</p></li>
-<li><p><strong>JSON</strong>: choosing between the native and Spark-compatible engines for JSON expressions.</p></li>
+<li><p><strong>JSON</strong>: choosing between the Rust and Spark-compatible engines for JSON expressions.</p></li>
 <li><p><strong>Spark versions</strong>: version-specific known issues and limitations.</p></li>
 </ul>
-<section id="compatible-by-default-opt-in-to-native">
-<h2>Compatible by default, opt in to native<a class="headerlink" href="#compatible-by-default-opt-in-to-native" title="Link to this heading">#</a></h2>
+<section id="compatible-by-default-opt-in-to-native-implementations">
+<h2>Compatible by default, opt in to native implementations<a class="headerlink" href="#compatible-by-default-opt-in-to-native-implementations" title="Link to this heading">#</a></h2>
 <p>Comet runs a Spark-compatible implementation of every supported expression by default. Some
 expressions also have a native implementation that can differ from Spark for certain
 inputs. These are not used unless you opt in by setting the relevant
 <code class="docutils literal notranslate"><span class="pre">spark.comet.expression.&lt;Name&gt;.allowIncompatible=true</span></code> config (a few use a dedicated config, noted
 per expression below), after which you accept the documented differences.</p>
-<p>You can discover where a native opt-in is available for a specific query in the verbose extended
-explain output. A <code class="docutils literal notranslate"><span class="pre">[COMET-INFO:</span> <span class="pre">...]</span></code> segment points at an available native path and does not mean
-the operator falls back to Spark. This is distinct from <code class="docutils literal notranslate"><span class="pre">[COMET:</span> <span class="pre">...]</span></code>, which records a reason an
-operator did fall back.</p>
+<p>You can discover where an opt-in native implementation is available for a specific query in the
+verbose extended explain output. A <code class="docutils literal notranslate"><span class="pre">[COMET-INFO:</span> <span class="pre">...]</span></code> segment points at an available native
+implementation and does not mean the operator falls back to Spark. This is distinct from
+<code class="docutils literal notranslate"><span class="pre">[COMET:</span> <span class="pre">...]</span></code>, which records a reason an operator did fall back.</p>
 </section>
 <section id="native-and-codegen-dispatch-implementations">
 <h2>Native and codegen-dispatch implementations<a class="headerlink" href="#native-and-codegen-dispatch-implementations" title="Link to this heading">#</a></h2>
 <p>Some Spark expressions have two implementations in Comet:</p>
 <ul class="simple">
 <li><p>A <strong>codegen-dispatch</strong> implementation that runs Spark’s own generated code for the
-expression inside Comet’s native pipeline (via the Arrow-direct codegen dispatcher). This
+expression inside the Comet pipeline (via the Arrow-direct codegen dispatcher). This
 produces byte-exact Spark results at the cost of one JNI round-trip per batch. It is gated
 globally by <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.scalaUDF.codegen.enabled</span></code> (enabled by default); when the
 dispatcher is disabled, these expressions fall back to Spark.</p></li>
@@ -945,24 +945,24 @@ dispatcher is disabled, these expressions fall back to Spark.</p></li>
 known semantic differences from Spark for some inputs or patterns.</p></li>
 </ul>
 <p>Because the codegen-dispatch path matches Spark exactly, Comet uses it by <strong>default</strong>. The
-native path is <strong>opt-in per expression</strong> via that expression’s
+native implementation is <strong>opt-in per expression</strong> via that expression’s
 <code class="docutils literal notranslate"><span class="pre">spark.comet.expression.&lt;ExprClassName&gt;.allowIncompatible=true</span></code> flag, which declares that you
-accept its differences from Spark. There is no global opt-in. When the native path is enabled
-but a specific input or pattern has no native implementation, Comet routes that case back
+accept its differences from Spark. There is no global opt-in. When the native implementation is
+enabled but a specific input or pattern has no native implementation, Comet routes that case back
 through the codegen dispatcher rather than running something incompatible.</p>
 <p>This is the model behind the <a class="reference internal" href="regex.html"><span class="std std-doc">regular expression</span></a> and <a class="reference internal" href="json.html"><span class="std std-doc">JSON</span></a> families,
 which document their per-expression configs and the specific differences to expect.</p>
 <p>This is distinct from expressions that have <strong>no</strong> codegen-dispatch path: there, the
 incompatible cases fall back to Spark by default, and <code class="docutils literal notranslate"><span class="pre">allowIncompatible=true</span></code> runs the native
-(incompatible) path instead. Aggregate functions such as <code class="docutils literal notranslate"><span class="pre">mode</span></code> are the main example, because the
-codegen dispatcher covers only scalar expressions; see the
+(incompatible) implementation instead. Aggregate functions such as <code class="docutils literal notranslate"><span class="pre">mode</span></code> are the main example,
+because the codegen dispatcher covers only scalar expressions; see the
 <a class="reference internal" href="../expressions.html"><span class="std std-doc">expression reference</span></a> for which expressions have incompatible cases.</p>
 </section>
 <section id="strings-with-non-utf-8-bytes">
 <h2>Strings with non-UTF-8 bytes<a class="headerlink" href="#strings-with-non-utf-8-bytes" title="Link to this heading">#</a></h2>
 <p>Spark’s <code class="docutils literal notranslate"><span class="pre">StringType</span></code> can hold arbitrary bytes, including sequences that are not valid UTF-8 (for
 example <code class="docutils literal notranslate"><span class="pre">CAST(X'FF'</span> <span class="pre">AS</span> <span class="pre">STRING)</span></code>). Arrow’s string type requires valid UTF-8, so Comet cannot store
-the raw bytes natively. When Comet produces a string from arbitrary bytes (such as
+the raw bytes in an Arrow string. When Comet produces a string from arbitrary bytes (such as
 <code class="docutils literal notranslate"><span class="pre">CAST(binary</span> <span class="pre">AS</span> <span class="pre">string)</span></code>, a columnar shuffle, or a nested Parquet BINARY value read as a string),
 it decodes them the same way the JVM does
 (<code class="docutils literal notranslate"><span class="pre">new</span> <span class="pre">String(bytes,</span> <span class="pre">UTF_8)</span></code>), replacing each ill-formed sequence with the Unicode replacement
@@ -1010,7 +1010,7 @@ same way. It does this with the default <code class="docutils literal notranslat
 repartitioning a Latin-1 Text table can return <code class="docutils literal notranslate"><span class="pre">U+FFFD</span></code> where Spark keeps the original bytes.
 Setting <code class="docutils literal notranslate"><span class="pre">spark.comet.shuffle.mode=native</span></code> keeps such shuffles on Spark.</p></li>
 <li><p><strong><code class="docutils literal notranslate"><span class="pre">CAST(binary</span> <span class="pre">AS</span> <span class="pre">STRING)</span></code>.</strong> Comet decodes the bytes where Spark keeps them. Because <code class="docutils literal notranslate"><span class="pre">min</span></code> and <code class="docutils literal notranslate"><span class="pre">max</span></code>
-over strings run natively, a cast below them is decoded before the comparison, and the two can swap.
+over strings run in Comet, a cast below them is decoded before the comparison, and the two can swap.
 With <code class="docutils literal notranslate"><span class="pre">b</span></code> holding <code class="docutils literal notranslate"><span class="pre">X'80'</span></code> and <code class="docutils literal notranslate"><span class="pre">X'C3A9'</span></code>, Spark returns <code class="docutils literal notranslate"><span class="pre">min(CAST(b</span> <span class="pre">AS</span> <span class="pre">STRING))</span></code> = the <code class="docutils literal notranslate"><span class="pre">0x80</span></code> string
 and <code class="docutils literal notranslate"><span class="pre">max</span></code> = <code class="docutils literal notranslate"><span class="pre">é</span></code>, whereas Comet returns <code class="docutils literal notranslate"><span class="pre">min</span></code> = <code class="docutils literal notranslate"><span class="pre">é</span></code> and <code class="docutils literal notranslate"><span class="pre">max</span></code> = <code class="docutils literal notranslate"><span class="pre">U+FFFD</span></code>. This is the ordering
 difference above. If the cast input can hold bytes that are not valid UTF-8, disable Comet for the
@@ -1019,10 +1019,10 @@ query. When the cast is the direct argument of <code class="docutils literal not
 <code class="docutils literal notranslate"><span class="pre">spark.comet.shuffle.mode=native</span></code>. All three are needed: with only the first two, the aggregate
 runs in Spark, but Comet’s columnar shuffle still decodes its partial results. These settings are
 not enough when the cast is in a projection below the aggregate, for example
-<code class="docutils literal notranslate"><span class="pre">SELECT</span> <span class="pre">min(s)</span> <span class="pre">FROM</span> <span class="pre">(SELECT</span> <span class="pre">CAST(b</span> <span class="pre">AS</span> <span class="pre">STRING)</span> <span class="pre">AS</span> <span class="pre">s</span> <span class="pre">FROM</span> <span class="pre">t)</span></code>, because Comet runs that projection
-natively and decodes the bytes before the aggregate sees them.</p></li>
+<code class="docutils literal notranslate"><span class="pre">SELECT</span> <span class="pre">min(s)</span> <span class="pre">FROM</span> <span class="pre">(SELECT</span> <span class="pre">CAST(b</span> <span class="pre">AS</span> <span class="pre">STRING)</span> <span class="pre">AS</span> <span class="pre">s</span> <span class="pre">FROM</span> <span class="pre">t)</span></code>, because that projection runs in
+Comet and decodes the bytes before the aggregate sees them.</p></li>
 </ul>
-<p>Consistent handling of invalid UTF-8 across all native string paths is tracked by
+<p>Consistent handling of invalid UTF-8 across all of Comet’s string paths is tracked by
 <a class="reference external" href="https://github.com/apache/datafusion-comet/issues/4764">#4764</a>.</p>
 <p>Separately, Comet’s native Parquet scan currently rejects string columns whose stored bytes are not
 valid UTF-8 rather than reading them like Spark
@@ -1030,7 +1030,7 @@ valid UTF-8 rather than reading them like Spark
 </section>
 <section id="ansi-errors-from-rows-skipped-by-limit">
 <h2>ANSI errors from rows skipped by LIMIT<a class="headerlink" href="#ansi-errors-from-rows-skipped-by-limit" title="Link to this heading">#</a></h2>
-<p>Native operators evaluate batches of rows. With <code class="docutils literal notranslate"><span class="pre">spark.sql.ansi.enabled=true</span></code>, some <code class="docutils literal notranslate"><span class="pre">LIMIT</span></code>
+<p>Comet operators evaluate batches of rows. With <code class="docutils literal notranslate"><span class="pre">spark.sql.ansi.enabled=true</span></code>, some <code class="docutils literal notranslate"><span class="pre">LIMIT</span></code>
 plan shapes can therefore raise an expression error from a row that Spark stops before evaluating.
 For example, with a Parquet batch read in the order <code class="docutils literal notranslate"><span class="pre">(id,</span> <span class="pre">value)</span> <span class="pre">=</span> <span class="pre">(0,</span> <span class="pre">'0'),</span> <span class="pre">(1,</span> <span class="pre">'1')</span></code>:</p>
 <div class="highlight-sql notranslate"><div class="highlight"><pre><span></span><span class="k">SELECT</span><span class="w"> </span><span class="n">value</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">t</span>
@@ -1117,7 +1117,7 @@ scan does not evaluate the predicates first. To run projections in Spark, set
 </section>
 <section id="ansi-mode-error-classes-and-messages">
 <h2>ANSI-mode error classes and messages<a class="headerlink" href="#ansi-mode-error-classes-and-messages" title="Link to this heading">#</a></h2>
-<p>Under <code class="docutils literal notranslate"><span class="pre">spark.sql.ansi.enabled=true</span></code>, several native error paths raise the error at the correct
+<p>Under <code class="docutils literal notranslate"><span class="pre">spark.sql.ansi.enabled=true</span></code>, several Rust error paths raise the error at the correct
 input but with a different exception type, error class, SQLSTATE, or message text than Spark.
 Code that catches <code class="docutils literal notranslate"><span class="pre">SparkException</span></code> and only asserts on message substrings is unaffected; code that
 inspects the exception class, <code class="docutils literal notranslate"><span class="pre">getCondition()</span></code>, or the parameterised error class will observe
@@ -1129,18 +1129,18 @@ not yet track (<a class="reference external" href="https://github.com/apache/dat
 </section>
 <section id="known-result-value-divergences">
 <h2>Known result-value divergences<a class="headerlink" href="#known-result-value-divergences" title="Link to this heading">#</a></h2>
-<p>The following native paths can return different values or raise errors that Spark does not raise
-for edge-case inputs.
+<p>The following Rust-implemented paths can return different values or raise errors that Spark does
+not raise for edge-case inputs.
 Most also have entries in the per-category expression pages linked above; they are collected here
 so users hunting an unexpected value have a single place to check. Parquet and Iceberg reads and
 writes have their own lists, under Known Issues on the
 <a class="reference internal" href="../parquet.html#known-issues"><span class="std std-ref">Parquet</span></a> and <a class="reference internal" href="../iceberg.html#known-issues"><span class="std std-ref">Iceberg</span></a> pages:</p>
 <ul class="simple">
-<li><p>Native <code class="docutils literal notranslate"><span class="pre">RANGE</span></code> window frames with an explicit <code class="docutils literal notranslate"><span class="pre">PRECEDING</span></code> / <code class="docutils literal notranslate"><span class="pre">FOLLOWING</span></code> offset diverge from
-Spark when the boundary arithmetic overflows for <code class="docutils literal notranslate"><span class="pre">DATE</span></code> or <code class="docutils literal notranslate"><span class="pre">DECIMAL</span></code> <code class="docutils literal notranslate"><span class="pre">ORDER</span> <span class="pre">BY</span></code> columns
+<li><p>Comet’s <code class="docutils literal notranslate"><span class="pre">RANGE</span></code> window frames with an explicit <code class="docutils literal notranslate"><span class="pre">PRECEDING</span></code> / <code class="docutils literal notranslate"><span class="pre">FOLLOWING</span></code> offset diverge from
+Spark when the boundary arithmetic overflows for a <code class="docutils literal notranslate"><span class="pre">DATE</span></code> <code class="docutils literal notranslate"><span class="pre">ORDER</span> <span class="pre">BY</span></code> column
 (<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/5022">#5022</a>).</p></li>
 <li><p>Grouped ANSI decimal <code class="docutils literal notranslate"><span class="pre">AVG</span></code> can evaluate an overflowing group in a batch even when Spark would
-stop before that group at <code class="docutils literal notranslate"><span class="pre">LIMIT</span></code>. It remains natively enabled with this error-timing difference;
+stop before that group at <code class="docutils literal notranslate"><span class="pre">LIMIT</span></code>. It still runs in Comet with this error-timing difference;
 disabling <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.aggregate.enabled</span></code> restores Spark’s aggregate evaluation.
 On final result overflow, Comet’s error message prints the average rounded to the result scale;
 Spark 4.0 prints the quotient truncated to 39 fractional digits.</p></li>
@@ -1206,7 +1206,7 @@ returns <code class="docutils literal notranslate"><span class="pre">NULL</span>
   </div>
   <nav class="bd-toc-nav page-toc" aria-labelledby="pst-page-navigation-heading-2">
     <ul class="visible nav section-nav flex-column">
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#compatible-by-default-opt-in-to-native">Compatible by default, opt in to native</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#compatible-by-default-opt-in-to-native-implementations">Compatible by default, opt in to native implementations</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#native-and-codegen-dispatch-implementations">Native and codegen-dispatch implementations</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#strings-with-non-utf-8-bytes">Strings with non-UTF-8 bytes</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#ansi-errors-from-rows-skipped-by-limit">ANSI errors from rows skipped by LIMIT</a></li>

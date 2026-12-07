@@ -587,8 +587,8 @@ under the License.
 </section>
 <section id="threading-architecture">
 <h2>Threading Architecture<a class="headerlink" href="#threading-architecture" title="Link to this heading">#</a></h2>
-<p>Comet’s native execution runs on a shared tokio multi-threaded runtime. Understanding this
-architecture is important because it affects how you write native operators and JVM callbacks.</p>
+<p>Comet’s native plans run on a shared tokio multi-threaded runtime. Understanding this
+architecture is important because it affects how you write Rust operators and JVM callbacks.</p>
 <section id="how-execution-works">
 <h3>How execution works<a class="headerlink" href="#how-execution-works" title="Link to this heading">#</a></h3>
 <p>Spark calls into native code via JNI from an <strong>executor task thread</strong>. There are two execution
@@ -605,7 +605,7 @@ the Spark task instead of ending its output early.</p>
 <code class="docutils literal notranslate"><span class="pre">pull_input_batches()</span></code> to feed data from the JVM into the ScanExec and ShuffleScanExec operators,
 whose streams register the poll’s waker and are woken by the refill. The stream is polled with a
 waker that also sets a flag. If the flag is still clear when the pull returns, the stream is
-waiting on native I/O, and the thread parks until a waker fires instead of busy-polling. If it is
+waiting on I/O in Rust, and the thread parks until a waker fires instead of busy-polling. If it is
 set, the loop polls again. It checks the flag rather than trusting the thread’s parker because the
 pull can run another Comet plan on the same thread, and that plan’s <code class="docutils literal notranslate"><span class="pre">block_on()</span></code> shares the parker
 and can consume the wake-up meant for the outer loop.</p>
@@ -993,14 +993,14 @@ install <code class="docutils literal notranslate"><span class="pre">protobuf-co
 <p>On Apple Silicon, the selected JDK architecture must match the native Rust target. Verify that
 <code class="docutils literal notranslate"><span class="pre">file</span> <span class="pre">&quot;$JAVA_HOME/lib/server/libjvm.dylib&quot;</span></code> reports <code class="docutils literal notranslate"><span class="pre">arm64</span></code>.</p>
 </li>
-<li><p>Build the profile once from the command line so generated sources and native artifacts are in
-place:</p>
+<li><p>Build the profile once from the command line so generated sources and the native library are
+in place:</p>
 <div class="highlight-sh notranslate"><div class="highlight"><pre><span></span><span class="nv">PROFILES</span><span class="o">=</span><span class="s2">"-Pspark-4.0"</span><span class="w"> </span>make<span class="w"> </span>release
 </pre></div>
 </div>
 <p>The <code class="docutils literal notranslate"><span class="pre">spark-4.0</span></code> profile sets the Scala 2.13 properties, and every profile targets Java 17. If you
 need to be explicit, use <code class="docutils literal notranslate"><span class="pre">PROFILES=&quot;-Pspark-4.0</span> <span class="pre">-Pscala-2.13&quot;</span> <span class="pre">make</span> <span class="pre">release</span></code>.</p>
-<p>If the native build previously used a different JDK, clear Cargo’s cached JNI link path before
+<p>If the Rust build previously used a different JDK, clear Cargo’s cached JNI link path before
 rebuilding:</p>
 <div class="highlight-sh notranslate"><div class="highlight"><pre><span></span><span class="nb">cd</span><span class="w"> </span>native<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span>cargo<span class="w"> </span>clean
 </pre></div>
@@ -1262,8 +1262,8 @@ jobs. This reduces overall CI time.</p>
 <li><p><code class="docutils literal notranslate"><span class="pre">.github/workflows/pr_build_linux.yml</span></code></p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">.github/workflows/pr_build_macos.yml</span></code></p></li>
 </ul>
-<p>Each file contains a <code class="docutils literal notranslate"><span class="pre">suite</span></code> matrix with named groups such as <code class="docutils literal notranslate"><span class="pre">fuzz</span></code>, <code class="docutils literal notranslate"><span class="pre">shuffle</span></code>, <code class="docutils literal notranslate"><span class="pre">parquet</span></code>, <code class="docutils literal notranslate"><span class="pre">csv</span></code>,
-<code class="docutils literal notranslate"><span class="pre">exec</span></code>, <code class="docutils literal notranslate"><span class="pre">expressions</span></code>, and <code class="docutils literal notranslate"><span class="pre">sql</span></code>. Add your new suite’s fully qualified class name to the
+<p>Each file contains a <code class="docutils literal notranslate"><span class="pre">suite</span></code> matrix with four named groups: <code class="docutils literal notranslate"><span class="pre">scans</span></code>, <code class="docutils literal notranslate"><span class="pre">shuffle</span></code>, <code class="docutils literal notranslate"><span class="pre">exec</span></code>, and
+<code class="docutils literal notranslate"><span class="pre">expressions</span></code>. Add your new suite’s fully qualified class name to the
 appropriate group. For example, if you add a new expression test suite, add it to the
 <code class="docutils literal notranslate"><span class="pre">expressions</span></code> group:</p>
 <div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="s">"expressions"</span>
@@ -1281,26 +1281,17 @@ appropriate group. For example, if you add a new expression test suite, add it t
 </tr>
 </thead>
 <tbody>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">fuzz</span></code></p></td>
-<td><p>Fuzz testing and data generation</p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">scans</span></code></p></td>
+<td><p>Parquet, CSV and Iceberg reads and writes, and fuzz testing</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">shuffle</span></code></p></td>
 <td><p>Shuffle operators and related exchange behavior</p></td>
-</tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">parquet</span></code></p></td>
-<td><p>Parquet read/write and native reader tests</p></td>
-</tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">csv</span></code></p></td>
-<td><p>CSV native read tests</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">exec</span></code></p></td>
 <td><p>Execution operators, joins, aggregates, plan rules, TPC-*</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">expressions</span></code></p></td>
 <td><p>Expression evaluation, casts, and Comet SQL Tests</p></td>
-</tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">sql</span></code></p></td>
-<td><p>SQL-level behavior tests</p></td>
 </tr>
 </tbody>
 </table>

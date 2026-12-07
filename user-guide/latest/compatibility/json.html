@@ -916,17 +916,17 @@ giving byte-exact compatibility with Spark at the cost of a JNI roundtrip per
 batch. This rides the codegen dispatcher
 (<code class="docutils literal notranslate"><span class="pre">spark.comet.exec.scalaUDF.codegen.enabled</span></code>, enabled by default); if the
 dispatcher is disabled, the operator falls back to Spark.</p></li>
-<li><p><strong>Native (rust) path:</strong> the native DataFusion implementation. Faster, but has
+<li><p><strong>Rust path:</strong> Comet’s Rust implementation. Faster, but has
 known compatibility gaps with Spark on certain inputs, so it is <strong>opt-in per
 expression</strong> via the expression’s <code class="docutils literal notranslate"><span class="pre">allowIncompatible</span></code> config. Any expression or
-input case with no native implementation falls back to the codegen dispatcher.</p></li>
+input case with no native implementation routes through the codegen dispatcher.</p></li>
 </ul>
 <section id="expression-coverage">
 <h2>Expression coverage<a class="headerlink" href="#expression-coverage" title="Link to this heading">#</a></h2>
 <div class="pst-scrollable-table-container"><table class="table">
 <thead>
 <tr class="row-odd"><th class="head"><p>SQL</p></th>
-<th class="head"><p>Native (rust) path</p></th>
+<th class="head"><p>Rust path</p></th>
 <th class="head"><p>Opt-in config</p></th>
 </tr>
 </thead>
@@ -950,19 +950,19 @@ input case with no native implementation falls back to the codegen dispatcher.</
 </tbody>
 </table>
 </div>
-<p>When the native path is enabled but an expression or input case has no native
+<p>When the Rust path is enabled but an expression or input case has no native
 implementation (for example <code class="docutils literal notranslate"><span class="pre">to_json</span></code> with map or array inputs, or <code class="docutils literal notranslate"><span class="pre">from_json</span></code>
-with an unsupported schema), Comet falls back to the codegen dispatcher for that
-case.</p>
+with an unsupported schema), Comet routes that case through the codegen
+dispatcher.</p>
 </section>
-<section id="when-to-use-the-native-path">
-<h2>When to use the native path<a class="headerlink" href="#when-to-use-the-native-path" title="Link to this heading">#</a></h2>
+<section id="when-to-use-the-rust-path">
+<h2>When to use the Rust path<a class="headerlink" href="#when-to-use-the-rust-path" title="Link to this heading">#</a></h2>
 <ul class="simple">
-<li><p>You want the faster native path and your inputs avoid the known compatibility
+<li><p>You want the faster Rust path and your inputs avoid the known compatibility
 gaps above.</p></li>
 <li><p>Enable it per expression, for example
-<code class="docutils literal notranslate"><span class="pre">spark.comet.expression.GetJsonObject.allowIncompatible=true</span></code>. Cases the native path
-does not cover still fall back to the codegen dispatcher.</p></li>
+<code class="docutils literal notranslate"><span class="pre">spark.comet.expression.GetJsonObject.allowIncompatible=true</span></code>. Cases the Rust path
+does not cover still run through the codegen dispatcher.</p></li>
 </ul>
 </section>
 </section>
@@ -1015,7 +1015,7 @@ does not cover still fall back to the codegen dispatcher.</p></li>
   <nav class="bd-toc-nav page-toc" aria-labelledby="pst-page-navigation-heading-2">
     <ul class="visible nav section-nav flex-column">
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#expression-coverage">Expression coverage</a></li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#when-to-use-the-native-path">When to use the native path</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#when-to-use-the-rust-path">When to use the Rust path</a></li>
 </ul>
   </nav></div>
 

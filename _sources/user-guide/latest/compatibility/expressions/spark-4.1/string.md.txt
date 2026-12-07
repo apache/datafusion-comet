@@ -102,7 +102,7 @@ The following cases use Comet's native implementation by default:
 
 - A `UTF8_BINARY` literal pattern admitted by the [plan-time compatibility analyzer](../../regex.md#when-the-rust-engine-is-safe) is evaluated natively by default.
 
-For applicable cases that are not selected for native execution automatically, `RLike` is evaluated in the JVM using Spark's own code-generated implementation (run inside the Comet pipeline) by default. Set `spark.comet.expression.RLike.allowIncompatible=true` to explicitly select Comet's native implementation, which has the following differences from Spark:
+For applicable cases where Comet does not select its native implementation automatically, `RLike` is evaluated in the JVM using Spark's own code-generated implementation (run inside the Comet pipeline) by default. Set `spark.comet.expression.RLike.allowIncompatible=true` to explicitly select Comet's native implementation, which has the following differences from Spark:
 
 - For applicable literal patterns outside the automatically admitted subset, the native Rust regex engine may behave differently from Java regex.
 
@@ -139,7 +139,7 @@ The following cases have no native implementation and always run in the JVM usin
 
 ## StringInstr
 
-For applicable cases that are not selected for native execution automatically, `StringInstr` is evaluated in the JVM using Spark's own code-generated implementation (run inside the Comet pipeline) by default. Set `spark.comet.expression.StringInstr.allowIncompatible=true` to explicitly select Comet's native implementation, which has the following differences from Spark:
+For applicable cases where Comet does not select its native implementation automatically, `StringInstr` is evaluated in the JVM using Spark's own code-generated implementation (run inside the Comet pipeline) by default. Set `spark.comet.expression.StringInstr.allowIncompatible=true` to explicitly select Comet's native implementation, which has the following differences from Spark:
 
 - Spark evaluates non-UTF8_BINARY collated string input under its collation, while Comet's native instr compares raw bytes
 
@@ -169,7 +169,7 @@ The following cases use Comet's native implementation by default:
 
 - Native by default for a direct string column with a non-empty, valid UTF-8 search literal and either a replacement literal (both at most 64 KiB) or a replacement column (search at most 256 bytes and at most 8 MiB when broadcast per batch), under UTF8_BINARY collation. Other cases use the JVM codegen dispatcher by default.
 
-For applicable cases that are not selected for native execution automatically, `StringReplace` is evaluated in the JVM using Spark's own code-generated implementation (run inside the Comet pipeline) by default. Set `spark.comet.expression.StringReplace.allowIncompatible=true` to explicitly select Comet's native implementation, which has the following differences from Spark:
+For applicable cases where Comet does not select its native implementation automatically, `StringReplace` is evaluated in the JVM using Spark's own code-generated implementation (run inside the Comet pipeline) by default. Set `spark.comet.expression.StringReplace.allowIncompatible=true` to explicitly select Comet's native implementation, which has the following differences from Spark:
 
 - Unrestricted native arguments can change malformed UTF-8 results or Spark's NULL short-circuit behavior, ignore non-default collations, or overflow Arrow offsets when scalars are broadcast
 
@@ -187,25 +187,25 @@ By default, `StringTranslate` is evaluated in the JVM using Spark's own code-gen
 
 ## StringTrim
 
-For applicable cases that are not selected for native execution automatically, `StringTrim` is evaluated in the JVM using Spark's own code-generated implementation (run inside the Comet pipeline) by default. Set `spark.comet.expression.StringTrim.allowIncompatible=true` to explicitly select Comet's native implementation, which has the following differences from Spark:
+For applicable cases where Comet does not select its native implementation automatically, `StringTrim` is evaluated in the JVM using Spark's own code-generated implementation (run inside the Comet pipeline) by default. Set `spark.comet.expression.StringTrim.allowIncompatible=true` to explicitly select Comet's native implementation, which has the following differences from Spark:
 
 - Spark evaluates non-UTF8_BINARY collated string input under its collation, while Comet's native trim with a trim string compares raw bytes
 
 ## StringTrimLeft
 
-For applicable cases that are not selected for native execution automatically, `StringTrimLeft` is evaluated in the JVM using Spark's own code-generated implementation (run inside the Comet pipeline) by default. Set `spark.comet.expression.StringTrimLeft.allowIncompatible=true` to explicitly select Comet's native implementation, which has the following differences from Spark:
+For applicable cases where Comet does not select its native implementation automatically, `StringTrimLeft` is evaluated in the JVM using Spark's own code-generated implementation (run inside the Comet pipeline) by default. Set `spark.comet.expression.StringTrimLeft.allowIncompatible=true` to explicitly select Comet's native implementation, which has the following differences from Spark:
 
 - Spark evaluates non-UTF8_BINARY collated string input under its collation, while Comet's native ltrim with a trim string compares raw bytes
 
 ## StringTrimRight
 
-For applicable cases that are not selected for native execution automatically, `StringTrimRight` is evaluated in the JVM using Spark's own code-generated implementation (run inside the Comet pipeline) by default. Set `spark.comet.expression.StringTrimRight.allowIncompatible=true` to explicitly select Comet's native implementation, which has the following differences from Spark:
+For applicable cases where Comet does not select its native implementation automatically, `StringTrimRight` is evaluated in the JVM using Spark's own code-generated implementation (run inside the Comet pipeline) by default. Set `spark.comet.expression.StringTrimRight.allowIncompatible=true` to explicitly select Comet's native implementation, which has the following differences from Spark:
 
 - Spark evaluates non-UTF8_BINARY collated string input under its collation, while Comet's native rtrim with a trim string compares raw bytes
 
 ## SubstringIndex
 
-For applicable cases that are not selected for native execution automatically, `SubstringIndex` is evaluated in the JVM using Spark's own code-generated implementation (run inside the Comet pipeline) by default. Set `spark.comet.expression.SubstringIndex.allowIncompatible=true` to explicitly select Comet's native implementation, which has the following differences from Spark:
+For applicable cases where Comet does not select its native implementation automatically, `SubstringIndex` is evaluated in the JVM using Spark's own code-generated implementation (run inside the Comet pipeline) by default. Set `spark.comet.expression.SubstringIndex.allowIncompatible=true` to explicitly select Comet's native implementation, which has the following differences from Spark:
 
 - Spark evaluates non-UTF8_BINARY collated string input under its collation, while Comet's native substring_index compares raw bytes
 

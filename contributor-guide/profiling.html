@@ -870,7 +870,7 @@ running flamegraph.</p>
 <section id="use-wall-clock-profiling-to-spot-jni-boundary-overhead">
 <h3>Use wall-clock profiling to spot JNI boundary overhead<a class="headerlink" href="#use-wall-clock-profiling-to-spot-jni-boundary-overhead" title="Link to this heading">#</a></h3>
 <p>When profiling Comet with async-profiler, <code class="docutils literal notranslate"><span class="pre">wall</span></code> mode is often more revealing than <code class="docutils literal notranslate"><span class="pre">cpu</span></code>
-because it captures time spent crossing the JNI boundary, waiting for native results,
+because it captures time spent crossing the JNI boundary, waiting for results from the Rust side,
 and blocked on I/O — none of which show up in CPU-only profiles.</p>
 <div class="highlight-shell notranslate"><div class="highlight"><pre><span></span><span class="nv">$ASYNC_PROFILER_HOME</span>/bin/asprof<span class="w"> </span>-e<span class="w"> </span>wall<span class="w"> </span>-d<span class="w"> </span><span class="m">60</span><span class="w"> </span>-f<span class="w"> </span>wall-profile.html<span class="w"> </span>&lt;pid&gt;
 </pre></div>
@@ -883,7 +883,7 @@ objects are created during data transfer between JVM and native code:</p>
 <div class="highlight-shell notranslate"><div class="highlight"><pre><span></span><span class="nv">$ASYNC_PROFILER_HOME</span>/bin/asprof<span class="w"> </span>-e<span class="w"> </span>alloc<span class="w"> </span>-d<span class="w"> </span><span class="m">60</span><span class="w"> </span>-f<span class="w"> </span>alloc-profile.html<span class="w"> </span>&lt;pid&gt;
 </pre></div>
 </div>
-<p>Look for allocations in <code class="docutils literal notranslate"><span class="pre">CometExecIterator</span></code> (native to JVM output), <code class="docutils literal notranslate"><span class="pre">CometArrowStream</span></code> (JVM to native
+<p>Look for allocations in <code class="docutils literal notranslate"><span class="pre">CometExecIterator</span></code> (Rust-to-JVM output), <code class="docutils literal notranslate"><span class="pre">CometArrowStream</span></code> (JVM-to-Rust
 input export), and Arrow vector classes.</p>
 </section>
 <section id="isolate-rust-only-performance-issues">
@@ -899,7 +899,7 @@ cargo<span class="w"> </span>flamegraph<span class="w"> </span>--root<span class
 <h3>Correlating JVM and native frames<a class="headerlink" href="#correlating-jvm-and-native-frames" title="Link to this heading">#</a></h3>
 <p>In async-profiler flame graphs, native Rust frames appear below JNI entry points like
 <code class="docutils literal notranslate"><span class="pre">Java_org_apache_comet_Native_*</span></code>. Look for these transition points to understand how
-time is split between Spark’s JVM code and Comet’s native execution.</p>
+time is split between Spark’s JVM code and Comet’s Rust code.</p>
 </section>
 </section>
 </section>

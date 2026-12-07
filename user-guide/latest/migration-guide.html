@@ -925,7 +925,7 @@ returns something different for an expression or operator marked <code class="do
 fixing it is a bug fix rather than a behavior change. These fixes appear in the release notes, not
 here. For a fix with an unusually wide blast radius the maintainers may still provide a
 <code class="docutils literal notranslate"><span class="pre">spark.comet.legacy.*</span></code> key, in which case it will be listed below.</p></li>
-<li><p><strong>Changes to which operators run natively.</strong> Whether a given expression runs in Comet or falls
+<li><p><strong>Changes to which operators run in Comet.</strong> Whether a given expression runs in Comet or falls
 back to Spark can change in any release. This affects performance, not results.</p></li>
 </ul>
 <p>Additions, new configuration keys, and Apache Spark version support changes are recorded in the
@@ -977,7 +977,7 @@ was the looser limit, so one operator could take all of its task’s memory, and
 that cannot spill, such as the final merge of a sort, then failed the task
 (<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/7088">#7088</a>). Spark retried such tasks, and the
 retries usually succeeded. Comet 1.3.0 divides <code class="docutils literal notranslate"><span class="pre">spark.memory.offHeap.size</span></code> among the tasks running
-native plans, as Spark does, and within a task limits only the operators that can spill, each to an
+Rust plans, as Spark does, and within a task limits only the operators that can spill, each to an
 even share of what the operators that cannot spill leave, among those that are doing work and the
 sorts that have not started. A sort fails rather than spills when it cannot reserve its first batch,
 so it keeps a share from the operators below it other than a sort, such as an aggregate. So sorts,
@@ -1049,10 +1049,10 @@ way, and logs the same warning. Use <code class="docutils literal notranslate"><
 which stays off by default. With it on, Comet plans an Iceberg <code class="docutils literal notranslate"><span class="pre">INSERT</span> <span class="pre">INTO</span></code>, <code class="docutils literal notranslate"><span class="pre">INSERT</span> <span class="pre">OVERWRITE</span></code>,
 and copy-on-write <code class="docutils literal notranslate"><span class="pre">DELETE</span></code>, <code class="docutils literal notranslate"><span class="pre">UPDATE</span></code> or <code class="docutils literal notranslate"><span class="pre">MERGE</span></code> as two operators, <code class="docutils literal notranslate"><span class="pre">IcebergWrite</span></code> under
 <code class="docutils literal notranslate"><span class="pre">IcebergCommit</span></code>, in place of Spark’s single V2 write operator, and writes the data files of each
-eligible write natively with iceberg-rust. A write that is not eligible uses iceberg-java’s writer,
+eligible write with iceberg-rust. A write that is not eligible uses iceberg-java’s writer,
 and iceberg-java commits every write. Before turning it on, see <a class="reference internal" href="iceberg.html#writes"><span class="std std-ref">Iceberg Writes</span></a>
-for how natively written files differ from iceberg-java’s, the footer reads the native path makes on
-S3 or GCS, and how the native writer draws on Comet’s off-heap memory pool.</p>
+for how files written with iceberg-rust differ from iceberg-java’s, the footer reads the native
+Iceberg write makes on S3 or GCS, and how the native writer draws on Comet’s off-heap memory pool.</p>
 <p>Comet 1.1.0 named this setting <code class="docutils literal notranslate"><span class="pre">spark.comet.iceberg.write.enabled</span></code>, in the testing category, and it
 took effect only together with <code class="docutils literal notranslate"><span class="pre">spark.comet.write.iceberg.splitOperator.enabled</span></code>. Comet now ignores
 the old name, so a deployment that turned native writes on that way must set
@@ -1076,30 +1076,30 @@ the order Spark assigned them, as before, set the setting to <code class="docuti
 <section id="known-differences-from-spark-that-are-new-in-1-2-0">
 <h3>Known Differences From Spark That Are New in 1.2.0<a class="headerlink" href="#known-differences-from-spark-that-are-new-in-1-2-0" title="Link to this heading">#</a></h3>
 <p>The three differences below were not in Comet <code class="docutils literal notranslate"><span class="pre">1.1.0</span></code>. They come from operators and expressions that
-now run natively where <code class="docutils literal notranslate"><span class="pre">1.1.0</span></code> fell back to Spark, so they are listed here although they are not
+now run in Comet where <code class="docutils literal notranslate"><span class="pre">1.1.0</span></code> fell back to Spark, so they are listed here although they are not
 behavior changes that a legacy key restores. Each one has an issue, and each has a setting that
 makes Comet use Spark’s implementation instead.</p>
 <ul class="simple">
 <li><p><strong><code class="docutils literal notranslate"><span class="pre">collect_set</span></code> over <code class="docutils literal notranslate"><span class="pre">FLOAT</span></code> or <code class="docutils literal notranslate"><span class="pre">DOUBLE</span></code> next to <code class="docutils literal notranslate"><span class="pre">count(DISTINCT</span> <span class="pre">...)</span></code>
 (<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/7203">#7203</a>).</strong> On Spark before 4.2, a query
 that mixes <code class="docutils literal notranslate"><span class="pre">count(DISTINCT</span> <span class="pre">...)</span></code> with other aggregates, such as
-<code class="docutils literal notranslate"><span class="pre">SELECT</span> <span class="pre">x,</span> <span class="pre">count(DISTINCT</span> <span class="pre">y),</span> <span class="pre">collect_set(z)</span> <span class="pre">FROM</span> <span class="pre">t</span> <span class="pre">GROUP</span> <span class="pre">BY</span> <span class="pre">x</span></code>, now runs <code class="docutils literal notranslate"><span class="pre">collect_set</span></code> natively.
-Comet <code class="docutils literal notranslate"><span class="pre">1.1.0</span></code> ran that query in Spark. Native <code class="docutils literal notranslate"><span class="pre">collect_set</span></code> keeps <code class="docutils literal notranslate"><span class="pre">-0.0</span></code> and <code class="docutils literal notranslate"><span class="pre">0.0</span></code> as two entries
+<code class="docutils literal notranslate"><span class="pre">SELECT</span> <span class="pre">x,</span> <span class="pre">count(DISTINCT</span> <span class="pre">y),</span> <span class="pre">collect_set(z)</span> <span class="pre">FROM</span> <span class="pre">t</span> <span class="pre">GROUP</span> <span class="pre">BY</span> <span class="pre">x</span></code>, now runs <code class="docutils literal notranslate"><span class="pre">collect_set</span></code> in Comet.
+Comet <code class="docutils literal notranslate"><span class="pre">1.1.0</span></code> ran that query in Spark. Comet’s <code class="docutils literal notranslate"><span class="pre">collect_set</span></code> keeps <code class="docutils literal notranslate"><span class="pre">-0.0</span></code> and <code class="docutils literal notranslate"><span class="pre">0.0</span></code> as two entries
 and merges every <code class="docutils literal notranslate"><span class="pre">NaN</span></code> into one, where Spark collapses the zeros and keeps each <code class="docutils literal notranslate"><span class="pre">NaN</span></code>. The
 <a class="reference internal" href="compatibility/floating-point.html"><span class="std std-doc">compatibility guide</span></a> already lists this difference for
 <code class="docutils literal notranslate"><span class="pre">collect_set</span></code> on its own. Spark 4.2 is not affected. Set <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.strictFloatingPoint=true</span></code>
 to make <code class="docutils literal notranslate"><span class="pre">collect_set</span></code> over floating-point values fall back to Spark.</p></li>
 <li><p><strong><code class="docutils literal notranslate"><span class="pre">RANGE</span></code> window frames over a <code class="docutils literal notranslate"><span class="pre">DATE</span></code> column with a very large offset
 (<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/5022">#5022</a>).</strong> A <code class="docutils literal notranslate"><span class="pre">RANGE</span></code> frame with an
-explicit <code class="docutils literal notranslate"><span class="pre">PRECEDING</span></code> or <code class="docutils literal notranslate"><span class="pre">FOLLOWING</span></code> offset over a <code class="docutils literal notranslate"><span class="pre">DATE</span></code> <code class="docutils literal notranslate"><span class="pre">ORDER</span> <span class="pre">BY</span></code> column now runs natively,
+explicit <code class="docutils literal notranslate"><span class="pre">PRECEDING</span></code> or <code class="docutils literal notranslate"><span class="pre">FOLLOWING</span></code> offset over a <code class="docutils literal notranslate"><span class="pre">DATE</span></code> <code class="docutils literal notranslate"><span class="pre">ORDER</span> <span class="pre">BY</span></code> column now runs in Comet,
 where <code class="docutils literal notranslate"><span class="pre">1.1.0</span></code> fell back for every such frame. When the offset is roughly 92 million days (about
 250,000 years) or more, the frame bound overflows the date range, and Comet can put rows with a
 <code class="docutils literal notranslate"><span class="pre">NULL</span></code> date in the frame where Spark does not. Comet falls back above 2,144,550,751 days. Offsets
 of a realistic size are not affected. To avoid it for larger offsets, set
 <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.window.enabled=false</span></code>, which runs every window operator in Spark.</p></li>
-<li><p><strong>Native <code class="docutils literal notranslate"><span class="pre">min</span></code> and <code class="docutils literal notranslate"><span class="pre">max</span></code> over <code class="docutils literal notranslate"><span class="pre">STRING</span></code> or <code class="docutils literal notranslate"><span class="pre">BINARY</span></code> under-report their memory
-(<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/6936">#6936</a>).</strong> Comet <code class="docutils literal notranslate"><span class="pre">1.2.0</span></code> runs these
-natively, where <code class="docutils literal notranslate"><span class="pre">1.1.0</span></code> fell back. In a hash aggregate, DataFusion’s accumulator counts the
+<li><p><strong>Comet’s <code class="docutils literal notranslate"><span class="pre">min</span></code> and <code class="docutils literal notranslate"><span class="pre">max</span></code> over <code class="docutils literal notranslate"><span class="pre">STRING</span></code> or <code class="docutils literal notranslate"><span class="pre">BINARY</span></code> under-report their memory
+(<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/6936">#6936</a>).</strong> From Comet <code class="docutils literal notranslate"><span class="pre">1.2.0</span></code> these run
+in Comet, where <code class="docutils literal notranslate"><span class="pre">1.1.0</span></code> fell back. In a hash aggregate, DataFusion’s accumulator counts the
 length of each group’s current value rather than the memory it holds, so a group whose extreme
 value gets shorter, such as the <code class="docutils literal notranslate"><span class="pre">min</span></code> of URLs where a prefix arrives after a longer value, holds
 more memory than Comet’s memory pool sees. The aggregate then spills later than it should, and a
@@ -1145,7 +1145,7 @@ as <code class="docutils literal notranslate"><span class="pre">16g</span></code
 <p>A malformed value of <code class="docutils literal notranslate"><span class="pre">spark.comet.maxTempDirectorySize</span></code> or <code class="docutils literal notranslate"><span class="pre">spark.comet.explain.native.enabled</span></code> now
 fails the query instead of being replaced by the default. <code class="docutils literal notranslate"><span class="pre">spark.comet.debug.enabled</span></code>,
 <code class="docutils literal notranslate"><span class="pre">spark.comet.explain.native.enabled</span></code> and <code class="docutils literal notranslate"><span class="pre">spark.comet.tracing.enabled</span></code> now also take effect in
-Comet’s native code when they are written in upper case, such as <code class="docutils literal notranslate"><span class="pre">TRUE</span></code>.</p>
+Comet’s Rust code when they are written in upper case, such as <code class="docutils literal notranslate"><span class="pre">TRUE</span></code>.</p>
 </section>
 <section id="id2">
 <h3>Memory Pool Limits<a class="headerlink" href="#id2" title="Link to this heading">#</a></h3>
@@ -1175,14 +1175,14 @@ session’s <code class="docutils literal notranslate"><span class="pre">spark.s
 had started with a different shuffle manager used to plan Comet shuffles that failed with a
 <code class="docutils literal notranslate"><span class="pre">ClassCastException</span></code>. Such a session now runs without Comet, with a warning.</p>
 </section>
-<section id="native-iceberg-reads-on-eks-with-irsa">
-<h3>Native Iceberg Reads on EKS with IRSA<a class="headerlink" href="#native-iceberg-reads-on-eks-with-irsa" title="Link to this heading">#</a></h3>
+<section id="native-iceberg-scans-on-eks-with-irsa">
+<h3>Native Iceberg Scans on EKS with IRSA<a class="headerlink" href="#native-iceberg-scans-on-eks-with-irsa" title="Link to this heading">#</a></h3>
 <p>On EKS with IAM Roles for Service Accounts (IRSA), when <code class="docutils literal notranslate"><span class="pre">AWS_WEB_IDENTITY_TOKEN_FILE</span></code>,
 <code class="docutils literal notranslate"><span class="pre">AWS_ROLE_ARN</span></code> and a region are set and the catalog configures no credentials, Comet <code class="docutils literal notranslate"><span class="pre">1.1.0</span></code>’s
 native Iceberg scan takes its S3 credentials only from the web-identity role. If that fails, it no
 longer falls back to the node role or Pod Identity, as Comet <code class="docutils literal notranslate"><span class="pre">1.0.0</span></code> did. So a cluster whose IRSA
 setup is broken, and that was reading S3 as the node role without anyone noticing, now fails native
-Iceberg reads with <code class="docutils literal notranslate"><span class="pre">failed</span> <span class="pre">to</span> <span class="pre">load</span> <span class="pre">signing</span> <span class="pre">credential</span></code>. The “EKS / IRSA” section of
+Iceberg scans with <code class="docutils literal notranslate"><span class="pre">failed</span> <span class="pre">to</span> <span class="pre">load</span> <span class="pre">signing</span> <span class="pre">credential</span></code>. The “EKS / IRSA” section of
 <a class="reference internal" href="s3-credential-providers.html"><span class="std std-doc">S3 Credential Providers</span></a> explains the change. To go back to the old
 credential chain for a catalog, set
 <code class="docutils literal notranslate"><span class="pre">spark.sql.catalog.&lt;catalog&gt;.s3.comet.credential.webIdentity.enabled=false</span></code>. A table loaded by path
@@ -1280,7 +1280,7 @@ release, review the release notes for the versions in between.</p>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#settings-that-now-take-effect-as-documented">Settings That Now Take Effect as Documented</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#id2">Memory Pool Limits</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#conditions-for-enabling-comet">Conditions for Enabling Comet</a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#native-iceberg-reads-on-eks-with-irsa">Native Iceberg Reads on EKS with IRSA</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#native-iceberg-scans-on-eks-with-irsa">Native Iceberg Scans on EKS with IRSA</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#id3">Deprecated and Removed Settings</a></li>
 </ul>
 </li>

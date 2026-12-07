@@ -591,8 +591,8 @@ admitted when:</p>
 <li><p><code class="docutils literal notranslate"><span class="pre">spark.executor.userClassPathFirst</span></code> is off, since a child-first task class loader would load
 its own copy of the driver’s result slots;</p></li>
 <li><p>the plan is a batch query and not a subquery being prepared;</p></li>
-<li><p>the converted plan is one native block, a tree of Comet native operators whose root carries
-the block’s serialized plan, with no JVM input, broadcast or shuffle inside it;</p></li>
+<li><p>the converted plan is one native block, a tree of Rust-implemented Comet operators whose root
+carries the block’s serialized plan, with no JVM input, broadcast or shuffle inside it;</p></li>
 <li><p>the block’s only leaf is a <code class="docutils literal notranslate"><span class="pre">CometRangeExec</span></code>, so the range must be converted to Comet
 (<code class="docutils literal notranslate"><span class="pre">spark.comet.exec.range.enabled</span></code>);</p></li>
 <li><p>its expressions are deterministic, contain no subquery, and do not call back into the JVM,
@@ -652,7 +652,7 @@ not clustered by anything. Spark’s ordering of the block holds within each par
 partition, or when the partitions are ranges of a prefix of that ordering, as a range’s slices
 are. Sorting within partitions, for example, reports no ordering. <code class="docutils literal notranslate"><span class="pre">CometLocalResultExec</span></code> reports
 the block’s own partitioning and ordering, which hold for the partitions it returns.</p>
-<p>Explain shows the native block under <code class="docutils literal notranslate"><span class="pre">CometLocalExec</span></code>. Its native operators do not report SQL
+<p>Explain shows the native block under <code class="docutils literal notranslate"><span class="pre">CometLocalExec</span></code>. Its operators do not report SQL
 metrics; <code class="docutils literal notranslate"><span class="pre">CometLocalExec</span></code> counts the rows and batches it delivers.</p>
 </section>
 <section id="result-delivery">

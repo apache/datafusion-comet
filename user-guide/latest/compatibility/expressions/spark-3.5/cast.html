@@ -916,12 +916,12 @@ under the License.
 <p>Cast operations in Comet fall into three levels of support:</p>
 <ul class="simple">
 <li><p><strong>C (Compatible)</strong>: The results match Apache Spark</p></li>
-<li><p><strong>I (Incompatible)</strong>: Comet’s native cast may produce different results from Apache Spark for some inputs. By
+<li><p><strong>I (Incompatible)</strong>: Comet’s Rust cast may produce different results from Apache Spark for some inputs. By
 default, Comet instead runs Spark’s own code-generated cast inside the Comet pipeline, so the results match Spark.
-Setting <code class="docutils literal notranslate"><span class="pre">spark.comet.expression.Cast.allowIncompatible=true</span></code> selects the native cast, but this is not recommended
+Setting <code class="docutils literal notranslate"><span class="pre">spark.comet.expression.Cast.allowIncompatible=true</span></code> selects the Rust cast, but this is not recommended
 for production use.</p></li>
-<li><p><strong>U (Unsupported)</strong>: Comet does not provide a native version of this cast, so it runs Spark’s own code-generated
-cast inside the Comet pipeline.</p></li>
+<li><p><strong>U (Unsupported)</strong>: Comet does not provide a native implementation of this cast, so it runs Spark’s own
+code-generated cast inside the Comet pipeline.</p></li>
 <li><p><strong>N/A</strong>: Spark does not support this cast.</p></li>
 </ul>
 <p>Incompatible and unsupported casts fall back to Spark only when Comet’s codegen dispatcher cannot handle them (for
@@ -1022,16 +1022,20 @@ are supported.</p>
 </section>
 <section id="date-to-timestamp">
 <h2>Date to Timestamp<a class="headerlink" href="#date-to-timestamp" title="Link to this heading">#</a></h2>
-<p>Comet’s native <code class="docutils literal notranslate"><span class="pre">CAST(date</span> <span class="pre">AS</span> <span class="pre">TIMESTAMP)</span></code> is compatible with Spark. The cast interprets each
-date as midnight in the session timezone and converts to a UTC epoch value. DST transitions
-are handled correctly, including spring-forward gaps (where midnight may not exist) and
-fall-back ambiguity (where Comet picks the earlier/DST occurrence, matching Spark’s
-<code class="docutils literal notranslate"><span class="pre">LocalDate.atStartOfDay(zoneId)</span></code> behavior).</p>
+<p>Comet’s native implementation of <code class="docutils literal notranslate"><span class="pre">CAST(date</span> <span class="pre">AS</span> <span class="pre">TIMESTAMP)</span></code> interprets each date as midnight in the
+session timezone and converts it to a UTC epoch value. At an ambiguous midnight, Comet picks the
+earlier occurrence, as Spark’s <code class="docutils literal notranslate"><span class="pre">LocalDate.atStartOfDay(zoneId)</span></code> does. When a spring-forward gap
+starts before midnight and ends after it, Comet can return a later instant than Spark
+(<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/7821">#7821</a>). The
+UTC offset can differ from Spark’s when the timezone databases disagree, including for dates beyond
+chrono-tz’s last DST transition (see “Date and Time Functions” on the
+<a class="reference internal" href="datetime.html"><span class="std std-doc">datetime page</span></a>). Outside chrono’s date range, the cast can fail in Rust even when
+Spark returns a value (<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/7471">#7471</a>).</p>
 </section>
 <section id="date-to-timestampntz">
 <h2>Date to TimestampNTZ<a class="headerlink" href="#date-to-timestampntz" title="Link to this heading">#</a></h2>
-<p>Comet’s native <code class="docutils literal notranslate"><span class="pre">CAST(date</span> <span class="pre">AS</span> <span class="pre">TIMESTAMP_NTZ)</span></code> is compatible with Spark. The cast is
-timezone-independent: each date is converted to midnight as pure arithmetic
+<p>Comet’s native implementation of <code class="docutils literal notranslate"><span class="pre">CAST(date</span> <span class="pre">AS</span> <span class="pre">TIMESTAMP_NTZ)</span></code> is compatible with Spark. The
+cast is timezone-independent: each date is converted to midnight as pure arithmetic
 (<code class="docutils literal notranslate"><span class="pre">days</span> <span class="pre">*</span> <span class="pre">86,400,000,000</span></code> microseconds) with no session timezone offset applied. The result
 is the same regardless of the session timezone setting.</p>
 </section>
@@ -1039,8 +1043,8 @@ is the same regardless of the session timezone setting.</p>
 <h2>Date to Numeric Types<a class="headerlink" href="#date-to-numeric-types" title="Link to this heading">#</a></h2>
 <p>In Legacy mode, <code class="docutils literal notranslate"><span class="pre">CAST(date</span> <span class="pre">AS</span> <span class="pre">INT)</span></code>, <code class="docutils literal notranslate"><span class="pre">CAST(date</span> <span class="pre">AS</span> <span class="pre">LONG)</span></code>, and casts to all other numeric
 types (Boolean, Byte, Short, Float, Double, Decimal) always return <code class="docutils literal notranslate"><span class="pre">NULL</span></code>. Comet handles
-this by short-circuiting to a null literal during query planning, so no native execution
-is needed. In ANSI and Try modes, Spark rejects these casts at analysis time (before
+this by short-circuiting to a null literal during query planning, so no cast runs at
+execution time. In ANSI and Try modes, Spark rejects these casts at analysis time (before
 execution reaches Comet). The short-circuit applies only to a top-level cast. See
 <a class="reference internal" href="#complex-types">Complex Types</a> for <code class="docutils literal notranslate"><span class="pre">DATE</span></code> values inside structs and maps.</p>
 </section>
@@ -1075,7 +1079,7 @@ The result is always a wall-clock timestamp with no timezone conversion or DST a
 </section>
 <section id="timestampntz-casts">
 <h2>TimestampNTZ Casts<a class="headerlink" href="#timestampntz-casts" title="Link to this heading">#</a></h2>
-<p>Comet supports the following <code class="docutils literal notranslate"><span class="pre">TIMESTAMP_NTZ</span></code> casts natively:</p>
+<p>Comet supports the following <code class="docutils literal notranslate"><span class="pre">TIMESTAMP_NTZ</span></code> casts in Rust:</p>
 <div class="pst-scrollable-table-container"><table class="table">
 <thead>
 <tr class="row-odd"><th class="head"><p>Cast</p></th>
@@ -1117,16 +1121,18 @@ the same result regardless of the session timezone.</p>
 </section>
 <section id="date-to-string">
 <h2>Date to String<a class="headerlink" href="#date-to-string" title="Link to this heading">#</a></h2>
-<p>Comet’s native <code class="docutils literal notranslate"><span class="pre">CAST(date</span> <span class="pre">AS</span> <span class="pre">STRING)</span></code> is compatible with Spark. Years below 1000 are
-zero-padded to four digits (e.g. year 999 renders as <code class="docutils literal notranslate"><span class="pre">0999-01-01</span></code>). Years above 9999 are
-rendered without truncation. The cast is timezone-independent.</p>
+<p>Comet’s native implementation of <code class="docutils literal notranslate"><span class="pre">CAST(date</span> <span class="pre">AS</span> <span class="pre">STRING)</span></code> matches Spark for dates within chrono’s
+range. For dates outside it, the cast can fail in Rust even when Spark returns a value
+(<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/7471">#7471</a>). Years below 1000 are
+zero-padded to four digits (e.g. year 999 renders as <code class="docutils literal notranslate"><span class="pre">0999-01-01</span></code>). Years above 9999 are rendered
+without truncation. The cast is timezone-independent.</p>
 </section>
 <section id="decimal-with-negative-scale-to-string">
 <h2>Decimal with Negative Scale to String<a class="headerlink" href="#decimal-with-negative-scale-to-string" title="Link to this heading">#</a></h2>
 <p>Casting a <code class="docutils literal notranslate"><span class="pre">DecimalType</span></code> with a negative scale to <code class="docutils literal notranslate"><span class="pre">StringType</span></code> is marked as incompatible when
 <code class="docutils literal notranslate"><span class="pre">spark.sql.legacy.allowNegativeScaleOfDecimal</span></code> is <code class="docutils literal notranslate"><span class="pre">false</span></code> (the default). When that config is
 disabled, Spark cannot create negative-scale decimals, so by default Comet runs Spark’s
-code-generated cast instead of the native one.</p>
+code-generated cast instead of the Rust one.</p>
 <p>When <code class="docutils literal notranslate"><span class="pre">spark.sql.legacy.allowNegativeScaleOfDecimal=true</span></code>, the cast is compatible. Comet matches
 Spark’s behavior of using Java <code class="docutils literal notranslate"><span class="pre">BigDecimal.toString()</span></code> semantics, which produces scientific
 notation (e.g. a value of 12300 stored as <code class="docutils literal notranslate"><span class="pre">Decimal(7,-2)</span></code> with unscaled value 123 is rendered
@@ -1139,12 +1145,12 @@ as <code class="docutils literal notranslate"><span class="pre">&quot;1.23E+4&qu
 integer types to a negative-scale <code class="docutils literal notranslate"><span class="pre">DecimalType</span></code>. Comet reports these as unsupported, which
 routes them through the JVM codegen dispatcher (Spark’s own generated code) inside the Comet
 pipeline, so the results match Spark exactly.</p>
-<p>The native kernels align scale by computing <code class="docutils literal notranslate"><span class="pre">10^|scale|</span></code> in fixed-point arithmetic, which
-overflows when the scale is negative. See
+<p>These Rust kernels convert the scale to an unsigned exponent when computing a power of ten, so
+they cannot handle negative scales. See
 <a class="reference external" href="https://github.com/apache/datafusion-comet/issues/5013">#5013</a>.</p>
-<p>All other cast directions to and from negative-scale decimals run natively: <code class="docutils literal notranslate"><span class="pre">FloatType</span></code> and
+<p>The following casts involving negative-scale decimals run in Rust: <code class="docutils literal notranslate"><span class="pre">FloatType</span></code> and
 <code class="docutils literal notranslate"><span class="pre">DoubleType</span></code>, <code class="docutils literal notranslate"><span class="pre">StringType</span></code> in both directions (subject to the config gate described above),
-casts from a negative-scale decimal to <code class="docutils literal notranslate"><span class="pre">BooleanType</span></code>, and widening to another <code class="docutils literal notranslate"><span class="pre">DecimalType</span></code>.
+casts from a negative-scale decimal to <code class="docutils literal notranslate"><span class="pre">BooleanType</span></code>, and casts to another <code class="docutils literal notranslate"><span class="pre">DecimalType</span></code>.
 Casts from <code class="docutils literal notranslate"><span class="pre">BooleanType</span></code> to a <code class="docutils literal notranslate"><span class="pre">DecimalType</span></code> route through the dispatcher at any scale, which is
 not specific to a negative one.</p>
 </section>
@@ -1194,12 +1200,12 @@ support level as casting <code class="docutils literal notranslate"><span class=
 </div>
 <p>The following casts are exceptions to these rules:</p>
 <ul class="simple">
-<li><p><code class="docutils literal notranslate"><span class="pre">ARRAY&lt;DATE&gt;</span></code> can only be cast natively to <code class="docutils literal notranslate"><span class="pre">ARRAY&lt;INT&gt;</span></code> or <code class="docutils literal notranslate"><span class="pre">ARRAY&lt;STRING&gt;</span></code>. Casts to other array
+<li><p><code class="docutils literal notranslate"><span class="pre">ARRAY&lt;DATE&gt;</span></code> can only be cast in Rust to <code class="docutils literal notranslate"><span class="pre">ARRAY&lt;INT&gt;</span></code> or <code class="docutils literal notranslate"><span class="pre">ARRAY&lt;STRING&gt;</span></code>. Casts to other array
 types are unsupported.</p></li>
 <li><p>A cast from a <code class="docutils literal notranslate"><span class="pre">DATE</span></code> struct field or map value to a numeric or boolean type is unsupported. In
 Legacy mode these casts always return <code class="docutils literal notranslate"><span class="pre">NULL</span></code> (see <a class="reference internal" href="#date-to-numeric-types">Date to Numeric Types</a>).</p></li>
 <li><p>When <code class="docutils literal notranslate"><span class="pre">spark.sql.legacy.castComplexTypesToString.enabled=true</span></code>, casts from arrays, structs, and
-maps to <code class="docutils literal notranslate"><span class="pre">STRING</span></code> are unsupported, because Comet’s native cast only produces Spark’s default
+maps to <code class="docutils literal notranslate"><span class="pre">STRING</span></code> are unsupported, because Comet’s Rust cast only produces Spark’s default
 string format.</p></li>
 </ul>
 <p>In Try mode, a cast between maps fails with an error when a key cannot be cast, where Spark returns
@@ -1211,8 +1217,8 @@ casts that Spark accepts under <code class="docutils literal notranslate"><span 
 <h2>Decimal with Negative Scale to Integral Types<a class="headerlink" href="#decimal-with-negative-scale-to-integral-types" title="Link to this heading">#</a></h2>
 <p>Casting a <code class="docutils literal notranslate"><span class="pre">DecimalType</span></code> with a negative scale, which Spark only creates when
 <code class="docutils literal notranslate"><span class="pre">spark.sql.legacy.allowNegativeScaleOfDecimal=true</span></code>, to <code class="docutils literal notranslate"><span class="pre">ByteType</span></code>, <code class="docutils literal notranslate"><span class="pre">ShortType</span></code>, <code class="docutils literal notranslate"><span class="pre">IntegerType</span></code>
-or <code class="docutils literal notranslate"><span class="pre">LongType</span></code> is not supported natively in any eval mode. The native kernels divide by
-<code class="docutils literal notranslate"><span class="pre">10^scale</span></code>, which overflows for a negative scale, so Comet leaves the cast to Spark.</p>
+or <code class="docutils literal notranslate"><span class="pre">LongType</span></code> is not supported in Rust in any eval mode. The Rust kernels cannot handle a negative
+scale, so Comet runs Spark’s own code-generated cast instead.</p>
 </section>
 <section id="legacy-mode">
 <h2>Legacy Mode<a class="headerlink" href="#legacy-mode" title="Link to this heading">#</a></h2>

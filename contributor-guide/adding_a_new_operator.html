@@ -580,32 +580,33 @@ under the License.
 <section id="overview">
 <h2>Overview<a class="headerlink" href="#overview" title="Link to this heading">#</a></h2>
 <p><code class="docutils literal notranslate"><span class="pre">CometExecRule</span></code> is responsible for replacing Spark operators with Comet operators. There are different approaches to
-implementing Comet operators depending on where they execute and how they integrate with the native execution engine.</p>
+implementing Comet operators depending on where they execute and how they integrate with Comet’s Rust code.</p>
 <section id="types-of-comet-operators">
 <h3>Types of Comet Operators<a class="headerlink" href="#types-of-comet-operators" title="Link to this heading">#</a></h3>
 <p><code class="docutils literal notranslate"><span class="pre">CometExecRule</span></code> maintains two distinct maps of operators:</p>
-<section id="native-operators-nativeexecs-map">
-<h4>1. Native Operators (<code class="docutils literal notranslate"><span class="pre">nativeExecs</span></code> map)<a class="headerlink" href="#native-operators-nativeexecs-map" title="Link to this heading">#</a></h4>
-<p>These operators run entirely in native Rust code and are the primary way to accelerate Spark workloads. Native
-operators are registered in the <code class="docutils literal notranslate"><span class="pre">nativeExecs</span></code> map in <code class="docutils literal notranslate"><span class="pre">CometExecRule.scala</span></code>.</p>
-<p>Key characteristics of native operators:</p>
+<section id="operators-in-the-nativeexecs-map">
+<h4>1. Operators in the <code class="docutils literal notranslate"><span class="pre">nativeExecs</span></code> Map<a class="headerlink" href="#operators-in-the-nativeexecs-map" title="Link to this heading">#</a></h4>
+<p>Most of these operators run entirely in native Rust code and are the primary way to accelerate Spark workloads. They
+are registered in the <code class="docutils literal notranslate"><span class="pre">nativeExecs</span></code> map in <code class="docutils literal notranslate"><span class="pre">CometExecRule.scala</span></code>. <code class="docutils literal notranslate"><span class="pre">LocalTableScanExec</span></code>, <code class="docutils literal notranslate"><span class="pre">InMemoryTableScanExec</span></code> and
+<code class="docutils literal notranslate"><span class="pre">EmptyRelationExec</span></code> are the exceptions: they become JVM-side Comet scans that feed Arrow batches into a native plan.</p>
+<p>Key characteristics of the Rust-implemented operators:</p>
 <ul class="simple">
-<li><p>They are converted to their corresponding native protobuf representation</p></li>
-<li><p>They execute as DataFusion operators in the native engine</p></li>
+<li><p>They are converted to their corresponding protobuf representation</p></li>
+<li><p>They execute as DataFusion operators in Rust</p></li>
 <li><p>The <code class="docutils literal notranslate"><span class="pre">CometOperatorSerde</span></code> implementation handles enable/disable checks, support validation, and protobuf serialization</p></li>
 </ul>
 <p>Examples: <code class="docutils literal notranslate"><span class="pre">ProjectExec</span></code>, <code class="docutils literal notranslate"><span class="pre">FilterExec</span></code>, <code class="docutils literal notranslate"><span class="pre">SortExec</span></code>, <code class="docutils literal notranslate"><span class="pre">HashAggregateExec</span></code>, <code class="docutils literal notranslate"><span class="pre">SortMergeJoinExec</span></code>, <code class="docutils literal notranslate"><span class="pre">ExpandExec</span></code>, <code class="docutils literal notranslate"><span class="pre">WindowExec</span></code></p>
 </section>
 <section id="sink-operators-sinks-map">
 <h4>2. Sink Operators (<code class="docutils literal notranslate"><span class="pre">sinks</span></code> map)<a class="headerlink" href="#sink-operators-sinks-map" title="Link to this heading">#</a></h4>
-<p>Sink operators serve as entry points (data sources) for native execution blocks. They are registered in the <code class="docutils literal notranslate"><span class="pre">sinks</span></code>
+<p>Sink operators serve as entry points (data sources) for native plans. They are registered in the <code class="docutils literal notranslate"><span class="pre">sinks</span></code>
 map in <code class="docutils literal notranslate"><span class="pre">CometExecRule.scala</span></code>.</p>
 <p>Key characteristics of sinks:</p>
 <ul class="simple">
 <li><p>They become <code class="docutils literal notranslate"><span class="pre">ScanExec</span></code> operators in the native plan (see <code class="docutils literal notranslate"><span class="pre">operator2Proto</span></code> in <code class="docutils literal notranslate"><span class="pre">CometExecRule.scala</span></code>)</p></li>
-<li><p>They can be leaf nodes that feed data into native execution blocks</p></li>
+<li><p>They can be leaf nodes that feed data into native plans</p></li>
 <li><p>They are wrapped with <code class="docutils literal notranslate"><span class="pre">CometScanWrapper</span></code> or <code class="docutils literal notranslate"><span class="pre">CometSinkPlaceHolder</span></code> during plan transformation</p></li>
-<li><p>Examples include operators that bring data from various sources into native execution</p></li>
+<li><p>Examples include operators that bring data from various sources into a native plan</p></li>
 </ul>
 <p>Examples: <code class="docutils literal notranslate"><span class="pre">UnionExec</span></code>, <code class="docutils literal notranslate"><span class="pre">CoalesceExec</span></code>, <code class="docutils literal notranslate"><span class="pre">CollectLimitExec</span></code>, <code class="docutils literal notranslate"><span class="pre">TakeOrderedAndProjectExec</span></code></p>
 <p>Special sinks (not in the <code class="docutils literal notranslate"><span class="pre">sinks</span></code> map but also treated as sinks):</p>
@@ -625,14 +626,14 @@ in <code class="docutils literal notranslate"><span class="pre">CometExecRule</s
 <h4>Local TopK inside a sink<a class="headerlink" href="#local-topk-inside-a-sink" title="Link to this heading">#</a></h4>
 <p><code class="docutils literal notranslate"><span class="pre">CometTakeOrderedAndProjectExec</span></code> owns local candidate selection, the optional shuffle, and final
 selection with offset and projection. When <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.topK.fusion.enabled</span></code> is enabled for an
-eligible native Parquet scan, its conversion inserts <code class="docutils literal notranslate"><span class="pre">CometLocalTopKExec</span></code> before native blocks are
+eligible native Parquet scan, its conversion inserts <code class="docutils literal notranslate"><span class="pre">CometLocalTopKExec</span></code> before native plans are
 serialized. The local node extends <code class="docutils literal notranslate"><span class="pre">CometUnaryExec</span></code> and serializes a bounded sort above the native
 scan, so they execute in one block. It preserves the scan’s output and partitioning and advertises
 the local sort order.</p>
 <p>The inserted node keeps the original Spark TopK for plan bookkeeping, but only the outer TopK owns
 Spark’s offset and projection. Both transition reversion and aggregate-buffer restoration therefore
 remove the inserted local node when restoring Spark execution. Restoring its <code class="docutils literal notranslate"><span class="pre">originalPlan</span></code> would
-apply the global TopK twice. A single input partition uses a final native limit and projection;
+apply the global TopK twice. A single input partition uses a final limit and projection in Rust;
 multiple input partitions still require a final TopK after the shuffle.</p>
 <p>With <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.topK.dynamicFilter.enabled</span></code>, only the local sort sets the protobuf
 <code class="docutils literal notranslate"><span class="pre">Sort.dynamic_filter_enabled</span></code> flag. The native planner wraps an eligible sort in
@@ -646,25 +647,25 @@ attachment counters belong to the local TopK.</p>
 <section id="choosing-the-right-operator-type">
 <h3>Choosing the Right Operator Type<a class="headerlink" href="#choosing-the-right-operator-type" title="Link to this heading">#</a></h3>
 <p>When adding a new operator, choose based on these criteria:</p>
-<p><strong>Use Native Operators when:</strong></p>
+<p><strong>Use Rust-implemented operators when:</strong></p>
 <ul class="simple">
 <li><p>The operator transforms data (e.g., project, filter, sort, aggregate, join)</p></li>
 <li><p>The operator has a direct DataFusion equivalent or custom implementation</p></li>
-<li><p>The operator consumes native child operators and produces native output</p></li>
+<li><p>The operator consumes and produces data within a native plan</p></li>
 <li><p>The operator is in the middle of an execution pipeline</p></li>
 </ul>
 <p><strong>Use Sink Operators when:</strong></p>
 <ul class="simple">
-<li><p>The operator serves as a data source for native execution (becomes a <code class="docutils literal notranslate"><span class="pre">ScanExec</span></code>)</p></li>
-<li><p>The operator brings data from non-native sources (e.g., <code class="docutils literal notranslate"><span class="pre">UnionExec</span></code> combining multiple inputs)</p></li>
+<li><p>The operator serves as a data source for a native plan (becomes a <code class="docutils literal notranslate"><span class="pre">ScanExec</span></code>)</p></li>
+<li><p>The operator brings data from sources outside the native plan (e.g., <code class="docutils literal notranslate"><span class="pre">UnionExec</span></code> combining multiple inputs)</p></li>
 <li><p>The operator is typically a leaf or near-leaf node in the execution tree</p></li>
-<li><p>The operator needs special handling to interface with the native engine</p></li>
+<li><p>The operator needs special handling at the JVM/native boundary</p></li>
 </ul>
 <p><strong>Implementation Note for Sinks:</strong></p>
 <p>Sink operators are handled specially in <code class="docutils literal notranslate"><span class="pre">CometExecRule.operator2Proto</span></code>. Instead of converting to their own operator
 type, they are converted to <code class="docutils literal notranslate"><span class="pre">ScanExec</span></code> in the native plan. This allows them to serve as entry points for native
-execution blocks. The original Spark operator is wrapped with <code class="docutils literal notranslate"><span class="pre">CometScanWrapper</span></code> or <code class="docutils literal notranslate"><span class="pre">CometSinkPlaceHolder</span></code> which
-manages the boundary between JVM and native execution.</p>
+plans. The original Spark operator is wrapped with <code class="docutils literal notranslate"><span class="pre">CometScanWrapper</span></code> or <code class="docutils literal notranslate"><span class="pre">CometSinkPlaceHolder</span></code> which
+manages the JVM/native boundary.</p>
 </section>
 <section id="operators-that-should-not-be-converted">
 <h3>Operators That Should Not Be Converted<a class="headerlink" href="#operators-that-should-not-be-converted" title="Link to this heading">#</a></h3>
@@ -678,17 +679,17 @@ stages, mark whole-stage code generation boundaries, choose which shuffle blocks
 or point at a plan that runs elsewhere. AQE creates the query stages itself, after Comet’s rules
 have run on the plan inside them, and depends on their exact class. For example, it casts the root
 of the final plan to <code class="docutils literal notranslate"><span class="pre">ResultQueryStageExec</span></code>. When a query stage wraps a Comet shuffle, broadcast,
-or cached relation, <code class="docutils literal notranslate"><span class="pre">CometExecRule</span></code> reads from it as a native input through <code class="docutils literal notranslate"><span class="pre">CometExchangeSink</span></code>
-and leaves the stage itself in place.</p>
+or cached relation, <code class="docutils literal notranslate"><span class="pre">CometExecRule</span></code> reads from it as an input to a native plan through
+<code class="docutils literal notranslate"><span class="pre">CometExchangeSink</span></code> and leaves the stage itself in place.</p>
 <p><strong>Operators that run user JVM code on JVM objects.</strong> The typed <code class="docutils literal notranslate"><span class="pre">Dataset</span></code> API plans
 <code class="docutils literal notranslate"><span class="pre">DeserializeToObjectExec</span></code>, <code class="docutils literal notranslate"><span class="pre">SerializeFromObjectExec</span></code>, <code class="docutils literal notranslate"><span class="pre">MapElementsExec</span></code>, <code class="docutils literal notranslate"><span class="pre">MapPartitionsExec</span></code>,
 <code class="docutils literal notranslate"><span class="pre">AppendColumnsExec</span></code>, <code class="docutils literal notranslate"><span class="pre">AppendColumnsWithObjectExec</span></code>, <code class="docutils literal notranslate"><span class="pre">MapGroupsExec</span></code>, and <code class="docutils literal notranslate"><span class="pre">CoGroupExec</span></code>. They
 convert rows to JVM objects, run an arbitrary user function on those objects, or convert them back,
 and most of them pass the objects to the next operator as an <code class="docutils literal notranslate"><span class="pre">ObjectType</span></code> column, which has no
-Arrow representation. None of this can run natively, so these operators stay on Spark. Every typed
+Arrow representation. None of this can run in Comet, so these operators stay on Spark. Every typed
 operation ends in <code class="docutils literal notranslate"><span class="pre">SerializeFromObjectExec</span></code>, though, whose output is ordinary rows. With
 <code class="docutils literal notranslate"><span class="pre">spark.comet.convert.typedDataset.enabled</span></code>, <code class="docutils literal notranslate"><span class="pre">CometExecRule</span></code> puts a <code class="docutils literal notranslate"><span class="pre">CometSparkToColumnarExec</span></code> above
-it, so the operators above the typed operation can run natively. Spark inserts no columnar
+it, so the operators above the typed operation can run in Comet. Spark inserts no columnar
 transitions below a <code class="docutils literal notranslate"><span class="pre">RowToColumnarTransition</span></code>, so the rule inserts them for the typed operation’s
 own operators itself. Spark computes a typed operation’s rows one at a time, as they are read, while
 the conversion fills a whole Arrow batch first. So the rule leaves the output unconverted where a
@@ -713,9 +714,9 @@ the operators it leaves in place without recording a fallback reason. <code clas
 already skips every <code class="docutils literal notranslate"><span class="pre">QueryStageExec</span></code>, so a new query stage type needs no change there.</p>
 </section>
 </section>
-<section id="implementing-a-native-operator">
-<h2>Implementing a Native Operator<a class="headerlink" href="#implementing-a-native-operator" title="Link to this heading">#</a></h2>
-<p>This section focuses on adding a native operator, which is the most common and complex case.</p>
+<section id="implementing-an-operator-in-rust">
+<h2>Implementing an Operator in Rust<a class="headerlink" href="#implementing-an-operator-in-rust" title="Link to this heading">#</a></h2>
+<p>This section focuses on adding a Rust-implemented operator, which is the most common and complex case.</p>
 <section id="step-1-define-the-protobuf-message">
 <h3>Step 1: Define the Protobuf Message<a class="headerlink" href="#step-1-define-the-protobuf-message" title="Link to this heading">#</a></h3>
 <p>First, add the operator definition to <code class="docutils literal notranslate"><span class="pre">native/proto/src/proto/operator.proto</span></code>.</p>
@@ -903,26 +904,26 @@ already skips every <code class="docutils literal notranslate"><span class="pre"
 <code class="docutils literal notranslate"><span class="pre">child.outputOrdering</span></code>, makes a claim that Spark acts on: it drops a sort above the operator that
 the order satisfies. Report what the Spark operator reports and nothing more. <code class="docutils literal notranslate"><span class="pre">SampleExec</span></code>, for
 example, reports no order, so <code class="docutils literal notranslate"><span class="pre">CometSampleExec</span></code> must not report its child’s.</p>
-<p>The claim has to hold at run time as well. A native hash join declares the order Spark reports for
-its streamed side to DataFusion, and a native window the order of its partition keys. An aggregate
+<p>The claim has to hold at run time as well. A Comet hash join declares the order Spark reports for
+its streamed side to DataFusion, and a Comet window the order of its partition keys. An aggregate
 above may then run in sorted mode, or a top-k sort may stop reading early, on the strength of that
 order. If the order is false, the result is wrong groups or wrong rows, not only rows out of order.
-So an operator that reports an ordering must keep it natively, and the native operator must say so
+So an operator that reports an ordering must keep it in Rust, and its Rust operator must say so
 by returning <code class="docutils literal notranslate"><span class="pre">true</span></code> from <code class="docutils literal notranslate"><span class="pre">maintains_input_order</span></code> for that child, as DataFusion’s filter and
 projection do. The planner declares the order through an operator only when the operator says it
-keeps it. An operator that cannot keep the order natively must not report it, or has to be added to
+keeps it. An operator that cannot keep the order in Rust must not report it, or has to be added to
 <code class="docutils literal notranslate"><span class="pre">mayReportFalseOrder</span></code> in <code class="docutils literal notranslate"><span class="pre">operators.scala</span></code>. The hash join and window serdes then send no order over
 it, an outer hash join above it that has to keep that order falls back to Spark, and a window that
 runs in Spark above it gets its input sorted again, by the whole order the input reports, since the
 operators above the window may rely on more of it than the window needs. When that order does not
 cover the window’s keys, the sort is by those keys instead. Comet’s hash joins are the exception
-within one native plan: an outer hash join over one of them stays native, even over one that
+within one native plan: an outer hash join over one of them stays in Comet, even over one that
 declared no order, since DataFusion keeps the order it can see there.</p>
 <p>A leaf that reports an ordering is where the order starts, so the planner has to know that the
-native operator produces its rows in that order. It knows that of an input from the JVM and of a
-scan of files, which reads the files of each partition one after the other, and the native range
-declares its order itself through <code class="docutils literal notranslate"><span class="pre">SortedInputExec</span></code>. A new leaf that reports an ordering must
-declare it natively the same way.</p>
+leaf’s Rust operator produces its rows in that order. It knows that of an input from the JVM and of
+a scan of files, which reads the files of each partition one after the other, and the Rust range
+operator declares its order itself through <code class="docutils literal notranslate"><span class="pre">SortedInputExec</span></code>. A new leaf that reports an ordering
+must declare it in Rust the same way.</p>
 </section>
 <section id="plan-identity-and-exchange-reuse">
 <h4>Plan Identity and Exchange Reuse<a class="headerlink" href="#plan-identity-and-exchange-reuse" title="Link to this heading">#</a></h4>
@@ -941,9 +942,9 @@ must have equal hashes. Do not rely on the default case-class implementations.</
 <li><p><code class="docutils literal notranslate"><span class="pre">nativeOp</span></code> is the protobuf representation and <code class="docutils literal notranslate"><span class="pre">originalPlan</span></code> is the source Spark plan; neither is
 compared by these operators. <code class="docutils literal notranslate"><span class="pre">CometNativeExec.canonicalizePlans</span></code> clears the non-child Spark plan
 references, including their <code class="docutils literal notranslate"><span class="pre">originalPlan</span></code>.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">serializedPlanOpt</span></code> holds the bytes for a native execution block. These operators compare it in
-<code class="docutils literal notranslate"><span class="pre">equals</span></code>, but omit it from <code class="docutils literal notranslate"><span class="pre">hashCode</span></code>; <code class="docutils literal notranslate"><span class="pre">CometNativeExec.doCanonicalize</span></code> clears the block’s serialized
-plan. The bytes therefore do not distinguish canonicalized plans.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">serializedPlanOpt</span></code> holds the bytes for the native plan of an execution block. These operators
+compare it in <code class="docutils literal notranslate"><span class="pre">equals</span></code>, but omit it from <code class="docutils literal notranslate"><span class="pre">hashCode</span></code>; <code class="docutils literal notranslate"><span class="pre">CometNativeExec.doCanonicalize</span></code> clears the
+block’s serialized plan. The bytes therefore do not distinguish canonicalized plans.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">stringArgs</span></code> controls the plan’s displayed arguments. Show the semantic fields and children
 rather than serialization state; this method does not define equality.</p></li>
 </ul>
@@ -992,8 +993,8 @@ operator’s equality and canonicalization together rather than copying an exclu
 <section id="step-3-register-the-operator">
 <h3>Step 3: Register the Operator<a class="headerlink" href="#step-3-register-the-operator" title="Link to this heading">#</a></h3>
 <p>Add your operator to the appropriate map in <code class="docutils literal notranslate"><span class="pre">CometExecRule.scala</span></code>:</p>
-<section id="for-native-operators">
-<h4>For Native Operators<a class="headerlink" href="#for-native-operators" title="Link to this heading">#</a></h4>
+<section id="for-operators-in-the-nativeexecs-map">
+<h4>For Operators in the <code class="docutils literal notranslate"><span class="pre">nativeExecs</span></code> Map<a class="headerlink" href="#for-operators-in-the-nativeexecs-map" title="Link to this heading">#</a></h4>
 <p>Add to the <code class="docutils literal notranslate"><span class="pre">nativeExecs</span></code> map (<code class="docutils literal notranslate"><span class="pre">CometExecRule.scala</span></code>):</p>
 <div class="highlight-scala notranslate"><div class="highlight"><pre><span></span><span class="kd">val</span><span class="w"> </span><span class="n">nativeExecs</span><span class="p">:</span><span class="w"> </span><span class="nc">Map</span><span class="p">[</span><span class="nc">Class</span><span class="p">[</span><span class="n">_</span><span class="w"> </span><span class="o">&lt;:</span><span class="w"> </span><span class="nc">SparkPlan</span><span class="p">],</span><span class="w"> </span><span class="nc">CometOperatorSerde</span><span class="p">[</span><span class="n">_</span><span class="p">]]</span><span class="w"> </span><span class="o">=</span>
 <span class="w">  </span><span class="nc">Map</span><span class="p">(</span>
@@ -1032,8 +1033,8 @@ operator’s equality and canonicalization together rather than copying an exclu
 </div>
 <p>Run <code class="docutils literal notranslate"><span class="pre">make</span></code> to update the user guide. The new configuration option will be added to <code class="docutils literal notranslate"><span class="pre">docs/source/user-guide/latest/configs.md</span></code>.</p>
 </section>
-<section id="step-5-implement-the-native-operator-in-rust">
-<h3>Step 5: Implement the Native Operator in Rust<a class="headerlink" href="#step-5-implement-the-native-operator-in-rust" title="Link to this heading">#</a></h3>
+<section id="step-5-implement-the-operator-in-rust">
+<h3>Step 5: Implement the Operator in Rust<a class="headerlink" href="#step-5-implement-the-operator-in-rust" title="Link to this heading">#</a></h3>
 <section id="update-the-planner">
 <h4>Update the Planner<a class="headerlink" href="#update-the-planner" title="Link to this heading">#</a></h4>
 <p>Plan the operator in an <code class="docutils literal notranslate"><span class="pre">OperatorBuilder</span></code>, not in a match arm in <code class="docutils literal notranslate"><span class="pre">PhysicalPlanner::create_plan</span></code>.
@@ -1158,7 +1159,7 @@ and distinct downcast types.</p>
 </div>
 <p>The <code class="docutils literal notranslate"><span class="pre">checkSparkAnswerAndOperator</span></code> helper verifies:</p>
 <ol class="arabic simple">
-<li><p>Results match Spark’s native execution</p></li>
+<li><p>Results match Spark without Comet</p></li>
 <li><p>Your operator is actually being used (not falling back)</p></li>
 </ol>
 </section>
@@ -1174,7 +1175,7 @@ Also test equivalent branches with fresh expression IDs or aliases: <code class=
 as a model. Inspect the executed plans: an optimizer rewrite can make the branches differ for an
 unrelated reason, allowing a test to pass even when the intended field is missing from <code class="docutils literal notranslate"><span class="pre">equals</span></code>.
 Choose inputs and query shapes that preserve the parameter difference, and traverse adaptive and
-query-stage wrappers when checking the native operator and reused exchange.</p>
+query-stage wrappers when checking the Comet operator and reused exchange.</p>
 </section>
 <section id="rust-unit-tests">
 <h4>Rust Unit Tests<a class="headerlink" href="#rust-unit-tests" title="Link to this heading">#</a></h4>
@@ -1199,7 +1200,7 @@ query-stage wrappers when checking the native operator and reused exchange.</p>
 </section>
 <section id="implementing-a-sink-operator">
 <h2>Implementing a Sink Operator<a class="headerlink" href="#implementing-a-sink-operator" title="Link to this heading">#</a></h2>
-<p>Sink operators are converted to <code class="docutils literal notranslate"><span class="pre">ScanExec</span></code> in the native plan and serve as entry points for native execution. The implementation is simpler than native operators because sink operators extend the <code class="docutils literal notranslate"><span class="pre">CometSink</span></code> base class which provides the conversion logic.</p>
+<p>Sink operators are converted to <code class="docutils literal notranslate"><span class="pre">ScanExec</span></code> in the native plan and serve as entry points for native plans. The implementation is simpler than for Rust-implemented operators because sink operators extend the <code class="docutils literal notranslate"><span class="pre">CometSink</span></code> base class which provides the conversion logic.</p>
 <section id="step-1-create-a-cometoperatorserde-implementation">
 <h3>Step 1: Create a CometOperatorSerde Implementation<a class="headerlink" href="#step-1-create-a-cometoperatorserde-implementation" title="Link to this heading">#</a></h3>
 <p>Create a new Scala file in <code class="docutils literal notranslate"><span class="pre">spark/src/main/scala/org/apache/spark/sql/comet/</span></code> (e.g., <code class="docutils literal notranslate"><span class="pre">CometYourSinkOperator.scala</span></code>):</p>
@@ -1296,13 +1297,13 @@ query-stage wrappers when checking the native operator and reused exchange.</p>
 </section>
 <section id="step-4-add-tests">
 <h3>Step 4: Add Tests<a class="headerlink" href="#step-4-add-tests" title="Link to this heading">#</a></h3>
-<p>Test that your sink operator correctly feeds data into native execution:</p>
+<p>Test that your sink operator correctly feeds data into a native plan:</p>
 <div class="highlight-scala notranslate"><div class="highlight"><pre><span></span><span class="n">test</span><span class="p">(</span><span class="s">"your sink operator"</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
 <span class="w">  </span><span class="n">withTable</span><span class="p">(</span><span class="s">"test_table"</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
 <span class="w">    </span><span class="n">sql</span><span class="p">(</span><span class="s">"CREATE TABLE test_table(col1 INT, col2 STRING) USING parquet"</span><span class="p">)</span>
 <span class="w">    </span><span class="n">sql</span><span class="p">(</span><span class="s">"INSERT INTO test_table VALUES (1, 'a'), (2, 'b')"</span><span class="p">)</span>
 
-<span class="w">    </span><span class="c1">// Test query that uses your sink operator followed by native operators</span>
+<span class="w">    </span><span class="c1">// Test query that uses your sink operator followed by Comet operators</span>
 <span class="w">    </span><span class="n">checkSparkAnswerAndOperator</span><span class="p">(</span>
 <span class="w">      </span><span class="s">"SELECT col1 + 1 FROM (/* query that produces YourSinkExec */)"</span>
 <span class="w">    </span><span class="p">)</span>
@@ -1461,7 +1462,7 @@ copy of the operator around the one that is already there.</p>
     <ul class="visible nav section-nav flex-column">
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#overview">Overview</a><ul class="nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#types-of-comet-operators">Types of Comet Operators</a><ul class="nav section-nav flex-column">
-<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#native-operators-nativeexecs-map">1. Native Operators (<code class="docutils literal notranslate"><span class="pre">nativeExecs</span></code> map)</a></li>
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#operators-in-the-nativeexecs-map">1. Operators in the <code class="docutils literal notranslate"><span class="pre">nativeExecs</span></code> Map</a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#sink-operators-sinks-map">2. Sink Operators (<code class="docutils literal notranslate"><span class="pre">sinks</span></code> map)</a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#comet-jvm-operators">3. Comet JVM Operators</a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#local-topk-inside-a-sink">Local TopK inside a sink</a></li>
@@ -1471,7 +1472,7 @@ copy of the operator around the one that is already there.</p>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#operators-that-should-not-be-converted">Operators That Should Not Be Converted</a></li>
 </ul>
 </li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#implementing-a-native-operator">Implementing a Native Operator</a><ul class="nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#implementing-an-operator-in-rust">Implementing an Operator in Rust</a><ul class="nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#step-1-define-the-protobuf-message">Step 1: Define the Protobuf Message</a><ul class="nav section-nav flex-column">
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#add-to-the-operator-message">Add to the Operator Message</a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#define-the-operator-message">Define the Operator Message</a></li>
@@ -1486,12 +1487,12 @@ copy of the operator around the one that is already there.</p>
 </ul>
 </li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#step-3-register-the-operator">Step 3: Register the Operator</a><ul class="nav section-nav flex-column">
-<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#for-native-operators">For Native Operators</a></li>
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#for-operators-in-the-nativeexecs-map">For Operators in the <code class="docutils literal notranslate"><span class="pre">nativeExecs</span></code> Map</a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#for-sink-operators">For Sink Operators</a></li>
 </ul>
 </li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#step-4-add-configuration-entry">Step 4: Add Configuration Entry</a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#step-5-implement-the-native-operator-in-rust">Step 5: Implement the Native Operator in Rust</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#step-5-implement-the-operator-in-rust">Step 5: Implement the Operator in Rust</a><ul class="nav section-nav flex-column">
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#update-the-planner">Update the Planner</a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#implement-the-operator">Implement the Operator</a></li>
 </ul>

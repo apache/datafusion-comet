@@ -578,7 +578,7 @@ under the License.
 <h1>ANSI SQL Error Propagation in Comet<a class="headerlink" href="#ansi-sql-error-propagation-in-comet" title="Link to this heading">#</a></h1>
 <section id="overview">
 <h2>Overview<a class="headerlink" href="#overview" title="Link to this heading">#</a></h2>
-<p>Apache Comet is a native query accelerator for Apache Spark. It runs SQL expressions in
+<p>Apache Comet is a query accelerator for Apache Spark. It runs SQL expressions in
 <strong>Rust</strong> (via Apache DataFusion) instead of the JVM, which is much faster. But there’s a
 catch: when something goes wrong — say, a divide-by-zero or a type cast failure — the error
 needs to travel from Rust code all the way back to the Spark/Scala/Java world as a proper
@@ -598,7 +598,7 @@ character in the original SQL query where the error happened.</p>
         │
         │  2. Rust deserializes the plan and registers query contexts
         ▼
-   Native execution (DataFusion / Rust)
+   Rust execution (DataFusion)
         │
         │  3. An error occurs (e.g. divide by zero)
         ▼
@@ -753,8 +753,8 @@ context.</p>
 </section>
 </section>
 <hr class="docutils" />
-<section id="step-3-an-error-occurs-during-native-execution">
-<h2>Step 3: An Error Occurs During Native Execution<a class="headerlink" href="#step-3-an-error-occurs-during-native-execution" title="Link to this heading">#</a></h2>
+<section id="step-3-an-error-occurs-during-rust-execution">
+<h2>Step 3: An Error Occurs During Rust Execution<a class="headerlink" href="#step-3-an-error-occurs-during-rust-execution" title="Link to this heading">#</a></h2>
 <p>During query execution, a Rust expression might encounter something like division by zero.</p>
 <section id="the-sparkerror-enum-native-spark-expr-src-error-rs">
 <h3>The <code class="docutils literal notranslate"><span class="pre">SparkError</span></code> enum (<code class="docutils literal notranslate"><span class="pre">native/spark-expr/src/error.rs</span></code>)<a class="headerlink" href="#the-sparkerror-enum-native-spark-expr-src-error-rs" title="Link to this heading">#</a></h3>
@@ -892,8 +892,8 @@ the same exception description as a JSON document from <code class="docutils lit
 <hr class="docutils" />
 <section id="step-7-scala-converts-json-back-to-a-real-spark-exception">
 <h2>Step 7: Scala Converts JSON Back to a Real Spark Exception<a class="headerlink" href="#step-7-scala-converts-json-back-to-a-real-spark-exception" title="Link to this heading">#</a></h2>
-<p><code class="docutils literal notranslate"><span class="pre">CometExecIterator.scala</span></code> is the Scala code that drives the native execution. Every time it
-calls into the native engine for the next batch of data, it catches
+<p><code class="docutils literal notranslate"><span class="pre">CometExecIterator.scala</span></code> is the Scala code that drives the native plan. Every time it
+calls into the Rust side for the next batch of data, it catches
 <code class="docutils literal notranslate"><span class="pre">CometQueryExecutionException</span></code> and converts it:</p>
 <div class="highlight-scala notranslate"><div class="highlight"><pre><span></span><span class="c1">// spark/src/main/scala/org/apache/comet/CometExecIterator.scala</span>
 
@@ -984,7 +984,7 @@ shared by Spark 4.0, 4.1, and 4.2).</p>
 <hr class="docutils" />
 <section id="step-8-the-user-sees-a-proper-spark-error">
 <h2>Step 8: The User Sees a Proper Spark Error<a class="headerlink" href="#step-8-the-user-sees-a-proper-spark-error" title="Link to this heading">#</a></h2>
-<p>The final exception that propagates out of Spark looks exactly like what native Spark would
+<p>The final exception that propagates out of Spark looks exactly like what Spark on its own would
 produce for the same error, including the ANSI error code and the SQL pointer:</p>
 <div class="highlight-default notranslate"><div class="highlight"><pre><span></span>org.apache.spark.SparkArithmeticException: [DIVIDE_BY_ZERO] Division by zero.
 Use `try_divide` to tolerate divisor being 0 and return NULL instead.
@@ -1161,7 +1161,7 @@ maintain.</p>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#the-physicalplanner-registers-contexts-during-plan-creation">The <code class="docutils literal notranslate"><span class="pre">PhysicalPlanner</span></code> registers contexts during plan creation</a></li>
 </ul>
 </li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#step-3-an-error-occurs-during-native-execution">Step 3: An Error Occurs During Native Execution</a><ul class="nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#step-3-an-error-occurs-during-rust-execution">Step 3: An Error Occurs During Rust Execution</a><ul class="nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#the-sparkerror-enum-native-spark-expr-src-error-rs">The <code class="docutils literal notranslate"><span class="pre">SparkError</span></code> enum (<code class="docutils literal notranslate"><span class="pre">native/spark-expr/src/error.rs</span></code>)</a></li>
 </ul>
 </li>

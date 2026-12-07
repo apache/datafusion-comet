@@ -928,7 +928,7 @@ Shuffle and if that is not possible it will try to use Columnar Shuffle. If neit
 back to Spark for shuffle operations.</p>
 <section id="native-shuffle">
 <h3>Native Shuffle<a class="headerlink" href="#native-shuffle" title="Link to this heading">#</a></h3>
-<p>Comet provides a fully native shuffle implementation, which generally provides the best performance. Native shuffle
+<p>Comet provides a native shuffle implementation, which generally provides the best performance. Native shuffle
 supports <code class="docutils literal notranslate"><span class="pre">HashPartitioning</span></code>, <code class="docutils literal notranslate"><span class="pre">RangePartitioning</span></code>, and <code class="docutils literal notranslate"><span class="pre">SinglePartition</span></code>, plus <code class="docutils literal notranslate"><span class="pre">RoundRobinPartitioning</span></code> when enabled
 (see <a class="reference internal" href="../compatibility/operators.html#round-robin-partitioning"><span class="std std-ref">Round-Robin Partitioning</span></a>). Range partitioning keys must be
 scalar types. Hash partitioning keys must be scalar types unless
@@ -953,15 +953,15 @@ selected shuffle partitions and row order. Large batches pass through without a 
 <p>Comet Columnar shuffle is JVM-based and supports <code class="docutils literal notranslate"><span class="pre">HashPartitioning</span></code>, <code class="docutils literal notranslate"><span class="pre">RoundRobinPartitioning</span></code>, <code class="docutils literal notranslate"><span class="pre">RangePartitioning</span></code>, and
 <code class="docutils literal notranslate"><span class="pre">SinglePartition</span></code>. This shuffle implementation supports complex data types as partitioning keys.</p>
 <p>By default, Comet will convert a Spark <code class="docutils literal notranslate"><span class="pre">ShuffleExchangeExec</span></code> to columnar shuffle even when the shuffle’s child is a
-non-Comet (Spark) plan. The benefit is that the next query stage can start as native Comet execution, since the
+non-Comet (Spark) plan. The benefit is that the next query stage can start in the Comet pipeline, since the
 shuffle output is already in Arrow format. The cost is a row to columnar conversion at the shuffle boundary on the
 write side. To restrict columnar shuffle to cases where the child is already a Comet plan, set
 <code class="docutils literal notranslate"><span class="pre">spark.comet.shuffle.convertFromSparkPlan.enabled=false</span></code>. Shuffles whose child is a Spark plan will then be left
-as native Spark shuffles, which avoids the row to columnar conversion but means the downstream stage will also start
+as Spark’s built-in shuffles, which avoids the row to columnar conversion but means the downstream stage will also start
 on Spark.</p>
 <p>Setting <code class="docutils literal notranslate"><span class="pre">spark.comet.convert.shuffleInput.enabled=true</span></code> makes such a shuffle use native shuffle instead. Comet
 converts the child’s rows to Arrow, as the <code class="docutils literal notranslate"><span class="pre">spark.comet.convert.*</span></code> settings do for Spark scans, and shuffles the
-batches natively. With hash partitioning that is usually faster than columnar shuffle, while with range partitioning
+batches in Rust. With hash partitioning that is usually faster than columnar shuffle, while with range partitioning
 the two come out about even. This applies only where native shuffle supports the partitioning and Comet can convert
 all of the child’s columns, which rules out calendar intervals. A shuffle that hashes a string or a value computed
 from a string stays on columnar shuffle, so that it partitions rows as Spark does. The converted batches are allocated
@@ -990,7 +990,7 @@ even when both of those aggregates run on Spark.</p>
 <p>The native shuffle writer buffers a task’s output in memory and spills it to disk. By default
 (<code class="docutils literal notranslate"><span class="pre">spark.comet.shuffle.native.maxBufferBytes=0</span></code>) it spills only when the memory pool denies an allocation, so it holds
 as much of the task’s share of the off-heap pool as it can get. That can leave a sort or an aggregation in the same
-task without memory, and the large buffers it frees at the end of the task can stay resident in the native allocator,
+task without memory, and the large buffers it frees at the end of the task can stay resident in the Rust allocator,
 adding to the executor’s memory footprint.</p>
 <p>Setting <code class="docutils literal notranslate"><span class="pre">spark.comet.shuffle.native.maxBufferBytes</span></code> makes the writer spill whenever it has buffered that many bytes.
 The limit applies to each task’s writer, so it does not grow with the size of the executor. A value such as <code class="docutils literal notranslate"><span class="pre">256m</span></code>
@@ -1014,8 +1014,8 @@ its columns, and Celeborn shuffle blocks keep theirs too.
 are written as before.</p>
 <p><code class="docutils literal notranslate"><span class="pre">spark.shuffle.compress=false</span></code> disables compression for Comet’s native shuffle only. It has no effect on
 the JVM columnar shuffle writer, which always compresses spill files with the codec above. Disabling
-compression on the native path may result in faster shuffle times in certain environments, such as
-single-node setups with fast NVMe drives, at the expense of increased disk space usage.</p>
+compression on the native shuffle path may result in faster shuffle times in certain environments,
+such as single-node setups with fast NVMe drives, at the expense of increased disk space usage.</p>
 </section>
 </section>
 

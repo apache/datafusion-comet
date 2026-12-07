@@ -579,9 +579,9 @@ under the License.
 <p>This HOWTO describes how to debug JVM code and Native code concurrently. The guide assumes you have:</p>
 <ol class="arabic simple">
 <li><p>IntelliJ as the Java IDE</p></li>
-<li><p>CLion as the Native IDE. For Rust code, the CLion Rust language plugin is required. Note that the
+<li><p>CLion as the Rust IDE. For Rust code, the CLion Rust language plugin is required. Note that the
 IntelliJ Rust plugin is not sufficient.</p></li>
-<li><p>CLion/LLDB as the native debugger. CLion ships with a bundled LLDB and the Rust community has
+<li><p>CLion/LLDB as the Rust debugger. CLion ships with a bundled LLDB and the Rust community has
 its own packaging of LLDB (<code class="docutils literal notranslate"><span class="pre">lldb-rust</span></code>). Both provide a better display of Rust symbols than plain
 LLDB or the LLDB that is bundled with XCode. We will use the LLDB packaged with CLion for this guide.</p></li>
 <li><p>We will use a Comet <em>unit</em> test as the canonical use case.</p></li>
@@ -655,9 +655,9 @@ Eventually it will be cleaned up when you reboot possibly after a software updat
 </section>
 <section id="verbose-debug">
 <h2>Verbose debug<a class="headerlink" href="#verbose-debug" title="Link to this heading">#</a></h2>
-<section id="enabling-native-backtraces">
-<h3>Enabling Native Backtraces<a class="headerlink" href="#enabling-native-backtraces" title="Link to this heading">#</a></h3>
-<p>By default, Comet does not show native backtraces when exceptions happen in native code:</p>
+<section id="enabling-rust-backtraces">
+<h3>Enabling Rust Backtraces<a class="headerlink" href="#enabling-rust-backtraces" title="Link to this heading">#</a></h3>
+<p>By default, Comet does not show Rust backtraces when exceptions happen in native code:</p>
 <div class="highlight-scala notranslate"><div class="highlight"><pre><span></span><span class="n">scala</span><span class="o">&gt;</span><span class="w"> </span><span class="n">spark</span><span class="p">.</span><span class="n">sql</span><span class="p">(</span><span class="s">"my_failing_query"</span><span class="p">).</span><span class="n">show</span><span class="p">(</span><span class="kc">false</span><span class="p">)</span>
 
 <span class="mi">24</span><span class="o">/</span><span class="mi">03</span><span class="o">/</span><span class="mi">05</span><span class="w"> </span><span class="mi">17</span><span class="p">:</span><span class="mi">00</span><span class="p">:</span><span class="mi">07</span><span class="w"> </span><span class="nc">ERROR</span><span class="w"> </span><span class="nc">Executor</span><span class="p">:</span><span class="w"> </span><span class="nc">Exception</span><span class="w"> </span><span class="n">in</span><span class="w"> </span><span class="n">task</span><span class="w"> </span><span class="mf">0.0</span><span class="w"> </span><span class="n">in</span><span class="w"> </span><span class="n">stage</span><span class="w"> </span><span class="mf">0.0</span><span class="w"> </span><span class="p">(</span><span class="nc">TID</span><span class="w"> </span><span class="mi">0</span><span class="p">)</span><span class="o">/</span><span class="w"> </span><span class="mi">1</span><span class="p">]</span>
@@ -669,7 +669,7 @@ Eventually it will be cleaned up when you reboot possibly after a software updat
 <span class="w">        </span><span class="n">at</span><span class="w"> </span><span class="n">org</span><span class="p">.</span><span class="n">apache</span><span class="p">.</span><span class="n">comet</span><span class="p">.</span><span class="nc">CometExecIterator</span><span class="p">.</span><span class="n">hasNext</span><span class="p">(</span><span class="nc">CometExecIterator</span><span class="p">.</span><span class="n">scala</span><span class="p">:</span><span class="mi">126</span><span class="p">)</span>
 </pre></div>
 </div>
-<p>Comet can be built with DataFusion’s <a class="reference external" href="https://arrow.apache.org/datafusion/user-guide/example-usage.html#enable-backtraces">backtrace</a> feature enabled, which will include native back traces in <code class="docutils literal notranslate"><span class="pre">CometNativeException</span></code>.</p>
+<p>Comet can be built with DataFusion’s <a class="reference external" href="https://arrow.apache.org/datafusion/user-guide/example-usage.html#enable-backtraces">backtrace</a> feature enabled, which will include Rust backtraces in <code class="docutils literal notranslate"><span class="pre">CometNativeException</span></code>.</p>
 <p>To build Comet with this feature enabled:</p>
 <div class="highlight-shell notranslate"><div class="highlight"><pre><span></span>make<span class="w"> </span>release<span class="w"> </span><span class="nv">COMET_FEATURES</span><span class="o">=</span>backtrace
 </pre></div>
@@ -710,11 +710,11 @@ stderr of the executor where it happened, on a line starting with <code class="d
 <code class="docutils literal notranslate"><span class="pre">CometNativeException</span></code> it surfaces as carries the panic message only, because a panic can reach the
 JVM on a different thread than the one that raised it.</p>
 </section>
-<section id="native-log-configuration">
-<h3>Native log configuration<a class="headerlink" href="#native-log-configuration" title="Link to this heading">#</a></h3>
+<section id="native-side-log-configuration">
+<h3>Native-side log configuration<a class="headerlink" href="#native-side-log-configuration" title="Link to this heading">#</a></h3>
 <p>By default, Comet emits native-side logs at the <code class="docutils literal notranslate"><span class="pre">INFO</span></code> level to <code class="docutils literal notranslate"><span class="pre">stderr</span></code>.</p>
 <p>You can use the <code class="docutils literal notranslate"><span class="pre">COMET_LOG_LEVEL</span></code> environment variable to specify the log level. Supported values are: <code class="docutils literal notranslate"><span class="pre">OFF</span></code>, <code class="docutils literal notranslate"><span class="pre">ERROR</span></code>, <code class="docutils literal notranslate"><span class="pre">WARN</span></code>, <code class="docutils literal notranslate"><span class="pre">INFO</span></code>, <code class="docutils literal notranslate"><span class="pre">DEBUG</span></code>, <code class="docutils literal notranslate"><span class="pre">TRACE</span></code>.</p>
-<p>For example, to configure native logs at the <code class="docutils literal notranslate"><span class="pre">DEBUG</span></code> level on spark executor:</p>
+<p>For example, to configure native-side logs at the <code class="docutils literal notranslate"><span class="pre">DEBUG</span></code> level on spark executor:</p>
 <div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">spark</span><span class="o">.</span><span class="n">executorEnv</span><span class="o">.</span><span class="n">COMET_LOG_LEVEL</span><span class="o">=</span><span class="n">DEBUG</span>
 </pre></div>
 </div>
@@ -893,8 +893,8 @@ when <code class="docutils literal notranslate"><span class="pre">debug_assertio
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#verbose-debug">Verbose debug</a><ul class="nav section-nav flex-column">
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#enabling-native-backtraces">Enabling Native Backtraces</a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#native-log-configuration">Native log configuration</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#enabling-rust-backtraces">Enabling Rust Backtraces</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#native-side-log-configuration">Native-side log configuration</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#debugging-memory-reservations">Debugging Memory Reservations</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#dumping-native-stream-output-with-the-debug-module">Dumping native stream output with the <code class="docutils literal notranslate"><span class="pre">debug</span></code> module</a><ul class="nav section-nav flex-column">
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#example-dumping-window-operator-output">Example: dumping window operator output</a></li>

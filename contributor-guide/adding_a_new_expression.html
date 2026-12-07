@@ -663,7 +663,7 @@ encoded in the function name while the proto <code class="docutils literal notra
 <code class="docutils literal notranslate"><span class="pre">scalarFunctionExprToProtoWithReturnType(...,</span> <span class="pre">failOnError,</span> <span class="pre">...)</span></code>. The function
 must also have a dedicated match arm in
 <code class="docutils literal notranslate"><span class="pre">create_comet_physical_fun_with_eval_mode</span></code> that actually consumes the flag;
-it must not fall through to registry lookup. Existing native consumers
+it must not fall through to registry lookup. Existing Rust consumers
 include <code class="docutils literal notranslate"><span class="pre">make_decimal</span></code>, <code class="docutils literal notranslate"><span class="pre">make_date</span></code>, <code class="docutils literal notranslate"><span class="pre">make_time</span></code>, and <code class="docutils literal notranslate"><span class="pre">next_day</span></code>.</p></li>
 </ul>
 <section id="when-to-set-the-return-type-explicitly">
@@ -674,7 +674,7 @@ include <code class="docutils literal notranslate"><span class="pre">make_decima
 <span class="n">Function</span> <span class="s1">'levenshtein'</span> <span class="n">expects</span> <span class="mi">2</span> <span class="n">arguments</span> <span class="n">but</span> <span class="n">received</span> <span class="mf">3.</span>
 </pre></div>
 </div>
-<p>The classic case is <code class="docutils literal notranslate"><span class="pre">levenshtein</span></code>. Spark accepts an optional 3rd <code class="docutils literal notranslate"><span class="pre">threshold</span></code> argument, DataFusion’s built-in is 2-arg only, so the 3-arg form fails native execution unless the serde sets the return type explicitly. Other names that exist in both engines with potentially different signatures include <code class="docutils literal notranslate"><span class="pre">concat</span></code>, <code class="docutils literal notranslate"><span class="pre">coalesce</span></code>, <code class="docutils literal notranslate"><span class="pre">sha2</span></code>, and <code class="docutils literal notranslate"><span class="pre">regexp_replace</span></code>. If you are adding a function whose name is shared with <code class="docutils literal notranslate"><span class="pre">datafusion-functions</span></code>, check the upstream signature before deciding how to serialize.</p>
+<p>The classic case is <code class="docutils literal notranslate"><span class="pre">levenshtein</span></code>. Spark accepts an optional 3rd <code class="docutils literal notranslate"><span class="pre">threshold</span></code> argument, DataFusion’s built-in is 2-arg only, so the 3-arg form fails at execution time unless the serde sets the return type explicitly. Other names that exist in both engines with potentially different signatures include <code class="docutils literal notranslate"><span class="pre">concat</span></code>, <code class="docutils literal notranslate"><span class="pre">coalesce</span></code>, <code class="docutils literal notranslate"><span class="pre">sha2</span></code>, and <code class="docutils literal notranslate"><span class="pre">regexp_replace</span></code>. If you are adding a function whose name is shared with <code class="docutils literal notranslate"><span class="pre">datafusion-functions</span></code>, check the upstream signature before deciding how to serialize.</p>
 <p>To avoid the registry lookup, write a custom <code class="docutils literal notranslate"><span class="pre">CometExpressionSerde</span></code> and use <code class="docutils literal notranslate"><span class="pre">scalarFunctionExprToProtoWithReturnType</span></code>, passing the Spark expression’s declared <code class="docutils literal notranslate"><span class="pre">dataType</span></code>:</p>
 <div class="highlight-scala notranslate"><div class="highlight"><pre><span></span><span class="k">object</span><span class="w"> </span><span class="nc">CometLevenshtein</span><span class="w"> </span><span class="k">extends</span><span class="w"> </span><span class="nc">CometExpressionSerde</span><span class="p">[</span><span class="nc">Levenshtein</span><span class="p">]</span><span class="w"> </span><span class="p">{</span>
 <span class="w">  </span><span class="k">override</span><span class="w"> </span><span class="k">def</span><span class="w"> </span><span class="nf">convert</span><span class="p">(</span>
@@ -696,7 +696,7 @@ include <code class="docutils literal notranslate"><span class="pre">make_decima
 </section>
 <section id="arguments-that-spark-skips-after-a-null">
 <h4>Arguments that Spark skips after a NULL<a class="headerlink" href="#arguments-that-spark-skips-after-a-null" title="Link to this heading">#</a></h4>
-<p>A null-intolerant <code class="docutils literal notranslate"><span class="pre">BinaryExpression</span></code> or <code class="docutils literal notranslate"><span class="pre">TernaryExpression</span></code> returns NULL as soon as one of its arguments is NULL, without evaluating the arguments after it. Native execution evaluates every argument of a <code class="docutils literal notranslate"><span class="pre">ScalarFunc</span></code> over the whole batch, so an argument that can fail, such as an ANSI cast of a malformed string, would fail on rows that Spark skips. Wrap the serialized call of such an expression in <code class="docutils literal notranslate"><span class="pre">withNullShortCircuit</span></code>, as <code class="docutils literal notranslate"><span class="pre">CometArrayContains</span></code> and <code class="docutils literal notranslate"><span class="pre">CometSlice</span></code> do, after checking the conditions in its Scaladoc.</p>
+<p>A null-intolerant <code class="docutils literal notranslate"><span class="pre">BinaryExpression</span></code> or <code class="docutils literal notranslate"><span class="pre">TernaryExpression</span></code> returns NULL as soon as one of its arguments is NULL, without evaluating the arguments after it. Comet’s Rust code evaluates every argument of a <code class="docutils literal notranslate"><span class="pre">ScalarFunc</span></code> over the whole batch, so an argument that can fail, such as an ANSI cast of a malformed string, would fail on rows that Spark skips. Wrap the serialized call of such an expression in <code class="docutils literal notranslate"><span class="pre">withNullShortCircuit</span></code>, as <code class="docutils literal notranslate"><span class="pre">CometArrayContains</span></code> and <code class="docutils literal notranslate"><span class="pre">CometSlice</span></code> do, after checking the conditions in its Scaladoc.</p>
 </section>
 <section id="registering-the-expression-handler">
 <h4>Registering the Expression Handler<a class="headerlink" href="#registering-the-expression-handler" title="Link to this heading">#</a></h4>
@@ -720,8 +720,8 @@ include <code class="docutils literal notranslate"><span class="pre">make_decima
 <p>The <code class="docutils literal notranslate"><span class="pre">SupportLevel</span></code> sealed trait has three possible values:</p>
 <ul class="simple">
 <li><p><strong><code class="docutils literal notranslate"><span class="pre">Compatible(notes:</span> <span class="pre">Option[String]</span> <span class="pre">=</span> <span class="pre">None)</span></code></strong> - Comet supports this expression with full compatibility with Spark, or may have known differences in specific edge cases unlikely to affect most users. This is the default if you don’t override <code class="docutils literal notranslate"><span class="pre">getSupportLevel</span></code>.</p></li>
-<li><p><strong><code class="docutils literal notranslate"><span class="pre">Incompatible(notes:</span> <span class="pre">Option[String]</span> <span class="pre">=</span> <span class="pre">None)</span></code></strong> - Comet supports this expression but results can differ from Spark. The expression will only be used if the expression-specific config <code class="docutils literal notranslate"><span class="pre">spark.comet.expression.&lt;exprName&gt;.allowIncompatible=true</span></code> is set.</p></li>
-<li><p><strong><code class="docutils literal notranslate"><span class="pre">Unsupported(notes:</span> <span class="pre">Option[String]</span> <span class="pre">=</span> <span class="pre">None)</span></code></strong> - Comet does not support this expression under the current conditions. Spark will fall back to its native execution.</p></li>
+<li><p><strong><code class="docutils literal notranslate"><span class="pre">Incompatible(notes:</span> <span class="pre">Option[String]</span> <span class="pre">=</span> <span class="pre">None)</span></code></strong> - Comet supports this expression but results can differ from Spark. With the expression-specific config <code class="docutils literal notranslate"><span class="pre">spark.comet.expression.&lt;exprName&gt;.allowIncompatible=true</span></code>, Comet asks the serde to convert the expression. Without it, Comet tries codegen dispatch for a <code class="docutils literal notranslate"><span class="pre">CodegenDispatchFallback</span></code> serde. If neither route handles the expression, its operator falls back to Spark.</p></li>
+<li><p><strong><code class="docutils literal notranslate"><span class="pre">Unsupported(notes:</span> <span class="pre">Option[String]</span> <span class="pre">=</span> <span class="pre">None)</span></code></strong> - Comet does not support this expression under the current conditions. The operator that contains it falls back to Spark, unless a <code class="docutils literal notranslate"><span class="pre">CodegenDispatchFallback</span></code> serde routes it through codegen dispatch.</p></li>
 </ul>
 <p>All three accept an optional <code class="docutils literal notranslate"><span class="pre">notes</span></code> parameter to provide additional context that is logged for debugging.</p>
 </section>
@@ -811,8 +811,8 @@ include <code class="docutils literal notranslate"><span class="pre">make_decima
 <li><p>Based on the result:</p>
 <ul class="simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">Compatible()</span></code>: Expression proceeds to conversion</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">Incompatible()</span></code>: Expression is skipped unless <code class="docutils literal notranslate"><span class="pre">spark.comet.expression.&lt;exprName&gt;.allowIncompatible=true</span></code> is set</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">Unsupported()</span></code>: Expression is skipped and a fallback to Spark occurs</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">Incompatible()</span></code>: With <code class="docutils literal notranslate"><span class="pre">spark.comet.expression.&lt;exprName&gt;.allowIncompatible=true</span></code>, Comet asks the serde to convert the expression; without it, Comet tries codegen dispatch for a <code class="docutils literal notranslate"><span class="pre">CodegenDispatchFallback</span></code> serde. If neither route handles the expression, the containing operator falls back to Spark</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">Unsupported()</span></code>: Comet tries codegen dispatch for a <code class="docutils literal notranslate"><span class="pre">CodegenDispatchFallback</span></code> serde; otherwise, or if dispatch is unavailable, the containing operator falls back to Spark</p></li>
 </ul>
 </li>
 </ol>
@@ -855,11 +855,10 @@ include <code class="docutils literal notranslate"><span class="pre">make_decima
 </section>
 <section id="example-unsupported-note">
 <h5>Example: Unsupported note<a class="headerlink" href="#example-unsupported-note" title="Link to this heading">#</a></h5>
-<div class="highlight-scala notranslate"><div class="highlight"><pre><span></span><span class="k">object</span><span class="w"> </span><span class="nc">CometSortArray</span><span class="w"> </span><span class="k">extends</span><span class="w"> </span><span class="nc">CometExpressionSerde</span><span class="p">[</span><span class="nc">SortArray</span><span class="p">]</span><span class="w"> </span><span class="p">{</span>
+<div class="highlight-scala notranslate"><div class="highlight"><pre><span></span><span class="k">object</span><span class="w"> </span><span class="nc">CometAverage</span><span class="w"> </span><span class="k">extends</span><span class="w"> </span><span class="nc">CometAggregateExpressionSerde</span><span class="p">[</span><span class="nc">Average</span><span class="p">]</span><span class="w"> </span><span class="p">{</span>
 
 <span class="w">  </span><span class="k">override</span><span class="w"> </span><span class="k">def</span><span class="w"> </span><span class="nf">getUnsupportedReasons</span><span class="p">():</span><span class="w"> </span><span class="nc">Seq</span><span class="p">[</span><span class="nc">String</span><span class="p">]</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Seq</span><span class="p">(</span>
-<span class="w">    </span><span class="s">"Nested arrays with `Struct` or `Null` child values are not supported natively and will"</span><span class="w"> </span><span class="o">+</span>
-<span class="w">      </span><span class="s">" fall back to Spark."</span><span class="p">)</span>
+<span class="w">    </span><span class="s">"YearMonthIntervalType and DayTimeIntervalType inputs are not supported"</span><span class="p">)</span>
 
 <span class="w">  </span><span class="c1">// ... convert ...</span>
 <span class="p">}</span>
@@ -894,7 +893,7 @@ include <code class="docutils literal notranslate"><span class="pre">make_decima
 </section>
 <section id="adding-spark-side-tests-for-the-new-expression">
 <h4>Adding Spark-side Tests for the New Expression<a class="headerlink" href="#adding-spark-side-tests-for-the-new-expression" title="Link to this heading">#</a></h4>
-<p>It is important to verify that the new expression is correctly recognized by the native execution engine and matches the expected Spark behavior. The preferred way to add test coverage is to write a Comet SQL Test. This approach is simpler than writing Comet Scala Tests and makes it easy to cover many input combinations and edge cases.</p>
+<p>It is important to verify that the new expression is correctly recognized by Comet and matches the expected Spark behavior. The preferred way to add test coverage is to write a Comet SQL Test. This approach is simpler than writing Comet Scala Tests and makes it easy to cover many input combinations and edge cases.</p>
 <section id="writing-a-comet-sql-test">
 <h5>Writing a Comet SQL Test<a class="headerlink" href="#writing-a-comet-sql-test" title="Link to this heading">#</a></h5>
 <p>Create a <code class="docutils literal notranslate"><span class="pre">.sql</span></code> file under the appropriate subdirectory in <code class="docutils literal notranslate"><span class="pre">spark/src/test/resources/sql-tests/expressions/</span></code> (e.g., <code class="docutils literal notranslate"><span class="pre">string/</span></code>, <code class="docutils literal notranslate"><span class="pre">math/</span></code>, <code class="docutils literal notranslate"><span class="pre">array/</span></code>). The file should create a table with test data, then run queries that exercise the expression. Here is an example for the <code class="docutils literal notranslate"><span class="pre">unhex</span></code> expression:</p>
@@ -923,7 +922,7 @@ include <code class="docutils literal notranslate"><span class="pre">make_decima
 <span class="k">SELECT</span><span class="w"> </span><span class="n">unhex</span><span class="p">(</span><span class="s1">'48656C6C6F'</span><span class="p">),</span><span class="w"> </span><span class="n">unhex</span><span class="p">(</span><span class="s1">''</span><span class="p">),</span><span class="w"> </span><span class="n">unhex</span><span class="p">(</span><span class="k">NULL</span><span class="p">)</span>
 </pre></div>
 </div>
-<p>Each <code class="docutils literal notranslate"><span class="pre">query</span></code> block automatically runs the SQL through both Spark and Comet and compares results, and also verifies that Comet executes the expression natively (not falling back to Spark).</p>
+<p>Each <code class="docutils literal notranslate"><span class="pre">query</span></code> block automatically runs the SQL through both Spark and Comet, compares results, and checks operator coverage. That check allows Spark wrapper nodes and skips the Spark input below a <code class="docutils literal notranslate"><span class="pre">CometSparkToColumnarExec</span></code> transition, and it does not check that the expression you named survived optimization; see the note on constant folding in <a class="reference internal" href="sql-file-tests.html#cover-all-combinations-of-literal-and-column-arguments"><span class="std std-ref">Comet SQL Tests</span></a>.</p>
 <p>Run the test with:</p>
 <div class="highlight-shell notranslate"><div class="highlight"><pre><span></span>./mvnw<span class="w"> </span><span class="nb">test</span><span class="w"> </span>-Dsuites<span class="o">=</span><span class="s2">"org.apache.comet.CometSqlFileTestSuite unhex"</span><span class="w"> </span>-Dtest<span class="o">=</span>none
 </pre></div>
@@ -933,11 +932,11 @@ include <code class="docutils literal notranslate"><span class="pre">make_decima
 <section id="tips">
 <h5>Tips<a class="headerlink" href="#tips" title="Link to this heading">#</a></h5>
 <ul class="simple">
-<li><p><strong>Cover both column references and literals.</strong> Comet often uses different code paths for each. The Comet SQL Tests suite automatically disables constant folding, so all-literal queries are evaluated natively.</p></li>
+<li><p><strong>Cover both column references and literals.</strong> Comet often uses different code paths for each. The Comet SQL Tests suite automatically disables <code class="docutils literal notranslate"><span class="pre">ConstantFolding</span></code>, but other optimizer rules and Comet’s plan-time literal handling can still remove an all-literal expression, so also test the expression over a column.</p></li>
 <li><p><strong>Include edge cases</strong> such as <code class="docutils literal notranslate"><span class="pre">NULL</span></code>, empty strings, boundary values, <code class="docutils literal notranslate"><span class="pre">NaN</span></code>, and multibyte UTF-8 characters.</p></li>
 <li><p><strong>For <code class="docutils literal notranslate"><span class="pre">FLOAT</span></code> and <code class="docutils literal notranslate"><span class="pre">DOUBLE</span></code> input, include <code class="docutils literal notranslate"><span class="pre">-0.0</span></code> and a NaN with the sign bit set.</strong> <a class="reference internal" href="floating_point.html"><span class="std std-doc">Floating-Point Semantics</span></a> explains which Spark rule an expression follows and how to test it.</p></li>
 <li><p><strong>Keep one file per expression</strong> to make failures easy to locate.</p></li>
-<li><p><strong>Pin the mechanism when it depends on the input.</strong> If your serde routes some input types natively and others through the JVM codegen dispatcher, say so with <code class="docutils literal notranslate"><span class="pre">expect_native(...)</span></code> and <code class="docutils literal notranslate"><span class="pre">expect_dispatch(...)</span></code>. A plain <code class="docutils literal notranslate"><span class="pre">query</span></code> cannot tell the two apart, so without these a later change that swaps one for the other passes silently. See <a class="reference internal" href="sql-file-tests.html"><span class="std std-doc">Comet SQL Tests</span></a>.</p></li>
+<li><p><strong>Pin the mechanism when it depends on the input.</strong> If your serde routes some input types to its native implementation and others through the JVM codegen dispatcher, say so with <code class="docutils literal notranslate"><span class="pre">expect_native(...)</span></code> and <code class="docutils literal notranslate"><span class="pre">expect_dispatch(...)</span></code>. A plain <code class="docutils literal notranslate"><span class="pre">query</span></code> cannot tell the two apart, so without these a later change that swaps one for the other passes silently. See <a class="reference internal" href="sql-file-tests.html"><span class="std std-doc">Comet SQL Tests</span></a>.</p></li>
 </ul>
 </section>
 <section id="comet-scala-tests-alternative">
@@ -966,28 +965,30 @@ include <code class="docutils literal notranslate"><span class="pre">make_decima
 </div>
 <p><code class="docutils literal notranslate"><span class="pre">checkSparkAnswerAndOperator</span></code> verifies that results match Spark and that Comet did not fall back
 for the operator. It does not distinguish <em>how</em> Comet evaluated the expression. Comet has two
-accelerated paths, a native DataFusion expression and the JVM codegen dispatcher (Spark’s own
-<code class="docutils literal notranslate"><span class="pre">doGenCode</span></code> compiled into an Arrow batch kernel), and both produce Spark-matching results by
-construction.</p>
-<p>If your serde picks between them, for example returning <code class="docutils literal notranslate"><span class="pre">Unsupported</span></code> for one input type and
-relying on <code class="docutils literal notranslate"><span class="pre">CodegenDispatchFallback</span></code> to keep it in the pipeline, use <code class="docutils literal notranslate"><span class="pre">checkSparkAnswerAndImpl</span></code> so
+accelerated paths, a DataFusion expression in Rust and the JVM codegen dispatcher (Spark’s own
+<code class="docutils literal notranslate"><span class="pre">doGenCode</span></code> compiled into an Arrow batch kernel). Either can return the expected answer for the
+test input, so comparing answers alone does not establish which one ran.</p>
+<p>If your serde picks between them, for example by input type with <code class="docutils literal notranslate"><span class="pre">CodegenDispatchFallback</span></code>, or by a
+config as <code class="docutils literal notranslate"><span class="pre">lower</span></code> does with <code class="docutils literal notranslate"><span class="pre">spark.comet.caseConversion.enabled</span></code>, use <code class="docutils literal notranslate"><span class="pre">checkSparkAnswerAndImpl</span></code> so
 the choice is asserted rather than assumed:</p>
-<div class="highlight-scala notranslate"><div class="highlight"><pre><span></span><span class="n">test</span><span class="p">(</span><span class="s">"bit_length dispatches on binary and stays native on string"</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<div class="highlight-scala notranslate"><div class="highlight"><pre><span></span><span class="n">test</span><span class="p">(</span><span class="s">"lower dispatches by default and runs in Rust with case conversion enabled"</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
 <span class="w">  </span><span class="n">withTable</span><span class="p">(</span><span class="s">"t"</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
-<span class="w">    </span><span class="n">sql</span><span class="p">(</span><span class="s">"CREATE TABLE t (b BINARY, s STRING) USING parquet"</span><span class="p">)</span>
-<span class="w">    </span><span class="n">sql</span><span class="p">(</span><span class="s">"INSERT INTO t VALUES (X'48656c6c6f', 'hello'), (NULL, NULL)"</span><span class="p">)</span>
+<span class="w">    </span><span class="n">sql</span><span class="p">(</span><span class="s">"CREATE TABLE t (s STRING) USING parquet"</span><span class="p">)</span>
+<span class="w">    </span><span class="n">sql</span><span class="p">(</span><span class="s">"INSERT INTO t VALUES ('Hello'), (NULL)"</span><span class="p">)</span>
 
-<span class="w">    </span><span class="n">checkSparkAnswerAndImpl</span><span class="p">(</span><span class="n">sql</span><span class="p">(</span><span class="s">"SELECT bit_length(b) FROM t"</span><span class="p">),</span><span class="w"> </span><span class="n">dispatched</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Seq</span><span class="p">(</span><span class="s">"bit_length"</span><span class="p">))</span>
-<span class="w">    </span><span class="n">checkSparkAnswerAndImpl</span><span class="p">(</span><span class="n">sql</span><span class="p">(</span><span class="s">"SELECT bit_length(s) FROM t"</span><span class="p">),</span><span class="w"> </span><span class="n">native</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Seq</span><span class="p">(</span><span class="s">"bit_length"</span><span class="p">))</span>
+<span class="w">    </span><span class="n">checkSparkAnswerAndImpl</span><span class="p">(</span><span class="n">sql</span><span class="p">(</span><span class="s">"SELECT lower(s) FROM t"</span><span class="p">),</span><span class="w"> </span><span class="n">dispatched</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Seq</span><span class="p">(</span><span class="s">"lower"</span><span class="p">))</span>
+<span class="w">    </span><span class="n">withSQLConf</span><span class="p">(</span><span class="nc">CometConf</span><span class="p">.</span><span class="nc">COMET_CASE_CONVERSION_ENABLED</span><span class="p">.</span><span class="n">key</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="s">"true"</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">      </span><span class="n">checkSparkAnswerAndImpl</span><span class="p">(</span><span class="n">sql</span><span class="p">(</span><span class="s">"SELECT lower(s) FROM t"</span><span class="p">),</span><span class="w"> </span><span class="n">native</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Seq</span><span class="p">(</span><span class="s">"lower"</span><span class="p">))</span>
+<span class="w">    </span><span class="p">}</span>
 <span class="w">  </span><span class="p">}</span>
 <span class="p">}</span>
 </pre></div>
 </div>
 <p>Names are the expression’s <code class="docutils literal notranslate"><span class="pre">prettyName</span></code> lowercased. Naming an expression asserts both that it ran
 through the expected mechanism and that it did not run through the other one, so a serde that
-later gains a native path (or loses its dispatcher route) fails here instead of passing unnoticed.
-Prefer the SQL file equivalents, <code class="docutils literal notranslate"><span class="pre">expect_native(...)</span></code> and <code class="docutils literal notranslate"><span class="pre">expect_dispatch(...)</span></code>, when the test
-fits in a fixture.</p>
+later gains a native implementation (or loses its dispatcher route) fails here instead of passing
+unnoticed. Prefer the SQL file equivalents, <code class="docutils literal notranslate"><span class="pre">expect_native(...)</span></code> and <code class="docutils literal notranslate"><span class="pre">expect_dispatch(...)</span></code>, when
+the test fits in a fixture.</p>
 <p>When writing Comet Scala Tests with literal values (e.g., <code class="docutils literal notranslate"><span class="pre">SELECT</span> <span class="pre">my_func('literal')</span></code>), Spark’s constant folding optimizer may evaluate the expression at planning time, bypassing Comet. To prevent this, disable constant folding:</p>
 <div class="highlight-scala notranslate"><div class="highlight"><pre><span></span><span class="n">test</span><span class="p">(</span><span class="s">"my_func with literals"</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
 <span class="w">  </span><span class="n">withSQLConf</span><span class="p">(</span><span class="nc">SQLConf</span><span class="p">.</span><span class="nc">OPTIMIZER_EXCLUDED_RULES</span><span class="p">.</span><span class="n">key</span><span class="w"> </span><span class="o">-&gt;</span>
@@ -1029,8 +1030,8 @@ fits in a fixture.</p>
 <p>If you’re adding a new expression that requires custom protobuf serialization, you may need to:</p>
 <ol class="arabic simple">
 <li><p>Add a new message to the protobuf definition in <code class="docutils literal notranslate"><span class="pre">native/proto/src/proto/expr.proto</span></code></p></li>
-<li><p>Add a native expression handler in <code class="docutils literal notranslate"><span class="pre">expression_registry.rs</span></code> to deserialize the new protobuf message type and
-create a native expression</p></li>
+<li><p>Add an expression handler in <code class="docutils literal notranslate"><span class="pre">expression_registry.rs</span></code> to deserialize the new protobuf message type and
+create a DataFusion <code class="docutils literal notranslate"><span class="pre">PhysicalExpr</span></code></p></li>
 </ol>
 <p>For most expressions, you can skip this step if you’re using the existing scalar function infrastructure.</p>
 </section>
@@ -1091,8 +1092,9 @@ downstream kernels that read it via <code class="docutils literal notranslate"><
 <p>Use <code class="docutils literal notranslate"><span class="pre">datafusion_comet_common::decode_utf8_spark_lossy</span></code> (defined in <code class="docutils literal notranslate"><span class="pre">native/common/src/utils.rs</span></code>). It
 replaces each ill-formed sequence with <code class="docutils literal notranslate"><span class="pre">U+FFFD</span></code> exactly as the JVM’s <code class="docutils literal notranslate"><span class="pre">new</span> <span class="pre">String(bytes,</span> <span class="pre">UTF_8)</span></code> does,
 so Comet’s rendered output matches Spark (including the surrogate-range cases where
-<code class="docutils literal notranslate"><span class="pre">str::from_utf8_lossy</span></code> would differ). This is the decoder used by both <code class="docutils literal notranslate"><span class="pre">CAST(binary</span> <span class="pre">AS</span> <span class="pre">string)</span></code> and
-the native columnar shuffle. See the
+<code class="docutils literal notranslate"><span class="pre">str::from_utf8_lossy</span></code> would differ). Comet uses it for <code class="docutils literal notranslate"><span class="pre">CAST(binary</span> <span class="pre">AS</span> <span class="pre">string)</span></code>, the native Text
+scan, JVM shuffle’s Rust conversion of Spark rows to Arrow, and the string columns it imports from
+the JVM. See the
 <a class="reference internal" href="../user-guide/latest/compatibility/index.html"><span class="std std-doc">strings with non-UTF-8 bytes</span></a> note in the
 compatibility guide for the user-visible behavior, including the cases where decoding diverges from
 Spark.</p>

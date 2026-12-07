@@ -914,12 +914,10 @@ under the License.
 <section id="date-time-expressions">
 <h1>Date/Time Expressions<a class="headerlink" href="#date-time-expressions" title="Link to this heading">#</a></h1>
 <ul class="simple">
-<li><p><strong>TruncTimestamp (date_trunc)</strong>: In non-UTC sessions the native path is marked Incompatible and
-routes through the JVM codegen dispatcher by default, producing Spark-identical results. The
-native path is itself correct for dates within chrono-tz’s DST horizon (approximately year 2100;
-see “Date and Time Functions” below) and can be enabled by setting
-<code class="docutils literal notranslate"><span class="pre">spark.comet.expression.TruncTimestamp.allowIncompatible=true</span></code>. TimestampNTZ inputs are handled
-correctly regardless of session timezone (timezone-independent truncation).</p></li>
+<li><p><strong>TruncTimestamp (date_trunc)</strong>: In non-UTC sessions, <code class="docutils literal notranslate"><span class="pre">date_trunc</span></code> uses codegen dispatch by
+default, producing Spark-identical results. For supported inputs, set <code class="docutils literal notranslate"><span class="pre">spark.comet.expression.TruncTimestamp.allowIncompatible=true</span></code>
+to opt in to the Rust implementation; see “Date and Time Functions” and “Timezone Database
+Versions” below for where its results can differ.</p></li>
 </ul>
 <section id="date-and-time-functions">
 <h2>Date and Time Functions<a class="headerlink" href="#date-and-time-functions" title="Link to this heading">#</a></h2>
@@ -927,9 +925,6 @@ correctly regardless of session timezone (timezone-independent truncation).</p><
 far in the future (approximately beyond year 2100). This is because Comet uses the chrono-tz library for
 timezone calculations, which has limited support for Daylight Saving Time (DST) rules beyond the IANA
 time zone database’s explicit transitions.</p>
-<p>For dates within a reasonable range (approximately 1970-2100), Comet’s date and time functions are compatible
-with Spark. For dates beyond this range, functions that involve timezone-aware calculations (such as
-<code class="docutils literal notranslate"><span class="pre">date_trunc</span></code> with timezone-aware timestamps) may produce results with incorrect DST offsets.</p>
 <p>If you need to process dates far in the future with accurate timezone handling, consider:</p>
 <ul class="simple">
 <li><p>Using timezone-naive types (<code class="docutils literal notranslate"><span class="pre">timestamp_ntz</span></code>) when timezone conversion is not required</p></li>
@@ -937,10 +932,10 @@ with Spark. For dates beyond this range, functions that involve timezone-aware c
 </ul>
 <section id="timezone-database-versions">
 <h3>Timezone Database Versions<a class="headerlink" href="#timezone-database-versions" title="Link to this heading">#</a></h3>
-<p>Comet’s native code converts between instants and local time with the IANA timezone database that
+<p>Comet’s Rust code converts between instants and local time with the IANA timezone database that
 chrono-tz compiles into the Comet library. Spark uses the JVM’s timezone database (<code class="docutils literal notranslate"><span class="pre">tzdb.dat</span></code>), whose
 version depends on the JDK build and on whether its timezone data has been updated. When the two versions
-have different rules for a timezone, local times that Comet computes natively for that timezone can differ
+have different rules for a timezone, local times that Comet computes in Rust for that timezone can differ
 from Spark’s for the affected dates. That covers <code class="docutils literal notranslate"><span class="pre">hour</span></code>, casts between timestamps and strings or dates,
 <code class="docutils literal notranslate"><span class="pre">date_trunc</span></code>, and parsing strings as timestamps. Comet logs a warning at startup when the two versions
 differ.</p>

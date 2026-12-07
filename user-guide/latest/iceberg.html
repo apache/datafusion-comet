@@ -912,14 +912,14 @@ under the License.
 <li><p><strong><a class="reference internal" href="#native-reader">Reading</a></strong>: the native Iceberg reader scans the table’s data and delete
 files in Rust. It is enabled by default.</p></li>
 <li><p><strong><a class="reference internal" href="#writes">Writing</a></strong>: with <code class="docutils literal notranslate"><span class="pre">spark.comet.write.iceberg.enabled=true</span></code>, Comet writes the data
-files of eligible writes natively. It is disabled by default.</p></li>
+files of eligible writes in Rust. It is disabled by default.</p></li>
 </ul>
 <p>This page covers both, followed by the <a class="reference internal" href="#known-issues">known issues</a>. Behavior that applies to
 Parquet files in general is documented on the <a class="reference internal" href="parquet.html"><span class="std std-doc">Parquet</span></a> page.</p>
 <section id="native-reader">
 <h2>Native Reader<a class="headerlink" href="#native-reader" title="Link to this heading">#</a></h2>
 <p>Comet’s native Iceberg reader relies on reflection to extract <code class="docutils literal notranslate"><span class="pre">FileScanTask</span></code>s from Iceberg, which are
-then serialized to Comet’s native execution engine (see
+then serialized and passed to Comet’s Rust code (see
 <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/2528">PR #2528</a>).</p>
 <p>The example below uses Spark’s package downloader to retrieve Comet 1.3.0-SNAPSHOT and Iceberg
 1.8.1, but Comet has been tested with Iceberg 1.5, 1.8, 1.9, 1.10, and 1.11. The native Iceberg
@@ -970,7 +970,7 @@ which overrides the default. See <a class="reference internal" href="../../contr
 <li><p>Encrypted v3 tables using 128-bit or 256-bit AES-GCM data keys (requires Iceberg 1.11 or newer).
 Iceberg-Java unwraps the key envelope on the driver during planning and stores the plaintext data
 key in each file’s <code class="docutils literal notranslate"><span class="pre">key_metadata</span></code>, which the native reader uses directly, so no KMS integration is
-needed on the native side. Iceberg-Java also permits 192-bit data keys; those tables fall back to
+needed on the Rust side. Iceberg-Java also permits 192-bit data keys; those tables fall back to
 Spark (no AES-192-GCM in the underlying crypto).</p></li>
 </ul>
 <p><strong>Schema and data types:</strong></p>
@@ -1001,8 +1001,9 @@ Spark (no AES-192-GCM in the underlying crypto).</p></li>
 </ul>
 <p>NULL checks on struct, array, and map columns still use native scans and return correct
 results, but are not pushed into iceberg-rust, which binds accessors only for primitive fields.
-These residuals provide no native row-group pruning, nor do conjunctions containing them;
-safe partial pruning is tracked in <a class="reference external" href="https://github.com/apache/datafusion-comet/issues/5883">#5883</a>.</p>
+These residuals provide no row-group pruning in the native scan, nor do conjunctions containing
+them; safe partial pruning is tracked in
+<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/5883">#5883</a>.</p>
 <p>A data file can store a narrower type than its column: <code class="docutils literal notranslate"><span class="pre">INT</span></code> values in a <code class="docutils literal notranslate"><span class="pre">BIGINT</span></code> column or <code class="docutils literal notranslate"><span class="pre">FLOAT</span></code>
 values in a <code class="docutils literal notranslate"><span class="pre">DOUBLE</span></code> column written before a type promotion, or <code class="docutils literal notranslate"><span class="pre">TINYINT</span></code>, <code class="docutils literal notranslate"><span class="pre">SMALLINT</span></code>, or <code class="docutils literal notranslate"><span class="pre">FLOAT</span></code>
 values in a file added by <code class="docutils literal notranslate"><span class="pre">add_files</span></code>, <code class="docutils literal notranslate"><span class="pre">migrate</span></code>, <code class="docutils literal notranslate"><span class="pre">snapshot</span></code>, or the Java API. When a filter compares an <code class="docutils literal notranslate"><span class="pre">INT</span></code>, <code class="docutils literal notranslate"><span class="pre">BIGINT</span></code>, or <code class="docutils literal notranslate"><span class="pre">DOUBLE</span></code> column
@@ -1132,7 +1133,7 @@ input), which combines several input partitions into one task, sends that task o
 <li><p>v3 tables with columns that declare an initial default value</p></li>
 <li><p>v3 column types the native reader cannot read (<code class="docutils literal notranslate"><span class="pre">geometry</span></code>, <code class="docutils literal notranslate"><span class="pre">geography</span></code>, <code class="docutils literal notranslate"><span class="pre">unknown</span></code>), and
 <code class="docutils literal notranslate"><span class="pre">variant</span></code> columns the query reads (on Spark 4.0+, a table whose <code class="docutils literal notranslate"><span class="pre">variant</span></code> columns are not
-projected is read natively)</p></li>
+projected is read by the native reader)</p></li>
 <li><p>Encrypted tables with 192-bit data keys (no AES-192-GCM in the underlying crypto)</p></li>
 <li><p>Delete files in a format other than Parquet or Puffin (Avro or ORC positional/equality deletes)</p></li>
 <li><p>Equality deletes keyed on a field nested in a struct</p></li>
@@ -1161,7 +1162,7 @@ uses the table’s schema history, so the fallback stays after those files are r
 <code class="docutils literal notranslate"><span class="pre">schema.name-mapping.default</span></code>, including tables imported with <code class="docutils literal notranslate"><span class="pre">snapshot</span></code>, <code class="docutils literal notranslate"><span class="pre">migrate</span></code>, or
 <code class="docutils literal notranslate"><span class="pre">add_files</span></code> (<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/6790">#6790</a>). The native reader
 does not apply name mappings to nested fields. Queries that read only primitive columns can
-still run natively. The fallback remains while the property is set, even if the data files
+still run in Comet. The fallback remains while the property is set, even if the data files
 have since been rewritten with field IDs. Iceberg’s nullness rules are separate from the
 Parquet legacy setting; <a class="reference external" href="https://github.com/apache/datafusion-comet/issues/6934">#6934</a> tracks
 the reader update and review of this fallback</p></li>
@@ -1173,7 +1174,7 @@ column the same name)</p></li>
 succeeds, without falling back are listed under <a class="reference internal" href="#known-issues">Known Issues</a>.</p>
 <p>Writes are not covered by this list. By default Spark plans Iceberg writes with its own V2 write
 operator, and iceberg-java writes the data files. With <code class="docutils literal notranslate"><span class="pre">spark.comet.write.iceberg.enabled=true</span></code>,
-Comet plans an Iceberg write with its split-operator plan and writes eligible data files natively;
+Comet plans an Iceberg write with its split-operator plan and writes eligible data files in Rust;
 see <a class="reference internal" href="#writes">Writes</a> for the plan, the native writer, and when each applies.</p>
 </section>
 <section id="iceberg-udfs">
@@ -1188,7 +1189,7 @@ partitioning.</p></li>
 during compaction.</p></li>
 </ul>
 <p><a class="reference internal" href="scala_java_udfs.html"><span class="std std-doc">Scala UDF and Java UDF Support</span></a> is enabled by default
-(<code class="docutils literal notranslate"><span class="pre">spark.comet.exec.scalaUDF.codegen.enabled=true</span></code>), so these UDFs run through native execution and
+(<code class="docutils literal notranslate"><span class="pre">spark.comet.exec.scalaUDF.codegen.enabled=true</span></code>), so these UDFs run through codegen dispatch and
 the project, exchange, and sort operators around them stay on the Comet path end-to-end. Setting
 <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.scalaUDF.codegen.enabled=false</span></code> causes the enclosing operator to fall back to
 Spark, which forces a columnar-to-row roundtrip and demotes the surrounding shuffle from
@@ -1197,13 +1198,13 @@ Spark, which forces a columnar-to-row roundtrip and demotes the surrounding shuf
 <section id="iceberg-system-functions">
 <h3>Iceberg system functions<a class="headerlink" href="#iceberg-system-functions" title="Link to this heading">#</a></h3>
 <p>Iceberg’s system functions <code class="docutils literal notranslate"><span class="pre">bucket</span></code>, <code class="docutils literal notranslate"><span class="pre">truncate</span></code>, <code class="docutils literal notranslate"><span class="pre">years</span></code>, <code class="docutils literal notranslate"><span class="pre">months</span></code>, <code class="docutils literal notranslate"><span class="pre">days</span></code>, and <code class="docutils literal notranslate"><span class="pre">hours</span></code> (the SQL
-form of its partition transforms, for example <code class="docutils literal notranslate"><span class="pre">SELECT</span> <span class="pre">system.bucket(16,</span> <span class="pre">id)</span> <span class="pre">FROM</span> <span class="pre">t</span></code>) run natively.
+form of its partition transforms, for example <code class="docutils literal notranslate"><span class="pre">SELECT</span> <span class="pre">system.bucket(16,</span> <span class="pre">id)</span> <span class="pre">FROM</span> <span class="pre">t</span></code>) run in Rust.
 Spark binds them as static invocations of Iceberg’s per-type implementations under
 <code class="docutils literal notranslate"><span class="pre">org.apache.iceberg.spark.functions</span></code>, and Comet recognizes those classes wherever the expression
 appears: in a projection, a filter, a sort key, or the hash partitioning of a shuffle. The
 exception is a call nested inside an expression that Comet runs through the JVM codegen
 dispatcher, such as <code class="docutils literal notranslate"><span class="pre">map(...)</span></code>. That makes the operator fall back to Spark.</p>
-<p>The native kernels reproduce Iceberg’s Java semantics exactly rather than approximately:</p>
+<p>The Rust kernels reproduce Iceberg’s Java semantics exactly rather than approximately:</p>
 <ul class="simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">bucket</span></code> hashes the spec’s byte encoding of each value (8-byte little-endian for integers, dates,
 and timestamps; UTF-8 for strings; raw bytes for binary; the minimal big-endian two’s complement
@@ -1220,12 +1221,12 @@ magnitude, so the result can need one more digit than the column’s precision a
 <code class="docutils literal notranslate"><span class="pre">truncate(10,</span> <span class="pre">v)</span></code> on a <code class="docutils literal notranslate"><span class="pre">decimal(18,4)</span></code> value of <code class="docutils literal notranslate"><span class="pre">-99999999999999.9999</span></code> is
 <code class="docutils literal notranslate"><span class="pre">-100000000000000.0000</span></code>, which has 19 digits. Iceberg’s <code class="docutils literal notranslate"><span class="pre">TruncateDecimal</span></code> hands that oversized
 value back unchanged and Spark turns it into null only when the row is materialized. An Arrow
-<code class="docutils literal notranslate"><span class="pre">Decimal128(precision,</span> <span class="pre">scale)</span></code> array has no encoding for that intermediate, so a native kernel
+<code class="docutils literal notranslate"><span class="pre">Decimal128(precision,</span> <span class="pre">scale)</span></code> array has no encoding for that intermediate, so a Rust kernel
 would have to null it during evaluation, which changes what an enclosing predicate or hash sees.
-Every other <code class="docutils literal notranslate"><span class="pre">truncate</span></code> input type, and <code class="docutils literal notranslate"><span class="pre">bucket</span></code> on decimals, runs natively.</p>
+Every other <code class="docutils literal notranslate"><span class="pre">truncate</span></code> input type, and <code class="docutils literal notranslate"><span class="pre">bucket</span></code> on decimals, runs in Rust.</p>
 <p>This matters most for writes. A partitioned table with the default <code class="docutils literal notranslate"><span class="pre">write.distribution-mode</span></code>
 (<code class="docutils literal notranslate"><span class="pre">hash</span></code>) is planned with a shuffle and a local sort keyed on the partition transforms, and with
-these functions native the whole sub-plan feeding the <a class="reference internal" href="#writes">native Iceberg writer</a>
+these functions Rust-implemented, the whole sub-plan feeding the <a class="reference internal" href="#writes">native Iceberg writer</a>
 stays in Comet. A <code class="docutils literal notranslate"><span class="pre">numBuckets</span></code> or <code class="docutils literal notranslate"><span class="pre">width</span></code> argument that is not a positive integer literal makes
 the expression fall back to Spark.</p>
 </section>
@@ -1238,8 +1239,8 @@ the expression fall back to Spark.</p>
 <section id="writes">
 <h2>Writes<a class="headerlink" href="#writes" title="Link to this heading">#</a></h2>
 <p>With <code class="docutils literal notranslate"><span class="pre">spark.comet.write.iceberg.enabled=true</span></code>, Comet plans Iceberg writes with the split-operator
-plan described below, and writes the data files of each eligible write natively with iceberg-rust.
-A write that is not eligible falls back to iceberg-java’s writer. Natively written files differ
+plan described below, and writes the data files of each eligible write with iceberg-rust.
+A write that is not eligible falls back to iceberg-java’s writer. The native writer’s files differ
 from iceberg-java’s in the ways listed under <a class="reference internal" href="#accepted-divergences">Accepted divergences</a>.</p>
 <p>The setting is off by default, so Spark plans its own write operator and iceberg-java writes every
 data file. Validate the native writer against your own workloads before enabling it, including
@@ -1266,7 +1267,7 @@ Iceberg commit (including commit-time validation), outside AQE, exactly once.</p
 <p>The split moves data-file writing inside AQE and separates it from the commit, which gives Comet
 a step to replace: when the write passes the eligibility check below, the <code class="docutils literal notranslate"><span class="pre">IcebergWrite</span></code>
 operator’s per-task Parquet write is delegated to
-<a class="reference external" href="https://github.com/apache/iceberg-rust">iceberg-rust</a> via Comet’s native execution pipeline
+<a class="reference external" href="https://github.com/apache/iceberg-rust">iceberg-rust</a> via Comet’s Rust code
 (<a class="reference external" href="https://github.com/apache/datafusion-comet/pull/5361">#5361</a>). A write that does not pass keeps
 <code class="docutils literal notranslate"><span class="pre">IcebergWrite</span></code>, and iceberg-java writes its data files; only the plan shape changes.</p>
 </section>
@@ -1279,7 +1280,7 @@ configuration (the table’s <code class="docutils literal notranslate"><span cl
 <code class="docutils literal notranslate"><span class="pre">fs.s3a.*</span></code> settings translated from the effective Hadoop configuration carried by the table’s
 <code class="docutils literal notranslate"><span class="pre">FileIO</span></code>, including catalog-specific <code class="docutils literal notranslate"><span class="pre">hadoop.*</span></code> overrides, since <code class="docutils literal notranslate"><span class="pre">HadoopFileIO</span></code> carries its S3
 configuration in the Hadoop Configuration rather than in <code class="docutils literal notranslate"><span class="pre">FileIO</span></code> properties), and per-task IDs —
-into the serialized native plan. On each task, iceberg-rust writes the Parquet files and
+into the serialized Rust plan. On each task, iceberg-rust writes the Parquet files and
 returns its <code class="docutils literal notranslate"><span class="pre">DataFile</span></code> metadata packed as a single in-memory Iceberg V2 data manifest; the JVM
 decodes those bytes with Iceberg’s own <code class="docutils literal notranslate"><span class="pre">ManifestFiles.read</span></code>, re-derives each file’s manifest
 metrics from the written Parquet footer with Iceberg’s <code class="docutils literal notranslate"><span class="pre">MetricsConfig</span></code> logic (so metrics modes,
@@ -1289,8 +1290,8 @@ post-write — snapshot assignment, manifest-list aggregation, commit validation
 is untouched: <code class="docutils literal notranslate"><span class="pre">IcebergCommit</span></code> performs the normal <code class="docutils literal notranslate"><span class="pre">BatchWrite.commit</span></code>.</p>
 <p>For <code class="docutils literal notranslate"><span class="pre">ResolvingFileIO</span></code>, Hadoop settings are taken from the delegate opening the data location.
 An S3 location handled by <code class="docutils literal notranslate"><span class="pre">S3FileIO</span></code> uses its initialized FileIO properties, so Hadoop options
-on the wrapper do not change the native endpoint or encryption settings. If that delegate cannot
-be resolved, the write falls back to iceberg-java.</p>
+on the wrapper do not change the native writer’s endpoint or encryption settings. If that delegate
+cannot be resolved, the write falls back to iceberg-java.</p>
 <p>Before a task opens a partition’s first file, it holds the partition’s initial rows in memory
 to choose which columns to dictionary-encode using parquet-mr’s size accounting (see the
 accepted divergences below). It normally waits for at least <code class="docutils literal notranslate"><span class="pre">write.parquet.page-row-limit</span></code>
@@ -1332,9 +1333,9 @@ supports:</p>
 </ul>
 <p>For an unpartitioned copy-on-write <code class="docutils literal notranslate"><span class="pre">MERGE</span></code>, the native Iceberg writer is reachable on Spark
 3.5+ when <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.mergeRows.enabled=true</span></code>. With the flag disabled, the JVM
-<code class="docutils literal notranslate"><span class="pre">MergeRowsExec</span></code> breaks the fully-native child chain required by <code class="docutils literal notranslate"><span class="pre">CometIcebergWriteExec</span></code>.
-On Spark 4.1+, the native MergeRows path also preserves the semantic counters required by the
-summary-aware writer commit contract.</p>
+<code class="docutils literal notranslate"><span class="pre">MergeRowsExec</span></code> breaks the chain of Comet operators required below <code class="docutils literal notranslate"><span class="pre">CometIcebergWriteExec</span></code>.
+On Spark 4.1+, Comet’s Rust-implemented MergeRows also preserves the semantic counters required by
+the summary-aware writer commit contract.</p>
 <p>For copy-on-write row-level DML, the mechanism differs by Spark version: on Spark 4.0+ the
 analyzer emits operation-coded rows that Comet’s writer dispatches through <code class="docutils literal notranslate"><span class="pre">ReplaceData</span></code>’s
 projections, while on Spark 3.5 the rewritten rows are written as a plain row stream. The
@@ -1355,7 +1356,7 @@ changes.</p>
 <li><p><code class="docutils literal notranslate"><span class="pre">spark.comet.write.iceberg.enabled</span></code> is <code class="docutils literal notranslate"><span class="pre">false</span></code> (the default) and the testing setting
 <code class="docutils literal notranslate"><span class="pre">spark.comet.write.iceberg.splitOperator.enabled</span></code>, which Comet 1.1.0 documented as a user setting,
 is not on;</p></li>
-<li><p>Comet is disabled (<code class="docutils literal notranslate"><span class="pre">spark.comet.enabled=false</span></code>), or its native execution is
+<li><p>Comet is disabled (<code class="docutils literal notranslate"><span class="pre">spark.comet.enabled=false</span></code>), or its operators are
 (<code class="docutils literal notranslate"><span class="pre">spark.comet.exec.enabled=false</span></code>);</p></li>
 <li><p>Comet is in plan-only mode (<code class="docutils literal notranslate"><span class="pre">spark.comet.explain.planOnly.enabled=true</span></code>);</p></li>
 <li><p>the write is neither an Iceberg <code class="docutils literal notranslate"><span class="pre">SparkWrite</span></code> nor a supported Iceberg position-delta write;</p></li>
@@ -1378,13 +1379,13 @@ trade-off, only no plan change.</p>
 per-task Parquet write is delegated to <a class="reference external" href="https://github.com/apache/iceberg-rust">iceberg-rust</a>.
 The native writer must produce the same outcome as iceberg-java — the same Parquet features,
 statistics, and manifest metadata — so a write is only eligible when every table property it
-depends on is one the native path reproduces exactly, and additionally only when the plan
-feeding the write is fully Comet-native. For a partitioned table that plan includes the hash
-distribution and local sort Iceberg requests on its partition transforms; those stay native
+depends on is one the native writer reproduces exactly, and additionally only when the plan
+feeding the write runs entirely in Comet. For a partitioned table that plan includes the hash
+distribution and local sort Iceberg requests on its partition transforms; those stay in Comet
 because the transforms themselves have native implementations (see
 <a class="reference internal" href="#iceberg-system-functions">Iceberg system functions</a>). Ineligible writes run through
 iceberg-java unchanged, with the reason reported as a fall-back reason in Comet’s extended EXPLAIN
-output. A write that runs natively shows <code class="docutils literal notranslate"><span class="pre">CometIcebergWrite</span></code> under <code class="docutils literal notranslate"><span class="pre">IcebergCommit</span></code> in the physical
+output. A native write shows <code class="docutils literal notranslate"><span class="pre">CometIcebergWrite</span></code> under <code class="docutils literal notranslate"><span class="pre">IcebergCommit</span></code> in the physical
 plan; an ineligible write keeps <code class="docutils literal notranslate"><span class="pre">IcebergWrite</span></code>.</p>
 <p>The native writer reads its input as Arrow batches from a Comet operator, so the write’s input
 must itself run in Comet. A write whose input is a local relation, such as <code class="docutils literal notranslate"><span class="pre">INSERT</span> <span class="pre">...</span> <span class="pre">VALUES</span></code> or
@@ -1414,7 +1415,7 @@ iceberg-java resolves per-write options and <code class="docutils literal notran
 <td><p><code class="docutils literal notranslate"><span class="pre">1</span></code>, <code class="docutils literal notranslate"><span class="pre">2</span></code> or <code class="docutils literal notranslate"><span class="pre">3</span></code> (on <code class="docutils literal notranslate"><span class="pre">3</span></code>, writes that carry row lineage fall back; see below)</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">write.parquet.compression-codec</span></code> / <code class="docutils literal notranslate"><span class="pre">compression-level</span></code> / <code class="docutils literal notranslate"><span class="pre">row-group-size-bytes</span></code> / <code class="docutils literal notranslate"><span class="pre">page-size-bytes</span></code> / <code class="docutils literal notranslate"><span class="pre">page-row-limit</span></code> / <code class="docutils literal notranslate"><span class="pre">dict-size-bytes</span></code></p></td>
-<td><p>the codec must be a name iceberg-java accepts (<code class="docutils literal notranslate"><span class="pre">uncompressed</span></code>, <code class="docutils literal notranslate"><span class="pre">snappy</span></code>, <code class="docutils literal notranslate"><span class="pre">gzip</span></code>, <code class="docutils literal notranslate"><span class="pre">lz4</span></code>, <code class="docutils literal notranslate"><span class="pre">zstd</span></code>, <code class="docutils literal notranslate"><span class="pre">brotli</span></code>, matched case-insensitively and without trimming; <code class="docutils literal notranslate"><span class="pre">none</span></code> is ORC’s spelling and falls back, as do <code class="docutils literal notranslate"><span class="pre">lzo</span></code> and <code class="docutils literal notranslate"><span class="pre">lz4_raw</span></code>, which iceberg-java accepts but the native writer cannot write); the sizes/limit must be positive Java ints (<code class="docutils literal notranslate"><span class="pre">Integer.parseInt</span></code> semantics — no trimming, no values past <code class="docutils literal notranslate"><span class="pre">Int.MaxValue</span></code> — matching iceberg-java, whose writer fails on anything else); <code class="docutils literal notranslate"><span class="pre">compression-level</span></code> must be a Java int within the native writer’s per-codec range (zstd 1–22, gzip 0–9, brotli 0–11; ignored by both writers for snappy/lz4/uncompressed) — iceberg-java never validates the level, so an out-of-range value falls back rather than becoming a native task failure; <code class="docutils literal notranslate"><span class="pre">brotli</span></code> needs Hadoop’s <code class="docutils literal notranslate"><span class="pre">BrotliCodec</span></code> class on the classpath (see below)</p></td>
+<td><p>the codec must be a name iceberg-java accepts (<code class="docutils literal notranslate"><span class="pre">uncompressed</span></code>, <code class="docutils literal notranslate"><span class="pre">snappy</span></code>, <code class="docutils literal notranslate"><span class="pre">gzip</span></code>, <code class="docutils literal notranslate"><span class="pre">lz4</span></code>, <code class="docutils literal notranslate"><span class="pre">zstd</span></code>, <code class="docutils literal notranslate"><span class="pre">brotli</span></code>, matched case-insensitively and without trimming; <code class="docutils literal notranslate"><span class="pre">none</span></code> is ORC’s spelling and falls back, as do <code class="docutils literal notranslate"><span class="pre">lzo</span></code> and <code class="docutils literal notranslate"><span class="pre">lz4_raw</span></code>, which iceberg-java accepts but the native writer cannot write); the sizes/limit must be positive Java ints (<code class="docutils literal notranslate"><span class="pre">Integer.parseInt</span></code> semantics — no trimming, no values past <code class="docutils literal notranslate"><span class="pre">Int.MaxValue</span></code> — matching iceberg-java, whose writer fails on anything else); <code class="docutils literal notranslate"><span class="pre">compression-level</span></code> must be a Java int within the native writer’s per-codec range (zstd 1–22, gzip 0–9, brotli 0–11; ignored by both writers for snappy/lz4/uncompressed) — iceberg-java never validates the level, so an out-of-range value falls back rather than failing the task in the native writer; <code class="docutils literal notranslate"><span class="pre">brotli</span></code> needs Hadoop’s <code class="docutils literal notranslate"><span class="pre">BrotliCodec</span></code> class on the classpath (see below)</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">write.parquet.row-group-check-min-record-count</span></code></p></td>
 <td><p>unset or <code class="docutils literal notranslate"><span class="pre">100</span></code> (the default); a value iceberg-java cannot parse as a Java int, such as one with whitespace, falls back</p></td>
@@ -1489,7 +1490,7 @@ is rejected on the write side); and <code class="docutils literal notranslate"><
 <code class="docutils literal notranslate"><span class="pre">GCSFileIO</span></code> (for a <code class="docutils literal notranslate"><span class="pre">ResolvingFileIO</span></code>, the delegate it instantiates for that location,
 which is a <code class="docutils literal notranslate"><span class="pre">HadoopFileIO</span></code> when the GCS <code class="docutils literal notranslate"><span class="pre">FileIO</span></code> cannot be loaded or initialized). A
 <code class="docutils literal notranslate"><span class="pre">HadoopFileIO</span></code> takes its GCS credentials, endpoint and project from <code class="docutils literal notranslate"><span class="pre">fs.gs.*</span></code> in the Hadoop
-Configuration, and only <code class="docutils literal notranslate"><span class="pre">fs.s3a.*</span></code> is translated into the native <code class="docutils literal notranslate"><span class="pre">FileIO</span></code>, so the native writer
+Configuration, and only <code class="docutils literal notranslate"><span class="pre">fs.s3a.*</span></code> is translated into iceberg-rust’s <code class="docutils literal notranslate"><span class="pre">FileIO</span></code>, so the native writer
 could resolve a different storage identity or endpoint than the JVM writer would. That
 combination falls back; a <code class="docutils literal notranslate"><span class="pre">GCSFileIO</span></code> carries its <code class="docutils literal notranslate"><span class="pre">gcs.*</span></code> settings in <code class="docutils literal notranslate"><span class="pre">FileIO.properties()</span></code>,
 which are forwarded.</p>
@@ -1497,7 +1498,7 @@ which are forwarded.</p>
 configuration and <code class="docutils literal notranslate"><span class="pre">table.io().properties()</span></code>. These are separate allowlists because Hadoop S3A
 keys are translated before they reach iceberg-rust, while Iceberg <code class="docutils literal notranslate"><span class="pre">FileIO</span></code> keys are forwarded
 directly. When the FileIO exposes a Hadoop configuration, its initialized values govern both the
-gate and native translation, including after session or catalog options change. FileIO
+gate and the translation, including after session or catalog options change. FileIO
 implementations without a Hadoop configuration, such as <code class="docutils literal notranslate"><span class="pre">S3FileIO</span></code>, use only their initialized
 properties; session and catalog Hadoop options are neither checked nor forwarded. Hadoop’s built-in
 <code class="docutils literal notranslate"><span class="pre">core-default.xml</span></code> values are not treated as explicit settings, but
@@ -1548,10 +1549,10 @@ retry, delete-batching and client-preload settings are ignored, and so is <code 
 <code class="docutils literal notranslate"><span class="pre">s3.delete-enabled=false</span></code> falls back, because a failed native write task deletes the files it
 wrote, which <code class="docutils literal notranslate"><span class="pre">S3FileIO</span></code> keeps when deletes are disabled. Unknown explicit
 <code class="docutils literal notranslate"><span class="pre">fs.s3a.*</span></code>, <code class="docutils literal notranslate"><span class="pre">s3.*</span></code>, or <code class="docutils literal notranslate"><span class="pre">client.*</span></code> settings therefore fall back at planning time instead of being
-silently ignored by the native storage backend. The exception is a vendor-owned <code class="docutils literal notranslate"><span class="pre">s3.*</span></code> /
+silently ignored by the native writer’s storage backend. The exception is a vendor-owned <code class="docutils literal notranslate"><span class="pre">s3.*</span></code> /
 <code class="docutils literal notranslate"><span class="pre">client.*</span></code> property when
 <code class="docutils literal notranslate"><span class="pre">s3.comet.credential.provider.class</span></code> is configured: the provider receives the unfiltered FileIO
-bag and can consume that property. Iceberg-defined settings that the native storage path cannot
+bag and can consume that property. Iceberg-defined settings that the native writer cannot
 honour still fall back even with a provider. A per-bucket Hadoop setting counts only for the exact
 data-bucket name, so configuration for a longer dotted bucket does not by itself disable the
 native write. If Iceberg’s AWS property classes cannot be loaded, vendor <code class="docutils literal notranslate"><span class="pre">s3.*</span></code> / <code class="docutils literal notranslate"><span class="pre">client.*</span></code> keys
@@ -1562,8 +1563,8 @@ back. Copy-on-write <code class="docutils literal notranslate"><span class="pre"
 columns <code class="docutils literal notranslate"><span class="pre">_row_id</span></code> and <code class="docutils literal notranslate"><span class="pre">_last_updated_sequence_number</span></code> into the new data files, so that rewritten
 rows keep their ids, and the native writer does not write those columns. Appends, overwrites,
 <code class="docutils literal notranslate"><span class="pre">CREATE</span> <span class="pre">TABLE</span> <span class="pre">...</span> <span class="pre">AS</span> <span class="pre">SELECT</span></code> and <code class="docutils literal notranslate"><span class="pre">REPLACE</span> <span class="pre">TABLE</span> <span class="pre">...</span> <span class="pre">AS</span> <span class="pre">SELECT</span></code> write the data columns only, and
-Iceberg assigns the new rows their ids when it commits, so those run natively. Earlier Iceberg
-versions write no lineage columns, so the rule never applies to them.</p>
+Iceberg assigns the new rows their ids when it commits, so those use the native writer. Earlier
+Iceberg versions write no lineage columns, so the rule never applies to them.</p>
 <p>A format-version-1 table keeps a dropped partition field as a <code class="docutils literal notranslate"><span class="pre">void</span></code> field, and its source column
 can be dropped afterwards. A spec that mixes such a field with a live one falls back: iceberg-java
 cannot write through it either, so the write fails with iceberg-java’s own error rather than in
@@ -1584,7 +1585,7 @@ writer produce different data files: distribution and ordering settings shape th
 identically on both paths, WAP / branch / snapshot properties act on the JVM committer,
 <code class="docutils literal notranslate"><span class="pre">write.avro.*</span></code> / <code class="docutils literal notranslate"><span class="pre">write.orc.*</span></code> apply only to formats already excluded, and merge-on-read
 settings route the write through <code class="docutils literal notranslate"><span class="pre">WriteDelta</span></code>, whose task writer remains iceberg-java rather
-than the native writer. Most native eligibility rules are pinned by
+than the native writer. Most native write eligibility rules are pinned by
 <code class="docutils literal notranslate"><span class="pre">CometIcebergWriteDetectionSuite</span></code>.</p>
 <p>Manifest <code class="docutils literal notranslate"><span class="pre">DataFile</span></code> metrics are assembled on the JVM before commit: each written file’s
 metrics are re-derived from its parquet footer through the version-matched
@@ -1594,12 +1595,12 @@ bounds carried over from the native writer’s tracked state. iceberg-java’s m
 (<code class="docutils literal notranslate"><span class="pre">write.metadata.metrics.max-inferred-column-defaults</span></code>), bound truncation, and list/map bounds
 suppression — are therefore applied by iceberg-java’s own code regardless of what the native
 writer reports.</p>
-<p>iceberg-java’s writer takes these metrics from the footer it still holds in memory, but the native
-path reads each footer back from storage: two small reads per written file, one for the footer’s
-length and one for the footer itself, made one file after another before the task finishes. On S3
-or GCS each read is a GET request, so the task waits two request round trips per file. That is
-small next to uploading a large file, but a write that produces many small files, such as a fanout
-write over many partitions, pays it for every one of them.</p>
+<p>iceberg-java’s writer takes these metrics from the footer it still holds in memory, but with the
+native writer each footer is read back from storage: two small reads per written file, one for the
+footer’s length and one for the footer itself, made one file after another before the task
+finishes. On S3 or GCS each read is a GET request, so the task waits two request round trips per
+file. That is small next to uploading a large file, but a write that produces many small files,
+such as a fanout write over many partitions, pays it for every one of them.</p>
 <section id="plans-for-each-fallback">
 <h4>Plans for each fallback<a class="headerlink" href="#plans-for-each-fallback" title="Link to this heading">#</a></h4>
 <p>Each eligibility rule above is planned to be lifted, waiting on work in another project, or not
@@ -1643,7 +1644,7 @@ vector writer in iceberg-rust
 <li><p>Table encryption (<code class="docutils literal notranslate"><span class="pre">encryption.*</span></code> properties, an <code class="docutils literal notranslate"><span class="pre">EncryptingFileIO</span></code>, or Iceberg’s standard
 encryption manager) waits on iceberg-rust’s table encryption support
 (<a class="reference external" href="https://github.com/apache/iceberg-rust/issues/2034">apache/iceberg-rust#2034</a>).</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">variant</span></code> columns wait on native <code class="docutils literal notranslate"><span class="pre">VariantType</span></code> support in Comet
+<li><p><code class="docutils literal notranslate"><span class="pre">variant</span></code> columns wait on <code class="docutils literal notranslate"><span class="pre">VariantType</span></code> support in the native writer
 (<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/5433">#5433</a>, part of <a class="reference external" href="https://github.com/apache/datafusion-comet/issues/5438">#5438</a>).</p></li>
 <li><p>A negative zstd compression level waits on parquet-rs, which accepts zstd levels 1 to 22
 (<a class="reference external" href="https://github.com/apache/arrow-rs/issues/11545">apache/arrow-rs#11545</a>).</p></li>
@@ -1660,7 +1661,7 @@ ORC data file writer.</p></li>
 supplies), a <code class="docutils literal notranslate"><span class="pre">FileIO</span></code> outside the recognized classes, or a custom encryption manager. Each is
 user code that runs in the JVM, which the native writer cannot call.</p></li>
 <li><p>S3 object tags, access points, transfer acceleration, dual-stack and cross-region endpoints,
-remote signing, and custom S3A signers. Comet’s native S3 client has no equivalent for them.</p></li>
+remote signing, and custom S3A signers. The native writer’s S3 client has no equivalent for them.</p></li>
 <li><p>Any other <code class="docutils literal notranslate"><span class="pre">write.parquet.*</span></code> key, such as one a newer Iceberg version adds. The allowlist fails
 closed so that no key is silently ignored, and Comet vets each new key when it adds support for
 that Iceberg version.</p></li>
@@ -1681,7 +1682,7 @@ write and no JVM reader could read the files, so falling back keeps iceberg-java
 <p>Eligibility is decided entirely at plan time. That includes the reflection surface: every
 iceberg-java class, method, and constructor the executor-side commit-message assembly uses is
 eagerly resolved by the eligibility gate on the driver, so an Iceberg release that moves any
-of them declines the native path with a fall-back reason instead of failing tasks mid-write.
+of them declines the native write with a fall-back reason instead of failing tasks mid-write.
 Once planned, the physical plan is fixed — there is no per-task re-decision or runtime switch
 back to the JVM writer.</p>
 <p>When a native write fails partway through a task (an object-store error, a data-dependent cast
@@ -1689,7 +1690,7 @@ failure), the error propagates as an ordinary Spark task failure and Spark’s t
 re-executes it — through the native writer again. Retries cannot collide: each attempt’s task
 attempt id is embedded in its data file names.</p>
 <p>The native writer’s buffers are charged to Comet’s memory pool, the off-heap budget Comet’s other
-native operators draw on, where iceberg-java’s buffers sit on the JVM heap. A fanout write keeps a
+Rust operators draw on, where iceberg-java’s buffers sit on the JVM heap. A fanout write keeps a
 data file open for every partition a task writes to. Each open file holds the row group it is
 writing in memory, up to <code class="docutils literal notranslate"><span class="pre">write.parquet.row-group-size-bytes</span></code>, and on S3 or GCS also the last row
 group it flushed, which is uploaded once the next one is complete or the file closes. Each
@@ -1713,17 +1714,17 @@ larger <code class="docutils literal notranslate"><span class="pre">spark.memory
 successful tasks — a failed task contributes none — and if the job fails, the driver-side
 commit operator aborts without committing anything. A failed task attempt also deletes the
 data files it created, as iceberg-java’s writer abort does. The native writer records every
-location it hands to a file writer, and cleanup has no ownership gap. Native keeps its cleanup
-guard armed after yielding the output batch. The JVM reads those locations into a task failure
-listener first, then polls the native output to EOF; that EOF is the acknowledgement that lets
-native disarm. A failure in this narrow handoff window can therefore trigger best-effort deletion
-on both sides, which is harmless. The native guard still covers a failed write, a task torn down
-before the write completed — for example because the operator feeding it threw — and a failure
-encoding the manifest or building the output batch. The handoff does not depend on decoding the
-manifest: the locations are read before the manifest is decoded, so a failure in that decode still
-cleans up. Cleanup never masks the original failure; anything it misses is invisible to every
-reader, since readers resolve files through committed manifests only, and is reclaimed by Iceberg’s
-normal <code class="docutils literal notranslate"><span class="pre">remove_orphan_files</span></code> maintenance.</p>
+location it hands to a file writer, and cleanup has no ownership gap. The native writer keeps its
+cleanup guard armed after yielding the output batch. The JVM reads those locations into a task
+failure listener first, then polls the native writer’s output to EOF; that EOF is the
+acknowledgement that lets the native writer disarm. A failure in this narrow handoff window can
+therefore trigger best-effort deletion on both sides, which is harmless. The native writer’s guard
+still covers a failed write, a task torn down before the write completed — for example because the
+operator feeding it threw — and a failure encoding the manifest or building the output batch. The
+handoff does not depend on decoding the manifest: the locations are read before the manifest is
+decoded, so a failure in that decode still cleans up. Cleanup never masks the original failure;
+anything it misses is invisible to every reader, since readers resolve files through committed
+manifests only, and is reclaimed by Iceberg’s normal <code class="docutils literal notranslate"><span class="pre">remove_orphan_files</span></code> maintenance.</p>
 <p>When one task fails, the tasks that had already completed leave committed-nothing data files
 too. The committer collects each task’s commit message as that task finishes, so on a job
 failure it aborts with the completed messages and deletes their data files through the table
@@ -1748,8 +1749,8 @@ individually below).</p>
 <p>No Iceberg reader bases a planning or correctness decision on these; they change the bytes of
 a data file but not what any reader computes from it:</p>
 <ul class="simple">
-<li><p>Footer key-value metadata differs: native files carry an <code class="docutils literal notranslate"><span class="pre">ARROW:schema</span></code> entry and no
-<code class="docutils literal notranslate"><span class="pre">iceberg.schema</span></code> entry; iceberg-java files are the opposite.</p></li>
+<li><p>Footer key-value metadata differs: files from the native writer carry an <code class="docutils literal notranslate"><span class="pre">ARROW:schema</span></code> entry
+and no <code class="docutils literal notranslate"><span class="pre">iceberg.schema</span></code> entry; iceberg-java files are the opposite.</p></li>
 <li><p>The Parquet root schema element is named <code class="docutils literal notranslate"><span class="pre">arrow_schema</span></code> (iceberg-java: <code class="docutils literal notranslate"><span class="pre">table</span></code>).</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">created_by</span></code> reads <code class="docutils literal notranslate"><span class="pre">Apache</span> <span class="pre">Iceberg</span> <span class="pre">&lt;version&gt;</span> <span class="pre">(Comet)</span></code>, where iceberg-java’s files carry
 parquet-mr’s version string.</p></li>
@@ -1768,8 +1769,8 @@ uses the rows collected so far. In a fanout write, all partitions share this thr
 each partition still buffering can make its choice before it has a full first page. Later
 rows could have changed parquet-mr’s decision, so this difference is not limited to columns
 close to the size cut-off. Where the page size rather than <code class="docutils literal notranslate"><span class="pre">write.parquet.page-row-limit</span></code> ends a
-column’s first page, the native page ends at the first row past parquet-mr’s size threshold,
-while parquet-mr only ends it at its next periodic size check, so a column close to the
+column’s first page, the native writer’s page ends at the first row past parquet-mr’s size
+threshold, while parquet-mr only ends it at its next periodic size check, so a column close to the
 cut-off can be decided the other way. Close to the cut-off both encodings take about the same
 space. A column that keeps its dictionary and later fills it falls back to plain on both
 writers, but parquet-rs’s dictionary page then holds every entry, where parquet-mr’s holds
@@ -1809,8 +1810,8 @@ documented ordering, but the manifest entry order becomes the scan-task order an
 order of an unordered <code class="docutils literal notranslate"><span class="pre">SELECT</span> <span class="pre">*</span></code>. On a format-version 3 table it also decides which row ids the
 commit gives each file’s rows, so the same rows can get different <code class="docutils literal notranslate"><span class="pre">_row_id</span></code> values from the two
 writers. The ids are unique either way, and across tasks iceberg-java’s own assignment already
-depends on the order in which the tasks finish. Only the sorted order is reproducible on the
-native path: the order the native writer closes its files in depends on the order rows arrive in
+depends on the order in which the tasks finish. Only the sorted order is reproducible with the
+native writer: the order the native writer closes its files in depends on the order rows arrive in
 and on which partitions it closes early to free memory. Clustered and unpartitioned writes append
 in creation order on both paths and are unaffected.</p></li>
 <li><p>Compressed page bytes are implementation-defined: the codec and any explicit level are
@@ -1848,16 +1849,16 @@ iceberg-java’s <em>writer-tracked</em> state would have recorded, and both are
 <ul class="simple">
 <li><p>Float/double bounds involving zero may differ in sign: parquet-rs normalises footer
 statistics to min <code class="docutils literal notranslate"><span class="pre">-0.0</span></code> / max <code class="docutils literal notranslate"><span class="pre">+0.0</span></code> (the parquet-format recommendation), while
-iceberg-java’s writer-tracked bounds preserve the exact sign it saw. The native path’s
+iceberg-java’s writer-tracked bounds preserve the exact sign it saw. The footer-derived
 manifest bounds inherit the normalised values — a strictly conservative widening that cannot
 change pruning decisions.</p></li>
 <li><p>On Iceberg 1.9+, manifest <code class="docutils literal notranslate"><span class="pre">value_counts</span></code> / <code class="docutils literal notranslate"><span class="pre">null_value_counts</span></code> for float/double columns
 nested under a nullable struct count rows whose parent struct is null (they come from the
-parquet footer), while iceberg-java’s writer-tracked counts do not. The native counts are the
+parquet footer), while iceberg-java’s writer-tracked counts do not. The footer counts are the
 correct ones. iceberg-java’s counts leave out rows whose struct is null. When every non-null
 struct in a file holds a value, iceberg-java records a null count of 0, and <code class="docutils literal notranslate"><span class="pre">IS</span> <span class="pre">NULL</span></code> prunes a
 file that contains matching rows
-(<a class="reference external" href="https://github.com/apache/iceberg/issues/17561">apache/iceberg#17561</a>). The native counts
+(<a class="reference external" href="https://github.com/apache/iceberg/issues/17561">apache/iceberg#17561</a>). The footer counts
 never prune such a file. <code class="docutils literal notranslate"><span class="pre">IS</span> <span class="pre">NOT</span> <span class="pre">NULL</span></code> pruning is the same for both.</p></li>
 </ul>
 <p>All content not listed above — the logical data, statistics values, and manifest metadata —
@@ -1875,10 +1876,10 @@ its tracking issue. The cases where Comet falls back to Spark are listed under
 <a class="reference internal" href="#current-limitations">Current limitations</a> and <a class="reference internal" href="#when-comet-falls-back-to-spark-s-write-operator">When Comet falls back to Spark’s write
 operator</a>. Storage-specific issues are listed under
 the <a class="reference internal" href="datasources.html#s3-limitations"><span class="std std-ref">S3</span></a> and <a class="reference internal" href="datasources.html#azure-limitations"><span class="std std-ref">Azure</span></a> limitations.</p>
-<p>Which entries apply depends on which native paths are enabled:</p>
+<p>Which entries apply depends on which of these features are enabled:</p>
 <div class="pst-scrollable-table-container"><table class="table">
 <thead>
-<tr class="row-odd"><th class="head"><p>Native path</p></th>
+<tr class="row-odd"><th class="head"><p>Feature</p></th>
 <th class="head"><p>Setting</p></th>
 <th class="head"><p>Default</p></th>
 </tr>
@@ -1921,8 +1922,8 @@ back, which can resolve a column to a different field id
 <h3>Writes that differ from Spark<a class="headerlink" href="#writes-that-differ-from-spark" title="Link to this heading">#</a></h3>
 <p>The native Iceberg writer is disabled by default. With <code class="docutils literal notranslate"><span class="pre">spark.comet.write.iceberg.enabled=true</span></code>,
 no known native write differs from Spark.</p>
-<p>The physical differences that every native data file has, and why they are safe, are listed in
-<a class="reference internal" href="#accepted-divergences">Accepted divergences</a>.</p>
+<p>The physical differences that every data file from the native writer has, and why they are safe,
+are listed in <a class="reference internal" href="#accepted-divergences">Accepted divergences</a>.</p>
 </section>
 <section id="reads-that-fail-where-spark-succeeds">
 <h3>Reads that fail where Spark succeeds<a class="headerlink" href="#reads-that-fail-where-spark-succeeds" title="Link to this heading">#</a></h3>

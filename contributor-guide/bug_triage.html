@@ -628,7 +628,7 @@ appropriate label from the table below.</p>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">priority:high</span></code></p></td>
 <td><p>Orange</p></td>
 <td><p>Crashes, panics, segfaults, major functional breakage affecting production workloads</p></td>
-<td><p>Native engine panic, JVM segfault, NPE on supported code path</p></td>
+<td><p>Rust panic, JVM segfault, NPE on supported code path</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">priority:medium</span></code></p></td>
 <td><p>Yellow</p></td>
@@ -649,7 +649,7 @@ appropriate label from the table below.</p>
 <ol class="arabic simple">
 <li><p><strong>Can this bug cause silent wrong results?</strong> If yes → <code class="docutils literal notranslate"><span class="pre">priority:critical</span></code>. These are the most
 dangerous bugs because users may not notice the incorrect output.</p></li>
-<li><p><strong>Does this bug crash the JVM or native engine?</strong> If yes → <code class="docutils literal notranslate"><span class="pre">priority:high</span></code>. Crashes are
+<li><p><strong>Does this bug crash the JVM or native code?</strong> If yes → <code class="docutils literal notranslate"><span class="pre">priority:high</span></code>. Crashes are
 disruptive but at least visible to the user.</p></li>
 <li><p><strong>Does this bug break a feature or cause significant performance degradation?</strong> If yes →
 <code class="docutils literal notranslate"><span class="pre">priority:medium</span></code>. The user can work around it (e.g., falling back to Spark) but it impacts
@@ -684,7 +684,7 @@ help contributors find bugs in their area of expertise.</p>
 <td><p>Native writer (Parquet and other formats)</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">area:shuffle</span></code></p></td>
-<td><p>Shuffle (JVM and native)</p></td>
+<td><p>Shuffle (JVM and native shuffle)</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">area:aggregation</span></code></p></td>
 <td><p>Hash aggregates, aggregate expressions</p></td>
@@ -766,7 +766,7 @@ Examples include:</p>
 </section>
 <section id="crash-bugs-priority-high">
 <h3>Crash Bugs (<code class="docutils literal notranslate"><span class="pre">priority:high</span></code>)<a class="headerlink" href="#crash-bugs-priority-high" title="Link to this heading">#</a></h3>
-<p>These are bugs where the native engine panics, segfaults, or throws an unhandled exception.
+<p>These are bugs where native code panics, segfaults, or throws an unhandled exception.
 Common patterns include:</p>
 <ul class="simple">
 <li><p><strong>All-scalar inputs:</strong> Some expressions assume at least one columnar input and panic when all

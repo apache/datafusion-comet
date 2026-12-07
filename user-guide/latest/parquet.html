@@ -907,12 +907,12 @@ under the License.
 -->
 <section id="parquet">
 <h1>Parquet<a class="headerlink" href="#parquet" title="Link to this heading">#</a></h1>
-<p>Comet’s Parquet scan offloads decoding to native code (Rust, through DataFusion) and produces Arrow
+<p>Comet’s Parquet scan offloads decoding to Rust (through DataFusion) and produces Arrow
 batches for the rest of the plan. Comet falls back to Spark when the scan cannot be converted, for
 example because the schema holds an unsupported type or the query uses one of the features listed
-below. When the scan falls back to Spark, enabling <code class="docutils literal notranslate"><span class="pre">spark.comet.convert.parquet.enabled</span></code> converts
-the data into Arrow format immediately, so the Comet pipeline can take over after the scan, although
-the conversion may not be efficient.</p>
+below. When the scan falls back to Spark, <code class="docutils literal notranslate"><span class="pre">spark.comet.convert.parquet.enabled</span></code> allows Comet to
+convert the output of an eligible Spark scan to Arrow, so the Comet pipeline can take over after the
+scan, although the conversion may not be efficient.</p>
 <p>This page covers what the scan supports, where its results can differ from Spark, how to tune it,
 and the known issues. Parquet files managed by Apache Iceberg are read by the native Iceberg
 reader, described on the <a class="reference internal" href="iceberg.html"><span class="std std-doc">Iceberg</span></a> page. Reading from object stores and HDFS is
@@ -978,12 +978,12 @@ duplicate names; inference across files can depend on merge order.
 Resolution is tracked in <a class="reference external" href="https://github.com/apache/datafusion-comet/issues/5884">#5884</a>,
 with mixed-type behavior in <a class="reference external" href="https://github.com/apache/datafusion-comet/issues/5964">#5964</a>.</p></li>
 <li><p>Invalid UTF-8 bytes in <code class="docutils literal notranslate"><span class="pre">STRING</span></code> columns. Spark permits arbitrary byte sequences in a <code class="docutils literal notranslate"><span class="pre">STRING</span></code>
-column (for example from <code class="docutils literal notranslate"><span class="pre">CAST(X'C1'</span> <span class="pre">AS</span> <span class="pre">STRING)</span></code>), but Comet’s native execution path is built on
+column (for example from <code class="docutils literal notranslate"><span class="pre">CAST(X'C1'</span> <span class="pre">AS</span> <span class="pre">STRING)</span></code>), but the Comet pipeline is built on
 Arrow, whose string type is strictly UTF-8. Reading a Parquet file whose <code class="docutils literal notranslate"><span class="pre">STRING</span></code> column contains
 non-UTF-8 bytes fails with <code class="docutils literal notranslate"><span class="pre">Parquet</span> <span class="pre">error:</span> <span class="pre">encountered</span> <span class="pre">non</span> <span class="pre">UTF-8</span> <span class="pre">data</span></code>. Disable Comet for the
 query, or cast the column to <code class="docutils literal notranslate"><span class="pre">BINARY</span></code> before persisting, if you need to preserve non-UTF-8 bytes.
-By contrast, Comet decodes non-UTF-8 bytes at the JVM-to-native Arrow FFI boundaries using
-JVM-compatible replacement semantics. This covers native query input from the JVM-exported Arrow
+By contrast, Comet decodes non-UTF-8 bytes at the JVM-to-Rust Arrow FFI boundaries using
+JVM-compatible replacement semantics. This covers input to Rust plans from the JVM-exported Arrow
 stream (including JVM scans, shuffle reads, and <code class="docutils literal notranslate"><span class="pre">mapInArrow</span></code>), columnar-to-row conversion, JVM
 UDF results, and the native text scan (which replaces invalid bytes in each line’s <code class="docutils literal notranslate"><span class="pre">value</span></code> with
 U+FFFD). It does not change the native Parquet reader: rejecting invalid UTF-8 there remains
@@ -1044,7 +1044,7 @@ rejected correctly, but the resulting Spark error message reads
 <code class="docutils literal notranslate"><span class="pre">Encountered</span> <span class="pre">error</span> <span class="pre">while</span> <span class="pre">reading</span> <span class="pre">file</span> <span class="pre">.</span> <span class="pre">Data</span> <span class="pre">type</span> <span class="pre">mismatches…</span></code> (note the empty path). Behavior is
 consistent across Spark versions. See
 <a class="reference external" href="https://github.com/apache/datafusion-comet/issues/4316">#4316</a>.</p></li>
-<li><p><strong>Spark 3.x: extra <code class="docutils literal notranslate"><span class="pre">SparkException</span></code> layer in the cause chain</strong>. The native error is translated to a
+<li><p><strong>Spark 3.x: extra <code class="docutils literal notranslate"><span class="pre">SparkException</span></code> layer in the cause chain</strong>. The Rust error is translated to a
 <code class="docutils literal notranslate"><span class="pre">SparkException</span></code> whose cause is <code class="docutils literal notranslate"><span class="pre">SchemaColumnConvertNotSupportedException</span></code> (matching what Spark would
 throw); on Spark 3.x the executor / task error handling re-wraps this once more on the way back to
 the driver, producing a two-level chain (<code class="docutils literal notranslate"><span class="pre">SparkException</span> <span class="pre">→</span> <span class="pre">SparkException</span> <span class="pre">→</span> <span class="pre">SchemaColumnConvertNotSupportedException</span></code>) instead of the one-level chain Spark’s own vectorized
@@ -1073,7 +1073,7 @@ its cause chain than Spark’s error.</p></li>
 </section>
 <section id="writing">
 <h2>Writing<a class="headerlink" href="#writing" title="Link to this heading">#</a></h2>
-<p>Comet can also write Parquet files natively. The native Parquet writer is for testing only and
+<p>Comet can also write Parquet files in Rust. The native Parquet writer is for testing only and
 should not be used in production. It is disabled by default and enabled with
 <code class="docutils literal notranslate"><span class="pre">spark.comet.write.parquet.enabled=true</span></code>. It handles only non-partitioned, non-bucketed writes;
 partitioned and bucketed writes fall back to Spark, as do writes with
@@ -1150,10 +1150,10 @@ issue. The cases where Comet falls back to Spark are listed under <a class="refe
 tables have their own list under the Iceberg page’s <a class="reference internal" href="iceberg.html#known-issues"><span class="std std-ref">Known Issues</span></a>.
 Storage-specific issues are listed under the <a class="reference internal" href="datasources.html#s3-limitations"><span class="std std-ref">S3</span></a> and
 <a class="reference internal" href="datasources.html#azure-limitations"><span class="std std-ref">Azure</span></a> limitations.</p>
-<p>Which entries apply depends on which native paths are enabled:</p>
+<p>Which entries apply depends on which of these features are enabled:</p>
 <div class="pst-scrollable-table-container"><table class="table">
 <thead>
-<tr class="row-odd"><th class="head"><p>Native path</p></th>
+<tr class="row-odd"><th class="head"><p>Feature</p></th>
 <th class="head"><p>Setting</p></th>
 <th class="head"><p>Default</p></th>
 </tr>

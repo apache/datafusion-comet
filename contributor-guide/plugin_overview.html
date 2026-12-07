@@ -648,15 +648,15 @@ local execution, which runs a whole qualifying query as one native graph in a si
 when the application uses a local master. See <a class="reference internal" href="local-execution.html"><span class="std std-doc">Local Execution</span></a>.</p>
 <section id="phase-1-cometscanrule">
 <h3>Phase 1: CometScanRule<a class="headerlink" href="#phase-1-cometscanrule" title="Link to this heading">#</a></h3>
-<p><code class="docutils literal notranslate"><span class="pre">CometScanRule</span></code> replaces any Parquet scans with Comet operators. There are different paths for Spark v1 and v2 data sources.</p>
-<p>When reading from Parquet v1 data sources, Comet replaces <code class="docutils literal notranslate"><span class="pre">FileSourceScanExec</span></code> with a <code class="docutils literal notranslate"><span class="pre">CometScanExec</span></code>, and for v2
-data sources, <code class="docutils literal notranslate"><span class="pre">BatchScanExec</span></code> is replaced with <code class="docutils literal notranslate"><span class="pre">CometBatchScanExec</span></code>. In both cases, Comet replaces Spark’s Parquet
-reader with a custom vectorized Parquet reader. This is similar to Spark’s vectorized Parquet reader used by the v2
-Parquet data source but leverages native code for decoding Parquet row groups directly into Arrow format.</p>
+<p><code class="docutils literal notranslate"><span class="pre">CometScanRule</span></code> replaces supported scans with Comet operators. There are different paths for Spark v1 and v2 data sources.</p>
+<p>When reading from Parquet v1 data sources, Comet replaces <code class="docutils literal notranslate"><span class="pre">FileSourceScanExec</span></code> with a <code class="docutils literal notranslate"><span class="pre">CometScanExec</span></code>, and for eligible
+CSV, Text, and Iceberg v2 data sources, <code class="docutils literal notranslate"><span class="pre">BatchScanExec</span></code> is replaced with <code class="docutils literal notranslate"><span class="pre">CometBatchScanExec</span></code>. Operator conversion then turns
+these into native scans. The native Parquet scan reads files with DataFusion’s Parquet reader, which decodes Parquet
+row groups directly into Arrow format.</p>
 <p>Comet only supports a subset of data types and will fall back to Spark’s scan if unsupported types
-exist. Comet can still accelerate the rest of the query execution in this case because <code class="docutils literal notranslate"><span class="pre">CometSparkToColumnarExec</span></code> will
-convert the output from Spark’s scan to Arrow arrays. Note that both <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.enabled=true</span></code> and
-<code class="docutils literal notranslate"><span class="pre">spark.comet.convert.parquet.enabled=true</span></code> must be set to enable this conversion.</p>
+exist. If Spark reads Parquet instead, Comet can convert the scan’s output to Arrow with
+<code class="docutils literal notranslate"><span class="pre">CometSparkToColumnarExec</span></code> when the schema is supported and <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.enabled</span></code> and
+<code class="docutils literal notranslate"><span class="pre">spark.comet.convert.parquet.enabled</span></code> are both enabled.</p>
 <p>Refer to the <a class="reference external" href="https://datafusion.apache.org/comet/user-guide/datatypes.html">Supported Spark Data Types</a> section
 in the contributor guide to see a list of currently supported data types.</p>
 </section>
@@ -709,7 +709,7 @@ only when it is serialized as a <code class="docutils literal notranslate"><span
 the Comet shuffle a query stage, and Comet supports its output types. <code class="docutils literal notranslate"><span class="pre">ShuffleScanExec</span></code> pulls compressed Arrow IPC
 blocks from the JVM and decodes them in Rust (see <a class="reference internal" href="#shuffle-reads">Shuffle Reads</a>). Otherwise, including without
 Adaptive Query Execution and for operators that run their own Rust plans such as <code class="docutils literal notranslate"><span class="pre">CometTakeOrderedAndProjectExec</span></code>, the
-shuffle is read as batches through <code class="docutils literal notranslate"><span class="pre">ScanExec</span></code>. The Parquet, Iceberg, and CSV scans read their files in Rust.</p>
+shuffle is read as batches through <code class="docutils literal notranslate"><span class="pre">ScanExec</span></code>. The Parquet, Iceberg, CSV, and Text scans read their files in Rust.</p>
 <p><code class="docutils literal notranslate"><span class="pre">CometNativeExec</span></code> creates a <code class="docutils literal notranslate"><span class="pre">CometExecIterator</span></code> and applies this iterator to the input RDD
 partitions. Each call to <code class="docutils literal notranslate"><span class="pre">CometExecIterator.next()</span></code> will invoke <code class="docutils literal notranslate"><span class="pre">Native.executePlan</span></code>. Once the plan finishes
 executing, the resulting Arrow batches are imported into the JVM using Arrow FFI.</p>

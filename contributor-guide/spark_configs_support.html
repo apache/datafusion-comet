@@ -584,12 +584,13 @@ verification has been performed, and any known gaps.</p>
 <p>The status column uses these values:</p>
 <ul class="simple">
 <li><p><strong>Supported</strong> – Comet honors every value of the config within the Comet pipeline and
-produces results matching Spark. The execution path may be native or use the JVM codegen
-dispatcher, as noted for each config.</p></li>
-<li><p><strong>Partial</strong> – Comet runs natively for some values of the config but falls back to
-Spark for others, or runs natively but with documented incompatibilities.</p></li>
-<li><p><strong>Falls back</strong> – Comet does not run the affected expressions natively under this
-config and always defers to Spark.</p></li>
+produces results matching Spark. The execution path may be Rust-implemented or use the JVM
+codegen dispatcher, as noted for each config.</p></li>
+<li><p><strong>Partial</strong> – Comet keeps the affected expressions in the Comet pipeline for some values
+of the config but falls back to Spark for others, or keeps them in the Comet pipeline but
+with documented incompatibilities.</p></li>
+<li><p><strong>Falls back</strong> – Comet does not run the affected expressions in the Comet pipeline under
+this config and always defers to Spark.</p></li>
 <li><p><strong>Unaudited</strong> – the config’s interaction with Comet has not yet been verified.</p></li>
 </ul>
 </section>
@@ -626,8 +627,8 @@ config and always defers to Spark.</p></li>
 least one result is <code class="docutils literal notranslate"><span class="pre">null</span></code>, <code class="docutils literal notranslate"><span class="pre">exists</span></code> returns <code class="docutils literal notranslate"><span class="pre">null</span></code> when the config is <code class="docutils literal notranslate"><span class="pre">true</span></code> and <code class="docutils literal notranslate"><span class="pre">false</span></code> when it
 is <code class="docutils literal notranslate"><span class="pre">false</span></code>. A matching element still returns <code class="docutils literal notranslate"><span class="pre">true</span></code>, while a null input array still returns
 <code class="docutils literal notranslate"><span class="pre">null</span></code>, under either value.</p>
-<p><strong>Comet status.</strong> With the setting <code class="docutils literal notranslate"><span class="pre">true</span></code> (the default), <code class="docutils literal notranslate"><span class="pre">CometArrayExists</span></code> runs a lambda whose body Comet
-supports natively under DataFusion’s <code class="docutils literal notranslate"><span class="pre">array_any_match</span></code>, which has the same three-valued result: NULL when no
+<p><strong>Comet status.</strong> With the setting <code class="docutils literal notranslate"><span class="pre">true</span></code> (the default), <code class="docutils literal notranslate"><span class="pre">CometArrayExists</span></code> runs an eligible lambda in Rust
+as DataFusion’s <code class="docutils literal notranslate"><span class="pre">array_any_match</span></code>, which has the same three-valued result: NULL when no
 element matches but the predicate was NULL for some. With the setting <code class="docutils literal notranslate"><span class="pre">false</span></code>, and for every other lambda,
 <code class="docutils literal notranslate"><span class="pre">CometArrayExists</span></code> routes Spark’s <code class="docutils literal notranslate"><span class="pre">ArrayExists</span></code> expression through the JVM codegen dispatcher. The dispatcher
 evaluates the Spark expression carrying the captured <code class="docutils literal notranslate"><span class="pre">followThreeValuedLogic</span></code> value inside the Comet pipeline, so
@@ -676,9 +677,9 @@ policy-independent cases and routes policy-sensitive expressions through Spark�
 expression code via the Arrow-direct codegen dispatcher. In particular,
 <code class="docutils literal notranslate"><span class="pre">to_timestamp</span></code>, <code class="docutils literal notranslate"><span class="pre">to_timestamp_ntz</span></code>, <code class="docutils literal notranslate"><span class="pre">to_date</span></code>, <code class="docutils literal notranslate"><span class="pre">try_to_date</span></code>, and
 <code class="docutils literal notranslate"><span class="pre">try_to_timestamp</span></code> are rewritten by Spark to <code class="docutils literal notranslate"><span class="pre">Cast</span></code> or <code class="docutils literal notranslate"><span class="pre">GetTimestamp</span></code> before Comet
-sees the plan. Supported casts run natively, while <code class="docutils literal notranslate"><span class="pre">GetTimestamp</span></code> runs through the
+sees the plan. Supported casts run in Rust, while <code class="docutils literal notranslate"><span class="pre">GetTimestamp</span></code> runs through the
 codegen dispatcher and therefore preserves Spark’s selected parser policy inside the
-Comet pipeline. Other affected expressions use a mixture of native, codegen-dispatch,
+Comet pipeline. Other affected expressions use a mixture of Rust-implemented, codegen-dispatch,
 and fallback paths:</p>
 <ul class="simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">date_format</span></code> is <code class="docutils literal notranslate"><span class="pre">Compatible</span></code> only for a small whitelist of formats under UTC; the
@@ -692,13 +693,13 @@ string-input overload routes through the codegen dispatcher and preserves Spark�
 selected parser policy.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">to_unix_timestamp</span></code> routes through the codegen dispatcher.</p></li>
 </ul>
-<p>If a Comet contributor adds native string-format parsing or extends the date_format
+<p>If a Comet contributor adds Rust string-format parsing or extends the date_format
 whitelist, this audit should be revisited and the policy must be honored explicitly.</p>
 <p><strong>Test coverage.</strong> <code class="docutils literal notranslate"><span class="pre">spark/src/test/resources/sql-tests/expressions/datetime/</span></code>:</p>
 <ul class="simple">
 <li><p>One ConfigMatrix file per originally audited expression covering convergent
 inputs under <code class="docutils literal notranslate"><span class="pre">LEGACY,CORRECTED,EXCEPTION</span></code> (<code class="docutils literal notranslate"><span class="pre">*_time_parser_policy.sql</span></code>).
-<code class="docutils literal notranslate"><span class="pre">try_to_date</span></code>, added in Spark 4.1, has native-coverage tests in
+<code class="docutils literal notranslate"><span class="pre">try_to_date</span></code>, added in Spark 4.1, is tested in
 <code class="docutils literal notranslate"><span class="pre">try_datetime.sql</span></code> but has not yet been added to the parser-policy matrix.</p></li>
 <li><p>Per-policy files locking in divergent behavior:</p>
 <ul>

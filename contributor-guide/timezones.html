@@ -581,8 +581,9 @@ aimed at contributors working on datetime expressions, casts, scans, or any nati
 produces or consumes timestamp columns. For user-facing differences from Spark, see the
 datetime and cast sections of the
 <a class="reference internal" href="../user-guide/latest/compatibility/expressions/index.html"><span class="std std-doc">Expression Compatibility</span></a> pages, and the
-<a class="reference internal" href="../user-guide/latest/parquet.html"><span class="std std-doc">Parquet</span></a> notes. Known bugs are tracked in
-<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/6335">#6335</a>.</p>
+<a class="reference internal" href="../user-guide/latest/parquet.html"><span class="std std-doc">Parquet</span></a> notes. The closed epic
+<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/6335">#6335</a> lists the timezone bugs an audit
+found and links the related issues, some of which are still open.</p>
 <p>The short version: Comet never converts timestamp values at the JVM/native boundary. The session
 timezone is not part of a value. It travels with each timezone-aware expression and is applied
 inside the kernel that needs it.</p>
@@ -687,8 +688,8 @@ JVM to its declared type, and the shuffle writer’s <code class="docutils liter
 partitions, so a wrong label disappears at the next stage boundary. <code class="docutils literal notranslate"><span class="pre">CASE</span></code>, <code class="docutils literal notranslate"><span class="pre">COALESCE</span></code> and <code class="docutils literal notranslate"><span class="pre">IF</span></code>
 cast a branch whose Arrow type differs from the others to a common type (<code class="docutils literal notranslate"><span class="pre">coerce_branch</span></code> in
 <code class="docutils literal notranslate"><span class="pre">native/spark-expr/src/conditional_funcs/case_when.rs</span></code>). For a timestamp that cast only changes the
-label, so a mislabelled branch does not fail there either. A test that only projects the result
-passes. The label only matters when the result is compared or feeds another native expression.</p>
+label, so a mislabelled branch does not fail there either. Comparing projected values alone can
+miss a wrong label. Strict timestamp-label checks validate the output batch directly.</p>
 </section>
 </section>
 <section id="how-the-session-timezone-reaches-native-code">
@@ -720,8 +721,10 @@ timezone and then return the result labelled <code class="docutils literal notra
 <p>DataFusion’s own datetime functions take their timezone from the argument’s label, or from
 <code class="docutils literal notranslate"><span class="pre">datafusion.execution.time_zone</span></code>, which Comet leaves unset. Wiring one of them in for a
 timezone-aware Spark expression therefore evaluates it in UTC, unless the session timezone is
-passed explicitly. For example, <code class="docutils literal notranslate"><span class="pre">to_char</span></code> formats in the input’s label, which is why <code class="docutils literal notranslate"><span class="pre">date_format</span></code>
-runs natively only in UTC sessions.</p>
+passed explicitly. For example, <code class="docutils literal notranslate"><span class="pre">to_char</span></code> formats in the input’s label. In UTC sessions, Comet
+uses <code class="docutils literal notranslate"><span class="pre">to_char</span></code> by default for allow-listed literal <code class="docutils literal notranslate"><span class="pre">date_format</span></code> patterns with the default string
+collation. Setting <code class="docutils literal notranslate"><span class="pre">spark.comet.expression.DateFormatClass.allowIncompatible=true</span></code> also allows
+those patterns to use <code class="docutils literal notranslate"><span class="pre">to_char</span></code> in non-UTC sessions, where it still formats in UTC.</p>
 <section id="parsing-timezone-ids">
 <h3>Parsing timezone IDs<a class="headerlink" href="#parsing-timezone-ids" title="Link to this heading">#</a></h3>
 <p>Spark resolves session timezone IDs with <code class="docutils literal notranslate"><span class="pre">ZoneId.of(id,</span> <span class="pre">ZoneId.SHORT_IDS)</span></code>, which accepts forms
@@ -731,8 +734,8 @@ such as <code class="docutils literal notranslate"><span class="pre">America/Los
 <p><code class="docutils literal notranslate"><span class="pre">CometTimeZone.nativeId</span></code> in <code class="docutils literal notranslate"><span class="pre">spark/src/main/scala/org/apache/comet/serde/CometTimeZone.scala</span></code>
 bridges the two. It normalizes the zone first, so an ID whose offset never changes becomes <code class="docutils literal notranslate"><span class="pre">UTC</span></code>
 for a zero offset, which covers <code class="docutils literal notranslate"><span class="pre">Z</span></code>, <code class="docutils literal notranslate"><span class="pre">GMT</span></code> and <code class="docutils literal notranslate"><span class="pre">Etc/UTC</span></code>, or <code class="docutils literal notranslate"><span class="pre">+HH:MM</span></code> otherwise. A short ID becomes
-its region. An offset with seconds, such as <code class="docutils literal notranslate"><span class="pre">+05:45:30</span></code>, has no native spelling, so <code class="docutils literal notranslate"><span class="pre">nativeId</span></code>
-returns <code class="docutils literal notranslate"><span class="pre">None</span></code>. The serde then reports the expression as unsupported through
+its region. An offset with seconds, such as <code class="docutils literal notranslate"><span class="pre">+05:45:30</span></code>, has no spelling that <code class="docutils literal notranslate"><span class="pre">Tz::from_str</span></code>
+accepts, so <code class="docutils literal notranslate"><span class="pre">nativeId</span></code> returns <code class="docutils literal notranslate"><span class="pre">None</span></code>. The serde then reports the expression as unsupported through
 <code class="docutils literal notranslate"><span class="pre">CometTimeZone.supportLevel</span></code>, and it runs in the codegen dispatcher or falls back to Spark.</p>
 <p>Code that takes a fast path for UTC should still compare the ID against a fixed list of UTC
 aliases, and send everything else down the general path. The list in <code class="docutils literal notranslate"><span class="pre">extract_date_part.rs</span></code> is an
@@ -744,9 +747,9 @@ example.</p>
 code uses chrono-tz, which compiles its own copy of the IANA database into libcomet
 (<code class="docutils literal notranslate"><span class="pre">chrono_tz::IANA_TZDB_VERSION</span></code>), and its precomputed DST transitions end around 2100. The two can
 disagree, both for zones whose rules changed between the two database versions and for far-future
-timestamps. When the library loads, <code class="docutils literal notranslate"><span class="pre">NativeBase</span></code> compares the native version (<code class="docutils literal notranslate"><span class="pre">getTzdataVersion</span></code>)
-with the JVM’s and logs a warning if they differ. The user guide describes the effect under
-“Timezone Database Versions” on the datetime
+timestamps. When the library loads, <code class="docutils literal notranslate"><span class="pre">NativeBase</span></code> compares the native library’s IANA database
+version (<code class="docutils literal notranslate"><span class="pre">getTzdataVersion</span></code>) with the JVM’s and logs a warning if they differ. The user guide
+describes the effect under “Timezone Database Versions” on the datetime
 <a class="reference internal" href="../user-guide/latest/compatibility/expressions/index.html"><span class="std std-doc">expression compatibility</span></a> page.</p>
 </section>
 </section>
@@ -792,7 +795,7 @@ value by a timezone:</p>
 <code class="docutils literal notranslate"><span class="pre">parquet_convert_array</span></code> in <code class="docutils literal notranslate"><span class="pre">native/core/src/parquet/</span></code>, not through Spark’s <code class="docutils literal notranslate"><span class="pre">Cast</span></code>. A Spark cast
 between <code class="docutils literal notranslate"><span class="pre">TimestampType</span></code> and <code class="docutils literal notranslate"><span class="pre">TimestampNTZType</span></code> would apply the session timezone, and the Parquet
 reader does not.</p>
-<p>Two Spark settings are not handled natively:</p>
+<p>Comet’s native Parquet scan does not handle two Spark settings:</p>
 <ul class="simple">
 <li><p>Comet disables itself for a session with <code class="docutils literal notranslate"><span class="pre">spark.sql.parquet.int96TimestampConversion=true</span></code>,
 which shifts <code class="docutils literal notranslate"><span class="pre">INT96</span></code> values written by Impala.</p></li>
@@ -812,11 +815,12 @@ not UTC.</p>
 <h2>The codegen dispatcher<a class="headerlink" href="#the-codegen-dispatcher" title="Link to this heading">#</a></h2>
 <p>Several timezone-dependent expressions have no native implementation that is compatible in every
 session, including <code class="docutils literal notranslate"><span class="pre">date_trunc</span></code>, <code class="docutils literal notranslate"><span class="pre">date_format</span></code>, <code class="docutils literal notranslate"><span class="pre">from_unixtime</span></code>, <code class="docutils literal notranslate"><span class="pre">from_utc_timestamp</span></code>,
-<code class="docutils literal notranslate"><span class="pre">to_utc_timestamp</span></code>, <code class="docutils literal notranslate"><span class="pre">make_timestamp</span></code> and <code class="docutils literal notranslate"><span class="pre">to_timestamp</span></code>. Their serdes route the cases the native
-path cannot handle through the JVM codegen dispatcher, as they do for a session timezone that
-<code class="docutils literal notranslate"><span class="pre">CometTimeZone.nativeId</span></code> cannot express. The dispatcher runs Spark’s generated code with the
-<code class="docutils literal notranslate"><span class="pre">timeZoneId</span></code> stamped on the expression, so the results match Spark, and its Arrow output is
-labelled <code class="docutils literal notranslate"><span class="pre">&quot;UTC&quot;</span></code> like everything else.</p>
+<code class="docutils literal notranslate"><span class="pre">to_utc_timestamp</span></code>, <code class="docutils literal notranslate"><span class="pre">make_timestamp</span></code> and <code class="docutils literal notranslate"><span class="pre">to_timestamp</span></code>. Their serdes route the cases that Comet’s
+Rust code cannot handle through the JVM codegen dispatcher, as they do for a session timezone that
+<code class="docutils literal notranslate"><span class="pre">CometTimeZone.nativeId</span></code> cannot express. For <code class="docutils literal notranslate"><span class="pre">make_timestamp</span></code>, and for <code class="docutils literal notranslate"><span class="pre">to_timestamp</span></code> with a
+format, that is every case. The dispatcher runs Spark’s generated code with the expression’s
+<code class="docutils literal notranslate"><span class="pre">timeZoneId</span></code>, so the results match Spark. Its Arrow output follows the timestamp-labelling rules
+above.</p>
 </section>
 <section id="guidelines">
 <h2>Guidelines<a class="headerlink" href="#guidelines" title="Link to this heading">#</a></h2>
@@ -829,7 +833,7 @@ as the default value of <code class="docutils literal notranslate"><span class="
 <li><p>Never label a <code class="docutils literal notranslate"><span class="pre">TimestampType</span></code> value with the session timezone, and never return
 <code class="docutils literal notranslate"><span class="pre">Timestamp(_,</span> <span class="pre">None)</span></code> for a <code class="docutils literal notranslate"><span class="pre">TimestampType</span></code> result.</p></li>
 <li><p>Don’t assume <code class="docutils literal notranslate"><span class="pre">&quot;UTC&quot;</span></code> is the only UTC session timezone. <code class="docutils literal notranslate"><span class="pre">Etc/UTC</span></code> is the common default, and a
-native path gated on “the session is UTC” must still return <code class="docutils literal notranslate"><span class="pre">&quot;UTC&quot;</span></code>-labelled output there.</p></li>
+Rust fast path gated on “the session is UTC” must still return <code class="docutils literal notranslate"><span class="pre">&quot;UTC&quot;</span></code>-labelled output there.</p></li>
 <li><p>Don’t apply a timezone to a <code class="docutils literal notranslate"><span class="pre">TimestampNTZType</span></code> value, except when converting it to
 <code class="docutils literal notranslate"><span class="pre">TimestampType</span></code>.</p></li>
 </ul>
@@ -843,7 +847,7 @@ can use <code class="docutils literal notranslate"><span class="pre">--</span> <
 <a class="reference internal" href="sql-file-tests.html"><span class="std std-doc">Comet SQL Tests</span></a>). <code class="docutils literal notranslate"><span class="pre">session_timezone_ids.sql</span></code> runs the forms that
 <code class="docutils literal notranslate"><span class="pre">CometTimeZone.nativeId</span></code> rewrites, such as <code class="docutils literal notranslate"><span class="pre">GMT+8</span></code>, <code class="docutils literal notranslate"><span class="pre">Z</span></code> and <code class="docutils literal notranslate"><span class="pre">PST</span></code>.</p></li>
 <li><p>Use the result, rather than only projecting it. Compare it with another timestamp, and feed it to
-<code class="docutils literal notranslate"><span class="pre">hour</span></code> or a cast to string. A wrong label only shows up there.</p></li>
+<code class="docutils literal notranslate"><span class="pre">hour</span></code> or a cast to string.</p></li>
 <li><p>Include timestamps around DST transitions, before the epoch, and before 1900, when many zones
 used local mean time offsets.</p></li>
 <li><p>Avoid dates in zones whose rules changed in recent tzdata releases unless the test needs them. A
@@ -854,7 +858,7 @@ projection over <code class="docutils literal notranslate"><span class="pre">VAL
 <li><p>When collecting timestamps in Scala tests, set <code class="docutils literal notranslate"><span class="pre">spark.sql.datetime.java8API.enabled=true</span></code>, or
 cast to strings. <code class="docutils literal notranslate"><span class="pre">java.sql.Timestamp</span></code> conversion goes through the JVM’s default timezone and the
 hybrid calendar.</p></li>
-<li><p>Check that the expression ran natively, not only that the plan has Comet operators. The codegen
+<li><p>Check that the expression ran in Rust, not only that the plan has Comet operators. The codegen
 dispatcher returns Spark’s answer from inside a Comet operator, and a dispatched expression takes
 its whole subtree with it, including children that have a native implementation. <code class="docutils literal notranslate"><span class="pre">expect_native</span></code>
 in SQL file tests and <code class="docutils literal notranslate"><span class="pre">checkSparkAnswerAndImpl</span></code> in Scala tests check which one ran.</p></li>

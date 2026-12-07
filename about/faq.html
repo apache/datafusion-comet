@@ -500,11 +500,11 @@ answered here, see <a class="reference internal" href="#where-can-i-ask-question
 <h2>Choosing Comet<a class="headerlink" href="#choosing-comet" title="Link to this heading">#</a></h2>
 <section id="how-does-comet-compare-to-other-open-source-spark-accelerators">
 <h3>How does Comet compare to other open-source Spark accelerators?<a class="headerlink" href="#how-does-comet-compare-to-other-open-source-spark-accelerators" title="Link to this heading">#</a></h3>
-<p>Several open-source projects speed up Spark by running query plans in native code. They differ in
-the engine they build on and the hardware they need.</p>
+<p>Several open-source projects speed up Spark by running query plans in engines outside the JVM. They
+differ in the engine they build on and the hardware they need.</p>
 <ul class="simple">
 <li><p><a class="reference external" href="https://gluten.apache.org/">Apache Gluten</a> is the closest to Comet in design: a Spark plugin that
-passes the parts of a plan it supports to a native engine, such as the C++ engine Velox. See
+passes the parts of a plan it supports to a C++ engine, such as Velox. See
 <a class="reference internal" href="gluten_comparison.html"><span class="std std-doc">Comparison of Comet and Gluten</span></a>.</p></li>
 <li><p><a class="reference external" href="https://auron.apache.org/">Apache Auron (incubating)</a>, formerly Blaze, is also a Spark plugin
 built on DataFusion. Comet is developed within the DataFusion project itself.</p></li>
@@ -577,10 +577,10 @@ driver or an executor.</p>
 <section id="how-much-memory-does-comet-need">
 <h3>How much memory does Comet need?<a class="headerlink" href="#how-much-memory-does-comet-need" title="Link to this heading">#</a></h3>
 <p>Comet needs Spark’s off-heap memory: without <code class="docutils literal notranslate"><span class="pre">spark.memory.offHeap.enabled=true</span></code>, Comet disables
-itself and logs a warning. Comet’s native operators share the off-heap pool, sized by
-<code class="docutils literal notranslate"><span class="pre">spark.memory.offHeap.size</span></code>, with Spark. When the pool runs out, operators that can spill, such as
-sorts, aggregations, and shuffle writes, spill to disk, and operators that cannot spill fail the
-task.</p>
+itself and logs a warning. Comet’s Rust-implemented operators and its JVM shuffle share the
+off-heap pool, sized by <code class="docutils literal notranslate"><span class="pre">spark.memory.offHeap.size</span></code>, with Spark. When the pool runs out, operators
+that can spill, such as sorts, aggregations, and shuffle writes, spill to disk, and operators that
+cannot spill fail the task.</p>
 <p>Comet also uses memory that the pool does not track, which has to fit in
 <code class="docutils literal notranslate"><span class="pre">spark.executor.memoryOverhead</span></code>. If the cluster manager kills executors for exceeding their memory
 limit, raise the overhead rather than the pool. Each executor logs its native memory use while Comet
@@ -605,7 +605,7 @@ which case Comet runs but every shuffle runs in Spark. On Spark 4.0 and later, <
 the manager when the application leaves <code class="docutils literal notranslate"><span class="pre">spark.shuffle.manager</span></code> unset, so this applies there only
 when the application names another manager. On Spark 3.5 the application must set it. See
 <a class="reference internal" href="../user-guide/latest/tuning/shuffle.html"><span class="std std-doc">Shuffle Tuning</span></a>.</p></li>
-<li><p><strong>Too little memory.</strong> Native operators spill to disk when the off-heap pool is too small. See
+<li><p><strong>Too little memory.</strong> Comet’s operators spill to disk when the off-heap pool is too small. See
 <a class="reference internal" href="../user-guide/latest/tuning/memory.html"><span class="std std-doc">Memory Tuning</span></a>.</p></li>
 <li><p><strong>Little computation to accelerate.</strong> Queries that spend most of their time reading from storage,
 listing files, or planning, or that process little data, have less to gain.</p></li>
@@ -646,7 +646,7 @@ Comet’s relocated Arrow classes and rebuild them for every Comet release, so t
 the code generator instead.</p>
 <p>If you have a use case that a function of one row handles poorly, such as working on the UTF-8 bytes
 of strings or calling a library that processes whole batches, please describe it in
-<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/6694">#6694</a>. For native speed, see the
+<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/6694">#6694</a>. To run a function in Rust, see the
 experimental <a class="reference internal" href="../user-guide/latest/rust_udfs.html"><span class="std std-doc">Rust UDF API</span></a>.</p>
 </section>
 <section id="does-comet-support-structured-streaming">

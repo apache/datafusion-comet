@@ -907,9 +907,9 @@ under the License.
 -->
 <section id="spark-data-type-support">
 <h1>Spark Data Type Support<a class="headerlink" href="#spark-data-type-support" title="Link to this heading">#</a></h1>
-<p>This page is the complete reference for how Apache Comet handles each Spark data type. Comet’s
-native execution path is built on Apache Arrow, so the set of types Comet can express natively
-is constrained by Arrow’s type system. When a query references a type Comet does not support,
+<p>This page is the complete reference for how Apache Comet handles each Spark data type. The Comet
+pipeline is built on Apache Arrow, so the set of types Comet can express is constrained by Arrow’s
+type system. When a query references a type Comet does not support,
 the relevant operator falls back to Spark; results are unaffected.</p>
 <p>For per-scan and per-operator type caveats (for example, Parquet read-time conversions or
 hash-aggregate group-key restrictions), see the <a class="reference internal" href="compatibility/index.html"><span class="std std-doc">Compatibility Guide</span></a>.</p>
@@ -923,7 +923,7 @@ hash-aggregate group-key restrictions), see the <a class="reference internal" hr
 </thead>
 <tbody>
 <tr class="row-even"><td><p>✅ Supported</p></td>
-<td><p>Native support; enabled by default.</p></td>
+<td><p>Handled in the Comet pipeline; enabled by default.</p></td>
 </tr>
 <tr class="row-odd"><td><p>⚠️ Supported (caveats)</p></td>
 <td><p>Works, but with limits: certain values, contexts, or configurations fall back to Spark.</p></td>
@@ -940,7 +940,7 @@ hash-aggregate group-key restrictions), see the <a class="reference internal" hr
 <p>The following types fall back to Spark and are not on the current roadmap. They are omitted from
 the tables below and may be reconsidered based on demand:</p>
 <ul class="simple">
-<li><p><strong><code class="docutils literal notranslate"><span class="pre">UserDefinedType</span></code></strong>: user-defined types are application-specific and outside the scope of native acceleration; queries referencing UDTs fall back to Spark.</p></li>
+<li><p><strong><code class="docutils literal notranslate"><span class="pre">UserDefinedType</span></code></strong>: user-defined types are application-specific and outside the scope of Comet acceleration; queries referencing UDTs fall back to Spark.</p></li>
 </ul>
 </section>
 <section id="numeric">
@@ -1057,7 +1057,7 @@ the tables below and may be reconsidered based on demand:</p>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">TimeType</span></code></p></td>
 <td><p>⚠️</p></td>
-<td><p>Spark 4.1+. Native serialization is in place. Parquet scans of <code class="docutils literal notranslate"><span class="pre">TIME</span></code> columns fall back, and some operators (sort, min/max) are still being wired up (<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/4288">#4288</a>).</p></td>
+<td><p>Spark 4.1+. Serde support is in place. Parquet scans of <code class="docutils literal notranslate"><span class="pre">TIME</span></code> columns fall back, and some operators (sort, min/max) are still being wired up (<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/4288">#4288</a>).</p></td>
 </tr>
 </tbody>
 </table>
@@ -1066,7 +1066,7 @@ the tables below and may be reconsidered based on demand:</p>
 <section id="interval">
 <h2>Interval<a class="headerlink" href="#interval" title="Link to this heading">#</a></h2>
 <p>All three interval types are mapped to Arrow and flow through serde, native shuffle, and the
-codegen dispatcher, so interval columns and the interval-producing expressions run natively.
+codegen dispatcher, so interval columns and the interval-producing expressions run in Comet.
 Several operators still gate on the type and fall back: Parquet scans of ANSI interval columns,
 single-column sorts, hash aggregates (<code class="docutils literal notranslate"><span class="pre">min</span></code> / <code class="docutils literal notranslate"><span class="pre">max</span></code> / <code class="docutils literal notranslate"><span class="pre">sum</span></code> / <code class="docutils literal notranslate"><span class="pre">avg</span></code>), <code class="docutils literal notranslate"><span class="pre">GROUP</span> <span class="pre">BY</span></code>, window
 functions. Remaining work is tracked by
@@ -1145,7 +1145,7 @@ Parquet timestamp inference settings. Support for Spark’s whole-value pushdown
 by <a class="reference external" href="https://github.com/apache/datafusion-comet/issues/5519">#5519</a>. Nested Variant columns, pushed-down
 Variant field extraction, expressions, writes, shuffle and spill, Python operators, encrypted
 files, and Iceberg scans that read a Variant column fall back to Spark. Iceberg scans of tables
-whose Variant columns the query does not read run natively. Spark also handles columnar-to-row
+whose Variant columns the query does not read run in Comet. Spark also handles columnar-to-row
 conversion of the native scan output and strict reads with <code class="docutils literal notranslate"><span class="pre">allowReadingShredded=false</span></code>. Broader
 support is tracked by <a class="reference external" href="https://github.com/apache/datafusion-comet/issues/4295">#4295</a> and
 <a class="reference external" href="https://github.com/apache/datafusion-comet/issues/3983">#3983</a>.</p>

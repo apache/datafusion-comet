@@ -923,7 +923,7 @@ under the License.
 </section>
 <section id="arraycontains">
 <h2>ArrayContains<a class="headerlink" href="#arraycontains" title="Link to this heading">#</a></h2>
-<p>For applicable cases that are not selected for native execution automatically, <code class="docutils literal notranslate"><span class="pre">ArrayContains</span></code> is evaluated in the JVM using Spark’s own code-generated implementation (run inside the Comet pipeline) by default. Set <code class="docutils literal notranslate"><span class="pre">spark.comet.expression.ArrayContains.allowIncompatible=true</span></code> to explicitly select Comet’s native implementation, which has the following differences from Spark:</p>
+<p>For applicable cases where Comet does not select its native implementation automatically, <code class="docutils literal notranslate"><span class="pre">ArrayContains</span></code> is evaluated in the JVM using Spark’s own code-generated implementation (run inside the Comet pipeline) by default. Set <code class="docutils literal notranslate"><span class="pre">spark.comet.expression.ArrayContains.allowIncompatible=true</span></code> to explicitly select Comet’s native implementation, which has the following differences from Spark:</p>
 <ul class="simple">
 <li><p>Spark compares array elements with ordering.equiv, so -0.0 matches +0.0 and all NaNs match each other; Comet’s native array_contains applies that only to flat FLOAT and DOUBLE elements, and nested float elements stay on Spark’s comparison</p></li>
 <li><p>array_contains evaluates its value eagerly, while Spark skips it when the array is null</p></li>
@@ -963,14 +963,14 @@ under the License.
 </section>
 <section id="arraymax">
 <h2>ArrayMax<a class="headerlink" href="#arraymax" title="Link to this heading">#</a></h2>
-<p>For applicable cases that are not selected for native execution automatically, <code class="docutils literal notranslate"><span class="pre">ArrayMax</span></code> is evaluated in the JVM using Spark’s own code-generated implementation (run inside the Comet pipeline) by default. Set <code class="docutils literal notranslate"><span class="pre">spark.comet.expression.ArrayMax.allowIncompatible=true</span></code> to explicitly select Comet’s native implementation, which has the following differences from Spark:</p>
+<p>For applicable cases where Comet does not select its native implementation automatically, <code class="docutils literal notranslate"><span class="pre">ArrayMax</span></code> is evaluated in the JVM using Spark’s own code-generated implementation (run inside the Comet pipeline) by default. Set <code class="docutils literal notranslate"><span class="pre">spark.comet.expression.ArrayMax.allowIncompatible=true</span></code> to explicitly select Comet’s native implementation, which has the following differences from Spark:</p>
 <ul class="simple">
 <li><p>Array extrema use binary string ordering for non-UTF8_BINARY collations (https://github.com/apache/datafusion-comet/issues/4496).</p></li>
 </ul>
 </section>
 <section id="arraymin">
 <h2>ArrayMin<a class="headerlink" href="#arraymin" title="Link to this heading">#</a></h2>
-<p>For applicable cases that are not selected for native execution automatically, <code class="docutils literal notranslate"><span class="pre">ArrayMin</span></code> is evaluated in the JVM using Spark’s own code-generated implementation (run inside the Comet pipeline) by default. Set <code class="docutils literal notranslate"><span class="pre">spark.comet.expression.ArrayMin.allowIncompatible=true</span></code> to explicitly select Comet’s native implementation, which has the following differences from Spark:</p>
+<p>For applicable cases where Comet does not select its native implementation automatically, <code class="docutils literal notranslate"><span class="pre">ArrayMin</span></code> is evaluated in the JVM using Spark’s own code-generated implementation (run inside the Comet pipeline) by default. Set <code class="docutils literal notranslate"><span class="pre">spark.comet.expression.ArrayMin.allowIncompatible=true</span></code> to explicitly select Comet’s native implementation, which has the following differences from Spark:</p>
 <ul class="simple">
 <li><p>Array extrema use binary string ordering for non-UTF8_BINARY collations (https://github.com/apache/datafusion-comet/issues/4496).</p></li>
 </ul>
@@ -985,7 +985,7 @@ under the License.
 </section>
 <section id="arraysoverlap">
 <h2>ArraysOverlap<a class="headerlink" href="#arraysoverlap" title="Link to this heading">#</a></h2>
-<p>For applicable cases that are not selected for native execution automatically, <code class="docutils literal notranslate"><span class="pre">ArraysOverlap</span></code> is evaluated in the JVM using Spark’s own code-generated implementation (run inside the Comet pipeline) by default. Set <code class="docutils literal notranslate"><span class="pre">spark.comet.expression.ArraysOverlap.allowIncompatible=true</span></code> to explicitly select Comet’s native implementation, which has the following differences from Spark:</p>
+<p>For applicable cases where Comet does not select its native implementation automatically, <code class="docutils literal notranslate"><span class="pre">ArraysOverlap</span></code> is evaluated in the JVM using Spark’s own code-generated implementation (run inside the Comet pipeline) by default. Set <code class="docutils literal notranslate"><span class="pre">spark.comet.expression.ArraysOverlap.allowIncompatible=true</span></code> to explicitly select Comet’s native implementation, which has the following differences from Spark:</p>
 <ul class="simple">
 <li><p>Spark compares non-UTF8_BINARY collated string elements under their collation, while Comet’s native arrays_overlap compares raw bytes</p></li>
 </ul>

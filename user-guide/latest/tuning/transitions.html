@@ -911,9 +911,9 @@ under the License.
 repeated columnar-to-row and row-to-columnar conversions that dominate stage runtime. Set
 <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.transitionRevert.enabled=true</span></code> to have Comet revert the entire stage to Spark row execution
 when the number of columnar-to-row transitions exceeds
-<code class="docutils literal notranslate"><span class="pre">spark.comet.exec.transitionRevert.maxTransitions</span></code> (default <code class="docutils literal notranslate"><span class="pre">2</span></code>). This trades native execution of a small
-subset of operators for eliminating conversion overhead across the stage. A stage is not reverted when it holds a
-native aggregate whose intermediate buffer Spark cannot exchange with Comet across a stage boundary, because
+<code class="docutils literal notranslate"><span class="pre">spark.comet.exec.transitionRevert.maxTransitions</span></code> (default <code class="docutils literal notranslate"><span class="pre">2</span></code>). This trades running a small subset of operators
+in Comet for eliminating conversion overhead across the stage. A stage is not reverted when it holds a
+Comet aggregate whose intermediate buffer Spark cannot exchange with Comet across a stage boundary, because
 reverting it would split that aggregate between the two engines.</p>
 <section id="wide-or-deeply-nested-schemas">
 <h2>Wide or Deeply Nested Schemas<a class="headerlink" href="#wide-or-deeply-nested-schemas" title="Link to this heading">#</a></h2>
@@ -921,10 +921,7 @@ reverting it would split that aggregate between the two engines.</p>
 columnar-to-row conversion is especially expensive because the conversion work scales with the number of
 columns and nested fields. If profiling shows these conversions dominating a query over such a schema, set
 <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.transitionRevert.enabled=true</span></code> and lower
-<code class="docutils literal notranslate"><span class="pre">spark.comet.exec.transitionRevert.maxTransitions</span></code> (default <code class="docutils literal notranslate"><span class="pre">2</span></code>) to <code class="docutils literal notranslate"><span class="pre">1</span></code>. Note that this reverts every stage that
-exceeds the threshold to Spark row-based execution — Comet removes the stage’s native operators rather than running a
-mix of native and fallback operators joined by repeated conversions — which can be cheaper than paying the
-expensive conversions again and again.</p>
+<code class="docutils literal notranslate"><span class="pre">spark.comet.exec.transitionRevert.maxTransitions</span></code> (default <code class="docutils literal notranslate"><span class="pre">2</span></code>) to <code class="docutils literal notranslate"><span class="pre">1</span></code>.</p>
 </section>
 <section id="experimental-direct-columnar-to-row-conversion">
 <h2>Experimental: Direct Columnar-to-Row Conversion<a class="headerlink" href="#experimental-direct-columnar-to-row-conversion" title="Link to this heading">#</a></h2>

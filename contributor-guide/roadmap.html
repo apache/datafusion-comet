@@ -580,7 +580,7 @@ under the License.
 helpful to have a roadmap for some of the major items that require coordination between contributors.</p>
 <section id="window-expressions">
 <h2>Window Expressions<a class="headerlink" href="#window-expressions" title="Link to this heading">#</a></h2>
-<p>Native window execution runs by default (<code class="docutils literal notranslate"><span class="pre">spark.comet.exec.window.enabled</span></code>). The ranking functions (<code class="docutils literal notranslate"><span class="pre">rank</span></code>,
+<p>Comet runs window operators by default (<code class="docutils literal notranslate"><span class="pre">spark.comet.exec.window.enabled</span></code>). The ranking functions (<code class="docutils literal notranslate"><span class="pre">rank</span></code>,
 <code class="docutils literal notranslate"><span class="pre">dense_rank</span></code>, <code class="docutils literal notranslate"><span class="pre">row_number</span></code>, <code class="docutils literal notranslate"><span class="pre">percent_rank</span></code>, <code class="docutils literal notranslate"><span class="pre">cume_dist</span></code>, <code class="docutils literal notranslate"><span class="pre">ntile</span></code>), value functions (<code class="docutils literal notranslate"><span class="pre">lag</span></code>, <code class="docutils literal notranslate"><span class="pre">lead</span></code>, <code class="docutils literal notranslate"><span class="pre">nth_value</span></code>,
 <code class="docutils literal notranslate"><span class="pre">first_value</span></code>, <code class="docutils literal notranslate"><span class="pre">last_value</span></code>), and the <code class="docutils literal notranslate"><span class="pre">count</span></code>, <code class="docutils literal notranslate"><span class="pre">min</span></code>, <code class="docutils literal notranslate"><span class="pre">max</span></code>, <code class="docutils literal notranslate"><span class="pre">sum</span></code>, and <code class="docutils literal notranslate"><span class="pre">avg</span></code> aggregates are accelerated.
 Remaining work is to close the gaps that still fall back to Spark: statistical aggregates (<code class="docutils literal notranslate"><span class="pre">stddev</span></code>, <code class="docutils literal notranslate"><span class="pre">variance</span></code>,
@@ -590,16 +590,17 @@ non-literal <code class="docutils literal notranslate"><span class="pre">lag</sp
 <a class="reference internal" href="../user-guide/latest/compatibility/operators.html"><span class="std std-doc">window function compatibility guide</span></a> for the complete list of
 supported functions, frames, and fallback cases.</p>
 </section>
-<section id="native-lambda-evaluation">
-<h2>Native Lambda Evaluation<a class="headerlink" href="#native-lambda-evaluation" title="Link to this heading">#</a></h2>
+<section id="rust-lambda-evaluation">
+<h2>Rust Lambda Evaluation<a class="headerlink" href="#rust-lambda-evaluation" title="Link to this heading">#</a></h2>
 <p>Spark supports higher-order functions on arrays and maps that take a lambda, including <code class="docutils literal notranslate"><span class="pre">transform</span></code>, <code class="docutils literal notranslate"><span class="pre">exists</span></code>,
-<code class="docutils literal notranslate"><span class="pre">forall</span></code>, <code class="docutils literal notranslate"><span class="pre">aggregate</span></code>, <code class="docutils literal notranslate"><span class="pre">zip_with</span></code>, <code class="docutils literal notranslate"><span class="pre">map_filter</span></code>, and <code class="docutils literal notranslate"><span class="pre">map_zip_with</span></code>. Comet evaluates these today through a JVM
+<code class="docutils literal notranslate"><span class="pre">forall</span></code>, <code class="docutils literal notranslate"><span class="pre">aggregate</span></code>, <code class="docutils literal notranslate"><span class="pre">zip_with</span></code>, <code class="docutils literal notranslate"><span class="pre">map_filter</span></code>, and <code class="docutils literal notranslate"><span class="pre">map_zip_with</span></code>. Comet evaluates most of these through a JVM
 codegen-dispatch bridge (<code class="docutils literal notranslate"><span class="pre">CometScalaUDF</span></code>, <code class="docutils literal notranslate"><span class="pre">CometBatchKernelCodegen</span></code>) instead of falling back to Spark, but the
-lambda body is still interpreted row-at-a-time on the JVM rather than natively in DataFusion. DataFusion added
-native higher-order function support (<code class="docutils literal notranslate"><span class="pre">array_transform</span></code>, <code class="docutils literal notranslate"><span class="pre">array_filter</span></code>, <code class="docutils literal notranslate"><span class="pre">array_any_match</span></code>, etc.) that Comet
-does not yet use; it’s not yet known whether their semantics are Spark-compatible. We’ll explore whether
-DataFusion’s implementations can replace the JVM codegen-dispatch bridge to remove that round-trip and let
-these expressions benefit from vectorized native execution.</p>
+lambda body is still interpreted row-at-a-time on the JVM rather than in DataFusion. Comet already uses
+DataFusion’s <code class="docutils literal notranslate"><span class="pre">array_filter</span></code> and <code class="docutils literal notranslate"><span class="pre">array_any_match</span></code> for eligible one-parameter <code class="docutils literal notranslate"><span class="pre">filter</span></code> and <code class="docutils literal notranslate"><span class="pre">exists</span></code> lambdas
+(see <a class="reference internal" href="../user-guide/latest/tuning/expressions.html#lambdas-and-higher-order-functions"><span class="std std-ref">Expression Tuning</span></a>).
+The remaining work is to extend Rust evaluation to more lambda bodies and to the other higher-order
+functions, such as <code class="docutils literal notranslate"><span class="pre">transform</span></code> through DataFusion’s <code class="docutils literal notranslate"><span class="pre">array_transform</span></code>, where their semantics are
+Spark-compatible.</p>
 </section>
 <section id="native-coverage-for-codegen-dispatched-expressions">
 <h2>Native Coverage for Codegen-Dispatched Expressions<a class="headerlink" href="#native-coverage-for-codegen-dispatched-expressions" title="Link to this heading">#</a></h2>
@@ -608,7 +609,7 @@ functions, for example) route through the same JVM codegen-dispatch bridge by de
 DataFusion or <code class="docutils literal notranslate"><span class="pre">datafusion-spark</span></code> implementation has known semantic differences from Spark, or because no native
 implementation exists yet. The <a class="reference internal" href="../user-guide/latest/expressions.html"><span class="std std-doc">expression reference</span></a> records which expressions are codegen-dispatched today. The
 bridge covers only scalar expressions, so an aggregate function with no Spark-compatible native implementation falls
-back to Spark instead. We’re exploring closing these gaps so that more expressions run natively by default, which
+back to Spark instead. We’re exploring closing these gaps so that more expressions run in Rust by default, which
 would remove JVM round-trips beyond those the lambda work above addresses.</p>
 </section>
 <section id="iceberg-table-format-v3-support">
@@ -637,9 +638,9 @@ core DataFusion operators (joins, aggregates, window) made in support of Comet a
 </section>
 <section id="spillable-hash-join">
 <h2>Spillable Hash Join<a class="headerlink" href="#spillable-hash-join" title="Link to this heading">#</a></h2>
-<p>Comet’s native hash join currently requires the build side to fit entirely in memory. Adding spill-to-disk
+<p>Comet’s Rust-implemented hash join currently requires the build side to fit entirely in memory. Adding spill-to-disk
 support (<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/2545">#2545</a>) will allow Comet to handle larger joins without falling back to Spark, improving both reliability
-and performance for memory-intensive workloads. Comet’s native hash join uses DataFusion’s <code class="docutils literal notranslate"><span class="pre">HashJoinExec</span></code>, and a
+and performance for memory-intensive workloads. Comet’s hash join uses DataFusion’s <code class="docutils literal notranslate"><span class="pre">HashJoinExec</span></code>, and a
 design for spilling in that operator, behind a flag that is off by default, is proposed upstream in
 <a class="reference external" href="https://github.com/apache/datafusion/issues/24768">datafusion #24768</a>.</p>
 </section>
@@ -666,7 +667,7 @@ enabled by default (<a class="reference external" href="https://github.com/apach
 </section>
 <section id="iceberg-table-writes">
 <h2>Iceberg Table Writes<a class="headerlink" href="#iceberg-table-writes" title="Link to this heading">#</a></h2>
-<p>Comet can write Iceberg tables natively, controlled by one setting, <code class="docutils literal notranslate"><span class="pre">spark.comet.write.iceberg.enabled</span></code>, which is
+<p>Comet can write Iceberg tables in Rust, controlled by one setting, <code class="docutils literal notranslate"><span class="pre">spark.comet.write.iceberg.enabled</span></code>, which is
 off by default. Comet splits Spark’s Iceberg V2 write operator into separate writer and committer operators, so the
 query feeding the write becomes visible to AQE and to Comet’s columnar rules (<a class="reference external" href="https://github.com/apache/datafusion-comet/pull/4658">#4658</a>), and delegates each task’s
 Parquet write to <code class="docutils literal notranslate"><span class="pre">iceberg-rust</span></code> when the write passes an eligibility check (<a class="reference external" href="https://github.com/apache/datafusion-comet/pull/5361">#5361</a>); writes that don’t pass keep
@@ -736,7 +737,7 @@ more easily is tracked as a Table Provider API abstraction (<a class="reference 
   <nav class="bd-toc-nav page-toc" aria-labelledby="pst-page-navigation-heading-2">
     <ul class="visible nav section-nav flex-column">
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#window-expressions">Window Expressions</a></li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#native-lambda-evaluation">Native Lambda Evaluation</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#rust-lambda-evaluation">Rust Lambda Evaluation</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#native-coverage-for-codegen-dispatched-expressions">Native Coverage for Codegen-Dispatched Expressions</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#iceberg-table-format-v3-support">Iceberg Table Format V3 Support</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#tpc-h-and-tpc-ds-performance">TPC-H and TPC-DS Performance</a></li>

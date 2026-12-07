@@ -1006,7 +1006,7 @@ under the License.
 <ul class="simple">
 <li><p>A <code class="docutils literal notranslate"><span class="pre">UTF8_BINARY</span></code> literal pattern admitted by the <a class="reference internal" href="../../regex.html#when-the-rust-engine-is-safe"><span class="std std-ref">plan-time compatibility analyzer</span></a> is evaluated natively by default.</p></li>
 </ul>
-<p>For applicable cases that are not selected for native execution automatically, <code class="docutils literal notranslate"><span class="pre">RLike</span></code> is evaluated in the JVM using Spark’s own code-generated implementation (run inside the Comet pipeline) by default. Set <code class="docutils literal notranslate"><span class="pre">spark.comet.expression.RLike.allowIncompatible=true</span></code> to explicitly select Comet’s native implementation, which has the following differences from Spark:</p>
+<p>For applicable cases where Comet does not select its native implementation automatically, <code class="docutils literal notranslate"><span class="pre">RLike</span></code> is evaluated in the JVM using Spark’s own code-generated implementation (run inside the Comet pipeline) by default. Set <code class="docutils literal notranslate"><span class="pre">spark.comet.expression.RLike.allowIncompatible=true</span></code> to explicitly select Comet’s native implementation, which has the following differences from Spark:</p>
 <ul class="simple">
 <li><p>For applicable literal patterns outside the automatically admitted subset, the native Rust regex engine may behave differently from Java regex.</p></li>
 </ul>
@@ -1048,7 +1048,7 @@ under the License.
 </section>
 <section id="stringinstr">
 <h2>StringInstr<a class="headerlink" href="#stringinstr" title="Link to this heading">#</a></h2>
-<p>For applicable cases that are not selected for native execution automatically, <code class="docutils literal notranslate"><span class="pre">StringInstr</span></code> is evaluated in the JVM using Spark’s own code-generated implementation (run inside the Comet pipeline) by default. Set <code class="docutils literal notranslate"><span class="pre">spark.comet.expression.StringInstr.allowIncompatible=true</span></code> to explicitly select Comet’s native implementation, which has the following differences from Spark:</p>
+<p>For applicable cases where Comet does not select its native implementation automatically, <code class="docutils literal notranslate"><span class="pre">StringInstr</span></code> is evaluated in the JVM using Spark’s own code-generated implementation (run inside the Comet pipeline) by default. Set <code class="docutils literal notranslate"><span class="pre">spark.comet.expression.StringInstr.allowIncompatible=true</span></code> to explicitly select Comet’s native implementation, which has the following differences from Spark:</p>
 <ul class="simple">
 <li><p>Spark evaluates non-UTF8_BINARY collated string input under its collation, while Comet’s native instr compares raw bytes</p></li>
 </ul>
@@ -1082,7 +1082,7 @@ under the License.
 <ul class="simple">
 <li><p>Native by default for a direct string column with a non-empty, valid UTF-8 search literal and either a replacement literal (both at most 64 KiB) or a replacement column (search at most 256 bytes and at most 8 MiB when broadcast per batch), under UTF8_BINARY collation. Other cases use the JVM codegen dispatcher by default.</p></li>
 </ul>
-<p>For applicable cases that are not selected for native execution automatically, <code class="docutils literal notranslate"><span class="pre">StringReplace</span></code> is evaluated in the JVM using Spark’s own code-generated implementation (run inside the Comet pipeline) by default. Set <code class="docutils literal notranslate"><span class="pre">spark.comet.expression.StringReplace.allowIncompatible=true</span></code> to explicitly select Comet’s native implementation, which has the following differences from Spark:</p>
+<p>For applicable cases where Comet does not select its native implementation automatically, <code class="docutils literal notranslate"><span class="pre">StringReplace</span></code> is evaluated in the JVM using Spark’s own code-generated implementation (run inside the Comet pipeline) by default. Set <code class="docutils literal notranslate"><span class="pre">spark.comet.expression.StringReplace.allowIncompatible=true</span></code> to explicitly select Comet’s native implementation, which has the following differences from Spark:</p>
 <ul class="simple">
 <li><p>Unrestricted native arguments can change malformed UTF-8 results or Spark’s NULL short-circuit behavior, ignore non-default collations, or overflow Arrow offsets when scalars are broadcast</p></li>
 </ul>
@@ -1103,28 +1103,28 @@ under the License.
 </section>
 <section id="stringtrim">
 <h2>StringTrim<a class="headerlink" href="#stringtrim" title="Link to this heading">#</a></h2>
-<p>For applicable cases that are not selected for native execution automatically, <code class="docutils literal notranslate"><span class="pre">StringTrim</span></code> is evaluated in the JVM using Spark’s own code-generated implementation (run inside the Comet pipeline) by default. Set <code class="docutils literal notranslate"><span class="pre">spark.comet.expression.StringTrim.allowIncompatible=true</span></code> to explicitly select Comet’s native implementation, which has the following differences from Spark:</p>
+<p>For applicable cases where Comet does not select its native implementation automatically, <code class="docutils literal notranslate"><span class="pre">StringTrim</span></code> is evaluated in the JVM using Spark’s own code-generated implementation (run inside the Comet pipeline) by default. Set <code class="docutils literal notranslate"><span class="pre">spark.comet.expression.StringTrim.allowIncompatible=true</span></code> to explicitly select Comet’s native implementation, which has the following differences from Spark:</p>
 <ul class="simple">
 <li><p>Spark evaluates non-UTF8_BINARY collated string input under its collation, while Comet’s native trim with a trim string compares raw bytes</p></li>
 </ul>
 </section>
 <section id="stringtrimleft">
 <h2>StringTrimLeft<a class="headerlink" href="#stringtrimleft" title="Link to this heading">#</a></h2>
-<p>For applicable cases that are not selected for native execution automatically, <code class="docutils literal notranslate"><span class="pre">StringTrimLeft</span></code> is evaluated in the JVM using Spark’s own code-generated implementation (run inside the Comet pipeline) by default. Set <code class="docutils literal notranslate"><span class="pre">spark.comet.expression.StringTrimLeft.allowIncompatible=true</span></code> to explicitly select Comet’s native implementation, which has the following differences from Spark:</p>
+<p>For applicable cases where Comet does not select its native implementation automatically, <code class="docutils literal notranslate"><span class="pre">StringTrimLeft</span></code> is evaluated in the JVM using Spark’s own code-generated implementation (run inside the Comet pipeline) by default. Set <code class="docutils literal notranslate"><span class="pre">spark.comet.expression.StringTrimLeft.allowIncompatible=true</span></code> to explicitly select Comet’s native implementation, which has the following differences from Spark:</p>
 <ul class="simple">
 <li><p>Spark evaluates non-UTF8_BINARY collated string input under its collation, while Comet’s native ltrim with a trim string compares raw bytes</p></li>
 </ul>
 </section>
 <section id="stringtrimright">
 <h2>StringTrimRight<a class="headerlink" href="#stringtrimright" title="Link to this heading">#</a></h2>
-<p>For applicable cases that are not selected for native execution automatically, <code class="docutils literal notranslate"><span class="pre">StringTrimRight</span></code> is evaluated in the JVM using Spark’s own code-generated implementation (run inside the Comet pipeline) by default. Set <code class="docutils literal notranslate"><span class="pre">spark.comet.expression.StringTrimRight.allowIncompatible=true</span></code> to explicitly select Comet’s native implementation, which has the following differences from Spark:</p>
+<p>For applicable cases where Comet does not select its native implementation automatically, <code class="docutils literal notranslate"><span class="pre">StringTrimRight</span></code> is evaluated in the JVM using Spark’s own code-generated implementation (run inside the Comet pipeline) by default. Set <code class="docutils literal notranslate"><span class="pre">spark.comet.expression.StringTrimRight.allowIncompatible=true</span></code> to explicitly select Comet’s native implementation, which has the following differences from Spark:</p>
 <ul class="simple">
 <li><p>Spark evaluates non-UTF8_BINARY collated string input under its collation, while Comet’s native rtrim with a trim string compares raw bytes</p></li>
 </ul>
 </section>
 <section id="substringindex">
 <h2>SubstringIndex<a class="headerlink" href="#substringindex" title="Link to this heading">#</a></h2>
-<p>For applicable cases that are not selected for native execution automatically, <code class="docutils literal notranslate"><span class="pre">SubstringIndex</span></code> is evaluated in the JVM using Spark’s own code-generated implementation (run inside the Comet pipeline) by default. Set <code class="docutils literal notranslate"><span class="pre">spark.comet.expression.SubstringIndex.allowIncompatible=true</span></code> to explicitly select Comet’s native implementation, which has the following differences from Spark:</p>
+<p>For applicable cases where Comet does not select its native implementation automatically, <code class="docutils literal notranslate"><span class="pre">SubstringIndex</span></code> is evaluated in the JVM using Spark’s own code-generated implementation (run inside the Comet pipeline) by default. Set <code class="docutils literal notranslate"><span class="pre">spark.comet.expression.SubstringIndex.allowIncompatible=true</span></code> to explicitly select Comet’s native implementation, which has the following differences from Spark:</p>
 <ul class="simple">
 <li><p>Spark evaluates non-UTF8_BINARY collated string input under its collation, while Comet’s native substring_index compares raw bytes</p></li>
 </ul>

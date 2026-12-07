@@ -923,10 +923,10 @@ on at startup, alongside the rest of Comet’s configuration:</p>
 <code class="docutils literal notranslate"><span class="pre">spark.sql.cache.serializer</span></code> once, while the context is initializing, so an application keeps the
 cache format it started with however the config is set afterwards. The plugin installs Comet’s
 serializer only if <code class="docutils literal notranslate"><span class="pre">spark.comet.enabled</span></code> and <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.enabled</span></code> are enabled at that point
-too, because an application that starts without native execution could not scan Comet’s format
-natively. It also keeps Spark’s format when Comet shuffle is enabled but <code class="docutils literal notranslate"><span class="pre">spark.shuffle.manager</span></code> is
-not one of Comet’s shuffle managers, since Comet then disables itself, and when Kryo would reject
-Comet’s format; see <a class="reference internal" href="#kryo">Kryo</a>.</p>
+too, because an application that starts with Comet operators disabled would store its caches in
+Comet’s format with only Spark operators to read them. It also keeps Spark’s format when Comet
+shuffle is enabled but <code class="docutils literal notranslate"><span class="pre">spark.shuffle.manager</span></code> is not one of Comet’s shuffle managers, since Comet
+then disables itself, and when Kryo would reject Comet’s format; see <a class="reference internal" href="#kryo">Kryo</a>.</p>
 <section id="what-changes-when-it-is-enabled">
 <h2>What changes when it is enabled<a class="headerlink" href="#what-changes-when-it-is-enabled" title="Link to this heading">#</a></h2>
 <p>With Comet’s serializer installed as <code class="docutils literal notranslate"><span class="pre">spark.sql.cache.serializer</span></code>:</p>
@@ -1133,7 +1133,7 @@ on Comet either way and only the cache-scan boundary moves: on the left, Spark�
 <code class="docutils literal notranslate"><span class="pre">InMemoryTableScanExec</span></code> feeds those same Comet operators through a <code class="docutils literal notranslate"><span class="pre">CometSparkColumnarToColumnar</span></code>
 bridge, which the benchmark turns on with <code class="docutils literal notranslate"><span class="pre">spark.comet.convert.inMemoryCache.enabled</span></code>; on the
 right, <code class="docutils literal notranslate"><span class="pre">CometInMemoryTableScan</span></code> feeds them directly. Both columns read the same
-Comet-written <code class="docutils literal notranslate"><span class="pre">CometCachedBatch</span></code>. These numbers are therefore “keep the cached scan native” against
+Comet-written <code class="docutils literal notranslate"><span class="pre">CometCachedBatch</span></code>. These numbers are therefore “keep the cache scan in Comet” against
 “fall back to a Spark cache scan and convert”, not Comet against Spark execution, and not a
 comparison with Spark’s own cache format, which follows.</p>
 <section id="against-spark-s-cache-format">
@@ -1177,7 +1177,7 @@ Ryzen 9 7950X3D (JDK 17, Spark 4.1, release build):</p>
 </table>
 </div>
 <p>A Spark operator above the cache scan, standing in for any operator Comet does not support, is
-measured the same way, with Comet’s aggregate turned off. With Comet’s format, the native scan feeds
+measured the same way, with Comet’s aggregate turned off. With Comet’s format, Comet’s scan feeds
 that operator through a columnar-to-row transition:</p>
 <div class="pst-scrollable-table-container"><table class="table">
 <thead>
@@ -1271,8 +1271,8 @@ Comet’s cached batch, Comet’s driver plugin does not install Comet’s seria
 Spark’s format. Registrations made another way, through a registrator of the application’s own or
 <code class="docutils literal notranslate"><span class="pre">spark.kryo.classesToRegister</span></code>, count as well. The plugin warns at startup when Kryo requires
 registration and has not registered every class <code class="docutils literal notranslate"><span class="pre">CometKryoRegistrator</span></code> registers. An application
-that sets <code class="docutils literal notranslate"><span class="pre">spark.sql.cache.serializer</span></code> to Comet’s serializer itself gets the error instead. Native
-broadcast needs the same registrator even when the cache is disabled; see
+that sets <code class="docutils literal notranslate"><span class="pre">spark.sql.cache.serializer</span></code> to Comet’s serializer itself gets the error instead. Comet’s
+broadcast exchange needs the same registrator even when the cache is disabled; see
 <a class="reference internal" href="installation.html#kryo-serialization"><span class="std std-ref">Kryo serialization</span></a>.</p>
 <p>Spark registers its own cached batch with Kryo only from Spark 4.1, so on earlier versions caching
 in either format under <code class="docutils literal notranslate"><span class="pre">registrationRequired</span></code> needs a registrator. <code class="docutils literal notranslate"><span class="pre">CometKryoRegistrator</span></code> registers
@@ -1281,7 +1281,7 @@ Spark’s cached batch too.</p>
 <section id="limitations">
 <h2>Limitations<a class="headerlink" href="#limitations" title="Link to this heading">#</a></h2>
 <p>A relation cached after a sort, such as <code class="docutils literal notranslate"><span class="pre">sortWithinPartitions</span></code>, reports that order to the queries
-that read it, and Spark removes the sorts it makes redundant. Some native joins over such a
+that read it, and Spark removes the sorts it makes redundant. Some Comet joins over such a
 relation do not keep the order, so partitions above them can come back unsorted, and an operator
 that relies on the order, such as a sort-merge join, can return wrong rows. These cases are tracked
 in <a class="reference external" href="https://github.com/apache/datafusion-comet/issues/6787">#6787</a>,
@@ -1292,19 +1292,18 @@ disabled by default.</p>
 format, because every cached batch is decoded from Arrow before Spark reads it. How a Spark
 operator reads a relation cached in Comet’s format depends on the scan below it:</p>
 <ul class="simple">
-<li><p>With native execution enabled (<code class="docutils literal notranslate"><span class="pre">spark.comet.exec.enabled=true</span></code>), the cache is scanned by
-<code class="docutils literal notranslate"><span class="pre">CometInMemoryTableScan</span></code>, and a Spark operator above it reads the scan’s batches through
-<code class="docutils literal notranslate"><span class="pre">CometColumnarToRow</span></code>, as it would above any other Comet operator.</p></li>
-<li><p>With Comet enabled but native execution disabled, the cache is scanned by Spark’s
-<code class="docutils literal notranslate"><span class="pre">InMemoryTableScanExec</span></code>. When the operator directly above the scan takes part in whole-stage code
-generation, as filters, projections and aggregates do, Comet puts Spark’s <code class="docutils literal notranslate"><span class="pre">ColumnarToRowExec</span></code>
-between the two, and the generated code reads the cached Arrow vectors directly, with no
-intermediate row. The plan shows this as a <code class="docutils literal notranslate"><span class="pre">ColumnarToRow</span></code> above the <code class="docutils literal notranslate"><span class="pre">InMemoryTableScan</span></code>. It
-needs <code class="docutils literal notranslate"><span class="pre">spark.sql.inMemoryColumnarStorage.enableVectorizedReader</span></code> (on by default) and whole-stage
-code generation, and applies to relations of at most <code class="docutils literal notranslate"><span class="pre">spark.sql.codegen.maxFields</span></code> fields (100 by
-default, counting nested fields), beyond which Spark reads a cached relation only as rows. It is
-not applied in plan-only mode (<code class="docutils literal notranslate"><span class="pre">spark.comet.explain.planOnly.enabled</span></code>), where Spark executes its
-own plan unchanged.</p></li>
+<li><p>When <code class="docutils literal notranslate"><span class="pre">CometInMemoryTableScan</span></code> scans the cache, a Spark row operator above it reads the batches
+through <code class="docutils literal notranslate"><span class="pre">CometColumnarToRow</span></code>.</p></li>
+<li><p>When Spark’s <code class="docutils literal notranslate"><span class="pre">InMemoryTableScanExec</span></code> scans the cache, for example with Comet operators disabled,
+Comet can put Spark’s <code class="docutils literal notranslate"><span class="pre">ColumnarToRowExec</span></code> between the scan and a whole-stage codegen consumer,
+such as a filter, projection or aggregate. When it does, the generated code reads the cached
+Arrow vectors directly, with no intermediate row. The plan shows this as a <code class="docutils literal notranslate"><span class="pre">ColumnarToRow</span></code> above
+the <code class="docutils literal notranslate"><span class="pre">InMemoryTableScan</span></code>. It needs Comet, <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.inMemoryCache.enabled</span></code>,
+<code class="docutils literal notranslate"><span class="pre">spark.sql.inMemoryColumnarStorage.enableVectorizedReader</span></code> (on by default) and whole-stage
+code generation all enabled, and applies to relations of at most <code class="docutils literal notranslate"><span class="pre">spark.sql.codegen.maxFields</span></code>
+fields (100 by default, counting nested fields), beyond which Spark reads a cached relation only
+as rows. It is not applied in plan-only mode (<code class="docutils literal notranslate"><span class="pre">spark.comet.explain.planOnly.enabled</span></code>), where
+Spark executes its own plan unchanged.</p></li>
 <li><p>Otherwise the scan’s row reader decodes each batch and writes its rows into one reused
 <code class="docutils literal notranslate"><span class="pre">UnsafeRow</span></code>. That covers Comet or <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.inMemoryCache.enabled</span></code> turned off at runtime,
 and operators that do not take part in code generation, such as exchanges and limits, or a query
@@ -1315,11 +1314,11 @@ records <code class="docutils literal notranslate"><span class="pre">Dataset.obs
 <p>On <strong>Spark 3.5</strong>, a relation cached under AQE (<code class="docutils literal notranslate"><span class="pre">spark.sql.adaptive.enabled</span></code>, on by default) is built
 from rows. Spark builds a cache from the batches of its plan only when the plan supports columnar
 output, and a cached <code class="docutils literal notranslate"><span class="pre">AdaptiveSparkPlanExec</span></code> does not until Spark 4.0. So the cached plan runs
-natively, then converts its batches to rows, which are written into Arrow again before they are
-compressed, where Spark 4.0 and later, or any version without AQE, write the Arrow batches as they
-are. Comet cannot change this without a hook in Spark. The relation is read the same way once it is
-built, but the build timings above are from Spark 4.1 and do not apply to this case.</p>
-<p>Measured by the same benchmark over the same 5M-row relation, with native execution off so that
+in the Comet pipeline, then converts its batches to rows, which are written into Arrow again
+before they are compressed, where Spark 4.0 and later, or any version without AQE, write the Arrow
+batches as they are. Comet cannot change this without a hook in Spark. The relation is read the same
+way once it is built, but the build timings above are from Spark 4.1 and do not apply to this case.</p>
+<p>Measured by the same benchmark over the same 5M-row relation, with Comet operators off so that
 Spark operators consume the cached data, Comet disabled for the row reader and enabled for the fused
 reader (Apple M4, JDK 17, Spark 4.1; the average of two runs):</p>
 <div class="pst-scrollable-table-container"><table class="table">
@@ -1358,7 +1357,7 @@ reader (Apple M4, JDK 17, Spark 4.1; the average of two runs):</p>
 the others. The row reader takes up to 1.6 times as long, and it is the only reader for relations
 wider than <code class="docutils literal notranslate"><span class="pre">spark.sql.codegen.maxFields</span></code>: reading every column of relations of 100, 200 and 1500
 nullable <code class="docutils literal notranslate"><span class="pre">bigint</span></code> columns took 2.2 to 2.5 times as long as from Spark’s format. A Spark operator
-above Comet’s native cache scan does not pay this; see <a class="reference internal" href="#performance">Performance</a>.</p>
+above Comet’s cache scan does not pay this; see <a class="reference internal" href="#performance">Performance</a>.</p>
 <p>Most of what the row reader pays is decompression, so <code class="docutils literal notranslate"><span class="pre">lz4</span></code> narrows these gaps. Measured on an
 Apple M3 Ultra, the row reader takes up to 1.25 times as long as Spark’s format with <code class="docutils literal notranslate"><span class="pre">lz4</span></code>, against
 up to 1.7 times with <code class="docutils literal notranslate"><span class="pre">zstd</span></code>, and the fused reader is faster than Spark’s format for every read.
