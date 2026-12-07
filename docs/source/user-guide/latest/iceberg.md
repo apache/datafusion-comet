@@ -1021,9 +1021,9 @@ Which entries apply depends on which native paths are enabled:
   ([#6794](https://github.com/apache/datafusion-comet/issues/6794)).
 - **Equality deletes on a column that a data file stores in a narrower type, with nothing in the
   table's metadata to show it.** An example is a file appended with field ids that carry `INT` for
-  a `BIGINT` column, on a table with one schema and no name mapping. A delete file that holds both
-  a value that fits the narrower type and one that does not drops a row that no delete value
-  matches ([#7842](https://github.com/apache/datafusion-comet/issues/7842)).
+  a `BIGINT` column, on a table with one schema and no name mapping. A delete file with a value
+  that does not fit the narrower type can drop rows that no delete value matches
+  ([#7842](https://github.com/apache/datafusion-comet/issues/7842)).
 - **`VERSION AS OF` reads of a column renamed after the snapshot.** The renamed column reads as
   NULL, and two columns that swapped names return each other's values
   ([#6822](https://github.com/apache/datafusion-comet/issues/6822)).

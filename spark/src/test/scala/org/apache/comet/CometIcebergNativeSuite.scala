@@ -1784,6 +1784,7 @@ class CometIcebergNativeSuite
   // shows no type change, only a gap in its schema ids.
   test("equality delete keyed on a column promoted before expired schemas falls back to Spark") {
     assume(icebergAvailable, "Iceberg not available in classpath")
+    assume(icebergVersionAtLeast(1, 9), "Removing expired schemas requires Iceberg 1.9+")
     withNarrowFileCatalog { dir =>
       val table = "narrow_cat.db.expired_eq_delete_key"
       spark.sql(
@@ -1819,41 +1820,41 @@ class CometIcebergNativeSuite
   }
 
   // The shape add_files, migrate and snapshot leave: a name mapping, and files that store the
-  // column in a narrower type than the table's.
-  test("equality delete keyed on a column of a name-mapped table falls back to Spark") {
-    assume(icebergAvailable, "Iceberg not available in classpath")
-    withNarrowFileCatalog { dir =>
-      val table = "narrow_cat.db.mapped_eq_delete_key"
-      spark.sql(
-        s"CREATE TABLE $table (id BIGINT, v STRING) USING iceberg " +
-          "TBLPROPERTIES ('format-version' = '2')")
-      spark.sql(s"INSERT INTO $table VALUES (4, 'd')")
-      val icebergTable = Spark3Util.loadIcebergTable(spark, table)
-      icebergTable
-        .updateProperties()
-        .set(
-          "schema.name-mapping.default",
-          org.apache.iceberg.mapping.NameMappingParser
-            .toJson(org.apache.iceberg.mapping.MappingUtil.create(icebergTable.schema())))
-        .commit()
-      val fileSchema = appendParquetFile(
-        table,
-        dir,
-        StructType(Seq(StructField("id", IntegerType), StructField("v", StringType))),
-        Seq(Row(1, "a"), Row(2, "b"), Row(3, "c")))
-      assert(fileSchema.getFields.asScala.forall(_.getId == null), fileSchema)
+  // column in a narrower type than the table's, such as Hive TINYINT or SMALLINT for an INT.
+  Seq(
+    ("BIGINT", IntegerType, Seq[Any](1, 2, 3), Seq[Any](2L, 3000000000L)),
+    ("INT", ByteType, Seq[Any](1.toByte, 2.toByte, 3.toByte), Seq[Any](2, 200))).foreach {
+    case (keyType, fileType, ids, deleteValues) =>
+      test(s"equality delete keyed on a name-mapped $keyType column falls back to Spark") {
+        assume(icebergAvailable, "Iceberg not available in classpath")
+        withNarrowFileCatalog { dir =>
+          val name = s"mapped_${fileType.typeName}_eq_delete_key"
+          val table = s"narrow_cat.db.$name"
+          spark.sql(
+            s"CREATE TABLE $table (id $keyType, v STRING) USING iceberg " +
+              "TBLPROPERTIES ('format-version' = '2')")
+          spark.sql(s"INSERT INTO $table VALUES (4, 'd')")
+          val icebergTable = Spark3Util.loadIcebergTable(spark, table)
+          icebergTable
+            .updateProperties()
+            .set(
+              "schema.name-mapping.default",
+              org.apache.iceberg.mapping.NameMappingParser
+                .toJson(org.apache.iceberg.mapping.MappingUtil.create(icebergTable.schema())))
+            .commit()
+          val fileSchema = appendParquetFile(
+            table,
+            dir,
+            StructType(Seq(StructField("id", fileType), StructField("v", StringType))),
+            ids.zip(Seq("a", "b", "c")).map { case (id, v) => Row(id, v) })
+          assert(fileSchema.getFields.asScala.forall(_.getId == null), fileSchema)
 
-      commitEqualityDeletes(
-        "narrow_cat",
-        "db",
-        "mapped_eq_delete_key",
-        "id",
-        Seq(2L, 3000000000L),
-        dir)
-      checkSparkAnswerAndFallbackReason(
-        s"SELECT * FROM $table ORDER BY id",
-        promotedKeyFallbackReason)
-    }
+          commitEqualityDeletes("narrow_cat", "db", name, "id", deleteValues, dir)
+          checkSparkAnswerAndFallbackReason(
+            s"SELECT * FROM $table ORDER BY id",
+            promotedKeyFallbackReason)
+        }
+      }
   }
 
   test("equality delete keyed on a column that was never promoted stays native") {
