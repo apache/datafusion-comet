@@ -3327,8 +3327,9 @@ class CometInMemoryCacheSuite extends CometTestBase {
     // so a single failed materialization would leak a batch's worth of off-heap for the life of the
     // executor.
     val rows = 256
-    val ints = new IntVector("i", CometArrowAllocator)
-    val strings = new VarCharVector("s", CometArrowAllocator)
+    val allocator = CometArrowAllocator.newChildAllocator("failed-compression", 0, Long.MaxValue)
+    val ints = new IntVector("i", allocator)
+    val strings = new VarCharVector("s", allocator)
     try {
       ints.allocateNew(rows)
       (0 until rows).foreach(i => ints.set(i, i))
@@ -3347,9 +3348,9 @@ class CometInMemoryCacheSuite extends CometTestBase {
       // column's two already compressed into allocations only the writer can reach. Failing at the
       // very first buffer would pass with no cleanup at all.
       val codec = new FailAfterCompressionCodec(succeedFor = 2)
-      val before = CometArrowAllocator.getAllocatedMemory
+      val before = allocator.getAllocatedMemory
       val thrown = intercept[Exception] {
-        CometCachedBatchHelper.serialize(batch, codec, CometArrowAllocator)
+        CometCachedBatchHelper.serialize(batch, codec, allocator)
       }
 
       assert(
@@ -3358,12 +3359,16 @@ class CometInMemoryCacheSuite extends CometTestBase {
         s"a compression failure must surface as itself: $thrown")
       assert(codec.compressed == 2, "the failure must come after some buffers were compressed")
       assert(
-        CometArrowAllocator.getAllocatedMemory == before,
+        allocator.getAllocatedMemory == before,
         "everything allocated before a write failure must be released")
     } finally {
       // Never reaches the writer's own clear(), which only runs once the payload is built.
-      ints.close()
-      strings.close()
+      try {
+        ints.close()
+        strings.close()
+      } finally {
+        allocator.close()
+      }
     }
   }
 
