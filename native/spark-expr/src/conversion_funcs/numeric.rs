@@ -581,48 +581,57 @@ macro_rules! cast_decimal_to_int16_down {
     }};
 }
 
-macro_rules! cast_decimal_to_int32_up {
-    (
-        $array:expr,
-        $eval_mode:expr,
-        $dest_array_type:ty,
-        $rust_dest_type:ty,
-        $dest_type_str:expr,
-        $max_dest_val:expr,
-        $precision:expr,
-        $scale:expr
-    ) => {{
-        let cast_array = $array
-            .as_any()
-            .downcast_ref::<Decimal128Array>()
-            .expect("Expected a Decimal128ArrayType");
+/// Accept the full signed range after truncation, except where Spark rounds an expanded
+/// decimal to INT_MIN - 1 through DOUBLE. A string cast can produce an expanded DECIMAL(18,7)
+/// even when a scan would produce a compact one. Arrow loses that distinction, so preserve
+/// the overflow for both, even though Spark accepts the compact value.
+///
+/// Spark versions with SPARK-60843 (4.5 and 5.0 development branches) truncate both
+/// representations exactly. When supporting those versions, bypass the rounding check.
+/// See <https://github.com/apache/datafusion-comet/issues/7866>.
+fn decimal_to_i32_ansi(value: i128, divisor: i128) -> Option<i32> {
+    let result = i32::try_from(value / divisor).ok()?;
+    // At INT_MIN the remainder is nonpositive, so adding the divisor gives the distance
+    // above INT_MIN - 1 in unscaled units. Half a DOUBLE ulp (2^-22) is included because
+    // the tie rounds to that integer. Below scale 7 the threshold is zero.
+    if result == i32::MIN && divisor + value % divisor <= divisor / (1 << 22) {
+        return None;
+    }
+    Some(result)
+}
 
-        let divisor = 10_i128.pow($scale as u32);
-        // `try_unary` only visits valid slots, so a value under a null is neither divided nor,
-        // in ANSI mode, checked for overflow. The legacy conversion cannot fail, but the division
-        // is most of the cost for decimals, so it uses `try_unary` too, with a closure that
-        // always returns `Ok`, instead of `unary`, which would divide the slots under nulls.
-        let output_array: $dest_array_type = match $eval_mode {
-            EvalMode::Ansi => cast_array.try_unary(|value| {
-                let truncated = value / divisor;
-                let is_overflow = truncated.abs() > $max_dest_val.into();
-                if is_overflow {
-                    return Err(cast_overflow(
-                        &format!(
-                            "{}BD",
-                            format_decimal_str(&value.to_string(), $precision as usize, $scale)
-                        ),
-                        &format!("DECIMAL({},{})", $precision, $scale),
-                        $dest_type_str,
-                    ));
-                }
-                Ok(truncated as $rust_dest_type)
-            })?,
-            _ => cast_array
-                .try_unary(|value| Ok::<_, SparkError>((value / divisor) as $rust_dest_type))?,
-        };
-        Ok(Arc::new(output_array) as ArrayRef)
-    }};
+/// Cast Decimal128 to INT or BIGINT. The ANSI conversion checks the truncated value
+/// against the destination type. BIGINT always truncates exactly, even in older Spark.
+/// Legacy casts wrap on overflow. TRY casts are handled by Arrow in `cast_array`.
+fn cast_decimal_to_int32_up<T: ArrowPrimitiveType>(
+    array: &dyn Array,
+    eval_mode: EvalMode,
+    dest_type: &str,
+    ansi_cast: impl Fn(i128, i128) -> Option<T::Native>,
+) -> SparkResult<ArrayRef>
+where
+    i128: AsPrimitive<T::Native>,
+{
+    let array = array.as_primitive::<Decimal128Type>();
+    let precision = array.precision();
+    let scale = array.scale();
+    let divisor = 10_i128.pow(scale as u32);
+    // Skip null slots in both modes. Their payloads could raise spurious ANSI errors,
+    // and even in legacy mode the division is expensive.
+    let output: PrimitiveArray<T> = match eval_mode {
+        EvalMode::Ansi => array.try_unary(|value| {
+            ansi_cast(value, divisor).ok_or_else(|| {
+                let decimal = format_decimal_str(&value.to_string(), precision as usize, scale);
+                cast_overflow(
+                    &format!("{decimal}BD"),
+                    &format!("DECIMAL({precision},{scale})"),
+                    dest_type,
+                )
+            })
+        })?,
+        _ => array.try_unary(|value| Ok::<_, SparkError>((value / divisor).as_()))?,
+    };
+    Ok(Arc::new(output))
 }
 
 /// Casts a Decimal128 array to string using Java's BigDecimal.toString() semantics,
@@ -965,7 +974,8 @@ pub(crate) fn decimal128_to_f64(unscaled: i128, scale: i8) -> f64 {
     // Fast path (also Java's): when the unscaled value and the power of ten are both exact
     // doubles, a single IEEE division or multiplication is correctly rounded.
     if unscaled.unsigned_abs() <= F64_EXACT_INT_LIMIT {
-        let m = unscaled as f64;
+        // The exactness bound also lets us use a native-width integer conversion.
+        let m = (unscaled as i64) as f64;
         match scale {
             1..=22 => return m / F64_EXACT_POW10[scale as usize],
             -22..=-1 => return m * F64_EXACT_POW10[scale.unsigned_abs() as usize],
@@ -987,7 +997,8 @@ pub(crate) fn decimal128_to_f32(unscaled: i128, scale: i8) -> f32 {
     }
 
     if unscaled.unsigned_abs() <= F32_EXACT_INT_LIMIT {
-        let m = unscaled as f32;
+        // The exactness bound also lets us use a native-width integer conversion.
+        let m = (unscaled as i32) as f32;
         match scale {
             1..=10 => return m / F32_EXACT_POW10[scale as usize],
             -10..=-1 => return m * F32_EXACT_POW10[scale.unsigned_abs() as usize],
@@ -1303,29 +1314,13 @@ pub(crate) fn spark_cast_nonintegral_numeric_to_integral(
                 array, eval_mode, Int16Array, i16, "SMALLINT", *precision, *scale
             )
         }
-        (DataType::Decimal128(precision, scale), DataType::Int32) => {
-            cast_decimal_to_int32_up!(
-                array,
-                eval_mode,
-                Int32Array,
-                i32,
-                "INT",
-                i32::MAX,
-                *precision,
-                *scale
-            )
+        (DataType::Decimal128(_, _), DataType::Int32) => {
+            cast_decimal_to_int32_up::<Int32Type>(array, eval_mode, "INT", decimal_to_i32_ansi)
         }
-        (DataType::Decimal128(precision, scale), DataType::Int64) => {
-            cast_decimal_to_int32_up!(
-                array,
-                eval_mode,
-                Int64Array,
-                i64,
-                "BIGINT",
-                i64::MAX,
-                *precision,
-                *scale
-            )
+        (DataType::Decimal128(_, _), DataType::Int64) => {
+            cast_decimal_to_int32_up::<Int64Type>(array, eval_mode, "BIGINT", |value, divisor| {
+                i64::try_from(value / divisor).ok()
+            })
         }
         _ => unreachable!(
             "{}",
@@ -2332,6 +2327,13 @@ mod tests {
                 -(magnitude as i128)
             };
             cases.push((unscaled, rng.random_range(-30_i8..=38)));
+        }
+        for limit in [1_i128 << 24, 1_i128 << 53] {
+            for value in [limit - 1, limit, limit + 1] {
+                for scale in [-2, 2] {
+                    cases.extend([(value, scale), (-value, scale)]);
+                }
+            }
         }
         // Values around the fast-path limits, where a wrong bound would show up.
         for _ in 0..10_000 {

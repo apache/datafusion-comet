@@ -33,12 +33,8 @@ memory pool's reservations without the allocator's own caching in the way. The s
 the executor's periodic memory usage log, which does not need tracing; see
 [Sizing the Overhead from the Memory Usage Log](../user-guide/latest/tuning/memory.md#sizing-the-overhead-from-the-memory-usage-log).
 
-Enabling the `jemalloc` feature adds a second measure, `jemalloc_allocated`, which also includes
-jemalloc's own metadata and fragmentation:
-
-```shell
-make release COMET_FEATURES="jemalloc"
-```
+Builds that use jemalloc, the default allocator, add a second measure, `jemalloc_allocated`, which
+also includes jemalloc's own metadata and fragmentation.
 
 Example output:
 
