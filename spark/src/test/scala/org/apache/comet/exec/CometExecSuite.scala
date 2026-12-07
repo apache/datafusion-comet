@@ -2750,7 +2750,9 @@ class CometExecSuite extends CometTestBase {
   }
 
   test("Comet native metrics: scan") {
-    withSQLConf(CometConf.COMET_EXEC_ENABLED.key -> "true") {
+    withSQLConf(
+      CometConf.COMET_EXEC_ENABLED.key -> "true",
+      CometConf.COMET_PARQUET_PAGE_MEMORY_ENABLED.key -> "true") {
       withTempDir { dir =>
         val path = new Path(dir.toURI.toString, "native-scan.parquet")
         makeParquetFileAllPrimitiveTypes(path, dictionaryEnabled = true, 10000)
@@ -2773,6 +2775,9 @@ class CometExecSuite extends CometTestBase {
           assert(metrics.contains("time_elapsed_processing"))
           assert(metrics.contains("time_elapsed_scanning_until_data"))
           Seq(
+            "scan_decode_reserved_bytes_total",
+            "scan_decode_unreserved_bytes_total",
+            "scan_io_unreserved_page_bytes_total",
             "scan_io_data_bytes",
             "scan_io_metadata_bytes",
             "scan_io_footer_reads",
@@ -2792,6 +2797,7 @@ class CometExecSuite extends CometTestBase {
             "time_elapsed_scanning_total should be > 0")
           assert(metrics("bytes_scanned").value > 0, "bytes_scanned should be > 0")
           assert(metrics("scan_io_data_bytes").value > 0)
+          assert(metrics("scan_decode_reserved_bytes_total").value > 0)
           assert(metrics("scan_io_metadata_bytes").value > 0)
           assert(metrics("scan_io_footer_reads").value > 0)
           assert(metrics("scan_io_footer_bytes").value > 0)
