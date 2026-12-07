@@ -494,7 +494,7 @@ object CometMakeDate extends CometExpressionSerde[MakeDate] {
       if (current.isInstanceOf[MakeDate] && parent.isDefined) {
         return Some(s"make_date requires Spark evaluation under ${parent.get}")
       }
-      if (parent.isDefined && extractCanFail(current) && !isEliminated(current)) {
+      if (parent.isDefined && extractCanFail(current) && !isSharedRaisingSubexpression(current)) {
         return Some(s"${current.prettyName} requires Spark evaluation under ${parent.get}")
       }
       def pushChildren(mask: Option[String]): Unit = {

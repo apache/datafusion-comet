@@ -1485,10 +1485,10 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
   }
 
   /**
-   * Whether the operator's expressions share `expr` and Spark eliminates it, so Spark evaluates
-   * it for every row. Only shared subexpressions that can raise are tracked.
+   * Whether `expr` is a shared subexpression that can raise, so Spark's elimination evaluates it
+   * for every row before the expressions that use it.
    */
-  def isEliminated(expr: Expression): Boolean =
+  def isSharedRaisingSubexpression(expr: Expression): Boolean =
     sharedSubexpressions.value.exists { s =>
       val promoted = DecimalPrecision.promote(expr)
       s.raising.exists(_.semanticEquals(promoted))
