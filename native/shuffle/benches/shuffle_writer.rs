@@ -25,6 +25,8 @@ use arrow::row::{RowConverter, SortField};
 use criterion::{criterion_group, criterion_main, BatchSize, Bencher, Criterion};
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::source::DataSourceExec;
+use datafusion::execution::memory_pool::{FairSpillPool, GreedyMemoryPool, MemoryPool};
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::expressions::{binary, col, lit, Column};
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
@@ -33,13 +35,14 @@ use datafusion::{
     physical_plan::{common::collect, ExecutionPlan},
     prelude::SessionContext,
 };
+use datafusion_comet_jni_bridge::ShufflePartitionPusher;
 use datafusion_comet_shuffle::{
     bench_support::BenchRepartitioner, CometPartitioning, CompressionCodec, RoundRobinStrategy,
-    ShuffleBlockWriter, ShuffleCodecContext, ShuffleWriterExec,
+    ShuffleBlockWriter, ShuffleCodecContext, ShuffleWriterDestination, ShuffleWriterExec,
 };
 use itertools::Itertools;
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Once};
 use tokio::runtime::Runtime;
 
 fn criterion_benchmark(c: &mut Criterion) {
@@ -190,6 +193,139 @@ fn criterion_benchmark(c: &mut Criterion) {
         );
     }
     high_partition_group.finish();
+}
+
+#[derive(Default)]
+struct CountingPusher(Mutex<(usize, usize)>);
+
+impl ShufflePartitionPusher for CountingPusher {
+    fn push_partition_data(&self, _: i32, data: &[u8]) -> datafusion::common::Result<()> {
+        let mut totals = self.0.lock().unwrap();
+        totals.0 += 1;
+        totals.1 += data.len();
+        Ok(())
+    }
+}
+
+/// `cargo test --bench shuffle_writer -- rss_high_partition` prints one count per shape.
+fn rss_high_partition_benchmark(c: &mut Criterion) {
+    const MIB: usize = 1024 * 1024;
+    let pool_size: usize = std::env::var("RSS_BENCH_POOL_BYTES")
+        .ok()
+        .and_then(|bytes| bytes.parse().ok())
+        .unwrap_or(2 * MIB);
+    let greedy = |size| Arc::new(GreedyMemoryPool::new(size)) as Arc<dyn MemoryPool>;
+    let fair = |size| Arc::new(FairSpillPool::new(size)) as Arc<dyn MemoryPool>;
+    // Repeated batches share buffers, so only a buffer limit makes them spill. Distinct batches
+    // spill when a small pool refuses a reservation, which is the default trigger.
+    let repeated = create_batches(8192, 10);
+    let distinct: Vec<_> = (0..10)
+        .map(|batch| create_batch_from(batch * 8192, 8192, true))
+        .collect();
+    let rt = Runtime::new().unwrap();
+    let mut group = c.benchmark_group("rss_high_partition");
+    group.sample_size(10);
+    for partitions in [200, 2000, 8000] {
+        for (label, batches, pool, max_buffer, frame_limit, expected_spills) in [
+            (
+                "control",
+                &repeated,
+                greedy(1024 * MIB),
+                None,
+                64 * MIB,
+                Some(0),
+            ),
+            (
+                "spill",
+                &repeated,
+                greedy(1024 * MIB),
+                Some(1),
+                64 * MIB,
+                Some(10),
+            ),
+            (
+                "spill_1MiB_frame_limit",
+                &repeated,
+                greedy(1024 * MIB),
+                Some(1),
+                MIB,
+                Some(10),
+            ),
+            (
+                "greedy_pool_spill",
+                &distinct,
+                greedy(pool_size),
+                None,
+                64 * MIB,
+                None,
+            ),
+            (
+                "fair_pool_spill",
+                &distinct,
+                fair(pool_size),
+                None,
+                64 * MIB,
+                None,
+            ),
+        ] {
+            let input = Arc::new(DataSourceExec::new(Arc::new(
+                MemorySourceConfig::try_new(
+                    std::slice::from_ref(batches),
+                    batches[0].schema(),
+                    None,
+                )
+                .unwrap(),
+            )));
+            let runtime = RuntimeEnvBuilder::new()
+                .with_memory_pool(pool)
+                .build_arc()
+                .unwrap();
+            let ctx = SessionContext::new_with_config_rt(Default::default(), runtime);
+            let report = Once::new();
+            group.bench_function(format!("{partitions}/{label}"), |b| {
+                b.iter_batched(
+                    || {
+                        let pusher = Arc::new(CountingPusher::default());
+                        let exec = ShuffleWriterExec::try_new_with_destination(
+                            input.clone(),
+                            CometPartitioning::Hash(
+                                vec![Arc::new(Column::new("c0", 0))],
+                                partitions,
+                            ),
+                            CompressionCodec::None,
+                            ShuffleWriterDestination::Rss {
+                                pusher: pusher.clone(),
+                                max_frame_size: frame_limit,
+                            },
+                            false,
+                            MIB,
+                            max_buffer,
+                        )
+                        .unwrap();
+                        (exec, pusher)
+                    },
+                    |(exec, pusher)| {
+                        rt.block_on(collect(exec.execute(0, ctx.task_ctx()).unwrap()))
+                            .unwrap();
+                        report.call_once(|| {
+                            let spills = exec.metrics().unwrap().spill_count().unwrap();
+                            if let Some(expected) = expected_spills {
+                                assert_eq!(spills, expected);
+                            }
+                            let (frames, bytes) = *pusher.0.lock().unwrap();
+                            let mean_bytes = bytes as f64 / frames as f64;
+                            println!(
+                                "partitions={partitions} case={label} spills={spills} \
+                                 frames={frames} bytes={bytes} mean_bytes={mean_bytes:.2}"
+                            );
+                        });
+                    },
+                    BatchSize::LargeInput,
+                );
+            });
+        }
+    }
+    group.finish();
 }
 
 // Include decimal SUM's non-null is_empty state, nullable Boolean-heavy rows,
@@ -735,6 +871,6 @@ fn config() -> Criterion {
 criterion_group! {
     name = benches;
     config = config();
-    targets = criterion_benchmark, boolean_state_benchmark, partitioning_benchmark, contiguous_hash_benchmark, schema_encoding_benchmark, ipc_context_reuse_benchmark
+    targets = criterion_benchmark, rss_high_partition_benchmark, boolean_state_benchmark, partitioning_benchmark, contiguous_hash_benchmark, schema_encoding_benchmark, ipc_context_reuse_benchmark
 }
 criterion_main!(benches);
