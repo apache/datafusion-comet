@@ -226,15 +226,13 @@ impl OperatorBuilder for ExplodeBuilder {
         let unnest_options = UnnestOptions::new().with_null_handling(null_handling);
 
         // Comet's specialized fork of `UnnestExec`; see `operators::explode`.
-        let unnest_exec = ExplodeExec::new(
+        let unnest_exec = Arc::new(ExplodeExec::new(
             project_exec,
             list_unnests,
             struct_unnests,
             output_schema,
             unnest_options,
-        )?
-        .with_source_row_fetch(explode.fetch.map(|n| n as usize))?;
-        let unnest_exec = Arc::new(unnest_exec);
+        )?);
 
         Ok((
             scans,

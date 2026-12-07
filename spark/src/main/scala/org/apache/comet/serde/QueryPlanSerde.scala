@@ -24,7 +24,7 @@ import java.util.concurrent.atomic.AtomicLong
 import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
 import scala.jdk.CollectionConverters._
-import scala.util.{DynamicVariable, Success, Try}
+import scala.util.DynamicVariable
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.expressions._
@@ -1577,23 +1577,20 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
     }
 
   /**
-   * Whether `expr` can raise an error under the session's ANSI setting. Under ANSI that is
-   * anything `cannotFail` does not accept. Otherwise it is an expression that `raisesInAnyMode`
-   * flags, or one that holds a node still in ANSI mode that `cannotFail` does not accept, such as
-   * `b + 1` from a view created with ANSI on.
-   */
-  def canFail(expr: Expression): Boolean =
-    if (SQLConf.get.ansiEnabled) !cannotFail(expr)
-    else raisesInAnyMode(expr) || expr.exists(n => hasAnsiEvalMode(n) && !cannotFail(n))
-
-  /**
    * The first sort key after the first that can fail. Spark's ordering evaluates a sort key only
    * for the rows whose earlier keys tie, but Comet evaluates every key over the whole batch, so
    * such a key may raise on a row that Spark skips
-   * (https://github.com/apache/datafusion-comet/issues/7246).
+   * (https://github.com/apache/datafusion-comet/issues/7246). Under ANSI any key that
+   * `cannotFail` does not accept counts. Otherwise a key counts when `raisesInAnyMode` flags it,
+   * or when it holds a node still in ANSI mode that `cannotFail` does not accept, such as `b + 1`
+   * in the ordering of a view created with ANSI on.
    */
-  def laterSortKeyThatCanFail(sortOrder: Seq[SortOrder]): Option[SortOrder] =
+  def laterSortKeyThatCanFail(sortOrder: Seq[SortOrder]): Option[SortOrder] = {
+    val canFail: Expression => Boolean =
+      if (SQLConf.get.ansiEnabled) e => !cannotFail(e)
+      else e => raisesInAnyMode(e) || e.exists(n => hasAnsiEvalMode(n) && !cannotFail(n))
     sortOrder.drop(1).find(s => canFail(s.child))
+  }
 
   /**
    * Whether `expr` was resolved in ANSI mode, whatever the session's setting is now. A view keeps
@@ -1631,12 +1628,10 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
    * (https://github.com/apache/datafusion-comet/issues/7471).
    */
   private def raisesInAnyMode(expr: Expression): Boolean = {
-    // Spark leaves a constant that fails to fold in place inside a conditional branch. It
-    // raises when the branch runs, so it is not a constant that `ok` can accept.
     def constantWhere(e: Expression)(ok: Int => Boolean): Boolean =
-      e.foldable && (Try(e.eval()) match {
-        case Success(null) => true
-        case Success(v: Int) => ok(v)
+      e.foldable && (e.eval() match {
+        case null => true
+        case v: Int => ok(v)
         case _ => false
       })
     expr.find {
@@ -1644,7 +1639,7 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
       case _: RaiseError | _: UserDefinedExpression => true
       // element_at(array, 0) raises INVALID_INDEX_OF_ZERO in every mode
       case e: ElementAt =>
-        e.left.dataType.isInstanceOf[ArrayType] && !constantWhere(e.right)(_ != 0)
+        e.left.dataType.isInstanceOf[ArrayType] && !(e.right.foldable && e.right.eval() != 0)
       // an invalid pattern raises in every mode
       case r: RLike => !r.right.foldable
       // slice raises for a start of 0 or a negative length in every mode

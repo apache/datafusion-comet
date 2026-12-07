@@ -2018,20 +2018,6 @@ case class CometExplodeExec(
     extends CometUnaryExec {
   override def outputPartitioning: Partitioning = child.outputPartitioning
 
-  def sourceRowFetch: Option[Int] = {
-    val explode = nativeOp.getExplode
-    if (explode.hasFetch) Some(explode.getFetch) else None
-  }
-
-  def withSourceRowFetch(rows: Option[Int]): CometExplodeExec = {
-    val spec = nativeOp.getExplode.toBuilder.clearFetch()
-    rows.foreach(n => spec.setFetch(n))
-    val op = nativeOp.toBuilder.setExplode(spec).build()
-    val result = copy(nativeOp = op, serializedPlanOpt = SerializedPlan(None))
-    result.copyTagsFrom(this)
-    result
-  }
-
   override def producedAttributes: AttributeSet = AttributeSet(generatorOutput)
 
   override protected def withNewChildInternal(newChild: SparkPlan): SparkPlan =
@@ -2046,7 +2032,6 @@ case class CometExplodeExec(
         this.output == other.output &&
         this.generator == other.generator &&
         this.generatorOutput == other.generatorOutput &&
-        this.sourceRowFetch == other.sourceRowFetch &&
         this.outer == other.outer &&
         this.child == other.child &&
         this.serializedPlanOpt == other.serializedPlanOpt
@@ -2056,13 +2041,7 @@ case class CometExplodeExec(
   }
 
   override def hashCode(): Int =
-    Objects.hashCode(
-      output,
-      generator,
-      generatorOutput,
-      outer: java.lang.Boolean,
-      child,
-      sourceRowFetch)
+    Objects.hashCode(output, generator, generatorOutput, outer: java.lang.Boolean, child)
 
   override lazy val metrics: Map[String, SQLMetric] =
     CometMetricNode.baselineMetrics(sparkContext) ++

@@ -1458,69 +1458,6 @@ class CometExecRuleSuite extends CometTestBase {
     }
   }
 
-  test("collect limit completes a fused explode row below a computing projection") {
-    val codegenOff = Seq(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false")
-    val noCodegen = Seq(SQLConf.CODEGEN_FACTORY_MODE.key -> "NO_CODEGEN")
-    val ansiOff = Seq(SQLConf.ANSI_ENABLED.key -> "false")
-    for ((confs, expr, fused) <- Seq(
-        (Nil, "e + 1L", true),
-        // With ANSI off, an index of zero still raises. `~e` never does, though it is not on
-        // the list of expressions that cannot fail.
-        (ansiOff, "element_at(array(10, 20), CAST(e AS INT))", true),
-        (ansiOff, "~e", false),
-        (codegenOff, "e + 1L", false),
-        (noCodegen, "e + 1L", false),
-        // Spark runs a stage without codegen when its method is over the limit.
-        (Seq(SQLConf.WHOLESTAGE_HUGE_METHOD_LIMIT.key -> "1"), "e + 1L", false),
-        // A projection that cannot raise needs only the rows the limit returns.
-        (Nil, "length(CAST(e AS STRING))", false),
-        // Spark doesn't fuse a CodegenFallback expression into the stage.
-        (Nil, "exists(array(e), x -> x > 0L)", false),
-        (Nil, "e + CAST(rand(1) * 10 AS BIGINT)", false),
-        // Kept rows from a split array are projected again, which user code must not see.
-        (Nil, "limit_explode_udf(e)", false))) {
-      spark.udf.register("limit_explode_udf", (x: Long) => x + 1)
-      withSQLConf(
-        Seq(
-          SQLConf.ANSI_ENABLED.key -> "true",
-          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
-          CometConf.COMET_EXEC_RANGE_ENABLED.key -> "true") ++ confs: _*) {
-        val sqlText =
-          s"SELECT $expr FROM (SELECT explode(array(id, id)) AS e FROM range(4)) LIMIT 2"
-        val original = spark.sql(sqlText).queryExecution.sparkPlan
-        val result = applyCometExecRule(original)
-        val project = result.collectFirst { case p: CometProjectExec => p }.get
-        val explode = project.collectFirst { case e: CometExplodeExec => e }.get
-        assert(explode.nativeOp.getExplode.hasFetch == fused, result.treeString)
-        val input = project.nativeOp.getChildren(0)
-        if (fused) {
-          assert(project.child == explode && input.getExplode.getFetch == 2)
-          assert(!explode.fastEquals(explode.withSourceRowFetch(None)))
-          val block = OperatorOuterClass.Operator.parseFrom(project.serializedPlanOpt.plan.get)
-          assert(block.getChildren(0).getExplode.getFetch == 2)
-        } else {
-          assert(project.child.isInstanceOf[CometLocalLimitExec] && input.getLimit.getLimit == 2)
-          assert(!input.getChildren(0).getExplode.hasFetch)
-        }
-      }
-    }
-
-    // A join in the same stage gives several rows for one input row. Spark finishes all of
-    // them, which a fetch on the explode cannot do, so the cap stays.
-    withSQLConf(
-      SQLConf.ANSI_ENABLED.key -> "true",
-      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
-      CometConf.COMET_EXEC_RANGE_ENABLED.key -> "true") {
-      val sqlText = "SELECT e + 1L FROM (SELECT explode(array(a.id, b.id)) AS e " +
-        "FROM range(4) a JOIN range(4) b ON a.id = b.id) LIMIT 2"
-      val result = applyCometExecRule(spark.sql(sqlText).queryExecution.sparkPlan)
-      val project = result.collectFirst { case p: CometProjectExec => p }.get
-      val explode = result.collectFirst { case e: CometExplodeExec => e }.get
-      assert(project.child.isInstanceOf[CometLocalLimitExec], result.treeString)
-      assert(!explode.nativeOp.getExplode.hasFetch, result.treeString)
-    }
-  }
-
   test("projection input caps leave tail and offset-only limits unchanged") {
     withSQLConf(
       SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
