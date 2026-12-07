@@ -170,7 +170,7 @@ The gate has these properties, and a new rule has to keep them:
   and `spark.sql.iceberg.*` session overrides. Reading table properties alone misses those.
 - **It checks instantiated state as well as properties.** A catalog or a custom `TableOperations`
   can install a `LocationProvider`, `FileIO`, or `EncryptionManager` without any property changing,
-  so `requireDefaultLocationProvider`, `requireRecognizedTableFileIO`, and
+  so `requireSupportedLocationProvider`, `requireRecognizedTableFileIO`, and
   `requirePlaintextEncryptionManager` inspect `table.locationProvider()`, `table.io()`, and
   `table.encryption()` themselves.
 - **It fails closed.** A reflection lookup that cannot answer returns a reason, not `None`, and
@@ -193,6 +193,44 @@ both the accepted and the declined side. Update the eligibility table in the use
 change, and the user guide's "Plans for each fallback" lists, which record whether each rule is
 planned to be lifted, waiting on another project, or not planned.
 
+### Write location layout
+
+`IcebergReflection.resolveWriteLocationLayout` accepts only Iceberg's exact built-in provider
+classes. It reads their resolved private fields on the driver: `dataLocation` for default layout;
+`storageLocation`, nullable `context`, and `includePartitionPaths` for object storage. Unknown
+providers and inaccessible or invalid fields return a fallback reason. All write storage, FileIO
+and credential checks use this resolved root. `getFileIOHadoopConf` is write-only and resolves its
+FileIO delegate from that root too. The shared `getDataLocation` helper remains unchanged: calling
+`newDataLocation("")` on an object storage provider includes entropy and cannot identify a root.
+
+The provider owns property precedence, trailing slashes and its string-prefix context decision;
+Rust neither re-resolves properties nor normalizes the root, context or partition strings. A
+per-write option does not change layouts when the table's provider did not adopt it. Custom
+providers, storage schemes, encryption and other writer eligibility checks still apply.
+
+`dev/IcebergObjectStorageFixtures.java` generates the shared UTF-8 TSV oracle consumed by the
+reflection suite and Rust partition-path tests. Run it with `java --class-path <Spark test
+classpath> dev/IcebergObjectStorageFixtures.java` and redirect stdout to
+`spark/src/test/resources/iceberg-object-storage-layout.tsv`. Generate with Iceberg 1.11.0 and
+compare against 1.8.1 and 1.10.0. All 108 cases agree across these versions. The source is the real
+`LocationProviders` in
+[1.8.1](https://github.com/apache/iceberg/blob/apache-iceberg-1.8.1/core/src/main/java/org/apache/iceberg/LocationProviders.java),
+[1.10.0](https://github.com/apache/iceberg/blob/apache-iceberg-1.10.0/core/src/main/java/org/apache/iceberg/LocationProviders.java)
+and [1.11.0](https://github.com/apache/iceberg/blob/apache-iceberg-1.11.0/core/src/main/java/org/apache/iceberg/LocationProviders.java),
+not Comet's implementation. The integration-verified combinations are Spark 3.5 / Iceberg 1.8.1,
+Spark 4.0 / Iceberg 1.10.0 and Spark 4.1 / Iceberg 1.11.0.
+Iceberg 1.8.1 accepts legacy `write.object-storage.path` / `write.folder-storage.path` when selected;
+1.10.0 and 1.11.0 reject them when selected. `write.data.path` takes precedence in all three.
+
+Spark 4.2 runtime compatibility and end-to-end verification are deferred to
+[#7493](https://github.com/apache/datafusion-comet/issues/7493). The current 4.2 profile temporarily
+uses the Iceberg Spark 4.0 runtime (1.10.0), whose `SparkView` implements `connector.catalog.View`,
+which became a class in Spark 4.2. The 4.2 attempt compiles and passes 63 tests, with 235 cases
+canceled by the existing `CometIcebergTestBase.icebergAvailable` guard. These results do not
+establish Spark 4.2 native-write support. After the relevant #7493 fixes land in `main` and a
+compatible runtime is available, rerun the four related suites. Address any layout-specific
+failures in a follow-up PR; otherwise update the support matrix and validation record.
+
 ## What Crosses the Boundary
 
 ### JVM to native: the `IcebergWrite` proto
@@ -206,6 +244,10 @@ on the driver. Almost all of it is the per-write `IcebergWriteCommon`:
 - the data location, the operation id (the `SparkWrite` query id, used in file names), the target
   file size, and the writer mode (unpartitioned, fanout or clustered, resolved the way `SparkWrite`
   chooses its own writer)
+- optional `IcebergObjectStorageLayout` (common field 12): presence selects object storage;
+  absence selects the default layout. Its optional `include_partition_paths` must be present
+  (including when false), and optional `context` preserves Java's null versus string value.
+  `data_location` is the provider's resolved `storageLocation`, without entropy or context.
 - `IcebergParquetWriteSettings`, translated from the effective properties by
   `IcebergWriteProtoTranslation`
 - the sort order id, which the native side ignores and the JVM stamps onto the files afterwards
@@ -261,7 +303,13 @@ Points where Comet adapts iceberg-rust to match iceberg-java:
   panics for dates past `chrono`'s calendar. Float and double values use Comet's Java
   `Double.toString` renderer (`java_float_string`), shared with `cast(float as string)`. The
   partition type is resolved once when the generator is built, because
-  `LocationGenerator::generate_location` cannot return an error.
+  `LocationGenerator::generate_location` cannot return an error. Object storage uses the same
+  renderer before hashing the final UTF-8 `partition/filename` (or just the filename for an
+  unpartitioned write, including an all-void spec, or disabled partition paths). The shared
+  Iceberg bucket Murmur3 x86 32-bit helper supplies the low 20 bits, split into `4/4/4/8` binary
+  characters with leading zeros. A non-null context follows the entropy directories. With no
+  context and partition paths disabled, the last eight bits prefix the filename with `-`.
+  Every mode uses `TrackingLocationGenerator`, so cleanup tracks the final hashed paths.
 - **Partition values.** `PartitionValueCalculator` (`iceberg_partition_value.rs`) replaces
   iceberg-rust's calculator of the same name, and `PartitionSplitter` replaces its
   `RecordBatchPartitionSplitter`. `year`, `month`, `day` and `hour` of a date or timestamp go
@@ -497,9 +545,13 @@ the writer: run the write suites and the Iceberg Spark tests. The pin policy is 
 | `CometIcebergEndToEndBenchmark`                                      | An Iceberg read, hash repartition and Iceberg write against stock Spark, over primitive, struct, array, map and nested columns. It checks each arm's plan and the rows it wrote before timing it.                              |
 
 The Comet suites run against the Iceberg version each Spark profile pins in `spark/pom.xml`: 1.8.1
-for Spark 3.5, 1.10.0 for 4.0, and 1.11.0 for 4.1. No Iceberg runtime is published
-for Spark 4.2, so the 4.2 profile builds against the 4.0 runtime and the Iceberg suites skip there
-(`icebergAvailable` is false on Spark 4.2). Only the default profile runs on every pull request.
+for Spark 3.5, 1.10.0 for 4.0, and 1.11.0 for 4.1. The 4.2 profile temporarily uses the Iceberg
+Spark 4.0 runtime (1.10.0). Its existing availability guard cancels the Iceberg-backed integration
+cases, while standalone reflection and protobuf tests still run. Runtime compatibility and
+end-to-end verification are tracked in [#7493](https://github.com/apache/datafusion-comet/issues/7493);
+a successful Maven run with those cases canceled is not a Spark 4.2 write integration verdict.
+
+Only the default profile runs on every pull request.
 Behaviour that differs between Iceberg versions, such as reflection targets, metrics conventions
 and partition path spelling, needs a test that runs on each. When you bump one of these pins, also
 re-read how Iceberg's `ParquetWriter` and `Parquet.WriteBuilder` read their Hadoop `Configuration`,

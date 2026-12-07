@@ -1013,6 +1013,9 @@ async fn run_write_task(
             &partition_spec,
             &iceberg_schema,
         )
+        .and_then(|generator| {
+            generator.with_object_storage_layout(common.object_storage_layout.as_ref())
+        })
         .map_err(iceberg_err)?,
     );
     let file_name_generator = DefaultFileNameGenerator::new(
@@ -3069,6 +3072,7 @@ mod tests {
                 writer_mode: writer_mode as i32,
                 parquet_settings: Some(settings),
                 catalog_name: String::new(),
+                object_storage_layout: None,
             })
         }
 
@@ -3223,6 +3227,68 @@ mod tests {
                 .collect();
             assert!(written.iter().all(|p| p.exists()), "{written:?}");
             assert_eq!(abort_guard.locations().len(), written.len());
+
+            // What the outer task does when `encode_data_files_as_manifest` or
+            // `build_output_batch` fails.
+            abort_guard.abort().await;
+            assert!(written.iter().all(|p| !p.exists()), "{written:?}");
+            assert!(!abort_guard.armed, "aborting also gives up ownership");
+        }
+
+        #[tokio::test]
+        async fn object_storage_write_tracks_and_aborts_hashed_files() {
+            let temp_dir = TempDir::new().unwrap();
+            let data_location = format!("file://{}", temp_dir.path().display());
+            let schema = iceberg_user_schema();
+            let spec = PartitionSpec::builder(Arc::new(schema.clone()))
+                .build()
+                .unwrap();
+            let common = common(
+                data_location,
+                serde_json::to_string(&spec).unwrap(),
+                serde_json::to_string(&schema).unwrap(),
+                ProtoIcebergWriterMode::IcebergWriterUnpartitioned,
+            );
+
+            let mut hashed = (*common).clone();
+            hashed.object_storage_layout = Some(
+                datafusion_comet_proto::spark_operator::IcebergObjectStorageLayout {
+                    include_partition_paths: Some(false),
+                    context: None,
+                },
+            );
+            let common = Arc::new(hashed);
+            let (data_files, mut abort_guard) = run_write_task(
+                input_stream(vec![batch(&[1, 2, 3], &["us", "eu", "us"])]),
+                common,
+                Arc::new(schema),
+                Arc::new(spec),
+                ProtoIcebergWriterMode::IcebergWriterUnpartitioned,
+                WriterProperties::builder().build(),
+                Some(0),
+                Some(0),
+                WriteMetrics::default(),
+                unbounded_reservation(),
+            )
+            .await
+            .unwrap();
+
+            assert!(
+                abort_guard.armed,
+                "the caller owns cleanup until the JVM acknowledges the handoff"
+            );
+            let written: Vec<PathBuf> = data_files
+                .iter()
+                .map(|f| PathBuf::from(f.file_path().trim_start_matches("file:")))
+                .collect();
+            assert!(written.iter().all(|p| p.exists()), "{written:?}");
+            assert_eq!(abort_guard.locations().len(), written.len());
+            assert!(written.iter().all(|p| p
+                .strip_prefix(temp_dir.path())
+                .unwrap()
+                .components()
+                .count()
+                == 4));
 
             // What the outer task does when `encode_data_files_as_manifest` or
             // `build_output_batch` fails.
