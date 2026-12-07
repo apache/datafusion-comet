@@ -328,13 +328,6 @@ object NativeWriteUtils {
    * `org.apache.spark.legacyINT96`, so fall back to Spark rather than silently ignoring the
    * requested mode and letting readers trust a "corrected" marker over legacy-intent data.
    * TIMESTAMP_NTZ is exempt because Spark never rebases NTZ values on write.
-   *
-   * `spark.sql.parquet.int96RebaseModeInWrite=LEGACY` is only ignored when the session writes
-   * `TIMESTAMP_MICROS` in `CORRECTED` datetime rebase mode, which matches what the native writer
-   * produces. Keeping the Spark fallback for `TIMESTAMP_MILLIS` (where Spark truncates
-   * sub-millisecond digits) and `datetimeRebaseModeInWrite=EXCEPTION` (where Spark rejects
-   * ancient timestamps, which is also the default on Spark 3.5) preserves Spark's existing
-   * behavior.
    */
   def legacyDatetimeRebaseWriteReason(output: Seq[Attribute]): Option[String] = {
     val hasDate = output.exists(a => SupportLevel.containsType(a.dataType, classOf[DateType]))
@@ -343,43 +336,23 @@ object NativeWriteUtils {
     val conf = SQLConf.get
     // getConf also reads the 3.x legacy alias keys. Both modes default to EXCEPTION on 3.x and
     // to CORRECTED on 4.0+.
-    val datetimeMode = conf.getConf(SQLConf.PARQUET_REBASE_MODE_IN_WRITE).toString
-    val datetimeLegacy = (hasDate || hasTimestamp) && datetimeMode == "LEGACY"
-    val outputTimestampType = conf.parquetOutputTimestampType
-    val int96ModeLegacy = hasTimestamp &&
-      conf.getConf(SQLConf.PARQUET_INT96_REBASE_MODE_IN_WRITE).toString == "LEGACY"
-    val int96Legacy =
-      int96ModeLegacy && outputTimestampType == SQLConf.ParquetOutputTimestampType.INT96
-    val safeNonInt96Write =
-      outputTimestampType == SQLConf.ParquetOutputTimestampType.TIMESTAMP_MICROS &&
-        datetimeMode == "CORRECTED"
+    def isLegacy(mode: Any): Boolean = mode.toString == "LEGACY"
+    val datetimeLegacy = (hasDate || hasTimestamp) &&
+      isLegacy(conf.getConf(SQLConf.PARQUET_REBASE_MODE_IN_WRITE))
+    // int96RebaseModeInWrite only governs INT96 timestamps; INT64 encodings (TIMESTAMP_MICROS,
+    // TIMESTAMP_MILLIS) use datetimeRebaseModeInWrite instead.
+    val int96Legacy = hasTimestamp &&
+      conf.parquetOutputTimestampType == SQLConf.ParquetOutputTimestampType.INT96 &&
+      isLegacy(conf.getConf(SQLConf.PARQUET_INT96_REBASE_MODE_IN_WRITE))
     val legacyModeKeys =
       (if (datetimeLegacy) Seq(SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key) else Nil) ++
         (if (int96Legacy) Seq(SQLConf.PARQUET_INT96_REBASE_MODE_IN_WRITE.key) else Nil)
-    if (legacyModeKeys.nonEmpty) {
+    if (legacyModeKeys.isEmpty) {
+      None
+    } else {
       Some(
         "Native Parquet write always writes corrected (proleptic Gregorian) datetime values " +
           s"and does not support LEGACY rebase mode (${legacyModeKeys.mkString(", ")})")
-    } else if (int96ModeLegacy && !safeNonInt96Write) {
-      val nonMicrosReason =
-        if (outputTimestampType != SQLConf.ParquetOutputTimestampType.TIMESTAMP_MICROS) {
-          Seq(s"${SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key}=$outputTimestampType")
-        } else {
-          Nil
-        }
-      val nonCorrectedReason =
-        if (datetimeMode != "CORRECTED") {
-          Seq(s"${SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key}=$datetimeMode")
-        } else {
-          Nil
-        }
-      val reasons = nonMicrosReason ++ nonCorrectedReason
-      Some(
-        s"Native Parquet write with ${SQLConf.PARQUET_INT96_REBASE_MODE_IN_WRITE.key}=LEGACY " +
-          "only supports TIMESTAMP_MICROS in CORRECTED datetime rebase mode " +
-          s"(${reasons.mkString(", ")})")
-    } else {
-      None
     }
   }
 
