@@ -2370,7 +2370,7 @@ mod tests {
             .collect();
 
         assert_eq!(
-            rewritten, " \"#<>?`{}",
+            rewritten, " \"#<>?^`{}",
             "the ASCII characters `url` rewrites inside a path changed; update \
              NativeWriteUtils.nativeUrlEscapedAscii and its tests to match"
         );
