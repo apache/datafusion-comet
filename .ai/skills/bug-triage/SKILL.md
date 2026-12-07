@@ -106,7 +106,11 @@ For each issue, review the title and body and determine:
 2. **Priority label** (exactly one, **bugs only**): apply the decision tree from
    the guide.
    - `priority:critical` for correctness issues (silent wrong results, data
-     corruption) and security vulnerabilities
+     corruption) and security vulnerabilities, except edge cases
+   - `priority:medium` for a silent wrong result that the guide's "Edge Cases"
+     section covers. Check every issue that would otherwise be critical against
+     that section. Judge from what triggers the bug, not from how the issue
+     describes its severity or from the example it gives.
    - `priority:high` for crashes, panics, segfaults, NPEs on supported paths
    - `priority:medium` for functional bugs / performance regressions with
      workarounds
@@ -310,6 +314,10 @@ order:
    are empty. Each is a bullet per issue in `<title> (27 days) ([#N](url))` form
    with one sub-bullet.
    - **Escalations to consider**: the trigger from the guide.
+   - **Held at medium (edge case)**: silent wrong results labeled
+     `priority:medium` under the guide's "Edge Cases" section. The sub-bullet
+     names the group the trigger falls into, so the reviewer can raise the
+     issue to critical with one label edit.
    - **Skipped - needs more info**: what is missing.
    - **Failed to label**: the quoted `gh` error.
 4. **Other new bugs** — `priority:high`, `priority:medium` and `priority:low`
