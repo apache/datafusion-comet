@@ -152,6 +152,10 @@ abstract class CometTestBase
     conf.set(CometConf.COMET_PARQUET_UNSIGNED_SMALL_INT_CHECK.key, "false")
     conf.set(CometConf.COMET_SCAN_ALLOW_DISABLED_PARQUET_VECTORIZED_READER.key, "true")
     conf.set(CometConf.COMET_EXEC_SORT_MERGE_JOIN_WITH_JOIN_FILTER_ENABLED.key, "true")
+    // Free a shared broadcast decode as soon as no task holds it. Suites that compare the Arrow
+    // allocator's memory before and after a step would otherwise see the kept decode of an
+    // earlier test's broadcast freed in between, whenever Spark cleans up that broadcast.
+    conf.set(CometConf.COMET_EXEC_BROADCAST_SHARE_DECODED_MAX_IDLE_SIZE.key, "0")
     // Fail loudly if a serde declines an operator without stating why, rather than letting the
     // generic "<operator> is not supported" message mask the missing reason.
     // See https://github.com/apache/datafusion-comet/issues/5230.
@@ -661,8 +665,10 @@ abstract class CometTestBase
 
   /**
    * Compares two answers and makes sure the answer is within absTol of the expected result.
+   *
+   * Protected so that suites consuming the tolerance path can assert its contract directly.
    */
-  private def checkAnswerWithTolerance(
+  protected def checkAnswerWithTolerance(
       actualAnswer: Row,
       expectedAnswer: Row,
       absTol: Double): Unit = {
@@ -675,16 +681,24 @@ abstract class CometTestBase
     actualAnswer.toSeq.zip(expectedAnswer.toSeq).foreach {
       case (actual: Float, expected: Float) =>
         if (actual.isInfinity || expected.isInfinity) {
-          assert(actual.isInfinity == expected.isInfinity, s"actual answer $actual != $expected")
-        } else if (!actual.isNaN && !expected.isNaN) {
+          assert(actual == expected, s"actual answer $actual != $expected")
+        } else if (actual.isNaN || expected.isNaN) {
+          assert(
+            actual.isNaN && expected.isNaN,
+            s"actual answer $actual and correct answer $expected differ: only one side is NaN")
+        } else {
           assert(
             math.abs(actual - expected) < absTol,
             s"actual answer $actual not within $absTol of correct answer $expected")
         }
       case (actual: Double, expected: Double) =>
         if (actual.isInfinity || expected.isInfinity) {
-          assert(actual.isInfinity == expected.isInfinity, s"actual answer $actual != $expected")
-        } else if (!actual.isNaN && !expected.isNaN) {
+          assert(actual == expected, s"actual answer $actual != $expected")
+        } else if (actual.isNaN || expected.isNaN) {
+          assert(
+            actual.isNaN && expected.isNaN,
+            s"actual answer $actual and correct answer $expected differ: only one side is NaN")
+        } else {
           assert(
             math.abs(actual - expected) < absTol,
             s"actual answer $actual not within $absTol of correct answer $expected")
