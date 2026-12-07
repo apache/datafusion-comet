@@ -1670,6 +1670,12 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
       case a: ArrayInsert => !constantWhere(a.posExpr)(_ != 0)
       // sequence raises for bounds that do not match the step in every mode
       case s: Sequence => !s.children.forall(_.foldable)
+      // IntervalUtils.getDays folds micros into days with Math.addExact in every mode
+      case _: ExtractIntervalDays => true
+      // casting to an ANSI interval can overflow in every mode
+      case c: Cast =>
+        c.dataType.isInstanceOf[DayTimeIntervalType] ||
+        c.dataType.isInstanceOf[YearMonthIntervalType]
       case _ => false
     }.isDefined
   }
