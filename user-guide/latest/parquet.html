@@ -924,6 +924,11 @@ described in <a class="reference internal" href="datasources.html#supported-stor
 <p>The following features are not supported and cause Comet to fall back to Spark:</p>
 <ul class="simple">
 <li><p>Decimals encoded in binary format.</p></li>
+<li><p>Scans configured for Parquet modular encryption that read a timestamp inside an array, including
+through nested structs or maps. Falling back to Spark avoids the INT96 overflow in legacy lists
+described under <a class="reference internal" href="#reads-that-differ-from-spark">Reads that differ from Spark</a>. Comet checks the
+requested schema before opening the files, so the fallback also covers standard lists, timestamps
+stored as INT64, and plaintext files in these scans.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">ShortType</span></code> columns, by default. When reading Parquet files written by systems other than Spark that contain
 columns with the logical type <code class="docutils literal notranslate"><span class="pre">UINT_8</span></code> (unsigned 8-bit integers), Comet may produce different results than Spark.
 Spark maps <code class="docutils literal notranslate"><span class="pre">UINT_8</span></code> to <code class="docutils literal notranslate"><span class="pre">ShortType</span></code>, but Comet’s Arrow-based readers respect the unsigned type and read the data as
@@ -1182,9 +1187,10 @@ before October 15, 1582 are wrong in projections and predicates. It ignores
 <code class="docutils literal notranslate"><span class="pre">spark.sql.parquet.datetimeRebaseModeInRead</span></code> and the file’s <code class="docutils literal notranslate"><span class="pre">org.apache.spark.legacyDateTime</span></code>
 metadata (<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/5010">#5010</a>). The
 <a class="reference internal" href="delta.html"><span class="std std-doc">Delta scan</span></a> rebases.</p></li>
-<li><p><strong>INT96 timestamps inside legacy-format lists.</strong> INT96 timestamps outside the years 1677 to 2262
-read back wrong inside lists written in a legacy layout, as Hive and
-<code class="docutils literal notranslate"><span class="pre">spark.sql.parquet.writeLegacyFormat=true</span></code> write them
+<li><p><strong>INT96 timestamps inside legacy-format lists.</strong> In scans without Parquet modular encryption
+configured, Comet returns incorrect values for INT96 timestamps outside the nanosecond range
+(roughly 1677 to 2262) in legacy lists, such as those written by Hive or by Spark with
+<code class="docutils literal notranslate"><span class="pre">spark.sql.parquet.writeLegacyFormat=true</span></code>
 (<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/7029">#7029</a>).</p></li>
 <li><p><strong>BINARY values that are not valid UTF-8, read as STRING.</strong> This applies to a BINARY column
 without the UTF8 annotation that is read as <code class="docutils literal notranslate"><span class="pre">string</span></code>, through the read schema or
