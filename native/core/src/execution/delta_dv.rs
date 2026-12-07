@@ -568,8 +568,8 @@ const DV_FETCH_CONCURRENCY: usize = 8;
 /// through the scan's shared FileMetadataCache, so the scan's subsequent open
 /// of the same file is served from cache. That reuse relies on each input
 /// [`PartitionedFile`] being returned as-is (only `with_extension` applied),
-/// never rebuilt: the cache entry is keyed by this exact `object_meta` and the
-/// scan later looks it up through the same struct.
+/// never rebuilt: the scan later looks the entry up by `data_store_url` and
+/// this exact `object_meta`.
 ///
 /// Deliberately takes no object-store options map and imports no
 /// store-construction helper: every [`DvScanFile`] arrives with its stores
@@ -596,7 +596,6 @@ pub async fn attach_access_plans(
     data_store_url: &ObjectStoreUrl,
     files: Vec<DvScanFile>,
 ) -> Result<Vec<PartitionedFile>, ExecutionError> {
-    // The cache the scan of these files reads, so that a footer fetched here serves it too.
     let metadata_cache = store_metadata_cache(&runtime_env, data_store_url);
     let partition_reservation =
         MemoryConsumer::new("DeltaDeletionVectorAccessPlan").register(&runtime_env.memory_pool);
@@ -690,8 +689,9 @@ async fn attach_access_plan(
     // Row-group boundaries come from the data file's footer, fetched through the scan's
     // shared FileMetadataCache with the page index loaded eagerly and the scan's metadata
     // size hint (mirroring EagerPageIndexReaderFactory): the one fetch here also serves the
-    // subsequent data-file open, so DV files pay no extra footer round-trip. Keyed by
-    // `file.object_meta`, the exact ObjectMeta the scan's reader factory will look up.
+    // subsequent data-file open, so DV files pay no extra footer round-trip. The entry is keyed
+    // by the store URL and the file's location, so it serves the scan only when `data_store_url`
+    // is the URL the scan passes to `init_datasource_exec`.
     let metadata = DFParquetMetadata::new(data_store.as_ref(), &file.object_meta)
         .with_file_metadata_cache(Some(metadata_cache))
         .with_page_index_policy(Some(PageIndexPolicy::Optional))
@@ -796,11 +796,6 @@ async fn attach_access_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The URL the tests' data store is taken to be registered under.
-    fn test_store_url() -> ObjectStoreUrl {
-        ObjectStoreUrl::local_filesystem()
-    }
     use datafusion::arrow::datatypes::Schema;
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
@@ -808,6 +803,11 @@ mod tests {
     use parquet::arrow::ArrowWriter;
     use parquet::file::metadata::ParquetMetaDataReader;
     use parquet::file::properties::WriterProperties;
+
+    /// The URL the tests' data store is taken to be registered under.
+    fn test_store_url() -> ObjectStoreUrl {
+        ObjectStoreUrl::local_filesystem()
+    }
 
     fn metadata_with_page_offsets(
         row_counts: &[i64],
