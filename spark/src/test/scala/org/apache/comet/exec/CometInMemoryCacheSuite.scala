@@ -3380,35 +3380,40 @@ class CometInMemoryCacheSuite extends CometTestBase {
     // Returns the failure of the write, if any, once the batch's own vectors are closed and the
     // allocator is back where it started.
     def write(codec: CompressionCodec): Option[Throwable] = {
-      val baseline = CometArrowAllocator.getAllocatedMemory
-      val ints = new IntVector("i", CometArrowAllocator)
-      val large = new LargeVarCharVector("s", CometArrowAllocator)
-      val failure =
-        try {
-          ints.allocateNew(rows)
-          (0 until rows).foreach(i => ints.set(i, i))
-          ints.setValueCount(rows)
-          large.allocateNew(rows)
-          (0 until rows).foreach(i => large.setSafe(i, s"value_$i".getBytes("UTF-8")))
-          large.setValueCount(rows)
-
-          val batch = new ColumnarBatch(
-            Array[ColumnVector](new CometPlainVector(ints), new CometPlainVector(large)),
-            rows)
+      val allocator =
+        CometArrowAllocator.newChildAllocator("large-offset-write", 0, Long.MaxValue)
+      try {
+        val ints = new IntVector("i", allocator)
+        val large = new LargeVarCharVector("s", allocator)
+        val failure =
           try {
-            CometCachedBatchHelper.serialize(batch, codec, CometArrowAllocator)
-            None
-          } catch {
-            case e: Exception => Some(e)
+            ints.allocateNew(rows)
+            (0 until rows).foreach(i => ints.set(i, i))
+            ints.setValueCount(rows)
+            large.allocateNew(rows)
+            (0 until rows).foreach(i => large.setSafe(i, s"value_$i".getBytes("UTF-8")))
+            large.setValueCount(rows)
+
+            val batch = new ColumnarBatch(
+              Array[ColumnVector](new CometPlainVector(ints), new CometPlainVector(large)),
+              rows)
+            try {
+              CometCachedBatchHelper.serialize(batch, codec, allocator)
+              None
+            } catch {
+              case e: Exception => Some(e)
+            }
+          } finally {
+            ints.close()
+            large.close()
           }
-        } finally {
-          ints.close()
-          large.close()
-        }
-      assert(
-        CometArrowAllocator.getAllocatedMemory == baseline,
-        "the copy of the large-offset column must be released")
-      failure
+        assert(
+          allocator.getAllocatedMemory == 0,
+          "the copy of the large-offset column must be released")
+        failure
+      } finally {
+        allocator.close()
+      }
     }
 
     assert(write(CometCachedBatchHelper.compressionCodec("zstd")).isEmpty)
