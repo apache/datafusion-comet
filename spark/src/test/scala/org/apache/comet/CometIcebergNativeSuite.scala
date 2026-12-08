@@ -8415,8 +8415,8 @@ class CometIcebergNativeSuite
           checkIcebergNativeScan(
             s"SELECT id, to_json(data), to_json(tags), to_json(ts) FROM $table ORDER BY id")
           checkIcebergNativeScan(
-            s"SELECT id, try_variant_get(data, '$$.name', 'string'), " +
-              s"try_variant_get(data, '$$.age', 'int'), try_variant_get(tags, '$$[0]', 'int'), " +
+            "SELECT id, try_variant_get(data, '$.name', 'string'), " +
+              "try_variant_get(data, '$.age', 'int'), try_variant_get(tags, '$[0]', 'int'), " +
               s"try_variant_get(ts, '$$', 'timestamp') FROM $table ORDER BY id")
           checkIcebergNativeScan(
             s"SELECT id FROM $table WHERE try_variant_get(data, '$$.age', 'int') > 28 ORDER BY id")
