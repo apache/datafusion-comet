@@ -41,6 +41,10 @@ use crate::float_semantics::{canonicalize_nan, normalize_float};
 use crate::SparkError;
 
 /// Spark map construction for a top-level FLOAT or DOUBLE key.
+///
+/// Both builders index keys by Spark equality within each row. The first occurrence owns the
+/// output slot and LAST_WIN changes only its value. Comparison bits can differ from stored bits:
+/// map_from_arrays retains distinct input keys, while map_from_entries always rebuilds the map.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct SparkFloatMap {
     signature: Signature,

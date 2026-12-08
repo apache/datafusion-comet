@@ -49,8 +49,8 @@ FROM float_map_keys_last_win
 query expect_native(map_from_arrays)
 SELECT map_keys(map_from_arrays(array(d, -d), array(1, 2))),
   map_values(map_from_arrays(array(d, -d), array(1, 2))),
-  map_keys(map_from_arrays(array(f, -f), array(1, 2))),
-  map_values(map_from_arrays(array(f, -f), array(1, 2)))
+  map_keys(map_from_arrays(array(f, -f), array(3, 4))),
+  map_values(map_from_arrays(array(f, -f), array(3, 4)))
 FROM float_map_keys_last_win WHERE id = 2
 
 query expect_native(map_from_entries)
@@ -64,8 +64,8 @@ FROM float_map_keys_last_win WHERE id = 2
 query expect_native(map_from_arrays)
 SELECT map_keys(map_from_arrays(array(d, -d), array(1, 2))),
   map_values(map_from_arrays(array(d, -d), array(1, 2))),
-  map_keys(map_from_arrays(array(f, -f), array(1, 2))),
-  map_values(map_from_arrays(array(f, -f), array(1, 2)))
+  map_keys(map_from_arrays(array(f, -f), array(3, 4))),
+  map_values(map_from_arrays(array(f, -f), array(3, 4)))
 FROM float_map_keys_last_win WHERE id = 1
 
 query expect_native(map_from_entries)
@@ -121,7 +121,11 @@ FROM float_map_keys_last_win
 statement
 SET spark.sql.ansi.enabled=true
 
--- Spark evaluates the shared id + 1 on every row and skips the division when the keys are NULL.
-query expect_dispatch(map_from_arrays)
+-- Spark evaluates the shared id + 1 on every row. Dispatching the builder alone could skip it
+-- when the keys are NULL, so the projection stays in Spark.
+statement
+SET spark.sql.subexpressionElimination.enabled=true
+
+query expect_fallback(holds a subexpression that the operator's other expressions share)
 SELECT id + 1, map_from_arrays(IF(id = 1, NULL, array(d)), array((id + 1) / (id - 1)))
 FROM float_map_keys_last_win

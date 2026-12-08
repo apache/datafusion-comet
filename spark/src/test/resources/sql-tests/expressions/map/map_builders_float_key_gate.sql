@@ -39,7 +39,7 @@ FROM float_map_keys
 query expect_native(map_from_arrays)
 SELECT id,
   map_keys(map_from_arrays(array(-d, 2.5D), array(1, 2))),
-  map_keys(map_from_arrays(array(-f, 2.5F), array(1, 2)))
+  map_keys(map_from_arrays(array(-f, 2.5F), array(3, 4)))
 FROM float_map_keys
 
 -- NaNs that differ only in the sign bit are one key on every version.

@@ -49,6 +49,8 @@ private[serde] object MapKeySupport {
       "cannot reproduce Spark's equality for a complex key type (for example a `NULL` inside the " +
       "lookup key aborts the cast against a non-nullable nested component)."
 
+  val reasons: Seq[String] = Seq(floatingPointReason, collationReason, complexKeyReason)
+
   /**
    * The `SupportLevel` for a map-consuming expression whose stored-key type is `keyType`. Spark
    * finds a key with `TypeUtils.getInterpretedOrdering` over the map's stored keys, while native
@@ -117,7 +119,11 @@ object CometMapValues extends CometExpressionSerde[MapValues] {
   }
 }
 
-object CometMapExtract extends CometExpressionSerde[GetMapValue] {
+object CometMapExtract
+    extends CometExpressionSerde[GetMapValue]
+    with GatedCodegenDispatchFallback {
+
+  override def getUnsupportedReasons(): Seq[String] = MapKeySupport.reasons
 
   override def getSupportLevel(expr: GetMapValue): SupportLevel = expr.child.dataType match {
     case MapType(keyType, _, _) => MapKeySupport.keySupport(keyType)
@@ -135,8 +141,14 @@ object CometMapExtract extends CometExpressionSerde[GetMapValue] {
   }
 }
 
+/**
+ * Both builders compare top-level floating-point keys with Spark's equality rules. Capture the
+ * policy when planning, and only split the builder into Rust arguments when evaluating its
+ * children across a batch preserves Spark's results and avoids expanding discarded values.
+ */
 private object MapBuilderKeySupport {
   def convertFloatMap(
+      handler: CometExpressionSerde[_],
       expr: Expression,
       inputs: Seq[Attribute],
       binding: Boolean): Option[ExprOuterClass.Expr] = {
@@ -151,13 +163,14 @@ private object MapBuilderKeySupport {
       "spark_float_map",
       args.map(exprToProtoInternal(_, inputs, binding)): _*)
     withNullShortCircuit(expr, native).orElse {
-      CometScalaUDF.emitJvmCodegenDispatch(expr, inputs, binding)
+      // A child can still decline conversion. Preserve the same dispatch checks as planning.
+      QueryPlanSerde.dispatchIfFallback(handler, expr, inputs, binding).map(_._2)
     }
   }
 
   val nestedFloatingPointReason: String =
     "Spark compares a `FLOAT` or `DOUBLE` inside a struct or array key using SQL ordering, " +
-      "where signed zeros are equal and all NaNs are equal. Comet's native map builders " +
+      "where signed zeros are equal and all NaNs are equal. Comet's Rust map builders " +
       "compare their bits for these nested keys."
 
   def isFloatingPoint(keyType: DataType): Boolean =
@@ -199,8 +212,8 @@ private object MapBuilderKeySupport {
     case _ => isColumn(expr)
   }
 
-  // The outer null guard cannot prevent arrays_zip from evaluating an input in both its
-  // null check and its body. A stateful input can give different values on the second call.
+  // arrays_zip has its own null guard. Restrict both uses of each child to simple arrays
+  // so a folded list or a wide computed value is not repeated across the batch.
   private def safeInput(expr: Expression): Boolean = expr match {
     case Literal(value, ArrayType(element, _)) =>
       CometLiteral.listLiteralElementSupported(element) && sparkPreservesLiteralBits(value)
@@ -228,12 +241,12 @@ private object MapBuilderKeySupport {
 
 private object MapKeyDedupPolicySupport {
   val incompatibleReason: String =
-    s"Comet's native map builders support `${SQLConf.MAP_KEY_DEDUP_POLICY.key}=" +
+    s"Comet's Rust map builders support `${SQLConf.MAP_KEY_DEDUP_POLICY.key}=" +
       s"${SQLConf.MapKeyDedupPolicy.LAST_WIN}` only for `FLOAT` and `DOUBLE` keys."
 
   val nullKeyReason: String =
     "Spark rejects a `NULL` map key. For key types other than `FLOAT` and `DOUBLE`, " +
-      "Comet's native map builders can produce a map with a `NULL` key " +
+      "Comet's Rust map builders can produce a map with a `NULL` key " +
       "([#4680](https://github.com/apache/datafusion-comet/issues/4680))."
 
   def isLastWin: Boolean =
@@ -245,7 +258,7 @@ private object MapKeyDedupPolicySupport {
 
 object CometMapFromArrays
     extends CometExpressionSerde[MapFromArrays]
-    with CodegenDispatchFallback {
+    with GatedCodegenDispatchFallback {
 
   override def getIncompatibleReasons(): Seq[String] =
     Seq(
@@ -253,11 +266,16 @@ object CometMapFromArrays
       MapBuilderKeySupport.nestedFloatingPointReason,
       MapKeyDedupPolicySupport.incompatibleReason)
 
+  override def getUnsupportedReasons(): Seq[String] =
+    Seq(NullGuardSupport.nondeterministicReason)
+
   override def getCompatibleNotes(): Seq[String] =
     Seq(MapKeyDedupPolicySupport.nullKeyReason)
 
   override def getSupportLevel(expr: MapFromArrays): SupportLevel =
-    MapBuilderKeySupport.keySupport(expr.dataType.keyType, expr)
+    NullGuardSupport.nondeterministicChild(expr.children).getOrElse {
+      MapBuilderKeySupport.keySupport(expr.dataType.keyType, expr)
+    }
 
   override def convert(
       expr: MapFromArrays,
@@ -265,7 +283,7 @@ object CometMapFromArrays
       binding: Boolean): Option[ExprOuterClass.Expr] = {
     val keyType = expr.left.dataType.asInstanceOf[ArrayType].elementType
     if (MapBuilderKeySupport.isFloatingPoint(keyType)) {
-      return MapBuilderKeySupport.convertFloatMap(expr, inputs, binding)
+      return MapBuilderKeySupport.convertFloatMap(this, expr, inputs, binding)
     }
     val keysExpr = exprToProtoInternal(expr.left, inputs, binding)
     val valuesExpr = exprToProtoInternal(expr.right, inputs, binding)
@@ -334,7 +352,7 @@ object CometMapFromEntries
       inputs: Seq[Attribute],
       binding: Boolean): Option[ExprOuterClass.Expr] = {
     if (MapBuilderKeySupport.isFloatingPoint(expr.dataType.keyType)) {
-      MapBuilderKeySupport.convertFloatMap(expr, inputs, binding)
+      MapBuilderKeySupport.convertFloatMap(this, expr, inputs, binding)
     } else {
       super.convert(expr, inputs, binding)
     }

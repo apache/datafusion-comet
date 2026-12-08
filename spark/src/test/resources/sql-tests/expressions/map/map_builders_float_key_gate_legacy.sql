@@ -35,5 +35,5 @@ FROM float_map_keys_legacy
 query expect_native(map_from_arrays)
 SELECT
   map_keys(map_from_arrays(array(d, -d), array(1, 2))),
-  map_keys(map_from_arrays(array(f, -f), array(1, 2)))
+  map_keys(map_from_arrays(array(f, -f), array(3, 4)))
 FROM float_map_keys_legacy
