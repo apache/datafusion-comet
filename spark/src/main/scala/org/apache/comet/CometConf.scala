@@ -781,6 +781,17 @@ object CometConf extends ShimCometConf {
       .booleanConf
       .createWithDefault(false)
 
+  val COMET_EXEC_AGGREGATE_ORDERED_LIMIT_PRUNING_ENABLED: ConfigEntry[Boolean] =
+    conf(s"$COMET_EXEC_CONFIG_PREFIX.aggregate.orderedLimitPruning.enabled")
+      .category(CATEGORY_EXEC)
+      .doc(
+        "For an ORDER BY starting with the first grouping key NULLS FIRST and a LIMIT of " +
+          "at most 4096, let a native shuffle task drop non-null groups once enough distinct " +
+          "null groups fill the limit. Supports COUNT, MIN, MAX and non-ANSI decimal SUM. " +
+          "The check can add hashing work when too few groups qualify.")
+      .booleanConf
+      .createWithDefault(false)
+
   val COMET_EXEC_AGGREGATE_DYNAMIC_FILTER_ENABLED: ConfigEntry[Boolean] =
     conf(s"$COMET_EXEC_CONFIG_PREFIX.aggregate.dynamicFilter.enabled")
       .category(CATEGORY_EXEC)

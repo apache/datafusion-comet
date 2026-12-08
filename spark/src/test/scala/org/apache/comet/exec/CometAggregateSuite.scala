@@ -60,6 +60,79 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
   override protected def sparkConf: SparkConf =
     super.sparkConf.set(SQLConf.ANSI_ENABLED.key, "false")
 
+  test("ordered groups retain real nulls and subtotals before a native shuffle") {
+    val flag = CometConf.COMET_EXEC_AGGREGATE_ORDERED_LIMIT_PRUNING_ENABLED.key
+    val rows = (0 until 4096).map(i => (if (i % 4 == 0) None else Some(i % 13), i, i % 7))
+    withParquetTable(rows, "ordered_groups", false) {
+      val grouped =
+        "SELECT _1, _2, max(_3) AS m FROM ordered_groups GROUP BY ROLLUP(_1, _2)"
+      val limit = " ORDER BY _1 NULLS FIRST, _2, m LIMIT 10"
+      for (adaptive <- Seq(false, true)) {
+        withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+          SQLConf.SHUFFLE_PARTITIONS.key -> "4",
+          CometConf.COMET_SHUFFLE_MODE.key -> "native") {
+          def exchanges(enabled: Boolean): Seq[CometShuffleExchangeExec] = {
+            withSQLConf(flag -> enabled.toString) {
+              val (_, plan) = checkSparkAnswerAndOperator(
+                sql(grouped + limit),
+                Seq(classOf[CometHashAggregateExec]))
+              collect(plan) { case e: CometShuffleExchangeExec => e }
+            }
+          }
+          val original = exchanges(false)
+          val pruned = exchanges(true)
+          assert(original.size == 1 && original.head.orderedGroupLimit == 0)
+          assert(pruned.size == 1 && pruned.head.orderedGroupLimit == 10)
+          val exchange = pruned.head
+          assert(exchange.canonicalized != exchange.copy(orderedGroupLimit = 0).canonicalized)
+          assert(exchange.canonicalized != exchange.copy(orderedGroupLimit = 11).canonicalized)
+          assert(
+            exchange.metrics("shuffleRecordsWritten").value <
+              original.head.metrics("shuffleRecordsWritten").value)
+        }
+      }
+    }
+  }
+
+  test("ordered groups require a guaranteed lower bound after rank and final aggregation") {
+    withSQLConf(
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      SQLConf.SHUFFLE_PARTITIONS.key -> "4",
+      SQLConf.ANSI_ENABLED.key -> "true",
+      CometConf.COMET_SHUFFLE_MODE.key -> "native",
+      CometConf.COMET_EXEC_AGGREGATE_ORDERED_LIMIT_PRUNING_ENABLED.key -> "true") {
+      val rows = (0 until 128).map(i => (if (i % 2 == 0) Some(i) else None, i, i % 3))
+      withParquetTable(rows, "t", false) {
+        val grouped = "SELECT _1, _2, max(_3) AS m FROM t GROUP BY _1, _2"
+        val limit = " ORDER BY _1 NULLS FIRST, _2 LIMIT 10"
+        val ranked = "SELECT * FROM (SELECT *, rank() OVER (PARTITION BY _1 " +
+          s"ORDER BY m DESC) AS pos FROM ($grouped) g) w WHERE pos <= "
+        val (_, rankedPlan) = checkSparkAnswerAndOperator(sql(ranked + "10" + limit))
+        val exchanges = collect(rankedPlan) { case e: CometShuffleExchangeExec => e }
+        assert(exchanges.size == 2, rankedPlan)
+        exchanges.foreach { e =>
+          assert(e.orderedGroupLimit == 10)
+          assert(e.canonicalized != e.copy(orderedGroupLimit = 0).canonicalized)
+        }
+        val guarded = Seq(
+          grouped + limit.replace("FIRST", "LAST"),
+          grouped + " HAVING max(_2) < 3" + limit,
+          grouped.replace("max(_3)", "sum(CAST(_3 AS DECIMAL(18,2)))") + limit,
+          ranked + "5" + limit)
+        guarded.foreach { query =>
+          val plan = sql(query).queryExecution.executedPlan
+          assert(
+            plan.collect {
+              case e: CometShuffleExchangeExec if e.orderedGroupLimit > 0 =>
+                e
+            }.isEmpty,
+            plan)
+        }
+      }
+    }
+  }
+
   // TODO: To be addressed after DF 55 migration
   ignore("grouped aggregate metrics are forwarded without fabricating global metrics") {
     val aggregateMetricNames =

@@ -340,6 +340,18 @@ impl OperatorBuilder for HashAggBuilder {
             }
         }
 
+        if proto_mode == ProtoAggregateMode::Partial && agg.ordered_group_limit != 0 {
+            let pruned = super::ordered_groups::OrderedGroupsExec::wrap(
+                Arc::clone(&output),
+                agg.grouping_exprs.len(),
+                agg.ordered_group_limit as usize,
+            );
+            if !Arc::ptr_eq(&output, &pruned) {
+                additional_native_plans.push(output);
+                output = pruned;
+            }
+        }
+
         Ok((
             scans,
             shuffle_scans,
