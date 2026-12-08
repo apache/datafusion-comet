@@ -56,17 +56,26 @@ query expect_dispatch(getmapvalue)
 SELECT m[CAST('NaN' AS DOUBLE)] FROM test_map_double
 
 statement
-CREATE TABLE test_map_struct_key(m map<struct<a:int, b:string>, int>, k int) USING parquet
+CREATE TABLE test_map_struct_key(
+  m MAP<STRUCT<a: INT, b: STRING>, INT>, k INT,
+  lookup_key STRUCT<a: INT, b: STRING>) USING parquet
 
 statement
 INSERT INTO test_map_struct_key VALUES
-  (map(named_struct('a', 1, 'b', 'x'), 7), 1),
-  (map(named_struct('a', 2, 'b', 'y'), 8), 3),
-  (map(named_struct('a', 3, 'b', 'z'), 9), NULL),
-  (NULL, 1)
+  (map(named_struct('a', 1, 'b', 'x'), 7), 1, named_struct('a', 1, 'b', 'x')),
+  (map(named_struct('a', 2, 'b', 'y'), 8), 3, named_struct('a', 3, 'b', 'x')),
+  (map(named_struct('a', 3, 'b', 'z'), 9), NULL, NULL),
+  (NULL, 1, named_struct('a', 1, 'b', 'x')),
+  (map(named_struct('a', 1, 'b', CAST(NULL AS STRING)), 17), 1,
+    named_struct('a', 1, 'b', CAST(NULL AS STRING))),
+  (map(named_struct('a', 1, 'b', 'a'), 18), 1, named_struct('a', 1, 'b', 'b')),
+  (map(), NULL, named_struct('a', CAST(NULL AS INT), 'b', CAST(NULL AS STRING))),
+  (map(named_struct('a', 1, 'b', 'x'), CAST(NULL AS INT)), 1, named_struct('a', 1, 'b', 'x'))
 
 query expect_dispatch(getmapvalue)
 SELECT m[named_struct('a', k, 'b', 'x')],
-       m[named_struct('a', k, 'b', CAST(NULL AS STRING))],
-       m[CAST(NULL AS STRUCT<a:int, b:string>)]
+       m[named_struct('a', k, 'b', CAST(NULL AS STRING))]
 FROM test_map_struct_key
+
+query expect_dispatch(getmapvalue)
+SELECT m[lookup_key] FROM test_map_struct_key

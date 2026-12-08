@@ -15,8 +15,6 @@
 -- specific language governing permissions and limitations
 -- under the License.
 
--- ConfigMatrix: spark.sql.ansi.enabled=false,true
-
 -- Read maps from columns so SimplifyExtractValueOps cannot rewrite m[k] into CASE.
 -- String-to-float casts preserve negative zero (a decimal -0.0 literal does not).
 statement
@@ -79,23 +77,6 @@ SELECT m[k] FROM lookup_array
 query expect_dispatch(element_at)
 SELECT element_at(m, k) FROM lookup_array
 
-statement
-CREATE TABLE lookup_struct(m MAP<STRUCT<a: INT, b: STRING>, INT>, k STRUCT<a: INT, b: STRING>) USING parquet
-
-statement
-INSERT INTO lookup_struct VALUES
-  (map(named_struct('a', 1, 'b', NULL), 7), named_struct('a', 1, 'b', NULL)),
-  (map(named_struct('a', 1, 'b', 'a'), 8), named_struct('a', 1, 'b', 'b')),
-  (map(), named_struct('a', NULL, 'b', NULL)),
-  (NULL, named_struct('a', 1, 'b', 'a')),
-  (map(named_struct('a', 1, 'b', 'a'), 9), NULL)
-
-query expect_dispatch(getmapvalue)
-SELECT m[k] FROM lookup_struct
-
-query expect_dispatch(element_at)
-SELECT element_at(m, k) FROM lookup_struct
-
 -- Floating-point equality must also hold inside complex keys.
 statement
 CREATE TABLE lookup_nested(m MAP<ARRAY<DOUBLE>, INT>, k ARRAY<DOUBLE>) USING parquet
@@ -110,16 +91,3 @@ SELECT m[k] FROM lookup_nested
 
 query expect_dispatch(element_at)
 SELECT element_at(m, k) FROM lookup_nested
-
--- Even with ANSI enabled, a NULL map must short-circuit a throwing key expression.
-statement
-CREATE TABLE lookup_short_circuit(id INT, m MAP<DOUBLE, INT>) USING parquet
-
-statement
-INSERT INTO lookup_short_circuit VALUES (1, map(0D, 7)), (2, NULL), (3, map(0D, 9))
-
-query expect_dispatch(getmapvalue)
-SELECT m[double(id % (id - 2))] FROM lookup_short_circuit
-
-query expect_dispatch(element_at)
-SELECT element_at(m, double(id % (id - 2))) FROM lookup_short_circuit

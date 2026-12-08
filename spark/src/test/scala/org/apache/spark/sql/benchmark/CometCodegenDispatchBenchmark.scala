@@ -77,23 +77,10 @@ import org.apache.comet.udf.codegen.CometScalaUDFCodegen
  * validation after the Make target's `--`. GNU Make treats `--case=...` and `--first-use=...` as
  * variable assignments.
  *
- * To select a case or measure first use, run these commands from the repository root with a
- * supported `JAVA_HOME`. Each invocation launches a fresh JVM.
- * {{{
- * make release PROFILES=-Pspark-4.1
- * comet_bench_opts=$(make -s print-benchmark-args BENCH_HEAP=4g PROFILES=-Pspark-4.1 | sed -n 's/^MAVEN_OPTS=//p')
- * export COMET_CONF_DIR="$PWD/conf"
- * run_map_lookup_benchmark() (
- *   cd spark &&
- *     ../mvnw exec:exec -Pspark-4.1 -Dexec.classpathScope=test \
- *       -Dexec.executable="$JAVA_HOME/bin/java" \
- *       -Dexec.args="$comet_bench_opts -classpath %classpath org.apache.spark.sql.benchmark.CometCodegenDispatchBenchmark --map-lookups $*"
- * )
- * run_map_lookup_benchmark --case=get_map_value-double-4-lookup --check-only
- * for arm in dispatch fallback spark; do
- *   run_map_lookup_benchmark --case=get_map_value-double-4-lookup "--first-use=$arm"
- * done
- * }}}
+ * Use `--case=...` to select a case and `--first-use=dispatch|fallback|spark` to measure one arm.
+ * See
+ * [[https://datafusion.apache.org/comet/contributor-guide/benchmarking.html#map-lookup-dispatch Map lookup dispatch]]
+ * for the direct JVM commands.
  *
  * Check-only prints `PASS map answers/routes` for the selected case and all three arms at 1024
  * and 65536 rows. First-use prints `FIRST_USE` for the selected `case` and `arm`, with `run=1`

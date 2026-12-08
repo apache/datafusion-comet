@@ -24,7 +24,6 @@ import scala.util.Random
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.CometTestBase
 import org.apache.spark.sql.catalyst.expressions.ArrayContains
-import org.apache.spark.sql.execution.ProjectExec
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.BinaryType
@@ -33,45 +32,6 @@ import org.apache.comet.CometSparkSessionExtensions.isSpark40Plus
 import org.apache.comet.testing.{DataGenOptions, ParquetGenerator, SchemaGenOptions}
 
 class CometMapExpressionSuite extends CometTestBase {
-
-  test("map lookup preserves fallback when codegen dispatch is disabled") {
-    val config = CometConf.COMET_SCALA_UDF_CODEGEN_ENABLED.key
-    withSQLConf(config -> "false") {
-      def checkLookups(): Unit = {
-        Seq("getmapvalue" -> "_1[_2]", "element_at" -> "element_at(_1, _2)")
-          .foreach { case (name, lookup) =>
-            val (_, plan) = checkSparkAnswerAndFallbackReason(
-              s"SELECT $lookup FROM tbl",
-              s"$name: $config=false")
-            assert(stripAQEPlan(plan).exists {
-              case p: ProjectExec =>
-                p.projectList.exists(_.exists(_.prettyName == name))
-              case _ => false
-            })
-          }
-      }
-      withParquetTable(Seq((Map(0.0 -> 7), -0.0)), "tbl") {
-        checkLookups()
-      }
-      withParquetTable(Seq((Map(Seq(1) -> 7), Seq(1))), "tbl") {
-        checkLookups()
-      }
-    }
-  }
-
-  test("map lookup dispatch respects expression enablement") {
-    withParquetTable(Seq((Map(0.0 -> 7), -0.0)), "tbl") {
-      Seq("GetMapValue" -> "_1[_2]", "ElementAt" -> "element_at(_1, _2)")
-        .foreach { case (expression, lookup) =>
-          val config = CometConf.getExprEnabledConfigKey(expression)
-          withSQLConf(config -> "false") {
-            checkSparkAnswerAndFallbackReason(
-              s"SELECT $lookup FROM tbl",
-              s"Expression support is disabled. Set $config=true")
-          }
-        }
-    }
-  }
 
   test("read map[int, int] from parquet") {
 

@@ -1446,6 +1446,7 @@ class CometArrayExpressionSuite extends CometTestBase with AdaptiveSparkPlanHelp
             val query = sql(
               s"SELECT element_at(IF($condition, array(1), CAST(NULL AS ARRAY<INT>)), 5) " +
                 "FROM tbl")
+            checkSparkError(query, "INVALID_ARRAY_INDEX_IN_ELEMENT_AT")
             val plan = stripAQEPlan(query.queryExecution.executedPlan)
             assert(plan.exists(_.isInstanceOf[CometProjectExec]))
             if (dispatch) {
@@ -1453,7 +1454,6 @@ class CometArrayExpressionSuite extends CometTestBase with AdaptiveSparkPlanHelp
             } else {
               assertExpressionImpl(plan, native = Seq("element_at"), dispatched = Seq.empty)
             }
-            checkSparkError(query, "INVALID_ARRAY_INDEX_IN_ELEMENT_AT")
           }
       }
     }

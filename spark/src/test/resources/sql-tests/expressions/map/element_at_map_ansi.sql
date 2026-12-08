@@ -44,3 +44,16 @@ FROM test_element_at_nested_ansi
 query expect_dispatch(element_at)
 SELECT id, element_at(IF(rand(7L) < id, CAST(NULL AS MAP<INT, INT>), map(1, 7)), id % (id - 2))
 FROM test_element_at_nested_ansi
+
+-- Even with ANSI enabled, a NULL map must short-circuit a throwing key expression.
+statement
+CREATE TABLE lookup_short_circuit(id INT, m MAP<DOUBLE, INT>) USING parquet
+
+statement
+INSERT INTO lookup_short_circuit VALUES (1, map(0D, 7)), (2, NULL), (3, map(0D, 9))
+
+query expect_dispatch(getmapvalue)
+SELECT m[double(id % (id - 2))] FROM lookup_short_circuit
+
+query expect_dispatch(element_at)
+SELECT element_at(m, double(id % (id - 2))) FROM lookup_short_circuit
