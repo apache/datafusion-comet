@@ -121,7 +121,7 @@
 
 ## regr_intercept, regr_r2, regr_slope, regr_sxx, regr_sxy, regr_syy
 
-- Performance (tuned 2026-10-24, PR [#7194](https://github.com/apache/datafusion-comet/pull/7194)): grouped `regr_*` used to run through DataFusion's `GroupsAccumulatorAdapter`, which keeps one boxed `Accumulator` per group. `RegrGroupsAccumulator` keeps one state row per group and updates all of a statistic's moments in one pass over the batch. 14-96% faster, with the larger gains at higher group counts, and no benchmarked shape is slower ([#6886](https://github.com/apache/datafusion-comet/issues/6886)). Benchmark: `benches/aggregate_stats.rs`.
+- Performance (tuned 2026-11-18, PR [#7194](https://github.com/apache/datafusion-comet/pull/7194)): grouped `regr_*` used to run through DataFusion's `GroupsAccumulatorAdapter`, which keeps one boxed `Accumulator` per group. `RegrGroupsAccumulator` keeps one state row per group and updates all of a statistic's moments in one pass over the batch. 14-96% faster, with the larger gains at higher group counts, and no benchmarked shape is slower ([#6886](https://github.com/apache/datafusion-comet/issues/6886)). Benchmark: `benches/aggregate_stats.rs`.
 
 ## sum
 
