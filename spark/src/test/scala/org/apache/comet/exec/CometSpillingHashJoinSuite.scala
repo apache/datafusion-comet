@@ -215,6 +215,28 @@ class CometSpillingHashJoinSuite extends CometTestBase {
               val joins = collect(comet) { case join: CometHashJoinExec => join }
               assert(joins.forall(_.outputOrdering.isEmpty))
               assert(metric(comet, "spilled_buckets") > 0)
+
+              // A sort on the join's order is redundant, so Spark drops it, and the operators
+              // above report no order but still read their input in the order the sort promised.
+              // The join must not spill, or rows of spilled buckets would come after the others.
+              // With two partitions each holds keys of several buckets.
+              withSQLConf(SQLConf.SHUFFLE_PARTITIONS.key -> "2") {
+                import testImplicits._
+                val joined = sql("SELECT /*+ MERGE(a, b), SHUFFLE_HASH(c) */ a._1 FROM a " +
+                  "JOIN b ON a._1 = b._1 JOIN c ON a._1 = c._1").sortWithinPartitions("_1")
+                val inOrder = joined
+                  .as[Int]
+                  .mapPartitions { keys =>
+                    val all = keys.toVector
+                    Iterator(all == all.sorted)
+                  }
+                assert(inOrder.collect().forall(identity))
+                assert(spillEnabled(inOrder.toDF()) == Seq(false))
+                val limited = joined.limit(100)
+                val rows = limited.collect().map(_.getInt(0)).toSeq
+                assert(rows == rows.sorted)
+                assert(spillEnabled(limited) == Seq(false))
+              }
             }
           }
         }

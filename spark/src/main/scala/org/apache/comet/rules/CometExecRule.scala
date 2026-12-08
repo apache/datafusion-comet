@@ -54,7 +54,7 @@ import org.apache.spark.sql.execution.datasources.v2.json.JsonScan
 import org.apache.spark.sql.execution.datasources.v2.parquet.ParquetScan
 import org.apache.spark.sql.execution.datasources.v2.text.TextScan
 import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, BroadcastExchangeLike, Exchange, ReusedExchangeExec, ShuffleExchangeExec, ShuffleExchangeLike}
-import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec, BroadcastNestedLoopJoinExec, CartesianProductExec, ShuffledHashJoinExec, SortMergeJoinExec}
+import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec, BroadcastNestedLoopJoinExec, CartesianProductExec, HashJoin, ShuffledHashJoinExec, SortMergeJoinExec}
 import org.apache.spark.sql.execution.window.{WindowExec, WindowExecBase}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -1783,9 +1783,12 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
    * if it requires a child ordering, which `EnsureRequirements` may have left without a sort
    * because the order already satisfied it, or if the order reaches the root of the plan, whose
    * output order a query relies on once `RemoveRedundantSorts` has dropped a sort that the order
-   * satisfied. An operator that reports no output order, such as an exchange or a hash aggregate,
-   * or that sorts its input itself, ends the order. A tag left by an earlier pass is cleared if
-   * the order is relied on now.
+   * satisfied. Any other operator is taken to read its input in order, because it may: one that
+   * reports no order, such as `mapPartitions`, a limit or a union, can still consume rows in the
+   * order a sort that `RemoveRedundantSorts` dropped promised. Only an operator that cannot see
+   * its input's order ends it: an exchange, a hash aggregate, an operator that sorts its input
+   * itself, and the build side of a hash join. A tag left by an earlier pass is cleared if the
+   * order is relied on now.
    */
   private def tagJoinsWhoseOrderIsUnused(plan: SparkPlan): Unit = {
     def visit(node: SparkPlan, orderRelied: Boolean): Unit = {
@@ -1799,11 +1802,22 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
         case _ =>
       }
       val required = node.requiredChildOrdering
+      val buildChild = node match {
+        case join: HashJoin => Some(join.buildSide)
+        case join: CometHashJoinExec => Some(join.buildSide)
+        case join: CometBroadcastHashJoinExec => Some(join.buildSide)
+        case _ => None
+      }
       node.children.zipWithIndex.foreach { case (child, i) =>
         val childOrderRelied = node match {
-          case _: SortExec | _: TakeOrderedAndProjectExec => false
+          case _: SortExec | _: CometSortExec | _: TakeOrderedAndProjectExec |
+              _: CometTakeOrderedAndProjectExec =>
+            false
           case _ if required.lift(i).exists(_.nonEmpty) => true
-          case _ if node.outputOrdering.isEmpty => false
+          case _: ShuffleExchangeLike | _: BroadcastExchangeLike | _: HashAggregateExec |
+              _: ObjectHashAggregateExec | _: CometHashAggregateExec =>
+            false
+          case _ if buildChild.contains(if (i == 0) BuildLeft else BuildRight) => false
           case _ => orderRelied
         }
         visit(child, childOrderRelied)
