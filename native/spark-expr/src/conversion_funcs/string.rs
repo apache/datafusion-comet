@@ -701,7 +701,11 @@ fn is_special_value(trimmed: &str) -> bool {
             .any(|v| trimmed.eq_ignore_ascii_case(v))
 }
 
-/// Parse a string to decimal following Spark's behavior
+/// Parse a string into the unscaled integer for the target decimal type.
+///
+/// The full coefficient can overflow an i128 even when the result fits. Validate every
+/// digit, apply Spark's integral-digit limit, then round once at the target scale before
+/// checking precision. For example, `1.` followed by 50 zeros needs only `100` at scale 2.
 ///
 /// `zero_any_exponent` selects how a zero with a large exponent ("0e39") is cast. Spark used to
 /// apply the integral-digit limit to zero too, so such a string returned NULL (or raised
@@ -973,8 +977,9 @@ fn parse_decimal_str(
             .fold(0_u64, |n, &digit| n * 10 + u64::from(digit - b'0'));
         i128::from(coefficient).checked_mul(POW10_I128[adjustment as usize])
     } else {
-        // Only one slice can contribute a rounding digit. If we discard integral digits,
-        // the fractional slice contributes zero. Otherwise the integral slice is exact.
+        // The fractional slice retains fractional_scale + adjustment digits, exactly
+        // integral_shift. If this is negative, the fraction contributes zero and only
+        // the integral slice rounds. Otherwise the integral slice is exact.
         let integral_shift = i64::from(exponent) + i64::from(scale);
         rescale_digits(integral_part, integral_shift)
             .and_then(|whole| whole.checked_add(rescale_digits(fractional_part, adjustment)?))
