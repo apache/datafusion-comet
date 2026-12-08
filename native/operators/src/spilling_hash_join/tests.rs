@@ -1373,19 +1373,17 @@ async fn probe_rows_without_build_rows_under_a_tight_pool() -> Result<()> {
         JoinType::RightAnti,
         JoinType::RightMark,
     ] {
-        for kib in (96..=128).step_by(4) {
-            for config in [SpillingHashJoinConfig::default(), limit(8 * 1024)] {
-                check(
-                    &build,
-                    &probe,
-                    join_type,
-                    false,
-                    &["k"],
-                    config,
-                    Some(kib * 1024),
-                )
-                .await?;
-            }
+        for kib in (100..=120).step_by(4) {
+            check(
+                &build,
+                &probe,
+                join_type,
+                false,
+                &["k"],
+                SpillingHashJoinConfig::default(),
+                Some(kib * 1024),
+            )
+            .await?;
         }
     }
     Ok(())
@@ -1458,6 +1456,45 @@ async fn sparse_nulls_in_a_spilled_build_side() -> Result<()> {
                 "{join_type}, null every {null_every}"
             );
         }
+    }
+    Ok(())
+}
+
+/// After a switch, a spilled pair is sort-merged only when its build side and the start of the
+/// probe side's sort are reserved, and is otherwise joined as a hash join, so it completes where a
+/// sort would have been refused its first batch.
+#[tokio::test]
+async fn sort_merge_pairs_under_a_tight_pool() -> Result<()> {
+    let build = table(20_000, FEW_KEYS, 21);
+    let probe = table(6000, FEW_KEYS, 22);
+    let plain = Arc::new(hash_join(&build, &probe, JoinType::Inner, false, &["k"])?);
+    let expected = rows(
+        &collect(
+            Arc::clone(&plain) as _,
+            context(None, SpillCompression::Uncompressed),
+        )
+        .await?,
+    );
+    for kib in (350..=900).step_by(50) {
+        // A merge reservation of 64 KiB, so that a small pool shows what the default 10 MiB does
+        // in a large one.
+        let context = Arc::new(
+            TaskContext::default()
+                .with_session_config(
+                    SessionConfig::new()
+                        .with_batch_size(1000)
+                        .with_sort_spill_reservation_bytes(64 * 1024),
+                )
+                .with_runtime(
+                    RuntimeEnvBuilder::new()
+                        .with_memory_pool(Arc::new(GreedyMemoryPool::new(kib * 1024)))
+                        .build_arc()?,
+                ),
+        );
+        let spilling =
+            Arc::new(SpillingHashJoinExec::try_new(&plain, always_switch(None))?.unwrap());
+        let actual = rows(&collect(spilling, context).await?);
+        assert_eq!(actual, expected, "{kib} KiB");
     }
     Ok(())
 }

@@ -41,8 +41,8 @@ use parking_lot::Mutex;
 use super::bloom::KeyFilter;
 use super::chunked::ChunkedPair;
 use super::fallback::{
-    sort_input_memory, sort_memory, sort_merge_join, JoinProgress, ProbeHandoff, SortMergeBuild,
-    SortMergeFallback, SortedBuild,
+    sort_input_memory, sort_memory, sort_merge_join, JoinProgress, ProbeHandoff, SortMergeFallback,
+    SortedBuild,
 };
 use super::memory::{
     try_reserve, BudgetPool, BuildMemory, BuildMemoryEstimator, PerfectHashConfig,
@@ -305,8 +305,8 @@ pub(super) struct Driver {
     fallback: Option<SortMergeFallback>,
     /// The probe input and the build side of the running inner join, if it may switch.
     watched: Option<(Arc<ProbeHandoff>, RecordBatch)>,
-    /// Set once an inner join has switched, after which spilled pairs are joined by sort-merge
-    /// joins too.
+    /// Set once an inner join has switched, after which spilled pairs whose build side fits in
+    /// memory are joined by sort-merge joins too.
     sort_merge: bool,
     /// Joins that ran as sort-merge joins: the rest of an inner join that switched, and spilled
     /// pairs after it.
@@ -644,8 +644,8 @@ impl Driver {
         {
             return Ok(());
         }
-        if self.sort_merge && self.can_sort_merge(&pair)? {
-            return self.sort_merge_pair(pair);
+        if self.sort_merge && self.sort_merge_pair(&pair).await? {
+            return Ok(());
         }
         let build_bytes = pair.build.as_ref().map_or(0, |file| file.bytes);
         let read_ahead = pair.build.as_ref().map_or(0, SpilledFile::read_ahead_bytes)
@@ -971,28 +971,9 @@ impl Driver {
         let build = SortedBuild::try_new(&self.spec.template, build)?;
         drop(sort_memory);
         self.inner.resize(build.order_size());
-        let output = sort_merge_join(
-            &self.spec.template,
-            SortMergeBuild::Sorted(build),
-            probe,
-            Arc::clone(&self.context),
-        )?;
+        let output = sort_merge_join(&self.spec.template, build, probe, Arc::clone(&self.context))?;
         self.phase = Phase::Running(output, after);
         Ok(())
-    }
-
-    /// Whether the pool can grant what the two sorts of a sort-merge join of `pair` reserve before
-    /// they can spill. A pair it cannot is joined as a hash join, which can split or chunk it.
-    fn can_sort_merge(&self, pair: &Pair) -> Result<bool> {
-        let merge = self.sort_merge_bytes();
-        let needed = [&pair.build, &pair.probe]
-            .into_iter()
-            .map(|file| {
-                sort_input_memory(merge, file.as_ref().map_or(0, |file| file.max_batch_bytes))
-            })
-            .sum();
-        let check = self.held.new_empty();
-        try_reserve(&check, needed)
     }
 
     /// What a sort reserves for its merge, which DataFusion sorts do only when they can spill.
@@ -1008,26 +989,51 @@ impl Driver {
         }
     }
 
-    /// Joins a spilled pair by a sort-merge join, which reads both files in sorted order and
-    /// spills as it needs to, so the pair is neither split nor joined in chunks.
-    fn sort_merge_pair(&mut self, pair: Pair) -> Result<()> {
+    /// Joins a spilled pair by a sort-merge join, as an inner join that switches is joined: the
+    /// build side is read back as one batch and its row indices sorted, so only the probe side needs
+    /// a `SortExec`, which spills as it needs to. Returns false, holding nothing, when the build side
+    /// does not read back as one batch, or the pool cannot grant it, the sort of its indices, the
+    /// start of the probe side's sort and the probe file's read-ahead. The pair is then joined as a
+    /// hash join, which can split it or join it in chunks.
+    async fn sort_merge_pair(&mut self, pair: &Pair) -> Result<bool> {
+        let (Some(build), Some(probe)) = (&pair.build, &pair.probe) else {
+            return Ok(false);
+        };
+        if !build.reads_as_one_batch() || !self.reserve_held(build.bytes)? {
+            return Ok(false);
+        }
+        // A batch read back from a spill file can hold up to twice what it held when written.
+        let first_probe_batch = probe.max_batch_bytes.saturating_mul(2);
+        let read_ahead = probe.read_ahead_bytes();
+        let needed = sort_memory(build.rows, self.spec.template.on().len())
+            .saturating_add(sort_input_memory(
+                self.sort_merge_bytes(),
+                first_probe_batch,
+            ))
+            .saturating_add(read_ahead);
+        let sort = self.held.new_empty();
+        if !try_reserve(&sort, needed)? {
+            self.held.free();
+            return Ok(false);
+        }
+        let Some(batch) = build.read_as_one_batch(&self.build_reader).await? else {
+            return internal_err!("a spill file that reads back as one batch did not");
+        };
         self.sort_merge_joins.add(1);
-        let build = match &pair.build {
-            Some(file) => file.read(&self.build_reader)?,
-            None => batches_stream(self.spec.build_schema(), vec![]),
-        };
-        let probe = match &pair.probe {
-            Some(file) => file.read(&self.probe_reader)?,
-            None => batches_stream(self.spec.probe_schema(), vec![]),
-        };
+        // As after a switch, the build side stays held until the join ends, with the order of its
+        // rows and the read-ahead in `inner`, and the probe side's sort reserves what it holds,
+        // from what is released here.
+        let build = SortedBuild::try_new(&self.spec.template, batch)?;
+        self.inner.resize(build.order_size() + read_ahead);
+        drop(sort);
         let output = sort_merge_join(
             &self.spec.template,
-            SortMergeBuild::Unsorted(build),
-            probe,
+            build,
+            probe.read(&self.probe_reader)?,
             Arc::clone(&self.context),
         )?;
         self.phase = Phase::Running(output, After::Join);
-        Ok(())
+        Ok(true)
     }
 
     /// Starts `join` and returns its metrics, which it registers when it starts.

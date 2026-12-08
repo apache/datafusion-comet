@@ -36,7 +36,8 @@
 //!   is split on the next bits of the hash, up to [`routing::MAX_LEVEL`] levels. A bucket that
 //!   splitting cannot shrink holds the rows of one key, and is joined in chunks: see [`chunked`].
 //! - An inner join whose probe rows match many build rows each switches to a sort-merge join for
-//!   the rest of the probe input, and so do the spilled pairs after it: see [`fallback`].
+//!   the rest of the probe input, and so do the spilled pairs after it whose build side fits in
+//!   memory: see [`fallback`].
 //!
 //! Memory: everything the operator holds, and everything an inner join holds, is reserved under
 //! one consumer, including what `HashJoinExec` allocates without reserving. See [`memory`].

@@ -40,12 +40,14 @@
 //! probe batches and finishes the one it has, and a sort-merge join joins its build side with the
 //! rest of the probe input. Each probe row is joined by one of the two, which is exact for inner
 //! joins, the only join type that switches. The spilled pairs that follow are joined by sort-merge
-//! joins too.
+//! joins too, when their build side fits in memory, and otherwise as hash joins.
 //!
 //! The build side is one batch in memory, which a `SortExec` could sort only by reserving twice its
 //! size at once. So the operator sorts the batch's row indices by the join keys instead, and the
-//! sort-merge join reads the rows in that order. The join switches only once the memory for that
-//! sort is reserved, beyond what the inner join's hash table, which it drops, had reserved.
+//! sort-merge join reads the rows in that order. Only the probe side is sorted by a `SortExec`,
+//! which fails rather than spills if it cannot reserve its merge memory and its first batch. So the
+//! join switches only once the memory for both sorts is reserved, beyond what the inner join's hash
+//! table, which it drops, had reserved, and a spilled pair after it is sort-merged only then too.
 
 use std::fmt::Debug;
 use std::mem::size_of;
@@ -339,57 +341,30 @@ impl SortedBuild {
     }
 }
 
-/// The build side of a sort-merge join.
-pub(super) enum SortMergeBuild {
-    /// The build batch of an inner join that switched, read in order.
-    Sorted(SortedBuild),
-    /// The build side of a spilled pair, which a `SortExec` sorts.
-    Unsorted(SendableRecordBatchStream),
-}
-
 /// Joins `build` with `probe` by a sort-merge join, as `template`, an inner join, would join them,
-/// and returns the output, with `template`'s schema. The sorts reserve their memory from
-/// `context`'s pool, and spill when it runs out.
+/// and returns the output, with `template`'s schema. The sort of `probe` reserves its memory from
+/// `context`'s pool, and spills when it runs out.
 pub(super) fn sort_merge_join(
     template: &HashJoinExec,
-    build: SortMergeBuild,
+    build: SortedBuild,
     probe: SendableRecordBatchStream,
     context: Arc<TaskContext>,
 ) -> Result<SendableRecordBatchStream> {
     let sort_options = vec![SortOptions::default(); template.on().len()];
-    let sorted = |input: SendableRecordBatchStream,
-                  keys: Vec<PhysicalExprRef>|
-     -> Result<Arc<dyn ExecutionPlan>> {
-        let ordering = LexOrdering::new(
-            keys.into_iter()
-                .zip(&sort_options)
-                .map(|(key, options)| PhysicalSortExpr::new(key, *options)),
-        )
-        .ok_or_else(|| internal_datafusion_err!("a hash join has join keys"))?;
-        Ok(Arc::new(SortExec::new(
-            ordering,
-            StreamSourceExec::new_arc(input),
-        )))
-    };
-    let build_keys = template
-        .on()
-        .iter()
-        .map(|(key, _)| Arc::clone(key))
-        .collect();
-    let probe_keys = template
-        .on()
-        .iter()
-        .map(|(_, key)| Arc::clone(key))
-        .collect();
-    let build = match build {
-        SortMergeBuild::Sorted(build) => {
-            StreamSourceExec::new_arc(build.into_stream(context.session_config().batch_size()))
-        }
-        SortMergeBuild::Unsorted(build) => sorted(build, build_keys)?,
-    };
+    let ordering = LexOrdering::new(
+        template
+            .on()
+            .iter()
+            .zip(&sort_options)
+            .map(|((_, key), options)| PhysicalSortExpr::new(Arc::clone(key), *options)),
+    )
+    .ok_or_else(|| internal_datafusion_err!("a hash join has join keys"))?;
+    let probe: Arc<dyn ExecutionPlan> =
+        Arc::new(SortExec::new(ordering, StreamSourceExec::new_arc(probe)));
+    let build = StreamSourceExec::new_arc(build.into_stream(context.session_config().batch_size()));
     let join: Arc<dyn ExecutionPlan> = Arc::new(SortMergeJoinExec::try_new(
         build,
-        sorted(probe, probe_keys)?,
+        probe,
         template.on().to_vec(),
         template.filter().map(left_columns_first).transpose()?,
         template.join_type,
