@@ -373,6 +373,11 @@ A join whose order nothing relies on is tagged, and its serde runs it with spill
 output order. In TPC-H q21, the anti join of `NOT EXISTS` probes the output of the sort-merge join of `EXISTS` and
 feeds a shuffle, so Spark reports an order for it that nothing uses, and it can spill. On the DataFusion side the operator reports `maintains_input_order = [false, false]`.
 
+An outer join whose outer side is probed and sorted passes that order to the Rust plan as `streamed_sort_orders`,
+so that the join keeps its probe rows in place. A Rust-implemented operator above the join in the same plan, such
+as an aggregate that groups in sorted mode, may then rely on the order where no Spark operator does, which the walk
+above cannot see. Such a join does not spill.
+
 ### Runtime filters
 
 An inner join's dynamic filter would describe only the buckets it holds. Pushing it into the probe scan would

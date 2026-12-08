@@ -53,6 +53,8 @@ Spilling is enabled by default with `spark.comet.exec.hashJoin.spill.enabled`. I
 - broadcast hash joins, whose build side is bounded by the broadcast threshold;
 - joins whose output order Spark relies on, such as a join probing the sorted output of a sort-merge join below it
   with no exchange in between, because rows of spilled buckets are emitted after the others;
+- outer joins that probe their outer side when Spark reports that side as sorted, because Comet passes the order on
+  to the Rust plan, where an operator above the join may rely on it;
 - joins that use the runtime filter of `spark.comet.exec.join.dynamicFilter.enabled`.
 
 Those joins still fail if their build side does not fit.

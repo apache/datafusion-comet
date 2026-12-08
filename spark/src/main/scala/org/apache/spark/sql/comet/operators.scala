@@ -3033,7 +3033,9 @@ trait CometHashJoin {
 
     // The spilling join emits the rows of spilled buckets after the others, so it is used only
     // where Spark relies on no output order from the join: either Spark reports none, or nothing
-    // above uses the order it reports (see `CometExecRule.tagJoinsWhoseOrderIsUnused`). A
+    // above uses the order it reports (see `CometExecRule.tagJoinsWhoseOrderIsUnused`). Nor is it
+    // used when the order is passed on to the native plan, whose operators above the join, such
+    // as an aggregate that groups in sorted mode, may rely on it where no Spark operator does. A
     // broadcast build side is bounded by the broadcast threshold, and a runtime filter would
     // describe only part of a spilled build.
     val dynamicFilterEnabled = CometConf.COMET_EXEC_JOIN_DYNAMIC_FILTER_ENABLED.get(join.conf)
@@ -3041,6 +3043,7 @@ trait CometHashJoin {
       CometConf.COMET_EXEC_HASH_JOIN_SPILL_ENABLED.get(join.conf) &&
       !isNullAwareAntiJoin &&
       !dynamicFilterEnabled &&
+      streamedSortOrders.isEmpty &&
       (join.outputOrdering.isEmpty ||
         join.getTagValue(CometExecRule.JOIN_ORDER_UNUSED_TAG).isDefined)
     // An inner join that spills may switch to a DataFusion sort-merge join, which takes the key
