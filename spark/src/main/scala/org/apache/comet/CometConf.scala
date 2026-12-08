@@ -825,12 +825,11 @@ object CometConf extends ShimCometConf {
   val COMET_EXEC_HASH_JOIN_SPILL_ENABLED: ConfigEntry[Boolean] =
     conf(s"$COMET_EXEC_CONFIG_PREFIX.hashJoin.spill.enabled")
       .category(CATEGORY_EXEC)
-      .doc(
-        "Whether a shuffled hash join that runs in Comet spills its build side to disk when " +
-          "it does not fit in memory, instead of failing the task. While the build side fits, " +
-          "the join runs as it does with this disabled. Applies to joins whose output order " +
-          "nothing relies on, and not to joins that use " +
-          s"`${COMET_EXEC_JOIN_DYNAMIC_FILTER_ENABLED.key}`. $TUNING_GUIDE.")
+      .doc("Whether a shuffled hash join that runs in Comet spills its build side to disk when " +
+        "it does not fit in memory, instead of failing the task. A join whose build side fits " +
+        "writes nothing to disk. Applies to joins whose output order nothing relies on, and " +
+        "not to joins that use " +
+        s"`${COMET_EXEC_JOIN_DYNAMIC_FILTER_ENABLED.key}`. $TUNING_GUIDE.")
       .booleanConf
       .createWithDefault(true)
 

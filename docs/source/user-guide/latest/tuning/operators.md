@@ -31,7 +31,7 @@ so it is best to test with both for your specific workloads.
 ### Spilling Shuffled Hash Joins
 
 A `ShuffledHashJoin` that runs in Comet spills its build side to disk when it does not fit in memory, instead of
-failing the task. While the build side fits, the join runs as it does without spilling. When memory runs out, the join splits
+failing the task. A join whose build side fits writes nothing to disk. When memory runs out, the join splits
 both sides into buckets by a hash of the join keys, keeps as many buckets in memory as fit, writes the rest to disk,
 and joins those buckets one at a time afterwards. A bucket that still does not fit is split again, and a bucket that
 splitting cannot shrink, because most of its rows share one key or have a null key, is joined in chunks.
@@ -45,16 +45,18 @@ TPC-DS q72, is slower as a hash join than as a sort-merge join, whether or not i
 sort-merge join for the rest of its input once its probe rows have matched at least 16 build rows each on average, at
 20 ns or more a match, and its probe has taken at least 4 times as long as its build. It switches only when the memory
 pool can grant what the sorts need, and only for the join key types that Comet's sort-merge join supports. The
-`sort_merge_joins` metric counts the joins that switched. Set
+`sort_merge_joins` metric counts the sort-merge joins that ran: the rest of each join that switched, and each spilled
+bucket joined by one after it. Set
 `spark.comet.exec.hashJoin.spill.sortMergeFallback.enabled=false` to keep every join a hash join.
 
 Spilling is enabled by default with `spark.comet.exec.hashJoin.spill.enabled`. It does not apply to:
 
 - broadcast hash joins, whose build side is bounded by the broadcast threshold;
-- joins whose output order Spark relies on, such as a join probing the sorted output of a sort-merge join below it
-  with no exchange in between, because rows of spilled buckets are emitted after the others;
+- joins that report an output order which an operator above them may read, such as a join probing the sorted
+  output of a sort-merge join below it with no exchange or aggregate in between, because rows of spilled buckets are
+  emitted after the others;
 - outer joins that probe their outer side when Spark reports that side as sorted, because Comet passes the order on
-  to the Rust plan, where an operator above the join may rely on it;
+  to the Rust plan, where an aggregate above the join can group in sorted mode on it;
 - joins that use the runtime filter of `spark.comet.exec.join.dynamicFilter.enabled`.
 
 Those joins still fail if their build side does not fit.

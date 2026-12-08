@@ -165,8 +165,9 @@ operator's own reservation, so:
 
 - the real pool sees one consumer, the operator's;
 - the inner join cannot be refused because another task took memory between the check and its `try_grow`;
-- if the estimate is too low and the sub-pool refuses, the operator still holds the batches (shared references,
-  no extra memory) and can switch to bucketed mode instead of failing.
+- if the estimate is too low, the sub-pool takes the excess from the task's pool and counts it in
+  `budget_overflow_bytes`, and a refusal of the excess fails the query, so the estimate is meant to be exact: the
+  tests assert that the excess stays zero.
 
 The real build and probe children are executed with the real `TaskContext`, so operators below the join (scans,
 another join, an aggregate) keep using the real pool. Only the inner `HashJoinExec` sees the sub-pool.
@@ -234,7 +235,8 @@ If a re-split leaves the largest child at about the size of its parent, the buck
 amount of re-splitting will separate them. See [Skew](#skew).
 
 Spilled pairs are a natural recovery point: the inputs are files that can be read again, and a hash join emits
-nothing until its build completes. A refused build can therefore always be retried another way.
+nothing until its build completes. So when the pool refuses what a pair needs before its join starts, the pair is
+split or joined in chunks instead.
 
 ### Probe filters
 
@@ -333,10 +335,14 @@ from the task's pool and spilling. An inner join that may switch gets its build 
 copy it would otherwise make itself, so that the sort-merge join can read the same batch. A `SortExec` could sort
 that batch only by reserving twice its size at once, and could not spill it, so the operator sorts the batch's row
 indices by the join keys instead, and the sort-merge join reads the rows in that order. The memory for that sort
-is what the inner join's hash table, which it drops, had reserved, and the handoff reserves what the sort may need
-beyond it before it switches. Without that memory the join carries on as a hash join, and tries again at the next
-batch. After a switch, the spilled pairs that follow are joined by sort-merge joins too, with both sides read from
-their files and sorted by `SortExec`s, and are neither split nor joined in chunks.
+is what the inner join's hash table, which it drops, had reserved. The `SortExec` of the probe side fails rather
+than spills if it cannot reserve its merge memory (`sort_spill_reservation_bytes`) and its first batch, so before it
+switches the handoff reserves what the index sort needs beyond the table, that merge memory, and twice the probe
+batch it switches before, and releases it as the sort-merge join starts. Without that memory the join carries on as
+a hash join, and tries again at the next batch. After a switch, a spilled pair that follows is joined the same way,
+with its build side read back as one batch and its indices sorted, when the pool grants its build side, the index
+sort, the start of the probe side's sort and the probe file's read-ahead. A pair it does not is joined as a hash
+join, which can split it or join it in chunks.
 
 The sort-merge join takes the inner join's residual filter with its columns reordered. In DataFusion 55,
 `SortMergeJoinExec` passes a filter the left side's columns and then the right side's, whatever order the filter
@@ -366,8 +372,10 @@ keys or a sorted bucketed scan, Spark reports that order, but it matters only if
   without a sort.
 - The root of the plan relies on it, because `RemoveRedundantSorts` may have dropped a sort that the order
   satisfied.
-- An operator that reports no order, such as an exchange or a hash aggregate, or that sorts its input itself,
-  ends the order, and so nothing above it can rely on it.
+- Only an operator that cannot see its input's order ends it: an exchange, a hash aggregate, an operator that sorts
+  its input itself, and the build side of a hash join. Any other operator passes it on, also one that reports no
+  order, such as `mapPartitions`, a limit, a union or a write, because it can still read its input in the order of a
+  sort that `RemoveRedundantSorts` dropped.
 
 A join whose order nothing relies on is tagged, and its serde runs it with spilling. A spilling join reports no
 output order. In TPC-H q21, the anti join of `NOT EXISTS` probes the output of the sort-merge join of `EXISTS` and
@@ -375,8 +383,9 @@ feeds a shuffle, so Spark reports an order for it that nothing uses, and it can 
 
 An outer join whose outer side is probed and sorted passes that order to the Rust plan as `streamed_sort_orders`,
 so that the join keeps its probe rows in place. A Rust-implemented operator above the join in the same plan, such
-as an aggregate that groups in sorted mode, may then rely on the order where no Spark operator does, which the walk
-above cannot see. Such a join does not spill.
+as an aggregate that groups in sorted mode, may then use the order where no Spark operator does, which the walk
+above cannot see. A spilling join declares no order, so the aggregate would group in hash mode instead, and an outer
+join whose probe input declares no order moves its unmatched rows. Such a join does not spill.
 
 ### Runtime filters
 
@@ -543,9 +552,8 @@ can spill to a share of the task's share ([#7096], [#7630]). In summary:
 5. **Widen eligibility and settle the defaults.**
    - Once joins can spill, `spark.comet.exec.forceShuffledHashJoin.maxBuildSize` decides only when a join spills,
      so its default limit could be lifted.
-   - Joins whose output order an operator above relies on are not eligible, and can still fail. In the TPC-DS plans
-     at scale factor 1 there are none among the 611 native shuffled hash joins. Where an operator does rely on the
-     order, keeping the sort-merge join may be better.
+   - Joins whose output order an operator above may read are not eligible, and can still fail. Count them in the
+     TPC-DS plans. Where an operator does read the order, keeping the sort-merge join may be better.
    - Joins that use `spark.comet.exec.join.dynamicFilter.enabled` are not eligible. The runtime filter could be
      built over every build row, resident or spilled, since bounds and key domains can be accumulated while
      routing.

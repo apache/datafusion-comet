@@ -3034,8 +3034,9 @@ trait CometHashJoin {
     // The spilling join emits the rows of spilled buckets after the others, so it is used only
     // where Spark relies on no output order from the join: either Spark reports none, or nothing
     // above uses the order it reports (see `CometExecRule.tagJoinsWhoseOrderIsUnused`). Nor is it
-    // used when the order is passed on to the native plan, whose operators above the join, such
-    // as an aggregate that groups in sorted mode, may rely on it where no Spark operator does. A
+    // used when the order is passed on to the native plan: an aggregate above the join in that
+    // plan groups in sorted mode on it, which a spilling join, declaring no order, would turn off,
+    // and an outer join over a probe input with no declared order moves its unmatched rows. A
     // broadcast build side is bounded by the broadcast threshold, and a runtime filter would
     // describe only part of a spilled build.
     val dynamicFilterEnabled = CometConf.COMET_EXEC_JOIN_DYNAMIC_FILTER_ENABLED.get(join.conf)

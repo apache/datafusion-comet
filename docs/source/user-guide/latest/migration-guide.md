@@ -124,9 +124,14 @@ memory, instead of failing the task. This applies to the shuffled hash joins tha
 to the ones that `spark.comet.exec.forceShuffledHashJoin` makes. Because the join now reserves
 memory that it used to hold without reserving, such as the concatenated copy of its build side, a
 build side that only just fitted in `1.2` can now spill. A join whose output order an operator above
-relies on does not spill, and runs as before. An inner join whose probe rows match many build rows
+may read does not spill, and runs as before. An inner join whose probe rows match many build rows
 each can also switch to a sort-merge join for the rest of its input. Set
-`spark.comet.exec.hashJoin.spill.enabled=false` to restore the join of `1.2`. See
+`spark.comet.exec.hashJoin.spill.enabled=false` to restore the join of `1.2`.
+
+With `spark.comet.exec.forceShuffledHashJoin`, a sort-merge join whose sorted output an operator
+above reads now stays a sort-merge join when that operator is not converted itself, instead of
+being converted and having its output sorted again. This does not depend on
+`spark.comet.exec.hashJoin.spill.enabled`. See
 [Spilling Shuffled Hash Joins](tuning/operators.md#spilling-shuffled-hash-joins).
 
 ## Upgrading to Comet 1.2.0
