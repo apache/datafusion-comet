@@ -28,6 +28,8 @@ pub(crate) const COMET_PARQUET_PREFETCH_NEXT_FILE_METADATA_ENABLED: &str =
     "spark.comet.parquet.prefetchNextFileMetadata.enabled";
 pub(crate) const COMET_EXEC_AGGREGATE_SKIP_PARTIAL_ENABLED: &str =
     "spark.comet.exec.aggregate.skipPartial.enabled";
+pub(crate) const COMET_EXEC_AGGREGATE_PARTITIONED_ENABLED: &str =
+    "spark.comet.exec.aggregate.partitioned.enabled";
 pub(crate) const COMET_EXEC_SPILL_COMPRESSION_CODEC: &str =
     "spark.comet.exec.spill.compression.codec";
 pub(crate) const COMET_NATIVE_UDF_ENABLED: &str = "spark.comet.nativeUdf.enabled";

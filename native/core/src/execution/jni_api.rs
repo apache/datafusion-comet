@@ -142,7 +142,7 @@ use crate::execution::tracing::{
 
 use crate::execution::memory_pools::logging_pool::LoggingMemoryPool;
 use crate::execution::spark_config::{
-    SparkConfig, COMET_DEBUG_ENABLED, COMET_DEBUG_MEMORY,
+    SparkConfig, COMET_DEBUG_ENABLED, COMET_DEBUG_MEMORY, COMET_EXEC_AGGREGATE_PARTITIONED_ENABLED,
     COMET_EXEC_AGGREGATE_SKIP_PARTIAL_ENABLED, COMET_EXEC_SPILL_COMPRESSION_CODEC,
     COMET_EXPLAIN_NATIVE_ENABLED, COMET_MAX_TEMP_DIRECTORY_SIZE,
     COMET_PARQUET_PREFETCH_NEXT_FILE_METADATA_ENABLED, COMET_PARQUET_ROW_FILTER_PUSHDOWN_ENABLED,
@@ -1154,6 +1154,12 @@ fn prepare_datafusion_session_context(
     session_config = session_config.with_extension(Arc::new(
         crate::execution::c_udf::policy::NativeUdfPolicy::from_spark_config(spark_config),
     ));
+
+    if spark_config.get_bool(COMET_EXEC_AGGREGATE_PARTITIONED_ENABLED) {
+        session_config = session_config.with_extension(Arc::new(
+            datafusion_comet_operators::CometPartitionedAggregateConfig::default(),
+        ));
+    }
 
     configure_skip_partial_aggregation(
         &mut session_config,

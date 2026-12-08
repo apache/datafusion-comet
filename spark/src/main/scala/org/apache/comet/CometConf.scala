@@ -781,6 +781,20 @@ object CometConf extends ShimCometConf {
       .booleanConf
       .createWithDefault(false)
 
+  val COMET_EXEC_AGGREGATE_PARTITIONED_ENABLED: ConfigEntry[Boolean] =
+    conf(s"$COMET_EXEC_CONFIG_PREFIX.aggregate.partitioned.enabled")
+      .internal()
+      .category(CATEGORY_EXEC)
+      .doc(
+        "Experimental: run grouped partial and final aggregates whose aggregate functions " +
+          "all keep fixed-width state with Comet's own hash aggregate instead of DataFusion's. " +
+          "A partial aggregate emits its groups when its memory runs short instead of " +
+          "spilling. A final aggregate spills its groups by hash into partitions and " +
+          "aggregates them one at a time, instead of sorting and merging its spills. Other " +
+          "aggregates run with DataFusion's as before.")
+      .booleanConf
+      .createWithDefault(false)
+
   val COMET_EXEC_AGGREGATE_DYNAMIC_FILTER_ENABLED: ConfigEntry[Boolean] =
     conf(s"$COMET_EXEC_CONFIG_PREFIX.aggregate.dynamicFilter.enabled")
       .category(CATEGORY_EXEC)

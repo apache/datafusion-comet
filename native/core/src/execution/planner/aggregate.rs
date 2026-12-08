@@ -44,6 +44,7 @@ use datafusion::{
         ExecutionPlan, ExecutionPlanProperties,
     },
 };
+use datafusion_comet_operators::{CometPartitionedAggregateConfig, CometPartitionedAggregateExec};
 use datafusion_comet_proto::{
     spark_expression::{
         self, agg_expr::ExprStruct as AggExprStruct, expr::ExprStruct, literal::Value, AggExpr,
@@ -290,6 +291,12 @@ impl OperatorBuilder for HashAggBuilder {
             Arc::clone(&child.native_plan),
             Arc::clone(&schema),
         )?;
+        let comet_config = planner
+            .session_ctx
+            .state_ref()
+            .read()
+            .config()
+            .get_extension::<CometPartitionedAggregateConfig>();
         let aggregate: Arc<dyn ExecutionPlan> = if agg.dynamic_filter_enabled {
             match MinMaxReaderFilterExec::try_new(
                 &aggregate,
@@ -298,6 +305,18 @@ impl OperatorBuilder for HashAggBuilder {
                 Some(wrapper) => Arc::new(wrapper),
                 None => Arc::new(aggregate),
             }
+        } else if let Some(comet) = comet_config
+            .filter(|_| {
+                matches!(
+                    proto_mode,
+                    ProtoAggregateMode::Partial | ProtoAggregateMode::Final
+                ) && !has_partial_merge
+            })
+            .map(|config| CometPartitionedAggregateExec::try_from_aggregate(&aggregate, *config))
+            .transpose()?
+            .flatten()
+        {
+            Arc::new(comet)
         } else {
             Arc::new(aggregate)
         };
