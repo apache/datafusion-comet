@@ -71,25 +71,27 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
         withSQLConf(
           SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
           SQLConf.SHUFFLE_PARTITIONS.key -> "4",
-          CometConf.COMET_SHUFFLE_MODE.key -> "native") {
-          def exchanges(enabled: Boolean): Seq[CometShuffleExchangeExec] = {
-            withSQLConf(flag -> enabled.toString) {
-              val (_, plan) = checkSparkAnswerAndOperator(
-                sql(grouped + limit),
-                Seq(classOf[CometHashAggregateExec]))
-              collect(plan) { case e: CometShuffleExchangeExec => e }
-            }
+          CometConf.COMET_SHUFFLE_MODE.key -> "native",
+          flag -> "false") {
+          def exchange(): CometShuffleExchangeExec = {
+            val (_, plan) = checkSparkAnswerAndOperator(
+              sql(grouped + limit),
+              Seq(classOf[CometHashAggregateExec]))
+            val exchanges = collect(plan) { case e: CometShuffleExchangeExec => e }
+            assert(exchanges.size == 1, plan)
+            exchanges.head
           }
-          val original = exchanges(false)
-          val pruned = exchanges(true)
-          assert(original.size == 1 && original.head.orderedGroupLimit == 0)
-          assert(pruned.size == 1 && pruned.head.orderedGroupLimit == 10)
-          val exchange = pruned.head
-          assert(exchange.canonicalized != exchange.copy(orderedGroupLimit = 0).canonicalized)
-          assert(exchange.canonicalized != exchange.copy(orderedGroupLimit = 11).canonicalized)
-          assert(
-            exchange.metrics("shuffleRecordsWritten").value <
-              original.head.metrics("shuffleRecordsWritten").value)
+          val original = exchange()
+          assert(original.orderedGroupLimit == 0)
+          withSQLConf(flag -> "true") {
+            val pruned = exchange()
+            assert(pruned.orderedGroupLimit == 10)
+            assert(pruned.canonicalized != pruned.copy(orderedGroupLimit = 0).canonicalized)
+            assert(pruned.canonicalized != pruned.copy(orderedGroupLimit = 11).canonicalized)
+            assert(
+              pruned.metrics("shuffleRecordsWritten").value <
+                original.metrics("shuffleRecordsWritten").value)
+          }
         }
       }
     }
