@@ -266,10 +266,17 @@ no separate filter over decoded scan batches.
 ## Local TopK Fusion
 
 Set `spark.comet.exec.topK.fusion.enabled=true` to run an eligible local TopK in the same Rust
-plan as its Parquet scan. This experimental optimization is disabled by default. It currently
-supports a direct native Parquet scan ordered by one signed integer column (`TINYINT`, `SMALLINT`,
-`INT`, or `BIGINT`). Both sort directions and null orderings are supported. Other inputs use the
-existing TopK execution path.
+plan as its input. This experimental optimization is disabled by default. It supports one direct
+signed integer sort column (`TINYINT`, `SMALLINT`, `INT`, or `BIGINT`), either direction and
+either null ordering. The input can be a native Parquet scan or a direct inner broadcast hash
+join with a right build side, one signed integer key on each side, no residual condition and
+join dynamic filtering disabled.
+
+For a join with string payloads on the build side, Comet can carry Arrow string views through
+local selection and copy the selected strings before returning the batch. This saves copying
+wide strings for discarded rows. Views can keep the build buffers alive and add overhead for
+short strings. Join fusion requires `LIMIT` plus `OFFSET` to fit in one quarter of
+`spark.comet.batchSize`. TopK reader pruning applies only to the scan case.
 
 Each scan partition keeps enough candidates for both `LIMIT` and `OFFSET`. With multiple partitions,
 Comet shuffles those candidates and performs the final TopK. With one partition, it reuses the local

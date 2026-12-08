@@ -27,7 +27,7 @@ import scala.jdk.CollectionConverters._
 
 import org.apache.spark.SparkThrowable
 import org.apache.spark.sql.{CometTestBase, Row}
-import org.apache.spark.sql.comet.{CometLocalTopKExec, CometNativeScanExec, CometTakeOrderedAndProjectExec}
+import org.apache.spark.sql.comet.{CometBroadcastHashJoinExec, CometLocalTopKExec, CometNativeScanExec, CometTakeOrderedAndProjectExec}
 import org.apache.spark.sql.execution.{LocalTableScanExec, SparkPlan, TakeOrderedAndProjectExec}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ByteType, IntegerType, LongType, ShortType}
@@ -187,6 +187,54 @@ class CometTopKSuite extends CometTestBase {
               assert(query.collect().toSeq == expected)
               assert(query.collect().toSeq == expected)
             }
+          }
+        }
+      }
+    }
+  }
+
+  test("local TopK keeps broadcast strings and counts all joined rows") {
+    val labels = Seq((1, Some("wide label " * 12)), (2, None), (3, Some("東京")))
+    withParquetTable((0 until 256).map(i => (i, i % 4)), "scores", false) {
+      withParquetTable(labels, "labels", false) {
+        for (adaptive <- Seq(false, true)) {
+          withSQLConf(
+            CometConf.COMET_EXEC_TOPK_FUSION_ENABLED.key -> "true",
+            CometConf.COMET_EXEC_JOIN_DYNAMIC_FILTER_ENABLED.key -> "false",
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString) {
+            val query = "SELECT /*+ BROADCAST(b) */ * FROM scores a JOIN labels b " +
+              "ON a._2 = b._1 ORDER BY a._1 LIMIT 10 OFFSET 3"
+            val (_, plan) = checkSparkAnswerAndOperator(
+              sql(query),
+              Seq(classOf[CometLocalTopKExec], classOf[CometBroadcastHashJoinExec]))
+            val local = localTopK(plan)
+            assert(local.limit == 13)
+            assert(!local.dynamicFilterEnabled)
+            assert(local.child.metrics("output_rows").value == 192)
+            assert(local.metrics("output_rows").value > 0)
+          }
+        }
+      }
+    }
+  }
+
+  test("local TopK keeps unsupported broadcast joins on the existing path") {
+    withSQLConf(
+      CometConf.COMET_EXEC_TOPK_FUSION_ENABLED.key -> "true",
+      CometConf.COMET_EXEC_JOIN_DYNAMIC_FILTER_ENABLED.key -> "false",
+      CometConf.COMET_BATCH_SIZE.key -> "128",
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      withParquetTable((0 until 128).map(i => (i, i % 8)), "scores", false) {
+        withParquetTable((0 until 8).map(i => (i, i.toString)), "labels", false) {
+          val base = "SELECT /*+ BROADCAST(b) */ * FROM scores a JOIN labels b ON a._2 = b._1"
+          val query = base + " ORDER BY a._1 LIMIT 5"
+          Seq(
+            query.replace(" JOIN ", " LEFT JOIN "),
+            query.replace("ORDER BY", "AND b._1 < a._1 ORDER BY"),
+            query.replace("LIMIT 5", "LIMIT 30 OFFSET 3"),
+            base + " ORDER BY b._2, a._1 LIMIT 5").foreach { sqlText =>
+            val plan = sql(sqlText).queryExecution.executedPlan
+            assert(collect(plan) { case k: CometLocalTopKExec => k }.isEmpty, plan)
           }
         }
       }

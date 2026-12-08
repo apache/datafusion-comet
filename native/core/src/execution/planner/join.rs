@@ -205,6 +205,94 @@ impl OperatorBuilder for HashJoinBuilder {
     }
 }
 
+/// Keep build strings as views until the local TopK has selected its rows.
+/// Spark only fuses a direct broadcast join here. Check the physical shape again:
+/// swapping a build-right join adds a projection restoring Spark's column order.
+pub(super) fn deferred_topk(
+    plan_id: u32,
+    child: &SparkPlan,
+    ordering: &LexOrdering,
+    fetch: usize,
+) -> Option<SparkPlan> {
+    let reorder = child.native_plan.downcast_ref::<ProjectionExec>()?;
+    let join = reorder.input().downcast_ref::<HashJoinExec>()?;
+    let [(build_key, probe_key)] = join.on() else {
+        return None;
+    };
+    let schema = join.left().schema();
+    let key = build_key.downcast_ref::<Column>()?.index();
+    if join.join_type() != &DFJoinType::Inner
+        || join.filter().is_some()
+        || !join.dynamic_expressions_produced().is_empty()
+        || join.contains_projection()
+        || !probe_key.is::<Column>()
+        || !schema.fields().get(key)?.data_type().is_signed_integer()
+        || !schema
+            .fields()
+            .iter()
+            .any(|f| f.data_type() == &DataType::Utf8)
+        || !reorder.expr().iter().all(|e| e.expr.is::<Column>())
+        || ordering.iter().any(|e| {
+            !e.expr.is::<Column>()
+                || !e
+                    .expr
+                    .data_type(&child.schema())
+                    .is_ok_and(|t| t.is_signed_integer())
+        })
+    {
+        return None;
+    }
+
+    let encoded = schema.fields().iter().enumerate().map(|(i, f)| {
+        let col: Arc<dyn PhysicalExpr> = Arc::new(Column::new(f.name(), i));
+        let expr: Arc<dyn PhysicalExpr> = if f.data_type() == &DataType::Utf8 {
+            Arc::new(CastExpr::new(col, DataType::Utf8View, None))
+        } else {
+            col
+        };
+        (expr, f.name().clone())
+    });
+    let build = Arc::new(ProjectionExec::try_new(encoded, Arc::clone(join.left())).ok()?);
+    let narrow = join
+        .builder()
+        .with_new_children(vec![build, Arc::clone(join.right())])
+        .ok()?
+        .recompute_properties()
+        .build_exec()
+        .ok()?;
+    let ordered: Arc<dyn ExecutionPlan> = Arc::new(
+        ProjectionExec::try_new(reorder.expr().iter().cloned(), Arc::clone(&narrow)).ok()?,
+    );
+    // The reorder projection owns output_rows. Register the executing projection
+    // and join together so probe and build timers also reach the original Spark node.
+    let input = SparkPlan::new_with_additional(
+        child.plan_id,
+        Arc::clone(&ordered),
+        child.children.clone(),
+        vec![narrow],
+    );
+    let topk: Arc<dyn ExecutionPlan> =
+        Arc::new(SortExec::new(ordering.clone(), ordered).with_fetch(Some(fetch)));
+    let original = child.schema();
+    let selected = topk.schema();
+    let decoded = original.fields().iter().enumerate().map(|(i, f)| {
+        let col: Arc<dyn PhysicalExpr> = Arc::new(Column::new(f.name(), i));
+        let expr: Arc<dyn PhysicalExpr> = if selected.field(i).data_type() != f.data_type() {
+            // A few winners can still exceed the Utf8 offset range. Materialize once
+            // and let Arrow check the offsets when narrowing the shared byte buffer.
+            let wide = Arc::new(CastExpr::new(col, DataType::LargeUtf8, None));
+            Arc::new(CastExpr::new(wide, DataType::Utf8, None))
+        } else {
+            col
+        };
+        (expr, f.name().clone())
+    });
+    let result = ProjectionExec::try_new(decoded, Arc::clone(&topk)).ok()?;
+    (result.schema() == original).then(|| {
+        SparkPlan::new_with_additional(plan_id, Arc::new(result), vec![Arc::new(input)], vec![topk])
+    })
+}
+
 /// Builder for `SortMergeJoin`.
 pub struct SortMergeJoinBuilder;
 
@@ -966,6 +1054,106 @@ fn rewrite_physical_expr(
 mod tests {
     use super::*;
     use datafusion_comet_proto::{spark_expression, spark_operator};
+
+    #[tokio::test]
+    async fn deferred_topk_preserves_join_metrics_and_string_values() {
+        use crate::execution::metrics::utils::to_native_metric_node;
+        use arrow::array::{Int32Array, RecordBatch, StringArray};
+        use datafusion::{
+            datasource::memory::MemorySourceConfig,
+            physical_plan::collect,
+            prelude::{SessionConfig, SessionContext},
+        };
+
+        // Two winning matches come from the first batch and one from the second,
+        // forcing the heap to compact views from both before restoring the strings.
+        let mut scores: Vec<i32> = (10..34).collect();
+        scores[1] = 1;
+        scores[14] = 2;
+        let left = RecordBatch::try_from_iter([
+            ("k", Arc::new(Int32Array::from([1, 2, 3, 4].repeat(6))) as _),
+            ("score", Arc::new(Int32Array::from(scores)) as _),
+        ])
+        .unwrap();
+        let right = RecordBatch::try_from_iter([
+            ("bk", Arc::new(Int32Array::from(vec![1, 2, 2, 3])) as _),
+            (
+                "name",
+                Arc::new(StringArray::from(vec![
+                    Some("discarded"),
+                    None,
+                    Some("a long UTF-8 label 🦀"),
+                    Some("short"),
+                ])) as _,
+            ),
+        ])
+        .unwrap();
+        let probe = MemorySourceConfig::try_new_exec(
+            &[vec![left.slice(0, 12), left.slice(12, 12)]],
+            left.schema(),
+            None,
+        )
+        .unwrap();
+        let build = MemorySourceConfig::try_new_exec(
+            &[vec![right.slice(0, 2), right.slice(2, 2)]],
+            right.schema(),
+            None,
+        )
+        .unwrap();
+        let hash = HashJoinExec::try_new(
+            probe,
+            build,
+            vec![(
+                Arc::new(Column::new("k", 0)),
+                Arc::new(Column::new("bk", 0)),
+            )],
+            None,
+            &DFJoinType::Inner,
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )
+        .unwrap();
+        let swapped = hash.swap_inputs(PartitionMode::Partitioned).unwrap();
+        let child = SparkPlan::new(1, swapped, vec![]);
+        let order = |name: &str, index| {
+            LexOrdering::new([PhysicalSortExpr {
+                expr: Arc::new(Column::new(name, index)),
+                options: SortOptions::default(),
+            }])
+            .unwrap()
+        };
+        assert!(deferred_topk(2, &child, &order("name", 3), 3).is_none());
+        let plan = Arc::new(deferred_topk(2, &child, &order("score", 1), 3).unwrap());
+        assert_eq!(plan.schema(), child.schema());
+        assert_eq!(
+            plan.children[0].schema().field(3).data_type(),
+            &DataType::Utf8View
+        );
+        let out = collect(
+            Arc::clone(&plan.native_plan),
+            SessionContext::new_with_config(SessionConfig::new().with_batch_size(12)).task_ctx(),
+        )
+        .await
+        .unwrap();
+        let mut labels = out
+            .iter()
+            .flat_map(|b| {
+                b.column(3)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap()
+                    .iter()
+            })
+            .collect::<Vec<_>>();
+        labels.sort();
+        assert_eq!(labels, [None, Some("a long UTF-8 label 🦀"), Some("short")]);
+        let metrics = to_native_metric_node(&plan).unwrap();
+        assert_eq!(metrics.metrics["output_rows"], 3);
+        assert_eq!(metrics.children[0].metrics["output_rows"], 24);
+        assert_eq!(metrics.children[0].metrics["build_input_rows"], 4);
+    }
 
     fn column() -> Expr {
         Expr {
