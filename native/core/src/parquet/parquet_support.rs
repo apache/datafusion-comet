@@ -420,6 +420,10 @@ fn parquet_convert_array_impl(
         // keeps the dictionary, succeeds (#7254).
         (Dictionary(..), Utf8) if is_binary_string_source(from_type) => {
             let dictionary = array.as_any_dictionary();
+            // A field with only null keys still counts as a match for its parent struct.
+            if dictionary.values().is_empty() {
+                return Ok((new_null_array(to_type, array.len()), true));
+            }
             let (values, _) = parquet_convert_array_impl(
                 referenced_dictionary_values(dictionary)?,
                 to_type,
@@ -486,21 +490,6 @@ pub(super) fn may_read_date_as_ntz(physical_type: &DataType, target_type: &DataT
     match (physical_type, target_type) {
         (DataType::Date32, DataType::Timestamp(TimeUnit::Microsecond, None)) => true,
         (DataType::Dictionary(_, value), _) => may_read_date_as_ntz(value, target_type),
-        _ => false,
-    }
-}
-
-pub(super) fn contains_ntz(data_type: &DataType) -> bool {
-    match data_type {
-        DataType::Timestamp(TimeUnit::Microsecond, None) => true,
-        DataType::Struct(fields) => fields.iter().any(|field| contains_ntz(field.data_type())),
-        DataType::List(field)
-        | DataType::LargeList(field)
-        | DataType::FixedSizeList(field, _)
-        | DataType::ListView(field)
-        | DataType::LargeListView(field)
-        | DataType::Map(field, _) => contains_ntz(field.data_type()),
-        DataType::Dictionary(_, values) => contains_ntz(values),
         _ => false,
     }
 }

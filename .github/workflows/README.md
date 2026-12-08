@@ -537,6 +537,13 @@ entry through `restore-keys` and downloads whatever else it needs, which is
 what a cold pull request already did. See the push-tier discussion above for
 which jobs do run on main and therefore do write.
 
+Nightly-only jobs also run on `refs/heads/main`, so the `github.ref` guard
+alone does not keep them from writing. Jobs whose Maven entries only the next
+nightly would read — such as `delta_contrib_test.yml`, whose four per-profile
+Delta caches added ~7.5 GB on `main` — therefore skip saving altogether and
+restore `main`'s shared `Linux-java-maven-*` entry where compatible (issue
+#7754).
+
 ## Retrying flaky network operations
 
 **Maven.** `.mvn/maven.config` tunes the Maven Resolver HTTP transport: six

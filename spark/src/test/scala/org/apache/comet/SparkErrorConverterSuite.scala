@@ -118,9 +118,9 @@ class SparkErrorConverterSuite extends AnyFunSuite {
     assert(ex.getMessage.contains("part-0.parquet"))
   }
 
-  test("CannotReadFile with empty native path falls back to the per-task file list") {
-    // The native error (e.g. corrupt parquet) carries no path; convertToSparkException must fill
-    // it from the per-task file list threaded in from CometExecIterator.
+  test("CannotReadFile with empty native path names the file of a single-file task") {
+    // A read failure raised outside the native Parquet scan carries no path; when the task reads
+    // one file, convertToSparkException names it from the task's file list.
     val json =
       """{"errorType":"CannotReadFile","errorClass":"",""" +
         """"params":{"filePath":"","message":"Parquet error: bad footer"}}"""
@@ -130,6 +130,19 @@ class SparkErrorConverterSuite extends AnyFunSuite {
     // Version-stable assertion (see above): only Spark 4.x renders the FAILED_READ_FILE class tag.
     assert(ex.getMessage.contains("Encountered error while reading file"))
     assert(ex.getMessage.contains("part-7.parquet"))
+  }
+
+  test("CannotReadFile with empty native path names no file of a multi-file task") {
+    // Naming the task's joined file list would blame files that did not fail.
+    val json =
+      """{"errorType":"CannotReadFile","errorClass":"",""" +
+        """"params":{"filePath":"","message":"Parquet error: bad footer"}}"""
+    val ex = SparkErrorConverter.convertToSparkException(
+      new org.apache.comet.exceptions.CometQueryExecutionException(json),
+      taskFilePaths = Seq("file:/tmp/data/part-7.parquet", "file:/tmp/data/part-8.parquet"))
+    assert(ex.getMessage.contains("Encountered error while reading file"))
+    assert(!ex.getMessage.contains("part-7.parquet"))
+    assert(!ex.getMessage.contains("part-8.parquet"))
   }
 
   test("CannotReadFile prefers the native path over the per-task file list") {

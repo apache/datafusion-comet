@@ -20,9 +20,7 @@ use crate::parquet::eager_page_index_reader_factory::{EagerPageIndexReaderFactor
 use crate::parquet::encryption_support::{CometEncryptionConfig, ENCRYPTION_FACTORY_ID};
 use crate::parquet::file_error_context::ParquetErrorContext;
 use crate::parquet::name_fold::fold_schema_names;
-use crate::parquet::parquet_support::{
-    contains_ntz, object_store_authority, ObjectStoreBackend, SparkParquetOptions,
-};
+use crate::parquet::parquet_support::{object_store_authority, ObjectStoreBackend, SparkParquetOptions};
 use crate::parquet::schema_adapter::SparkPhysicalExprAdapterFactory;
 use arrow::datatypes::{Field, FieldRef, Schema, SchemaRef};
 use datafusion::common::tree_node::TreeNode;
@@ -311,18 +309,8 @@ pub(crate) fn init_datasource_exec(
         _ => Arc::new(parquet_source),
     };
 
-    // A projected NTZ may need a checked DATE conversion when the physical file opens.
-    let file_source = if spark_parquet_options.checked_timestamp_overflow
-        || (allow_type_promotion
-            && required_schema
-                .fields()
-                .iter()
-                .any(|f| contains_ntz(f.data_type())))
-    {
-        ParquetErrorContext::wrap(file_source)
-    } else {
-        file_source
-    };
+    // Attach the file path to read failures, including overflow during DATE promotion.
+    let file_source = ParquetErrorContext::wrap(file_source);
     // Row filters need the checked cast when promotion is supported. On Spark 3.5
     // the footer check above rejects promotion at the first data-page read.
     spark_parquet_options.prune_date_nulls =

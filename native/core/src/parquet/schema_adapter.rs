@@ -3175,6 +3175,21 @@ pub(crate) mod test {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn nested_all_null_binary_dictionary_reads_as_string() -> Result<(), DataFusionError> {
+        let dictionary =
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Binary));
+        let values = new_null_array(&dictionary, 3);
+        let batch = struct_batch(Field::new("x", dictionary, true), values)?;
+        let required = struct_schema(vec![Field::new("x", DataType::Utf8, true)]);
+        let read = roundtrip(&batch, required).await?;
+        let parent = read.column(0).as_struct();
+        assert_eq!(parent.len(), 3);
+        assert_eq!(parent.null_count(), 0);
+        assert_eq!(parent.column(0).as_string::<i32>().null_count(), 3);
+        Ok(())
+    }
+
     /// Build a one-column batch `s: struct<field>` holding `values`, for the nested
     /// conversion tests (#5671).
     fn struct_batch(field: Field, values: ArrayRef) -> Result<RecordBatch, DataFusionError> {

@@ -19,12 +19,12 @@ under the License.
 
 # Parquet
 
-Comet's Parquet scan offloads decoding to native code (Rust, through DataFusion) and produces Arrow
+Comet's Parquet scan offloads decoding to Rust (through DataFusion) and produces Arrow
 batches for the rest of the plan. Comet falls back to Spark when the scan cannot be converted, for
 example because the schema holds an unsupported type or the query uses one of the features listed
-below. When the scan falls back to Spark, enabling `spark.comet.convert.parquet.enabled` converts
-the data into Arrow format immediately, so the Comet pipeline can take over after the scan, although
-the conversion may not be efficient.
+below. When the scan falls back to Spark, `spark.comet.convert.parquet.enabled` allows Comet to
+convert the output of an eligible Spark scan to Arrow, so the Comet pipeline can take over after the
+scan, although the conversion may not be efficient.
 
 This page covers what the scan supports, where its results can differ from Spark, how to tune it,
 and the known issues. Parquet files managed by Apache Iceberg are read by the native Iceberg
@@ -38,6 +38,11 @@ described in [Supported Data Sources](datasources.md#supported-storages).
 The following features are not supported and cause Comet to fall back to Spark:
 
 - Decimals encoded in binary format.
+- Scans configured for Parquet modular encryption that read a timestamp inside an array, including
+  through nested structs or maps. Falling back to Spark avoids the INT96 overflow in legacy lists
+  described under [Reads that differ from Spark](#reads-that-differ-from-spark). Comet checks the
+  requested schema before opening the files, so the fallback also covers standard lists, timestamps
+  stored as INT64, and plaintext files in these scans.
 - `ShortType` columns, by default. When reading Parquet files written by systems other than Spark that contain
   columns with the logical type `UINT_8` (unsigned 8-bit integers), Comet may produce different results than Spark.
   Spark maps `UINT_8` to `ShortType`, but Comet's Arrow-based readers respect the unsigned type and read the data as
@@ -92,12 +97,12 @@ reads that fail where Spark succeeds are listed in
   Resolution is tracked in [#5884](https://github.com/apache/datafusion-comet/issues/5884),
   with mixed-type behavior in [#5964](https://github.com/apache/datafusion-comet/issues/5964).
 - Invalid UTF-8 bytes in `STRING` columns. Spark permits arbitrary byte sequences in a `STRING`
-  column (for example from `CAST(X'C1' AS STRING)`), but Comet's native execution path is built on
+  column (for example from `CAST(X'C1' AS STRING)`), but the Comet pipeline is built on
   Arrow, whose string type is strictly UTF-8. Reading a Parquet file whose `STRING` column contains
   non-UTF-8 bytes fails with `Parquet error: encountered non UTF-8 data`. Disable Comet for the
   query, or cast the column to `BINARY` before persisting, if you need to preserve non-UTF-8 bytes.
-  By contrast, Comet decodes non-UTF-8 bytes at the JVM-to-native Arrow FFI boundaries using
-  JVM-compatible replacement semantics. This covers native query input from the JVM-exported Arrow
+  By contrast, Comet decodes non-UTF-8 bytes at the JVM-to-Rust Arrow FFI boundaries using
+  JVM-compatible replacement semantics. This covers input to Rust plans from the JVM-exported Arrow
   stream (including JVM scans, shuffle reads, and `mapInArrow`), columnar-to-row conversion, JVM
   UDF results, and the native text scan (which replaces invalid bytes in each line's `value` with
   U+FFFD). It does not change the native Parquet reader: rejecting invalid UTF-8 there remains
@@ -162,7 +167,7 @@ behavior.
   `Encountered error while reading file . Data type mismatches…` (note the empty path). Behavior is
   consistent across Spark versions. See
   [#4316](https://github.com/apache/datafusion-comet/issues/4316).
-- **Spark 3.x: extra `SparkException` layer in the cause chain**. The native error is translated to a
+- **Spark 3.x: extra `SparkException` layer in the cause chain**. The Rust error is translated to a
   `SparkException` whose cause is `SchemaColumnConvertNotSupportedException` (matching what Spark would
   throw); on Spark 3.x the executor / task error handling re-wraps this once more on the way back to
   the driver, producing a two-level chain (`SparkException → SparkException →
@@ -188,7 +193,7 @@ SchemaColumnConvertNotSupportedException`) instead of the one-level chain Spark'
 
 ## Writing
 
-Comet can also write Parquet files natively. The native Parquet writer is for testing only and
+Comet can also write Parquet files in Rust. The native Parquet writer is for testing only and
 should not be used in production. It is disabled by default and enabled with
 `spark.comet.write.parquet.enabled=true`. It handles only non-partitioned, non-bucketed writes;
 partitioned and bucketed writes fall back to Spark, as do writes with
@@ -270,9 +275,9 @@ tables have their own list under the Iceberg page's [Known Issues](iceberg.md#kn
 Storage-specific issues are listed under the [S3](datasources.md#s3-limitations) and
 [Azure](datasources.md#azure-limitations) limitations.
 
-Which entries apply depends on which native paths are enabled:
+Which entries apply depends on which of these features are enabled:
 
-| Native path    | Setting                             | Default                |
+| Feature        | Setting                             | Default                |
 | -------------- | ----------------------------------- | ---------------------- |
 | Parquet scan   | `spark.comet.scan.enabled`          | `true`                 |
 | Parquet writer | `spark.comet.write.parquet.enabled` | `false` (testing only) |
@@ -289,9 +294,10 @@ for production, so do not turn it off to avoid an entry on this page.
   `spark.sql.parquet.datetimeRebaseModeInRead` and the file's `org.apache.spark.legacyDateTime`
   metadata ([#5010](https://github.com/apache/datafusion-comet/issues/5010)). The
   [Delta scan](delta.md) rebases.
-- **INT96 timestamps inside legacy-format lists.** INT96 timestamps outside the years 1677 to 2262
-  read back wrong inside lists written in a legacy layout, as Hive and
-  `spark.sql.parquet.writeLegacyFormat=true` write them
+- **INT96 timestamps inside legacy-format lists.** In scans without Parquet modular encryption
+  configured, Comet returns incorrect values for INT96 timestamps outside the nanosecond range
+  (roughly 1677 to 2262) in legacy lists, such as those written by Hive or by Spark with
+  `spark.sql.parquet.writeLegacyFormat=true`
   ([#7029](https://github.com/apache/datafusion-comet/issues/7029)).
 - **BINARY values that are not valid UTF-8, read as STRING.** This applies to a BINARY column
   without the UTF8 annotation that is read as `string`, through the read schema or
