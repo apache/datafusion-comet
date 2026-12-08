@@ -1180,9 +1180,10 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
     } else {
       val planWithDateEvaluation = MakeDateEvaluation.preserve(plan)
       preserveCollectMetricsRowConsumption(planWithDateEvaluation)
-      // The rewrite removes the sorts of each join it converts, so put back any sort a kept
-      // operator above still needs. This runs before transform(), which converts the sorts it
-      // adds like any other SortExec.
+      // The rewrite removes the sorts of each join it converts, so undo it for a join whose
+      // order a kept operator above still needs, or else sort for that operator. This runs
+      // before transform(), which converts the sort-merge joins and sorts it adds like any
+      // other.
       val planWithJoinRewritten = if (CometConf.COMET_FORCE_SHJ.get()) {
         RewriteJoin.restoreRequiredOrdering(planWithDateEvaluation.transformUp { case p =>
           if (MakeDateEvaluation.reason(p).isDefined) p else RewriteJoin.rewrite(p, conf)
