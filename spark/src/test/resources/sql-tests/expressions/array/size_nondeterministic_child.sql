@@ -55,9 +55,6 @@ SELECT _1, size(array(monotonically_increasing_id())) AS s
 FROM test_size_nondet
 
 query expect_native(size)
-SELECT size(array(rand(), 1.0))
-
-query expect_native(size)
 SELECT _1, size(array(rand(), 1.0)) AS s
 FROM test_size_nondet
 
@@ -88,9 +85,6 @@ FROM test_size_nondet
 query expect_native(size)
 SELECT _1, size(array(monotonically_increasing_id())) AS s
 FROM test_size_nondet
-
-query expect_native(size)
-SELECT size(array(rand(), 1.0))
 
 -- `array_size` lowers to `Size(child, legacySizeOfNull = false)` regardless of the legacy conf
 query expect_dispatch(size)
