@@ -218,10 +218,14 @@ impl SparkFloatMap {
         }
         offsets.push(len as i32);
         let nulls = nulls.finish();
-        // Skipped rows at the end have no subsequent entry to break slice reuse. Even an
-        // empty Arrow slice would keep their buffers alive. Gather just the surviving prefix
-        // when the skipped rows consumed input, using the logical bounds of each list slice.
-        if nulls.is_some() {
+        if len == 0 {
+            // Even a zero-length slice can retain a wide row before an OFFSET. An empty
+            // gather gives us fresh typed children without changing which maps are null.
+            output_keys = Some(Vec::new());
+            value_indices = Some(Vec::new());
+        } else if nulls.is_some() {
+            // A skipped suffix has no subsequent entry to break slice reuse. Gather only
+            // the surviving prefix when the skipped rows consumed input.
             if key_offsets[input.key_rows.len()] as usize - first_key > len {
                 output_keys.get_or_insert_with(|| raw_keys[..len].to_vec());
             }
@@ -397,6 +401,22 @@ mod tests {
             result.as_map().values().as_string::<i32>(),
             &StringArray::from(vec!["last", "last"])
         );
+    }
+
+    #[test]
+    fn empty_maps_do_not_retain_rows_before_the_slice() -> Result<()> {
+        let wide = "x".repeat(4096);
+        let keys = sliced_rows(Arc::new(Float64Array::from(vec![1.0])), [1, 0, 0, 0]);
+        let values = sliced_rows(
+            Arc::new(StringArray::from(vec![wide.as_str()])),
+            [1, 0, 0, 0],
+        );
+        let result = SparkFloatMap::default().build(&[keys, values], true, false)?;
+        let map = result.as_map();
+        assert_eq!(map.null_count(), 0);
+        assert_eq!(map.value_offsets(), &[0, 0, 0, 0]);
+        assert!(map.values().get_buffer_memory_size() < wide.len());
+        Ok(())
     }
 
     #[test]
