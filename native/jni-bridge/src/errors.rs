@@ -899,23 +899,12 @@ fn spark_exception(spark_error: &SparkError) -> JvmException<'static> {
     }
 }
 
-/// Classify a `DataFusionError` as a per-file read failure by TYPED variant (not message text),
-/// returning `SparkError::CannotReadFile` if so. This is the structured replacement for the
-/// previous JVM-side substring matching on error prose.
+/// Map Parquet and object-store read failures to Spark errors, including Parquet errors
+/// wrapped by Arrow. Missing files have their own Spark error. A bare I/O error can also
+/// come from shuffle or spill, so it cannot identify a scan failure.
 ///
-/// A file-read failure is any of:
-///   - `ParquetError` (corrupt footer/page, EOF, "failed to fill whole buffer", etc.)
-///   - `ObjectStore` (truncated/empty/deleted file, range errors) -- `NotFound` carries the path
-///   - `ArrowError`, when it wraps a `ParquetError` (the parquet reader surfaces some failures as
-///     `ArrowError::ParquetError`)
-///   - `IoError` (filesystem read failures)
-///
-/// `Context`/`Shared` wrappers are unwrapped recursively. Note we do NOT match `Execution`/
-/// `Internal`/`External`-string or `object_store::Error::Generic`: those also carry non-file
-/// errors (e.g. "Hdfs support is not enabled in this build") that must surface as-is.
-///
-/// `file_path` is populated from `object_store::Error::NotFound { path, .. }` when available;
-/// otherwise it is left empty and the JVM side fills it from the per-task file list.
+/// Leave `CannotReadFile.file_path` empty for [`with_scan_file_path`] to fill in. Outside
+/// the per-file scan, the JVM can infer the path only for a single-file task.
 fn try_classify_file_read_error(error: &DataFusionError) -> Option<SparkError> {
     use datafusion::common::DataFusionError as DFE;
     match error {
@@ -976,6 +965,42 @@ fn try_classify_file_read_error(error: &DataFusionError) -> Option<SparkError> {
         // Unwrap context/shared wrappers and re-classify the inner error.
         DFE::Context(_, inner) => try_classify_file_read_error(inner),
         DFE::Shared(inner) => try_classify_file_read_error(inner),
+        _ => None,
+    }
+}
+
+/// Attach the original Spark path to per-file errors during planning and streaming.
+/// At the JNI boundary a task may already have combined several files (#4316, #7213).
+///
+/// Use the same read-error classification as JNI. Preserve errors that have no per-file
+/// path field, including predicate failures and missing-file errors.
+pub fn with_scan_file_path(error: DataFusionError, file_path: &str) -> DataFusionError {
+    let named = match extract_spark_payload(&error) {
+        Some(SparkPayload::Bare(spark_error)) => spark_error_with_file_path(spark_error, file_path),
+        // A Java exception or a Spark error with query context is surfaced as is.
+        Some(_) => None,
+        None => try_classify_file_read_error(&error)
+            .and_then(|classified| spark_error_with_file_path(&classified, file_path)),
+    };
+    named.map(DataFusionError::from).unwrap_or(error)
+}
+
+fn spark_error_with_file_path(error: &SparkError, file_path: &str) -> Option<SparkError> {
+    let mut named = error.clone();
+    // Replace even a nonempty path. A reader may have supplied just the object-store
+    // key, which drops the scheme and authority from Spark's path.
+    *scan_file_path_mut(&mut named)? = file_path.to_string();
+    Some(named)
+}
+
+/// The file path of a per-file scan error, or `None` for any other error.
+fn scan_file_path_mut(error: &mut SparkError) -> Option<&mut String> {
+    match error {
+        SparkError::ParquetTimestampOverflow { file_path, .. }
+        | SparkError::ParquetSchemaConvert { file_path, .. }
+        | SparkError::ParquetMissingFieldIds { file_path }
+        | SparkError::DuplicateFieldByFieldId { file_path, .. }
+        | SparkError::CannotReadFile { file_path, .. } => Some(file_path),
         _ => None,
     }
 }
@@ -2004,8 +2029,106 @@ mod tests {
             classified.is_some(),
             "ParquetError should classify as file-read"
         );
-        // No path available from a bare ParquetError; JVM fills it from the per-task list.
+        // No path available from a bare ParquetError; the per-file scan names the file.
         assert_eq!(file_path_of(&classified.unwrap()), "");
+    }
+
+    fn bare_spark_error(error: &DataFusionError) -> &SparkError {
+        match extract_spark_payload(error) {
+            Some(SparkPayload::Bare(spark_error)) => spark_error,
+            _ => panic!("expected a bare Spark error, got {error:?}"),
+        }
+    }
+
+    /// A read failure classified inside the file's scan names that file, through the wrappers
+    /// DataFusion adds, and keeps the message the JNI boundary would have built.
+    #[test]
+    fn with_scan_file_path_names_read_failures() {
+        let path = "file:///data/part-00001.parquet";
+        let corrupt = DataFusionError::Context(
+            "open".to_string(),
+            Box::new(DataFusionError::ParquetError(Box::new(
+                ParquetError::General("Corrupt footer".to_string()),
+            ))),
+        );
+        let classified = try_classify_file_read_error(&corrupt).unwrap();
+        let named = with_scan_file_path(corrupt, path);
+        assert!(matches!((bare_spark_error(&named), &classified),
+            (SparkError::CannotReadFile { file_path, message },
+                SparkError::CannotReadFile { message: expected, .. })
+                if file_path == path && message == expected));
+    }
+
+    /// Per-file scan errors take the scan's original Spark path, whether their reader left the
+    /// path empty or set the file's object-store key, which drops the scheme and authority.
+    #[test]
+    fn with_scan_file_path_names_per_file_errors() {
+        let path = "s3a://bucket/part-00000.parquet";
+        let key = "bucket/part-00000.parquet";
+        let errors = [
+            SparkError::ParquetSchemaConvert {
+                file_path: String::new(),
+                column: "[a]".to_string(),
+                physical_type: "BINARY".to_string(),
+                spark_type: "int".to_string(),
+            },
+            SparkError::DuplicateFieldByFieldId {
+                required_id: 1,
+                matched_fields: "[a, b]".to_string(),
+                file_path: String::new(),
+            },
+            SparkError::ParquetMissingFieldIds {
+                file_path: key.to_string(),
+            },
+            SparkError::ParquetTimestampOverflow {
+                file_path: key.to_string(),
+                batch_aligned: true,
+            },
+        ];
+        for error in errors {
+            let label = format!("{error:?}");
+            let variant = std::mem::discriminant(&error);
+            let named = with_scan_file_path(error.into(), path);
+            let mut named = bare_spark_error(&named).clone();
+            assert_eq!(std::mem::discriminant(&named), variant, "{label}");
+            assert_eq!(
+                scan_file_path_mut(&mut named).map(|found| found.as_str()),
+                Some(path),
+                "{label}"
+            );
+        }
+    }
+
+    /// Errors that are not per-file read failures surface unchanged: a missing file, a pushed-down
+    /// predicate failing inside the reader, a non-file Spark error, and a plain execution error.
+    #[test]
+    fn with_scan_file_path_leaves_other_errors() {
+        let path = "file:///data/part-00001.parquet";
+        let not_found =
+            DataFusionError::ObjectStore(Box::new(datafusion::object_store::Error::NotFound {
+                path: "data/part-00001.parquet".to_string(),
+                source: "gone".into(),
+            }));
+        assert!(matches!(
+            with_scan_file_path(not_found, path),
+            DataFusionError::ObjectStore(_)
+        ));
+        let predicate = DataFusionError::ParquetError(Box::new(ParquetError::External(Box::new(
+            ArrowError::ComputeError("Divide by zero".to_string()),
+        ))));
+        assert!(matches!(
+            with_scan_file_path(predicate, path),
+            DataFusionError::ParquetError(_)
+        ));
+        let divide = with_scan_file_path(SparkError::DivideByZero.into(), path);
+        assert!(matches!(
+            bare_spark_error(&divide),
+            SparkError::DivideByZero
+        ));
+        assert!(matches!(
+            with_scan_file_path(DataFusionError::Execution("bug".to_string()), path),
+            DataFusionError::Execution(_)
+        ));
     }
 
     #[test]

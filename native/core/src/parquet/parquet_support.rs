@@ -427,6 +427,10 @@ fn parquet_convert_array_impl(
         // keeps the dictionary, succeeds (#7254).
         (Dictionary(..), Utf8) if is_binary_string_source(from_type) => {
             let dictionary = array.as_any_dictionary();
+            // A field with only null keys still counts as a match for its parent struct.
+            if dictionary.values().is_empty() {
+                return Ok((new_null_array(to_type, array.len()), true));
+            }
             let (values, _) = parquet_convert_array_impl(
                 referenced_dictionary_values(dictionary)?,
                 to_type,

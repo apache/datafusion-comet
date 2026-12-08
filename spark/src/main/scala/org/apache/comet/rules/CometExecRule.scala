@@ -1352,8 +1352,8 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
 
     op match {
       case f: FilterExec => affected(f.child, canDrain = true)
-      // When a sibling needs input, JNI refills every empty JVM scan. Keep a limit
-      // above such a scan in Spark so that refill cannot read past the limit.
+      // A native I/O wait with no JVM scan requesting input can refill every empty JVM
+      // scan. Keep the limit on the JVM so a refill cannot advance past it.
       case l: LocalLimitExec => affected(l.child, canDrain = true)
       case l: GlobalLimitExec => affected(l.child, canDrain = true)
       // DataFusion builds a null-aware anti join on Spark's streamed side.
@@ -1417,9 +1417,13 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
       // skip a function's arguments (see `QueryPlanSerde.canShortCircuitNulls`). Spark's
       // generated code for an aggregate shares them whatever
       // spark.sql.subexpressionElimination.enabled says, and other operators only when it is on.
+      // Only a project shares however Spark runs it, unless the factory mode is NO_CODEGEN. A
+      // filter in whole-stage code does not through Spark 4.1, and an aggregate's expressions
+      // mix its functions' inputs, which share, with its results.
       val nativeOp = QueryPlanSerde.withSharedSubexpressions(
         op.expressions,
-        alwaysShared = op.isInstanceOf[BaseAggregateExec]) {
+        alwaysShared = op.isInstanceOf[BaseAggregateExec],
+        certain = op.isInstanceOf[ProjectExec]) {
         if (op.children.nonEmpty && op.children.forall(_.isInstanceOf[CometNativeExec])) {
           val childOp = op.children.map(_.asInstanceOf[CometNativeExec].nativeOp)
           childOp.foreach(builder.addChildren)
