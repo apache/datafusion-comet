@@ -217,6 +217,19 @@ impl SparkFloatMap {
             }
         }
         offsets.push(len as i32);
+        let nulls = nulls.finish();
+        // Skipped rows at the end have no subsequent entry to break slice reuse. Even an
+        // empty Arrow slice would keep their buffers alive. Gather just the surviving prefix
+        // when the skipped rows consumed input, using the logical bounds of each list slice.
+        if nulls.is_some() {
+            if key_offsets[input.key_rows.len()] as usize - first_key > len {
+                output_keys.get_or_insert_with(|| raw_keys[..len].to_vec());
+            }
+            if (value_offsets[input.value_rows.len()] - first_value) as usize > len {
+                value_indices
+                    .get_or_insert_with(|| (first_value..first_value + len as i32).collect());
+            }
+        }
         let keys = match output_keys {
             Some(keys) => PrimitiveArray::<T>::new(keys.into(), None),
             None => keys.slice(first_key, len),
@@ -262,7 +275,7 @@ impl SparkFloatMap {
             Arc::new(Field::new("entries", entries.data_type().clone(), false)),
             OffsetBuffer::new(offsets.into()),
             entries,
-            nulls.finish(),
+            nulls,
             false,
         )?))
     }
@@ -384,6 +397,34 @@ mod tests {
             result.as_map().values().as_string::<i32>(),
             &StringArray::from(vec!["last", "last"])
         );
+    }
+
+    #[test]
+    fn null_maps_do_not_retain_skipped_trailing_strings() -> Result<()> {
+        let wide = "x".repeat(4096);
+        let strings = StringArray::from(vec!["keep", wide.as_str(), wide.as_str()]);
+        let values = sliced_rows(Arc::new(strings), [0, 1, 1, 1]);
+        for keep_first in [false, true] {
+            let keys = ListArray::from_iter_primitive::<Float64Type, _, _>([
+                keep_first.then_some([Some(1.0)]),
+                None,
+                None,
+            ]);
+            let result = SparkFloatMap::default().build(
+                &[Arc::new(keys), Arc::clone(&values)],
+                true,
+                false,
+            )?;
+            let map = result.as_map();
+            let kept = map.values().as_string::<i32>();
+            assert_eq!(map.null_count(), 3 - usize::from(keep_first));
+            assert_eq!(kept.len(), usize::from(keep_first));
+            if keep_first {
+                assert_eq!(kept.value(0), "keep");
+            }
+            assert!(kept.get_buffer_memory_size() < wide.len());
+        }
+        Ok(())
     }
 
     #[test]
