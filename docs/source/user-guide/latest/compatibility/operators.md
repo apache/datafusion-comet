@@ -164,7 +164,8 @@ strength of that order is not lost.
 
 Spark reports the sort order of a hash join's streamed side as the join's own, and drops a sort
 above the join that this order satisfies. Comet's hash joins keep that order where Comet can
-show that it holds. That includes a left or right outer join over a streamed side that was sorted
+show that it holds. A shuffled hash join that can spill does not keep it, so Comet lets a shuffled
+hash join spill only when no operator above it relies on its order, and reports no order for it. That includes a left or right outer join over a streamed side that was sorted
 outside the Rust plan, such as a sorted relation read from the [in-memory cache](#in-memory-cache).
 
 Comet passes the order to its Rust join as sort keys, and an outer join needs at least the first

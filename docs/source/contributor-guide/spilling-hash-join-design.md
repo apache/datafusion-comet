@@ -47,17 +47,16 @@ DataFusion has an open design for this, [apache/datafusion#24768], but there is 
   inside `HashJoinExec`.
 - Review asked for a sort-merge fallback first. That fallback is [apache/datafusion#25217], open since 2026-09-12
   and waiting on reviewers.
-- A refactor of the hash join stream ([apache/datafusion#26227]) is in flight. There is also a proposal to build
-  spilling as a separate, experimental stream.
+- There is also a proposal to build spilling as a separate, experimental stream.
 
 Comet's case is much simpler than the general DataFusion problem:
 
-| DataFusion has to handle                                                     | Comet                                                                                                                                                                   |
-| ---------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CollectLeft` builds shared by many probe streams                            | Every shuffled hash join is `PartitionMode::Partitioned` (`planner/join.rs:122`), and each Spark task runs its own plan instance on one partition, so nothing is shared |
-| Joins that promise their probe order to `EnforceSorting`                     | Comet does not run DataFusion's physical optimizer. The order contract exists only on the Spark side, where Comet decides eligibility (see [Ordering](#ordering))       |
-| Dynamic filters coupled to the build                                         | Comet's join runtime filter is opt-in (`spark.comet.exec.join.dynamicFilter.enabled`, default `false`) and can be left off for spilling joins                           |
-| Null-aware (`NOT IN`) anti joins, which need global knowledge of build nulls | These are broadcast joins in Spark. Comet plans them as `CollectLeft` broadcast joins, which this design does not touch                                                 |
+| DataFusion has to handle                                                     | Comet                                                                                                                                                                                            |
+| ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `CollectLeft` builds shared by many probe streams                            | Every shuffled hash join is `PartitionMode::Partitioned` (see the hash join planner in `planner/join.rs`), and each Spark task runs its own plan instance on one partition, so nothing is shared |
+| Joins that promise their probe order to `EnforceSorting`                     | Comet does not run DataFusion's physical optimizer. The order contract exists only on the Spark side, where Comet decides eligibility (see [Ordering](#ordering))                                |
+| Dynamic filters coupled to the build                                         | Comet's join runtime filter is opt-in (`spark.comet.exec.join.dynamicFilter.enabled`, default `false`) and can be left off for spilling joins                                                    |
+| Null-aware (`NOT IN`) anti joins, which need global knowledge of build nulls | These are broadcast joins in Spark. Comet plans them as `CollectLeft` broadcast joins, which this design does not touch                                                                          |
 
 So this design covers only Comet's case, and pieces of it can be offered upstream later. One candidate is the
 separate experimental stream proposed on the epic.
@@ -86,17 +85,19 @@ those limits.
   with `ResourcesExhausted`. A refusal has to be matched through `find_root()` and not as "any error", because
   a failed Spark acquire surfaces as `External`. On-heap mode does no accounting and is for tests only, so a
   spilling join cannot be triggered by the pool there.
-- **Fair-pool shares.** `CometFairMemoryPool::try_grow` (`fair_pool.rs:157`) limits each consumer to
-  `pool_size / registered consumers`, whether or not the consumer can spill. The operator must register one
-  consumer, as `HashJoinInput` does, and must not register one per bucket or per inner join.
+- **Fair-pool shares.** `CometFairMemoryPool` limits each consumer that can spill to an even share of what the
+  consumers that cannot spill leave of the task's share, among the active consumers that can spill and the sorts
+  that have not started. Consumers that cannot spill take what Spark grants. The operator registers one consumer,
+  which can spill, so the pool holds it to that share, and must not register one per bucket or per inner join,
+  which would divide the share further.
 - **Spill files.** DataFusion's `SpillManager` writes Arrow IPC files under Spark's local directories. Files
   are limited by `spark.comet.maxTempDirectorySize` and compressed with
   `spark.comet.exec.spill.compression.codec`. Temp files are deleted when they are dropped, so a cancelled task
   cleans up.
-- **Batch ownership.** JVM batches are imported by reference count with no buffer reuse
-  (`operators/scan.rs:187`), so holding input batches across polls is safe.
+- **Batch ownership.** `ScanExec` imports JVM batches by reference count with no buffer reuse, so holding input
+  batches across polls is safe.
 - **Plan shape.** DataFusion builds on the left. For `BuildRight`, Comet calls `swap_inputs`
-  (`planner/join.rs:160`), which can add a `ProjectionExec` above the join to restore the column order.
+  in the hash join planner, which can add a `ProjectionExec` above the join to restore the column order.
 
 ## Design
 
@@ -351,7 +352,7 @@ pair is probed, but do not yet.
 
 Spark's `ShuffledHashJoinExec` reports its streamed side's ordering for most join types (Spark 4.1.3
 `ShuffledHashJoinExec.scala:58`, `HashJoin.scala:90`). The exceptions are full outer joins and outer joins whose
-outer side is the build side. `CometHashJoinExec` copies that ordering (`operators.scala:3128`), and
+outer side is the build side. `CometHashJoinExec.outputOrdering` copies that ordering, and
 `EnsureRequirements` and `RemoveRedundantSorts` may already have relied on it. Rows from spilled buckets are
 emitted after the resident pass, so a spilling join does not keep its probe order.
 
@@ -370,8 +371,7 @@ keys or a sorted bucketed scan, Spark reports that order, but it matters only if
 
 A join whose order nothing relies on is tagged, and its serde runs it with spilling. A spilling join reports no
 output order. In TPC-H q21, the anti join of `NOT EXISTS` probes the output of the sort-merge join of `EXISTS` and
-feeds a shuffle, so Spark reports an order for it that nothing uses, and it can spill. With [#6785], which plans the forced hash join before `EnsureRequirements`, this check sees the final plan's
-orderings. On the DataFusion side the operator reports `maintains_input_order = [false, false]`.
+feeds a shuffle, so Spark reports an order for it that nothing uses, and it can spill. On the DataFusion side the operator reports `maintains_input_order = [false, false]`.
 
 ### Runtime filters
 
@@ -402,8 +402,8 @@ The rule is to reserve, as far as it can be known, every byte the join holds, in
   counts it. DataFusion 55.2 reads spill files in chunks of 128 KiB, and arrow's `StreamDecoder` assembles a
   message that spans chunks in a buffer that grows by doubling, then slices the batch's buffers from it. A small
   batch inside one chunk keeps the whole chunk.
-  [apache/datafusion#24592] fixed both on DataFusion's main branch after 55.2, by reading each message into an
-  allocation of its own size, and was not backported to 55. A batch read
+  [apache/datafusion#24592] fixed both by reading each message into an allocation of its own size. It is in
+  DataFusion 55.3.0, and Comet is on 55.2. A batch read
   from a compressed file also keeps that buffer when any of its buffers was stored uncompressed. So the build
   side of a spilled bucket, which the inner join holds whole, is read back into one batch (see
   [Spilled pairs](#spilled-pairs)), or for nested, dictionary or view columns with every batch copied into buffers
@@ -496,7 +496,8 @@ join through the spilling path, a lesson from DuckDB's `force_external` mode.
 
 ## Performance
 
-The measurements are in [#7057]. In summary:
+The measurements are in [#7057]. The runs at scale factor 100 predate `fair_unified`'s limit on each consumer that
+can spill to a share of the task's share ([#7096], [#7630]). In summary:
 
 - `CometHashJoinMemoryBenchmark` joins 4M build rows with 20M probe rows, with a native pool per task from 1024 MiB
   down to 64 MiB. The join completes for every join shape at every budget, including those where the join without
@@ -517,14 +518,12 @@ The measurements are in [#7057]. In summary:
 
 ## Future work
 
-1. **Leave memory for the operators that run after the build.** With a 1 GiB pool, TPC-H q21 fails with spilling.
-   Its anti join takes most of the task's share for its build side, and a sort below its probe side then cannot get
-   the memory it needs to merge. `fair_unified` limits each consumer to a share of the executor's whole pool, so
-   its limit does not bind while Spark gives each task an even share of that pool. Limiting only the consumers that
-   can spill, to a share of what the task's share leaves after the ones that cannot, as DataFusion's
-   `FairSpillPool` does, fixes this for every operator, the sort-merge join included, and is tracked in [#7088].
-   The join could also keep resident only part of what the pool grants when its probe side has operators in the
-   same native plan that need memory.
+1. **Leave memory for the operators that run after the build.** With a 1 GiB pool, TPC-H q21 failed with
+   spilling when `fair_unified` limited each consumer to a share of the executor's whole pool: its anti join took
+   most of the task's share for its build side, and a sort below its probe side then could not get the memory it
+   needs to merge. `fair_unified` now holds each consumer that can spill to a share of the task's share, which
+   leaves a sort that has not started its own share, so measure q21 again. The join could also keep resident only
+   part of what the pool grants when its probe side has operators in the same native plan that need memory.
 2. **Extend the sort-merge fallback.** Give the fallback's sorts metrics of their own, see [Metrics](#metrics).
    Switch the other join types at a spilled pair's boundary. The 20 ns threshold was set on a CPU with a large
    cache, so check it on one with a smaller cache, or derive it from the sizes of the build side and the cache.
@@ -553,8 +552,8 @@ The measurements are in [#7057]. In summary:
      each join type, and the Bloom filters that keep unmatched probe rows off disk.
    - `InProgressSpillFile` cannot be named outside DataFusion, because its module is `pub(crate)`. Ask for it to
      be exported.
-   - Once Comet is on a DataFusion with [apache/datafusion#24592], read-back batches hold close to what they held
-     when written, and the compacted read-back can be reconsidered.
+   - Once Comet is on DataFusion 55.3 or later, which has [apache/datafusion#24592], read-back batches hold close
+     to what they held when written, and the compacted read-back can be reconsidered.
    - arrow-rs compresses each IPC buffer with a new lz4 frame encoder, which allocates and zeroes its tables every
      time. Reusing the encoder was tried in [apache/arrow-rs#8423] and showed no gain on large buffers, but every
      buffer of a small batch pays for it.
@@ -593,9 +592,9 @@ The native code is in `native/operators/src/spilling_hash_join/`, and `mod.rs` t
 
 [#2545]: https://github.com/apache/datafusion-comet/issues/2545
 [#6384]: https://github.com/apache/datafusion-comet/pull/6384
-[#6785]: https://github.com/apache/datafusion-comet/pull/6785
 [#7057]: https://github.com/apache/datafusion-comet/pull/7057
-[#7088]: https://github.com/apache/datafusion-comet/issues/7088
+[#7096]: https://github.com/apache/datafusion-comet/pull/7096
+[#7630]: https://github.com/apache/datafusion-comet/pull/7630
 [apache/arrow-rs#8423]: https://github.com/apache/arrow-rs/issues/8423
 [apache/datafusion#17494]: https://github.com/apache/datafusion/issues/17494
 [apache/datafusion#24592]: https://github.com/apache/datafusion/pull/24592
@@ -603,5 +602,4 @@ The native code is in `native/operators/src/spilling_hash_join/`, and `mod.rs` t
 [apache/datafusion#25217]: https://github.com/apache/datafusion/pull/25217
 [apache/datafusion#25489]: https://github.com/apache/datafusion/pull/25489
 [apache/datafusion#26447]: https://github.com/apache/datafusion/pull/26447
-[apache/datafusion#26227]: https://github.com/apache/datafusion/pull/26227
 [apache/datafusion#26277]: https://github.com/apache/datafusion/pull/26277

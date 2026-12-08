@@ -111,11 +111,23 @@ An operator's limit can now be well below what Spark would grant its task, and a
 where it used to run. A sort fails with "Not enough memory to continue external sort" instead of
 spilling when a single batch is larger than its share, which wide rows, many cores per executor, a
 small `spark.memory.offHeap.size` and several operators that can spill in one task make likelier.
-It can also fail when operators that cannot spill, such as the build side of a shuffled hash join,
+It can also fail when operators that cannot spill, such as the build side of a broadcast hash join,
 hold the whole of the task's share. To avoid either, give the executors more off-heap memory,
 lower `spark.comet.batchSize`, or leave every limit to Spark by setting
 `spark.comet.exec.memoryPool=greedy_unified`. See
 [Configuring Comet Memory](tuning/memory.md#configuring-comet-memory).
+
+### Shuffled Hash Joins Spill
+
+A shuffled hash join that runs in Comet now spills its build side to disk when it does not fit in
+memory, instead of failing the task. This applies to the shuffled hash joins that Spark plans, and
+to the ones that `spark.comet.exec.forceShuffledHashJoin` makes. Because the join now reserves
+memory that it used to hold without reserving, such as the concatenated copy of its build side, a
+build side that only just fitted in `1.2` can now spill. A join whose output order an operator above
+relies on does not spill, and runs as before. An inner join whose probe rows match many build rows
+each can also switch to a sort-merge join for the rest of its input. Set
+`spark.comet.exec.hashJoin.spill.enabled=false` to restore the join of `1.2`. See
+[Spilling Shuffled Hash Joins](tuning/operators.md#spilling-shuffled-hash-joins).
 
 ## Upgrading to Comet 1.2.0
 
