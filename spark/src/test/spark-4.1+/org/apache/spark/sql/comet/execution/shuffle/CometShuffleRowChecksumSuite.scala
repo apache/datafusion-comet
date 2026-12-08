@@ -44,18 +44,34 @@ class CometShuffleRowChecksumSuite extends CometTestBase with AdaptiveSparkPlanH
     SQLConf.SHUFFLE_CHECKSUM_MISMATCH_FULL_RETRY_ENABLED.key -> "false",
     SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false")
 
-  private case class ShufflePath(name: String, conf: Seq[(String, String)], kind: String)
+  /** A shuffle implementation, and the handle that picks its writer if it is JVM shuffle. */
+  private case class ShufflePath(
+      name: String,
+      conf: Seq[(String, String)],
+      kind: String,
+      handle: Option[String] = None)
 
   private val sparkShuffle =
     ShufflePath("Spark shuffle", Seq(CometConf.COMET_SHUFFLE_ENABLED.key -> "false"), "Spark")
   private val jvmShuffle = ShufflePath(
     "Comet JVM columnar shuffle",
     Seq(CometConf.COMET_SHUFFLE_MODE.key -> "jvm"),
-    CometColumnarShuffle.toString)
+    CometColumnarShuffle.toString,
+    Some("CometBypassMergeSortShuffleHandle"))
+  private val jvmSortShuffle = ShufflePath(
+    "Comet JVM columnar shuffle, sort-based writer",
+    Seq(
+      CometConf.COMET_SHUFFLE_MODE.key -> "jvm",
+      CometConf.COMET_SHUFFLE_JVM_MAX_WRITERS_PER_EXECUTOR.key -> "0"),
+    CometColumnarShuffle.toString,
+    Some("CometSerializedShuffleHandle"))
   private val nativeShuffle = ShufflePath(
     "Comet native shuffle",
     Seq(CometConf.COMET_SHUFFLE_MODE.key -> "native"),
     CometNativeShuffle.toString)
+
+  /** The paths that compute checksums. */
+  private val checksumPaths = Seq(sparkShuffle, jvmShuffle, jvmSortShuffle)
 
   private val rows = (0 until 1000).map(i => (i, s"row $i"))
 
@@ -69,38 +85,73 @@ class CometShuffleRowChecksumSuite extends CometTestBase with AdaptiveSparkPlanH
   private def run(df: DataFrame): Unit =
     SQLExecution.withSQLConfPropagated(spark)(df.queryExecution.toRdd.count())
 
-  /** The kind of shuffle the plan uses, and its dependency. */
-  private def shuffleOf(df: DataFrame): (String, ShuffleDependency[_, _, _]) = {
+  /** The dependency of the plan's only shuffle, after checking that `path` runs it. */
+  private def shuffleOf(df: DataFrame, path: ShufflePath): ShuffleDependency[_, _, _] = {
     val plan = df.queryExecution.executedPlan
     val shuffles = collect[(String, ShuffleDependency[_, _, _])](plan) {
       case e: CometShuffleExchangeExec => (e.shuffleType.toString, e.shuffleDependency)
       case e: ShuffleExchangeExec => ("Spark", e.shuffleDependency)
     }
     assert(shuffles.size == 1, s"Expected one shuffle in:\n$plan")
-    shuffles.head
+    val (kind, dep) = shuffles.head
+    assert(kind == path.kind)
+    path.handle.foreach(handle => assert(dep.shuffleHandle.getClass.getSimpleName == handle))
+    dep
   }
 
   private def checksums(shuffleId: Int): Seq[Long] =
     tracker.shuffleStatuses(shuffleId).mapStatuses.map(_.checksumValue).toSeq
 
-  Seq(sparkShuffle, jvmShuffle, nativeShuffle).foreach { path =>
-    test(s"${path.name}: every map status carries a checksum") {
-      withSQLConf(checksumConf ++ path.conf: _*) {
-        withParquetTable(rows, "t") {
-          val df = spark.table("t").repartition(10, col("_1"))
-          run(df)
-          val (kind, dep) = shuffleOf(df)
-          assert(kind == path.kind)
-          val values = checksums(dep.shuffleId)
-          assert(values.nonEmpty && values.forall(_ != 0), s"$kind checksums: $values")
+  // The dependency gets what Spark's exchange takes from the session conf: a checksum per
+  // reduce partition if either setting is on, and the full retry flag. Native shuffle writers
+  // compute no checksums, so their dependency must not set the flag: the scheduler would then
+  // stop retrying the consumers of a stage that is known to be indeterminate, and rely on
+  // checksums that never come.
+  for {
+    orderIndependent <- Seq(false, true)
+    fullRetry <- Seq(false, true)
+  } {
+    test(
+      s"checksum settings with orderIndependentChecksum.enabled=$orderIndependent, " +
+        s"enableFullRetryOnMismatch=$fullRetry") {
+      val conf = Seq(
+        SQLConf.SHUFFLE_ORDER_INDEPENDENT_CHECKSUM_ENABLED.key -> orderIndependent.toString,
+        SQLConf.SHUFFLE_CHECKSUM_MISMATCH_FULL_RETRY_ENABLED.key -> fullRetry.toString,
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false")
+      withParquetTable(rows, "t") {
+        val numChecksums = if (orderIndependent || fullRetry) 10 else 0
+        checksumPaths.foreach { path =>
+          withSQLConf(conf ++ path.conf: _*) {
+            val dep = shuffleOf(spark.table("t").repartition(10, col("_1")), path)
+            assert(dep.rowBasedChecksums.length == numChecksums, path.name)
+            assert(dep.checksumMismatchFullRetryEnabled == fullRetry, path.name)
+          }
+        }
+        withSQLConf(conf ++ nativeShuffle.conf: _*) {
+          val dep = shuffleOf(spark.table("t").repartition(10, col("_1")), nativeShuffle)
+          assert(dep.rowBasedChecksums.isEmpty)
+          assert(!dep.checksumMismatchFullRetryEnabled)
         }
       }
     }
   }
 
-  // Only Spark and JVM columnar shuffle here: a nondeterministic UDF keeps its projection in
-  // Spark, and native shuffle needs a native child.
-  Seq(sparkShuffle, jvmShuffle).foreach { path =>
+  checksumPaths.foreach { path =>
+    test(s"${path.name}: every map status carries a checksum") {
+      withSQLConf(checksumConf ++ path.conf: _*) {
+        withParquetTable(rows, "t") {
+          val df = spark.table("t").repartition(10, col("_1"))
+          run(df)
+          val values = checksums(shuffleOf(df, path).shuffleId)
+          assert(values.nonEmpty && values.forall(_ != 0), s"${path.name} checksums: $values")
+        }
+      }
+    }
+  }
+
+  // A nondeterministic UDF keeps its projection in Spark, so this cannot run on native shuffle,
+  // which needs a native child.
+  checksumPaths.foreach { path =>
     test(s"${path.name}: a recomputed map output that changed is detected") {
       val random = udf(() => scala.util.Random.nextLong()).asNondeterministic()
       withSQLConf(checksumConf ++ path.conf: _*) {
@@ -109,8 +160,7 @@ class CometShuffleRowChecksumSuite extends CometTestBase with AdaptiveSparkPlanH
           // the case where a partial retry loses rows or reads them twice.
           val df = spark.table("t").select(col("_1"), random().as("r")).repartition(10, col("r"))
           run(df)
-          val (kind, dep) = shuffleOf(df)
-          assert(kind == path.kind)
+          val dep = shuffleOf(df, path)
           val first = checksums(dep.shuffleId)
           // What losing an executor does: drop the map outputs, so the next run recomputes them.
           tracker.unregisterAllMapAndMergeOutput(dep.shuffleId)
@@ -118,7 +168,8 @@ class CometShuffleRowChecksumSuite extends CometTestBase with AdaptiveSparkPlanH
           val mismatched = tracker.shuffleStatuses(dep.shuffleId).checksumMismatchIndices
           assert(
             mismatched.nonEmpty,
-            s"$kind: no mismatch recorded. Checksums: $first, then ${checksums(dep.shuffleId)}. " +
+            s"${path.name}: no mismatch recorded. Checksums: $first, then " +
+              s"${checksums(dep.shuffleId)}. " +
               s"Static determinacy of the map stage: ${dep.rdd.outputDeterministicLevel}")
         }
       }
@@ -127,14 +178,13 @@ class CometShuffleRowChecksumSuite extends CometTestBase with AdaptiveSparkPlanH
 
   // The same rows on both attempts must give the same checksums. A false mismatch would roll
   // back the consumers for nothing, or abort a job whose result stage already wrote output.
-  Seq(sparkShuffle, jvmShuffle).foreach { path =>
+  checksumPaths.foreach { path =>
     test(s"${path.name}: an unchanged recomputed map output is not flagged") {
       withSQLConf(checksumConf ++ path.conf: _*) {
         withParquetTable(rows, "t") {
           val df = spark.table("t").repartition(10, col("_1"))
           run(df)
-          val (kind, dep) = shuffleOf(df)
-          assert(kind == path.kind)
+          val dep = shuffleOf(df, path)
           val first = checksums(dep.shuffleId)
           tracker.unregisterAllMapAndMergeOutput(dep.shuffleId)
           run(df)

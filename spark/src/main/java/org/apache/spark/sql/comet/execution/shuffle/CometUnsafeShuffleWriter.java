@@ -119,6 +119,7 @@ public class CometUnsafeShuffleWriter<K, V> extends ShuffleWriter<K, V> {
   private final int initialSortBufferSize;
   private final int inputBufferSizeInBytes;
   private final StructType schema;
+  private final CometShuffleDependency<?, ?, ?> cometDependency;
 
   @Nullable private MapStatus mapStatus;
   @Nullable private CometShuffleExternalSorter sorter;
@@ -166,7 +167,8 @@ public class CometUnsafeShuffleWriter<K, V> extends ShuffleWriter<K, V> {
     this.shuffleId = dep.shuffleId();
     this.serializer = dep.serializer().newInstance();
     this.partitioner = dep.partitioner();
-    this.schema = (StructType) ((CometShuffleDependency) dep).schema().get();
+    this.cometDependency = (CometShuffleDependency<?, ?, ?>) dep;
+    this.schema = cometDependency.schema().get();
     this.writeMetrics = writeMetrics;
     this.shuffleExecutorComponents = shuffleExecutorComponents;
     this.taskContext = taskContext;
@@ -323,7 +325,8 @@ public class CometUnsafeShuffleWriter<K, V> extends ShuffleWriter<K, V> {
     if (encodeTimeMetric != null) {
       encodeTimeMetric.add(encodeNanos);
     }
-    mapStatus = MapStatusHelper.apply(blockManager.shuffleServerId(), partitionLengths, mapId);
+    mapStatus =
+        cometDependency.createMapStatus(blockManager.shuffleServerId(), partitionLengths, mapId);
   }
 
   @VisibleForTesting
@@ -332,6 +335,7 @@ public class CometUnsafeShuffleWriter<K, V> extends ShuffleWriter<K, V> {
     assert (sorter != null);
     final K key = record._1();
     final int partitionId = partitioner.getPartition(key);
+    cometDependency.updateRowChecksum(partitionId, key, record._2());
     serBuffer.reset();
     serOutputStream.writeKey(key, OBJECT_CLASS_TAG);
     serOutputStream.writeValue((UnsafeRow) record._2(), OBJECT_CLASS_TAG);

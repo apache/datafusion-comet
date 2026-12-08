@@ -231,7 +231,7 @@ exactly which Spark APIs moved between versions. Common patterns we have seen:
   encapsulate the new return type.
 - A Spark constructor adds a new (optional) parameter that Java callers can't see via Scala default values.
   Add a tiny non-versioned Scala wrapper in `spark/src/main/scala` that calls the Spark API; the Scala compiler
-  fills in the default per profile. Example: `MapStatusHelper.apply` for `MapStatus.apply`'s 4.1 `checksumVal`.
+  fills in the default per profile.
 - A reflective constructor lookup (`getDeclaredConstructors`) starts hitting "argument type mismatch" because a
   parameter type widened/changed. Pass a value compatible with both old and new types (e.g. a
   `ConcurrentHashMap` instead of `Collections.emptyMap()` after `IndexShuffleBlockResolver`'s third param became

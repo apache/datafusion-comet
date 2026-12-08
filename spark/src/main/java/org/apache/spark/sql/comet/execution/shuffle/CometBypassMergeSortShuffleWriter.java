@@ -92,6 +92,7 @@ final class CometBypassMergeSortShuffleWriter<K, V> extends ShuffleWriter<K, V>
   private final long mapId;
   private final ShuffleExecutorComponents shuffleExecutorComponents;
   private final StructType schema;
+  private final CometShuffleDependency<?, ?, ?> cometDependency;
 
   /** Array of file writers, one for each partition */
   private CometDiskBlockWriter[] partitionWriters;
@@ -142,7 +143,8 @@ final class CometBypassMergeSortShuffleWriter<K, V> extends ShuffleWriter<K, V>
     this.numPartitions = partitioner.numPartitions();
     this.writeMetrics = writeMetrics;
     this.shuffleExecutorComponents = shuffleExecutorComponents;
-    this.schema = ((CometShuffleDependency<?, ?, ?>) dep).schema().get();
+    this.cometDependency = (CometShuffleDependency<?, ?, ?>) dep;
+    this.schema = cometDependency.schema().get();
     this.partitionChecksums = createPartitionChecksums(numPartitions, conf);
 
     this.tracingEnabled = (boolean) CometConf$.MODULE$.COMET_TRACING_ENABLED().get();
@@ -160,7 +162,9 @@ final class CometBypassMergeSortShuffleWriter<K, V> extends ShuffleWriter<K, V>
             mapOutputWriter
                 .commitAllPartitions(ShuffleChecksumHelper.EMPTY_CHECKSUM_VALUE)
                 .getPartitionLengths();
-        mapStatus = MapStatusHelper.apply(blockManager.shuffleServerId(), partitionLengths, mapId);
+        mapStatus =
+            cometDependency.createMapStatus(
+                blockManager.shuffleServerId(), partitionLengths, mapId);
         return;
       }
       final long openStartTime = System.nanoTime();
@@ -223,6 +227,7 @@ final class CometBypassMergeSortShuffleWriter<K, V> extends ShuffleWriter<K, V>
         // Safety: `CometBypassMergeSortShuffleWriter` is only used when dealing with Comet shuffle
         // dependencies, which always produce `ColumnarBatch`es.
         int partition_id = partitioner.getPartition(key);
+        cometDependency.updateRowChecksum(partition_id, key, record._2());
         partitionWriters[partitioner.getPartition(key)].insertRow(
             (UnsafeRow) record._2(), partition_id);
       }
@@ -263,7 +268,8 @@ final class CometBypassMergeSortShuffleWriter<K, V> extends ShuffleWriter<K, V>
 
       // TODO: We probably can move checksum generation here when concatenating partition files
       partitionLengths = writePartitionedData(mapOutputWriter);
-      mapStatus = MapStatusHelper.apply(blockManager.shuffleServerId(), partitionLengths, mapId);
+      mapStatus =
+          cometDependency.createMapStatus(blockManager.shuffleServerId(), partitionLengths, mapId);
     } catch (Throwable e) {
       // Spark only calls stop(false) when write() throws an Exception; a fatal error such as
       // SparkOutOfMemoryError skips it, and the buffered pages are invisible to Spark's
