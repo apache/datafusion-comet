@@ -16,6 +16,7 @@
 // under the License.
 
 use crate::codec_context::ShuffleCodecContext;
+use crate::lz4_frame;
 use crate::offsets_as_lengths::{
     buffer_ranges, buffer_roles, has_offsets, offsets_to_lengths, BufferRole, LENGTHS_TAG_FLAG,
 };
@@ -322,8 +323,8 @@ impl ShuffleBlockWriter {
         self.write_batch_with_codec_limits(batch, output, codec_context, ipc_time, false)
     }
 
-    /// Encode with the codec settings covered by [`Self::rss_codec_workspace`]. Local shuffle
-    /// retains its existing adaptive LZ4 block sizing through [`Self::write_batch`].
+    /// Encode within the workspace [`Self::rss_codec_workspace`] charges, which is released when
+    /// the encode ends rather than kept for the next block as [`Self::write_batch`] keeps it.
     pub(crate) fn write_rss_batch<W: Write + Seek>(
         &self,
         batch: &RecordBatch,
@@ -355,11 +356,11 @@ impl ShuffleBlockWriter {
         let encode_result =
             self.compress_ipc_stream(batch, output, codec_context, bounded_rss_codec);
         if bounded_rss_codec {
-            // RSS charges the zstd workspace (rss_codec_workspace) to each admitted encode
+            // RSS charges the codec workspace (rss_codec_workspace) to each admitted encode
             // and releases the charge when it ends, success or not. Free the workspace inside
             // that window -- kept alive it would be native memory the reservation system no
             // longer tracks.
-            codec_context.release_zstd();
+            codec_context.release_workspaces();
         } else {
             // Local shuffle reuses the context across blocks, but nothing reserves its
             // memory: a high-level workspace (hundreds of MiB) must not outlive the block.
@@ -387,6 +388,15 @@ impl ShuffleBlockWriter {
         Ok((end_pos - start_pos) as usize)
     }
 
+    /// Whether every block starts with a pre-encoded schema message larger than one block of
+    /// [`Lz4FrameEncoder`](crate::lz4_frame::Lz4FrameEncoder).
+    fn has_wide_schema_message(&self) -> bool {
+        matches!(
+            &self.schema_encoding,
+            SchemaEncoding::Precoded { message, .. } if message.len() > lz4_frame::BLOCK_SIZE
+        )
+    }
+
     /// Encode `batch` through the configured outer compression codec into `output`.
     fn compress_ipc_stream<W: Write>(
         &self,
@@ -399,19 +409,22 @@ impl ShuffleBlockWriter {
             CompressionCodec::None => {
                 self.encode_ipc_stream(batch, output, &mut codec_context.arrow_ipc)?;
             }
-            CompressionCodec::Lz4Frame => {
-                let frame_info = if bounded_rss_codec {
-                    lz4_flex::frame::FrameInfo::new()
-                        .block_size(lz4_flex::frame::BlockSize::Max64KB)
-                } else {
-                    lz4_flex::frame::FrameInfo::default()
-                };
-                let mut wtr =
-                    lz4_flex::frame::FrameEncoder::with_frame_info(frame_info, &mut *output);
+            CompressionCodec::Lz4Frame if !bounded_rss_codec && self.has_wide_schema_message() => {
+                // lz4_flex sizes the frame's blocks from its first write, the schema message, so
+                // a very wide schema gets 256 KiB or 4 MiB blocks. More matches between
+                // neighbouring columns then fall within one block, so the frame can be far
+                // smaller than with 64 KiB blocks.
+                let mut wtr = lz4_flex::frame::FrameEncoder::new(&mut *output);
                 self.encode_ipc_stream(batch, &mut wtr, &mut codec_context.arrow_ipc)?;
                 wtr.finish().map_err(|e| {
                     DataFusionError::Execution(format!("lz4 compression error: {e}"))
                 })?;
+            }
+            CompressionCodec::Lz4Frame => {
+                let (encoder, arrow_ipc) = codec_context.lz4();
+                let mut frame = encoder.begin(&mut *output)?;
+                self.encode_ipc_stream(batch, &mut frame, arrow_ipc)?;
+                frame.finish()?;
             }
             CompressionCodec::Snappy => {
                 let mut wtr = snap::write::FrameEncoder::new(&mut *output);
@@ -553,7 +566,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            ctx.holds_zstd_cctx(),
+            ctx.holds_workspaces(),
             "a common-level workspace must stay cached for reuse"
         );
 
@@ -567,7 +580,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            !ctx.holds_zstd_cctx(),
+            !ctx.holds_workspaces(),
             "a level-22 workspace must not stay cached past its block"
         );
 
@@ -601,7 +614,7 @@ mod tests {
             1,
             "the second block must reuse the first block's context"
         );
-        assert!(ctx.holds_zstd_cctx());
+        assert!(ctx.holds_workspaces());
     }
 
     /// Level 9's workspace measures 15,459,857 bytes (zstd-sys 2.1.0+zstd.1.5.7), past the
@@ -625,7 +638,7 @@ mod tests {
                 .unwrap();
             assert_eq!(read_ipc_compressed(&out[16..]).unwrap(), batch);
             assert!(
-                !ctx.holds_zstd_cctx(),
+                !ctx.holds_workspaces(),
                 "a level-9 workspace must be released after every block"
             );
         }
@@ -659,7 +672,7 @@ mod tests {
             1,
             "level 8 must stay under the retention cap and keep reusing one context"
         );
-        assert!(ctx.holds_zstd_cctx());
+        assert!(ctx.holds_workspaces());
     }
 
     /// Accepts a fixed number of bytes, then fails every write.
@@ -694,59 +707,146 @@ mod tests {
     #[cfg_attr(miri, ignore)] // miri can't call foreign function `ZSTD_createCCtx`
     fn codec_context_usable_after_write_error() {
         let batch = test_batch(1, 100);
-        let writer =
-            ShuffleBlockWriter::try_new(&test_schema(), CompressionCodec::Zstd(1)).unwrap();
-        let mut ctx = ShuffleCodecContext::default();
+        for codec in [CompressionCodec::Zstd(1), CompressionCodec::Lz4Frame] {
+            let writer = ShuffleBlockWriter::try_new(&test_schema(), codec.clone()).unwrap();
+            let mut ctx = ShuffleCodecContext::default();
 
-        // Fits the 20-byte header but not the body: the encoder dies mid-frame.
-        let mut failing = FailingSink {
-            inner: Cursor::new(vec![]),
-            remaining: 64,
-        };
-        assert!(writer
-            .write_batch(&batch, &mut failing, &mut ctx, &Time::default())
-            .is_err());
+            // Fits the 20-byte header but not the body: the encoder dies mid-frame.
+            let mut failing = FailingSink {
+                inner: Cursor::new(vec![]),
+                remaining: 64,
+            };
+            assert!(writer
+                .write_batch(&batch, &mut failing, &mut ctx, &Time::default())
+                .is_err());
+            // a local write keeps its workspace, so the next block reuses the failed one's
+            assert!(ctx.holds_workspaces(), "{codec:?}");
 
-        let mut out = vec![];
-        let mut cursor = Cursor::new(&mut out);
-        writer
-            .write_batch(&batch, &mut cursor, &mut ctx, &Time::default())
-            .unwrap();
-        assert_eq!(read_ipc_compressed(&out[16..]).unwrap(), batch);
+            let mut out = vec![];
+            let mut cursor = Cursor::new(&mut out);
+            writer
+                .write_batch(&batch, &mut cursor, &mut ctx, &Time::default())
+                .unwrap();
+            assert_eq!(read_ipc_compressed(&out[16..]).unwrap(), batch, "{codec:?}");
+        }
     }
 
-    /// RSS encodes free the zstd context each time (its memory is only reserved per
-    /// invocation); local encodes keep it.
+    /// RSS encodes free the codec workspaces each time (their memory is only reserved per
+    /// invocation), also when the encode fails part way; local encodes keep them. Both write the
+    /// same block.
     #[test]
     #[cfg_attr(miri, ignore)] // miri can't call foreign function `ZSTD_createCCtx`
-    fn rss_write_releases_zstd_context_local_write_retains_it() {
+    fn rss_write_releases_workspaces_local_write_retains_them() {
         let batch = test_batch(2, 100);
-        let writer =
-            ShuffleBlockWriter::try_new(&test_schema(), CompressionCodec::Zstd(1)).unwrap();
-        let mut ctx = ShuffleCodecContext::default();
+        for codec in [CompressionCodec::Zstd(1), CompressionCodec::Lz4Frame] {
+            let writer = ShuffleBlockWriter::try_new(&test_schema(), codec.clone()).unwrap();
+            let mut ctx = ShuffleCodecContext::default();
 
-        let mut rss_out = vec![];
-        let mut cursor = Cursor::new(&mut rss_out);
-        writer
-            .write_rss_batch(&batch, &mut cursor, &mut ctx, &Time::default())
-            .unwrap();
-        assert!(
-            !ctx.holds_zstd_cctx(),
-            "remote write must not retain the zstd context past its admitted invocation"
-        );
-        assert_eq!(read_ipc_compressed(&rss_out[16..]).unwrap(), batch);
+            // Fits the 20-byte header but not the body: the encoder dies mid-frame.
+            let mut failing = FailingSink {
+                inner: Cursor::new(vec![]),
+                remaining: 64,
+            };
+            assert!(writer
+                .write_rss_batch(&batch, &mut failing, &mut ctx, &Time::default())
+                .is_err());
+            assert!(
+                !ctx.holds_workspaces(),
+                "{codec:?}: a failed remote write must release its workspace"
+            );
 
-        let mut local_out = vec![];
-        let mut cursor = Cursor::new(&mut local_out);
-        writer
-            .write_batch(&batch, &mut cursor, &mut ctx, &Time::default())
-            .unwrap();
-        assert!(
-            ctx.holds_zstd_cctx(),
-            "local write must keep the zstd context for reuse"
-        );
-        assert_eq!(read_ipc_compressed(&local_out[16..]).unwrap(), batch);
+            let mut rss_out = vec![];
+            writer
+                .write_rss_batch(
+                    &batch,
+                    &mut Cursor::new(&mut rss_out),
+                    &mut ctx,
+                    &Time::default(),
+                )
+                .unwrap();
+            assert!(
+                !ctx.holds_workspaces(),
+                "{codec:?}: remote write must not keep its workspace past the invocation"
+            );
+
+            let mut local_out = vec![];
+            writer
+                .write_batch(
+                    &batch,
+                    &mut Cursor::new(&mut local_out),
+                    &mut ctx,
+                    &Time::default(),
+                )
+                .unwrap();
+            assert!(
+                ctx.holds_workspaces(),
+                "{codec:?}: local write must keep its workspace for reuse"
+            );
+            assert_eq!(local_out, rss_out, "{codec:?}");
+            assert_eq!(read_ipc_compressed(&local_out[16..]).unwrap(), batch);
+        }
     }
+
+    /// A batch whose schema message fits in 64 KiB: a 175 KiB IPC stream in 64 KiB blocks.
+    #[test]
+    fn lz4_frames_use_64_kib_blocks() {
+        let batch = test_batch(7, 8192);
+        let writer =
+            ShuffleBlockWriter::try_new(&batch.schema(), CompressionCodec::Lz4Frame).unwrap();
+        let block = write_block(&writer, &batch);
+        assert_eq!(block[20..27], LZ4_64_KIB_FRAME_HEADER);
+        assert_eq!(read_ipc_compressed(&block[16..]).unwrap(), batch);
+    }
+
+    /// A local block whose schema message is over 64 KiB is the frame lz4_flex's `FrameEncoder`
+    /// writes, with the block size it picks from the schema message. A remote block keeps
+    /// 64 KiB blocks.
+    #[test]
+    fn lz4_frames_of_wide_schemas_keep_lz4_flex_block_sizes_locally() {
+        let wide = RecordBatch::try_from_iter(
+            (0..3000).map(|i| (format!("c{i}"), Arc::new(Int32Array::from(vec![i; 3])) as _)),
+        )
+        .unwrap();
+        let writer =
+            ShuffleBlockWriter::try_new(&wide.schema(), CompressionCodec::Lz4Frame).unwrap();
+        let SchemaEncoding::Precoded { message, .. } = &writer.schema_encoding else {
+            panic!("a dictionary-free local schema is pre-encoded");
+        };
+        assert!(message.len() > 64 * 1024);
+
+        let ipc_stream = write_block(
+            &ShuffleBlockWriter::try_new(&wide.schema(), CompressionCodec::None).unwrap(),
+            &wide,
+        )[20..]
+            .to_vec();
+        let mut expected = lz4_flex::frame::FrameEncoder::new(vec![]);
+        expected.write_all(&ipc_stream[..message.len()]).unwrap();
+        expected.write_all(&ipc_stream[message.len()..]).unwrap();
+        let expected = expected.finish().unwrap();
+        // BD: 256 KiB blocks
+        assert_eq!(expected[5], 0x50);
+
+        let block = write_block(&writer, &wide);
+        assert_eq!(block[20..], expected[..]);
+        assert_eq!(read_ipc_compressed(&block[16..]).unwrap(), wide);
+
+        let rss_writer =
+            ShuffleBlockWriter::try_new_rss(wide.schema(), CompressionCodec::Lz4Frame).unwrap();
+        let mut rss_block = vec![];
+        rss_writer
+            .write_rss_batch(
+                &wide,
+                &mut Cursor::new(&mut rss_block),
+                &mut ShuffleCodecContext::default(),
+                &Time::default(),
+            )
+            .unwrap();
+        assert_eq!(rss_block[20..27], LZ4_64_KIB_FRAME_HEADER);
+        assert_eq!(read_ipc_compressed(&rss_block[16..]).unwrap(), wide);
+    }
+
+    /// Magic number, FLG: independent blocks, BD: 64 KiB blocks, header checksum.
+    const LZ4_64_KIB_FRAME_HEADER: [u8; 7] = [0x04, 0x22, 0x4d, 0x18, 0x60, 0x40, 0x82];
 
     #[test]
     fn rss_zstd_workspace_accounts_for_compression_level_without_unbounded_estimator_loops() {
