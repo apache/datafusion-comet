@@ -71,7 +71,7 @@ use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::ColumnarValue;
 #[cfg(test)]
 use datafusion_comet_common::decode_utf8_spark_lossy;
-use datafusion_comet_common::write_utf8_spark_lossy;
+use datafusion_comet_common::{decoded_utf8_spark_lossy_len, write_utf8_spark_lossy};
 use std::{
     fmt::{Debug, Display, Formatter, Write},
     hash::Hash,
@@ -1206,6 +1206,21 @@ fn cast_binary_to_string_with_limit<O: OffsetSizeTrait>(
     Ok(Arc::new(strings))
 }
 
+fn checked_utf8_capacity<O: OffsetSizeTrait>(
+    input: &GenericByteArray<GenericBinaryType<O>>,
+    max_offset: usize,
+) -> Result<usize, ArrowError> {
+    let size = input
+        .iter()
+        .flatten()
+        .map(decoded_utf8_spark_lossy_len)
+        .sum();
+    if size > max_offset {
+        return Err(ArrowError::OffsetOverflowError(size));
+    }
+    Ok(size)
+}
+
 /// True when the `used` bytes of `buffer` fill at least half of its allocation, which is when
 /// sharing the buffer costs less than a compact copy.
 fn fills(buffer: &Buffer, used: usize) -> bool {
@@ -1381,6 +1396,23 @@ mod tests {
                 other => panic!("expected external SparkError, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn utf8_capacity_checks_decoded_row_lengths_against_offset_limit() {
+        // C2 A2 spans two rows, each requiring a replacement. The surrogate in
+        // the last row decodes to one replacement, for nine bytes in total.
+        let input = BinaryArray::from_opt_vec(vec![
+            Some(&[0xC2]),
+            None,
+            Some(&[0xA2]),
+            Some(&[0xED, 0xA0, 0x80]),
+        ]);
+        assert_eq!(checked_utf8_capacity(&input, 9).unwrap(), 9);
+        assert!(matches!(
+            checked_utf8_capacity(&input, 8),
+            Err(ArrowError::OffsetOverflowError(9))
+        ));
     }
 
     #[test]
