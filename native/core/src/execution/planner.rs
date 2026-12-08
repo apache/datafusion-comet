@@ -1803,11 +1803,21 @@ impl PhysicalPlanner {
 
                 let fetch = sort.fetch.map(|num| num as usize);
 
-                let sort_plan = SortExec::new(
-                    LexOrdering::new(exprs?).unwrap(),
-                    Arc::clone(&child.native_plan),
-                )
-                .with_fetch(fetch);
+                let ordering = LexOrdering::new(exprs?).unwrap();
+                if let Some(limit) = fetch.filter(|&n| {
+                    n > 0
+                        && !sort.dynamic_filter_enabled
+                        && sort.skip.unwrap_or_default() == 0
+                        && matches!(children[0].op_struct, Some(OpStruct::HashJoin(_)))
+                }) {
+                    if let Some(plan) =
+                        join::deferred_topk(spark_plan.plan_id, &child, &ordering, limit)
+                    {
+                        return Ok((scans, shuffle_scans, Arc::new(plan)));
+                    }
+                }
+                let sort_plan =
+                    SortExec::new(ordering, Arc::clone(&child.native_plan)).with_fetch(fetch);
                 let mut sort_exec: Arc<dyn ExecutionPlan> = if sort.dynamic_filter_enabled {
                     match TopKReaderFilterExec::try_new(
                         &sort_plan,

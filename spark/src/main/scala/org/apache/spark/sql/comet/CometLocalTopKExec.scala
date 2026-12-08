@@ -19,11 +19,13 @@
 
 package org.apache.spark.sql.comet
 
-import org.apache.spark.sql.catalyst.expressions.{Attribute, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, SortOrder}
+import org.apache.spark.sql.catalyst.optimizer.BuildRight
+import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.execution.{SparkPlan, TakeOrderedAndProjectExec}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
-import org.apache.spark.sql.types.{ByteType, IntegerType, LongType, ShortType}
+import org.apache.spark.sql.types.{ByteType, IntegerType, LongType, ShortType, StringType}
 
 import com.google.common.base.Objects
 
@@ -33,25 +35,41 @@ import org.apache.comet.serde.QueryPlanSerde.exprToProto
 
 object CometLocalTopKExec {
 
-  /** Insert the local selection before native blocks are serialized, so it owns the scan. */
+  private def integralKey(expr: Expression): Boolean =
+    expr.isInstanceOf[Attribute] && (expr.dataType match {
+      case ByteType | ShortType | IntegerType | LongType => true
+      case _ => false
+    })
+
+  private def eligible(child: CometNativeExec, limit: Int): Boolean = child match {
+    case _: CometNativeScanExec => true
+    case join: CometBroadcastHashJoinExec =>
+      // Each retained batch can pin the broadcast string buffers. Keep the heap small
+      // enough for DataFusion to compact the candidates as full join batches arrive.
+      limit <= CometConf.COMET_BATCH_SIZE.get(join.conf) / 4 &&
+      join.joinType == Inner && join.buildSide == BuildRight && join.condition.isEmpty &&
+      !join.nativeOp.getHashJoin.getDynamicFilterEnabled &&
+      join.leftKeys.size == 1 && join.rightKeys.size == 1 &&
+      integralKey(join.leftKeys.head) && integralKey(join.rightKeys.head) &&
+      join.right.output.exists(_.dataType == StringType)
+    case _ => false
+  }
+
+  /** Insert the local selection before serializing the input pipeline. */
   def create(op: TakeOrderedAndProjectExec): Option[CometLocalTopKExec] = {
     if (!CometConf.COMET_EXEC_TOPK_FUSION_ENABLED.get(op.conf) || op.limit <= 0 ||
       SortOrder.orderingSatisfies(op.child.outputOrdering, op.sortOrder)) {
       return None
     }
 
-    // Initially support one direct signed integer column in a native Parquet scan.
-    // Other plans retain the existing TopKInput execution path.
     (op.child, op.sortOrder) match {
-      case (scan: CometNativeScanExec, Seq(order))
-          if order.child.isInstanceOf[Attribute] && (order.dataType match {
-            case ByteType | ShortType | IntegerType | LongType => true
-            case _ => false
-          }) =>
-        exprToProto(order, scan.output).map { sortOrder =>
+      case (input: CometNativeExec, Seq(order))
+          if eligible(input, op.limit) && integralKey(order.child) =>
+        exprToProto(order, input.output).map { sortOrder =>
           // Spark's physical limit already includes the offset. Each partition retains that
           // many candidates; only the final TopK applies the offset after the shuffle.
-          val dynamicFilterEnabled = CometConf.COMET_EXEC_TOPK_DYNAMIC_FILTER_ENABLED.get(op.conf)
+          val dynamicFilterEnabled = input.isInstanceOf[CometNativeScanExec] &&
+            CometConf.COMET_EXEC_TOPK_DYNAMIC_FILTER_ENABLED.get(op.conf)
           val sort = Sort
             .newBuilder()
             .addSortOrders(sortOrder)
@@ -62,16 +80,16 @@ object CometLocalTopKExec {
             .newBuilder()
             .setPlanId(op.id)
             .setSort(sort)
-            .addChildren(scan.nativeOp)
+            .addChildren(input.nativeOp)
             .build()
           CometLocalTopKExec(
             nativeOp,
             op,
-            scan.output,
+            input.output,
             op.limit,
             op.sortOrder,
             dynamicFilterEnabled,
-            scan,
+            input,
             SerializedPlan(None))
         }
       case _ => None
@@ -79,7 +97,7 @@ object CometLocalTopKExec {
   }
 }
 
-/** Selects candidates within one Spark partition in the same native execution as its scan. */
+/** Selects candidates within one Spark partition in the same native execution as its input. */
 case class CometLocalTopKExec(
     override val nativeOp: Operator,
     override val originalPlan: SparkPlan,

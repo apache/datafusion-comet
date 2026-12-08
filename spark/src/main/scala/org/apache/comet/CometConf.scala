@@ -827,7 +827,8 @@ object CometConf extends ShimCometConf {
       .category(CATEGORY_EXEC)
       .doc(
         "Experimental opt-in: run an eligible local TopK in the same Rust-implemented plan as " +
-          "its Parquet scan. Supports one direct signed integer sort key. This changes the " +
+          "its Parquet scan or eligible broadcast hash join. Supports one direct signed integer " +
+          "sort key. This changes the " +
           "local execution pipeline and can reduce scan/TopK overlap, so it may be slower for " +
           "some workloads.")
       .booleanConf
