@@ -463,6 +463,13 @@ class CometIcebergNativeSuite
         val scan = collectIcebergNativeScans(df.queryExecution.executedPlan).head
         assert(scan.metrics("narrow_type_splits").value == 0)
       }
+
+      // VERSION AS OF reads with the snapshot's schema. Once id is dropped and added back, only
+      // that schema says the first file stores the filtered id narrower.
+      val snapshot = latestSnapshotId(table)
+      spark.sql(s"ALTER TABLE $table DROP COLUMN id")
+      spark.sql(s"ALTER TABLE $table ADD COLUMN id INT")
+      checkNarrowFileScans(s"$table VERSION AS OF $snapshot", narrowFilePredicates, splits = 1)
     }
   }
 
