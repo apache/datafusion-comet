@@ -1777,31 +1777,6 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
       op.getTagValue(CometExecRule.BROADCAST_BUILD_SIDE_TAG).isDefined
 
   /**
-   * Tag the file-source scan leaves on a broadcast join's build side so
-   * shouldApplySparkToColumnar can bridge an unsupported build-side scan (e.g. an ORC scan) to
-   * Arrow, letting the whole join run natively. The build side is usually small (auto-broadcasts
-   * are capped by the broadcast threshold), so the row to Arrow copy is usually cheap - but that
-   * is a heuristic, not a bound: an explicit BROADCAST hint can force a larger build side, and a
-   * selective filter above the scan means the bridge copies the pre-filter scan output. See issue
-   * #6008.
-   *
-   * The bridge is applied ONLY when the probe side is already natively scannable, i.e. the join
-   * can actually become a fully native CometBroadcastHashJoinExec. Bridging a build side under a
-   * join that stays on Spark is pure overhead and, worse, it rewrites the build broadcast's
-   * subtree to Comet and breaks Spark's DPP broadcast reuse (the DPP subquery keeps an unbridged
-   * copy of the same scan, so the two exchanges no longer share a canonical form). CometScanRule
-   * has already run by this point, so a native probe scan is a Comet scan and an unsupported
-   * probe scan is still a plain Spark scan - see `hasOnlyNativeScans`.
-   *
-   * Only `FileSourceScanExec` / `BatchScanExec` are tagged - the scan types the per-format arms
-   * of shouldApplySparkToColumnar handle. A natively scannable file (e.g. Parquet) is normally
-   * already a `CometScanExec` here; if native scan conversion did not take, its
-   * `FileSourceScanExec` is still tagged, but the tag is harmless because the per-format arm
-   * decides that scan before isBroadcastBuildSideLeaf is ever consulted. DPP subquery broadcasts
-   * live in expressions, not `children`, so `foreach` never reaches them - that scope is
-   * intentional.
-   */
-  /**
    * Tags each shuffled hash join whose output order no operator above it relies on. A join
    * reports its streamed side's order, for example when it probes the sorted output of a
    * sort-merge join below it, but that order matters only if an operator above uses it. One does
@@ -1837,6 +1812,31 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
     visit(plan, orderRelied = true)
   }
 
+  /**
+   * Tag the file-source scan leaves on a broadcast join's build side so
+   * shouldApplySparkToColumnar can bridge an unsupported build-side scan (e.g. an ORC scan) to
+   * Arrow, letting the whole join run natively. The build side is usually small (auto-broadcasts
+   * are capped by the broadcast threshold), so the row to Arrow copy is usually cheap - but that
+   * is a heuristic, not a bound: an explicit BROADCAST hint can force a larger build side, and a
+   * selective filter above the scan means the bridge copies the pre-filter scan output. See issue
+   * #6008.
+   *
+   * The bridge is applied ONLY when the probe side is already natively scannable, i.e. the join
+   * can actually become a fully native CometBroadcastHashJoinExec. Bridging a build side under a
+   * join that stays on Spark is pure overhead and, worse, it rewrites the build broadcast's
+   * subtree to Comet and breaks Spark's DPP broadcast reuse (the DPP subquery keeps an unbridged
+   * copy of the same scan, so the two exchanges no longer share a canonical form). CometScanRule
+   * has already run by this point, so a native probe scan is a Comet scan and an unsupported
+   * probe scan is still a plain Spark scan - see `hasOnlyNativeScans`.
+   *
+   * Only `FileSourceScanExec` / `BatchScanExec` are tagged - the scan types the per-format arms
+   * of shouldApplySparkToColumnar handle. A natively scannable file (e.g. Parquet) is normally
+   * already a `CometScanExec` here; if native scan conversion did not take, its
+   * `FileSourceScanExec` is still tagged, but the tag is harmless because the per-format arm
+   * decides that scan before isBroadcastBuildSideLeaf is ever consulted. DPP subquery broadcasts
+   * live in expressions, not `children`, so `foreach` never reaches them - that scope is
+   * intentional.
+   */
   private def tagBroadcastBuildSideLeaves(plan: SparkPlan): Unit = {
     if (!broadcastBuildSideBridgeEnabled) {
       return

@@ -41,8 +41,8 @@ use parking_lot::Mutex;
 use super::bloom::KeyFilter;
 use super::chunked::ChunkedPair;
 use super::fallback::{
-    sort_memory, sort_merge_join, JoinProgress, ProbeHandoff, SortMergeBuild, SortMergeFallback,
-    SortedBuild,
+    sort_input_memory, sort_memory, sort_merge_join, JoinProgress, ProbeHandoff, SortMergeBuild,
+    SortMergeFallback, SortedBuild,
 };
 use super::memory::{
     try_reserve, BudgetPool, BuildMemory, BuildMemoryEstimator, PerfectHashConfig,
@@ -325,7 +325,7 @@ impl Driver {
         probe: SendableRecordBatchStream,
     ) -> Result<Self> {
         // One consumer for everything, as a plain `HashJoinExec` has, because Comet's fair pool
-        // divides its memory by the consumers registered in the task.
+        // divides the task's share among the consumers that can spill.
         let held = MemoryConsumer::new(format!("HashJoinInput[{partition}]"))
             .with_can_spill(true)
             .register(context.memory_pool());
@@ -498,6 +498,8 @@ impl Driver {
         }
         let memory = self.estimator.for_batches(&batches, self.held.size())?;
         if self.reserve_inner(memory, 0)? {
+            // A build side that fits is never routed, so it needs no headroom.
+            self.headroom.free();
             let budget = self.held.size() + memory.reserved;
             return self.start_inner_join(batches, probe, budget, After::Join);
         }
@@ -642,7 +644,7 @@ impl Driver {
         {
             return Ok(());
         }
-        if self.sort_merge {
+        if self.sort_merge && self.can_sort_merge(&pair)? {
             return self.sort_merge_pair(pair);
         }
         let build_bytes = pair.build.as_ref().map_or(0, |file| file.bytes);
@@ -658,7 +660,16 @@ impl Driver {
             memory.transient = 0;
         }
         if self.reserve_held(build_bytes)? {
-            if self.reserve_inner(memory, read_ahead)? {
+            let reserved = if build_rows == 0 {
+                // A pair without build rows needs only its read-ahead, which neither splitting nor
+                // chunking can shrink, so it is accounted without being refused.
+                self.inner
+                    .grow(memory.reserved + memory.unreserved + read_ahead);
+                true
+            } else {
+                self.reserve_inner(memory, read_ahead)?
+            };
+            if reserved {
                 let budget = build_bytes + memory.reserved;
                 let probe = match &pair.probe {
                     Some(file) => file.read(&self.probe_reader)?,
@@ -927,7 +938,8 @@ impl Driver {
         // The inner join drops its hash table when it switches, and the build side is sorted in
         // the memory reserved for the table and what the handoff reserves beyond it.
         let needed = sort_memory(build.num_rows(), self.spec.template.on().len())
-            .saturating_sub(self.inner.size());
+            .saturating_sub(self.inner.size())
+            .saturating_add(self.sort_merge_bytes());
         let (handoff, probe) = ProbeHandoff::new(probe, fallback, self.held.new_empty(), needed);
         let join = self.inner_join(
             batches_stream(self.spec.build_schema(), vec![build.clone()]),
@@ -955,7 +967,7 @@ impl Driver {
         // The inner join has dropped its hash table, and the build side is sorted in the memory
         // reserved for the table and by the handoff. The build side stays held until the
         // sort-merge join ends, and the order of its rows takes the table's place. The sort of the
-        // probe side reserves what it holds.
+        // probe side reserves what it holds, from what the handoff releases here.
         let build = SortedBuild::try_new(&self.spec.template, build)?;
         drop(sort_memory);
         self.inner.resize(build.order_size());
@@ -967,6 +979,33 @@ impl Driver {
         )?;
         self.phase = Phase::Running(output, after);
         Ok(())
+    }
+
+    /// Whether the pool can grant what the two sorts of a sort-merge join of `pair` reserve before
+    /// they can spill. A pair it cannot is joined as a hash join, which can split or chunk it.
+    fn can_sort_merge(&self, pair: &Pair) -> Result<bool> {
+        let merge = self.sort_merge_bytes();
+        let needed = [&pair.build, &pair.probe]
+            .into_iter()
+            .map(|file| {
+                sort_input_memory(merge, file.as_ref().map_or(0, |file| file.max_batch_bytes))
+            })
+            .sum();
+        let check = self.held.new_empty();
+        try_reserve(&check, needed)
+    }
+
+    /// What a sort reserves for its merge, which DataFusion sorts do only when they can spill.
+    fn sort_merge_bytes(&self) -> usize {
+        if self.context.runtime_env().disk_manager.tmp_files_enabled() {
+            self.context
+                .session_config()
+                .options()
+                .execution
+                .sort_spill_reservation_bytes
+        } else {
+            0
+        }
     }
 
     /// Joins a spilled pair by a sort-merge join, which reads both files in sorted order and

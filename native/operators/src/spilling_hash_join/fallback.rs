@@ -58,6 +58,7 @@ use arrow::compute::{lexsort_to_indices, take_record_batch, SortColumn, SortOpti
 use arrow::datatypes::{Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion::common::utils::memory::get_record_batch_memory_size;
 use datafusion::common::{internal_datafusion_err, internal_err, JoinSide, Result};
 use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::execution::TaskContext;
@@ -169,8 +170,9 @@ struct HandoffState {
     input: Option<SendableRecordBatchStream>,
     /// Set once the inner join has started executing.
     progress: Option<JoinProgress>,
-    /// What sorting the build side needs beyond what the inner join's hash table has reserved,
-    /// which the join reserves here before it switches.
+    /// What the switch needs beyond what the inner join's hash table has reserved, which the join
+    /// reserves here before it switches: sorting the build side, and the merge memory of the sort
+    /// of the probe side, to which the probe batch it switches before adds twice its size.
     sort_memory: MemoryReservation,
     sort_memory_needed: usize,
     switched: bool,
@@ -260,7 +262,11 @@ impl Stream for HandoffStream {
             .progress
             .as_ref()
             .is_some_and(|progress| progress.should_switch(&self.handoff.fallback));
-        if switch && try_reserve(&state.sort_memory, state.sort_memory_needed)? {
+        let needed = sort_input_memory(
+            state.sort_memory_needed,
+            get_record_batch_memory_size(&batch),
+        );
+        if switch && try_reserve(&state.sort_memory, needed)? {
             state.switched = true;
             state.next = Some(batch);
             return Poll::Ready(None);
@@ -273,6 +279,12 @@ impl RecordBatchStream for HandoffStream {
     fn schema(&self) -> SchemaRef {
         Arc::clone(&self.schema)
     }
+}
+
+/// What a `SortExec` reserves before it can spill: `merge_bytes` for its merge, and twice its first
+/// batch of `batch_bytes`. Without it, the sort fails on its first batch.
+pub(super) fn sort_input_memory(merge_bytes: usize, batch_bytes: usize) -> usize {
+    merge_bytes.saturating_add(batch_bytes.saturating_mul(2))
 }
 
 /// The memory that sorting the row indices of `rows` build rows by `keys` join keys can take: the

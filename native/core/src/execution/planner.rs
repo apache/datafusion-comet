@@ -4156,12 +4156,14 @@ mod tests {
     /// join before the probe side is ever wanted. The spilling join must keep both properties.
     #[test]
     fn hash_join_wants_only_the_input_it_waits_on() {
-        for spill_enabled in [false, true] {
-            hash_join_wants_only_the_input_it_waits_on_with(spill_enabled);
+        // Without spilling, with spilling, and with spilling and the sort-merge fallback, which
+        // the serde turns on for an inner join on a key type the sort-merge join supports.
+        for (spill_enabled, fallback) in [(false, false), (true, false), (true, true)] {
+            hash_join_wants_only_the_input_it_waits_on_with(spill_enabled, fallback);
         }
     }
 
-    fn hash_join_wants_only_the_input_it_waits_on_with(spill_enabled: bool) {
+    fn hash_join_wants_only_the_input_it_waits_on_with(spill_enabled: bool, fallback: bool) {
         let op_scan = create_scan();
         let op_join = Operator {
             plan_id: 0,
@@ -4178,7 +4180,7 @@ mod tests {
                 streamed_sort_orders: vec![],
                 spill_enabled,
                 spill_max_build_buffer_bytes: 0,
-                spill_sort_merge_fallback: false,
+                spill_sort_merge_fallback: fallback,
                 spill_sort_merge_fallback_always: false,
             })),
         };
@@ -4197,7 +4199,7 @@ mod tests {
             assert!(scans[0].wants_input(), "the build side is waited on");
             assert!(
                 !scans[1].wants_input(),
-                "the probe side is not, spill_enabled={spill_enabled}"
+                "the probe side is not, spill_enabled={spill_enabled}, fallback={fallback}"
             );
 
             // What `pull_input_batches` does for the build side: pull (clearing the request),
@@ -4209,7 +4211,7 @@ mod tests {
             assert!(matches!(poll!(stream.next()), Poll::Ready(None)));
             assert!(
                 !scans[1].wants_input(),
-                "the probe side is never wanted, spill_enabled={spill_enabled}"
+                "the probe side is never wanted, spill_enabled={spill_enabled}, fallback={fallback}"
             );
         });
     }

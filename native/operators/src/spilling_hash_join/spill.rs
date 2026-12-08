@@ -186,6 +186,7 @@ impl SpillWriterFactory {
             batch_rows: self.batch_rows,
             value_bytes: concat::supports(&self.schema)
                 .then(|| vec![0; self.schema.fields().len()]),
+            null_columns: vec![false; self.schema.fields().len()],
             rows: 0,
             batches: 0,
             bytes: 0,
@@ -207,6 +208,8 @@ pub(super) struct SpillFileWriter {
     batch_rows: usize,
     /// The value bytes of each column so far, when every column is one that [`concat`] handles.
     value_bytes: Option<Vec<usize>>,
+    /// Whether each column has had a null so far.
+    null_columns: Vec<bool>,
     rows: usize,
     batches: usize,
     bytes: usize,
@@ -256,6 +259,9 @@ impl SpillFileWriter {
         if let Some(value_bytes) = &mut self.value_bytes {
             record_value_bytes(&batch, value_bytes);
         }
+        for (has_nulls, column) in self.null_columns.iter_mut().zip(batch.columns()) {
+            *has_nulls |= column.null_count() > 0;
+        }
         self.writer.write(&batch)?;
         self.rows += batch.num_rows();
         self.batches += 1;
@@ -280,10 +286,18 @@ impl SpillFileWriter {
             .batches
             .saturating_mul(buffer_count(&self.schema))
             .saturating_mul(64);
+        // Read back as one batch, a column that had any null gets a validity bitmap for every row
+        // of the file, where only the batches written with a null had one.
+        let bitmaps = if self.value_bytes.is_some() {
+            let columns = self.null_columns.iter().filter(|&&has| has).count();
+            columns.saturating_mul(self.rows.div_ceil(8).saturating_add(64))
+        } else {
+            0
+        };
         Ok(SpilledFile {
             file: self.file,
             rows: self.rows,
-            bytes: self.bytes.saturating_add(rounding),
+            bytes: self.bytes.saturating_add(rounding).saturating_add(bitmaps),
             max_batch_bytes: self.max_batch_bytes,
             value_bytes: self.value_bytes,
         })

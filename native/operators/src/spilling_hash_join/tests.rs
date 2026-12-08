@@ -30,6 +30,7 @@ use arrow::buffer::NullBuffer;
 use arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef, TimeUnit};
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use datafusion::common::config::SpillCompression;
+use datafusion::common::utils::memory::get_record_batch_memory_size;
 use datafusion::common::{DataFusionError, JoinSide, JoinType, NullEquality, Result};
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::execution::memory_pool::{
@@ -1192,14 +1193,16 @@ fn join_progress(probe_rows: usize, matches: usize) -> MetricsSet {
     metrics
 }
 
-/// An inner join switches only once it has reserved the memory to sort its build side, and reads
-/// its probe input on until then.
+/// An inner join switches only once it has reserved the memory to sort its build side, and to
+/// sort the probe batch it switches before, and reads its probe input on until then.
 #[tokio::test]
 async fn sort_merge_fallback_waits_for_memory() -> Result<()> {
     let probe = table(3000, FEW_KEYS, 29);
     let total: usize = probe.iter().map(RecordBatch::num_rows).sum();
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024));
-    for (needed, switches) in [(64 * 1024 + 1, false), (64 * 1024, true)] {
+    let pool_size = 1024 * 1024;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(pool_size));
+    let batch = 2 * get_record_batch_memory_size(&probe[0]);
+    for (needed, switches) in [(pool_size - batch + 1, false), (pool_size - batch, true)] {
         let memory = MemoryConsumer::new("sort").register(&pool);
         let input = batches_stream(schema(), probe.clone());
         let (handoff, mut join_input) =
@@ -1212,7 +1215,7 @@ async fn sort_merge_fallback_waits_for_memory() -> Result<()> {
         match handoff.take_switched_input() {
             Some((rest, memory)) => {
                 assert!(switches);
-                assert_eq!(memory.size(), needed);
+                assert_eq!(memory.size(), needed + batch);
                 let rest: Vec<RecordBatch> = rest.try_collect().await?;
                 assert_eq!(joined, 0);
                 assert_eq!(rest.iter().map(RecordBatch::num_rows).sum::<usize>(), total);
@@ -1309,5 +1312,152 @@ async fn sort_merge_fallback_of_a_swapped_join() -> Result<()> {
     assert_eq!(metric(spilling.as_ref(), "sort_merge_joins"), 1);
     assert_eq!(actual.len(), expected.len());
     assert_eq!(actual, expected);
+    Ok(())
+}
+
+/// A switch reserves what the sorts of the sort-merge join need before they can spill, so a join
+/// that cannot get it carries on as a hash join instead of failing in a sort.
+#[tokio::test]
+async fn sort_merge_fallback_under_a_tight_pool() -> Result<()> {
+    let build = table(2000, FEW_KEYS, 21);
+    let probe = table(3000, FEW_KEYS, 22);
+    let mib = 1024 * 1024;
+    // DataFusion's sorts reserve 10 MiB for their merge by default.
+    for pool in [2 * mib, 4 * mib, 8 * mib] {
+        for limit in [None, Some(16 * 1024)] {
+            let spilled = check(
+                &build,
+                &probe,
+                JoinType::Inner,
+                false,
+                &["k"],
+                always_switch(limit),
+                Some(pool),
+            )
+            .await?;
+            assert_eq!(spilled.sort_merge_joins, 0, "{pool} bytes, limit {limit:?}");
+        }
+    }
+    let spilled = check(
+        &build,
+        &probe,
+        JoinType::Inner,
+        false,
+        &["k"],
+        always_switch(None),
+        Some(64 * mib),
+    )
+    .await?;
+    assert_eq!(spilled.sort_merge_joins, 1);
+    Ok(())
+}
+
+/// Splitting a pair can leave a child with probe rows and no build rows, from Bloom filter false
+/// positives. A join type that emits unmatched probe rows joins it even when the pool refuses its
+/// read-ahead, which neither splitting nor chunking could shrink.
+#[tokio::test]
+async fn probe_rows_without_build_rows_under_a_tight_pool() -> Result<()> {
+    let build = table(5000, UNIFORM, 3);
+    let probe = table(
+        8000,
+        Keys {
+            range: 12000,
+            null_every: 89,
+            ..UNIFORM
+        },
+        4,
+    );
+    for join_type in [
+        JoinType::Right,
+        JoinType::Full,
+        JoinType::RightAnti,
+        JoinType::RightMark,
+    ] {
+        for kib in (96..=128).step_by(4) {
+            for config in [SpillingHashJoinConfig::default(), limit(8 * 1024)] {
+                check(
+                    &build,
+                    &probe,
+                    join_type,
+                    false,
+                    &["k"],
+                    config,
+                    Some(kib * 1024),
+                )
+                .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A table of a key `k`, a copy of it `k2`, and four nullable Int64 payload columns, in batches of
+/// 8192 rows, where every `null_every`th row has nulls in every payload column.
+fn sparse_null_table(
+    rows: usize,
+    seed: u64,
+    null_every: usize,
+) -> Result<(SchemaRef, Vec<RecordBatch>)> {
+    let mut fields = vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("k2", DataType::Int64, false),
+    ];
+    for c in 0..4 {
+        fields.push(Field::new(format!("p{c}"), DataType::Int64, true));
+    }
+    let schema = Arc::new(Schema::new(fields));
+    let mut random = SplitMix64(seed);
+    let mut batches = vec![];
+    for start in (0..rows).step_by(8192) {
+        let len = 8192.min(rows - start);
+        let k: Vec<i64> = (0..len)
+            .map(|_| (random.next() % 1_000_000) as i64)
+            .collect();
+        let mut columns: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from(k.clone())),
+            Arc::new(Int64Array::from(k)),
+        ];
+        for c in 0..4 {
+            let values: Vec<Option<i64>> = (start..start + len)
+                .map(|i| (i % null_every != 0).then_some((i * (c + 1)) as i64))
+                .collect();
+            columns.push(Arc::new(Int64Array::from(values)));
+        }
+        batches.push(RecordBatch::try_new(Arc::clone(&schema), columns)?);
+    }
+    Ok((schema, batches))
+}
+
+/// A spilled build side read back as one batch has a validity bitmap for all of its rows in a
+/// column that had any null, also where most of its written batches had none, and the operator
+/// reserves for it.
+#[tokio::test]
+async fn sparse_nulls_in_a_spilled_build_side() -> Result<()> {
+    for null_every in [7, 40_000] {
+        let (schema, build) = sparse_null_table(400_000, 1, null_every)?;
+        let (_, probe) = sparse_null_table(100_000, 2, null_every)?;
+        let input = Input {
+            build_schema: Arc::clone(&schema),
+            build: &build,
+            probe_schema: Arc::clone(&schema),
+            probe: &probe,
+            batch_size: 8192,
+        };
+        for join_type in [JoinType::Inner, JoinType::Left] {
+            let spilled = check_input(
+                &input,
+                join_type,
+                false,
+                &["k", "k2"],
+                limit(4 * 1024 * 1024),
+                None,
+            )
+            .await?;
+            assert!(
+                spilled.spilled_buckets > 0,
+                "{join_type}, null every {null_every}"
+            );
+        }
+    }
     Ok(())
 }
