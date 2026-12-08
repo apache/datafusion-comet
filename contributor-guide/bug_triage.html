@@ -647,7 +647,8 @@ appropriate label from the table below.</p>
 <h3>How to Choose a Priority<a class="headerlink" href="#how-to-choose-a-priority" title="Link to this heading">#</a></h3>
 <p>Use this decision tree:</p>
 <ol class="arabic simple">
-<li><p><strong>Can this bug cause silent wrong results?</strong> If yes → <code class="docutils literal notranslate"><span class="pre">priority:critical</span></code>. These are the most
+<li><p><strong>Can this bug cause silent wrong results?</strong> If yes → <code class="docutils literal notranslate"><span class="pre">priority:critical</span></code>, unless it is an edge
+case (see <a class="reference internal" href="#edge-cases">Edge Cases</a>), in which case → <code class="docutils literal notranslate"><span class="pre">priority:medium</span></code>. These are the most
 dangerous bugs because users may not notice the incorrect output.</p></li>
 <li><p><strong>Does this bug crash the JVM or native code?</strong> If yes → <code class="docutils literal notranslate"><span class="pre">priority:high</span></code>. Crashes are
 disruptive but at least visible to the user.</p></li>
@@ -657,12 +658,38 @@ the value of Comet.</p></li>
 <li><p><strong>Everything else</strong> → <code class="docutils literal notranslate"><span class="pre">priority:low</span></code>. Test failures, CI issues, tooling, and cosmetic problems.</p></li>
 </ol>
 </section>
+<section id="edge-cases">
+<h3>Edge Cases<a class="headerlink" href="#edge-cases" title="Link to this heading">#</a></h3>
+<p>Many correctness bugs are found by audits, fuzzing, and differential tests rather than by users.
+Some of them need inputs that real workloads do not produce. A silent wrong result is
+<code class="docutils literal notranslate"><span class="pre">priority:medium</span></code> rather than <code class="docutils literal notranslate"><span class="pre">priority:critical</span></code> when every input that triggers it falls into one
+of these groups:</p>
+<ul class="simple">
+<li><p><strong>Historical timezone rules:</strong> transitions that no current tzdb rule produces, local mean time
+offsets, or DST gaps that straddle midnight.</p></li>
+<li><p><strong>Values no real schema holds:</strong> negative decimal scales, more than 38 digits, widths or counts
+above 2^30, or years outside 0001 to 9999.</p></li>
+<li><p><strong>Configs a production job does not set:</strong> <code class="docutils literal notranslate"><span class="pre">spark.sql.legacy.*</span></code> keys, internal or <code class="docutils literal notranslate"><span class="pre">testing</span></code>
+category keys, or optimizer rules turned off.</p></li>
+<li><p><strong>Unusual schemas or file layouts:</strong> column names that differ only in case, duplicate field
+names, two object stores that share a path, or Parquet files that no mainstream writer produces.</p></li>
+<li><p><strong>Malformed queries that Spark still accepts:</strong> for example, a window frame whose lower bound is
+after its upper bound.</p></li>
+</ul>
+<p>Judge the whole set of inputs that trigger the bug, not the example in the issue. A bug shown with
+a 1919 date is still critical if a current timezone rule triggers it too.</p>
+<p>The bug stays <code class="docutils literal notranslate"><span class="pre">priority:critical</span></code> when a user hit it on a real workload, when the trigger is a
+common sentinel value such as <code class="docutils literal notranslate"><span class="pre">9999-12-31</span></code>, <code class="docutils literal notranslate"><span class="pre">1900-01-01</span></code>, or <code class="docutils literal notranslate"><span class="pre">0001-01-01</span></code>, or when you cannot tell
+whether it is an edge case.</p>
+</section>
 <section id="escalation-triggers">
 <h3>Escalation Triggers<a class="headerlink" href="#escalation-triggers" title="Link to this heading">#</a></h3>
 <p>A bug should be escalated to a higher priority if:</p>
 <ul class="simple">
 <li><p>A <code class="docutils literal notranslate"><span class="pre">priority:high</span></code> crash is discovered to also produce wrong results silently in some cases →
 escalate to <code class="docutils literal notranslate"><span class="pre">priority:critical</span></code></p></li>
+<li><p>A <code class="docutils literal notranslate"><span class="pre">priority:medium</span></code> edge case is hit by a user on a real workload → escalate to
+<code class="docutils literal notranslate"><span class="pre">priority:critical</span></code></p></li>
 <li><p>A <code class="docutils literal notranslate"><span class="pre">priority:medium</span></code> bug is reported by multiple users or affects a common workload → consider
 escalating to <code class="docutils literal notranslate"><span class="pre">priority:high</span></code></p></li>
 <li><p>A <code class="docutils literal notranslate"><span class="pre">priority:low</span></code> CI flake is blocking PR merges consistently → escalate to <code class="docutils literal notranslate"><span class="pre">priority:medium</span></code></p></li>
@@ -855,6 +882,7 @@ production-ready status.</p>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#type-labels">Type Labels</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#priority-labels">Priority Labels</a><ul class="nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#how-to-choose-a-priority">How to Choose a Priority</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#edge-cases">Edge Cases</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#escalation-triggers">Escalation Triggers</a></li>
 </ul>
 </li>
