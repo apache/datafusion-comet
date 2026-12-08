@@ -727,7 +727,7 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
             case Some(_) if needsSparkReadOrder(op) =>
               return withFallbackReason(
                 op,
-                "This operator can read a later Parquet timestamp overflow before returning earlier rows")
+                "May report a later Parquet timestamp overflow before returning earlier rows")
             case Some(handler) =>
               return convertToComet(op, handler).getOrElse(op)
             case _ =>
