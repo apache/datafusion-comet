@@ -618,11 +618,11 @@ object CometCast
    * Whether `cast` cannot raise an error for any value. A TRY cast returns NULL for a value it
    * cannot convert, and so does a LEGACY cast between the atomic types listed here. An ANSI cast
    * cannot fail only where the conversion is always exact, such as a widening one or a string to
-   * its bytes. A cast to or from a timestamp is excluded in every mode: the Rust kernels go
-   * through chrono, which rejects years Spark accepts, and raise even for TRY. So is a cast from
-   * a date to a string, whose Rust formatting raises in every mode for such a year. Both are
-   * checked at any depth, since a nested cast applies the same kernels to each element, field,
-   * key and value (https://github.com/apache/datafusion-comet/issues/7471).
+   * its bytes. Treat timestamp casts conservatively at any nesting depth. Some still use chrono
+   * and can raise even in TRY mode for years Spark accepts. Date-to-timestamp casts use checked
+   * arithmetic and return NULL on TRY overflow. Date-to-string formatting can also raise in
+   * every mode for dates outside chrono's range
+   * (https://github.com/apache/datafusion-comet/issues/7471).
    */
   private[comet] def cannotFail(cast: Cast): Boolean = {
     val from = cast.child.dataType
@@ -636,8 +636,8 @@ object CometCast
   }
 
   /**
-   * Whether `cast` can raise whatever its eval mode: a cast to or from a timestamp, or from a
-   * date to a string, at any depth, as `cannotFail` describes.
+   * Whether to treat `cast` as potentially fallible in every mode. Check timestamp types and
+   * date-to-string casts at any depth, as `cannotFail` describes.
    */
   private def failsInAnyMode(cast: Cast): Boolean = {
     val from = cast.child.dataType
