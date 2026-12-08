@@ -17,10 +17,11 @@
 
 //! Shared Spark-compatible matching for array_contains, array_position and array_remove.
 //!
-//! Row traversal uses list offsets into the flattened child values, even for sliced lists. A
-//! scalar needle uses index zero, while a column needle uses the row index. Rows with a null
-//! array or needle yield an empty range, and equality is called only for valid elements and
-//! needles. Each operation then applies its own result and null semantics.
+//! `MatchRows` uses list offsets into the flattened child values, even for sliced lists. A scalar
+//! needle uses index zero, while a column needle uses the row index. Null rows yield empty ranges,
+//! and row-wise equality sees only valid elements and needles. For a non-null scalar float,
+//! contains and remove instead build a bitmap over the visible child values and apply list-row
+//! validity to the result. Each operation applies its own result and null semantics.
 
 use std::ops::Range;
 use std::sync::Arc;
