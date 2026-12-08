@@ -42,7 +42,10 @@ use futures::{task::AtomicWaker, Stream};
 use jni::objects::{Global, JByteBuffer, JObject};
 use std::{
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     task::{Context, Poll},
 };
 
@@ -65,6 +68,9 @@ pub struct ShuffleScanExec {
     pub batch: Arc<Mutex<Option<InputBatch>>>,
     /// Woken when `batch` is refilled, so a poll that found it empty is repeated.
     waker: Arc<AtomicWaker>,
+    /// Set by a poll that found `batch` empty and cleared by the pull that refills it, so only
+    /// an input the plan is waiting on is read from the JVM.
+    wants_input: Arc<AtomicBool>,
     /// Cache of plan properties.
     cache: Arc<PlanProperties>,
     /// Metrics collector.
@@ -112,6 +118,7 @@ impl ShuffleScanExec {
             data_types,
             batch: Arc::new(Mutex::new(None)),
             waker: Arc::new(AtomicWaker::new()),
+            wants_input: Arc::new(AtomicBool::new(false)),
             cache,
             metrics: metrics_set,
             baseline_metrics,
@@ -127,10 +134,17 @@ impl ShuffleScanExec {
         self.waker.wake();
     }
 
+    /// Whether a poll of this scan's stream found no batch since the last pull: the plan is
+    /// waiting on this input.
+    pub fn wants_input(&self) -> bool {
+        self.wants_input.load(Ordering::Acquire)
+    }
+
     /// Pulls the next input batch from the JVM unless one is already buffered, then wakes the
-    /// stream waiting for it. Called externally before poll_next() because JNI calls cannot
-    /// happen from within poll_next on tokio threads.
+    /// stream waiting for it. Called from outside poll_next() because JNI calls cannot happen
+    /// from within poll_next on tokio threads.
     pub fn get_next_batch(&mut self) -> Result<(), CometError> {
+        self.wants_input.store(false, Ordering::Release);
         if self.input_source.is_none() {
             // Unit test mode - no JNI calls needed.
             return Ok(());
@@ -377,6 +391,7 @@ impl Stream for ShuffleScanStream {
         let result = match &*scan_batch {
             None => {
                 self.shuffle_scan.waker.register(cx.waker());
+                self.shuffle_scan.wants_input.store(true, Ordering::Release);
                 Poll::Pending
             }
             // EOF stays buffered: a re-poll ends the stream again and `get_next_batch` has
@@ -771,7 +786,6 @@ mod tests {
         use crate::execution::planner::TEST_EXEC_CONTEXT_ID;
         use datafusion::physical_plan::ExecutionPlan;
         use futures::task::{waker, ArcWake};
-        use std::sync::atomic::{AtomicBool, Ordering};
 
         struct Woken(AtomicBool);
         impl ArcWake for Woken {

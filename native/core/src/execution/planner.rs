@@ -90,7 +90,9 @@ use iceberg::expr::Bind;
 
 use crate::execution::operators::ExecutionError::GeneralError;
 use crate::execution::spark_plan::SparkPlan;
+use crate::parquet::file_error_context::SparkFilePath;
 use crate::parquet::objectstore::s3_blob_fs_support::normalize_object_store_url;
+use crate::parquet::objectstore::url_redaction::display_file_path;
 use crate::parquet::parquet_support::{
     object_store_url_key, prepare_object_store_with_configs, ObjectStoreBackend,
 };
@@ -663,11 +665,9 @@ impl PhysicalPlanner {
             let url = normalized.url;
             let path = Path::from_url_path(url.path()).map_err(|e| GeneralError(e.to_string()))?;
             partitioned_file.object_meta.location = path;
-            partitioned_file
-                .extensions
-                .insert(crate::parquet::file_error_context::SparkFilePath(
-                    Arc::from(file.file_path.as_str()),
-                ));
+            partitioned_file.extensions.insert(SparkFilePath(
+                display_file_path(&file.file_path, &url).into(),
+            ));
 
             // Process partition values
             let partition_values: Result<Vec<_>, _> = file
@@ -1403,10 +1403,13 @@ impl PhysicalPlanner {
                 DataFusionOperator::Plus | DataFusionOperator::Minus | DataFusionOperator::Multiply,
                 Ok(DataType::Decimal128(p1, s1)),
                 Ok(DataType::Decimal128(p2, s2)),
-            ) if ((op == DataFusionOperator::Plus || op == DataFusionOperator::Minus)
-                && decimal128_add_sub_width(p1, s1, p2, s2) >= DECIMAL128_MAX_PRECISION as i16)
-                || (op == DataFusionOperator::Multiply
-                    && p1 as i16 + p2 as i16 >= DECIMAL128_MAX_PRECISION as i16) =>
+            ) if ((op == DataFusionOperator::Plus || op == DataFusionOperator::Minus) && {
+                let width = decimal128_add_sub_width(p1, s1, p2, s2);
+                // Arrow subtracts scale from precision in i8 before adding the scale back.
+                let integer_digits = width - i16::from(s1.max(s2));
+                width >= i16::from(DECIMAL128_MAX_PRECISION) || integer_digits > i16::from(i8::MAX)
+            }) || (op == DataFusionOperator::Multiply
+                && p1 as i16 + p2 as i16 >= DECIMAL128_MAX_PRECISION as i16) =>
             {
                 let data_type = required_return_type()?;
                 let (p_out, s_out) = match &data_type {
@@ -4096,6 +4099,53 @@ mod tests {
         assert_eq!("ScanExec", hash_join_exec.children[1].native_plan.name());
     }
 
+    /// With two JVM inputs, only the input the plan waits on asks to be pulled: a join waiting on
+    /// its build side leaves the probe side alone, and an empty build side completes an inner
+    /// join before the probe side is ever wanted.
+    #[test]
+    fn hash_join_wants_only_the_input_it_waits_on() {
+        let op_scan = create_scan();
+        let op_join = Operator {
+            plan_id: 0,
+            sql_text_pool: vec![],
+            children: vec![op_scan.clone(), op_scan.clone()],
+            op_struct: Some(OpStruct::HashJoin(spark_operator::HashJoin {
+                left_join_keys: vec![create_bound_reference(0)],
+                right_join_keys: vec![create_bound_reference(0)],
+                join_type: 0,
+                condition: None,
+                build_side: 0,
+                null_aware_anti_join: false,
+                dynamic_filter_enabled: false,
+                streamed_sort_orders: vec![],
+            })),
+        };
+        let planner = PhysicalPlanner::default();
+        let (mut scans, _shuffle_scans, join) =
+            planner.create_plan(&op_join, &mut vec![], 1).unwrap();
+        assert_eq!(2, scans.len());
+        let mut stream = join
+            .native_plan
+            .execute(0, SessionContext::new().task_ctx())
+            .unwrap();
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async move {
+            assert!(poll!(stream.next()).is_pending());
+            assert!(scans[0].wants_input(), "the build side is waited on");
+            assert!(!scans[1].wants_input(), "the probe side is not");
+
+            // What `pull_input_batches` does for the build side: pull (clearing the request),
+            // here the end of an empty input.
+            scans[0].get_next_batch().unwrap();
+            scans[0].set_input_batch(InputBatch::EOF);
+            assert!(!scans[0].wants_input());
+
+            assert!(matches!(poll!(stream.next()), Poll::Ready(None)));
+            assert!(!scans[1].wants_input(), "the probe side is never wanted");
+        });
+    }
+
     /// The hash join in `plan`, under the projection that `swap_inputs` adds when Spark builds
     /// on the right.
     fn planned_hash_join(
@@ -6585,6 +6635,45 @@ mod tests {
             type_info: Some(Box::new(DataTypeInfo {
                 datatype_struct: Some(DatatypeStruct::Decimal(DecimalInfo { precision, scale })),
             })),
+        }
+    }
+
+    #[test]
+    fn decimal_add_sub_routes_at_arrow_integer_digit_limit() {
+        use super::{DataFusionOperator, WideDecimalBinaryExpr};
+
+        let planner = PhysicalPlanner::default();
+        for (scale, use_wide) in [
+            (-128, true),
+            (-125, true),
+            (-124, false),
+            (-1, false),
+            (0, false),
+        ] {
+            let (schema, left, right) = binary_expr_inputs(
+                DataType::Decimal128(3, scale),
+                decimal_proto_type(3, i32::from(scale)),
+            );
+            for op in [DataFusionOperator::Plus, DataFusionOperator::Minus] {
+                let expr = planner
+                    .create_binary_expr(
+                        &left,
+                        &left,
+                        &right,
+                        Some(&decimal_proto_type(4, i32::from(scale))),
+                        op,
+                        Arc::clone(&schema),
+                        EvalMode::Ansi,
+                    )
+                    .unwrap();
+                assert_eq!(expr.is::<WideDecimalBinaryExpr>(), use_wide);
+                // The outer CheckOverflow restores Spark's precision on array results.
+                // Check the intermediate type here, before that can hide Arrow's overflow.
+                assert_eq!(
+                    expr.data_type(&schema).unwrap(),
+                    DataType::Decimal128(4, scale)
+                );
+            }
         }
     }
 
