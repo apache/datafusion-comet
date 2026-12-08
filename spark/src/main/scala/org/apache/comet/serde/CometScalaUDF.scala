@@ -301,6 +301,15 @@ class CometCodegenDispatch[T <: Expression] extends CometExpressionSerde[T] {
   // heading. When the flag is off, `convert` returns None with a clear fallback reason that
   // shows up in EXPLAIN, which is the right place for that signal.
   override def convert(expr: T, inputs: Seq[Attribute], binding: Boolean): Option[Expr] =
+    CometScalaUDF.emitJvmCodegenDispatch(expr, inputs, binding)
+}
+
+/**
+ * A [[CometCodegenDispatch]] that falls back to Spark when an argument it can skip holds a
+ * subexpression the operator shares, which Spark evaluates for every row.
+ */
+class CometGatedCodegenDispatch[T <: Expression] extends CometCodegenDispatch[T] {
+  override def convert(expr: T, inputs: Seq[Attribute], binding: Boolean): Option[Expr] =
     SharedSubexpressionArgument.declineReason(expr) match {
       case Some(reason) =>
         withFallbackReason(
