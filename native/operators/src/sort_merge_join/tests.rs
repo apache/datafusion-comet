@@ -1,0 +1,391 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use std::sync::Arc;
+
+use arrow::array::{Int32Array, Int64Array, RecordBatch, StringArray};
+use arrow::compute::SortOptions;
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::util::display::array_value_to_string;
+use datafusion::common::{JoinType, NullEquality, Result};
+use datafusion::datasource::memory::MemorySourceConfig;
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::PhysicalExprRef;
+use datafusion::physical_plan::joins::SortMergeJoinExec;
+use datafusion::physical_plan::{collect, ExecutionPlan};
+use datafusion::prelude::{SessionConfig, SessionContext};
+
+use super::CometSortMergeJoinExec;
+
+const JOIN_TYPES: [JoinType; 6] = [
+    JoinType::Inner,
+    JoinType::Left,
+    JoinType::Right,
+    JoinType::Full,
+    JoinType::LeftSemi,
+    JoinType::LeftAnti,
+];
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+fn schema(prefix: &str) -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new(format!("{prefix}_k1"), DataType::Int32, true),
+        Field::new(format!("{prefix}_k2"), DataType::Utf8, true),
+        Field::new(format!("{prefix}_v"), DataType::Int64, false),
+    ]))
+}
+
+/// Rows sorted on the key columns `key_cols` (indices into (k1, k2)) ascending, nulls first,
+/// split into batches of random sizes.
+fn side_sorted_on(
+    rng: &mut Rng,
+    prefix: &str,
+    rows: usize,
+    distinct: u64,
+    null_pct: u64,
+    max_batch: usize,
+    key_cols: &[usize],
+) -> Vec<RecordBatch> {
+    let mut data: Vec<(Option<i32>, Option<String>, i64)> = (0..rows)
+        .map(|i| {
+            let k1 = (rng.below(100) >= null_pct).then(|| rng.below(distinct) as i32);
+            let k2 = (rng.below(100) >= null_pct / 2).then(|| format!("s{}", rng.below(3)));
+            (k1, k2, i as i64)
+        })
+        .collect();
+    if key_cols == [1] {
+        data.sort_by(|a, b| a.1.cmp(&b.1));
+    } else {
+        data.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    }
+    let schema = schema(prefix);
+    let mut batches = vec![];
+    let mut start = 0;
+    while start < data.len() {
+        let len = (1 + rng.below(max_batch as u64) as usize).min(data.len() - start);
+        let chunk = &data[start..start + len];
+        batches.push(
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(chunk.iter().map(|r| r.0).collect::<Int32Array>()),
+                    Arc::new(chunk.iter().map(|r| r.1.clone()).collect::<StringArray>()),
+                    Arc::new(chunk.iter().map(|r| r.2).collect::<Int64Array>()),
+                ],
+            )
+            .unwrap(),
+        );
+        start += len;
+        // An empty batch now and then.
+        if rng.below(10) == 0 {
+            batches.push(RecordBatch::new_empty(Arc::clone(&schema)));
+        }
+    }
+    batches
+}
+
+fn side(
+    rng: &mut Rng,
+    prefix: &str,
+    rows: usize,
+    distinct: u64,
+    null_pct: u64,
+    max_batch: usize,
+) -> Vec<RecordBatch> {
+    side_sorted_on(rng, prefix, rows, distinct, null_pct, max_batch, &[0, 1])
+}
+
+fn source(batches: Vec<RecordBatch>, schema: SchemaRef) -> Arc<dyn ExecutionPlan> {
+    MemorySourceConfig::try_new_exec(&[batches], schema, None).unwrap()
+}
+
+fn keys(n: usize) -> Vec<(PhysicalExprRef, PhysicalExprRef)> {
+    key_columns(&(0..n).collect::<Vec<_>>())
+}
+
+fn key_columns(cols: &[usize]) -> Vec<(PhysicalExprRef, PhysicalExprRef)> {
+    cols.iter()
+        .map(|&i| {
+            let l: PhysicalExprRef = Arc::new(Column::new(&format!("l_k{}", i + 1), i));
+            let r: PhysicalExprRef = Arc::new(Column::new(&format!("r_k{}", i + 1), i));
+            (l, r)
+        })
+        .collect()
+}
+
+fn sorted_rows(batches: &[RecordBatch]) -> Vec<String> {
+    let mut rows = vec![];
+    for b in batches {
+        for i in 0..b.num_rows() {
+            rows.push(
+                b.columns()
+                    .iter()
+                    .map(|c| {
+                        if c.is_null(i) {
+                            "NULL".to_string()
+                        } else {
+                            array_value_to_string(c, i).unwrap()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|"),
+            );
+        }
+    }
+    rows.sort();
+    rows
+}
+
+fn context(
+    batch_size: usize,
+    pool: Option<Arc<dyn MemoryPool>>,
+) -> Arc<datafusion::execution::TaskContext> {
+    let mut runtime = RuntimeEnvBuilder::new();
+    if let Some(pool) = pool {
+        runtime = runtime.with_memory_pool(pool);
+    }
+    let config = SessionConfig::new().with_batch_size(batch_size);
+    SessionContext::new_with_config_rt(config, runtime.build_arc().unwrap()).task_ctx()
+}
+
+struct Case {
+    left: Vec<RecordBatch>,
+    right: Vec<RecordBatch>,
+    num_keys: usize,
+    /// Overrides the first `num_keys` columns as the join keys.
+    key_cols: Option<Vec<usize>>,
+}
+
+impl Case {
+    fn on(&self) -> Vec<(PhysicalExprRef, PhysicalExprRef)> {
+        match &self.key_cols {
+            Some(cols) => key_columns(cols),
+            None => keys(self.num_keys),
+        }
+    }
+}
+
+async fn run_comet(
+    case: &Case,
+    join_type: JoinType,
+    ctx: Arc<datafusion::execution::TaskContext>,
+) -> Result<(Vec<RecordBatch>, Arc<CometSortMergeJoinExec>)> {
+    let join = Arc::new(CometSortMergeJoinExec::try_new(
+        source(case.left.clone(), schema("l")),
+        source(case.right.clone(), schema("r")),
+        case.on(),
+        join_type,
+        vec![SortOptions::default(); case.num_keys],
+    )?);
+    let out = collect(Arc::clone(&join) as _, ctx).await?;
+    Ok((out, join))
+}
+
+async fn run_datafusion(case: &Case, join_type: JoinType) -> Result<Vec<RecordBatch>> {
+    let join = Arc::new(SortMergeJoinExec::try_new(
+        source(case.left.clone(), schema("l")),
+        source(case.right.clone(), schema("r")),
+        case.on(),
+        None,
+        join_type,
+        vec![SortOptions::default(); case.num_keys],
+        NullEquality::NullEqualsNothing,
+    )?);
+    collect(join, context(8192, None)).await
+}
+
+fn random_case(seed: u64) -> Case {
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let distinct = 1 + rng.below(40);
+    let null_pct = rng.below(30);
+    let max_batch = 1 + rng.below(20) as usize;
+    let left_rows = rng.below(200) as usize;
+    let right_rows = rng.below(200) as usize;
+    // An integer key, a string key, or both: each takes a different key encoding.
+    let key_cols = match rng.below(3) {
+        0 => vec![0],
+        1 => vec![1],
+        _ => vec![0, 1],
+    };
+    Case {
+        left: side_sorted_on(
+            &mut rng, "l", left_rows, distinct, null_pct, max_batch, &key_cols,
+        ),
+        right: side_sorted_on(
+            &mut rng, "r", right_rows, distinct, null_pct, max_batch, &key_cols,
+        ),
+        num_keys: key_cols.len(),
+        key_cols: Some(key_cols),
+    }
+}
+
+#[tokio::test]
+async fn matches_datafusion_on_random_inputs() -> Result<()> {
+    for seed in 0..150 {
+        let case = random_case(seed);
+        for join_type in JOIN_TYPES {
+            for batch_size in [1, 3, 64, 8192] {
+                let (actual, _) = run_comet(&case, join_type, context(batch_size, None)).await?;
+                for b in &actual {
+                    assert!(b.num_rows() <= batch_size, "batch over batch_size");
+                }
+                let expected = run_datafusion(&case, join_type).await?;
+                assert_eq!(
+                    sorted_rows(&actual),
+                    sorted_rows(&expected),
+                    "seed {seed} {join_type} batch_size {batch_size}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn empty_inputs() -> Result<()> {
+    let mut rng = Rng(7);
+    let some = side(&mut rng, "x", 50, 5, 10, 8);
+    for (left, right) in [
+        (vec![], some.clone()),
+        (some.clone(), vec![]),
+        (vec![], vec![]),
+    ] {
+        let case = Case {
+            left: left
+                .iter()
+                .map(|b| RecordBatch::try_new(schema("l"), b.columns().to_vec()).unwrap())
+                .collect(),
+            right: right
+                .iter()
+                .map(|b| RecordBatch::try_new(schema("r"), b.columns().to_vec()).unwrap())
+                .collect(),
+            num_keys: 1,
+            key_cols: None,
+        };
+        for join_type in JOIN_TYPES {
+            let (actual, _) = run_comet(&case, join_type, context(16, None)).await?;
+            let expected = run_datafusion(&case, join_type).await?;
+            assert_eq!(sorted_rows(&actual), sorted_rows(&expected), "{join_type}");
+        }
+    }
+    Ok(())
+}
+
+/// One key shared by many rows on both sides, in many batches: the group must spill under a
+/// small pool and still produce every pair.
+#[tokio::test]
+async fn large_key_group_spills() -> Result<()> {
+    let mut rng = Rng(42);
+    let case = Case {
+        left: side(&mut rng, "l", 40, 1, 0, 7),
+        right: side(&mut rng, "r", 20000, 1, 0, 100),
+        num_keys: 1,
+        key_cols: None,
+    };
+    for join_type in [
+        JoinType::Inner,
+        JoinType::Left,
+        JoinType::Full,
+        JoinType::Right,
+    ] {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 * 1024));
+        let (actual, join) =
+            run_comet(&case, join_type, context(1024, Some(Arc::clone(&pool)))).await?;
+        let expected = run_datafusion(&case, join_type).await?;
+        assert_eq!(sorted_rows(&actual), sorted_rows(&expected), "{join_type}");
+        drop(actual);
+        assert_eq!(pool.reserved(), 0, "{join_type}");
+        let metrics = join.metrics().unwrap();
+        let spills = metrics.spill_count().unwrap_or(0);
+        if join_type == JoinType::Right {
+            // The right side streams; the left group of 40 rows fits.
+            continue;
+        }
+        assert!(spills > 0, "{join_type}: expected the key group to spill");
+    }
+    Ok(())
+}
+
+/// Semi and anti joins keep no group rows, so a huge group needs no memory.
+#[tokio::test]
+async fn semi_and_anti_do_not_buffer_groups() -> Result<()> {
+    let mut rng = Rng(99);
+    let case = Case {
+        left: side(&mut rng, "l", 500, 2, 0, 50),
+        right: side(&mut rng, "r", 20000, 2, 0, 200),
+        num_keys: 1,
+        key_cols: None,
+    };
+    for join_type in [JoinType::LeftSemi, JoinType::LeftAnti] {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024));
+        let (actual, join) = run_comet(&case, join_type, context(1024, Some(pool))).await?;
+        let expected = run_datafusion(&case, join_type).await?;
+        assert_eq!(sorted_rows(&actual), sorted_rows(&expected), "{join_type}");
+        assert_eq!(join.metrics().unwrap().spill_count().unwrap_or(0), 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn releases_all_memory() -> Result<()> {
+    let mut rng = Rng(5);
+    let case = Case {
+        left: side(&mut rng, "l", 2000, 3, 5, 100),
+        right: side(&mut rng, "r", 2000, 3, 5, 100),
+        num_keys: 1,
+        key_cols: None,
+    };
+    for join_type in JOIN_TYPES {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 * 1024));
+        let _ = run_comet(&case, join_type, context(512, Some(Arc::clone(&pool)))).await?;
+        assert_eq!(pool.reserved(), 0, "{join_type}");
+    }
+    Ok(())
+}
+
+#[test]
+fn rejects_unsupported_join_types() {
+    let mut rng = Rng(3);
+    let l = side(&mut rng, "l", 10, 3, 0, 4);
+    let r = side(&mut rng, "r", 10, 3, 0, 4);
+    for join_type in [JoinType::RightSemi, JoinType::RightAnti, JoinType::LeftMark] {
+        assert!(CometSortMergeJoinExec::try_new(
+            source(l.clone(), schema("l")),
+            source(r.clone(), schema("r")),
+            keys(1),
+            join_type,
+            vec![SortOptions::default()],
+        )
+        .is_err());
+    }
+}

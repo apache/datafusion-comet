@@ -1,0 +1,851 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use std::cmp::Ordering;
+use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::Arc;
+
+use arrow::array::{ArrayRef, RecordBatch};
+use arrow::compute::{concat_batches, SortOptions};
+use arrow::datatypes::SchemaRef;
+use datafusion::common::config::SpillCompression;
+use datafusion::common::{JoinType, Result};
+use datafusion::execution::disk_manager::DiskManager;
+use datafusion::execution::memory_pool::MemoryReservation;
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::PhysicalExprRef;
+use datafusion::physical_plan::metrics::{
+    BaselineMetrics, Count, ExecutionPlanMetricsSet, Gauge, MetricBuilder, SpillMetrics, Time,
+};
+use datafusion::physical_plan::spill::get_record_batch_memory_size;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use futures::{stream, StreamExt};
+
+use super::keys::{BatchKeys, KeyEncoder};
+use super::output::OutputBuilder;
+use super::spill::{GroupSpill, SpillReader};
+
+pub fn is_supported_join_type(join_type: JoinType) -> bool {
+    matches!(
+        join_type,
+        JoinType::Inner
+            | JoinType::Left
+            | JoinType::Right
+            | JoinType::Full
+            | JoinType::LeftSemi
+            | JoinType::LeftAnti
+    )
+}
+
+/// The join's memory consumer. Each held batch takes its own share of the reservation and
+/// returns it when dropped, so the reservation is the sum of what is alive.
+pub(super) struct MemTracker {
+    reservation: MemoryReservation,
+    held: AtomicUsize,
+    peak: Gauge,
+}
+
+impl MemTracker {
+    fn try_track(self: &Arc<Self>, bytes: usize) -> Result<Tracked> {
+        self.reservation.try_grow(bytes)?;
+        Ok(self.split(bytes))
+    }
+
+    pub fn track_infallible(self: &Arc<Self>, bytes: usize) -> Tracked {
+        self.reservation.grow(bytes);
+        self.split(bytes)
+    }
+
+    fn split(self: &Arc<Self>, bytes: usize) -> Tracked {
+        let held = self.held.fetch_add(bytes, AtomicOrdering::Relaxed) + bytes;
+        self.peak.set_max(held);
+        Tracked {
+            reservation: self.reservation.split(bytes),
+            tracker: Arc::clone(self),
+        }
+    }
+}
+
+/// A share of the join's reservation, returned to the pool on drop.
+pub(super) struct Tracked {
+    reservation: MemoryReservation,
+    tracker: Arc<MemTracker>,
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        self.tracker
+            .held
+            .fetch_sub(self.reservation.size(), AtomicOrdering::Relaxed);
+    }
+}
+
+/// An input batch the join holds, with its share of the reservation.
+pub(super) struct HeldBatch {
+    pub batch: RecordBatch,
+    _tracked: Tracked,
+}
+
+/// Join keys with their share of the reservation.
+struct TrackedKeys {
+    keys: BatchKeys,
+    _tracked: Tracked,
+}
+
+/// An input batch at a cursor, with its join keys. The keys are dropped with the cursor unless a
+/// key group refers to them, while the batch lives on as long as a key group or the output
+/// refers to it.
+struct KeyedBatch {
+    held: Arc<HeldBatch>,
+    keys: Arc<TrackedKeys>,
+}
+
+impl KeyedBatch {
+    fn num_rows(&self) -> usize {
+        self.held.batch.num_rows()
+    }
+
+    fn keys(&self) -> &BatchKeys {
+        &self.keys.keys
+    }
+
+    fn is_null(&self, row: usize) -> bool {
+        self.keys().is_null(row)
+    }
+
+    /// The end of the run of rows from `start` equal to the group key.
+    fn run_end(&self, start: usize, key: &GroupKey) -> usize {
+        self.keys()
+            .run_end(start, self.num_rows(), key.keys(), key.row)
+    }
+}
+
+/// One input, read a batch at a time.
+struct Cursor {
+    input: SendableRecordBatchStream,
+    key_exprs: Vec<PhysicalExprRef>,
+    batch: Option<Arc<KeyedBatch>>,
+    pos: usize,
+    exhausted: bool,
+}
+
+impl Cursor {
+    fn current(&self) -> Option<&Arc<KeyedBatch>> {
+        self.batch.as_ref().filter(|b| self.pos < b.num_rows())
+    }
+}
+
+/// A key group's key: a row of the keys of the buffered batch it starts in, or a copy of that
+/// row once the group spills, so the group does not keep those keys alive.
+#[derive(Clone)]
+struct GroupKey {
+    keys: Arc<TrackedKeys>,
+    row: usize,
+}
+
+impl GroupKey {
+    fn keys(&self) -> &BatchKeys {
+        &self.keys.keys
+    }
+
+    fn matches(&self, batch: &KeyedBatch, row: usize) -> bool {
+        batch.keys().eq(row, self.keys(), self.row)
+    }
+}
+
+/// The buffered rows of the key the streamed side is at, and the key itself.
+#[derive(Default)]
+struct KeyGroup {
+    /// `None` when there is no group.
+    key: Option<GroupKey>,
+    /// In-memory rows, after those in `spill`.
+    chunks: Vec<(Arc<HeldBatch>, Range<usize>)>,
+    chunk_rows: usize,
+    spill: Option<GroupSpill>,
+}
+
+impl KeyGroup {
+    fn clear(&mut self) {
+        self.key = None;
+        self.chunks.clear();
+        self.chunk_rows = 0;
+        self.spill = None;
+    }
+
+    fn is_single_chunk(&self) -> bool {
+        self.spill.is_none() && self.chunks.len() == 1
+    }
+}
+
+/// A streamed run joining with a key group, paused when an output batch fills.
+struct CrossJoin {
+    streamed: Arc<HeldBatch>,
+    streamed_rows: Range<usize>,
+    /// Whether the spilled rows have been joined, then the next in-memory chunk to join.
+    spill_done: bool,
+    spill_reader: Option<SpillReader>,
+    next_chunk: usize,
+    current: Option<Chunk>,
+}
+
+/// Buffered rows a streamed run is joining with, and how far the join has got.
+struct Chunk {
+    batch: Arc<HeldBatch>,
+    rows: Range<usize>,
+    /// The streamed row being joined, and the first of `rows` it has not been joined with.
+    streamed_row: usize,
+    next: usize,
+}
+
+struct Metrics {
+    baseline: BaselineMetrics,
+    join_time: Time,
+    input_batches: Count,
+    input_rows: Count,
+}
+
+pub(super) struct StreamArgs<'a> {
+    pub schema: SchemaRef,
+    pub join_type: JoinType,
+    pub sort_options: Vec<SortOptions>,
+    pub left: SendableRecordBatchStream,
+    pub right: SendableRecordBatchStream,
+    pub left_keys: Vec<PhysicalExprRef>,
+    pub right_keys: Vec<PhysicalExprRef>,
+    pub batch_size: usize,
+    pub reservation: MemoryReservation,
+    pub context: Arc<TaskContext>,
+    pub metrics: &'a ExecutionPlanMetricsSet,
+    pub partition: usize,
+}
+
+struct JoinState {
+    join_type: JoinType,
+    streamed: Cursor,
+    buffered: Cursor,
+    encoder: KeyEncoder,
+    group: KeyGroup,
+    cross: Option<CrossJoin>,
+    output: OutputBuilder,
+    tracker: Arc<MemTracker>,
+    disk_manager: Arc<DiskManager>,
+    buffered_schema: SchemaRef,
+    spill_compression: SpillCompression,
+    spill_metrics: SpillMetrics,
+    metrics: Metrics,
+    batch_size: usize,
+    done: bool,
+}
+
+pub(super) fn create_stream(args: StreamArgs<'_>) -> Result<SendableRecordBatchStream> {
+    let StreamArgs {
+        schema,
+        join_type,
+        sort_options,
+        left,
+        right,
+        left_keys,
+        right_keys,
+        batch_size,
+        reservation,
+        context,
+        metrics,
+        partition,
+    } = args;
+    let streamed_is_left = join_type != JoinType::Right;
+    let (streamed, buffered, streamed_keys, buffered_keys) = if streamed_is_left {
+        (left, right, left_keys, right_keys)
+    } else {
+        (right, left, right_keys, left_keys)
+    };
+    let streamed_schema = streamed.schema();
+    let buffered_schema = buffered.schema();
+    let key_types = streamed_keys
+        .iter()
+        .map(|k| k.data_type(&streamed_schema))
+        .collect::<Result<Vec<_>>>()?;
+    let encoder = KeyEncoder::try_new(key_types, &sort_options)?;
+    let tracker = Arc::new(MemTracker {
+        reservation,
+        held: AtomicUsize::new(0),
+        peak: MetricBuilder::new(metrics).peak_memory_usage("peak_mem_used", partition),
+    });
+    let has_buffered_output = !matches!(join_type, JoinType::LeftSemi | JoinType::LeftAnti);
+    let output = OutputBuilder::new(
+        Arc::clone(&schema),
+        Arc::clone(&streamed_schema),
+        has_buffered_output.then(|| Arc::clone(&buffered_schema)),
+        streamed_is_left,
+        batch_size.max(1),
+        Arc::clone(&tracker),
+    );
+    let state = JoinState {
+        join_type,
+        streamed: Cursor {
+            input: streamed,
+            key_exprs: streamed_keys,
+            batch: None,
+            pos: 0,
+            exhausted: false,
+        },
+        buffered: Cursor {
+            input: buffered,
+            key_exprs: buffered_keys,
+            batch: None,
+            pos: 0,
+            exhausted: false,
+        },
+        encoder,
+        group: KeyGroup::default(),
+        cross: None,
+        output,
+        tracker,
+        disk_manager: Arc::clone(&context.runtime_env().disk_manager),
+        buffered_schema,
+        spill_compression: context.session_config().spill_compression(),
+        spill_metrics: SpillMetrics::new(metrics, partition),
+        metrics: Metrics {
+            baseline: BaselineMetrics::new(metrics, partition),
+            join_time: MetricBuilder::new(metrics).subset_time("join_time", partition),
+            input_batches: MetricBuilder::new(metrics).counter("input_batches", partition),
+            input_rows: MetricBuilder::new(metrics).counter("input_rows", partition),
+        },
+        batch_size: batch_size.max(1),
+        done: false,
+    };
+    let batches = stream::try_unfold(state, |mut state| async move {
+        let batch = state.next_output().await?;
+        Ok(batch.map(|b| (b, state)))
+    });
+    Ok(Box::pin(RecordBatchStreamAdapter::new(schema, batches)))
+}
+
+/// Which side of the join a cursor reads.
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    Streamed,
+    Buffered,
+}
+
+impl JoinState {
+    fn emits_unmatched_streamed(&self) -> bool {
+        matches!(
+            self.join_type,
+            JoinType::Left | JoinType::Right | JoinType::Full | JoinType::LeftAnti
+        )
+    }
+
+    fn emits_unmatched_buffered(&self) -> bool {
+        self.join_type == JoinType::Full
+    }
+
+    fn keeps_group_rows(&self) -> bool {
+        !matches!(self.join_type, JoinType::LeftSemi | JoinType::LeftAnti)
+    }
+
+    fn cursor(&mut self, side: Side) -> &mut Cursor {
+        match side {
+            Side::Streamed => &mut self.streamed,
+            Side::Buffered => &mut self.buffered,
+        }
+    }
+
+    async fn next_output(&mut self) -> Result<Option<RecordBatch>> {
+        loop {
+            if let Some(batch) = self.output.pop_ready() {
+                self.metrics.baseline.record_output(batch.num_rows());
+                self.metrics.baseline.output_batches().add(1);
+                return Ok(Some(batch));
+            }
+            if self.done {
+                self.group.clear();
+                // `join_time` is all of the join's own work.
+                let elapsed = self.metrics.baseline.elapsed_compute();
+                if elapsed.value() == 0 {
+                    elapsed.add(&self.metrics.join_time);
+                }
+                return Ok(None);
+            }
+            self.step().await?;
+        }
+    }
+
+    /// Advances the join until an output batch is ready, an input needs another batch, or the
+    /// join ends.
+    async fn step(&mut self) -> Result<()> {
+        if self.cross.is_some() {
+            return self.continue_cross().await;
+        }
+        if !self.ensure_batch(Side::Streamed).await? {
+            if self.emits_unmatched_buffered() {
+                self.group.clear();
+                while self.ensure_batch(Side::Buffered).await? {
+                    let b = Arc::clone(self.buffered.current().expect("buffered batch"));
+                    let rows = self.buffered.pos..b.num_rows();
+                    self.buffered.pos = rows.end;
+                    self.output.push_buffered(&b.held, rows)?;
+                    if self.output.has_ready() {
+                        return Ok(());
+                    }
+                }
+            }
+            self.output.flush()?;
+            self.done = true;
+            return Ok(());
+        }
+        let buffered_ready = self.ensure_batch(Side::Buffered).await?;
+        let join_time = self.metrics.join_time.clone();
+        let timer = join_time.timer();
+        if let Some((batch, start)) = self.merge(buffered_ready)? {
+            timer.done();
+            self.collect_group(batch, start).await?;
+        }
+        Ok(())
+    }
+
+    /// Merges the current streamed and buffered batches until one of them is used up, an output
+    /// batch is ready, or a key group may continue past the buffered batch. In that last case it
+    /// returns where the group starts, for [`Self::collect_group`] to read.
+    fn merge(&mut self, buffered_ready: bool) -> Result<Option<(Arc<KeyedBatch>, usize)>> {
+        let s = Arc::clone(self.streamed.batch.as_ref().expect("streamed batch"));
+        let s_len = s.num_rows();
+        let b = buffered_ready
+            .then(|| Arc::clone(self.buffered.batch.as_ref().expect("buffered batch")));
+        let mut i = self.streamed.pos;
+        let mut k = self.buffered.pos;
+        let result = loop {
+            if i == s_len || self.output.has_ready() || self.cross.is_some() || self.done {
+                break None;
+            }
+
+            if self.group.key.is_some() {
+                let run_end = {
+                    let key = self.group.key.as_ref().expect("group key");
+                    key.matches(&s, i).then(|| s.run_end(i, key))
+                };
+                match run_end {
+                    Some(end) => {
+                        self.join_group(&s.held, i..end)?;
+                        i = end;
+                        continue;
+                    }
+                    None => self.group.clear(),
+                }
+            }
+
+            if s.is_null(i) {
+                let mut end = i + 1;
+                while end < s_len && s.is_null(end) {
+                    end += 1;
+                }
+                self.unmatched_streamed(&s, i..end)?;
+                i = end;
+                continue;
+            }
+
+            let Some(b) = &b else {
+                if self.emits_unmatched_streamed() {
+                    self.output.push_streamed(&s.held, i..s_len)?;
+                } else {
+                    // Nothing on the streamed side can match any more.
+                    self.output.flush()?;
+                    self.done = true;
+                }
+                i = s_len;
+                continue;
+            };
+            let b_len = b.num_rows();
+            if k == b_len {
+                break None;
+            }
+            if b.is_null(k) {
+                let mut end = k + 1;
+                while end < b_len && b.is_null(end) {
+                    end += 1;
+                }
+                if self.emits_unmatched_buffered() {
+                    self.output.push_buffered(&b.held, k..end)?;
+                }
+                k = end;
+                continue;
+            }
+
+            match s.keys().cmp(i, b.keys(), k) {
+                Ordering::Less => {
+                    let end = s.keys().less_end(i + 1, s_len, b.keys(), k);
+                    self.unmatched_streamed(&s, i..end)?;
+                    i = end;
+                }
+                Ordering::Greater => {
+                    let end = b.keys().less_end(k + 1, b_len, s.keys(), i);
+                    if self.emits_unmatched_buffered() {
+                        self.output.push_buffered(&b.held, k..end)?;
+                    }
+                    k = end;
+                }
+                Ordering::Equal => {
+                    let j = b.keys().run_end(k + 1, b_len, b.keys(), k);
+                    if j == b_len {
+                        break Some((Arc::clone(b), k));
+                    }
+                    let e = s.keys().run_end(i + 1, s_len, b.keys(), k);
+                    let pairs = (e - i) * (j - k);
+                    let fits = match self.join_type {
+                        JoinType::LeftSemi | JoinType::LeftAnti => true,
+                        _ => pairs <= self.output.remaining(),
+                    };
+                    if e == s_len || !fits {
+                        // The streamed run may continue in the next batch, or the pairs need
+                        // more than one output batch: keep the rows as a key group.
+                        self.group.clear();
+                        self.group.key = Some(GroupKey {
+                            keys: Arc::clone(&b.keys),
+                            row: k,
+                        });
+                        if self.keeps_group_rows() {
+                            self.group.chunks.push((Arc::clone(&b.held), k..j));
+                            self.group.chunk_rows = j - k;
+                        }
+                        k = j;
+                        continue;
+                    }
+                    match self.join_type {
+                        JoinType::LeftSemi => self.output.push_streamed(&s.held, i..e)?,
+                        JoinType::LeftAnti => {}
+                        _ => {
+                            for r in i..e {
+                                self.output.push_pairs(&s.held, r, &b.held, k..j)?;
+                            }
+                        }
+                    }
+                    i = e;
+                    k = j;
+                }
+            }
+        };
+        self.streamed.pos = i;
+        self.buffered.pos = k;
+        Ok(result)
+    }
+
+    /// Joins streamed `rows`, whose key is the key group's, with the group.
+    fn join_group(&mut self, streamed: &Arc<HeldBatch>, rows: Range<usize>) -> Result<()> {
+        match self.join_type {
+            JoinType::LeftSemi => self.output.push_streamed(streamed, rows),
+            JoinType::LeftAnti => Ok(()),
+            _ => self.start_cross(streamed, rows),
+        }
+    }
+
+    fn unmatched_streamed(&mut self, s: &Arc<KeyedBatch>, rows: Range<usize>) -> Result<()> {
+        if self.emits_unmatched_streamed() {
+            self.output.push_streamed(&s.held, rows)?;
+        }
+        Ok(())
+    }
+
+    /// Reads every buffered row whose key equals the key at `start` of `batch` into the key
+    /// group. Reading the next buffered batch spills the group if the pool refuses it, and once
+    /// a group has spilled, its rows go to disk a batch at a time.
+    async fn collect_group(&mut self, batch: Arc<KeyedBatch>, start: usize) -> Result<()> {
+        self.group.clear();
+        self.group.key = Some(GroupKey {
+            keys: Arc::clone(&batch.keys),
+            row: start,
+        });
+        self.read_group_rows(batch, start).await?;
+        if let Some(spill) = &mut self.group.spill {
+            spill.finish(&self.spill_metrics)?;
+        }
+        Ok(())
+    }
+
+    async fn read_group_rows(&mut self, batch: Arc<KeyedBatch>, start: usize) -> Result<()> {
+        let keep_rows = self.keeps_group_rows();
+        let mut b = batch;
+        let mut k = start;
+        loop {
+            let end = b.run_end(k, self.group.key.as_ref().expect("group key"));
+            self.buffered.pos = end;
+            if keep_rows {
+                self.group.chunks.push((Arc::clone(&b.held), k..end));
+                self.group.chunk_rows += end - k;
+                if self.group.spill.is_some() && self.group.chunk_rows >= self.batch_size {
+                    self.output.flush()?;
+                    self.spill_group()?;
+                }
+            }
+            if end < b.num_rows() {
+                return Ok(());
+            }
+            drop(b);
+            if !self.ensure_batch(Side::Buffered).await? {
+                return Ok(());
+            }
+            b = Arc::clone(self.buffered.current().expect("buffered batch"));
+            k = 0;
+            if !self.group.key.as_ref().expect("group key").matches(&b, 0) {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Joins `rows` of a streamed batch with the key group.
+    fn start_cross(&mut self, streamed: &Arc<HeldBatch>, rows: Range<usize>) -> Result<()> {
+        if self.group.is_single_chunk() {
+            let (chunk, range) = &self.group.chunks[0];
+            if rows.len() * range.len() <= self.output.remaining() {
+                let (chunk, range) = (Arc::clone(chunk), range.clone());
+                for r in rows {
+                    self.output.push_pairs(streamed, r, &chunk, range.clone())?;
+                }
+                return Ok(());
+            }
+        }
+        self.cross = Some(CrossJoin {
+            streamed: Arc::clone(streamed),
+            streamed_rows: rows,
+            spill_done: false,
+            spill_reader: None,
+            next_chunk: 0,
+            current: None,
+        });
+        Ok(())
+    }
+
+    /// Produces the next rows of the paused streamed run and key group, up to one output batch.
+    /// Each buffered chunk is joined with the whole run before the next is read, so a spilled
+    /// group is read once per streamed batch.
+    async fn continue_cross(&mut self) -> Result<()> {
+        let mut cross = self.cross.take().expect("cross join in progress");
+        loop {
+            if cross.current.is_none() {
+                match self.next_group_chunk(&mut cross).await? {
+                    Some((batch, rows)) => {
+                        cross.current = Some(Chunk {
+                            batch,
+                            next: rows.start,
+                            rows,
+                            streamed_row: cross.streamed_rows.start,
+                        })
+                    }
+                    None => return Ok(()),
+                }
+            }
+            let join_time = self.metrics.join_time.clone();
+            let _timer = join_time.timer();
+            let chunk = cross.current.as_mut().expect("current chunk");
+            while chunk.streamed_row < cross.streamed_rows.end {
+                let n = (chunk.rows.end - chunk.next).min(self.output.remaining().max(1));
+                let rows = chunk.next..chunk.next + n;
+                self.output
+                    .push_pairs(&cross.streamed, chunk.streamed_row, &chunk.batch, rows)?;
+                chunk.next += n;
+                if chunk.next == chunk.rows.end {
+                    chunk.streamed_row += 1;
+                    chunk.next = chunk.rows.start;
+                }
+                if self.output.has_ready() {
+                    self.cross = Some(cross);
+                    return Ok(());
+                }
+            }
+            cross.current = None;
+        }
+    }
+
+    async fn next_group_chunk(
+        &mut self,
+        cross: &mut CrossJoin,
+    ) -> Result<Option<(Arc<HeldBatch>, Range<usize>)>> {
+        if !cross.spill_done {
+            if let Some(spill) = &self.group.spill {
+                if cross.spill_reader.is_none() {
+                    cross.spill_reader = Some(spill.reader()?);
+                }
+                let reader = cross.spill_reader.as_mut().expect("spill reader");
+                match reader.next() {
+                    Some(batch) => {
+                        let batch = batch?;
+                        let tracked = self
+                            .tracker
+                            .try_track(get_record_batch_memory_size(&batch))
+                            .map_err(|e| {
+                                e.context("reading back a spilled sort-merge join key group")
+                            })?;
+                        let rows = 0..batch.num_rows();
+                        return Ok(Some((
+                            Arc::new(HeldBatch {
+                                batch,
+                                _tracked: tracked,
+                            }),
+                            rows,
+                        )));
+                    }
+                    None => cross.spill_reader = None,
+                }
+            }
+            cross.spill_done = true;
+        }
+        if cross.next_chunk < self.group.chunks.len() {
+            let (chunk, range) = &self.group.chunks[cross.next_chunk];
+            cross.next_chunk += 1;
+            return Ok(Some((Arc::clone(chunk), range.clone())));
+        }
+        Ok(None)
+    }
+
+    /// Appends the key group's in-memory rows to its spill file and drops them. Returns false if
+    /// there was nothing to spill.
+    fn spill_group(&mut self) -> Result<bool> {
+        if self.group.chunks.is_empty() {
+            return Ok(false);
+        }
+        if self.group.spill.is_none() {
+            self.group.spill = Some(GroupSpill::try_new(
+                &self.disk_manager,
+                &self.buffered_schema,
+                self.spill_compression,
+                &self.spill_metrics,
+            )?);
+        }
+        let spill = self.group.spill.as_mut().expect("group spill");
+        // Small batches cost a message each, so coalesce to `batch_size` rows. Each batch is
+        // copied and written before the next, so the spill needs only one batch more memory.
+        let chunks = std::mem::take(&mut self.group.chunks);
+        self.group.chunk_rows = 0;
+        let mut pending: Vec<RecordBatch> = vec![];
+        let mut pending_rows = 0;
+        for (i, (b, r)) in chunks.iter().enumerate() {
+            pending.push(b.batch.slice(r.start, r.len()));
+            pending_rows += r.len();
+            if pending_rows >= self.batch_size || i + 1 == chunks.len() {
+                let batch = concat_batches(&self.buffered_schema, &pending)?;
+                spill.append(&batch, &self.spill_metrics)?;
+                pending.clear();
+                pending_rows = 0;
+            }
+        }
+        drop(chunks);
+        if let Some(key) = &self.group.key {
+            let keys = key.keys().copy_row(key.row);
+            let tracked = self.tracker.track_infallible(keys.size());
+            self.group.key = Some(GroupKey {
+                keys: Arc::new(TrackedKeys {
+                    keys,
+                    _tracked: tracked,
+                }),
+                row: 0,
+            });
+        }
+        Ok(true)
+    }
+
+    /// Makes sure the cursor of `side` is at a row, reading batches as needed. Returns false
+    /// when the input is exhausted.
+    async fn ensure_batch(&mut self, side: Side) -> Result<bool> {
+        if self.cursor(side).current().is_some() {
+            return Ok(true);
+        }
+        let cursor = self.cursor(side);
+        // Drop the cursor's batch before reading the next one, so the keys are released first.
+        cursor.batch = None;
+        cursor.pos = 0;
+        if cursor.exhausted {
+            return Ok(false);
+        }
+        loop {
+            let next = self.cursor(side).input.next().await;
+            let batch = match next {
+                None => {
+                    self.cursor(side).exhausted = true;
+                    return Ok(false);
+                }
+                Some(batch) => batch?,
+            };
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            if side == Side::Streamed {
+                self.metrics.input_batches.add(1);
+                self.metrics.input_rows.add(batch.num_rows());
+            }
+            let keyed = self.key_batch(side, batch)?;
+            let cursor = self.cursor(side);
+            cursor.batch = Some(Arc::new(keyed));
+            cursor.pos = 0;
+            return Ok(true);
+        }
+    }
+
+    fn key_batch(&mut self, side: Side, batch: RecordBatch) -> Result<KeyedBatch> {
+        let join_time = self.metrics.join_time.clone();
+        let _timer = join_time.timer();
+        let held = self.track_with_spill(get_record_batch_memory_size(&batch))?;
+        let held = Arc::new(HeldBatch {
+            batch,
+            _tracked: held,
+        });
+        let key_columns = self
+            .cursor(side)
+            .key_exprs
+            .iter()
+            .map(|e| e.evaluate(&held.batch)?.into_array(held.batch.num_rows()))
+            .collect::<Result<Vec<ArrayRef>>>()?;
+        let keys = self.encoder.encode(&key_columns)?;
+        // Byte keys share their column's buffers. A column of the batch is already reserved, but
+        // a computed key column is not.
+        let computed: usize = if keys.shares_columns() {
+            self.cursor(side)
+                .key_exprs
+                .iter()
+                .zip(&key_columns)
+                .filter(|(e, _)| !e.is::<Column>())
+                .map(|(_, c)| c.get_array_memory_size())
+                .sum()
+        } else {
+            0
+        };
+        let tracked = self.track_with_spill(keys.size() + computed)?;
+        Ok(KeyedBatch {
+            held,
+            keys: Arc::new(TrackedKeys {
+                keys,
+                _tracked: tracked,
+            }),
+        })
+    }
+
+    /// Reserves `bytes`, spilling the key group if the pool refuses.
+    fn track_with_spill(&mut self, bytes: usize) -> Result<Tracked> {
+        match self.tracker.try_track(bytes) {
+            Ok(t) => Ok(t),
+            Err(e) => {
+                // Output references keep the group's batches alive, so materialize them before
+                // spilling the group.
+                self.output.flush()?;
+                if self.spill_group()? {
+                    self.tracker.try_track(bytes)
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+}
