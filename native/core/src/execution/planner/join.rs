@@ -47,6 +47,7 @@ use datafusion::{
     },
 };
 use datafusion_comet_operators::{
+    sort_merge_join_supports as is_supported_join_type, CometSortMergeJoinExec,
     CometFilterExec, CometProjectionExec, MembershipKeyReductionExec,
 };
 use datafusion_comet_proto::{
@@ -354,17 +355,37 @@ impl OperatorBuilder for SortMergeJoinBuilder {
             })
             .collect::<Result<Vec<_>, ExecutionError>>()?;
 
-        let join = Arc::new(SortMergeJoinExec::try_new(
-            Arc::clone(&left),
-            Arc::clone(&right),
-            join_on,
-            join_params.join_filter,
-            join_params.join_type,
-            sort_options,
-            // null doesn't equal to null in Spark join key. If the join key is
-            // `EqualNullSafe`, Spark will rewrite it during planning.
-            NullEquality::NullEqualsNothing,
-        )?);
+        let comet_join = (join.comet_impl
+            && join_params.join_filter.is_none()
+            && is_supported_join_type(join_params.join_type))
+        .then(|| {
+            CometSortMergeJoinExec::try_new(
+                Arc::clone(&left),
+                Arc::clone(&right),
+                join_on.clone(),
+                join_params.join_type,
+                sort_options.clone(),
+            )
+            .inspect_err(|e| {
+                log::debug!("Using DataFusion's sort-merge join for {}: {e}", spark_plan.plan_id)
+            })
+            .ok()
+        })
+        .flatten();
+        let join: Arc<dyn ExecutionPlan> = match comet_join {
+            Some(join) => Arc::new(join),
+            None => Arc::new(SortMergeJoinExec::try_new(
+                Arc::clone(&left),
+                Arc::clone(&right),
+                join_on,
+                join_params.join_filter,
+                join_params.join_type,
+                sort_options,
+                // null doesn't equal to null in Spark join key. If the join key is
+                // `EqualNullSafe`, Spark will rewrite it during planning.
+                NullEquality::NullEqualsNothing,
+            )?),
+        };
 
         Ok((
             scans,

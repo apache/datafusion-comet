@@ -1189,6 +1189,9 @@ message SortMergeJoin {
   optional spark.spark_expression.Expr condition = 5;
   // Spark sets this for a right sort reading a single integer equality key from a Comet shuffle.
   bool right_key_reduction_enabled = 6;
+  // Run the join with Comet's own sort-merge join operator when it supports the join, instead
+  // of DataFusion's.
+  bool comet_impl = 7;
 }
 
 message BroadcastNestedLoopJoin {

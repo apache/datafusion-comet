@@ -34,6 +34,7 @@ mod projection;
 mod range;
 mod rank_limit;
 mod sample;
+mod sort_merge_join;
 
 pub use expand::ExpandExec;
 pub use explode::ExplodeExec;
@@ -43,3 +44,6 @@ pub use projection::CometProjectionExec;
 pub use range::{range_exec, range_sort_expr};
 pub use rank_limit::{PartitionedRankLimitExec, WindowFnKind};
 pub use sample::SampleExec;
+pub use sort_merge_join::{
+    is_supported_join_type as sort_merge_join_supports, CometSortMergeJoinExec,
+};
