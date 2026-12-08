@@ -1464,6 +1464,9 @@ mod groups_tests {
                         vec![Some(1e-100), Some(2e-100), None, Some(0.0)],
                         vec![Some(2e-100), Some(-1e-100), Some(1e100), None],
                     ),
+                    // Equal values keep every moment at zero until the trailing empty
+                    // partial, whose merge overflows it to NaN.
+                    (vec![Some(1.5e154); 4], vec![Some(1.5e154); 4]),
                 ] {
                     let expr = expression(kind, modern);
                     let mut grouped = expr.create_groups_accumulator().unwrap();
