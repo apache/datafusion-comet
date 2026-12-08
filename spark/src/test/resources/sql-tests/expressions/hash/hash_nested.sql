@@ -204,6 +204,10 @@ AS v(c)
 query expect_native(hash, xxhash64)
 SELECT c, hash(c), xxhash64(c) FROM test_hash_map
 
+-- Drop the NULL map row to cover the null-free map entry loop.
+query expect_native(hash, xxhash64)
+SELECT c, hash(c), xxhash64(c) FROM test_hash_map WHERE c IS NOT NULL
+
 -- Maps with array values take the recursive map path.
 statement
 CREATE TABLE test_hash_map_complex(c MAP<STRING, ARRAY<INT>>) USING parquet
