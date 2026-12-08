@@ -44,7 +44,7 @@ use parking_lot::Mutex;
 /// Whether `error` is a memory pool refusing a request, rather than any other failure. A Spark
 /// acquire that fails, or an interrupted task, surfaces as a different error and must not be
 /// treated as a reason to spill.
-pub(super) fn is_refusal(error: &DataFusionError) -> bool {
+fn is_refusal(error: &DataFusionError) -> bool {
     matches!(error.find_root(), DataFusionError::ResourcesExhausted(_))
 }
 
@@ -396,7 +396,7 @@ fn hash_map_bytes(rows: usize) -> Result<(usize, usize)> {
 
 /// `need_produce_result_in_final`: the join types whose `HashJoinExec` keeps a bitmap of the build
 /// rows that found a match.
-pub(super) fn needs_visited_bitmap(join_type: JoinType) -> bool {
+fn needs_visited_bitmap(join_type: JoinType) -> bool {
     matches!(
         join_type,
         JoinType::Left

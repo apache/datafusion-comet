@@ -264,11 +264,15 @@ impl Stream for HandoffStream {
             .progress
             .as_ref()
             .is_some_and(|progress| progress.should_switch(&self.handoff.fallback));
-        let needed = sort_input_memory(
-            state.sort_memory_needed,
-            get_record_batch_memory_size(&batch),
-        );
-        if switch && try_reserve(&state.sort_memory, needed)? {
+        if switch
+            && try_reserve(
+                &state.sort_memory,
+                sort_input_memory(
+                    state.sort_memory_needed,
+                    get_record_batch_memory_size(&batch),
+                ),
+            )?
+        {
             state.switched = true;
             state.next = Some(batch);
             return Poll::Ready(None);
@@ -368,7 +372,7 @@ pub(super) fn sort_merge_join(
         template.on().to_vec(),
         template.filter().map(left_columns_first).transpose()?,
         template.join_type,
-        sort_options.clone(),
+        sort_options,
         template.null_equality(),
     )?);
     let plan: Arc<dyn ExecutionPlan> = match &template.projection {

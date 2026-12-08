@@ -3051,6 +3051,7 @@ trait CometHashJoin {
     // types that `CometSortMergeJoinExec` does.
     val sortMergeFallback =
       CometConf.COMET_EXEC_HASH_JOIN_SPILL_SORT_MERGE_FALLBACK_ENABLED.get(join.conf) &&
+        join.joinType == Inner &&
         (join.leftKeys ++ join.rightKeys).forall(key =>
           CometSortMergeJoinExec.supportedSortMergeJoinEqualType(key.dataType))
 

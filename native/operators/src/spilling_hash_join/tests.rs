@@ -53,6 +53,7 @@ use futures::{StreamExt, TryStreamExt};
 
 use super::fallback::{JoinProgress, ProbeHandoff};
 use super::source::batches_stream;
+use super::stream::{emits_build_rows_without_probe, emits_probe_rows_without_build};
 use super::{SortMergeFallback, SpillingHashJoinConfig, SpillingHashJoinExec};
 
 const JOIN_TYPES: [JoinType; 10] = [
@@ -382,20 +383,6 @@ async fn check_input(
         };
     }
     Ok(spilled)
-}
-
-fn emits_probe_rows_without_build(join_type: JoinType) -> bool {
-    matches!(
-        join_type,
-        JoinType::Right | JoinType::Full | JoinType::RightAnti | JoinType::RightMark
-    )
-}
-
-fn emits_build_rows_without_probe(join_type: JoinType) -> bool {
-    matches!(
-        join_type,
-        JoinType::Left | JoinType::Full | JoinType::LeftAnti | JoinType::LeftMark
-    )
 }
 
 fn limit(bytes: usize) -> SpillingHashJoinConfig {

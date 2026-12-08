@@ -100,7 +100,8 @@ struct Pair {
 enum Phase {
     /// Before the build side is read.
     Start(SendableRecordBatchStream, SendableRecordBatchStream),
-    /// Emitting the output of an inner join, or of the chunked fallback's final pass.
+    /// Emitting the output of an inner join, of a sort-merge join, or of the chunked fallback's
+    /// final pass.
     Running(SendableRecordBatchStream, After),
     /// Between spilled pairs.
     Next,
@@ -963,14 +964,27 @@ impl Driver {
     ) -> Result<()> {
         self.concat.free();
         self.sort_merge = true;
-        self.sort_merge_joins.add(1);
         // The inner join has dropped its hash table, and the build side is sorted in the memory
-        // reserved for the table and by the handoff. The build side stays held until the
-        // sort-merge join ends, and the order of its rows takes the table's place. The sort of the
-        // probe side reserves what it holds, from what the handoff releases here.
+        // reserved for the table and by the handoff.
+        self.run_sort_merge(build, probe, sort_memory, 0, after)
+    }
+
+    /// Sorts the row indices of `build`, which stays held until the sort-merge join of it with
+    /// `probe` ends, and starts that join. The order of the rows, and `extra` bytes, take the
+    /// place of `sort_memory` in `inner`, and the sort of the probe side reserves what it holds
+    /// from what is released here.
+    fn run_sort_merge(
+        &mut self,
+        build: RecordBatch,
+        probe: SendableRecordBatchStream,
+        sort_memory: MemoryReservation,
+        extra: usize,
+        after: After,
+    ) -> Result<()> {
+        self.sort_merge_joins.add(1);
         let build = SortedBuild::try_new(&self.spec.template, build)?;
+        self.inner.resize(build.order_size() + extra);
         drop(sort_memory);
-        self.inner.resize(build.order_size());
         let output = sort_merge_join(&self.spec.template, build, probe, Arc::clone(&self.context))?;
         self.phase = Phase::Running(output, after);
         Ok(())
@@ -1019,20 +1033,8 @@ impl Driver {
         let Some(batch) = build.read_as_one_batch(&self.build_reader).await? else {
             return internal_err!("a spill file that reads back as one batch did not");
         };
-        self.sort_merge_joins.add(1);
-        // As after a switch, the build side stays held until the join ends, with the order of its
-        // rows and the read-ahead in `inner`, and the probe side's sort reserves what it holds,
-        // from what is released here.
-        let build = SortedBuild::try_new(&self.spec.template, batch)?;
-        self.inner.resize(build.order_size() + read_ahead);
-        drop(sort);
-        let output = sort_merge_join(
-            &self.spec.template,
-            build,
-            probe.read(&self.probe_reader)?,
-            Arc::clone(&self.context),
-        )?;
-        self.phase = Phase::Running(output, After::Join);
+        let probe = probe.read(&self.probe_reader)?;
+        self.run_sort_merge(batch, probe, sort, read_ahead, After::Join)?;
         Ok(true)
     }
 
@@ -1131,7 +1133,7 @@ const OWN_METRICS: [&str; 10] = [
 ];
 
 /// Whether the join type emits probe rows that match no build row.
-fn emits_probe_rows_without_build(join_type: JoinType) -> bool {
+pub(super) fn emits_probe_rows_without_build(join_type: JoinType) -> bool {
     matches!(
         join_type,
         JoinType::Right | JoinType::Full | JoinType::RightAnti | JoinType::RightMark
@@ -1139,7 +1141,7 @@ fn emits_probe_rows_without_build(join_type: JoinType) -> bool {
 }
 
 /// Whether the join type emits build rows that match no probe row.
-fn emits_build_rows_without_probe(join_type: JoinType) -> bool {
+pub(super) fn emits_build_rows_without_probe(join_type: JoinType) -> bool {
     matches!(
         join_type,
         JoinType::Left | JoinType::Full | JoinType::LeftAnti | JoinType::LeftMark
