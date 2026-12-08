@@ -38,6 +38,7 @@ use datafusion_spark::function::map::{
 
 use crate::conversion_funcs::{java_float_string, JavaFloatString};
 use crate::float_semantics::{canonicalize_nan, normalize_float};
+use crate::nested_compaction::compact_nested_take_result;
 use crate::SparkError;
 
 /// Spark map construction for a top-level FLOAT or DOUBLE key.
@@ -245,7 +246,11 @@ impl SparkFloatMap {
                 }
                 make_array(out.freeze())
             }
-            Some(indices) => take(input.values, &Int32Array::from(indices), None)?,
+            // Arrow sizes nested child buffers from the average input width, including
+            // discarded values. Do not retain that reservation in a much smaller map.
+            Some(indices) => {
+                compact_nested_take_result(take(input.values, &Int32Array::from(indices), None)?)
+            }
             None => input.values.slice(first_value as usize, len),
         };
         let fields = vec![
@@ -379,6 +384,26 @@ mod tests {
             result.as_map().values().as_string::<i32>(),
             &StringArray::from(vec!["last", "last"])
         );
+    }
+
+    #[test]
+    fn last_win_releases_capacity_for_discarded_nested_values() -> Result<()> {
+        use crate::nested_compaction::test_util::{assert_compact, reference_gather};
+
+        let keys =
+            ListArray::from_iter_primitive::<Float64Type, _, _>([Some([Some(1.0), Some(1.0)]); 3]);
+        let lists = ListArray::from_iter_primitive::<arrow::datatypes::Int32Type, _, _>(
+            (0..3).flat_map(|i| [Some(vec![Some(0); 4096]), Some(vec![Some(i)])]),
+        );
+        let expected = reference_gather(&lists, &[Some(1), Some(3), Some(5)])?;
+        let values = sliced_rows(Arc::new(lists), [0, 2, 2, 2]);
+        let result = SparkFloatMap::default().build(&[Arc::new(keys), values], true, true)?;
+        assert_compact(
+            result.as_map().values().as_ref(),
+            expected.as_ref(),
+            "LAST_WIN",
+        );
+        Ok(())
     }
 
     #[test]

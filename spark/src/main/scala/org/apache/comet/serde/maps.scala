@@ -168,6 +168,11 @@ private object MapBuilderKeySupport {
     }
   }
 
+  val floatingPointNote: String =
+    "Top-level `FLOAT` and `DOUBLE` keys support both duplicate-key policies for array " +
+      "columns, supported literals and simple fixed-width constructors, subject to the " +
+      "input restrictions below."
+
   val nestedFloatingPointReason: String =
     "Spark compares a `FLOAT` or `DOUBLE` inside a struct or array key using SQL ordering, " +
       "where signed zeros are equal and all NaNs are equal. Comet's Rust map builders " +
@@ -269,8 +274,10 @@ object CometMapFromArrays
   override def getUnsupportedReasons(): Seq[String] =
     Seq(NullGuardSupport.nondeterministicReason)
 
+  override def hasConditionalNativeDefault: Boolean = true
+
   override def getCompatibleNotes(): Seq[String] =
-    Seq(MapKeyDedupPolicySupport.nullKeyReason)
+    Seq(MapBuilderKeySupport.floatingPointNote, MapKeyDedupPolicySupport.nullKeyReason)
 
   override def getSupportLevel(expr: MapFromArrays): SupportLevel =
     NullGuardSupport.nondeterministicChild(expr.children).getOrElse {
@@ -334,8 +341,10 @@ object CometMapFromEntries
       MapBuilderKeySupport.nestedFloatingPointReason,
       MapKeyDedupPolicySupport.incompatibleReason)
 
+  override def hasConditionalNativeDefault: Boolean = true
+
   override def getCompatibleNotes(): Seq[String] =
-    Seq(MapKeyDedupPolicySupport.nullKeyReason)
+    Seq(MapBuilderKeySupport.floatingPointNote, MapKeyDedupPolicySupport.nullKeyReason)
 
   override def getSupportLevel(expr: MapFromEntries): SupportLevel = {
     if (SupportLevel.containsType(expr.dataType.keyType, classOf[BinaryType])) {

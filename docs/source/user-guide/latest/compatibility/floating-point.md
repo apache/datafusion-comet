@@ -193,11 +193,15 @@ and task-local overrides are unsupported. To use different settings, plan a new 
 
 The Rust builders accept array columns, including arrays with variable-width values. They also
 accept directly supported array literals and simple constructors with fixed-width fields.
-`arrays_zip` can combine array columns and these constructors. If Spark folds one zip argument
-to an array literal, Comet dispatches the whole builder to avoid broadcasting the list across
-the batch. Comet also uses [codegen dispatch](expressions/map.md) for literals whose NaN bits
-Spark canonicalizes, other computed inputs, and struct or array keys containing a `FLOAT` or
-`DOUBLE`.
+`arrays_zip` can combine array columns and these constructors. It copies the input values
+before `LAST_WIN` discards duplicates. This can temporarily duplicate a large string column.
+Passing array columns directly to `map_from_arrays` avoids that copy, but the two builders
+differ in how they store distinct keys, as described above.
+
+If Spark folds one zip argument to an array literal, Comet dispatches the whole builder to
+avoid broadcasting the list across the batch. Comet also uses
+[codegen dispatch](expressions/map.md) for literals whose NaN bits Spark canonicalizes, other
+computed inputs, and struct or array keys containing a `FLOAT` or `DOUBLE`.
 
 If a values expression shares work with the rest of the projection, dispatching
 `map_from_arrays` alone can skip that work when the keys are null. In that case the projection
