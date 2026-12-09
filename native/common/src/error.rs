@@ -259,7 +259,7 @@ pub enum SparkError {
     /// `toSQLId` quotes them, with the requested fields in request order. Spark's message names no
     /// file, so `file_path` travels as a parameter for the 4.x shim's `FAILED_READ_FILE` wrapper.
     /// The schema adapter that finds the conflict knows no file, so it leaves `file_path` empty
-    /// and the footer check, which does, fills it in.
+    /// and the native Parquet scan fills in the file's Spark path.
     #[error("[PARQUET_FIELD_REQUESTED_MORE_THAN_ONCE] Requested fields {requested_fields} resolve to the same Parquet field {parquet_field}, which can be read only once. When \"spark.sql.parquet.fieldId.read.enabled\" is enabled, a requested field with a field ID is resolved by ID and any other requested field by name. Request the Parquet field only once, and refer to the resulting column more than once in the query instead.")]
     ParquetFieldRequestedMoreThanOnce {
         requested_fields: String,

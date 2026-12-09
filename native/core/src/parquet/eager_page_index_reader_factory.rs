@@ -94,7 +94,6 @@
 //! bring it back.
 
 use crate::parquet::datetime_rebase::stamp_int96_leaves;
-use crate::parquet::file_error_context::spark_file_path;
 use crate::parquet::parquet_support::SparkParquetOptions;
 use crate::parquet::schema_adapter::{
     check_file_conversions, RejectOnNonEmpty, NANOS_TIMESTAMP_KEY, REPEATED_PRIMITIVE_KEY,
@@ -666,7 +665,6 @@ impl AsyncFileReader for EagerPageIndexReader {
         // Forward decryption properties like `CachedParquetFileReader` does. Only override the
         // policy for non-encrypted opens; see module docs for why.
         let object_meta = self.partitioned_file.object_meta.clone();
-        let file_path = spark_file_path(&self.partitioned_file);
         let metadata_cache = Arc::clone(&self.metadata_cache);
         let store = Arc::clone(&self.store);
         let metadata_size_hint = self.metadata_size_hint;
@@ -802,9 +800,7 @@ impl AsyncFileReader for EagerPageIndexReader {
                 .map_err(|e| match e {
                     // Keep structured Spark errors directly inside the Parquet wrapper so
                     // the JNI error converter preserves Spark's exception type and class.
-                    DataFusionError::External(source) => {
-                        ParquetError::External(name_file(source, &file_path))
-                    }
+                    DataFusionError::External(source) => ParquetError::External(source),
                     other => ParquetError::External(Box::new(other)),
                 })?;
                 if *row_filters || has_nanos {
@@ -820,29 +816,6 @@ impl AsyncFileReader for EagerPageIndexReader {
             Ok(metadata)
         }
         .boxed()
-    }
-}
-
-/// Names `file_path` in the errors that the conversion check raises without a file, because the
-/// schema adapter that raises them checks a footer and knows nothing of the file it came from.
-fn name_file(
-    source: Box<dyn std::error::Error + Send + Sync>,
-    file_path: &str,
-) -> Box<dyn std::error::Error + Send + Sync> {
-    match source.downcast::<SparkError>() {
-        Ok(error) => match *error {
-            SparkError::ParquetFieldRequestedMoreThanOnce {
-                requested_fields,
-                parquet_field,
-                ..
-            } => Box::new(SparkError::ParquetFieldRequestedMoreThanOnce {
-                requested_fields,
-                parquet_field,
-                file_path: file_path.to_string(),
-            }),
-            other => Box::new(other),
-        },
-        Err(source) => source,
     }
 }
 
@@ -1762,77 +1735,6 @@ mod tests {
                 Some(SparkError::DuplicateFieldCaseInsensitive { .. })
             ),
             "unexpected error: {source}"
-        );
-    }
-
-    /// With the option on, the footer check of a file that holds a field two requested fields
-    /// select names that file in the error, and leaves the files that do not. The name is the path
-    /// Spark knows the file by when the scan kept it, and the object-store location otherwise.
-    #[tokio::test]
-    async fn conversion_check_names_the_file_of_a_field_requested_more_than_once() {
-        use crate::parquet::file_error_context::SparkFilePath;
-
-        let store = Arc::new(InMemory::new());
-        // `x` reads field id 1 and `a` reads the field named `a`: one field of `conflict`, two of
-        // `clean`.
-        let conflict = put_int_file(&store, "conflict.parquet", Some("1")).await;
-        let clean = put_int_file(&store, "clean.parquet", Some("2")).await;
-        let mut spark_named = put_int_file(&store, "spark_named.parquet", Some("1")).await;
-        spark_named.extensions.insert(SparkFilePath(Arc::from(
-            "file:///data/two%20files/spark_named.parquet",
-        )));
-        let id = |id: &str| -> std::collections::HashMap<String, String> {
-            [(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())].into()
-        };
-        let required = Arc::new(Schema::new(vec![
-            arrow::datatypes::Field::new("x", DataType::Int32, false).with_metadata(id("1")),
-            arrow::datatypes::Field::new("a", DataType::Int32, false),
-        ]));
-        let mut options =
-            SparkParquetOptions::new(datafusion_comet_spark_expr::EvalMode::Legacy, "UTC");
-        options.use_field_id = true;
-        options.fail_on_field_requested_more_than_once = true;
-        let runtime = datafusion::execution::runtime_env::RuntimeEnv::default();
-        let metrics = ExecutionPlanMetricsSet::new();
-        let metadata_for = |file: PartitionedFile| {
-            let factory = EagerPageIndexReaderFactory::new(
-                Arc::clone(&store) as Arc<dyn ObjectStore>,
-                runtime.cache_manager.get_file_metadata_cache(),
-                ScanIoSource::Local,
-                &metrics,
-            )
-            .with_conversion_check(Arc::clone(&required), options.clone(), false);
-            let mut reader = factory.create_reader(0, file, None, &metrics).unwrap();
-            async move { reader.get_metadata(None).await }
-        };
-        let file_path = |file: PartitionedFile| async move {
-            let ParquetError::External(source) = metadata_for(file)
-                .await
-                .expect_err("two requested fields select one file field")
-            else {
-                panic!("expected a structured Spark error");
-            };
-            match source.downcast_ref::<SparkError>() {
-                Some(SparkError::ParquetFieldRequestedMoreThanOnce {
-                    requested_fields,
-                    parquet_field,
-                    file_path,
-                }) => {
-                    assert_eq!(
-                        (requested_fields.as_str(), parquet_field.as_str()),
-                        ("`x`, `a`", "`a`")
-                    );
-                    file_path.clone()
-                }
-                _ => panic!("unexpected error: {source}"),
-            }
-        };
-
-        assert!(metadata_for(clean).await.is_ok());
-        assert_eq!(file_path(conflict).await, "conflict.parquet");
-        assert_eq!(
-            file_path(spark_named).await,
-            "file:///data/two%20files/spark_named.parquet"
         );
     }
 
