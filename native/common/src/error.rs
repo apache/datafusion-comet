@@ -242,11 +242,14 @@ pub enum SparkError {
 
     /// Multiple Parquet fields share the same field id when the read schema requested an
     /// id-based lookup. Mirrors Spark's `_LEGACY_ERROR_TEMP_2094`
-    /// (`foundDuplicateFieldInFieldIdLookupModeError`).
+    /// (`foundDuplicateFieldInFieldIdLookupModeError`). Spark's message names no file, so
+    /// `file_path` travels as a parameter for the 4.x shim's `FAILED_READ_FILE` wrapper. The
+    /// field resolver leaves it empty and the native Parquet scan fills in the file's Spark path.
     #[error("[_LEGACY_ERROR_TEMP_2094] Found duplicate field(s) by id: id={required_id} matches {matched_fields} in id-lookup mode")]
     DuplicateFieldByFieldId {
         required_id: i32,
         matched_fields: String,
+        file_path: String,
     },
 
     /// Two or more requested fields of one group, the root or a struct, resolve to the same
@@ -267,15 +270,17 @@ pub enum SparkError {
     /// The read schema carries Parquet field ids but the file carries none. Mirrors the runtime
     /// error raised in Spark's `ParquetReadSupport` when
     /// `spark.sql.parquet.fieldId.read.ignoreMissing` is false. Spark's message names no file,
-    /// so `file_path` travels as a parameter for the 4.x shim's `FAILED_READ_FILE` wrapper.
+    /// so `file_path` travels as a parameter for the 4.x shim's `FAILED_READ_FILE` wrapper. The
+    /// reader sets the file's object-store key, which the native Parquet scan replaces with the
+    /// file's Spark path.
     #[error("Spark read schema expects field Ids, but Parquet file schema doesn't contain any field Ids. Please remove the field ids from Spark schema or ignore missing ids by setting `spark.sql.parquet.fieldId.read.ignoreMissing = true`")]
     ParquetMissingFieldIds { file_path: String },
 
     /// Schema mismatch when reading a Parquet column under a requested schema
     /// that's incompatible with the physical column type. Translated by the JVM
-    /// shim into Spark's `SchemaColumnConvertNotSupportedException`. The
-    /// `file_path` may be empty when the rejection happens at planning time
-    /// (the schema adapter doesn't carry the file path).
+    /// shim into Spark's `SchemaColumnConvertNotSupportedException`. The schema
+    /// adapter leaves `file_path` empty and the native Parquet scan fills in the
+    /// file's Spark path.
     #[error("Parquet column cannot be converted in file {file_path}. Column: [{column}], Expected: {spark_type}, Found: {physical_type}")]
     ParquetSchemaConvert {
         file_path: String,
@@ -284,17 +289,19 @@ pub enum SparkError {
         spark_type: String,
     },
 
-    /// Overflow in Parquet's millis-to-micros conversion. The per-file reader fills in the
-    /// original Spark path before the JVM wraps this in cannotReadFilesError.
+    /// Overflow in Parquet's millis-to-micros conversion. The native Parquet scan replaces the
+    /// reader's path with the file's original Spark path before the JVM wraps this in
+    /// cannotReadFilesError.
     #[error("long overflow")]
     ParquetTimestampOverflow { file_path: String },
 
     /// A per-file read failure (corrupt footer/page, truncated/empty file, deleted file) raised by
     /// the native parquet reader / object_store. Classified by typed `DataFusionError` variant (no
     /// message matching) and translated by the JVM shim into Spark's `FAILED_READ_FILE`
-    /// (`QueryExecutionErrors.cannotReadFilesError`). `file_path` may be empty when the underlying
-    /// error doesn't carry it (only `object_store::Error::NotFound` does); the JVM side then fills
-    /// it from the per-task file list.
+    /// (`QueryExecutionErrors.cannotReadFilesError`). Classification leaves `file_path` empty and
+    /// the native Parquet scan fills in the failing file's Spark path. A read failure raised
+    /// outside that scan keeps it empty, and the JVM names the task's file only when the task
+    /// reads a single file.
     #[error("Encountered error while reading file {file_path}: {message}")]
     CannotReadFile { file_path: String, message: String },
 
@@ -676,10 +683,12 @@ impl SparkError {
             SparkError::DuplicateFieldByFieldId {
                 required_id,
                 matched_fields,
+                file_path,
             } => {
                 serde_json::json!({
                     "requiredId": required_id,
                     "matchedFields": matched_fields,
+                    "filePath": file_path,
                 })
             }
             SparkError::ParquetFieldRequestedMoreThanOnce {
