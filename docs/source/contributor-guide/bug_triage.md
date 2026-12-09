@@ -50,7 +50,7 @@ appropriate label from the table below.
 | Label               | Color  | Description                                                                          | Examples                                                              |
 | ------------------- | ------ | ------------------------------------------------------------------------------------ | --------------------------------------------------------------------- |
 | `priority:critical` | Red    | Data corruption, silent wrong results, security vulnerabilities                      | Wrong aggregation results, FFI data corruption, incorrect cast output |
-| `priority:high`     | Orange | Crashes, panics, segfaults, major functional breakage affecting production workloads | Native engine panic, JVM segfault, NPE on supported code path         |
+| `priority:high`     | Orange | Crashes, panics, segfaults, major functional breakage affecting production workloads | Rust panic, JVM segfault, NPE on supported code path                  |
 | `priority:medium`   | Yellow | Functional bugs, performance regressions, broken features that have workarounds      | Missing expression support, writer feature gaps, excessive spilling   |
 | `priority:low`      | Green  | Minor issues, test-only failures, tooling, CI flakes, cosmetic issues                | Flaky CI test, build script edge case, documentation generator bug    |
 
@@ -58,14 +58,40 @@ appropriate label from the table below.
 
 Use this decision tree:
 
-1. **Can this bug cause silent wrong results?** If yes → `priority:critical`. These are the most
+1. **Can this bug cause silent wrong results?** If yes → `priority:critical`, unless it is an edge
+   case (see [Edge Cases](#edge-cases)), in which case → `priority:medium`. These are the most
    dangerous bugs because users may not notice the incorrect output.
-2. **Does this bug crash the JVM or native engine?** If yes → `priority:high`. Crashes are
+2. **Does this bug crash the JVM or native code?** If yes → `priority:high`. Crashes are
    disruptive but at least visible to the user.
 3. **Does this bug break a feature or cause significant performance degradation?** If yes →
    `priority:medium`. The user can work around it (e.g., falling back to Spark) but it impacts
    the value of Comet.
 4. **Everything else** → `priority:low`. Test failures, CI issues, tooling, and cosmetic problems.
+
+### Edge Cases
+
+Many correctness bugs are found by audits, fuzzing, and differential tests rather than by users.
+Some of them need inputs that real workloads do not produce. A silent wrong result is
+`priority:medium` rather than `priority:critical` when every input that triggers it falls into one
+of these groups:
+
+- **Historical timezone rules:** transitions that no current tzdb rule produces, local mean time
+  offsets, or DST gaps that straddle midnight.
+- **Values no real schema holds:** negative decimal scales, more than 38 digits, widths or counts
+  above 2^30, or years outside 0001 to 9999.
+- **Configs a production job does not set:** `spark.sql.legacy.*` keys, internal or `testing`
+  category keys, or optimizer rules turned off.
+- **Unusual schemas or file layouts:** column names that differ only in case, duplicate field
+  names, two object stores that share a path, or Parquet files that no mainstream writer produces.
+- **Malformed queries that Spark still accepts:** for example, a window frame whose lower bound is
+  after its upper bound.
+
+Judge the whole set of inputs that trigger the bug, not the example in the issue. A bug shown with
+a 1919 date is still critical if a current timezone rule triggers it too.
+
+The bug stays `priority:critical` when a user hit it on a real workload, when the trigger is a
+common sentinel value such as `9999-12-31`, `1900-01-01`, or `0001-01-01`, or when you cannot tell
+whether it is an edge case.
 
 ### Escalation Triggers
 
@@ -73,6 +99,8 @@ A bug should be escalated to a higher priority if:
 
 - A `priority:high` crash is discovered to also produce wrong results silently in some cases →
   escalate to `priority:critical`
+- A `priority:medium` edge case is hit by a user on a real workload → escalate to
+  `priority:critical`
 - A `priority:medium` bug is reported by multiple users or affects a common workload → consider
   escalating to `priority:high`
 - A `priority:low` CI flake is blocking PR merges consistently → escalate to `priority:medium`
@@ -85,7 +113,7 @@ help contributors find bugs in their area of expertise.
 | Label              | Description                               |
 | ------------------ | ----------------------------------------- |
 | `area:writer`      | Native writer (Parquet and other formats) |
-| `area:shuffle`     | Shuffle (JVM and native)                  |
+| `area:shuffle`     | Shuffle (JVM and native shuffle)          |
 | `area:aggregation` | Hash aggregates, aggregate expressions    |
 | `area:scan`        | Data source scan (Parquet, CSV, Iceberg)  |
 | `area:expressions` | Expression evaluation                     |
@@ -150,7 +178,7 @@ When fixing correctness bugs, always add a regression test that verifies the out
 
 ### Crash Bugs (`priority:high`)
 
-These are bugs where the native engine panics, segfaults, or throws an unhandled exception.
+These are bugs where native code panics, segfaults, or throws an unhandled exception.
 Common patterns include:
 
 - **All-scalar inputs:** Some expressions assume at least one columnar input and panic when all
