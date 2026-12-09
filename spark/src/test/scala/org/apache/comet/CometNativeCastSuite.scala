@@ -1759,6 +1759,12 @@ class CometNativeCastSuite
         "2020-01-01T12:34:56-08:00",
         // Single-digit hour offset (extract_offset_suffix supports ±H:MM)
         "2020-01-01T12:34:56+5:30",
+        // Second-precision offsets, the forms Java's ZoneOffset.of accepts
+        "2020-01-01T12:34:56+08:00:30",
+        "2020-01-01T12:34:56-01:30:15",
+        "2020-01-01T12:34:56+080030",
+        // Spark rejects a short minute or second segment once seconds are present
+        "2020-01-01T12:34:56+8:0:3",
         // T-prefixed time-only with colon
         "T12:34",
         "T12:34:56",
@@ -1852,6 +1858,9 @@ class CometNativeCastSuite
           "2020-06-15T12:30:00+05:30",
           "2020-06-15T12:30:00-08:00",
           "2020-06-15T12:30:00 UTC",
+          "2020-06-15T12:30:00+08:00:30",
+          "2020-06-15T12:30:00-01:30:15",
+          "2020-06-15T12:30:00+8:0:3",
           "2024-03-10 02:30:00",
           "2024-11-03 01:30:00",
           "not a timestamp",
@@ -2284,6 +2293,32 @@ class CometNativeCastSuite
       checkSparkAnswerAndOperator(
         "SELECT CAST(s AS struct<field1:string, field2:string>) AS new_struct FROM tab1")
     }
+  }
+
+  test("cast to a struct with duplicate field names is unsupported") {
+    val sourceType = StructType(Seq(StructField("p", IntegerType), StructField("q", IntegerType)))
+    val duplicateTarget =
+      StructType(Seq(StructField("x", IntegerType), StructField("x", IntegerType)))
+    val uniqueTarget =
+      StructType(Seq(StructField("x", IntegerType), StructField("y", IntegerType)))
+    val reason = CometCast.duplicateStructFieldNamesReason
+
+    Seq(
+      sourceType -> duplicateTarget,
+      DataTypes.NullType -> duplicateTarget,
+      ArrayType(DataTypes.NullType) -> ArrayType(duplicateTarget),
+      ArrayType(sourceType) -> ArrayType(duplicateTarget),
+      MapType(StringType, sourceType) -> MapType(StringType, duplicateTarget)).foreach {
+      case (fromType, toType) =>
+        assert(
+          CometCast.isSupported(fromType, toType, None, CometEvalMode.LEGACY) ==
+            Unsupported(Some(reason)))
+    }
+    assert(
+      CometCast
+        .isSupported(sourceType, uniqueTarget, None, CometEvalMode.LEGACY)
+        .isInstanceOf[Compatible])
+
   }
 
   test("cast between decimals with different precision and scale") {

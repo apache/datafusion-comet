@@ -28,12 +28,12 @@ import org.apache.spark.{CometListenerBusUtils, SparkConf, SparkThrowable}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
 import org.apache.spark.sql.{Column, CometTestBase, DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.expressions.{Cast, Literal}
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateMode, Corr, Final, Partial, PartialMerge, RegrR2}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateMode, CollectSet, Corr, Final, Partial, PartialMerge, RegrR2}
 import org.apache.spark.sql.catalyst.optimizer.EliminateSorts
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, RangePartitioning}
 import org.apache.spark.sql.comet.{CometBaseAggregateExec, CometFilterExec, CometHashAggregateExec, CometNativeExec, CometProjectExec, CometSortAggregateExec, CometSortExec, CometSortMergeJoinExec}
 import org.apache.spark.sql.comet.execution.shuffle.{CometColumnarShuffle, CometNativeShuffle, CometShuffleExchangeExec}
-import org.apache.spark.sql.execution.{LocalTableScanExec, SparkPlan}
+import org.apache.spark.sql.execution.{LocalTableScanExec, SortExec, SparkPlan}
 import org.apache.spark.sql.execution.SQLExecution
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AdaptiveSparkPlanHelper, ShuffleQueryStageExec}
 import org.apache.spark.sql.execution.aggregate.{BaseAggregateExec, HashAggregateExec, ObjectHashAggregateExec, SortAggregateExec}
@@ -44,7 +44,7 @@ import org.apache.spark.sql.types.{ArrayType, DataTypes, StructField, StructType
 
 import org.apache.comet.CometConf
 import org.apache.comet.CometConf.COMET_EXEC_STRICT_FLOATING_POINT
-import org.apache.comet.CometSparkSessionExtensions.{isSpark35Plus, isSpark40Plus, isSpark41Plus}
+import org.apache.comet.CometSparkSessionExtensions.{isSpark35Plus, isSpark40Plus, isSpark41Plus, isSpark42Plus}
 import org.apache.comet.rules.CometExecRule
 import org.apache.comet.serde.{CometCorr, CometRegrR2, ExprOuterClass, RegrSparkVersions}
 import org.apache.comet.testing.{DataGenOptions, FuzzDataGenerator, ParquetGenerator, SchemaGenOptions}
@@ -460,6 +460,42 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
       classOf[LocalTableScanExec])
   }
 
+  test("grouped collect_list and collect_set over non-nullable nested fields") {
+    withTempPath { path =>
+      spark
+        .createDataFrame((0 until 32768).map { i =>
+          (i % 4096, i % 8192, s"${i % 8192}-" + "x" * 256)
+        })
+        .coalesce(1)
+        .write
+        .parquet(path.getAbsolutePath)
+      withParquetTable(path.getAbsolutePath, "tbl") {
+        // The literal and coalesce create required fields after the Parquet scan, which
+        // otherwise widens field nullability. Sorting removes collect order differences.
+        val struct = "named_struct('flag', true, 'id', coalesce(_2, 0), 'value', _3)"
+        // This reuses the helper for its AQE-off and single-shuffle-partition settings, which are
+        // what make the query reproduce the mismatch: Spark's defaults insert a shuffle-boundary
+        // cast that hides it. The helper's memory settings are not here to force spilling —
+        // neither stage spills on this fixture at any pool size tried (4 MiB, 2 MiB, 400 KiB), and
+        // shrinking the pool past the Final state's first allocation fails the task with
+        // "Additional allocation failed for FinalHashAggregateStream[0]" instead of spilling. The
+        // assertion is therefore native execution plus the answer. The ungrouped Accumulator path
+        // is covered by collect_list.sql and collect_set.sql.
+        withDistinctMergeMemoryPressure {
+          Seq(struct, s"array($struct)").foreach { value =>
+            val df = sql(s"""
+              SELECT _1, sort_array(collect_list(s)), sort_array(collect_set(s))
+              FROM (
+                SELECT _1, $value AS s
+                FROM tbl
+              ) GROUP BY _1""")
+            checkSparkAnswerAndOperator(df, Seq(classOf[CometHashAggregateExec]))
+          }
+        }
+      }
+    }
+  }
+
   test("grouped collect_list/collect_set over nulls, duplicates and several batches") {
     // Grouped collect_list/collect_set are served by a native GroupsAccumulator rather than one
     // boxed accumulator per group, so the group's identity travels with each row instead of being
@@ -560,6 +596,126 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
           assert(
             cometPlan.toString.contains(s"merge_$name"),
             s"Expected $name PartialMerge stage to run natively; plan:\n$cometPlan")
+        }
+      }
+    }
+  }
+
+  test("float collect_set merges Spark partials natively on Spark 4.2 (issue #7203)") {
+    assume(isSpark42Plus, "Spark 4.2 normalizes floating-point collect_set buffers")
+    // SQL fixtures cover the answers and fallback matrix. This mixed plan needs operator exclusions
+    // and assertions on the consumed plan, which a plain SQL query directive cannot express.
+    for {
+      adaptive <- Seq(false, true)
+      objectHash <- Seq(false, true)
+    } {
+      withSQLConf(
+        COMET_EXEC_STRICT_FLOATING_POINT.key -> "false",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+        SQLConf.USE_OBJECT_HASH_AGG.key -> objectHash.toString,
+        SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+        CometConf.COMET_EXEC_LOCAL_TABLE_SCAN_ENABLED.key -> "false") {
+        val data = Seq(
+          (1, 1, Some(Double.NaN)),
+          (1, 2, Some(Double.NaN)),
+          (1, 3, Some(-0.0d)),
+          (1, 4, Some(0.0d)),
+          (1, 5, Some(1.0d)),
+          (1, 6, None),
+          (2, 1, None))
+        val df = data
+          .toDF()
+          .groupBy("_1")
+          .agg(
+            count_distinct(col("_2")),
+            sort_array(collect_set(col("_3").cast("FLOAT"))),
+            sort_array(collect_set(col("_3"))))
+        val (_, plan) = checkSparkAnswerAndOperator(
+          df,
+          Seq(classOf[CometBaseAggregateExec]),
+          classOf[ObjectHashAggregateExec],
+          classOf[SortAggregateExec],
+          classOf[SortExec],
+          classOf[LocalTableScanExec])
+        assert(collect(plan) { case s: LocalTableScanExec => s }.nonEmpty, plan)
+        val nativeAggregates = collect(plan) { case a: CometBaseAggregateExec => a }
+        val sparkAggregates = collect(plan) { case a: BaseAggregateExec => a }
+        assert(nativeAggregates.exists(_.modes.contains(PartialMerge)), plan)
+        assert(nativeAggregates.exists(_.modes.contains(Final)), plan)
+        assert(!nativeAggregates.exists(_.modes == Seq(Partial)), plan)
+        assert(sparkAggregates.nonEmpty, plan)
+        assert(sparkAggregates.forall(_.aggregateExpressions.forall(_.mode == Partial)), plan)
+      }
+    }
+  }
+
+  test("nested float collect_set preserves DISTINCT paths (issue #7203)") {
+    // SQL fixtures check native input. Also consume Spark's serialized complex partial buffers,
+    // and ensure the existing strict-mode fallback is not bypassed by the scalar-only guard.
+    val data = Seq(
+      (1, 1, Some(Double.NaN)),
+      (1, 2, Some(Double.NaN)),
+      (1, 3, Some(-0.0d)),
+      (1, 4, Some(0.0d)),
+      (1, 5, Some(1.0d)),
+      (1, 6, None),
+      (2, 1, None))
+    val local = data.toDF("grp", "id", "d")
+    withTempPath { path =>
+      local.write.parquet(path.getCanonicalPath)
+      for {
+        adaptive <- Seq(false, true)
+        strict <- Seq(false, true)
+        sparkPartial <- Seq(false, true)
+      } {
+        withSQLConf(
+          COMET_EXEC_STRICT_FLOATING_POINT.key -> strict.toString,
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+          SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+          CometConf.COMET_EXEC_LOCAL_TABLE_SCAN_ENABLED.key -> "false") {
+          val input = if (sparkPartial) local else spark.read.parquet(path.getCanonicalPath)
+          val query = input
+            .groupBy("grp")
+            .agg(
+              count_distinct(col("id")),
+              expr("sort_array(transform(collect_set(array(d)), x -> CAST(x AS STRING)))"),
+              expr("sort_array(transform(collect_set(named_struct('v', d)), " +
+                "x -> CAST(x AS STRING)))"))
+          val (_, plan) = if (strict && !isSpark42Plus) {
+            checkSparkAnswerAndFallbackReason(query, "not fully compatible with Spark")
+          } else {
+            checkSparkAnswerAndOperator(
+              query,
+              Seq(classOf[CometBaseAggregateExec]),
+              classOf[ObjectHashAggregateExec],
+              classOf[SortAggregateExec],
+              classOf[LocalTableScanExec])
+          }
+          val nativeCollect = collect(plan) {
+            case a: CometBaseAggregateExec
+                if a.aggregateExpressions.exists(_.aggregateFunction.isInstanceOf[CollectSet]) =>
+              a
+          }
+          val sparkCollect = collect(plan) {
+            case a: BaseAggregateExec
+                if a.aggregateExpressions.exists(_.aggregateFunction.isInstanceOf[CollectSet]) =>
+              a
+          }
+          if (strict && !isSpark42Plus) {
+            assert(nativeCollect.isEmpty, plan)
+            assert(
+              sparkCollect.exists(_.aggregateExpressions.exists(_.mode == PartialMerge)),
+              plan)
+          } else {
+            val modes = nativeCollect.flatMap(_.aggregateExpressions.collect {
+              case a if a.aggregateFunction.isInstanceOf[CollectSet] => a.mode
+            })
+            assert(modes.contains(PartialMerge), plan)
+            assert(modes.contains(Final), plan)
+            assert(modes.contains(Partial) == !sparkPartial, plan)
+            assert(sparkCollect.nonEmpty == sparkPartial, plan)
+            assert(sparkCollect.forall(_.aggregateExpressions.forall(_.mode == Partial)), plan)
+          }
         }
       }
     }
