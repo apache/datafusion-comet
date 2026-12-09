@@ -3236,22 +3236,9 @@ class CometInMemoryCacheSuite extends CometTestBase {
   }
 
   test("Comet in-memory cache releases its vectors when a column fails to decode") {
-    // Reading a batch allocates twice before anything can go wrong: the root that receives the
-    // projected columns, and the off-heap body the selected buffers are copied into. A column
-    // that fails to decompress throws between the two, and neither is reachable from anywhere
-    // else -- the holder is published to the task-completion listener only once its constructor
-    // returns -- so a failure that does not release them leaks off-heap for the life of the
-    // executor.
-    //
-    // Two corruption points, because they fail at different depths. Taking out a column's first
-    // buffer fails before anything of that column has been decompressed. Taking out only the last
-    // buffer of a string column -- whose offsets and data are separately compressed -- decompresses
-    // one buffer into a fresh allocation and then throws on the next, leaving that allocation
-    // reachable from nothing the failure path can see. The second is the one that catches a leak
-    // in `VectorLoader`; the first is the one that catches a cleanup path releasing the shared
-    // body twice. Both run over a multi-chunk payload too, where the copy into the body walks
-    // several chunks before the failure, and under each codec that compresses, since each fails
-    // in a decoder of its own.
+    // Projection.load decompresses buffers before it returns a root to the task. On failure
+    // it must release both the copied body and any buffers it already decompressed. Exercise
+    // failure at the start of a column and partway through a string's offsets and data.
     for {
       codec <- Seq("zstd", "lz4")
       (_, chunkSize) <- chunkSizes
@@ -3265,26 +3252,39 @@ class CometInMemoryCacheSuite extends CometTestBase {
         val cases = Seq(
           (
             "a column's first buffer",
-            // Corrupt the second selected column, so the first is copied out successfully first.
+            // The first column has already decoded when the second one fails.
             (b: CachedBatch) => CometCachedBatchHelper.corruptColumn(b, cacheSchema, 1),
-            Seq(relation.output(0), relation.output(1))),
+            Seq(0, 1)),
           (
             "a string column's trailing buffer",
             (b: CachedBatch) =>
               CometCachedBatchHelper.corruptTrailingBuffer(b, cacheSchema, stringIdx),
-            Seq(relation.output(stringIdx))))
+            Seq(stringIdx)))
 
         cases.foreach { case (where, corrupt, selected) =>
           CometCachedBatchHelper.restorePayloads(batches, pristine)
           batches.foreach(corrupt)
 
-          val before = CometArrowAllocator.getAllocatedMemory
+          // Check the error that reaches Spark, including the guard against a double release.
           interceptDecodeFailure {
-            decodedRowCount(relation, batches, selected)
+            decodedRowCount(relation, batches, selected.map(relation.output))
           }
-          assert(
-            CometArrowAllocator.getAllocatedMemory == before,
-            s"everything allocated before a failure in $where under $codec must be released")
+
+          // Other tasks can release memory from the shared root during the failed Spark job.
+          // Decode the same corrupt payload with a child that accounts only for this load.
+          val allocator = CometArrowAllocator.newChildAllocator("failed-decode", 0, Long.MaxValue)
+          try {
+            interceptDecodeFailure {
+              CometCachedBatchHelper
+                .load(batches.head, cacheSchema, selected.toArray, allocator)
+                .close()
+            }
+            assert(
+              allocator.getAllocatedMemory == 0,
+              s"everything allocated before a failure in $where under $codec must be released")
+          } finally {
+            allocator.close()
+          }
         }
       }
     }
