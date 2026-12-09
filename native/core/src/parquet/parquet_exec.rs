@@ -18,7 +18,7 @@
 use crate::execution::operators::ExecutionError;
 use crate::parquet::eager_page_index_reader_factory::{EagerPageIndexReaderFactory, ScanIoSource};
 use crate::parquet::encryption_support::{CometEncryptionConfig, ENCRYPTION_FACTORY_ID};
-use crate::parquet::file_error_context::ParquetErrorContext;
+use crate::parquet::file_error_context::{ParquetErrorContext, SparkReaderBatchSize};
 use crate::parquet::name_fold::fold_schema_names;
 use crate::parquet::parquet_support::{
     object_store_authority, ObjectStoreBackend, SparkParquetOptions,
@@ -122,6 +122,11 @@ pub(crate) fn init_datasource_exec(
         encryption_enabled,
         &session_config.options().execution.parquet,
     );
+    spark_parquet_options.spark_timestamp_batches = file_groups
+        .iter()
+        .flatten()
+        .next()
+        .is_some_and(|file| file.extensions.get::<SparkReaderBatchSize>().is_some());
     spark_parquet_options.use_field_id = use_field_id;
     // Spark can discard filtered-out values before timestamp conversion using statistics,
     // dictionary, and row-level filters. Comet cannot mirror every pruning path, so applying

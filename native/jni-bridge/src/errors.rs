@@ -996,7 +996,7 @@ fn spark_error_with_file_path(error: &SparkError, file_path: &str) -> Option<Spa
 /// The file path of a per-file scan error, or `None` for any other error.
 fn scan_file_path_mut(error: &mut SparkError) -> Option<&mut String> {
     match error {
-        SparkError::ParquetTimestampOverflow { file_path }
+        SparkError::ParquetTimestampOverflow { file_path, .. }
         | SparkError::ParquetSchemaConvert { file_path, .. }
         | SparkError::ParquetMissingFieldIds { file_path }
         | SparkError::DuplicateFieldByFieldId { file_path, .. }
@@ -2082,6 +2082,7 @@ mod tests {
             },
             SparkError::ParquetTimestampOverflow {
                 file_path: key.to_string(),
+                batch_aligned: true,
             },
         ];
         for error in errors {

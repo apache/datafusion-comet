@@ -21,8 +21,9 @@ use std::sync::Arc;
 
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
-use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder};
+use datafusion::physical_plan::filter::FilterExecBuilder;
 use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion_comet_operators::CometFilterExec;
 use datafusion_comet_proto::spark_operator::Operator;
 use jni::objects::{Global, JObject};
 
@@ -65,7 +66,7 @@ impl OperatorBuilder for ProjectionBuilder {
             .collect();
 
         let mut exprs = ProjectionExprs::from(exprs?);
-        if let Some(filter) = child.native_plan.downcast_ref::<FilterExec>() {
+        if let Some(filter) = CometFilterExec::as_filter(child.native_plan.as_ref()) {
             if exprs.iter().all(|expr| expr.expr.is::<Column>()) {
                 let indices = exprs.column_indices();
                 if indices.len() < child.schema().fields().len() {
@@ -76,7 +77,11 @@ impl OperatorBuilder for ProjectionBuilder {
                     let filter = FilterExecBuilder::from(filter)
                         .apply_projection(Some(indices))?
                         .build()?;
-                    Arc::make_mut(&mut child).native_plan = Arc::new(filter);
+                    Arc::make_mut(&mut child).native_plan =
+                        match child.native_plan.downcast_ref::<CometFilterExec>() {
+                            Some(wrapper) => Arc::new(wrapper.with_filter(filter)),
+                            None => Arc::new(filter),
+                        };
                 }
             }
         }

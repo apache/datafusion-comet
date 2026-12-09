@@ -79,7 +79,9 @@ use datafusion::{
     },
     prelude::SessionContext,
 };
-use datafusion_comet_operators::{range_exec, range_sort_expr, ExpandExec, SampleExec};
+use datafusion_comet_operators::{
+    range_exec, range_sort_expr, CometFilterExec, ExpandExec, SampleExec,
+};
 use datafusion_comet_spark_expr::{
     create_comet_physical_fun, create_comet_physical_fun_with_eval_mode, BinaryOutputStyle,
     BloomFilterMightContain, CheckedBinaryExpr, CsvWriteOptions, EvalMode, SparkArraysZipFunc,
@@ -90,7 +92,9 @@ use iceberg::expr::Bind;
 
 use crate::execution::operators::ExecutionError::GeneralError;
 use crate::execution::spark_plan::SparkPlan;
-use crate::parquet::file_error_context::SparkFilePath;
+use crate::parquet::file_error_context::{
+    streams_checked_nested_timestamps, SparkFilePath, SparkReaderBatchSize,
+};
 use crate::parquet::objectstore::s3_blob_fs_support::normalize_object_store_url;
 use crate::parquet::objectstore::url_redaction::display_file_path;
 use crate::parquet::parquet_support::{
@@ -450,7 +454,7 @@ impl PhysicalPlanner {
         common: &spark_operator::NativeScanCommon,
         object_store_url: ObjectStoreUrl,
         object_store_backend: ObjectStoreBackend,
-        files: Vec<PartitionedFile>,
+        mut files: Vec<PartitionedFile>,
         rebase_from_file_metadata: bool,
         datetime_rebase_mode_in_read: &str,
         int96_rebase_mode_in_read: &str,
@@ -515,6 +519,16 @@ impl PhysicalPlanner {
 
         let default_values = self.parse_default_values(common, &required_schema)?;
 
+        let size = common.parquet_reader_batch_size.unwrap_or_default();
+        if size > 0 {
+            let size = Arc::new(SparkReaderBatchSize {
+                spark: size as usize,
+                comet: self.session_ctx.copied_config().batch_size(),
+            });
+            for file in &mut files {
+                file.extensions.insert_arc(Arc::clone(&size));
+            }
+        }
         let file_groups: Vec<Vec<PartitionedFile>> = vec![files];
 
         let scan = init_datasource_exec(
@@ -1701,13 +1715,18 @@ impl PhysicalPlanner {
                 let predicate =
                     self.create_expr(filter.predicate.as_ref().unwrap(), child.schema())?;
 
-                // FilterExec merges its output up to its own batch size, 8192 rows by default.
-                // Use the session batch size so it doesn't build batches bigger than that.
-                let filter: Arc<dyn ExecutionPlan> = Arc::new(
-                    FilterExecBuilder::new(predicate, Arc::clone(&child.native_plan))
-                        .with_batch_size(self.session_ctx.copied_config().batch_size())
-                        .build()?,
-                );
+                let filter = FilterExecBuilder::new(predicate, Arc::clone(&child.native_plan))
+                    .with_batch_size(self.session_ctx.copied_config().batch_size())
+                    .build()?;
+                let filter: Arc<dyn ExecutionPlan> =
+                    if streams_checked_nested_timestamps(child.native_plan.as_ref()) {
+                        Arc::new(
+                            CometFilterExec::from_datafusion(filter)
+                                .with_deferred_timestamp_overflow(),
+                        )
+                    } else {
+                        Arc::new(filter)
+                    };
 
                 Ok((
                     scans,
