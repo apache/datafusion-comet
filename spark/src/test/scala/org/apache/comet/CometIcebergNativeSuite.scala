@@ -3539,8 +3539,9 @@ class CometIcebergNativeSuite
   // can match such a file's nested fields to the table's, so a struct's fields read as NULL.
   // Spark's reader gives them fallback readers; iceberg-rust, since apache/iceberg-rust#3437,
   // treats them as absent, whether the struct is read whole or pruned, sits in a map value, or
-  // has field names that differ from the table's. Top-level columns still read. A list of
-  // structs is the one shape the readers still disagree on (#6794).
+  // has field names that differ from the table's. Top-level columns still read. The readers
+  // agree when the file stores the struct as required. They still disagree on an optional
+  // struct and on a list of structs (#6794).
   test("nested fields of data files without field ids read as NULL, as in Spark") {
     assume(icebergAvailable, "Iceberg not available in classpath")
 
@@ -3562,7 +3563,8 @@ class CometIcebergNativeSuite
                 AS s,
               array(named_struct('x', CAST(id AS INT), 'pad', repeat('y', 50))) AS items,
               map('k', named_struct('v', CAST(id AS INT))) AS m,
-              named_struct('p', CAST(id AS INT), 'q', CAST(-id AS INT)) AS r
+              named_struct('p', CAST(id AS INT), 'q', CAST(-id AS INT)) AS r,
+              map('k', IF(id < 0, NULL, named_struct('v', CAST(id AS INT)))) AS om
             FROM range(100)
           """)
           .coalesce(1)
@@ -3576,7 +3578,8 @@ class CometIcebergNativeSuite
             s STRUCT<a: INT, pad: STRING, b: INT>,
             items ARRAY<STRUCT<x: INT, pad: STRING>>,
             m MAP<STRING, STRUCT<v: INT>>,
-            r STRUCT<a: INT, b: INT>
+            r STRUCT<a: INT, b: INT>,
+            om MAP<STRING, STRUCT<v: INT>>
           ) USING iceberg
         """)
         try {
@@ -3605,7 +3608,8 @@ class CometIcebergNativeSuite
           spark.sql(
             s"ALTER TABLE $table UNSET TBLPROPERTIES IF EXISTS ('schema.name-mapping.default')")
 
-          // Both readers agree, with the struct read whole and read pruned.
+          // Spark writes `named_struct` as a required group, so both readers agree, with the
+          // struct read whole and read pruned.
           Seq(
             s"SELECT id, s FROM $table ORDER BY id",
             s"SELECT id, s.b FROM $table ORDER BY id",
@@ -3640,6 +3644,27 @@ class CometIcebergNativeSuite
             val vanilla = spark.sql(listQuery).collect()
             assert(
               vanilla.length == 100 && vanilla.forall(_.getSeq[Any](0).isEmpty),
+              vanilla.take(3).mkString(","))
+          }
+          // An optional struct, here a nullable map value: Spark's reader returns NULL for the
+          // struct itself, the native read returns the struct with its fields NULL.
+          val optionalQuery = s"SELECT om['k'] FROM $table ORDER BY id"
+          Seq(true, false).foreach { pruneNestedFields =>
+            withSQLConf(
+              CometConf.COMET_ICEBERG_NESTED_SCHEMA_PRUNING_ENABLED.key ->
+                pruneNestedFields.toString) {
+              val df = spark.sql(optionalQuery)
+              val native = df.collect()
+              assertSingleNativeScan(df.queryExecution.executedPlan)
+              assert(
+                native.length == 100 && native.forall(_.getStruct(0) == Row(null)),
+                native.take(3).mkString(","))
+            }
+          }
+          withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+            val vanilla = spark.sql(optionalQuery).collect()
+            assert(
+              vanilla.length == 100 && vanilla.forall(_.isNullAt(0)),
               vanilla.take(3).mkString(","))
           }
 
