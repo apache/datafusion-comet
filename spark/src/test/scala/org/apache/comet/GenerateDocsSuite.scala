@@ -24,8 +24,7 @@ import java.nio.charset.StandardCharsets
 
 import org.scalatest.funsuite.AnyFunSuite
 
-import org.apache.spark.sql.comet.util.Utils
-
+import org.apache.comet.CometSparkSessionExtensions.isSpark41Plus
 import org.apache.comet.expressions.CometEvalMode
 import org.apache.comet.serde.{CometMakeTimestamp, CometRLike, CometToUnixTimestamp, NativeOptInAvailable}
 
@@ -152,24 +151,23 @@ class GenerateDocsSuite extends AnyFunSuite {
         }
         .toMap
 
-      Utils.defaultTimeType match {
-        case Some(_) =>
-          val timeIdx = headers.indexOf("time")
-          assert(timeIdx >= 0, s"Expected time column in $mode cast matrix")
-          val timeRow =
-            dataRows.getOrElse("time", fail(s"Expected time row in $mode cast matrix"))
-          assert(timeRow(timeIdx) == "-")
+      if (isSpark41Plus) {
+        val timeIdx = headers.indexOf("time")
+        assert(timeIdx >= 0, s"Expected time column in $mode cast matrix")
+        val timeRow =
+          dataRows.getOrElse("time", fail(s"Expected time row in $mode cast matrix"))
+        assert(timeRow(timeIdx) == "-")
 
-          val stringIdx = headers.indexOf("string")
-          assert(stringIdx >= 0)
-          assert(timeRow(stringIdx) == "U")
-          assert(dataRows("string")(timeIdx) == "U")
+        val stringIdx = headers.indexOf("string")
+        assert(stringIdx >= 0)
+        assert(timeRow(stringIdx) == "U")
+        assert(dataRows("string")(timeIdx) == "U")
 
-          assert(timeRow.forall(Set("-", "N/A", "U").contains))
-          assert(dataRows.values.forall(row => Set("-", "N/A", "U").contains(row(timeIdx))))
-        case None =>
-          assert(!headers.contains("time"))
-          assert(!dataRows.contains("time"))
+        assert(timeRow.forall(Set("-", "N/A", "U").contains))
+        assert(dataRows.values.forall(row => Set("-", "N/A", "U").contains(row(timeIdx))))
+      } else {
+        assert(!headers.contains("time"))
+        assert(!dataRows.contains("time"))
       }
     }
   }
