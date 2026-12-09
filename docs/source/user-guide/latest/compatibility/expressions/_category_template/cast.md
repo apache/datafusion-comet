@@ -271,9 +271,9 @@ or `LongType` is not supported natively in any eval mode. The native kernels div
 
 ## TimeType Casts (Spark 4.1+)
 
-Casts involving `TimeType` (including casts between `TimeType` precisions and complex types
-containing `TimeType`) have no native implementation in Comet and are reported as `Unsupported`.
-By default, Comet runs these casts in the Comet pipeline through codegen dispatch when
+Casts converting to or from `TimeType` (including casts between different `TimeType` precisions)
+have no native implementation in Comet and are reported as `Unsupported`. By default, Comet runs
+these casts in the Comet pipeline through codegen dispatch when
 `spark.comet.exec.scalaUDF.codegen.enabled=true`, and falls back to Spark when codegen dispatch is
 disabled. Casts of literal values involving `TimeType` are folded at planning time.
 

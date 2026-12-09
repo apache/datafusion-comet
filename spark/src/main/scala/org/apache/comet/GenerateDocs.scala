@@ -26,6 +26,7 @@ import scala.collection.mutable.ListBuffer
 
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
 import org.apache.spark.sql.catalyst.expressions.{Cast, Expression, StringLPad, StringRPad}
+import org.apache.spark.sql.comet.util.Utils
 
 import org.apache.comet.expressions.{CometCast, CometEvalMode}
 import org.apache.comet.serde.{CodegenDispatchFallback, CometAggregateExpressionSerde, CometCodegenDispatch, CometExpressionSerde, Compatible, Incompatible, NativeOptInAvailable, QueryPlanSerde, Unsupported}
@@ -454,41 +455,37 @@ object GenerateDocs {
     output.result()
   }
 
-  private def writeCastMatrixForMode(w: BufferedOutputStream, mode: CometEvalMode.Value): Unit = {
-    w.write(renderCastMatrixForMode(mode).getBytes)
-  }
-
-  /** Render the cast compatibility matrix for `mode` as Markdown. Visible to package tests. */
-  private[comet] def renderCastMatrixForMode(mode: CometEvalMode.Value): String = {
-    val sortedTypes = (CometCast.supportedTypes ++ CometCast.timeType.toSeq).sortBy(_.typeName)
+  private[comet] def writeCastMatrixForMode(
+      w: BufferedOutputStream,
+      mode: CometEvalMode.Value): Unit = {
+    val sortedTypes = (CometCast.supportedTypes ++ Utils.defaultTimeType.toSeq).sortBy(_.typeName)
     val typeNames = sortedTypes.map { dt =>
-      if (CometCast.isTimeType(dt)) "time"
+      if (Utils.isTimeType(dt)) "time"
       else dt.typeName.replace("(10,2)", "")
     }
 
     // Collect annotations for meaningful notes
     val annotations = mutable.ListBuffer[(String, String, String)]()
-    val output = new StringBuilder
 
-    output.append("<!-- prettier-ignore-start -->\n")
+    w.write("<!-- prettier-ignore-start -->\n".getBytes)
 
     // Write header row
-    output.append("| |")
+    w.write("| |".getBytes)
     for (toTypeName <- typeNames) {
-      output.append(s" $toTypeName |")
+      w.write(s" $toTypeName |".getBytes)
     }
-    output.append("\n")
+    w.write("\n".getBytes)
 
     // Write separator row
-    output.append("|---|")
+    w.write("|---|".getBytes)
     for (_ <- typeNames) {
-      output.append("---|")
+      w.write("---|".getBytes)
     }
-    output.append("\n")
+    w.write("\n".getBytes)
 
     // Write data rows
     for ((fromType, fromTypeName) <- sortedTypes.zip(typeNames)) {
-      output.append(s"| $fromTypeName |")
+      w.write(s"| $fromTypeName |".getBytes)
       for ((toType, toTypeName) <- sortedTypes.zip(typeNames)) {
         val cell = if (fromType == toType) {
           "-"
@@ -511,21 +508,20 @@ object GenerateDocs {
               "U"
           }
         }
-        output.append(s" $cell |")
+        w.write(s" $cell |".getBytes)
       }
-      output.append("\n")
+      w.write("\n".getBytes)
     }
 
     // Write annotations if any
     if (annotations.nonEmpty) {
-      output.append("\n**Notes:**\n")
+      w.write("\n**Notes:**\n".getBytes)
       for ((from, to, note) <- annotations.distinct) {
-        output.append(s"- **$from -> $to**: $note\n")
+        w.write(s"- **$from -> $to**: $note\n".getBytes)
       }
     }
 
-    output.append("<!-- prettier-ignore-end -->\n")
-    output.result()
+    w.write("<!-- prettier-ignore-end -->\n".getBytes)
   }
 
   /** Read file into memory */

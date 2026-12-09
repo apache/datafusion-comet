@@ -19,9 +19,14 @@
 
 package org.apache.comet
 
+import java.io.{BufferedOutputStream, ByteArrayOutputStream}
+import java.nio.charset.StandardCharsets
+
 import org.scalatest.funsuite.AnyFunSuite
 
-import org.apache.comet.expressions.{CometCast, CometEvalMode}
+import org.apache.spark.sql.comet.util.Utils
+
+import org.apache.comet.expressions.CometEvalMode
 import org.apache.comet.serde.{CometMakeTimestamp, CometRLike, CometToUnixTimestamp, NativeOptInAvailable}
 
 class GenerateDocsSuite extends AnyFunSuite {
@@ -130,7 +135,11 @@ class GenerateDocsSuite extends AnyFunSuite {
 
   test("cast compatibility matrix reflects TimeType on Spark 4.1+") {
     Seq(CometEvalMode.LEGACY, CometEvalMode.TRY, CometEvalMode.ANSI).foreach { mode =>
-      val markdown = GenerateDocs.renderCastMatrixForMode(mode)
+      val baos = new ByteArrayOutputStream()
+      val out = new BufferedOutputStream(baos)
+      GenerateDocs.writeCastMatrixForMode(out, mode)
+      out.flush()
+      val markdown = baos.toString(StandardCharsets.UTF_8.name())
       val tableRows = markdown.linesIterator.filter(_.startsWith("|")).toSeq
       assert(tableRows.size > 2)
 
@@ -143,7 +152,7 @@ class GenerateDocsSuite extends AnyFunSuite {
         }
         .toMap
 
-      CometCast.timeType match {
+      Utils.defaultTimeType match {
         case Some(_) =>
           val timeIdx = headers.indexOf("time")
           assert(timeIdx >= 0, s"Expected time column in $mode cast matrix")

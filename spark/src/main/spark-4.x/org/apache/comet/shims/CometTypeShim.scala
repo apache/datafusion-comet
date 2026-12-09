@@ -80,33 +80,7 @@ trait CometTypeShim {
   def isTimeType(dt: DataType): Boolean =
     dt.getClass.getSimpleName.startsWith("TimeType")
 
-  def containsTimeType(dt: DataType): Boolean = dt match {
-    case dt if isTimeType(dt) => true
-    case StructType(fields) => fields.exists(field => containsTimeType(field.dataType))
-    case ArrayType(elementType, _) => containsTimeType(elementType)
-    case MapType(keyType, valueType, _) =>
-      containsTimeType(keyType) || containsTimeType(valueType)
-    case _ => false
-  }
-
-  // Spark 4.1 feature; TimeType doesn't exist in Spark 4.0.
-  def timeType: Option[DataType] = CometTypeShim.defaultTimeType
-
   def isValidUtf8(s: UTF8String): Boolean = s.isValid
 
   def hasCollationSupport: Boolean = true
-}
-
-private[shims] object CometTypeShim {
-  lazy val defaultTimeType: Option[DataType] = {
-    try {
-      // scalastyle:off classforname
-      val clazz = Class.forName("org.apache.spark.sql.types.TimeType$")
-      // scalastyle:on classforname
-      val module = clazz.getField("MODULE$").get(null)
-      Some(clazz.getMethod("apply").invoke(module).asInstanceOf[DataType])
-    } catch {
-      case _: ClassNotFoundException => None
-    }
-  }
 }

@@ -79,10 +79,6 @@ object CometCast
     "Cast involving a non-default string collation is not supported " +
       "(https://github.com/apache/datafusion-comet/issues/4489)"
 
-  // Shared with `CometCastTimeTypeSuite` so the asserted reason cannot drift from production.
-  private[comet] val timeTypeCastReason: String =
-    "Cast to/from TimeType is not yet supported"
-
   private def legacyCastComplexTypesToString: Boolean =
     SQLConf.get
       .getConfString("spark.sql.legacy.castComplexTypesToString.enabled", "false")
@@ -264,16 +260,6 @@ object CometCast
     // `CometBatchKernelCodegen` for why a collated string is safe to admit there.
     if (hasNonDefaultStringCollation(fromType) || hasNonDefaultStringCollation(toType)) {
       return Unsupported(Some(nonDefaultCollationReason))
-    }
-
-    // Spark 4.1's `TimeType(precision)` has no native cast implementation in Comet, and
-    // `serializeDataType` maps every `TimeType` precision to one proto type id. Reject casts
-    // involving `TimeType` (including identity, null-source, and nested cases) ahead of the
-    // `fromType == toType` and `NullType` shortcuts rather than falling through implicitly.
-    // `CodegenDispatchFallback` routes these casts through Spark's JVM codegen dispatcher inside
-    // the Comet pipeline when `spark.comet.exec.scalaUDF.codegen.enabled=true`.
-    if (containsTimeType(fromType) || containsTimeType(toType)) {
-      return Unsupported(Some(timeTypeCastReason))
     }
 
     if (fromType == toType) {
