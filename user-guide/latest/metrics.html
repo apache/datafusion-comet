@@ -1087,6 +1087,34 @@ retain their existing <code class="docutils literal notranslate"><span class="pr
 separate evaluated/pruned row counters on the aggregate.</p>
 </section>
 </section>
+<section id="cometsort">
+<h3>CometSort<a class="headerlink" href="#cometsort" title="Link to this heading">#</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">CometSort</span></code> reports these additional metrics:</p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>Metric</p></th>
+<th class="head"><p>Description</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">number</span> <span class="pre">of</span> <span class="pre">spills</span></code></p></td>
+<td><p>Number of times the sort spilled to disk.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">total</span> <span class="pre">spilled</span> <span class="pre">bytes</span></code></p></td>
+<td><p>Bytes written to sort spill files.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">number</span> <span class="pre">of</span> <span class="pre">small</span> <span class="pre">input</span> <span class="pre">batches</span> <span class="pre">combined</span> <span class="pre">into</span> <span class="pre">larger</span> <span class="pre">ones</span></code></p></td>
+<td><p>Small input batches, such as shuffle blocks from many map tasks, combined before the sort.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">number</span> <span class="pre">of</span> <span class="pre">batches</span> <span class="pre">produced</span> <span class="pre">by</span> <span class="pre">combining</span> <span class="pre">small</span> <span class="pre">input</span> <span class="pre">batches</span></code></p></td>
+<td><p>Batches the sort received from that combining. Zero means the sort got its input batches unchanged.</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>The last two metrics appear only with <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.sort.coalesceInput.enabled=true</span></code>. The
+combining’s time is included in the sort’s <code class="docutils literal notranslate"><span class="pre">total</span> <span class="pre">time</span></code>.</p>
+</section>
 <section id="hash-joins">
 <h3>Hash Joins<a class="headerlink" href="#hash-joins" title="Link to this heading">#</a></h3>
 <p>With <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.join.dynamicFilter.enabled=true</span></code>, Comet’s broadcast and shuffled hash joins
@@ -1488,6 +1516,7 @@ filesystem or network traffic accounting.</p>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#min-max-reader-filtering">MIN/MAX Reader Filtering</a></li>
 </ul>
 </li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#cometsort">CometSort</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#hash-joins">Hash Joins</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#local-topk">Local TopK</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#exchange">Exchange</a></li>
