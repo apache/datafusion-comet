@@ -135,7 +135,7 @@
 
 ## lpad
 
-- Performance (tuned 2026-12-01, PR #7746): conservative byte bounds with an exact preflight only near the offset limit, a saturating length sum, and direct write loops; long UTF-8 padding with sparse nulls takes 61.9% less time than main snapshot `1c0eb0b8`, but long UTF-8 truncation with 50% nulls and a scalar length remains 3.9% slower (about 3.9 µs per 8,192-row batch) in crossover measurements. Benchmark: `native/spark-expr/benches/padding.rs`; the PR records the full matrix and the open performance item.
+- Performance (tuned 2026-12-01): conservative byte bounds with an exact preflight only near the offset limit, a saturating length sum, and direct write loops. Long UTF-8 padding with sparse nulls takes 61.9% less time than main snapshot `1c0eb0b8`. [PR #7746](https://github.com/apache/datafusion-comet/pull/7746) records the full `native/spark-expr/benches/padding.rs` benchmark matrix.
 - Spark 3.4.3 (audited 2026-05-27): identical to 3.5.8.
 - Spark 3.5.8 (audited 2026-05-27): baseline. `StringLPad(str, len, pad) -> StringType`; `len <= 0` returns the empty string, empty `pad` returns `str` unchanged, NULL inputs propagate. Comet serde requires `str` to be a column and `pad` to be a literal; otherwise falls back.
 - Spark 4.0.1 (audited 2026-05-27): `NullIntolerant` trait replaced by `override def nullIntolerant: Boolean = true`; `inputTypes` widened to `StringTypeWithCollation(supportsTrimCollation = true)`. Semantics unchanged for `UTF8_BINARY`. Non-default collations not honoured by Comet ([#4496](https://github.com/apache/datafusion-comet/issues/4496)).
@@ -207,7 +207,7 @@
 
 ## rpad
 
-- Performance (tuned 2026-12-01, PR #7746): shares the guarded allocation and preserved direct write loops described under `lpad`; the existing `rpad` cases are included in the 71-case matrix in the PR. Benchmark: `native/spark-expr/benches/padding.rs`.
+- Performance (tuned 2026-12-01): shares the guarded allocation and direct write loops described under `lpad`. The 71-case `native/spark-expr/benches/padding.rs` benchmark matrix includes the existing `rpad` cases. [PR #7746](https://github.com/apache/datafusion-comet/pull/7746)
 - Spark 3.4.3 (audited 2026-05-27): identical to 3.5.8.
 - Spark 3.5.8 (audited 2026-05-27): baseline. `StringRPad(str, len, pad) -> StringType`; same edge-case behaviour as `lpad` (negative len, empty pad, NULL propagation). Comet serde requires column `str` and literal `pad`.
 - Spark 4.0.1 (audited 2026-05-27): same evolution as `lpad`; default-pad literal type tightened; semantics unchanged for `UTF8_BINARY`. Non-default collations not honoured by Comet ([#4496](https://github.com/apache/datafusion-comet/issues/4496)).

@@ -69,8 +69,6 @@ use base64::Engine;
 use datafusion::common::{internal_err, DataFusionError, Result as DataFusionResult, ScalarValue};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::ColumnarValue;
-#[cfg(test)]
-use datafusion_comet_common::decode_utf8_spark_lossy;
 use datafusion_comet_common::write_utf8_spark_lossy;
 use std::{
     fmt::{Debug, Display, Formatter, Write},
@@ -1220,6 +1218,7 @@ mod tests {
     };
     use arrow::buffer::OffsetBuffer;
     use arrow::datatypes::{Field, Fields, Int32Type, TimestampMicrosecondType};
+    use datafusion_comet_common::decode_utf8_spark_lossy;
 
     fn check_binary_cast_limits<O: OffsetSizeTrait>() {
         let input = GenericByteArray::<GenericBinaryType<O>>::from(vec![

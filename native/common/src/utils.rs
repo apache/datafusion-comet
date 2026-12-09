@@ -124,20 +124,6 @@ pub fn write_utf8_spark_lossy(bytes: &[u8], out: &mut impl std::fmt::Write) -> s
     }
 }
 
-/// Byte length of [`decode_utf8_spark_lossy`]'s result without allocating the string.
-pub fn decoded_utf8_spark_lossy_len(bytes: &[u8]) -> usize {
-    let Err(error) = std::str::from_utf8(bytes) else {
-        return bytes.len();
-    };
-    let mut len = error.valid_up_to();
-    decode_utf8_spark_lossy_chars(&bytes[error.valid_up_to()..], |c| {
-        len += c.len_utf8();
-        Ok(())
-    })
-    .expect("counting decoded bytes cannot fail");
-    len
-}
-
 fn decode_utf8_spark_lossy_chars(
     bytes: &[u8],
     mut emit: impl FnMut(char) -> std::fmt::Result,
@@ -265,11 +251,6 @@ mod tests {
         ];
         for (bytes, expected) in cases {
             assert_eq!(
-                decoded_utf8_spark_lossy_len(bytes),
-                expected.len(),
-                "{bytes:02x?}"
-            );
-            assert_eq!(
                 decode_utf8_spark_lossy(bytes),
                 *expected,
                 "bytes {bytes:02x?} should render like the JVM"
@@ -283,7 +264,6 @@ mod tests {
     #[test]
     fn decode_utf8_spark_lossy_valid_utf8_is_borrowed_zero_copy() {
         let s = "café — 日本語 🦀";
-        assert_eq!(decoded_utf8_spark_lossy_len(s.as_bytes()), s.len());
         match decode_utf8_spark_lossy(s.as_bytes()) {
             Cow::Borrowed(b) => assert_eq!(b, s),
             Cow::Owned(_) => panic!("valid UTF-8 must borrow, not allocate"),
@@ -352,7 +332,6 @@ mod tests {
         bytes.push(b'b');
         bytes.extend_from_slice("🦀".as_bytes());
         let expected = "aé\u{FFFD}b🦀";
-        assert_eq!(decoded_utf8_spark_lossy_len(&bytes), expected.len());
         assert_eq!(decode_utf8_spark_lossy(&bytes), expected);
     }
 }
