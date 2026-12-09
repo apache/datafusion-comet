@@ -1050,8 +1050,13 @@ case class CometScanRule(session: SparkSession)
           false
         }
 
-        // Hostless non-alias locations are unopenable; see hasOpenableAuthority.
-        val allLocationsOpenable = taskValidation.hostlessLocation match {
+        // See hasOpenableAuthority for which locations native cannot open as recorded.
+        val allLocationsOpenable = taskValidation.unopenableLocation match {
+          case Some(loc) if loc.startsWith("file:") =>
+            fallbackReasons += "Iceberg scan references a local data/delete file location " +
+              s"with a URL host ('$loc'); Comet's native Iceberg reader would read the host " +
+              "as the first directory of the path and open a different file"
+            false
           case Some(loc) =>
             fallbackReasons += "Iceberg scan references a data/delete file location without a " +
               s"URL host ('$loc'); Comet's native Iceberg reader opens files by their raw " +
@@ -1721,19 +1726,25 @@ object CometScanRule extends Logging {
    * recorded location, and every backend except LocalFs derives the bucket from the URL host and
    * does NOT promote it from the key. So a hostless `s3`/`s3a`/`gs`/`oss` location fails with a
    * missing-bucket error and is not openable. `file` and schemeless paths route to LocalFs and
-   * need no host.
+   * need no host. A `file` location must not have one either: LocalFs strips only `file:/`, so
+   * `file://localhost/t/f.parquet` opens `/localhost/t/f.parquet`, where Hadoop rejects the
+   * location outright.
    *
    * The one exception is an opt-in S3-compliant alias, which the native reader opens by promoting
    * the bucket from the first path segment (`s3_blob_fs_support.rs`), so a hostless
    * `blob:///bucket/key.parquet` IS openable when it carries a promotable bucket segment.
    */
   private[rules] def hasOpenableAuthority(uri: URI, s3CompliantSchemes: Set[String]): Boolean = {
-    val scheme = NativeConfig.lowerScheme(uri)
-    scheme.isEmpty || scheme.contains("file") || uri.getRawAuthority != null ||
-    // Hostless: only an opt-in alias is openable, by promoting the bucket from the first path
-    // segment natively. Other schemes still need a host.
-    (scheme.exists(s3CompliantSchemes.contains) &&
-      NativeConfig.bucketForUri(uri, s3CompliantSchemes).isDefined)
+    NativeConfig.lowerScheme(uri) match {
+      case None => true
+      case Some("file") => uri.getRawAuthority == null
+      case Some(scheme) =>
+        uri.getRawAuthority != null ||
+        // Hostless: only an opt-in alias is openable, by promoting the bucket from the first
+        // path segment natively. Other schemes still need a host.
+        (s3CompliantSchemes.contains(scheme) &&
+          NativeConfig.bucketForUri(uri, s3CompliantSchemes).isDefined)
+    }
   }
 
   /**
@@ -1786,9 +1797,9 @@ object CometScanRule extends Logging {
     // CometScanRule.
     val hdfsAuthorities = mutable.Set[String]()
     val hdfsDirectories = mutable.Set[String]()
-    // First data/delete location with a readable scheme but no URL host (see
-    // hasOpenableAuthority); non-empty => decline. One example suffices for the message.
-    var hostlessLocation: Option[String] = None
+    // First data/delete location with a readable scheme that native cannot open as recorded
+    // (see hasOpenableAuthority); non-empty => decline. One example suffices for the message.
+    var unopenableLocation: Option[String] = None
 
     // Classify one data/delete file location; see `icebergReadableSchemes` for why that allowlist
     // is narrower than the Parquet native gate. Runs per data and delete file, so the scheme and
@@ -1806,7 +1817,7 @@ object CometScanRule extends Logging {
       if (!isAdmittedIcebergScheme(scheme, s3CompliantSchemes)) {
         unsupportedSchemes += scheme
       } else if (!hasOpenableAuthority(uri, s3CompliantSchemes)) {
-        if (hostlessLocation.isEmpty) hostlessLocation = Some(rawPath)
+        if (unopenableLocation.isEmpty) unopenableLocation = Some(rawPath)
       } else {
         fileSchemes += scheme
         if (scheme == "hdfs") {
@@ -1891,7 +1902,7 @@ object CometScanRule extends Logging {
       fileSchemes.toSet,
       hdfsAuthorities.toSet,
       hdfsDirectories.toSet,
-      hostlessLocation,
+      unopenableLocation,
       requiredFieldIds)
   }
 
@@ -1919,5 +1930,5 @@ case class IcebergTaskValidationResult(
     fileSchemes: Set[String],
     hdfsAuthorities: Set[String],
     hdfsDirectories: Set[String],
-    hostlessLocation: Option[String],
+    unopenableLocation: Option[String],
     requiredFieldIds: Set[Int])
