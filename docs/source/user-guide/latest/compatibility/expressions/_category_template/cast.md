@@ -39,9 +39,22 @@ casts involving arrays, structs, and maps.
 ## ANSI Mode Support
 
 Enabling ANSI mode does not by itself make a cast fall back to Spark or require
-`spark.comet.expression.Cast.allowIncompatible=true`: every cast that Spark permits in ANSI mode has the same support
+`spark.comet.expression.Cast.allowIncompatible=true`: with the decimal exception below, every cast that Spark permits in ANSI mode has the same support
 level as in legacy mode. See the [ANSI Mode](#ansi-mode) table below for per-pair support, and the
 [Comet Supported Expressions Guide](../../../expressions.md) for more information on the `allowIncompatible` setting.
+
+On every Spark version Comet currently supports (before SPARK-60843), ANSI and `TRY_CAST` casts
+from `DECIMAL(p, s)` to `TINYINT`, `SMALLINT`, or `INT` with `p >= 17` and scale at least 14
+(`TINYINT`), 12 (`SMALLINT`), or 7 (`INT`) are marked **Incompatible** because Spark converts
+`BigDecimal`-backed decimals through `DOUBLE` before range-checking and narrowing, whereas Comet's
+Rust cast truncates the exact decimal. The generated tables below sample `DECIMAL(10,2)`, so they
+do not show this exception. By default, Comet routes these casts through Spark's own code-generated
+cast inside the Comet pipeline; when a decimal crosses an operator boundary in Arrow, Comet
+reconstructs `p <= 18` decimals as unscaled longs and `p > 18` decimals as `BigDecimal`, which can
+still differ from Spark if two uncollapsed projections stay fused in a single Spark whole-stage
+codegen stage. Legacy casts, `BIGINT` casts, and lower-precision or lower-scale non-negative-scale
+decimals run in Rust. Comet chooses the behavior by the Spark version number, switching to the Rust
+cast on releases that include SPARK-60843.
 
 ## Whitespace Trimming in Casts from String
 
