@@ -245,6 +245,43 @@ ROUTING_CASES = [
             "spark_4_2",
         },
     ),
+    # A spark-4.3 shim must not trigger older Spark SQL jobs or pre-4.3 PyArrow runs.
+    (
+        ["spark/src/main/spark-4.3/org/apache/comet/shims/CometInternalRowShim.scala"],
+        {
+            "build_linux",
+            "build_linux_full",
+            "build_linux_all_profiles",
+            "build_macos",
+            "build_macos_full",
+            "delta_3_5",
+            "delta_4_0",
+            "delta_4_1",
+            "delta_gate",
+            "docs",
+            "iceberg_1_9",
+            "iceberg_1_10",
+            "iceberg_1_11",
+        },
+    ),
+    (
+        ["spark/src/main/spark-4.3/org/apache/spark/sql/comet/shims/CometPythonWorkerShim.scala"],
+        {
+            "build_linux",
+            "build_linux_full",
+            "build_linux_all_profiles",
+            "build_macos",
+            "build_macos_full",
+            "delta_3_5",
+            "delta_4_0",
+            "delta_4_1",
+            "delta_gate",
+            "docs",
+            "iceberg_1_9",
+            "iceberg_1_10",
+            "iceberg_1_11",
+        },
+    ),
 ]
 
 # Event policy. Each case is (event, expected set of jobs allowed to run),
