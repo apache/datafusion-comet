@@ -19,7 +19,7 @@
 
 use arrow::error::ArrowError;
 use datafusion::common::DataFusionError;
-use datafusion_comet_common::{SparkError, SparkErrorWithContext};
+use datafusion_comet_common::{error_chain, SparkError, SparkErrorWithContext};
 use jni::errors::{Exception, ToException};
 use regex::Regex;
 
@@ -736,17 +736,14 @@ fn jvm_exception(error: &CometError) -> JvmException<'_> {
             message: msg,
             throwable,
         },
-        // Handle DataFusion errors containing SparkError or SparkErrorWithContext
-        CometError::DataFusion {
-            msg: _,
-            source: df_error @ DataFusionError::External(e),
-        } => {
-            if let Some(CometError::JavaException {
+        // Handle DataFusion errors carrying a Spark-typed payload at any depth of the
+        // `source()` chain (see `extract_spark_payload`).
+        CometError::DataFusion { msg: _, source } => match extract_spark_payload(source) {
+            Some(SparkPayload::JavaException {
                 class,
                 msg,
                 throwable,
-            }) = e.downcast_ref::<CometError>()
-            {
+            }) => {
                 // A Java exception captured inside a JVM UDF kernel (e.g. Spark codegen
                 // raising INVALID_REGEXP_REPLACE). Re-throw the original throwable so callers
                 // see the exact Spark exception type rather than a wrapped CometNativeException.
@@ -755,36 +752,61 @@ fn jvm_exception(error: &CometError) -> JvmException<'_> {
                     message: msg,
                     throwable,
                 }
-            } else if let Some(spark_error_with_ctx) = e.downcast_ref::<SparkErrorWithContext>() {
-                JvmException::Spark {
-                    json: spark_error_with_ctx.to_json(),
-                }
-            } else if let Some(spark_error) = e.downcast_ref::<SparkError>() {
-                spark_exception(spark_error)
-            } else if let Some(spark_error) = try_classify_file_read_error(df_error) {
-                spark_exception(&spark_error)
-            } else {
-                // Not a SparkError, use generic exception
-                natural_exception(error)
             }
-        }
-        // Typed file-read errors (corrupt/truncated parquet, object_store) raised by the native
-        // scan -- classified by DataFusionError variant, not message text -- surfaced as
-        // FAILED_READ_FILE / FileNotFound via the structured SparkError channel. Anything else
-        // falls back to generic handling.
-        CometError::DataFusion { msg: _, source } => {
-            if let Some(spark_error) = parquet_external_spark_error(source) {
-                spark_exception(spark_error)
-            } else if let Some(spark_error) = try_classify_file_read_error(source) {
-                spark_exception(&spark_error)
-            } else {
-                generic_exception(error)
-            }
-        }
+            Some(SparkPayload::WithContext(ctx)) => JvmException::Spark {
+                json: ctx.to_json(),
+            },
+            Some(SparkPayload::Bare(spark_error)) => spark_exception(spark_error),
+            // Typed file-read errors (corrupt/truncated parquet, object_store) raised by the
+            // native scan -- classified by DataFusionError variant, not message text -- surfaced
+            // as FAILED_READ_FILE / FileNotFound via the structured SparkError channel.
+            None => match try_classify_file_read_error(source) {
+                Some(spark_error) => spark_exception(&spark_error),
+                None if matches!(source, DataFusionError::External(_)) => natural_exception(error),
+                None => generic_exception(error),
+            },
+        },
         // Handle direct SparkError - serialize to JSON
         CometError::Spark(spark_error) => spark_exception(spark_error),
         _ => generic_exception(error),
     }
+}
+
+/// Payload recovered from a DataFusionError chain.
+enum SparkPayload<'a> {
+    JavaException {
+        class: &'a str,
+        msg: &'a str,
+        throwable: &'a Global<JThrowable<'static>>,
+    },
+    WithContext(&'a SparkErrorWithContext),
+    Bare(&'a SparkError),
+}
+
+/// Returns the first Spark-typed payload found in `err`'s `source()` chain, or `None`.
+///
+/// The payload is usually wrapped by DataFusion (`External`, `Context`, `Shared`, ...) and, for
+/// predicates pushed into the parquet reader, also by Arrow and Parquet errors. Each layer is
+/// checked for a Java throwable first, then a `SparkErrorWithContext`, then a bare `SparkError`.
+fn extract_spark_payload(err: &DataFusionError) -> Option<SparkPayload<'_>> {
+    error_chain(err).find_map(|e| {
+        if let Some(CometError::JavaException {
+            class,
+            msg,
+            throwable,
+        }) = e.downcast_ref::<CometError>()
+        {
+            Some(SparkPayload::JavaException {
+                class,
+                msg,
+                throwable,
+            })
+        } else if let Some(ctx) = e.downcast_ref::<SparkErrorWithContext>() {
+            Some(SparkPayload::WithContext(ctx))
+        } else {
+            e.downcast_ref::<SparkError>().map(SparkPayload::Bare)
+        }
+    })
 }
 
 /// Walks the cause chain for a `CometError` variant that owns its JVM exception class, so class and
@@ -792,21 +814,16 @@ fn jvm_exception(error: &CometError) -> JvmException<'_> {
 /// `to_exception`, keeping one variant-to-class table. Classification is by variant only -- an
 /// error that merely mentions the same words keeps its normal classification.
 fn typed_jvm_exception(error: &(dyn std::error::Error + 'static)) -> Option<Exception> {
-    let mut cause = Some(error);
-    while let Some(error) = cause {
-        if let Some(
+    error_chain(error).find_map(|e| match e.downcast_ref::<CometError>() {
+        Some(
             typed @ (CometError::ShuffleSizeLimit(_)
             | CometError::IllegalState(_)
             | CometError::NoSuchElement(_)
             | CometError::NativeUdfNotAllowed(_)
             | CometError::NativeUdfAbi(_)),
-        ) = error.downcast_ref::<CometError>()
-        {
-            return Some(typed.to_exception());
-        }
-        cause = error.source();
-    }
-    None
+        ) => Some(typed.to_exception()),
+        _ => None,
+    })
 }
 
 /// Generic fallback for an error that isn't a structured `SparkError`. Recognises a file-not-found
@@ -882,40 +899,12 @@ fn spark_exception(spark_error: &SparkError) -> JvmException<'static> {
     }
 }
 
-/// A `SparkError` the Parquet reader raised on open arrives as
-/// `DataFusionError::ParquetError(ParquetError::External(spark_error))`. Unwrap it so the error
-/// keeps its own JVM exception class instead of being classified as a file read failure.
-/// `Context` and `Shared` wrappers are looked through, as `try_classify_file_read_error` does.
-fn parquet_external_spark_error(error: &DataFusionError) -> Option<&SparkError> {
-    use datafusion::common::DataFusionError as DFE;
-    match error {
-        DFE::ParquetError(pe) => match pe.as_ref() {
-            ParquetError::External(inner) => inner.downcast_ref::<SparkError>(),
-            _ => None,
-        },
-        DFE::Context(_, inner) => parquet_external_spark_error(inner),
-        DFE::Shared(inner) => parquet_external_spark_error(inner),
-        _ => None,
-    }
-}
-
-/// Classify a `DataFusionError` as a per-file read failure by TYPED variant (not message text),
-/// returning `SparkError::CannotReadFile` if so. This is the structured replacement for the
-/// previous JVM-side substring matching on error prose.
+/// Map Parquet and object-store read failures to Spark errors, including Parquet errors
+/// wrapped by Arrow. Missing files have their own Spark error. A bare I/O error can also
+/// come from shuffle or spill, so it cannot identify a scan failure.
 ///
-/// A file-read failure is any of:
-///   - `ParquetError` (corrupt footer/page, EOF, "failed to fill whole buffer", etc.)
-///   - `ObjectStore` (truncated/empty/deleted file, range errors) -- `NotFound` carries the path
-///   - `ArrowError`, when it wraps a `ParquetError` (the parquet reader surfaces some failures as
-///     `ArrowError::ParquetError`)
-///   - `IoError` (filesystem read failures)
-///
-/// `Context`/`Shared` wrappers are unwrapped recursively. Note we do NOT match `Execution`/
-/// `Internal`/`External`-string or `object_store::Error::Generic`: those also carry non-file
-/// errors (e.g. "Hdfs support is not enabled in this build") that must surface as-is.
-///
-/// `file_path` is populated from `object_store::Error::NotFound { path, .. }` when available;
-/// otherwise it is left empty and the JVM side fills it from the per-task file list.
+/// Leave `CannotReadFile.file_path` empty for [`with_scan_file_path`] to fill in. Outside
+/// the per-file scan, the JVM can infer the path only for a single-file task.
 fn try_classify_file_read_error(error: &DataFusionError) -> Option<SparkError> {
     use datafusion::common::DataFusionError as DFE;
     match error {
@@ -976,6 +965,42 @@ fn try_classify_file_read_error(error: &DataFusionError) -> Option<SparkError> {
         // Unwrap context/shared wrappers and re-classify the inner error.
         DFE::Context(_, inner) => try_classify_file_read_error(inner),
         DFE::Shared(inner) => try_classify_file_read_error(inner),
+        _ => None,
+    }
+}
+
+/// Attach the original Spark path to per-file errors during planning and streaming.
+/// At the JNI boundary a task may already have combined several files (#4316, #7213).
+///
+/// Use the same read-error classification as JNI. Preserve errors that have no per-file
+/// path field, including predicate failures and missing-file errors.
+pub fn with_scan_file_path(error: DataFusionError, file_path: &str) -> DataFusionError {
+    let named = match extract_spark_payload(&error) {
+        Some(SparkPayload::Bare(spark_error)) => spark_error_with_file_path(spark_error, file_path),
+        // A Java exception or a Spark error with query context is surfaced as is.
+        Some(_) => None,
+        None => try_classify_file_read_error(&error)
+            .and_then(|classified| spark_error_with_file_path(&classified, file_path)),
+    };
+    named.map(DataFusionError::from).unwrap_or(error)
+}
+
+fn spark_error_with_file_path(error: &SparkError, file_path: &str) -> Option<SparkError> {
+    let mut named = error.clone();
+    // Replace even a nonempty path. A reader may have supplied just the object-store
+    // key, which drops the scheme and authority from Spark's path.
+    *scan_file_path_mut(&mut named)? = file_path.to_string();
+    Some(named)
+}
+
+/// The file path of a per-file scan error, or `None` for any other error.
+fn scan_file_path_mut(error: &mut SparkError) -> Option<&mut String> {
+    match error {
+        SparkError::ParquetTimestampOverflow { file_path }
+        | SparkError::ParquetSchemaConvert { file_path, .. }
+        | SparkError::ParquetMissingFieldIds { file_path }
+        | SparkError::DuplicateFieldByFieldId { file_path, .. }
+        | SparkError::CannotReadFile { file_path, .. } => Some(file_path),
         _ => None,
     }
 }
@@ -1963,30 +1988,35 @@ mod tests {
     /// wrapper and through `Context` and `Shared` wrappers, while an ordinary reader error does
     /// not match.
     #[test]
-    fn parquet_external_spark_error_keeps_its_type() {
+    fn extract_spark_payload_through_parquet_external() {
         let raised = DataFusionError::ParquetError(Box::new(ParquetError::External(Box::new(
             SparkError::ParquetMissingFieldIds {
                 file_path: "a.parquet".to_string(),
             },
         ))));
         assert!(matches!(
-            parquet_external_spark_error(&raised),
-            Some(SparkError::ParquetMissingFieldIds { file_path }) if file_path == "a.parquet"
+            extract_spark_payload(&raised),
+            Some(SparkPayload::Bare(SparkError::ParquetMissingFieldIds { file_path }))
+                if file_path == "a.parquet"
         ));
         let wrapped = DataFusionError::Context("open".to_string(), Box::new(raised));
         assert!(matches!(
-            parquet_external_spark_error(&wrapped),
-            Some(SparkError::ParquetMissingFieldIds { .. })
+            extract_spark_payload(&wrapped),
+            Some(SparkPayload::Bare(
+                SparkError::ParquetMissingFieldIds { .. }
+            ))
         ));
         let shared = DataFusionError::Shared(Arc::new(wrapped));
         assert!(matches!(
-            parquet_external_spark_error(&shared),
-            Some(SparkError::ParquetMissingFieldIds { .. })
+            extract_spark_payload(&shared),
+            Some(SparkPayload::Bare(
+                SparkError::ParquetMissingFieldIds { .. }
+            ))
         ));
         let corrupt = DataFusionError::ParquetError(Box::new(ParquetError::General(
             "corrupt footer".to_string(),
         )));
-        assert!(parquet_external_spark_error(&corrupt).is_none());
+        assert!(extract_spark_payload(&corrupt).is_none());
     }
 
     #[test]
@@ -1999,8 +2029,105 @@ mod tests {
             classified.is_some(),
             "ParquetError should classify as file-read"
         );
-        // No path available from a bare ParquetError; JVM fills it from the per-task list.
+        // No path available from a bare ParquetError; the per-file scan names the file.
         assert_eq!(file_path_of(&classified.unwrap()), "");
+    }
+
+    fn bare_spark_error(error: &DataFusionError) -> &SparkError {
+        match extract_spark_payload(error) {
+            Some(SparkPayload::Bare(spark_error)) => spark_error,
+            _ => panic!("expected a bare Spark error, got {error:?}"),
+        }
+    }
+
+    /// A read failure classified inside the file's scan names that file, through the wrappers
+    /// DataFusion adds, and keeps the message the JNI boundary would have built.
+    #[test]
+    fn with_scan_file_path_names_read_failures() {
+        let path = "file:///data/part-00001.parquet";
+        let corrupt = DataFusionError::Context(
+            "open".to_string(),
+            Box::new(DataFusionError::ParquetError(Box::new(
+                ParquetError::General("Corrupt footer".to_string()),
+            ))),
+        );
+        let classified = try_classify_file_read_error(&corrupt).unwrap();
+        let named = with_scan_file_path(corrupt, path);
+        assert!(matches!((bare_spark_error(&named), &classified),
+            (SparkError::CannotReadFile { file_path, message },
+                SparkError::CannotReadFile { message: expected, .. })
+                if file_path == path && message == expected));
+    }
+
+    /// Per-file scan errors take the scan's original Spark path, whether their reader left the
+    /// path empty or set the file's object-store key, which drops the scheme and authority.
+    #[test]
+    fn with_scan_file_path_names_per_file_errors() {
+        let path = "s3a://bucket/part-00000.parquet";
+        let key = "bucket/part-00000.parquet";
+        let errors = [
+            SparkError::ParquetSchemaConvert {
+                file_path: String::new(),
+                column: "[a]".to_string(),
+                physical_type: "BINARY".to_string(),
+                spark_type: "int".to_string(),
+            },
+            SparkError::DuplicateFieldByFieldId {
+                required_id: 1,
+                matched_fields: "[a, b]".to_string(),
+                file_path: String::new(),
+            },
+            SparkError::ParquetMissingFieldIds {
+                file_path: key.to_string(),
+            },
+            SparkError::ParquetTimestampOverflow {
+                file_path: key.to_string(),
+            },
+        ];
+        for error in errors {
+            let label = format!("{error:?}");
+            let variant = std::mem::discriminant(&error);
+            let named = with_scan_file_path(error.into(), path);
+            let mut named = bare_spark_error(&named).clone();
+            assert_eq!(std::mem::discriminant(&named), variant, "{label}");
+            assert_eq!(
+                scan_file_path_mut(&mut named).map(|found| found.as_str()),
+                Some(path),
+                "{label}"
+            );
+        }
+    }
+
+    /// Errors that are not per-file read failures surface unchanged: a missing file, a pushed-down
+    /// predicate failing inside the reader, a non-file Spark error, and a plain execution error.
+    #[test]
+    fn with_scan_file_path_leaves_other_errors() {
+        let path = "file:///data/part-00001.parquet";
+        let not_found =
+            DataFusionError::ObjectStore(Box::new(datafusion::object_store::Error::NotFound {
+                path: "data/part-00001.parquet".to_string(),
+                source: "gone".into(),
+            }));
+        assert!(matches!(
+            with_scan_file_path(not_found, path),
+            DataFusionError::ObjectStore(_)
+        ));
+        let predicate = DataFusionError::ParquetError(Box::new(ParquetError::External(Box::new(
+            ArrowError::ComputeError("Divide by zero".to_string()),
+        ))));
+        assert!(matches!(
+            with_scan_file_path(predicate, path),
+            DataFusionError::ParquetError(_)
+        ));
+        let divide = with_scan_file_path(SparkError::DivideByZero.into(), path);
+        assert!(matches!(
+            bare_spark_error(&divide),
+            SparkError::DivideByZero
+        ));
+        assert!(matches!(
+            with_scan_file_path(DataFusionError::Execution("bug".to_string()), path),
+            DataFusionError::Execution(_)
+        ));
     }
 
     #[test]
@@ -2187,6 +2314,49 @@ mod tests {
             try_classify_file_read_error(&shared).is_some(),
             "Shared-wrapped ObjectStore error should classify"
         );
+    }
+
+    #[test]
+    fn extract_spark_payload_through_parquet_row_filter() {
+        // Shape produced by a pushed-down parquet row filter once DataFusion keeps the typed
+        // error (apache/datafusion#24638): the parquet reader wraps the ArrowError it gets
+        // from the predicate, which wraps the DataFusionError from the expression.
+        let predicate_err =
+            DataFusionError::from(SparkErrorWithContext::new(SparkError::DivideByZero))
+                .context("Error evaluating filter predicate");
+        let e = DataFusionError::ParquetError(Box::new(parquet::errors::ParquetError::External(
+            Box::new(ArrowError::ExternalError(Box::new(predicate_err))),
+        )));
+        match extract_spark_payload(&e) {
+            Some(SparkPayload::WithContext(ctx)) => {
+                assert!(matches!(ctx.error, SparkError::DivideByZero))
+            }
+            _ => panic!("expected SparkErrorWithContext in {e:?}"),
+        }
+    }
+
+    #[test]
+    fn extract_spark_payload_keeps_context_through_wrappers() {
+        // A `SparkErrorWithContext` under a wrapper is returned as is, so its SQL context is kept.
+        let e = DataFusionError::from(SparkErrorWithContext::new(SparkError::DivideByZero))
+            .context("outer");
+        assert!(matches!(
+            extract_spark_payload(&e),
+            Some(SparkPayload::WithContext(_))
+        ));
+    }
+
+    #[test]
+    fn extract_spark_payload_ignores_stringified_errors() {
+        // DataFusion 54/55 formats a failing row-filter predicate into a string, so the typed
+        // payload cannot be recovered and the error falls through to generic handling.
+        let e = DataFusionError::ArrowError(
+            Box::new(ArrowError::ComputeError(
+                "Error evaluating filter predicate: External(DivideByZero)".to_string(),
+            )),
+            None,
+        );
+        assert!(extract_spark_payload(&e).is_none());
     }
 
     #[test]

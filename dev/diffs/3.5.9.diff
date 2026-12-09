@@ -1277,24 +1277,26 @@ index 3cf2bfd17ab..11d3ca4d5a9 100644
      val hiveVersion = "2.3.9"
      // transitive=false, only download specified jar
 diff --git a/sql/core/src/test/scala/org/apache/spark/sql/SQLQueryTestSuite.scala b/sql/core/src/test/scala/org/apache/spark/sql/SQLQueryTestSuite.scala
-index 71af1fd69c3..81a04c93c9c 100644
+index 71af1fd69c3..8a8b49f007c 100644
 --- a/sql/core/src/test/scala/org/apache/spark/sql/SQLQueryTestSuite.scala
 +++ b/sql/core/src/test/scala/org/apache/spark/sql/SQLQueryTestSuite.scala
-@@ -872,9 +872,24 @@ class SQLQueryTestSuite extends QueryTest with SharedSparkSession with SQLHelper
+@@ -872,9 +872,26 @@ class SQLQueryTestSuite extends QueryTest with SharedSparkSession with SQLHelper
          s"Schema did not match for query #$i\n${expected.sql}: $output") {
          output.schema
        }
 -      assertResult(expected.output, s"Result did not match" +
-+      // Comet may surface errors as `CometNativeException` instead of the matching Spark
-+      // exception class when a `ScalaUDF` dispatched into the native plan evaluates a
-+      // divide-by-zero (DataFusion wraps the typed error so the JNI bridge cannot downcast it).
-+      // Same category, different surface. Collapse both sides to a placeholder when this happens
-+      // so the literal compare passes.
++      // With parquet filter pushdown, DataFusion 54/55 formats an error raised while
++      // evaluating a pushed-down predicate into a string, so a divide-by-zero from a
++      // `ScalaUDF` dispatched into the native plan surfaces as `CometNativeException`
++      // instead of `SparkArithmeticException`. Collapse both sides to a placeholder in that
++      // case only. Remove once Comet uses a DataFusion release that includes
++      // https://github.com/apache/datafusion/pull/24638.
 +      // Tracking issue: https://github.com/apache/datafusion-comet/issues/4517
 +      val (expectedOut, actualOut) = if (isCometEnabled &&
 +          expected.output.startsWith("org.apache.spark.SparkArithmeticException") &&
 +          expected.output.contains("\"DIVIDE_BY_ZERO\"") &&
 +          output.output.startsWith("org.apache.comet.CometNativeException") &&
++          output.output.contains("Error evaluating filter predicate") &&
 +          output.output.contains("DivideByZero")) {
 +        ("[DIVIDE_BY_ZERO]", "[DIVIDE_BY_ZERO]")
 +      } else {
@@ -1701,13 +1703,58 @@ index 418ca3430bb..eb8267192f8 100644
        withTempPath { path =>
          val dir = path.getCanonicalPath
 diff --git a/sql/core/src/test/scala/org/apache/spark/sql/execution/LogicalPlanTagInSparkPlanSuite.scala b/sql/core/src/test/scala/org/apache/spark/sql/execution/LogicalPlanTagInSparkPlanSuite.scala
-index 743ec41dbe7..9f30d6c8e04 100644
+index 743ec41dbe7..1ffb98e1f7f 100644
 --- a/sql/core/src/test/scala/org/apache/spark/sql/execution/LogicalPlanTagInSparkPlanSuite.scala
 +++ b/sql/core/src/test/scala/org/apache/spark/sql/execution/LogicalPlanTagInSparkPlanSuite.scala
-@@ -53,6 +53,10 @@ class LogicalPlanTagInSparkPlanSuite extends TPCDSQuerySuite with DisableAdaptiv
-     case ColumnarToRowExec(i: InputAdapter) => isScanPlanTree(i.child)
+@@ -22,6 +22,8 @@ import scala.reflect.ClassTag
+ import org.apache.spark.sql.TPCDSQuerySuite
+ import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, Final}
+ import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Generate, Join, LocalRelation, LogicalPlan, Range, Sample, Union, Window, WithCTE}
++import org.apache.spark.sql.catalyst.util.resourceToString
++import org.apache.spark.sql.comet.{CometFilterExec, CometProjectExec}
+ import org.apache.spark.sql.execution.adaptive.DisableAdaptiveExecutionSuite
+ import org.apache.spark.sql.execution.aggregate.{HashAggregateExec, ObjectHashAggregateExec, SortAggregateExec}
+ import org.apache.spark.sql.execution.columnar.{InMemoryRelation, InMemoryTableScanExec}
+@@ -30,10 +32,19 @@ import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV
+ import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ReusedExchangeExec, ShuffleExchangeExec}
+ import org.apache.spark.sql.execution.joins._
+ import org.apache.spark.sql.execution.window.WindowExec
++import org.apache.spark.sql.internal.SQLConf
+ 
+ // Disable AQE because AdaptiveSparkPlanExec does not have a logical plan link
+ class LogicalPlanTagInSparkPlanSuite extends TPCDSQuerySuite with DisableAdaptiveExecutionSuite {
+ 
++  test("q9 logical plan tags without code generation") {
++    val queryString = resourceToString("tpcds/q9.sql",
++      classLoader = Thread.currentThread().getContextClassLoader)
++    withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> "NO_CODEGEN") {
++      checkLogicalPlanTag(sql(queryString).queryExecution.executedPlan)
++    }
++  }
++
+   override protected def checkGeneratedCode(
+       plan: SparkPlan, checkMethodCodeSize: Boolean = true): Unit = {
+     super.checkGeneratedCode(plan, checkMethodCodeSize)
+@@ -46,13 +57,25 @@ class LogicalPlanTagInSparkPlanSuite extends TPCDSQuerySuite with DisableAdaptiv
+     aggExprs.nonEmpty && aggExprs.forall(ae => ae.mode == Complete || ae.mode == Final)
+   }
+ 
++  private def transitionInput(transition: ColumnarToRowTransition): SparkPlan =
++    transition.child match {
++      case InputAdapter(child) => child
++      case child => child
++    }
++
+   // A scan plan tree is a plan tree that has a leaf node under zero or more Project/Filter nodes.
+   // We may add `ColumnarToRowExec` and `InputAdapter` above the scan node after planning.
+   @scala.annotation.tailrec
+   private def isScanPlanTree(plan: SparkPlan): Boolean = plan match {
+-    case ColumnarToRowExec(i: InputAdapter) => isScanPlanTree(i.child)
++    case t: ColumnarToRowTransition => isScanPlanTree(transitionInput(t))
      case p: ProjectExec => isScanPlanTree(p.child)
++    case p: CometProjectExec => isScanPlanTree(p.child)
      case f: FilterExec => isScanPlanTree(f.child)
++    case f: CometFilterExec => isScanPlanTree(f.child)
 +    // Comet produces scan plan tree like:
 +    // ColumnarToRow
 +    //  +- ReusedExchange
@@ -1715,6 +1762,15 @@ index 743ec41dbe7..9f30d6c8e04 100644
      case _: LeafExecNode => true
      case _ => false
    }
+@@ -97,7 +120,7 @@ class LogicalPlanTagInSparkPlanSuite extends TPCDSQuerySuite with DisableAdaptiv
+         // `ColumnarToRowExec` and `InputAdapter` are added outside of the planner, which doesn't
+         // have the logical plan tag.
+         val actualPlan = plan match {
+-          case ColumnarToRowExec(i: InputAdapter) => i.child
++          case t: ColumnarToRowTransition => transitionInput(t)
+           case _ => plan
+         }
+ 
 diff --git a/sql/core/src/test/scala/org/apache/spark/sql/execution/PlannerSuite.scala b/sql/core/src/test/scala/org/apache/spark/sql/execution/PlannerSuite.scala
 index de24b8c82b0..1f835481290 100644
 --- a/sql/core/src/test/scala/org/apache/spark/sql/execution/PlannerSuite.scala

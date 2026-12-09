@@ -21,6 +21,7 @@ package org.apache.comet.rules
 
 import java.util.concurrent.ConcurrentHashMap
 
+import scala.annotation.tailrec
 import scala.collection.mutable.ListBuffer
 import scala.jdk.CollectionConverters._
 
@@ -28,6 +29,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Expression, SortOrder}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateMode, Final, Partial, PartialMerge}
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.util.sideBySide
@@ -60,13 +62,28 @@ import org.apache.spark.sql.types._
 import org.apache.comet.{CometConf, CometExplainInfo, ConfigEntry, ExtendedExplainInfo}
 import org.apache.comet.CometConf.{COMET_SPARK_TO_ARROW_ENABLED, COMET_SPARK_TO_ARROW_SUPPORTED_OPERATOR_LIST}
 import org.apache.comet.CometSparkSessionExtensions._
-import org.apache.comet.rules.CometExecRule.allExecs
+import org.apache.comet.rules.CometExecRule.{allExecs, copyLogicalLinks}
 import org.apache.comet.serde._
 import org.apache.comet.serde.OperatorOuterClass.Operator
 import org.apache.comet.serde.operator._
 import org.apache.comet.shims.{CometTypeShim, ShimCometMergeRows, ShimCometStreaming, ShimCometWindowGroupLimit, ShimSubqueryBroadcast}
 
 object CometExecRule {
+
+  // setLogicalLink promotes an inherited link to a direct link and also rewrites descendants.
+  private[rules] def copyLogicalLinks(
+      from: SparkPlan,
+      to: SparkPlan,
+      clearMissing: Boolean): Unit = {
+    if (from ne to) {
+      def copyTag(tag: TreeNodeTag[LogicalPlan]): Unit = from.getTagValue(tag) match {
+        case Some(plan) => to.setTagValue(tag, plan)
+        case None => if (clearMissing) to.unsetTagValue(tag)
+      }
+      copyTag(SparkPlan.LOGICAL_PLAN_TAG)
+      copyTag(SparkPlan.LOGICAL_PLAN_INHERITED_TAG)
+    }
+  }
 
   /**
    * Whether `scan` reads a relation stored in Comet's cache format. Comet's serializer stores
@@ -130,9 +147,9 @@ object CometExecRule {
       // EmptyRelationExec was introduced in Spark 4.0.
       ShimCometEmptyRelation.emptyRelationClass.map(_ -> CometEmptyRelationExec) ++
       ShimCometArrowEvalPythonExec.nativeOperator ++
-      // WindowGroupLimitExec exists only on Spark 3.5+; the shim returns None on 3.4.
+      // Resolve WindowGroupLimitExec through its version shim.
       ShimCometWindowGroupLimit.windowGroupLimitClass.map(_ -> CometWindowGroupLimitExec) ++
-      // MergeRowsExec exists only on Spark 3.5+; the shim is empty on 3.4.
+      // Resolve MergeRowsExec through its version shim.
       ShimCometMergeRows.nativeExecs
 
   /**
@@ -165,14 +182,6 @@ object CometExecRule {
    */
   val SKIP_COMET_SHUFFLE_TAG: org.apache.spark.sql.catalyst.trees.TreeNodeTag[Unit] =
     org.apache.spark.sql.catalyst.trees.TreeNodeTag[Unit]("comet.skipCometShuffle")
-
-  /**
-   * Tag set on a `BroadcastExchangeExec` that should be left as a plain Spark broadcast rather
-   * than converted to `CometBroadcastExchangeExec`. Written by [[CometSpark34AqeDppFallbackRule]]
-   * on Spark < 3.5. See that rule's class docstring for the rationale.
-   */
-  val SKIP_COMET_BROADCAST_TAG: org.apache.spark.sql.catalyst.trees.TreeNodeTag[Unit] =
-    org.apache.spark.sql.catalyst.trees.TreeNodeTag[Unit]("comet.skipCometBroadcast")
 
   /**
    * The operators `spark.comet.sparkToColumnar.supportedOperatorList` named by default, before
@@ -474,6 +483,10 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
       case scan: CometBatchScanExec if scan.wrapped.scan.isInstanceOf[CSVScan] =>
         convertToComet(scan, CometCsvNativeScanExec).getOrElse(scan.wrapped)
 
+      // A declined native Text scan falls back to Spark's scan, which produces rows.
+      case scan: CometBatchScanExec if scan.wrapped.scan.isInstanceOf[TextScan] =>
+        convertToComet(scan, CometTextNativeScanExec).getOrElse(scan.wrapped)
+
       // Comet JVM + native scan for V1 and V2
       case op if isCometScan(op) =>
         convertToComet(op, CometScanWrapper).getOrElse(op)
@@ -602,7 +615,7 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
       // Spark 3.x: `getWriteFilesOpt` matches the concrete `WriteFilesExec` case class, so a
       // Comet node can never stand in for the write node. Native writes instead replace the whole
       // DataWritingCommandExec and re-implement the write framework inside CometNativeWriteExec.
-      // This path is retained only for 3.4/3.5 and goes away with them.
+      // This path is retained only for Spark 3.5 and goes away with Spark 3.x.
       //
       // `originalPlan` is that command. This rule copies `originalPlan.logicalLink` onto the
       // Comet node, so AQE re-plans the write with the command rather than with whatever child
@@ -632,11 +645,6 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
       // broadcast exchange is forced to be enabled by Comet config.
       case plan if plan.children.exists(_.isInstanceOf[BroadcastExchangeExec]) =>
         val newChildren = plan.children.map {
-          // Tagged by CometSpark34AqeDppFallbackRule on Spark < 3.5 to keep the build-side
-          // broadcast Spark-native so Spark's PlanAdaptiveDynamicPruningFilters can match it.
-          case b: BroadcastExchangeExec
-              if b.getTagValue(CometExecRule.SKIP_COMET_BROADCAST_TAG).isDefined =>
-            b
           case b: BroadcastExchangeExec if b.children.forall(_.isInstanceOf[CometNativeExec]) =>
             convertToComet(b, CometBroadcastExchangeExec).getOrElse(b)
           case other => other
@@ -668,6 +676,32 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
       // the query plan won't be re-optimized/planned in non-AQE mode.
       case s @ ShuffleQueryStageExec(_, ReusedExchangeExec(_, _: CometShuffleExchangeExec), _) =>
         convertToComet(s, CometExchangeSink).getOrElse(s)
+
+      // For an AQE shuffle read over a Comet shuffle stage, while AQE prepares a plan. Spark's
+      // OptimizeSkewedJoin runs before this rule in the same pass and splits a skewed partition
+      // by putting such a read between the stage and the join, so the join and everything above
+      // it can only be converted if the read is a native input too (issue #6530). The read then
+      // feeds the native plan in place of the stage, and reads only the partitions it specifies.
+      // AQE adds its other reads after the operators above them have been converted.
+      case read @ AQEShuffleReadExec(CometSinkPlaceHolder(_, _, stage: ShuffleQueryStageExec), _)
+          if queryStagePrep && stage.shuffle.isInstanceOf[CometShuffleExchangeExec] &&
+            !conf.getConf(SQLConf.ADAPTIVE_FORCE_OPTIMIZE_SKEWED_JOIN) =>
+        val stageRead = read.withNewChildren(Seq(stage))
+        convertToComet(stageRead, CometExchangeSink).getOrElse(stageRead)
+
+      // With forceOptimizeSkewedJoin, AQE keeps a split that adds a shuffle only because its cost
+      // evaluator counts the split join, and it counts only Spark's own joins. A native join
+      // there would make AQE drop the split, so the case above leaves the reads, and with them
+      // the join, on Spark. The reason goes on the join, because partition coalescing replaces
+      // the reads after this rule.
+      case join: BaseJoinExec
+          if queryStagePrep && conf.getConf(SQLConf.ADAPTIVE_FORCE_OPTIMIZE_SKEWED_JOIN) &&
+            join.children.exists(isCometSkewSplit) =>
+        withFallbackReason(
+          join,
+          "A skew join stays on Spark while " +
+            s"${SQLConf.ADAPTIVE_FORCE_OPTIMIZE_SKEWED_JOIN.key} is true, because AQE would " +
+            "discard a split that adds a shuffle if Comet ran the join")
 
       case s: ShuffleExchangeExec if shouldSkipCometShuffle(s) =>
         preserveSparkAggregateBuffers(s)
@@ -741,7 +775,7 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
     }
 
     plan.transformUp { case op =>
-      val converted = convertNode(limitCollectProjectionInput(refreshStaleShuffleScans(op)))
+      val converted = convertNode(limitProjectionInput(refreshStaleShuffleScans(op)))
       // Replace SubqueryBroadcastExec with CometSubqueryBroadcastExec in DPP expressions
       // when the broadcast child has a Comet plan underneath. This enables exchange reuse
       // between the DPP subquery and the join's CometBroadcastExchangeExec because both
@@ -751,25 +785,43 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
   }
 
   /**
-   * Spark's collect limit consumes at most `limit` rows per partition, but a native projection
-   * evaluates its whole input batch before that limit can stop reading. Limit the projection's
-   * input first so an expression on an unconsumed row cannot raise an error. Keep the outer
-   * limit: it still combines partitions and drops OFFSET rows, which Spark evaluates before
-   * dropping.
+   * Whether `plan` is a read that splits a skewed partition of a Comet shuffle stage and that
+   * `transform` left on Spark, or the sort that a sort-merge join puts above such a read.
+   */
+  private def isCometSkewSplit(plan: SparkPlan): Boolean = plan match {
+    case sort: SortExec => isCometSkewSplit(sort.child)
+    case read @ AQEShuffleReadExec(CometSinkPlaceHolder(_, _, stage: ShuffleQueryStageExec), _) =>
+      read.hasSkewedPartition && stage.shuffle.isInstanceOf[CometShuffleExchangeExec]
+    case _ => false
+  }
+
+  /**
+   * Spark's limits stop consuming rows, but a Comet limit slices a projection's output after the
+   * whole input batch has been evaluated. Cap the projection's input first so expressions on
+   * unconsumed rows cannot raise an error. The cap includes the OFFSET prefix; the outer limit
+   * still applies the offset and, for collect/global limits, preserves the single-partition
+   * result. Keep local limits too, preserving their plan shape and AQE links.
    *
-   * Only handle an immediately adjacent native projection. A filter or join between the limit and
+   * Only handle an immediately adjacent projection. A filter or join between the limit and
    * projection can require more input rows, and a blocking operator must consume its input.
-   * Non-collect LocalLimit/GlobalLimit plans can still evaluate a projection before limiting its
-   * output. That preexisting gap and throwing filter predicates are tracked separately in
+   * Throwing filter predicates and other partial-consumption gaps remain tracked in
    * https://github.com/apache/datafusion-comet/issues/7147.
    */
-  private def limitCollectProjectionInput(op: SparkPlan): SparkPlan = op match {
-    case limit: CollectLimitExec if limit.limit >= 0 =>
+  private def limitProjectionInput(op: SparkPlan): SparkPlan = {
+    val rows = op match {
+      case limit: CollectLimitExec => limit.limit
+      case limit: LocalLimitExec => limit.limit
+      case limit: GlobalLimitExec => limit.limit
+      case _ => -1
+    }
+    if (rows < 0) {
+      op
+    } else {
       def capProjection(project: SparkPlan, original: SparkPlan): Option[SparkPlan] = {
         val input = project.children.head
         val cap = input match {
-          case bounded: CometLocalLimitExec if bounded.limit <= limit.limit => Some(bounded)
-          case _ => convertToComet(LocalLimitExec(limit.limit, input), CometLocalLimitExec)
+          case bounded: CometLocalLimitExec if bounded.limit <= rows => Some(bounded)
+          case _ => convertToComet(LocalLimitExec(rows, input), CometLocalLimitExec)
         }
         for {
           bounded <- cap
@@ -777,15 +829,13 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
         } yield {
           // AQE can link the current projection to a materialized logical query stage.
           // Its originalPlan may have an older link; preserve the current direct/inherited tags.
-          Seq(SparkPlan.LOGICAL_PLAN_TAG, SparkPlan.LOGICAL_PLAN_INHERITED_TAG).foreach { tag =>
-            project.getTagValue(tag).foreach(rebuilt.setTagValue(tag, _))
-          }
+          copyLogicalLinks(project, rebuilt, clearMissing = false)
           rebuilt
         }
       }
 
-      limit.child match {
-        case project: CometProjectExec =>
+      (op, op.children) match {
+        case (_, Seq(project: CometProjectExec)) =>
           // Selecting or renaming columns cannot throw. Keep Project -> Filter adjacent so
           // native planning can prune columns used only by the filter's predicate.
           val onlyColumns = project.projectList.forall {
@@ -793,27 +843,27 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
             case _ => false
           }
           val alreadyCapped = project.child match {
-            case cap: CometLocalLimitExec => cap.limit <= limit.limit
+            case cap: CometLocalLimitExec => cap.limit <= rows
             case _ => false
           }
           if (onlyColumns || alreadyCapped) {
             op
           } else {
             capProjection(project, project.originalPlan)
-              .map(rebuilt => limit.withNewChildren(Seq(rebuilt)))
+              .map(rebuilt => op.withNewChildren(Seq(rebuilt)))
               .getOrElse(op)
           }
-        case project: ProjectExec =>
+        case (limit: CollectLimitExec, Seq(project: ProjectExec)) =>
           // The date guard stays in place until both the cap and projection convert. This
           // candidate excludes other lazy consumers and guarded producers below the projection.
           MakeDateEvaluation
-            .collectLimitProjection(project, limit.limit)
+            .collectLimitProjection(project, rows)
             .flatMap(candidate => capProjection(candidate, candidate))
             .map(rebuilt => MakeDateEvaluation.withCappedProjection(limit, rebuilt))
             .getOrElse(op)
         case _ => op
       }
-    case _ => op
+    }
   }
 
   /**
@@ -909,8 +959,9 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
     }
 
   /**
-   * Whether `op` is a writer whose native plan builds its own `Scan` over its child, so that the
-   * child runs as a separate native block instead of inside that plan.
+   * Whether `op` is a writer whose native plan reads its child through a leaf of its own, an FFI
+   * `Scan` or the `ShuffleScan` of a shuffle it reads directly, so that the child runs as a
+   * separate native block instead of inside that plan.
    */
   private def scansChildAsSeparateBlock(op: SparkPlan): Boolean = op match {
     case _: CometNativeWriteExec | _: CometIcebergWriteExec | _: CometWriteFilesExec => true
@@ -981,17 +1032,13 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
             }
           case _ => inSub
         }
-      case sab: SubqueryAdaptiveBroadcastExec if isSpark35Plus =>
+      case sab: SubqueryAdaptiveBroadcastExec =>
         // Wrap SABs to prevent Spark's PlanAdaptiveDynamicPruningFilters from
         // converting them to Literal.TrueLiteral. Spark's rule pattern-matches for
         // BroadcastHashJoinExec, which Comet replaced with CometBroadcastHashJoinExec.
         // Without wrapping, DPP is disabled for both Comet native scans and non-Comet
         // scans (e.g., V2 BatchScan). CometPlanAdaptiveDynamicPruningFilters
-        // (queryStageOptimizerRule, 3.5+) unwraps and converts them later.
-        //
-        // On Spark 3.4, injectQueryStageOptimizerRule is unavailable. The isSpark35Plus
-        // guard leaves SABs unwrapped; CometSpark34AqeDppFallbackRule then tags the
-        // matching BHJ's build broadcast so Spark's rule can match it natively.
+        // (queryStageOptimizerRule) unwraps and converts them later.
         assert(
           sab.buildKeys.nonEmpty,
           s"SubqueryAdaptiveBroadcastExec '${sab.name}' has empty buildKeys")
@@ -1028,6 +1075,14 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
             s"${CometConf.COMET_EXEC_IN_MEMORY_CACHE_ENABLED.key}=false when the application " +
             "starts to cache in Spark's format instead.")
       case _ =>
+    }
+
+  @tailrec
+  private def stageWraps(stage: LogicalQueryStage, original: LogicalPlan): Boolean =
+    stage.logicalPlan match {
+      case plan if plan eq original => true
+      case nested: LogicalQueryStage => stageWraps(nested, original)
+      case _ => false
     }
 
   override def apply(plan: SparkPlan): SparkPlan = {
@@ -1087,13 +1142,20 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
    * window trusts that order. A Comet operator that may not keep the order it reports, such as a
    * native nested loop join (#6898), then hands the window rows out of order, and it groups them
    * wrongly.
+   *
+   * The sort is by the whole order the child reports, not only by the part the window needs, or
+   * by the window's own keys when the reported order does not cover them. The window passes that
+   * order on as its own, and Spark planned the operators above around it: a window or a sort
+   * above that needs a longer order got no sort of its own.
    */
   private def sortDoubtedWindowInputs(plan: SparkPlan): SparkPlan = plan.transformUp {
     case window: WindowExecBase
         if window.requiredChildOrdering.head.nonEmpty &&
           CometHashJoinExec.mayReportFalseInputOrder(window.child) =>
-      window.withNewChildren(
-        Seq(SortExec(window.requiredChildOrdering.head, global = false, child = window.child)))
+      val required = window.requiredChildOrdering.head
+      val reported = window.child.outputOrdering
+      val keys = if (SortOrder.orderingSatisfies(reported, required)) reported else required
+      window.withNewChildren(Seq(SortExec(keys, global = false, child = window.child)))
   }
 
   private def _apply(plan: SparkPlan): SparkPlan = {
@@ -1173,52 +1235,33 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
 
       // Set up logical links
       newPlan = newPlan.transform {
-        case op: CometExec
-            if op
-              .getTagValue(SparkPlan.LOGICAL_PLAN_TAG)
-              .exists(_.isInstanceOf[LogicalQueryStage]) =>
-          // AQE replanning reuses this physical root and links it to the current logical stage.
-          // originalPlan can still point to a subtree hidden inside that logical leaf, which
-          // AQE cannot replace in the current logical plan. Only preserve a direct stage link,
-          // not a link inherited from an ancestor.
-          // On the ordinary exchange path, the exchange itself is behind a QueryStageExec
-          // leaf and is not visited by this transform.
-          // Spark 4.1.3 returns the existing root in LogicalQueryStageStrategy and then calls
-          // setLogicalLink from SparkStrategies.plan:
+        case op: CometExec =>
+          // Spark reuses the physical root and links it directly to the current AQE stage.
+          // A descendant can inherit that stage if it wraps the descendant's original node.
+          // AQE replaces the linked node by identity. A stale link leaves the plan unchanged.
           // scalastyle:off line.size.limit
           // https://github.com/apache/spark/blob/v4.1.3/sql/core/src/main/scala/org/apache/spark/sql/execution/adaptive/LogicalQueryStageStrategy.scala#L64-L65
           // https://github.com/apache/spark/blob/v4.1.3/sql/core/src/main/scala/org/apache/spark/sql/execution/SparkStrategies.scala#L78-L87
+          // https://github.com/apache/spark/blob/v4.1.3/sql/core/src/main/scala/org/apache/spark/sql/execution/adaptive/AdaptiveSparkPlanExec.scala#L778-L783
           // scalastyle:on line.size.limit
-          op
-        case op: CometExec =>
-          if (op.originalPlan.logicalLink.isEmpty) {
-            op.unsetTagValue(SparkPlan.LOGICAL_PLAN_TAG)
-            op.unsetTagValue(SparkPlan.LOGICAL_PLAN_INHERITED_TAG)
-          } else {
-            op.originalPlan.logicalLink.foreach(op.setLogicalLink)
+          val keepStage = op.logicalLink.exists {
+            case stage: LogicalQueryStage =>
+              // logicalLink prefers the direct tag, so if present it points to this stage.
+              op.getTagValue(SparkPlan.LOGICAL_PLAN_TAG).isDefined ||
+              op.originalPlan.logicalLink.exists(stageWraps(stage, _))
+            case _ => false
+          }
+          if (!keepStage) {
+            copyLogicalLinks(op.originalPlan, op, clearMissing = true)
           }
           op
         case op: CometShuffleExchangeExec =>
-          // Original Spark shuffle exchange operator might have empty logical link.
-          // But the `setLogicalLink` call above on downstream operator of
-          // `CometShuffleExchangeExec` will set its logical link to the downstream
-          // operators which cause AQE behavior to be incorrect. So we need to unset
-          // the logical link here.
-          if (op.originalPlan.logicalLink.isEmpty) {
-            op.unsetTagValue(SparkPlan.LOGICAL_PLAN_TAG)
-            op.unsetTagValue(SparkPlan.LOGICAL_PLAN_INHERITED_TAG)
-          } else {
-            op.originalPlan.logicalLink.foreach(op.setLogicalLink)
-          }
+          // An exchange without an original logical link can inherit an unrelated one from
+          // its parent. Clear it so AQE does not associate the exchange with that parent.
+          copyLogicalLinks(op.originalPlan, op, clearMissing = true)
           op
-
         case op: CometBroadcastExchangeExec =>
-          if (op.originalPlan.logicalLink.isEmpty) {
-            op.unsetTagValue(SparkPlan.LOGICAL_PLAN_TAG)
-            op.unsetTagValue(SparkPlan.LOGICAL_PLAN_INHERITED_TAG)
-          } else {
-            op.originalPlan.logicalLink.foreach(op.setLogicalLink)
-          }
+          copyLogicalLinks(op.originalPlan, op, clearMissing = true)
           op
       }
 
@@ -1313,9 +1356,13 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
       // skip a function's arguments (see `QueryPlanSerde.canShortCircuitNulls`). Spark's
       // generated code for an aggregate shares them whatever
       // spark.sql.subexpressionElimination.enabled says, and other operators only when it is on.
+      // Only a project shares however Spark runs it, unless the factory mode is NO_CODEGEN. A
+      // filter in whole-stage code does not through Spark 4.1, and an aggregate's expressions
+      // mix its functions' inputs, which share, with its results.
       val nativeOp = QueryPlanSerde.withSharedSubexpressions(
         op.expressions,
-        alwaysShared = op.isInstanceOf[BaseAggregateExec]) {
+        alwaysShared = op.isInstanceOf[BaseAggregateExec],
+        certain = op.isInstanceOf[ProjectExec]) {
         if (op.children.nonEmpty && op.children.forall(_.isInstanceOf[CometNativeExec])) {
           val childOp = op.children.map(_.asInstanceOf[CometNativeExec].nativeOp)
           childOp.foreach(builder.addChildren)
@@ -1770,12 +1817,7 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
    * the backstop that undoes any bridge left under a Spark `BroadcastExchangeExec` after the
    * transform. Skipping here still matters because a bridge under a Spark broadcast breaks
    * Spark's DPP broadcast reuse until it is torn down (the DPP subquery keeps an unbridged copy).
-   * We skip when:
-   *   - the join's own serde is disabled (`joinEnabled`), so it will stay on Spark; or
-   *   - the build-side `BroadcastExchangeExec` carries `SKIP_COMET_BROADCAST_TAG`, which
-   *     `CometSpark34AqeDppFallbackRule` sets on Spark 3.4 to keep the broadcast Spark-native so
-   *     `PlanAdaptiveDynamicPruningFilters` can match it (bridging it would turn DPP off). See
-   *     issue #6008.
+   * We skip when the join's own serde is disabled (`joinEnabled`), so it will stay on Spark.
    */
   private def tagBuildIfProbeNative(
       buildSide: BuildSide,
@@ -1789,12 +1831,7 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
       case BuildLeft => (left, right)
       case BuildRight => (right, left)
     }
-    val skipForDpp = buildPlan match {
-      case b: BroadcastExchangeExec =>
-        b.getTagValue(CometExecRule.SKIP_COMET_BROADCAST_TAG).isDefined
-      case _ => false
-    }
-    if (!skipForDpp && hasOnlyNativeScans(probePlan)) {
+    if (hasOnlyNativeScans(probePlan)) {
       tagBuildSideScans(buildPlan)
     }
   }

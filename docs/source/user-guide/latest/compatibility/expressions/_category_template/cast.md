@@ -22,12 +22,12 @@ under the License.
 Cast operations in Comet fall into three levels of support:
 
 - **C (Compatible)**: The results match Apache Spark
-- **I (Incompatible)**: Comet's native cast may produce different results from Apache Spark for some inputs. By
+- **I (Incompatible)**: Comet's Rust cast may produce different results from Apache Spark for some inputs. By
   default, Comet instead runs Spark's own code-generated cast inside the Comet pipeline, so the results match Spark.
-  Setting `spark.comet.expression.Cast.allowIncompatible=true` selects the native cast, but this is not recommended
+  Setting `spark.comet.expression.Cast.allowIncompatible=true` selects the Rust cast, but this is not recommended
   for production use.
-- **U (Unsupported)**: Comet does not provide a native version of this cast, so it runs Spark's own code-generated
-  cast inside the Comet pipeline.
+- **U (Unsupported)**: Comet does not provide a native implementation of this cast, so it runs Spark's own
+  code-generated cast inside the Comet pipeline.
 - **N/A**: Spark does not support this cast.
 
 Incompatible and unsupported casts fall back to Spark only when Comet's codegen dispatcher cannot handle them (for
@@ -81,6 +81,15 @@ under ANSI mode. Comet chooses the behavior by the Spark version number. On a ve
 reports an older version but includes SPARK-60118, Comet returns `NULL` (or raises) where Spark
 returns `0`.
 
+Likewise, a string far below the target scale's unit in the last place casts to `0` on those
+releases when the difference to the target scale does not fit in an int (SPARK-60119), for example
+`'1e-2147483647'` cast to `DECIMAL(10,-2)`, which needs
+`spark.sql.legacy.allowNegativeScaleOfDecimal=true`. Earlier releases raise a raw
+`ArithmeticException` in every eval mode, which Comet cannot reproduce: it returns `NULL`, or
+raises `CAST_INVALID_INPUT` under ANSI mode. Comet again chooses the behavior by the Spark version
+number, so on a vendor build that reports an older version but includes SPARK-60119, Comet returns
+`NULL` (or raises) where Spark returns `0`.
+
 A string whose integral part has more than 38 digits, such as `'6E+38'`, is rejected before Spark
 checks the value against the target type. Comet does the same: the result is `NULL`, or
 `NUMERIC_OUT_OF_SUPPORTED_RANGE` under ANSI mode, whatever the target type. With
@@ -114,16 +123,20 @@ Supported input formats match Spark exactly:
 
 ## Date to Timestamp
 
-Comet's native `CAST(date AS TIMESTAMP)` is compatible with Spark. The cast interprets each
-date as midnight in the session timezone and converts to a UTC epoch value. DST transitions
-are handled correctly, including spring-forward gaps (where midnight may not exist) and
-fall-back ambiguity (where Comet picks the earlier/DST occurrence, matching Spark's
-`LocalDate.atStartOfDay(zoneId)` behavior).
+Comet's native implementation of `CAST(date AS TIMESTAMP)` interprets each date as midnight in the
+session timezone and converts it to a UTC epoch value. At an ambiguous midnight, Comet picks the
+earlier occurrence, as Spark's `LocalDate.atStartOfDay(zoneId)` does. When a spring-forward gap
+starts before midnight and ends after it, Comet can return a later instant than Spark
+([#7821](https://github.com/apache/datafusion-comet/issues/7821)). The
+UTC offset can differ from Spark's when the timezone databases disagree, including for dates beyond
+chrono-tz's last DST transition (see "Date and Time Functions" on the
+[datetime page](datetime.md)). Outside chrono's date range, the cast can fail in Rust even when
+Spark returns a value ([#7471](https://github.com/apache/datafusion-comet/issues/7471)).
 
 ## Date to TimestampNTZ
 
-Comet's native `CAST(date AS TIMESTAMP_NTZ)` is compatible with Spark. The cast is
-timezone-independent: each date is converted to midnight as pure arithmetic
+Comet's native implementation of `CAST(date AS TIMESTAMP_NTZ)` is compatible with Spark. The
+cast is timezone-independent: each date is converted to midnight as pure arithmetic
 (`days * 86,400,000,000` microseconds) with no session timezone offset applied. The result
 is the same regardless of the session timezone setting.
 
@@ -131,8 +144,8 @@ is the same regardless of the session timezone setting.
 
 In Legacy mode, `CAST(date AS INT)`, `CAST(date AS LONG)`, and casts to all other numeric
 types (Boolean, Byte, Short, Float, Double, Decimal) always return `NULL`. Comet handles
-this by short-circuiting to a null literal during query planning, so no native execution
-is needed. In ANSI and Try modes, Spark rejects these casts at analysis time (before
+this by short-circuiting to a null literal during query planning, so no cast runs at
+execution time. In ANSI and Try modes, Spark rejects these casts at analysis time (before
 execution reaches Comet). The short-circuit applies only to a top-level cast. See
 [Complex Types](#complex-types) for `DATE` values inside structs and maps.
 
@@ -148,7 +161,7 @@ does. The following forms are supported:
 - `Z`, and `UTC`, `GMT` or `UT` on their own or followed by an offset (e.g. `UTC`, `GMT-01:00`,
   `UTC+8`).
 - Offsets in the forms `+H`, `+HH`, `+HHMM`, `+HHMMSS`, `+H:M`, `+HH:MM` and `+H:MM:SS`
-  (e.g. `+07:30`, `-0800`, `+080000`, `+08:00:00`).
+  (e.g. `+07:30`, `-0800`, `+080000`, `+08:00:00`, `+08:00:30`, `+080030`).
 - The Java `ZoneId.SHORT_IDS` aliases `ACT`, `AET`, `AGT`, `ART`, `AST`, `BET`, `BST`, `CAT`,
   `CNT`, `CST`, `CTT`, `EAT`, `ECT`, `IET`, `IST`, `JST`, `MIT`, `NET`, `NST`, `PLT`, `PNT`,
   `PRT`, `PST`, `SST` and `VST`, which map to a region and follow its daylight saving time, and
@@ -156,9 +169,7 @@ does. The following forms are supported:
 - Time zone database region ids, with or without a `/` and with or without a space before them
   (e.g. `Europe/Moscow`, `America/Los_Angeles`, `CET`, `Zulu`, `Etc/GMT+8`).
 
-Zone ids are case sensitive, as in Spark. Offsets with a non-zero seconds part (e.g. `+08:00:30`)
-are not supported: Comet returns `NULL`, or raises `CAST_INVALID_INPUT` in ANSI mode, where Spark
-returns a value. See [#7224](https://github.com/apache/datafusion-comet/issues/7224).
+Zone ids are case sensitive, as in Spark.
 
 ## String to TimestampNTZ
 
@@ -170,7 +181,7 @@ The result is always a wall-clock timestamp with no timezone conversion or DST a
 
 ## TimestampNTZ Casts
 
-Comet supports the following `TIMESTAMP_NTZ` casts natively:
+Comet supports the following `TIMESTAMP_NTZ` casts in Rust:
 
 | Cast                               | Compatible | Notes                                                             |
 | ---------------------------------- | ---------- | ----------------------------------------------------------------- |
@@ -187,16 +198,18 @@ the same result regardless of the session timezone.
 
 ## Date to String
 
-Comet's native `CAST(date AS STRING)` is compatible with Spark. Years below 1000 are
-zero-padded to four digits (e.g. year 999 renders as `0999-01-01`). Years above 9999 are
-rendered without truncation. The cast is timezone-independent.
+Comet's native implementation of `CAST(date AS STRING)` matches Spark for dates within chrono's
+range. For dates outside it, the cast can fail in Rust even when Spark returns a value
+([#7471](https://github.com/apache/datafusion-comet/issues/7471)). Years below 1000 are
+zero-padded to four digits (e.g. year 999 renders as `0999-01-01`). Years above 9999 are rendered
+without truncation. The cast is timezone-independent.
 
 ## Decimal with Negative Scale to String
 
 Casting a `DecimalType` with a negative scale to `StringType` is marked as incompatible when
 `spark.sql.legacy.allowNegativeScaleOfDecimal` is `false` (the default). When that config is
 disabled, Spark cannot create negative-scale decimals, so by default Comet runs Spark's
-code-generated cast instead of the native one.
+code-generated cast instead of the Rust one.
 
 When `spark.sql.legacy.allowNegativeScaleOfDecimal=true`, the cast is compatible. Comet matches
 Spark's behavior of using Java `BigDecimal.toString()` semantics, which produces scientific
@@ -211,13 +224,13 @@ integer types to a negative-scale `DecimalType`. Comet reports these as unsuppor
 routes them through the JVM codegen dispatcher (Spark's own generated code) inside the Comet
 pipeline, so the results match Spark exactly.
 
-The native kernels align scale by computing `10^|scale|` in fixed-point arithmetic, which
-overflows when the scale is negative. See
+These Rust kernels convert the scale to an unsigned exponent when computing a power of ten, so
+they cannot handle negative scales. See
 [#5013](https://github.com/apache/datafusion-comet/issues/5013).
 
-All other cast directions to and from negative-scale decimals run natively: `FloatType` and
+The following casts involving negative-scale decimals run in Rust: `FloatType` and
 `DoubleType`, `StringType` in both directions (subject to the config gate described above),
-casts from a negative-scale decimal to `BooleanType`, and widening to another `DecimalType`.
+casts from a negative-scale decimal to `BooleanType`, and casts to another `DecimalType`.
 Casts from `BooleanType` to a `DecimalType` route through the dispatcher at any scale, which is
 not specific to a negative one.
 
@@ -242,12 +255,12 @@ support level as casting `INT` to `BIGINT`.
 
 The following casts are exceptions to these rules:
 
-- `ARRAY<DATE>` can only be cast natively to `ARRAY<INT>` or `ARRAY<STRING>`. Casts to other array
+- `ARRAY<DATE>` can only be cast in Rust to `ARRAY<INT>` or `ARRAY<STRING>`. Casts to other array
   types are unsupported.
 - A cast from a `DATE` struct field or map value to a numeric or boolean type is unsupported. In
   Legacy mode these casts always return `NULL` (see [Date to Numeric Types](#date-to-numeric-types)).
 - When `spark.sql.legacy.castComplexTypesToString.enabled=true`, casts from arrays, structs, and
-  maps to `STRING` are unsupported, because Comet's native cast only produces Spark's default
+  maps to `STRING` are unsupported, because Comet's Rust cast only produces Spark's default
   string format.
 
 In Try mode, a cast between maps fails with an error when a key cannot be cast, where Spark returns
@@ -259,8 +272,8 @@ casts that Spark accepts under `TRY_CAST`, such as narrowing `BIGINT` to `INT`. 
 
 Casting a `DecimalType` with a negative scale, which Spark only creates when
 `spark.sql.legacy.allowNegativeScaleOfDecimal=true`, to `ByteType`, `ShortType`, `IntegerType`
-or `LongType` is not supported natively in any eval mode. The native kernels divide by
-`10^scale`, which overflows for a negative scale, so Comet leaves the cast to Spark.
+or `LongType` is not supported in Rust in any eval mode. The Rust kernels cannot handle a negative
+scale, so Comet runs Spark's own code-generated cast instead.
 
 ## Legacy Mode
 

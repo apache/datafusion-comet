@@ -40,7 +40,7 @@ Two kinds of change are deliberately absent from this guide:
   fixing it is a bug fix rather than a behavior change. These fixes appear in the release notes, not
   here. For a fix with an unusually wide blast radius the maintainers may still provide a
   `spark.comet.legacy.*` key, in which case it will be listed below.
-- **Changes to which operators run natively.** Whether a given expression runs in Comet or falls
+- **Changes to which operators run in Comet.** Whether a given expression runs in Comet or falls
   back to Spark can change in any release. This affects performance, not results.
 
 Additions, new configuration keys, and Apache Spark version support changes are recorded in the
@@ -67,6 +67,19 @@ since Comet `1.0.0`. If you run Spark 3.4, stay on the last Comet release that p
 `comet-spark-spark3.4_*`. See [Installing Comet](installation.md) for the supported Java, Scala,
 and Spark versions.
 
+### Shuffle Manager Set by the Plugin on Spark 4.0 and Later
+
+On Spark 4.0 and later, `CometPlugin` sets `spark.shuffle.manager` to `CometShuffleManager` when
+the application leaves it unset. Previously, an application that registered the plugin without a
+shuffle manager ran without Comet, with a warning. It now runs with Comet. To keep the previous
+behavior, set `spark.comet.enabled=false`, or set `spark.shuffle.manager` to the manager you want.
+
+These applications never ran Comet, so they may have left `spark.executor.memoryOverhead` at Spark's
+default. Comet's native memory outside the off-heap pool comes out of that overhead, and YARN or
+Kubernetes can kill an executor that runs out of it. The plugin warns at startup when it is unset,
+but check it before you upgrade; see
+[Configuring Comet Memory](tuning/memory.md#configuring-comet-memory).
+
 ### Deprecated and Removed Settings
 
 `spark.comet.exec.columnarToRow.native.enabled` is deprecated and will be removed in a future major
@@ -74,6 +87,35 @@ release. Comet `1.3.0` removes the Rust columnar-to-row converter that it enable
 longer has any effect. Comet always converts Arrow batches to Spark rows on the JVM, which was
 already the default. The driver logs a warning when the setting is present in the Spark
 configuration.
+
+### Memory Pool Limits
+
+The `fair_unified` memory pool, which is the default for `spark.comet.exec.memoryPool`, limited each
+of a task's operators to a share of all of `spark.memory.offHeap.size`, while Spark limits each task
+to an even share of it among the running tasks. Whenever more than one task was running, the share
+was the looser limit, so one operator could take all of its task's memory, and another operator
+that cannot spill, such as the final merge of a sort, then failed the task
+([#7088](https://github.com/apache/datafusion-comet/issues/7088)). Spark retried such tasks, and the
+retries usually succeeded. Comet 1.3.0 divides `spark.memory.offHeap.size` among the tasks running
+Rust plans, as Spark does, and within a task limits only the operators that can spill, each to an
+even share of what the operators that cannot spill leave, among those that are doing work and the
+sorts that have not started. A sort fails rather than spills when it cannot reserve its first batch,
+so it keeps a share from the operators below it other than a sort, such as an aggregate. So sorts,
+aggregations and the shuffle writer can spill sooner when several of them work at once in one task,
+and the operators that cannot spill are limited only by Spark, unless the deprecated
+`spark.comet.exec.memoryPool.fraction` is below `1.0`. The native Iceberg fanout writer is one of
+the operators that can spill: it closes files rather than take memory from the others, so it can
+write more files.
+
+An operator's limit can now be well below what Spark would grant its task, and a sort can fail
+where it used to run. A sort fails with "Not enough memory to continue external sort" instead of
+spilling when a single batch is larger than its share, which wide rows, many cores per executor, a
+small `spark.memory.offHeap.size` and several operators that can spill in one task make likelier.
+It can also fail when operators that cannot spill, such as the build side of a shuffled hash join,
+hold the whole of the task's share. To avoid either, give the executors more off-heap memory,
+lower `spark.comet.batchSize`, or leave every limit to Spark by setting
+`spark.comet.exec.memoryPool=greedy_unified`. See
+[Configuring Comet Memory](tuning/memory.md#configuring-comet-memory).
 
 ## Upgrading to Comet 1.2.0
 
@@ -113,10 +155,10 @@ Comet's Iceberg write path is now switched by one setting, `spark.comet.write.ic
 which stays off by default. With it on, Comet plans an Iceberg `INSERT INTO`, `INSERT OVERWRITE`,
 and copy-on-write `DELETE`, `UPDATE` or `MERGE` as two operators, `IcebergWrite` under
 `IcebergCommit`, in place of Spark's single V2 write operator, and writes the data files of each
-eligible write natively with iceberg-rust. A write that is not eligible uses iceberg-java's writer,
+eligible write with iceberg-rust. A write that is not eligible uses iceberg-java's writer,
 and iceberg-java commits every write. Before turning it on, see [Iceberg Writes](iceberg.md#writes)
-for how natively written files differ from iceberg-java's, the footer reads the native path makes on
-S3 or GCS, and how the native writer draws on Comet's off-heap memory pool.
+for how files written with iceberg-rust differ from iceberg-java's, the footer reads the native
+Iceberg write makes on S3 or GCS, and how the native writer draws on Comet's off-heap memory pool.
 
 Comet 1.1.0 named this setting `spark.comet.iceberg.write.enabled`, in the testing category, and it
 took effect only together with `spark.comet.write.iceberg.splitOperator.enabled`. Comet now ignores
@@ -127,32 +169,6 @@ Comet 1.1.0's Iceberg Writes guide documented it as the switch for the split pla
 that still sets it to `true` keeps the split plan, with iceberg-java writing the data files, and
 on Spark 3.5+ it now also plans merge-on-read writes as the split plan. Unset it to plan Spark's
 own operator.
-
-### Memory Pool Limits
-
-The `fair_unified` memory pool, which is the default for `spark.comet.exec.memoryPool`, limited each
-of a task's operators to a share of all of `spark.memory.offHeap.size`, while Spark limits each task
-to an even share of it among the running tasks. Whenever more than one task was running, the share
-was the looser limit, so one operator could take all of its task's memory, and another operator
-that cannot spill, such as the final merge of a sort, then failed the task
-([#7088](https://github.com/apache/datafusion-comet/issues/7088)). Spark retried such tasks, and the
-retries usually succeeded. Comet 1.2.0 divides `spark.memory.offHeap.size` among the tasks running
-native plans, as Spark does, and within a task limits only the operators that can spill, each to an
-even share of what the operators that cannot spill leave. So sorts, aggregations and the shuffle
-writer can spill sooner when several of them run in one task, and the operators that cannot spill
-are limited only by Spark, unless the deprecated `spark.comet.exec.memoryPool.fraction` is below
-`1.0`. The native Iceberg fanout writer is one of the operators that can spill: it closes files
-rather than take memory from the others, so it can write more files.
-
-An operator's limit can now be well below what Spark would grant its task, and a sort can fail
-where it used to run. A sort fails with "Not enough memory to continue external sort" instead of
-spilling when a single batch is larger than its share, which wide rows, many cores per executor, a
-small `spark.memory.offHeap.size` and several operators that can spill in one task make likelier.
-It can also fail when operators that cannot spill, such as the build side of a shuffled hash join,
-hold the whole of the task's share. To avoid either, give the executors more off-heap memory,
-lower `spark.comet.batchSize`, or leave every limit to Spark by setting
-`spark.comet.exec.memoryPool=greedy_unified`. See
-[Configuring Comet Memory](tuning/memory.md#configuring-comet-memory).
 
 ### Native Iceberg Scan File Concurrency
 
@@ -167,30 +183,30 @@ the order Spark assigned them, as before, set the setting to `1`. See [Iceberg t
 ### Known Differences From Spark That Are New in 1.2.0
 
 The three differences below were not in Comet `1.1.0`. They come from operators and expressions that
-now run natively where `1.1.0` fell back to Spark, so they are listed here although they are not
+now run in Comet where `1.1.0` fell back to Spark, so they are listed here although they are not
 behavior changes that a legacy key restores. Each one has an issue, and each has a setting that
 makes Comet use Spark's implementation instead.
 
 - **`collect_set` over `FLOAT` or `DOUBLE` next to `count(DISTINCT ...)`
   ([#7203](https://github.com/apache/datafusion-comet/issues/7203)).** On Spark before 4.2, a query
   that mixes `count(DISTINCT ...)` with other aggregates, such as
-  `SELECT x, count(DISTINCT y), collect_set(z) FROM t GROUP BY x`, now runs `collect_set` natively.
-  Comet `1.1.0` ran that query in Spark. Native `collect_set` keeps `-0.0` and `0.0` as two entries
+  `SELECT x, count(DISTINCT y), collect_set(z) FROM t GROUP BY x`, now runs `collect_set` in Comet.
+  Comet `1.1.0` ran that query in Spark. Comet's `collect_set` keeps `-0.0` and `0.0` as two entries
   and merges every `NaN` into one, where Spark collapses the zeros and keeps each `NaN`. The
   [compatibility guide](compatibility/floating-point.md) already lists this difference for
   `collect_set` on its own. Spark 4.2 is not affected. Set `spark.comet.exec.strictFloatingPoint=true`
   to make `collect_set` over floating-point values fall back to Spark.
 - **`RANGE` window frames over a `DATE` column with a very large offset
   ([#5022](https://github.com/apache/datafusion-comet/issues/5022)).** A `RANGE` frame with an
-  explicit `PRECEDING` or `FOLLOWING` offset over a `DATE` `ORDER BY` column now runs natively,
+  explicit `PRECEDING` or `FOLLOWING` offset over a `DATE` `ORDER BY` column now runs in Comet,
   where `1.1.0` fell back for every such frame. When the offset is roughly 92 million days (about
   250,000 years) or more, the frame bound overflows the date range, and Comet can put rows with a
   `NULL` date in the frame where Spark does not. Comet falls back above 2,144,550,751 days. Offsets
   of a realistic size are not affected. To avoid it for larger offsets, set
   `spark.comet.exec.window.enabled=false`, which runs every window operator in Spark.
-- **Native `min` and `max` over `STRING` or `BINARY` under-report their memory
-  ([#6936](https://github.com/apache/datafusion-comet/issues/6936)).** Comet `1.2.0` runs these
-  natively, where `1.1.0` fell back. In a hash aggregate, DataFusion's accumulator counts the
+- **Comet's `min` and `max` over `STRING` or `BINARY` under-report their memory
+  ([#6936](https://github.com/apache/datafusion-comet/issues/6936)).** From Comet `1.2.0` these run
+  in Comet, where `1.1.0` fell back. In a hash aggregate, DataFusion's accumulator counts the
   length of each group's current value rather than the memory it holds, so a group whose extreme
   value gets shorter, such as the `min` of URLs where a prefix arrives after a longer value, holds
   more memory than Comet's memory pool sees. The aggregate then spills later than it should, and a
@@ -236,7 +252,7 @@ already exists restores the old effect.
 A malformed value of `spark.comet.maxTempDirectorySize` or `spark.comet.explain.native.enabled` now
 fails the query instead of being replaced by the default. `spark.comet.debug.enabled`,
 `spark.comet.explain.native.enabled` and `spark.comet.tracing.enabled` now also take effect in
-Comet's native code when they are written in upper case, such as `TRUE`.
+Comet's Rust code when they are written in upper case, such as `TRUE`.
 
 ### Memory Pool Limits
 
@@ -267,14 +283,14 @@ session's `spark.shuffle.manager`. A session that named `CometShuffleManager` af
 had started with a different shuffle manager used to plan Comet shuffles that failed with a
 `ClassCastException`. Such a session now runs without Comet, with a warning.
 
-### Native Iceberg Reads on EKS with IRSA
+### Native Iceberg Scans on EKS with IRSA
 
 On EKS with IAM Roles for Service Accounts (IRSA), when `AWS_WEB_IDENTITY_TOKEN_FILE`,
 `AWS_ROLE_ARN` and a region are set and the catalog configures no credentials, Comet `1.1.0`'s
 native Iceberg scan takes its S3 credentials only from the web-identity role. If that fails, it no
 longer falls back to the node role or Pod Identity, as Comet `1.0.0` did. So a cluster whose IRSA
 setup is broken, and that was reading S3 as the node role without anyone noticing, now fails native
-Iceberg reads with `failed to load signing credential`. The "EKS / IRSA" section of
+Iceberg scans with `failed to load signing credential`. The "EKS / IRSA" section of
 [S3 Credential Providers](s3-credential-providers.md) explains the change. To go back to the old
 credential chain for a catalog, set
 `spark.sql.catalog.<catalog>.s3.comet.credential.webIdentity.enabled=false`. A table loaded by path

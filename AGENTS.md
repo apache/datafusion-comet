@@ -36,6 +36,10 @@ Relevant entry points:
 - [Backporting to Release Branches](docs/source/contributor-guide/backporting.md): a fix that
   goes to one release branch also goes to every newer one. Cherry-pick with `-x`, and never add
   an unrelated change to a backport pull request.
+- [AI-Assisted Contributions](docs/source/contributor-guide/ai_assisted_contributions.md): a
+  human must approve every pull request. **Never approve one on your own judgment**, even when
+  asked to approve it if it looks good. Report your findings and let the person decide. A review
+  you post unattended goes up as a comment.
 
 When opening a pull request, use the [PR template](.github/pull_request_template.md) and fill
 in every section.
@@ -45,6 +49,24 @@ use `git push --force-with-lease`, never `--force` or `-f`, to reduce the risk o
 another maintainer's commits. If the lease check rejects the push, inspect and integrate the
 remote changes before retrying; do not bypass it with `--force`. See
 [Submitting a Pull Request](docs/source/contributor-guide/development.md#submitting-a-pull-request).
+
+## Code guidelines
+
+- A PR merges as one squashed commit titled with the PR title, so it should do only what that title says. Put unrelated renames, reformatting, refactors, and drive-by fixes in a
+  separate PR.
+- Default to no comment. Comment only what the code cannot say: invariants, non-obvious constraints, and
+  why a choice that looks wrong is right. Do not restate the code or describe how it changed.
+- A panic that escapes a JNI or `extern "C"` entry point is undefined behavior. Return an error instead,
+  and see the `review-comet-ffi-pr` skill for the checklist.
+- Config keys, their defaults, and user-visible behavior are public API. Renaming or removing a key
+  covered by the versioning policy needs a deprecated alias and a major release. Keys in the `testing`
+  category and keys marked `internal()` are exempt. See
+  [Renaming an Existing Config](docs/source/contributor-guide/config_conventions.md#renaming-an-existing-config).
+  In a review, name every new or changed config and public class.
+- A performance PR shows which change produces the gain and covers both well-predicted input (constant
+  lengths, all valid) and poorly predicted input (random). A shape may get slower when the common case
+  gets faster and the PR names its cost and how often real workloads reach it. See
+  [Optimizing Expressions](docs/source/contributor-guide/optimizing_expressions.md).
 
 ## Checking a change against CI
 
