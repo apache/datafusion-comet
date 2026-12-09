@@ -24,8 +24,9 @@ import scala.math.min
 import org.apache.spark.sql.catalyst.expressions.{Add, Attribute, BinaryArithmetic, Cast, Divide, EmptyRow, EvalMode, Expression, IntegralDivide, Literal, Multiply, Remainder, Round, Subtract, UnaryMinus}
 import org.apache.spark.sql.types.{ByteType, DataType, DecimalType, DoubleType, FloatType, IntegerType, LongType, ShortType}
 
+import org.apache.comet.CometSparkSessionExtensions.withFallbackReason
 import org.apache.comet.expressions.{CometCast, CometEvalMode}
-import org.apache.comet.serde.QueryPlanSerde.{evalModeToProto, exprToProtoInternal, flattenAssociative, scalarFunctionExprToProtoWithReturnType, serializeDataType}
+import org.apache.comet.serde.QueryPlanSerde.{canSkipEvaluation, evalModeToProto, exprToProtoInternal, flattenAssociative, scalarFunctionExprToProtoWithReturnType, serializeDataType}
 import org.apache.comet.shims.CometEvalModeUtil
 
 trait MathBase {
@@ -37,7 +38,8 @@ trait MathBase {
       dataType: DataType,
       evalMode: EvalMode.Value,
       f: (ExprOuterClass.Expr.Builder, ExprOuterClass.MathExpr) => ExprOuterClass.Expr.Builder,
-      checkDivideOverflow: Boolean = false): Option[ExprOuterClass.Expr] = {
+      checkDivideOverflow: Boolean = false,
+      nullShortCircuit: Boolean = false): Option[ExprOuterClass.Expr] = {
     val leftExpr = exprToProtoInternal(left, inputs, binding)
     val rightExpr = exprToProtoInternal(right, inputs, binding)
 
@@ -48,6 +50,7 @@ trait MathBase {
       builder.setRight(rightExpr.get)
       builder.setEvalMode(evalModeToProto(CometEvalModeUtil.fromSparkEvalMode(evalMode)))
       builder.setCheckDivideOverflow(checkDivideOverflow)
+      builder.setNullShortCircuit(nullShortCircuit)
       serializeDataType(dataType).foreach { t =>
         builder.setReturnType(t)
       }
@@ -60,6 +63,18 @@ trait MathBase {
             .newBuilder(),
           inner).build())
     } else {
+      None
+    }
+  }
+
+  protected def dividendShortCircuit(expr: BinaryArithmetic): Option[Boolean] = {
+    if (expr.left.deterministic) {
+      return Some(false)
+    }
+    if (canSkipEvaluation(Seq(expr.left))) {
+      Some(true)
+    } else {
+      withFallbackReason(expr, "Cannot skip nondeterministic dividend on rows Spark skips")
       None
     }
   }
@@ -274,14 +289,17 @@ object CometDivide extends CometExpressionSerde[Divide] with MathBase {
       expr: Divide,
       inputs: Seq[Attribute],
       binding: Boolean): Option[ExprOuterClass.Expr] = {
-    createMathExpression(
-      expr.left,
-      expr.right,
-      inputs,
-      binding,
-      expr.dataType,
-      expr.evalMode,
-      (builder, mathExpr) => builder.setDivide(mathExpr))
+    dividendShortCircuit(expr).flatMap { nullShortCircuit =>
+      createMathExpression(
+        expr.left,
+        expr.right,
+        inputs,
+        binding,
+        expr.dataType,
+        expr.evalMode,
+        (builder, mathExpr) => builder.setDivide(mathExpr),
+        nullShortCircuit = nullShortCircuit)
+    }
   }
 }
 
@@ -297,6 +315,10 @@ object CometIntegralDivide extends CometExpressionSerde[IntegralDivide] with Mat
       expr: IntegralDivide,
       inputs: Seq[Attribute],
       binding: Boolean): Option[ExprOuterClass.Expr] = {
+    val nullShortCircuit = dividendShortCircuit(expr) match {
+      case Some(v) => v
+      case None => return None
+    }
 
 //    Precision is set to 19 (max precision for a numerical data type except DecimalType)
 
@@ -325,7 +347,8 @@ object CometIntegralDivide extends CometExpressionSerde[IntegralDivide] with Mat
       (builder, mathExpr) => builder.setIntegralDivide(mathExpr),
       // Spark only checks integral divide overflow (Long.MinValue div -1) for LONG
       // operands; DECIMAL operands wrap around on the cast to LONG even in ANSI mode
-      checkDivideOverflow = expr.checkDivideOverflow)
+      checkDivideOverflow = expr.checkDivideOverflow,
+      nullShortCircuit = nullShortCircuit)
 
     if (divideExpr.isDefined) {
       val childExpr = if (dataType.isInstanceOf[DecimalType]) {
@@ -360,14 +383,17 @@ object CometRemainder extends CometExpressionSerde[Remainder] with MathBase {
       expr: Remainder,
       inputs: Seq[Attribute],
       binding: Boolean): Option[ExprOuterClass.Expr] = {
-    createMathExpression(
-      expr.left,
-      expr.right,
-      inputs,
-      binding,
-      expr.dataType,
-      expr.evalMode,
-      (builder, mathExpr) => builder.setRemainder(mathExpr))
+    dividendShortCircuit(expr).flatMap { nullShortCircuit =>
+      createMathExpression(
+        expr.left,
+        expr.right,
+        inputs,
+        binding,
+        expr.dataType,
+        expr.evalMode,
+        (builder, mathExpr) => builder.setRemainder(mathExpr),
+        nullShortCircuit = nullShortCircuit)
+    }
   }
 }
 

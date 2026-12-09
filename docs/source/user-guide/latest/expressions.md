@@ -421,11 +421,11 @@ The type-name conversion functions (`bigint`, `binary`, `boolean`, `date`, `deci
 
 | Function | Status | Implementation | Notes |
 | --- | --- | --- | --- |
-| `%` | ✅ | Native |  |
+| `%` | ✅ | Native | A nondeterministic dividend that Comet cannot evaluate on only the rows Spark evaluates runs on Spark |
 | `*` | ✅ | Native | YearMonth and DayTime interval multiplication routes through the JVM codegen dispatcher; Calendar interval multiplication falls back |
 | `+` | ✅ | Native |  |
 | `-` | ✅ | Native |  |
-| `/` | ✅ | Native | DayTime interval division routes through the JVM codegen dispatcher; YearMonth and Calendar interval division fall back |
+| `/` | ✅ | Native | DayTime interval division routes through the JVM codegen dispatcher; YearMonth and Calendar interval division fall back. A nondeterministic dividend that Comet cannot evaluate on only the rows Spark evaluates runs on Spark |
 | `abs` | ✅ | Hybrid | Interval types route through the JVM codegen dispatcher; numeric types run in Rust |
 | `acos` | ✅ | Native |  |
 | `acosh` | ✅ | Native |  |
@@ -445,7 +445,7 @@ The type-name conversion functions (`bigint`, `binary`, `boolean`, `date`, `deci
 | `cot` | ✅ | Native |  |
 | `csc` | ✅ | Native |  |
 | `degrees` | ✅ | Native |  |
-| `div` | ✅ | Native |  |
+| `div` | ✅ | Native | A nondeterministic dividend that Comet cannot evaluate on only the rows Spark evaluates runs on Spark |
 | `e` | ✅ | — | Folds to a literal (like `pi`) |
 | `exp` | ✅ | Native |  |
 | `expm1` | ✅ | Native |  |

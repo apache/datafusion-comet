@@ -16,7 +16,10 @@
 // under the License.
 
 use super::create_null_if_zero_expr;
-use crate::{create_comet_physical_fun, remainder_by_zero_error, Cast, EvalMode, SparkCastOptions};
+use crate::{
+    create_comet_physical_fun, remainder_by_zero_error, Cast, EvalMode, NullShortCircuit,
+    SparkCastOptions,
+};
 use arrow::array::{ArrayRef, ArrowNativeTypeOp, AsArray, PrimitiveArray};
 use arrow::compute::kernels::arity::try_binary;
 use arrow::compute::kernels::numeric::rem;
@@ -141,6 +144,7 @@ pub fn create_modulo_expr(
     data_type: DataType,
     input_schema: SchemaRef,
     fail_on_error: bool,
+    null_short_circuit: bool,
     registry: &dyn FunctionRegistry,
 ) -> Result<Arc<dyn PhysicalExpr>, DataFusionError> {
     // For non-ANSI mode, wrap the right expression such that any zero value is replaced with `NULL`
@@ -189,6 +193,11 @@ pub fn create_modulo_expr(
                 registry,
                 fail_on_error,
             )?;
+            let modulo_scalar_func = if null_short_circuit {
+                NullShortCircuit::wrap_in_order(modulo_scalar_func, &[1, 0], &input_schema)?
+            } else {
+                modulo_scalar_func
+            };
 
             Ok(Arc::new(Cast::new(
                 modulo_scalar_func,
@@ -198,13 +207,20 @@ pub fn create_modulo_expr(
                 None,
             )))
         }
-        _ => create_modulo_scalar_function(
-            left,
-            right_non_ansi_safe,
-            &data_type,
-            registry,
-            fail_on_error,
-        ),
+        _ => {
+            let modulo_scalar_func = create_modulo_scalar_function(
+                left,
+                right_non_ansi_safe,
+                &data_type,
+                registry,
+                fail_on_error,
+            )?;
+            if null_short_circuit {
+                NullShortCircuit::wrap_in_order(modulo_scalar_func, &[1, 0], &input_schema)
+            } else {
+                Ok(modulo_scalar_func)
+            }
+        }
     }
 }
 
@@ -324,6 +340,7 @@ mod tests {
                 DataType::Int32,
                 schema,
                 fail_on_error,
+                false,
                 &session_ctx.state(),
             )
             .unwrap();
@@ -371,6 +388,7 @@ mod tests {
             DataType::Decimal128(10, -1),
             Arc::clone(&schema),
             false,
+            false,
             &SessionContext::new().state(),
         )
         .unwrap();
@@ -411,6 +429,7 @@ mod tests {
                 DataType::Decimal128(18, 4),
                 schema,
                 fail_on_error,
+                false,
                 &session_ctx.state(),
             )
             .unwrap();
@@ -447,6 +466,7 @@ mod tests {
                 DataType::Int32,
                 schema,
                 fail_on_error,
+                false,
                 &session_ctx.state(),
             )
             .unwrap();
@@ -491,6 +511,7 @@ mod tests {
                 DataType::Int32,
                 schema,
                 fail_on_error,
+                false,
                 &session_ctx.state(),
             )
             .unwrap();
@@ -522,6 +543,7 @@ mod tests {
             data_type,
             schema,
             fail_on_error,
+            false,
             &session_ctx.state(),
         )
         .unwrap();
@@ -617,6 +639,7 @@ mod tests {
             DataType::Float32,
             schema,
             false,
+            false,
             &SessionContext::new().state(),
         )
         .unwrap();
@@ -686,6 +709,7 @@ mod tests {
             DataType::Float64,
             schema,
             fail_on_error,
+            false,
             &session_ctx.state(),
         )
         .unwrap();
@@ -761,6 +785,7 @@ mod tests {
             DataType::Float64,
             schema,
             fail_on_error,
+            false,
             &session_ctx.state(),
         )
         .unwrap();
@@ -812,6 +837,7 @@ mod tests {
             DataType::Float64,
             schema,
             true,
+            false,
             &session_ctx.state(),
         )
         .unwrap();
@@ -836,6 +862,7 @@ mod tests {
             DataType::Float64,
             schema,
             true,
+            false,
             &session_ctx.state(),
         )
         .unwrap();
@@ -891,6 +918,7 @@ mod tests {
             DataType::Float64,
             schema,
             fail_on_error,
+            false,
             &session_ctx.state(),
         )
         .unwrap();
@@ -1012,5 +1040,99 @@ mod tests {
             "Expected NaN, got {}",
             result.value(0)
         );
+    }
+
+    #[test]
+    fn test_modulo_skips_stateful_dividend() {
+        use crate::monotonically_increasing_id::MonotonicallyIncreasingId;
+        use arrow::array::Int64Array;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("d", DataType::Int64, true)]));
+        let session_ctx = SessionContext::new();
+        let modulo_expr = create_modulo_expr(
+            Arc::new(MonotonicallyIncreasingId::from_offset(0)),
+            Arc::new(Column::new("d", 0)),
+            DataType::Int64,
+            Arc::clone(&schema),
+            false,
+            true,
+            &session_ctx.state(),
+        )
+        .unwrap();
+        assert!(modulo_expr.is::<NullShortCircuit>());
+
+        let eval = |vals: Vec<Option<i64>>| {
+            let batch =
+                RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(vals))])
+                    .unwrap();
+            modulo_expr
+                .evaluate(&batch)
+                .unwrap()
+                .into_array(batch.num_rows())
+                .unwrap()
+        };
+
+        // Batch 1: all skipped (NULL and 0) -> counter stays at 0
+        assert_eq!(
+            eval(vec![None, Some(0)]).as_ref(),
+            &Int64Array::from(vec![None, None]) as &dyn Array
+        );
+        // Batch 2: mixed (NULL, 3, 0, 3) -> dividends are 0 and 1
+        assert_eq!(
+            eval(vec![None, Some(3), Some(0), Some(3)]).as_ref(),
+            &Int64Array::from(vec![None, Some(0), None, Some(1)]) as &dyn Array
+        );
+    }
+
+    #[test]
+    fn test_modulo_decimal256_skips_stateful_dividend() {
+        use crate::monotonically_increasing_id::MonotonicallyIncreasingId;
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "d",
+            DataType::Decimal128(38, 0),
+            true,
+        )]));
+        let dividend: Arc<dyn PhysicalExpr> = Arc::new(Cast::new(
+            Arc::new(MonotonicallyIncreasingId::from_offset(0)),
+            DataType::Decimal128(38, 10),
+            SparkCastOptions::new_without_timezone(EvalMode::Legacy),
+            None,
+            None,
+        ));
+        let session_ctx = SessionContext::new();
+        let modulo_expr = create_modulo_expr(
+            dividend,
+            Arc::new(Column::new("d", 0)),
+            DataType::Decimal128(38, 10),
+            Arc::clone(&schema),
+            false,
+            true,
+            &session_ctx.state(),
+        )
+        .unwrap();
+
+        let eval = |vals: Vec<Option<i128>>| {
+            let arr = Decimal128Array::from(vals)
+                .with_precision_and_scale(38, 0)
+                .unwrap();
+            let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(arr)]).unwrap();
+            modulo_expr
+                .evaluate(&batch)
+                .unwrap()
+                .into_array(batch.num_rows())
+                .unwrap()
+        };
+
+        // Batch 1: all skipped (NULL and 0) -> counter stays at 0
+        let out1 = eval(vec![None, Some(0)]);
+        assert_eq!(out1.null_count(), 2);
+
+        // Batch 2: live divisors 3 -> dividends 0.0000000000 and 1.0000000000
+        let out2 = eval(vec![Some(3), Some(3)]);
+        let expected2 = Decimal128Array::from(vec![Some(0), Some(10_000_000_000)])
+            .with_precision_and_scale(38, 10)
+            .unwrap();
+        assert_eq!(out2.as_ref(), &expected2 as &dyn Array);
     }
 }

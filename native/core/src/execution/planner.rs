@@ -176,6 +176,8 @@ pub struct BinaryExprOptions {
     pub is_integral_div: bool,
     /// See `MathExpr.check_divide_overflow` in expr.proto
     pub check_divide_overflow: bool,
+    /// See `MathExpr.null_short_circuit` in expr.proto
+    pub null_short_circuit: bool,
 }
 
 pub const TEST_EXEC_CONTEXT_ID: i64 = -1;
@@ -1462,6 +1464,11 @@ impl PhysicalPlanner {
                     Arc::new(Field::new(func_name, data_type, true)),
                     Arc::new(ConfigOptions::default()),
                 ));
+                let expr = if options.null_short_circuit {
+                    NullShortCircuit::wrap_in_order(expr, &[1, 0], &input_schema)?
+                } else {
+                    expr
+                };
                 if query_context.is_some() {
                     Ok(Arc::new(CheckedBinaryExpr::new(expr, query_context)))
                 } else {
@@ -1527,13 +1534,19 @@ impl PhysicalPlanner {
                         None,
                         eval_mode,
                     )?;
-                    let scalar_expr = Arc::new(ScalarFunctionExpr::new(
+                    let scalar_expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
                         op_str,
                         fun_expr,
                         vec![left, right],
                         Arc::new(Field::new(op_str, data_type, true)),
                         Arc::new(ConfigOptions::default()),
                     ));
+                    let scalar_expr =
+                        if options.null_short_circuit && op == DataFusionOperator::Divide {
+                            NullShortCircuit::wrap_in_order(scalar_expr, &[1, 0], &input_schema)?
+                        } else {
+                            scalar_expr
+                        };
 
                     if query_context.is_some() {
                         Ok(Arc::new(CheckedBinaryExpr::new(scalar_expr, query_context)))
@@ -1541,7 +1554,16 @@ impl PhysicalPlanner {
                         Ok(scalar_expr)
                     }
                 } else {
-                    Ok(Arc::new(BinaryExpr::new(left, op, right)))
+                    let expr: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(left, op, right));
+                    if options.null_short_circuit && op == DataFusionOperator::Divide {
+                        Ok(NullShortCircuit::wrap_in_order(
+                            expr,
+                            &[1, 0],
+                            &input_schema,
+                        )?)
+                    } else {
+                        Ok(expr)
+                    }
                 }
             }
         }
