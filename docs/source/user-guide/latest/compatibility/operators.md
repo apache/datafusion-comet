@@ -341,6 +341,6 @@ after an executor is lost, the driver compares the checksums of the two attempts
 `spark.sql.shuffle.orderIndependentChecksum.enableFullRetryOnMismatch` it retries the stages that read the changed
 output. Spark 4.2 enables both settings by default.
 
-Columnar (JVM) shuffle computes these checksums as Spark does. Native shuffle does not compute them. Its map tasks
+JVM shuffle computes these checksums as Spark does. Native shuffle does not compute them. Its map tasks
 report no checksum, so Spark handles a native shuffle as it did before Spark 4.1: it retries the stages that
 read a recomputed map output only when it knows in advance that the map stage's output can change.

@@ -73,6 +73,13 @@ class CometShuffleRowChecksumSuite extends CometTestBase with AdaptiveSparkPlanH
   /** The paths that compute checksums. */
   private val checksumPaths = Seq(sparkShuffle, jvmShuffle, jvmSortShuffle)
 
+  /** A way to repartition the rows: the partitionings JVM shuffle supports. */
+  private case class Repartition(name: String, of: DataFrame => DataFrame)
+
+  private val byHash = Repartition("hash", _.repartition(10, col("_1")))
+  private val byRoundRobin = Repartition("round-robin", _.repartition(10))
+  private val byRange = Repartition("range", _.repartitionByRange(10, col("_1")))
+
   private val rows = (0 until 1000).map(i => (i, s"row $i"))
 
   private def tracker: MapOutputTrackerMaster =
@@ -102,6 +109,17 @@ class CometShuffleRowChecksumSuite extends CometTestBase with AdaptiveSparkPlanH
   private def checksums(shuffleId: Int): Seq[Long] =
     tracker.shuffleStatuses(shuffleId).mapStatuses.map(_.checksumValue).toSeq
 
+  /** Runs the shuffle of `df` on `path` and returns the checksum of each map task. */
+  private def checksumsOn(path: ShufflePath)(df: => DataFrame): Seq[Long] = {
+    var values = Seq.empty[Long]
+    withSQLConf(checksumConf ++ path.conf: _*) {
+      val shuffled = df
+      run(shuffled)
+      values = checksums(shuffleOf(shuffled, path).shuffleId)
+    }
+    values
+  }
+
   // The dependency gets what Spark's exchange takes from the session conf: a checksum per
   // reduce partition if either setting is on, and the full retry flag. Native shuffle writers
   // compute no checksums, so their dependency must not set the flag: the scheduler would then
@@ -122,13 +140,13 @@ class CometShuffleRowChecksumSuite extends CometTestBase with AdaptiveSparkPlanH
         val numChecksums = if (orderIndependent || fullRetry) 10 else 0
         checksumPaths.foreach { path =>
           withSQLConf(conf ++ path.conf: _*) {
-            val dep = shuffleOf(spark.table("t").repartition(10, col("_1")), path)
+            val dep = shuffleOf(byHash.of(spark.table("t")), path)
             assert(dep.rowBasedChecksums.length == numChecksums, path.name)
             assert(dep.checksumMismatchFullRetryEnabled == fullRetry, path.name)
           }
         }
         withSQLConf(conf ++ nativeShuffle.conf: _*) {
-          val dep = shuffleOf(spark.table("t").repartition(10, col("_1")), nativeShuffle)
+          val dep = shuffleOf(byHash.of(spark.table("t")), nativeShuffle)
           assert(dep.rowBasedChecksums.isEmpty)
           assert(!dep.checksumMismatchFullRetryEnabled)
         }
@@ -140,12 +158,42 @@ class CometShuffleRowChecksumSuite extends CometTestBase with AdaptiveSparkPlanH
     test(s"${path.name}: every map status carries a checksum") {
       withSQLConf(checksumConf ++ path.conf: _*) {
         withParquetTable(rows, "t") {
-          val df = spark.table("t").repartition(10, col("_1"))
+          val df = byHash.of(spark.table("t"))
           run(df)
           val values = checksums(shuffleOf(df, path).shuffleId)
           assert(values.nonEmpty && values.forall(_ != 0), s"${path.name} checksums: $values")
         }
       }
+    }
+  }
+
+  // JVM shuffle hashes the same rows with Spark's own checksum class, so on the same input each
+  // map task reports what it would with Spark shuffle. Range partitioning is left out: its bounds
+  // come from a sample, which need not be the same in the two plans.
+  for {
+    path <- Seq(jvmShuffle, jvmSortShuffle)
+    repartition <- Seq(byHash, byRoundRobin)
+  } {
+    test(s"${path.name}, ${repartition.name} partitioning: the same checksums as Spark shuffle") {
+      withParquetTable(rows, "t") {
+        val expected = checksumsOn(sparkShuffle)(repartition.of(spark.table("t")))
+        assert(
+          expected.nonEmpty && expected.forall(_ != 0),
+          s"Spark shuffle checksums: $expected")
+        assert(checksumsOn(path)(repartition.of(spark.table("t"))) == expected)
+      }
+    }
+  }
+
+  // A map task with no rows reports 0, as it does with Spark shuffle.
+  Seq(jvmShuffle, jvmSortShuffle).foreach { path =>
+    test(s"${path.name}: the same checksums as Spark shuffle when some map tasks have no rows") {
+      // Five map tasks; the filter leaves rows only in the first.
+      def df: DataFrame =
+        spark.range(0, 1000, 1, 5).toDF().where(col("id") < 100).repartition(10, col("id"))
+      val expected = checksumsOn(sparkShuffle)(df)
+      assert(expected.count(_ == 0) == 4, s"Spark shuffle checksums: $expected")
+      assert(checksumsOn(path)(df) == expected)
     }
   }
 
@@ -178,11 +226,19 @@ class CometShuffleRowChecksumSuite extends CometTestBase with AdaptiveSparkPlanH
 
   // The same rows on both attempts must give the same checksums. A false mismatch would roll
   // back the consumers for nothing, or abort a job whose result stage already wrote output.
-  checksumPaths.foreach { path =>
-    test(s"${path.name}: an unchanged recomputed map output is not flagged") {
+  // Round-robin partitioning sorts each map task's rows first
+  // (spark.sql.execution.sortBeforeRepartition), so a recomputed task sends each row to the same
+  // partition again; range partitioning keeps the bounds it computed for the first attempt.
+  for {
+    path <- checksumPaths
+    repartition <- Seq(byHash, byRoundRobin, byRange)
+  } {
+    test(
+      s"${path.name}, ${repartition.name} partitioning: " +
+        "an unchanged recomputed map output is not flagged") {
       withSQLConf(checksumConf ++ path.conf: _*) {
         withParquetTable(rows, "t") {
-          val df = spark.table("t").repartition(10, col("_1"))
+          val df = repartition.of(spark.table("t"))
           run(df)
           val dep = shuffleOf(df, path)
           val first = checksums(dep.shuffleId)
