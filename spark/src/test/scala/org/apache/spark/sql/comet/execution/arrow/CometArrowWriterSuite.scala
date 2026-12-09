@@ -94,6 +94,9 @@ class CometArrowWriterSuite extends AnyFunSuite with Matchers {
     MapType(IntegerType, ArrayType(LongType)),
     MapType(StringType, new StructType().add("x", IntegerType).add("y", StringType)))
 
+  private val primitiveArrayTypes: Seq[DataType] =
+    primitiveTypes.map(ArrayType(_)).filterNot(nestedTypes.contains)
+
   private def newVector(capacity: Int, dataType: DataType, offHeap: Boolean) =
     if (offHeap) new OffHeapColumnVector(capacity, dataType)
     else new OnHeapColumnVector(capacity, dataType)
@@ -175,6 +178,27 @@ class CometArrowWriterSuite extends AnyFunSuite with Matchers {
       (0 until n).foreach { i =>
         if (rnd.nextDouble() < nullFraction) v.putNull(i) else putValue(v, dataType, i, rnd)
       }
+  }
+
+  /** Fills rows `[0, n)` with arrays whose elements are dictionary-encoded. */
+  private def fillDictionaryArrays(
+      v: WritableColumnVector,
+      elementType: DataType,
+      n: Int,
+      rnd: Random,
+      nullFraction: Double): Unit = {
+    val lengths = Array.fill(n)(rnd.nextInt(6))
+    v.arrayData().reserve(lengths.sum)
+    var offset = 0
+    (0 until n).foreach { i =>
+      if (rnd.nextDouble() < nullFraction) {
+        v.putNull(i)
+      } else {
+        v.putArray(i, offset, lengths(i))
+        offset += lengths(i)
+      }
+    }
+    fillDictionary(v.arrayData(), elementType, offset, rnd, nullFraction)
   }
 
   /**
@@ -305,14 +329,32 @@ class CometArrowWriterSuite extends AnyFunSuite with Matchers {
       val cases = primitiveTypes.map((_, false, false)) ++
         primitiveTypes.filter(_ != BooleanType).map((_, true, false)) ++
         nestedTypes.map((_, false, false)) ++
-        nestedTypes.collect { case t @ (_: ArrayType | _: MapType) => (t, false, true) }
+        nestedTypes.collect { case t @ (_: ArrayType | _: MapType) => (t, false, true) } ++
+        primitiveArrayTypes.flatMap(t => Seq((t, false, false), (t, false, true))) ++
+        // Spark's Parquet reader can leave an array's elements dictionary-encoded. Intervals and
+        // TIME are left out because the conversion declines them. With every row null the arrays
+        // hold no elements, so there is nothing to decode.
+        (if (nullFraction < 1.0) {
+           primitiveTypes
+             .filter {
+               case BooleanType | _: YearMonthIntervalType | _: DayTimeIntervalType => false
+               case t => !Utils.isTimeType(t)
+             }
+             .map(t => (ArrayType(t), true, false))
+         } else {
+           Seq.empty
+         })
       cases.foreach { case (dataType, dictionary, reversed) =>
         withClue(s"$dataType dictionary=$dictionary reversed=$reversed: ") {
           val rnd = new Random(dataType.hashCode)
           val schema = new StructType().add("c", dataType)
           val v = newVector(numRows, dataType, offHeap)
           try {
-            if (dictionary) fillDictionary(v, dataType, numRows, rnd, nullFraction)
+            if (dictionary) dataType match {
+              case ArrayType(elementType, _) =>
+                fillDictionaryArrays(v, elementType, numRows, rnd, nullFraction)
+              case _ => fillDictionary(v, dataType, numRows, rnd, nullFraction)
+            }
             else fill(v, dataType, numRows, rnd, nullFraction, reversed)
             val batch = new ColumnarBatch(Array[ColumnVector](v), numRows)
             assertColumnarMatchesRows(batch, schema, 0, numRows)
@@ -738,7 +780,7 @@ class CometArrowWriterSuite extends AnyFunSuite with Matchers {
   // in `nestedTypes`, whose elements are either copied in one block or converted one at a time,
   // collections inside collections, and a struct wider than one word of null bits.
   private val moreNestedTypes: Seq[DataType] =
-    primitiveTypes.map(ArrayType(_)).filterNot(nestedTypes.contains) ++ Seq(
+    primitiveArrayTypes ++ Seq(
       ArrayType(MapType(StringType, IntegerType)),
       MapType(StringType, ArrayType(StringType)),
       MapType(LongType, DecimalType(9, 2)),
