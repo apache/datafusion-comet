@@ -177,6 +177,8 @@ impl KeyedBatch {
 struct Cursor {
     input: SendableRecordBatchStream,
     key_exprs: Vec<PhysicalExprRef>,
+    /// The input's columns that the join keeps after encoding the keys, or `None` for all.
+    columns: Option<Vec<usize>>,
     batch: Option<Arc<KeyedBatch>>,
     pos: usize,
     exhausted: bool,
@@ -265,6 +267,8 @@ pub(super) struct StreamArgs<'a> {
     pub right: SendableRecordBatchStream,
     pub left_keys: Vec<PhysicalExprRef>,
     pub right_keys: Vec<PhysicalExprRef>,
+    pub left_columns: Option<Vec<usize>>,
+    pub right_columns: Option<Vec<usize>>,
     pub batch_size: usize,
     pub reservation: MemoryReservation,
     pub context: Arc<TaskContext>,
@@ -299,6 +303,8 @@ pub(super) fn create_stream(args: StreamArgs<'_>) -> Result<SendableRecordBatchS
         right,
         left_keys,
         right_keys,
+        left_columns,
+        right_columns,
         batch_size,
         reservation,
         context,
@@ -306,17 +312,38 @@ pub(super) fn create_stream(args: StreamArgs<'_>) -> Result<SendableRecordBatchS
         partition,
     } = args;
     let streamed_is_left = join_type != JoinType::Right;
-    let (streamed, buffered, streamed_keys, buffered_keys) = if streamed_is_left {
-        (left, right, left_keys, right_keys)
-    } else {
-        (right, left, right_keys, left_keys)
-    };
-    let streamed_schema = streamed.schema();
-    let buffered_schema = buffered.schema();
+    let (streamed, buffered, streamed_keys, buffered_keys, streamed_columns, buffered_columns) =
+        if streamed_is_left {
+            (
+                left,
+                right,
+                left_keys,
+                right_keys,
+                left_columns,
+                right_columns,
+            )
+        } else {
+            (
+                right,
+                left,
+                right_keys,
+                left_keys,
+                right_columns,
+                left_columns,
+            )
+        };
     let key_types = streamed_keys
         .iter()
-        .map(|k| k.data_type(&streamed_schema))
+        .map(|k| k.data_type(&streamed.schema()))
         .collect::<Result<Vec<_>>>()?;
+    let project = |schema: SchemaRef, columns: &Option<Vec<usize>>| -> Result<SchemaRef> {
+        Ok(match columns {
+            Some(c) => Arc::new(schema.project(c)?),
+            None => schema,
+        })
+    };
+    let streamed_schema = project(streamed.schema(), &streamed_columns)?;
+    let buffered_schema = project(buffered.schema(), &buffered_columns)?;
     let encoder = KeyEncoder::try_new(key_types, &sort_options)?;
     let tracker = Arc::new(MemTracker::new(
         reservation,
@@ -336,6 +363,7 @@ pub(super) fn create_stream(args: StreamArgs<'_>) -> Result<SendableRecordBatchS
         streamed: Cursor {
             input: streamed,
             key_exprs: streamed_keys,
+            columns: streamed_columns,
             batch: None,
             pos: 0,
             exhausted: false,
@@ -343,6 +371,7 @@ pub(super) fn create_stream(args: StreamArgs<'_>) -> Result<SendableRecordBatchS
         buffered: Cursor {
             input: buffered,
             key_exprs: buffered_keys,
+            columns: buffered_columns,
             batch: None,
             pos: 0,
             exhausted: false,
@@ -833,32 +862,46 @@ impl JoinState {
     fn key_batch(&mut self, side: Side, batch: RecordBatch) -> Result<KeyedBatch> {
         let join_time = self.metrics.join_time.clone();
         let _timer = join_time.timer();
-        let held = self.track_with_spill(get_record_batch_memory_size(&batch))?;
-        let held = Arc::new(HeldBatch {
-            batch,
-            _tracked: held,
-        });
-        let key_columns = self
-            .cursor(side)
+        let cursor = match side {
+            Side::Streamed => &self.streamed,
+            Side::Buffered => &self.buffered,
+        };
+        let key_columns = cursor
             .key_exprs
             .iter()
-            .map(|e| e.evaluate(&held.batch)?.into_array(held.batch.num_rows()))
+            .map(|e| e.evaluate(&batch)?.into_array(batch.num_rows()))
             .collect::<Result<Vec<ArrayRef>>>()?;
         let keys = self.encoder.encode(&key_columns)?;
-        // Byte keys share their column's buffers. A column of the batch is already reserved, but
-        // a computed key column is not.
-        let computed: usize = if keys.shares_columns() {
-            self.cursor(side)
+        // Byte keys share their column's buffers. A kept column of the batch is reserved with it,
+        // but a computed key column, or one the join does not keep, is not.
+        let unreserved: usize = if keys.shares_columns() {
+            cursor
                 .key_exprs
                 .iter()
                 .zip(&key_columns)
-                .filter(|(e, _)| !e.is::<Column>())
+                .filter(
+                    |(e, _)| match (e.downcast_ref::<Column>(), &cursor.columns) {
+                        (None, _) => true,
+                        (Some(c), Some(kept)) => !kept.contains(&c.index()),
+                        (Some(_), None) => false,
+                    },
+                )
                 .map(|(_, c)| c.get_array_memory_size())
                 .sum()
         } else {
             0
         };
-        let tracked = self.track_with_spill(keys.size() + computed)?;
+        drop(key_columns);
+        let batch = match &cursor.columns {
+            Some(c) => batch.project(c)?,
+            None => batch,
+        };
+        let held = self.track_with_spill(get_record_batch_memory_size(&batch))?;
+        let held = Arc::new(HeldBatch {
+            batch,
+            _tracked: held,
+        });
+        let tracked = self.track_with_spill(keys.size() + unreserved)?;
         Ok(KeyedBatch {
             held,
             keys: Arc::new(TrackedKeys {
