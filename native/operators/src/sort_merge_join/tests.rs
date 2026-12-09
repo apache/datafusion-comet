@@ -457,3 +457,124 @@ async fn reuses_reservation_across_batches() -> Result<()> {
     );
     Ok(())
 }
+
+async fn run_projected(
+    case: &Case,
+    join_type: JoinType,
+    projection: &[usize],
+    ctx: Arc<datafusion::execution::TaskContext>,
+) -> Result<(Vec<RecordBatch>, Arc<CometSortMergeJoinExec>)> {
+    let join = Arc::new(
+        CometSortMergeJoinExec::try_new(
+            source(case.left.clone(), schema("l")),
+            source(case.right.clone(), schema("r")),
+            case.on(),
+            join_type,
+            vec![SortOptions::default(); case.num_keys],
+        )?
+        .with_projection(Some(projection.to_vec()))?,
+    );
+    let out = collect(Arc::clone(&join) as _, ctx).await?;
+    Ok((out, join))
+}
+
+fn project_rows(batches: &[RecordBatch], projection: &[usize]) -> Vec<String> {
+    sorted_rows(
+        &batches
+            .iter()
+            .map(|b| b.project(projection).unwrap())
+            .collect::<Vec<_>>(),
+    )
+}
+
+#[tokio::test]
+async fn projection_matches_projected_join() -> Result<()> {
+    let projections: [&[usize]; 7] = [&[], &[0], &[2], &[1, 4], &[0, 3, 5], &[3, 4, 5], &[2, 5]];
+    for seed in 0..60 {
+        let case = random_case(seed);
+        for join_type in JOIN_TYPES {
+            let width = if matches!(join_type, JoinType::LeftSemi | JoinType::LeftAnti) {
+                3
+            } else {
+                6
+            };
+            let (full, _) = run_comet(&case, join_type, context(64, None)).await?;
+            for projection in projections.iter().filter(|p| p.iter().all(|&i| i < width)) {
+                for batch_size in [1, 64] {
+                    let (actual, join) =
+                        run_projected(&case, join_type, projection, context(batch_size, None))
+                            .await?;
+                    for b in &actual {
+                        assert_eq!(b.schema(), join.schema());
+                        assert_eq!(b.num_columns(), projection.len());
+                    }
+                    assert_eq!(
+                        sorted_rows(&actual),
+                        project_rows(&full, projection),
+                        "seed {seed} {join_type} projection {projection:?} batch_size {batch_size}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The key group holds and spills only the projected columns: under a pool that the whole
+/// group outgrows, a projection without the right side's payload needs no spill.
+#[tokio::test]
+async fn projection_spills_only_projected_columns() -> Result<()> {
+    let mut rng = Rng(42);
+    let case = Case {
+        left: side(&mut rng, "l", 40, 1, 0, 7),
+        right: side(&mut rng, "r", 20000, 1, 0, 100),
+        num_keys: 1,
+        key_cols: None,
+    };
+    for join_type in [JoinType::Inner, JoinType::Left, JoinType::Full] {
+        let expected = run_datafusion(&case, join_type).await?;
+        for projection in [&[][..], &[2, 5], &[0, 2], &[0, 1, 5]] {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024));
+            let (actual, join) = run_projected(
+                &case,
+                join_type,
+                projection,
+                context(1024, Some(Arc::clone(&pool))),
+            )
+            .await?;
+            assert_eq!(
+                sorted_rows(&actual),
+                project_rows(&expected, projection),
+                "{join_type} {projection:?}"
+            );
+            drop(actual);
+            assert_eq!(pool.reserved(), 0, "{join_type} {projection:?}");
+            let spills = join.metrics().unwrap().spill_count().unwrap_or(0);
+            // The right side's 20000 values of `r_v` outgrow the pool; its keys are dropped.
+            assert_eq!(
+                spills > 0,
+                projection.contains(&5),
+                "{join_type} {projection:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rejects_invalid_projection() {
+    let join = || {
+        CometSortMergeJoinExec::try_new(
+            source(side(&mut Rng(3), "l", 10, 3, 0, 4), schema("l")),
+            source(side(&mut Rng(4), "r", 10, 3, 0, 4), schema("r")),
+            keys(1),
+            JoinType::Inner,
+            vec![SortOptions::default()],
+        )
+        .unwrap()
+    };
+    assert!(join().with_projection(Some(vec![1, 0])).is_err());
+    assert!(join().with_projection(Some(vec![2, 2])).is_err());
+    assert!(join().with_projection(Some(vec![6])).is_err());
+    assert!(join().with_projection(Some(vec![0, 5])).is_ok());
+}

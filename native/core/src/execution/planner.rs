@@ -3127,6 +3127,7 @@ mod tests {
     mod min_max_reader_filter;
     mod multi_store_scan;
     mod semi_join_reduction;
+    mod sort_merge_join_projection;
 
     use futures::{poll, StreamExt};
     use std::{

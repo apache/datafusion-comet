@@ -29,6 +29,7 @@ use datafusion::execution::TaskContext;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::PhysicalExprRef;
 use datafusion::physical_plan::joins::SortMergeJoinExec;
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::{collect, ExecutionPlan};
 use datafusion::prelude::SessionContext;
 use datafusion_comet_operators::CometSortMergeJoinExec;
@@ -232,6 +233,41 @@ fn criterion_benchmark(c: &mut Criterion) {
         }
         group.finish();
     }
+
+    // Spark projects the join's output to `l_a` and `r_a`: once above the join, and once pushed
+    // into it, so the join holds and copies only those columns.
+    let projected: &[(&str, JoinType)] = &[
+        ("fk_pk_x4", JoinType::Inner),
+        ("random_dups", JoinType::Full),
+        ("sparse_pk_fk_x4", JoinType::Inner),
+        ("string_key_fk_pk_x4", JoinType::Inner),
+    ];
+    let mut group = c.benchmark_group("smj_projected");
+    group.sample_size(10);
+    for (name, join_type) in projected {
+        let inputs = all.iter().find(|i| i.name == *name).unwrap();
+        let (comet, _) = plans(inputs, *join_type);
+        let project = |join: Arc<dyn ExecutionPlan>, indices: [usize; 2]| {
+            let schema = join.schema();
+            let exprs = indices.iter().enumerate().map(|(i, &c)| {
+                let column: PhysicalExprRef = Arc::new(Column::new(schema.field(c).name(), c));
+                (column, format!("col_{i}"))
+            });
+            Arc::new(ProjectionExec::try_new(exprs, join).unwrap()) as Arc<dyn ExecutionPlan>
+        };
+        let above = project(Arc::clone(&comet), [1, 4]);
+        let join = comet.downcast_ref::<CometSortMergeJoinExec>().unwrap();
+        let pushed = project(Arc::new(join.projected(vec![1, 4]).unwrap()), [0, 1]);
+        assert_eq!(run(&runtime, &above, &ctx), run(&runtime, &pushed, &ctx));
+        let id = format!("{name}/{join_type}");
+        group.bench_with_input(BenchmarkId::new("project_above", &id), &id, |b, _| {
+            b.iter(|| run(&runtime, &above, &ctx))
+        });
+        group.bench_with_input(BenchmarkId::new("project_pushed", &id), &id, |b, _| {
+            b.iter(|| run(&runtime, &pushed, &ctx))
+        });
+    }
+    group.finish();
 }
 
 criterion_group!(benches, criterion_benchmark);

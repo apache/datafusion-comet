@@ -305,6 +305,18 @@ class CometJoinSuite extends CometTestBase {
               sql(s"SELECT * FROM l $joinType JOIN r ON $on"),
               Seq(classOf[CometSortMergeJoinExec]))
           }
+          // A projection above the join limits the columns the join keeps.
+          for (joinType <- joinTypes.take(4)) {
+            checkSparkAnswerAndOperator(
+              sql(s"SELECT r._3, l._3 + 1, r._3 FROM l $joinType JOIN r ON l._1 = r._1"),
+              Seq(classOf[CometSortMergeJoinExec]))
+            checkSparkAnswerAndOperator(
+              sql(s"SELECT count(*) FROM l $joinType JOIN r ON l._1 = r._1"),
+              Seq(classOf[CometSortMergeJoinExec]))
+          }
+          checkSparkAnswerAndOperator(
+            sql("SELECT l._3 FROM l LEFT SEMI JOIN r ON l._1 = r._1"),
+            Seq(classOf[CometSortMergeJoinExec]))
           // String keys alone take a different comparison path.
           checkSparkAnswerAndOperator(
             sql("SELECT * FROM l FULL OUTER JOIN r ON l._2 = r._2"),
