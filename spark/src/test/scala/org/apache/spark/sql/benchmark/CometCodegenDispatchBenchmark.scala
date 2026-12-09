@@ -394,7 +394,13 @@ object CometCodegenDispatchBenchmark extends CometBenchmarkBase {
   }
 
   private def verifyMapCase(c: MapCase, rows: Int): Unit = {
-    verifyArmsAgree(c.c, rows)
+    verifyArmsAgree(
+      c.c,
+      rows,
+      answers =>
+        assert(
+          answers.length == rows && answers.count(!_.isNullAt(0)) == rows / 2,
+          s"${c.name}: unexpected corpus cardinality or hit/NULL distribution"))
     val explain = new ExtendedExplainInfo
     mapArms(c.c).foreach { case (arm, configs) =>
       withSQLConf(configs: _*) {
@@ -445,11 +451,6 @@ object CometCodegenDispatchBenchmark extends CometBenchmarkBase {
               s"Fallback arm lost Comet scan: $plan")
           }
         }
-        // This separate collect also verifies that the corpus is consumed in its entirety.
-        val answers = df.collect()
-        assert(
-          answers.length == rows && answers.count(!_.isNullAt(0)) == rows / 2,
-          s"${c.name}: unexpected corpus cardinality or hit/NULL distribution")
         emit(
           s"PASS map answers/routes: ${c.name}, rows=$rows, arm=$arm, " +
             s"dispatched=${dispatched.toSeq.sorted.mkString(",")}, " +
@@ -537,7 +538,10 @@ object CometCodegenDispatchBenchmark extends CometBenchmarkBase {
    * than positionally, because the grouped case shuffles and its output order is a property of
    * the plan, which is the one thing that differs between the arms.
    */
-  private def verifyArmsAgree(c: DispatchCase, rows: Int): Unit = {
+  private def verifyArmsAgree(
+      c: DispatchCase,
+      rows: Int,
+      checkAnswers: Array[Row] => Unit = _ => ()): Unit = {
     def collect(configs: Seq[(String, String)]): Array[String] = {
       // Assigned to a local rather than returned from the block: Spark 3.5 declares
       // `SQLHelper.withSQLConf` as returning `Unit`; only Spark 4 has the result-returning form.
@@ -545,6 +549,7 @@ object CometCodegenDispatchBenchmark extends CometBenchmarkBase {
       withSQLConf(configs: _*) {
         collected = spark.sql(c.query).collect()
       }
+      checkAnswers(collected)
       // `Row.equals` compares binary columns by reference, so normalize before comparing.
       collected
         .map(
