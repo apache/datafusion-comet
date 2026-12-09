@@ -1728,7 +1728,7 @@ object CometScanRule extends Logging {
    * missing-bucket error and is not openable. `file` and schemeless paths route to LocalFs and
    * need no host. A `file` location must not have one either: LocalFs strips only `file:/`, so
    * `file://localhost/t/f.parquet` opens `/localhost/t/f.parquet`, where Hadoop rejects the
-   * location outright.
+   * location with "Wrong FS:..., expected: file:///".
    *
    * The one exception is an opt-in S3-compliant alias, which the native reader opens by promoting
    * the bucket from the first path segment (`s3_blob_fs_support.rs`), so a hostless
