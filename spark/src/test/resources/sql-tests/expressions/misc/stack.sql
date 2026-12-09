@@ -27,6 +27,7 @@ INSERT INTO test_stack VALUES
   (1, 10, 20, 'a', 'b'),
   (2, NULL, 21, NULL, 'c'),
   (3, 12, NULL, 'd', NULL),
+  (4, 13, 23, '日本語', 'é😀'),
   (NULL, NULL, NULL, NULL, NULL)
 
 -- unpivot two columns into (name, value) pairs
@@ -59,6 +60,17 @@ SELECT id, stack(2, x, NULL) FROM test_stack
 query
 SELECT id, stack(2, NULL, s1, 'k', NULL) FROM test_stack
 
+-- a column that is NULL in every row has NullType
+query
+SELECT id, stack(2, NULL, NULL) FROM test_stack
+
+query
+SELECT id, stack(1, NULL, x) FROM test_stack
+
+-- non-ASCII literals as arguments
+query
+SELECT id, stack(2, '日本語', s1, 'é😀', s2) FROM test_stack
+
 -- a row count given as a foldable expression rather than a literal
 query
 SELECT id, stack(1 + 1, x, y) FROM test_stack
@@ -82,10 +94,27 @@ CREATE TABLE test_stack_nested(id int, a1 array<int>, a2 array<int>, st1 struct<
 statement
 INSERT INTO test_stack_nested VALUES
   (1, array(1, 2), array(3), named_struct('p', 1, 'q', 'one'), named_struct('p', 2, 'q', NULL)),
-  (2, NULL, array(), NULL, named_struct('p', NULL, 'q', 'two'))
+  (2, NULL, array(), NULL, named_struct('p', NULL, 'q', 'two')),
+  (3, array(4), NULL, named_struct('p', 3, 'q', '日本語'), named_struct('p', 4, 'q', 'é😀'))
 
 query
 SELECT id, stack(2, a1, st1, a2, st2) FROM test_stack_nested
 
 query
 SELECT id, stack(3, a1, a2) FROM test_stack_nested
+
+-- an argument that fails under ANSI raises Spark's error through the rewrite
+statement
+CREATE TABLE test_stack_ansi(x int, d int) USING parquet
+
+statement
+INSERT INTO test_stack_ansi VALUES (10, 0)
+
+statement
+SET spark.sql.ansi.enabled=true
+
+query expect_error_class(ARITHMETIC_OVERFLOW)
+SELECT stack(2, x + 2147483647, x) FROM test_stack_ansi
+
+query expect_error_class(DIVIDE_BY_ZERO)
+SELECT stack(2, CAST(x AS BIGINT), x div d) FROM test_stack_ansi

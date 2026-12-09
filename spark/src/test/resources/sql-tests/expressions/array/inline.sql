@@ -37,6 +37,7 @@ INSERT INTO test_inline VALUES
   (4, array(NULL, named_struct('a', 4, 'b', 'z'), NULL)),
   (5, array()),
   (6, NULL),
+  (7, array(named_struct('a', 6, 'b', '日本語'), named_struct('a', 7, 'b', 'é😀'))),
   (NULL, array(named_struct('a', 5, 'b', 'w')))
 
 query
@@ -113,6 +114,56 @@ INSERT INTO test_inline_nested VALUES
 
 query
 SELECT id, inline_outer(arr) FROM test_inline_nested
+
+-- decimal(38, s) at its largest and smallest values
+statement
+CREATE TABLE test_inline_decimal(id int, arr array<struct<d0: decimal(38, 0), d10: decimal(38, 10)>>) USING parquet
+
+statement
+INSERT INTO test_inline_decimal VALUES
+  (1, array(
+    named_struct('d0', 99999999999999999999999999999999999999BD,
+      'd10', 9999999999999999999999999999.9999999999BD),
+    named_struct('d0', -99999999999999999999999999999999999999BD,
+      'd10', -9999999999999999999999999999.9999999999BD),
+    named_struct('d0', -1BD, 'd10', -0.0000000001BD),
+    named_struct('d0', 0BD, 'd10', NULL))),
+  (2, array(NULL))
+
+query
+SELECT id, inline(arr) FROM test_inline_decimal
+
+-- dates and timestamps before 1970 and at the end of the supported range, with and without a
+-- time zone
+statement
+CREATE TABLE test_inline_time(id int, arr array<struct<dt: date, ts: timestamp, ntz: timestamp_ntz>>) USING parquet
+
+statement
+INSERT INTO test_inline_time VALUES
+  (1, array(
+    named_struct('dt', date'1900-01-01', 'ts', timestamp'1900-01-01 00:00:00',
+      'ntz', timestamp_ntz'1900-01-01 00:00:00'),
+    named_struct('dt', date'1969-12-31', 'ts', timestamp'1969-12-31 23:59:59.999999',
+      'ntz', timestamp_ntz'1969-12-31 23:59:59.999999'),
+    named_struct('dt', date'9999-12-31', 'ts', timestamp'9999-12-31 23:59:59.999999',
+      'ntz', timestamp_ntz'9999-12-31 23:59:59.999999'),
+    named_struct('dt', NULL, 'ts', NULL, 'ntz', NULL))),
+  (2, NULL)
+
+query
+SELECT id, inline_outer(arr) FROM test_inline_time
+
+statement
+SET spark.sql.session.timeZone=America/Los_Angeles
+
+query
+SELECT id, inline_outer(arr) FROM test_inline_time
+
+query
+SELECT id, dt, ts, ntz, hour(ts), hour(ntz) FROM test_inline_time LATERAL VIEW inline(arr) t AS dt, ts, ntz
+
+statement
+SET spark.sql.session.timeZone=UTC
 
 -- an array built in the query rather than read from the table
 query
