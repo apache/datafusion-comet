@@ -15,9 +15,6 @@
 -- specific language governing permissions and limitations
 -- under the License.
 
--- ConstantFolding: enabled
-
--- Keep payloads in Parquet columns so SHA-2 executes even when numBits is folded.
 statement
 CREATE TABLE test_sha2_string(payload STRING, num_bits INT) USING parquet
 
