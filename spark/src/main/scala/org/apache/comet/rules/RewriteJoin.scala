@@ -24,9 +24,10 @@ import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide
 import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.Join
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
+import org.apache.spark.sql.comet.CometSortMergeJoinExec
 import org.apache.spark.sql.execution.{SortExec, SparkPlan, UnaryExecNode}
-import org.apache.spark.sql.execution.exchange.ShuffleExchangeLike
-import org.apache.spark.sql.execution.joins.{HashJoin, ShuffledHashJoinExec, SortMergeJoinExec}
+import org.apache.spark.sql.execution.exchange.{Exchange, ShuffleExchangeLike}
+import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNestedLoopJoinExec, HashJoin, ShuffledHashJoinExec, SortMergeJoinExec}
 import org.apache.spark.sql.internal.SQLConf
 
 import org.apache.comet.CometConf
@@ -106,6 +107,12 @@ object RewriteJoin extends JoinSelectionHelper {
    * sort-merge joins. The ordering passes through operators with one child, other than a sort or
    * an exchange, and through a hash join's streamed side. A sort-merge join needs its own inputs
    * ordered too, so a chain of rewritten joins on the same key is undone down to its first join.
+   *
+   * A join stays a hash join, with a sort above it, where the revert would leave Comet running
+   * less of the plan in Comet or reading an order that is not kept. Comet runs the sort-merge
+   * join in Spark for keys such as structs. It runs a null-aware anti join in Spark when its
+   * streamed side is ordered, so the walk does not go below one. A broadcast nested loop join
+   * reports an order its native form does not keep (#6898), so no join is reverted to read it.
    */
   private def revertOrderedJoins(plan: SparkPlan): SparkPlan = plan match {
     case j: ShuffledHashJoinExec if j.getTagValue(REWRITTEN_TAG).isDefined =>
@@ -117,13 +124,21 @@ object RewriteJoin extends JoinSelectionHelper {
         j.left,
         j.right,
         j.isSkewJoin)
-      val sorted = withOrderedChildren(smj)
-      // Takes the logical link and the other tags the hash join took from the sort-merge join.
-      sorted.copyTagsFrom(j)
-      sorted.unsetTagValue(REWRITTEN_TAG)
-      withInfo(
-        sorted,
-        "Cannot rewrite SortMergeJoin to HashJoin: an operator above reads its order")
+      if (!CometSortMergeJoinExec.supportsKeysAndCondition(smj) ||
+        smj.children.zip(smj.requiredChildOrdering).exists { case (child, required) =>
+          satisfies(child, required) && readsNestedLoopJoin(child)
+        }) {
+        plan
+      } else {
+        val sorted = withOrderedChildren(smj)
+        // Takes the logical link and the other tags the hash join took from the sort-merge join.
+        sorted.copyTagsFrom(j)
+        sorted.unsetTagValue(REWRITTEN_TAG)
+        withInfo(
+          sorted,
+          "Cannot rewrite SortMergeJoin to HashJoin: an operator above reads its order")
+      }
+    case j: BroadcastHashJoinExec if j.isNullAwareAntiJoin => plan
     case j: HashJoin =>
       j.buildSide match {
         case BuildLeft => j.withNewChildren(Seq(j.left, revertOrderedJoins(j.right)))
@@ -132,6 +147,13 @@ object RewriteJoin extends JoinSelectionHelper {
     case _: SortExec | _: ShuffleExchangeLike => plan
     case u: UnaryExecNode => u.withNewChildren(Seq(revertOrderedJoins(u.child)))
     case _ => plan
+  }
+
+  // Drop once #6898 is fixed.
+  private def readsNestedLoopJoin(plan: SparkPlan): Boolean = plan match {
+    case _: BroadcastNestedLoopJoinExec => true
+    case _: SortExec | _: Exchange => false
+    case p => p.children.exists(readsNestedLoopJoin)
   }
 
   /**

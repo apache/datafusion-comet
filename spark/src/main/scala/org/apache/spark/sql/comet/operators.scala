@@ -3828,6 +3828,17 @@ object CometSortMergeJoinExec extends CometOperatorSerde[SortMergeJoinExec] {
   }
 
   /**
+   * Whether the native sort-merge join is enabled for this join and takes its key types and
+   * condition. Leaves out what the join's children decide, such as whether they run in Comet.
+   */
+  private[apache] def supportsKeysAndCondition(join: SortMergeJoinExec): Boolean =
+    CometConf.COMET_EXEC_SORT_MERGE_JOIN_ENABLED.get(join.conf) &&
+      (join.condition.isEmpty ||
+        CometConf.COMET_EXEC_SORT_MERGE_JOIN_WITH_JOIN_FILTER_ENABLED.get(join.conf)) &&
+      (join.leftKeys ++ join.rightKeys).forall(key =>
+        supportedSortMergeJoinEqualType(key.dataType))
+
+  /**
    * Returns true if given datatype is supported as a key in DataFusion sort merge join.
    */
   private def supportedSortMergeJoinEqualType(dataType: DataType): Boolean = dataType match {

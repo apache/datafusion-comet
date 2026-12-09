@@ -45,7 +45,8 @@ import org.apache.spark.sql.execution.aggregate.SortAggregateExec
 import org.apache.spark.sql.execution.datasources.SchemaColumnConvertNotSupportedException
 import org.apache.spark.sql.execution.exchange.{ReusedExchangeExec, ShuffleExchangeExec, ShuffleExchangeLike}
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, ShuffledHashJoinExec, SortMergeJoinExec}
-import org.apache.spark.sql.functions.{array, count, lit, struct, sum}
+import org.apache.spark.sql.expressions.Window
+import org.apache.spark.sql.functions.{array, broadcast, count, lit, struct, sum}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, DoubleType, IntegerType, LongType, MetadataBuilder, StructField, StructType}
 
@@ -1506,6 +1507,78 @@ class CometJoinSuite extends CometTestBase {
           assert(collect(cometPlan) { case j: CometSortMergeJoinExec => j }.nonEmpty, cometPlan)
           assert(collect(cometPlan) { case w: CometWindowExec => w }.nonEmpty, cometPlan)
           assertKeptForOrder(cometPlan)
+        }
+      }
+    }
+  }
+
+  // Undoing these rewrites would leave Comet running less of the plan, or reading an
+  // order that is not kept, so each join stays a hash join with a sort above it.
+  private def withWindowOverJoinConf(f: => Unit): Unit = withSQLConf(
+    SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+    SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+    SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+    CometConf.COMET_FORCE_SHJ.key -> "true",
+    CometConf.COMET_FORCE_SHJ_MAX_BUILD_SIZE.key -> "-1") {
+    withChainedJoinTables(midRows = 3000, midKeys = 100)(f)
+  }
+
+  // The native sort-merge join does not take struct keys, and the native hash join does.
+  test("forceShuffledHashJoin keeps a hash join on struct keys whose order a window reads") {
+    withWindowOverJoinConf {
+      val (_, cometPlan) = checkSparkAnswer(
+        "SELECT b.k, b.v, s.v, count(*) OVER (PARTITION BY b.k) FROM " +
+          "(SELECT named_struct('a', _1) AS k, _2 AS v FROM big) b JOIN " +
+          "(SELECT named_struct('a', _1) AS k, _2 AS v FROM small) s ON b.k = s.k")
+      assert(collect(cometPlan) { case j: SortMergeJoinExec => j }.isEmpty, cometPlan)
+      assert(collect(cometPlan) { case j: CometHashJoinExec => j }.nonEmpty, cometPlan)
+    }
+  }
+
+  // Comet runs a null-aware anti join in Spark when its streamed side is ordered. The NOT IN
+  // value reads both sides of the inner join, so the anti join stays above it.
+  test("forceShuffledHashJoin keeps a hash join below a null-aware anti join a window reads") {
+    withWindowOverJoinConf {
+      val (_, cometPlan) = checkSparkAnswer(
+        "SELECT big._1, big._2, small._2, count(*) OVER (PARTITION BY big._1) " +
+          "FROM big JOIN small ON big._1 = small._1 " +
+          "WHERE big._2 + small._2 NOT IN (SELECT _2 FROM mid WHERE _2 % 7 = 0)")
+      val antiJoins = collect(cometPlan) {
+        case j: CometBroadcastHashJoinExec if j.isNullAwareAntiJoin => j
+      }
+      assert(antiJoins.nonEmpty, cometPlan)
+      assert(collect(cometPlan) { case j: CometHashJoinExec => j }.nonEmpty, cometPlan)
+    }
+  }
+
+  // The nested loop join, sorted on its streamed side, is the build side of the rewritten join,
+  // so a sort-merge join put back in its place would read the order that the native nested loop
+  // join reports but does not keep (#6898).
+  test("forceShuffledHashJoin keeps a hash join that builds on a nested loop join") {
+    withWindowOverJoinConf {
+      withParquetTable(Seq(0, 1).map(Tuple1(_)), "two") {
+        val cached = spark
+          .table("small")
+          .toDF("k", "w")
+          .repartition(2, $"k")
+          .sortWithinPartitions("k")
+          .cache()
+        try {
+          cached.count()
+          val nested = cached
+            .join(broadcast(spark.table("two")), $"w" % 2 <= $"_1")
+            .select($"k", $"w", $"_1".as("x"))
+          val df = spark
+            .table("big")
+            .toDF("k2", "v")
+            .join(nested, $"k2" === $"k")
+            .withColumn("c", count(lit(1)).over(Window.partitionBy("k2")))
+            // The cached sort makes checkSparkAnswer compare rows in order, so give one.
+            .orderBy("v", "x")
+          val (_, cometPlan) = checkSparkAnswer(df)
+          assert(collect(cometPlan) { case j: CometHashJoinExec => j }.nonEmpty, cometPlan)
+        } finally {
+          cached.unpersist()
         }
       }
     }
