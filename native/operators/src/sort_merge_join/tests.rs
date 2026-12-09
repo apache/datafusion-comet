@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
 use arrow::array::{Int32Array, Int64Array, RecordBatch, StringArray};
@@ -23,7 +24,7 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::util::display::array_value_to_string;
 use datafusion::common::{JoinType, NullEquality, Result};
 use datafusion::datasource::memory::MemorySourceConfig;
-use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, MemoryReservation};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::PhysicalExprRef;
@@ -388,4 +389,71 @@ fn rejects_unsupported_join_types() {
         )
         .is_err());
     }
+}
+
+/// Counts the calls that change the pool, which in Comet go to the JVM.
+#[derive(Debug)]
+struct CountingPool {
+    inner: GreedyMemoryPool,
+    calls: AtomicUsize,
+}
+
+impl std::fmt::Display for CountingPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CountingPool")
+    }
+}
+
+impl MemoryPool for CountingPool {
+    fn name(&self) -> &str {
+        "CountingPool"
+    }
+
+    fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+        self.calls.fetch_add(1, AtomicOrdering::Relaxed);
+        self.inner.grow(reservation, additional)
+    }
+
+    fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+        self.calls.fetch_add(1, AtomicOrdering::Relaxed);
+        self.inner.shrink(reservation, shrink)
+    }
+
+    fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()> {
+        self.calls.fetch_add(1, AtomicOrdering::Relaxed);
+        self.inner.try_grow(reservation, additional)
+    }
+
+    fn reserved(&self) -> usize {
+        self.inner.reserved()
+    }
+}
+
+#[tokio::test]
+async fn reuses_reservation_across_batches() -> Result<()> {
+    let mut rng = Rng(11);
+    let case = Case {
+        left: side(&mut rng, "l", 100, 1_000_000, 0, 10),
+        right: side(&mut rng, "r", 20_000, 1_000_000, 0, 50),
+        num_keys: 1,
+        key_cols: None,
+    };
+    let input_batches = case.left.len() + case.right.len();
+    let pool = Arc::new(CountingPool {
+        inner: GreedyMemoryPool::new(64 * 1024 * 1024),
+        calls: AtomicUsize::new(0),
+    });
+    let _ = run_comet(
+        &case,
+        JoinType::Inner,
+        context(64, Some(Arc::clone(&pool) as Arc<dyn MemoryPool>)),
+    )
+    .await?;
+    assert_eq!(pool.reserved(), 0);
+    let calls = pool.calls.load(AtomicOrdering::Relaxed);
+    assert!(
+        calls * 4 < input_batches,
+        "{calls} pool calls for {input_batches} input batches"
+    );
+    Ok(())
 }

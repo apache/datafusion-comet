@@ -394,7 +394,10 @@ impl OperatorBuilder for SortMergeJoinBuilder {
                 sort_options.clone(),
             )
             .inspect_err(|e| {
-                log::debug!("Using DataFusion's sort-merge join for {}: {e}", spark_plan.plan_id)
+                log::debug!(
+                    "Using DataFusion's sort-merge join for {}: {e}",
+                    spark_plan.plan_id
+                )
             })
             .ok()
         })

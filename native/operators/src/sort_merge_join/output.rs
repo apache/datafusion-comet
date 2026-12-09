@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use arrow::array::{new_null_array, Array, ArrayRef, RecordBatch, RecordBatchOptions, UInt32Array};
 use arrow::buffer::{BooleanBuffer, NullBuffer};
-use arrow::compute::{interleave, take};
+use arrow::compute::{concat, interleave, take};
 use arrow::datatypes::SchemaRef;
 use datafusion::common::Result;
 use datafusion::physical_plan::spill::get_record_batch_memory_size;
@@ -34,6 +34,10 @@ const NULL_SLOT: u32 = u32::MAX;
 /// Most input batches one side of the output in progress keeps alive. Sparse matches spread
 /// over many input batches flush a smaller output batch instead of holding every batch.
 const MAX_SLOTS: usize = 8;
+
+/// The average run of references from one slot above which the output takes each run and
+/// concatenates instead of interleaving.
+const MIN_RUN_ROWS: usize = 32;
 
 /// The row references of one side of the output in progress.
 struct SideRefs {
@@ -135,6 +139,7 @@ impl SideRefs {
                     .map(|c| take(c.as_ref(), &indices, None))
                     .collect::<std::result::Result<_, _>>()?
             }
+            _ if self.long_runs() => self.take_runs()?,
             _ => {
                 let null_slot = self.slots.len();
                 if self.has_null && self.null_row.is_none() {
@@ -175,6 +180,62 @@ impl SideRefs {
         };
         self.clear();
         Ok(columns)
+    }
+
+    /// Whether the references come from one slot at a time in runs long enough that taking each
+    /// run from its batch and concatenating beats interleaving, which looks up the batch of every
+    /// row. Sparse matches over many buffered batches give runs of a whole batch's matches.
+    fn long_runs(&self) -> bool {
+        let runs = 1 + self.slot.windows(2).filter(|w| w[0] != w[1]).count();
+        self.slot.len() >= MIN_RUN_ROWS * runs
+    }
+
+    fn take_runs(&self) -> Result<Vec<ArrayRef>> {
+        let mut parts: Vec<Vec<ArrayRef>> = Vec::new();
+        let mut start = 0;
+        while start < self.slot.len() {
+            let slot = self.slot[start];
+            let len = self.slot[start..]
+                .iter()
+                .position(|&s| s != slot)
+                .unwrap_or(self.slot.len() - start);
+            let rows = &self.row[start..start + len];
+            let fields = self.schema.fields();
+            parts.push(if slot == NULL_SLOT {
+                fields
+                    .iter()
+                    .map(|f| new_null_array(f.data_type(), len))
+                    .collect()
+            } else {
+                let batch = &self.slots[slot as usize].batch;
+                let first = rows[0] as usize;
+                if rows
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &r)| r as usize == first + i)
+                {
+                    batch
+                        .columns()
+                        .iter()
+                        .map(|c| c.slice(first, len))
+                        .collect()
+                } else {
+                    let indices = UInt32Array::from(rows.to_vec());
+                    batch
+                        .columns()
+                        .iter()
+                        .map(|c| take(c.as_ref(), &indices, None))
+                        .collect::<std::result::Result<_, _>>()?
+                }
+            });
+            start += len;
+        }
+        (0..self.schema.fields().len())
+            .map(|c| {
+                let arrays: Vec<&dyn Array> = parts.iter().map(|p| p[c].as_ref()).collect();
+                Ok(concat(&arrays)?)
+            })
+            .collect()
     }
 
     fn clear(&mut self) {

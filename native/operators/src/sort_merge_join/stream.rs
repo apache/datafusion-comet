@@ -17,8 +17,7 @@
 
 use std::cmp::Ordering;
 use std::ops::Range;
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use arrow::array::{ArrayRef, RecordBatch};
 use arrow::compute::{concat_batches, SortOptions};
@@ -54,45 +53,83 @@ pub fn is_supported_join_type(join_type: JoinType) -> bool {
 }
 
 /// The join's memory consumer. Each held batch takes its own share of the reservation and
-/// returns it when dropped, so the reservation is the sum of what is alive.
+/// returns it when dropped. Growing or shrinking the reservation calls into the JVM, and the join
+/// keeps taking shares of about the size of those it just gave back: the next input batch, or
+/// the next output batch once the batches the last one referred to are released. So bytes given
+/// back are kept as slack for later shares, up to four times the largest share taken, and the
+/// reservation is what is alive plus at most that slack.
 pub(super) struct MemTracker {
     reservation: MemoryReservation,
-    held: AtomicUsize,
+    shares: Mutex<Shares>,
     peak: Gauge,
 }
 
+#[derive(Default)]
+struct Shares {
+    held: usize,
+    largest: usize,
+}
+
 impl MemTracker {
+    pub fn new(reservation: MemoryReservation, peak: Gauge) -> Self {
+        Self {
+            reservation,
+            shares: Mutex::new(Shares::default()),
+            peak,
+        }
+    }
+
     fn try_track(self: &Arc<Self>, bytes: usize) -> Result<Tracked> {
-        self.reservation.try_grow(bytes)?;
-        Ok(self.split(bytes))
+        self.take(bytes, |r, n| r.try_grow(n))
     }
 
     pub fn track_infallible(self: &Arc<Self>, bytes: usize) -> Tracked {
-        self.reservation.grow(bytes);
-        self.split(bytes)
+        self.take(bytes, |r, n| {
+            r.grow(n);
+            Ok(())
+        })
+        .expect("growing a reservation is infallible")
     }
 
-    fn split(self: &Arc<Self>, bytes: usize) -> Tracked {
-        let held = self.held.fetch_add(bytes, AtomicOrdering::Relaxed) + bytes;
-        self.peak.set_max(held);
-        Tracked {
-            reservation: self.reservation.split(bytes),
+    fn take(
+        self: &Arc<Self>,
+        bytes: usize,
+        grow: impl FnOnce(&MemoryReservation, usize) -> Result<()>,
+    ) -> Result<Tracked> {
+        let mut shares = self.shares.lock().unwrap_or_else(|e| e.into_inner());
+        let free = self.reservation.size() - shares.held;
+        if bytes > free {
+            grow(&self.reservation, bytes - free)?;
+        }
+        shares.held += bytes;
+        shares.largest = shares.largest.max(bytes);
+        self.peak.set_max(self.reservation.size());
+        Ok(Tracked {
+            bytes,
             tracker: Arc::clone(self),
+        })
+    }
+
+    fn give_back(&self, bytes: usize) {
+        let mut shares = self.shares.lock().unwrap_or_else(|e| e.into_inner());
+        shares.held -= bytes;
+        let slack = self.reservation.size() - shares.held;
+        let keep = 4 * shares.largest;
+        if slack > keep {
+            self.reservation.shrink(slack - keep);
         }
     }
 }
 
-/// A share of the join's reservation, returned to the pool on drop.
+/// A share of the join's reservation, given back on drop.
 pub(super) struct Tracked {
-    reservation: MemoryReservation,
+    bytes: usize,
     tracker: Arc<MemTracker>,
 }
 
 impl Drop for Tracked {
     fn drop(&mut self) {
-        self.tracker
-            .held
-            .fetch_sub(self.reservation.size(), AtomicOrdering::Relaxed);
+        self.tracker.give_back(self.bytes);
     }
 }
 
@@ -281,11 +318,10 @@ pub(super) fn create_stream(args: StreamArgs<'_>) -> Result<SendableRecordBatchS
         .map(|k| k.data_type(&streamed_schema))
         .collect::<Result<Vec<_>>>()?;
     let encoder = KeyEncoder::try_new(key_types, &sort_options)?;
-    let tracker = Arc::new(MemTracker {
+    let tracker = Arc::new(MemTracker::new(
         reservation,
-        held: AtomicUsize::new(0),
-        peak: MetricBuilder::new(metrics).peak_memory_usage("peak_mem_used", partition),
-    });
+        MetricBuilder::new(metrics).peak_memory_usage("peak_mem_used", partition),
+    ));
     let has_buffered_output = !matches!(join_type, JoinType::LeftSemi | JoinType::LeftAnti);
     let output = OutputBuilder::new(
         Arc::clone(&schema),
