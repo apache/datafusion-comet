@@ -294,17 +294,6 @@ where
             self.sums[group] = self.sums[group].add_wrapping(value);
         }
 
-        // Preserve the independent zip lengths for uneven partial columns.
-        if counts.len() != sums.len() {
-            let shared = counts.len().min(sums.len());
-            for (&group, &count) in group_indices.iter().zip(counts).skip(shared) {
-                self.counts[group] += count;
-            }
-            for (&group, &value) in group_indices.iter().zip(sums).skip(shared) {
-                self.sums[group] = self.sums[group].add_wrapping(value);
-            }
-        }
-
         Ok(())
     }
 
@@ -378,22 +367,6 @@ mod tests {
             rest.as_primitive::<Float64Type>(),
             &Float64Array::from(vec![Some(4.0), None])
         );
-        Ok(())
-    }
-
-    #[test]
-    fn merge_uneven_partial_columns() -> Result<()> {
-        let mut avg = AvgGroupsAccumulator::<Float64Type, _>::new(
-            &DataType::Float64,
-            |sum: f64, count: i64| Ok(sum / count as f64),
-        );
-        for (sums, counts) in [(vec![2.0, 3.0], vec![1]), (vec![4.0], vec![1, 2])] {
-            let sums = Arc::new(Float64Array::from(sums));
-            let counts = Arc::new(Int64Array::from(counts));
-            avg.merge_batch(&[sums, counts], &[0, 1], 2)?;
-        }
-        assert_eq!(avg.sums, vec![6.0, 3.0]);
-        assert_eq!(avg.counts, vec![2, 2]);
         Ok(())
     }
 
