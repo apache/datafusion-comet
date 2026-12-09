@@ -341,6 +341,9 @@ class CometInMemoryCacheSuite extends CometTestBase {
           .parquet(path.toString)
       }
       val source = s"(SELECT /*+ REPARTITION(4, a) */ * FROM parquet.`${path.toString}`)"
+      // The "array of non-null int" case below relies on this.
+      val nonNull = spark.sql(s"SELECT array(coalesce(a, 0), 1) AS arr FROM $source").schema
+      assert(!nonNull("arr").dataType.asInstanceOf[ArrayType].containsNull, nonNull)
       val cases = Seq(
         ("converted", "id + 1 AS id1, a, s", Nil, true),
         (
@@ -354,6 +357,15 @@ class CometInMemoryCacheSuite extends CometTestBase {
           Seq(CometConf.COMET_EXPLAIN_PLAN_ONLY_ENABLED.key -> "true"),
           false),
         ("array of int", "id + 1 AS id1, array(a) AS arr, s", Nil, true),
+        ("array of non-null int", "id + 1 AS id1, array(coalesce(a, 0), 1) AS arr, s", Nil, true),
+        (
+          "arrays of bigint, decimal and timestamp",
+          "id + 1 AS id1, array(id, NULL, -id) AS ids, " +
+            "array(CAST('-99999999999999999999.999999999999999999' AS decimal(38, 18)), " +
+            "cast(a AS decimal(38, 18))) AS decs, " +
+            "array(timestamp_micros(id * 86400000000 - 62135596800000000), NULL) AS tss, s",
+          Nil,
+          true),
         // The cache serializer takes an empty struct, which the conversion still declines.
         ("empty struct", "id + 1 AS id1, a, named_struct() AS e", Nil, false))
       for ((name, projection, confs, converted) <- cases) {
