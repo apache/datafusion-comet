@@ -22,7 +22,7 @@ package org.apache.comet.shims
 import org.apache.spark.SparkContext
 import org.apache.spark.sql.execution.metric.{SQLLastAttemptMetric, SQLLastAttemptMetrics, SQLMetric}
 
-/** Spark 4.2 uses last-attempt accumulators for semantic MERGE summaries. */
+/** Spark 4.2 and later use last-attempt accumulators for semantic MERGE summaries. */
 object MergeRowsMetricsShim {
   private val metricNames = Seq(
     "numTargetRowsCopied" -> "number of target rows copied",

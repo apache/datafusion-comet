@@ -22,7 +22,7 @@ package org.apache.comet.iceberg
 import org.apache.spark.sql.comet.{IcebergCommitExec, IcebergTransactionalCommitExec}
 import org.apache.spark.sql.execution.SparkPlan
 
-/** Spark 4.2 injects catalog transactions only into physical TransactionalExec nodes. */
+/** Spark 4.2 and later inject catalog transactions only into physical TransactionalExec nodes. */
 private[iceberg] object IcebergCommitPlanShim {
   def wrap(commit: IcebergCommitExec): SparkPlan = IcebergTransactionalCommitExec(commit)
 }

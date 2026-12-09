@@ -22,7 +22,7 @@ package org.apache.comet.iceberg
 import org.apache.spark.SparkContext
 import org.apache.spark.sql.execution.metric.{SQLLastAttemptMetric, SQLLastAttemptMetrics, SQLMetric}
 
-/** Spark 4.2 uses last-attempt accumulators for row-level write summaries. */
+/** Spark 4.2 and later use last-attempt accumulators for row-level write summaries. */
 object IcebergSemanticMetricsShim {
   def deltaMetrics(sc: SparkContext, command: Option[DeltaCommand]): Map[String, SQLMetric] =
     command match {
