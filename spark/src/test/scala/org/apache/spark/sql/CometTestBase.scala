@@ -702,16 +702,16 @@ abstract class CometTestBase
   /**
    * [[checkCometOperators]] for an adaptive query that has run. `checkSparkAnswerAndOperator`
    * inspects a DataFrame that has not run, which for an adaptive query is its initial plan; this
-   * asserts the plan is final, checks operators across the final plan and its query stages, and
-   * runs [[checkPlanNotMissingInput]] on each stage's inner plan.
+   * asserts the plan is final and runs [[checkCometOperators]] over both the final plan and each
+   * query stage's inner plan (so stages beneath [[CometSparkToColumnarExec]], such as a
+   * `TableCacheQueryStageExec`, and per-stage [[checkPlanNotMissingInput]] checks are preserved).
    */
   protected def checkCometOperatorsInFinalPlan(
       plan: SparkPlan,
       excludedClasses: Class[_]*): Unit = {
     assert(plan.asInstanceOf[AdaptiveSparkPlanExec].isFinalPlan, s"The query has not run:\n$plan")
-    val finalPlan = stripAQEPlan(plan)
-    checkCometOperators(finalPlan, excludedClasses: _*)
-    collect(finalPlan) { case s: QueryStageExec => s.plan }.foreach(checkPlanNotMissingInput)
+    val stagePlans = collect(plan) { case s: QueryStageExec => s.plan }
+    (stripAQEPlan(plan) +: stagePlans).foreach(checkCometOperators(_, excludedClasses: _*))
   }
 
   // Matched by name so this shared helper does not bind to a minor-version implementation class.

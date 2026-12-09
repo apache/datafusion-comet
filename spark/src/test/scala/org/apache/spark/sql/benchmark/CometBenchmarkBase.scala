@@ -40,10 +40,9 @@ import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, Exp
 import org.apache.spark.sql.catalyst.optimizer.ConstantFolding
 import org.apache.spark.sql.comet.CometPlanChecker
 import org.apache.spark.sql.comet.util.Utils
-import org.apache.spark.sql.execution.{ColumnarToRowExec, CommandResultExec, InputAdapter, LeafExecNode, ProjectExec, QueryExecution, SparkPlan, WholeStageCodegenExec}
+import org.apache.spark.sql.execution.{ColumnarToRowExec, InputAdapter, LeafExecNode, ProjectExec, QueryExecution, SparkPlan, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.benchmark.SqlBasedBenchmark
-import org.apache.spark.sql.execution.command.DataWritingCommandExec
 import org.apache.spark.sql.execution.datasources.v2.V2TableWriteExec
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.internal.SQLConf
@@ -236,13 +235,7 @@ trait CometBenchmarkBase
   }
 
   private def noopQueryPlan(plans: Seq[SparkPlan]): SparkPlan = {
-    def extract(plan: SparkPlan): Option[SparkPlan] = plan match {
-      case c: CommandResultExec => extract(c.commandPhysicalPlan)
-      case w: V2TableWriteExec => Some(w.query)
-      case w: DataWritingCommandExec => Some(w.child)
-      case _ => None
-    }
-    plans.flatMap(extract).lastOption.getOrElse {
+    plans.collect { case w: V2TableWriteExec => w.query }.lastOption.getOrElse {
       throw new IllegalStateException(
         s"Expected a noop write plan, captured ${plans.size} plan(s):\n" +
           plans.map(_.treeString).mkString("\n--\n"))
