@@ -79,9 +79,11 @@ object RewriteJoin extends JoinSelectionHelper {
    * that join into a hash join and removes its sorts, a kept parent such as another sort-merge
    * join on the same key would read unsorted input. The rewrite is undone for the joins whose
    * order the parent reads, since sorting a join's output costs more than sorting its inputs
-   * whenever the join emits more rows than it reads. Where that does not restore the ordering, a
-   * local sort is added under the parent. Plans that already satisfy their required orderings are
-   * returned unchanged.
+   * whenever the join emits more rows than it reads. A selective join emits fewer, so there the
+   * revert sorts more rows than a sort above the hash join would. Neither shape can be told from
+   * Spark's estimates, which without CBO put an inner join's size at the product of its inputs'.
+   * Where the revert does not restore the ordering, a local sort is added under the parent. Plans
+   * that already satisfy their required orderings are returned unchanged.
    */
   def restoreRequiredOrdering(plan: SparkPlan): SparkPlan = plan.transformUp { case p =>
     withOrderedChildren(p)
@@ -119,7 +121,9 @@ object RewriteJoin extends JoinSelectionHelper {
       // Takes the logical link and the other tags the hash join took from the sort-merge join.
       sorted.copyTagsFrom(j)
       sorted.unsetTagValue(REWRITTEN_TAG)
-      sorted
+      withInfo(
+        sorted,
+        "Cannot rewrite SortMergeJoin to HashJoin: an operator above reads its order")
     case j: HashJoin =>
       j.buildSide match {
         case BuildLeft => j.withNewChildren(Seq(j.left, revertOrderedJoins(j.right)))

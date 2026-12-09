@@ -117,13 +117,6 @@ lower `spark.comet.batchSize`, or leave every limit to Spark by setting
 `spark.comet.exec.memoryPool=greedy_unified`. See
 [Configuring Comet Memory](tuning/memory.md#configuring-comet-memory).
 
-### Forced Shuffled Hash Joins Keep Some Sort-Merge Joins
-
-With `spark.comet.exec.forceShuffledHashJoin`, a sort-merge join whose sorted output an operator
-above reads now stays a sort-merge join when that operator is not converted itself, instead of
-being converted and having its output sorted again. See
-[Optimizing Joins](tuning/operators.md#optimizing-joins).
-
 ## Upgrading to Comet 1.2.0
 
 Comet `1.2.0` makes no behavior changes that need a `spark.comet.legacy.*` key. The changes below

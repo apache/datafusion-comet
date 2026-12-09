@@ -1306,19 +1306,38 @@ class CometJoinSuite extends CometTestBase {
       SortExec(other.output.map(SortOrder(_, Ascending)), global = false, child = other))
   }
 
-  test("forceShuffledHashJoin undoes a rewrite whose order a kept join reads") {
-    val left = unsorted("a")
+  // The kept join is on a column the rewritten join is not keyed on, so undoing the rewrite
+  // would not give the order it needs and the hash join stays with a sort above it.
+  test("forceShuffledHashJoin sorts for a kept join whose order the revert does not give") {
+    val left = Seq((1, 2)).toDF("a", "x").queryExecution.sparkPlan
     val right = unsorted("b")
-    def sorted(p: SparkPlan): SparkPlan =
-      SortExec(p.output.map(SortOrder(_, Ascending)), global = false, child = p)
-    val inner =
-      SortMergeJoinExec(left.output, right.output, Inner, None, sorted(left), sorted(right))
+    def sorted(p: SparkPlan, key: Expression): SparkPlan =
+      SortExec(Seq(SortOrder(key, Ascending)), global = false, child = p)
+    val inner = SortMergeJoinExec(
+      Seq(left.output.head),
+      right.output,
+      Inner,
+      None,
+      sorted(left, left.output.head),
+      sorted(right, right.output.head))
     withSQLConf(CometConf.COMET_FORCE_SHJ_MAX_BUILD_SIZE.key -> "-1") {
       val rewritten = RewriteJoin.rewrite(inner, spark.sessionState.conf)
       assert(rewritten.isInstanceOf[ShuffledHashJoinExec], rewritten)
-      val restored = RewriteJoin.restoreRequiredOrdering(outerJoinOver(rewritten))
-      assert(restored.children.head.isInstanceOf[SortMergeJoinExec], restored)
-      assert(restored.children.head.children.forall(_.isInstanceOf[SortExec]), restored)
+      val other = unsorted("c")
+      val outer = SortMergeJoinExec(
+        Seq(left.output(1)),
+        other.output,
+        Inner,
+        None,
+        rewritten,
+        sorted(other, other.output.head))
+      val restored = RewriteJoin.restoreRequiredOrdering(outer)
+      restored.children.head match {
+        case s: SortExec =>
+          assert(s.sortOrder.map(_.child) == Seq(left.output(1)), restored)
+          assert(s.child eq rewritten, restored)
+        case other => fail(s"Expected a sort above the hash join, got $other")
+      }
     }
   }
 
@@ -1382,6 +1401,21 @@ class CometJoinSuite extends CometTestBase {
       case j: SortMergeJoinExec => j
     }
     assert(sortMergeJoins.length == 2, cometPlan)
+    assertKeptForOrder(cometPlan)
+  }
+
+  // The join kept for the order an operator above reads says so in extended explain.
+  private def assertKeptForOrder(plan: SparkPlan): Unit = {
+    val expected = rewriteReason("an operator above reads its order")
+    val joins = collect(plan) {
+      case j: CometSortMergeJoinExec => j
+      case j: SortMergeJoinExec => j
+    }
+    assert(
+      joins.exists(_.getTagValue(CometExplainInfo.EXTENSION_INFO).exists(_.contains(expected))),
+      plan)
+    val verbose = new ExtendedExplainInfo().generateVerboseInfo(plan)
+    assert(verbose.contains(expected), verbose)
   }
 
   private val chainedJoinQuery = "SELECT big._1, big._2, small._2, mid._2 FROM big " +
@@ -1471,6 +1505,7 @@ class CometJoinSuite extends CometTestBase {
           assert(collect(cometPlan) { case j: CometHashJoinExec => j }.isEmpty, cometPlan)
           assert(collect(cometPlan) { case j: CometSortMergeJoinExec => j }.nonEmpty, cometPlan)
           assert(collect(cometPlan) { case w: CometWindowExec => w }.nonEmpty, cometPlan)
+          assertKeptForOrder(cometPlan)
         }
       }
     }
