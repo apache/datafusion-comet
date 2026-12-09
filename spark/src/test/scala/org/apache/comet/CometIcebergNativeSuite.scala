@@ -5403,15 +5403,15 @@ class CometIcebergNativeSuite
             StructField("ts", TimestampType, nullable = true),
             StructField("ts_ntz", org.apache.spark.sql.types.TimestampNTZType, nullable = true),
             StructField("s", StringType, nullable = true)))
-        val fileSchema = withSQLConf(SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key -> "INT96") {
-          appendParquetFile(table, warehouseDir, schema, rows)
+        withSQLConf(SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key -> "INT96") {
+          val fileSchema = appendParquetFile(table, warehouseDir, schema, rows)
+          assert(fileSchema.getFields.asScala.forall(_.getId == null), fileSchema)
+          val tsCol = fileSchema.getColumns.asScala.find(_.getPath.mkString(".") == "ts").get
+          assert(
+            tsCol.getPrimitiveType.getPrimitiveTypeName ==
+              org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT96,
+            fileSchema)
         }
-        assert(fileSchema.getFields.asScala.forall(_.getId == null), fileSchema)
-        val tsCol = fileSchema.getColumns.asScala.find(_.getPath.mkString(".") == "ts").get
-        assert(
-          tsCol.getPrimitiveType.getPrimitiveTypeName ==
-            org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT96,
-          fileSchema)
 
         spark.sql(s"REFRESH TABLE $table")
 
