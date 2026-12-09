@@ -949,8 +949,11 @@ case class CometScanRule(session: SparkSession)
         // INT96 timestamps typically enter Iceberg via `add_files`, `migrate`, or `snapshot`
         // with `schema.name-mapping.default` (external INT96 files with embedded field IDs and
         // no name mapping are not detected at planning time).
-        // TODO: Remove this fallback once Comet pins an iceberg-rust revision that includes
-        // https://github.com/apache/iceberg-rust/pull/3632
+        // TODO(#7212): Remove this fallback together with the #7212 doc notes in
+        // docs/source/user-guide/latest/iceberg.md (both bullets and the non-TIMESTAMP
+        // qualifier on #6790) in the same change that pins an iceberg-rust revision containing
+        // https://github.com/apache/iceberg-rust/pull/3632, which needs Arrow 60 (after #7249
+        // and #7798).
         val timestampNameMappingSupported = !(metadata.nameMapping.isDefined &&
           projectedDataColumns.exists(_.dataType == TimestampType))
         if (!timestampNameMappingSupported) {

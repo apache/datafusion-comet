@@ -302,8 +302,9 @@ The following scenarios will fall back to the JVM Iceberg reader:
   INT96 `TIMESTAMP` columns when projecting them alongside other columns through a name mapping,
   returning NULLs instead of the stored values. Because the check runs at planning time, the
   fallback applies whenever `schema.name-mapping.default` is set, regardless of whether the data
-  files encode timestamps as INT96 or `TIMESTAMP_MICROS`. Queries that do not read `TIMESTAMP`
-  columns can still run in Comet (`TIMESTAMP_NTZ` is not affected)
+  files encode timestamps as INT96 or `TIMESTAMP_MICROS`, and remains even after
+  `rewrite_data_files` rewrites the files. Queries that do not read `TIMESTAMP` columns can still
+  run in Comet (`TIMESTAMP_NTZ` is not affected)
 - Scans where no schema in the table's history gives a partition source or equality-delete key a
   name that the scan's other columns don't use (every task of a native scan must give such a
   column the same name)
@@ -1029,11 +1030,13 @@ Which entries apply depends on which of these features are enabled:
   ([#5257](https://github.com/apache/datafusion-comet/issues/5257)).
 - **INT96 `TIMESTAMP` columns in data files with embedded field ids and no name mapping.** When
   the `TIMESTAMP` column in such a file is projected alongside another surviving column, the native
-  scan drops the `TIMESTAMP` column during field-id projection and returns NULL for an optional
-  column (or fails if the column is required and has no default). Scans that read a `TIMESTAMP`
-  column from tables with `schema.name-mapping.default` fall back to Spark as listed under
-  [Current limitations](#current-limitations)
-  ([#7212](https://github.com/apache/datafusion-comet/issues/7212)).
+  scan drops the `TIMESTAMP` column during field-id projection and can return NULL for an optional
+  column (or fail if the column is required and has no default). Comet does not detect this case
+  when planning the scan, so these scans do not fall back. The iceberg-rust revision Comet uses
+  lacks the [upstream fix](https://github.com/apache/iceberg-rust/pull/3632) for both this case and
+  the [name-mapping case](#current-limitations), and
+  [#7212](https://github.com/apache/datafusion-comet/issues/7212) tracks the iceberg-rust upgrade
+  for both.
 
 ### Writes that differ from Spark
 

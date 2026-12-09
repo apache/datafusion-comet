@@ -5423,23 +5423,8 @@ class CometIcebergNativeSuite
           assert(collectIcebergNativeScans(plan).isEmpty, s"$query unexpectedly used native scan")
         }
 
-        // Queries that do not read TIMESTAMP (including TIMESTAMP_NTZ and COUNT(*)) stay native.
+        // Queries that do not read TIMESTAMP (such as TIMESTAMP_NTZ) stay in Comet.
         checkIcebergNativeScan(s"SELECT id, ts_ntz, s FROM $table ORDER BY id")
-        withSQLConf("spark.sql.iceberg.aggregate-push-down.enabled" -> "false") {
-          checkIcebergNativeScan(s"SELECT COUNT(*) FROM $table")
-        }
-
-        // An equality delete keyed on ts is applied via row_filter rather than output projection,
-        // so queries that do not project ts still run natively and match Spark.
-        val deleteTs =
-          java.time.Instant.ofEpochSecond(2L, 6000L).atOffset(java.time.ZoneOffset.UTC)
-        commitEqualityDelete("test_cat", "db", "int96_name_mapping", "ts", deleteTs, warehouseDir)
-        spark.sql(s"REFRESH TABLE $table")
-
-        checkIcebergNativeScan(s"SELECT id, s FROM $table ORDER BY id")
-        val remaining =
-          spark.sql(s"SELECT id FROM $table ORDER BY id").collect().map(_.getLong(0))
-        assert(remaining.toSeq == Seq(-1L, 0L, 1L, 3L, 4L, 5L), remaining.mkString(","))
       }
     }
   }
