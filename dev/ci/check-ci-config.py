@@ -204,6 +204,47 @@ ROUTING_CASES = [
             "pyarrow_udf",
         },
     ),
+    # A spark-4.2+ shim must reach spark_4_2 without triggering pre-4.2 Spark SQL jobs.
+    (
+        ["spark/src/main/spark-4.2+/org/apache/comet/shims/CometSampleShim.scala"],
+        {
+            "build_linux",
+            "build_linux_full",
+            "build_linux_all_profiles",
+            "build_macos",
+            "build_macos_full",
+            "delta_3_5",
+            "delta_4_0",
+            "delta_4_1",
+            "delta_gate",
+            "docs",
+            "iceberg_1_9",
+            "iceberg_1_10",
+            "iceberg_1_11",
+            "spark_4_2",
+        },
+    ),
+    # Moved 4.2+ PyArrow runner shims must still trigger pyarrow_udf.
+    (
+        ["spark/src/main/spark-4.2+/org/apache/spark/sql/execution/python/CometArrowPythonRunner.scala"],
+        {
+            "build_linux",
+            "build_linux_full",
+            "build_linux_all_profiles",
+            "build_macos",
+            "build_macos_full",
+            "delta_3_5",
+            "delta_4_0",
+            "delta_4_1",
+            "delta_gate",
+            "docs",
+            "iceberg_1_9",
+            "iceberg_1_10",
+            "iceberg_1_11",
+            "pyarrow_udf",
+            "spark_4_2",
+        },
+    ),
 ]
 
 # Event policy. Each case is (event, expected set of jobs allowed to run),
