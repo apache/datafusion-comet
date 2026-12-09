@@ -188,10 +188,9 @@ When the order Comet cannot check comes only from another Comet hash join in the
 join does not fall back. It runs in Comet and declares no order, since DataFusion keeps the order
 it can see there.
 
-Hash joins of the other types that report an order, such as inner joins, keep their streamed rows
-in place either way. They declare the order when Comet can check and express it, so a native
-operator above them, a window for instance, sees it. Otherwise they declare nothing and still run
-natively.
+Hash joins of the other types that report an order, such as inner joins, keep their streamed rows in
+place either way. They declare the order when Comet can check and express it, so a Comet operator
+above them, a window for instance, sees it. Otherwise they declare nothing and still run in Comet.
 
 ## Window Functions
 
@@ -257,7 +256,7 @@ Comet frame can treat the bound as the edge of the partition where Spark compare
 ([#5022](https://github.com/apache/datafusion-comet/issues/5022)).
 
 Spark drops the sort below a window when it believes the window's input is already ordered. For a window with
-`PARTITION BY` keys, when Comet cannot verify that order, as with rows read from a checkpoint, the native window sorts
+`PARTITION BY` keys, when Comet cannot verify that order, as with rows read from a checkpoint, Comet's window sorts
 its input by the whole order the input reports, since Spark also relies on that order above the window. The results
 match Spark, at the cost of a sort. When that order has a key Comet cannot serialize, or one with a non-default string
 collation, the window falls back to Spark with the reason "the order of the window's input, which Spark relies on,
