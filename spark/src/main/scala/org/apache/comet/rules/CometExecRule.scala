@@ -1139,9 +1139,9 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
   /**
    * Sorts the input of a window that runs in Spark, a Python one included, when its order may be
    * false. Spark plans no sort below a window whose child reports the order it needs, and its
-   * window trusts that order. A Comet operator that may not keep the order it reports, such as a
-   * native nested loop join (#6898), then hands the window rows out of order, and it groups them
-   * wrongly.
+   * window trusts that order. A Comet operator or unchecked leaf that may not keep the order it
+   * reports, such as a checkpointed RDD or a cache written by an outer hash join whose probe was
+   * not a scan (#6922), then hands the window rows out of order, and it groups them wrongly.
    *
    * The sort is by the whole order the child reports, not only by the part the window needs, or
    * by the window's own keys when the reported order does not cover them. The window passes that
@@ -1798,7 +1798,8 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
           j.left,
           j.right,
           CometConf.COMET_EXEC_BROADCAST_HASH_JOIN_ENABLED)
-      case j: BroadcastNestedLoopJoinExec =>
+      case j: BroadcastNestedLoopJoinExec
+          if CometBroadcastNestedLoopJoinExec.getSupportLevel(j).isInstanceOf[Compatible] =>
         tagBuildIfProbeNative(
           j.buildSide,
           j.left,

@@ -34,7 +34,7 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
 import org.apache.spark.sql.catalyst.expressions.{And, Ascending, AttributeReference, BoundReference, Cast, Coalesce, Descending, DynamicPruningExpression, Expression, IsNotNull, Literal, SortOrder}
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
-import org.apache.spark.sql.catalyst.plans.{Inner, JoinType, LeftOuter, LeftSemi}
+import org.apache.spark.sql.catalyst.plans.{Inner, JoinType, LeftAnti, LeftOuter, LeftSemi, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.Join
 import org.apache.spark.sql.catalyst.plans.physical.SinglePartition
 import org.apache.spark.sql.comet.{CometBroadcastExchangeExec, CometBroadcastHashJoinExec, CometBroadcastNestedLoopJoinExec, CometCartesianProductExec, CometFilterExec, CometHashJoin, CometHashJoinExec, CometNativeScanExec, CometProjectExec, CometRangeExec, CometSampleExec, CometSortExec, CometSortMergeJoinExec, CometSparkToColumnarExec, CometUnionExec, CometWindowExec}
@@ -44,7 +44,7 @@ import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AQEShuffl
 import org.apache.spark.sql.execution.aggregate.SortAggregateExec
 import org.apache.spark.sql.execution.datasources.SchemaColumnConvertNotSupportedException
 import org.apache.spark.sql.execution.exchange.{ReusedExchangeExec, ShuffleExchangeExec, ShuffleExchangeLike}
-import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, ShuffledHashJoinExec, SortMergeJoinExec}
+import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNestedLoopJoinExec, ShuffledHashJoinExec, SortMergeJoinExec}
 import org.apache.spark.sql.functions.{array, count, lit, struct, sum}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, DoubleType, IntegerType, LongType, MetadataBuilder, StructField, StructType}
@@ -3581,36 +3581,205 @@ class CometJoinSuite extends CometTestBase {
     }
   }
 
-  test("an outer hash join over a native nested loop join falls back") {
-    // Over two build rows the nested loop join emits rows out of order (#6898), so they are
-    // compared as a multiset. Over one build row they stay in order, and Spark's join keeps it.
+  private val orderedBnljFallback = CometBroadcastNestedLoopJoinExec.orderedStreamedSideReason
+
+  test(
+    "BroadcastNestedLoopJoin over a sorted cache falls back and keeps partition order with AQE") {
     withSortedCache() {
       withParquetTable(Seq(Tuple1(0), Tuple1(1)), "two") {
-        withParquetTable(Seq(Tuple1(1)), "one") {
-          def query(nlBuild: String): String =
-            s"""SELECT /*+ BROADCAST(n), BROADCAST(b) */ a.k, a.v, n._1 AS z, b._2 AS w
-               |FROM cached a JOIN $nlBuild n ON a.v % 2 <= n._1
-               |LEFT JOIN small b ON a.k = b._1""".stripMargin
-          val reason = CometHashJoin.uncheckedStreamedOrderReason
-          def checkFallback(df: => DataFrame): SparkPlan = {
+        withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true") {
+          def df: DataFrame =
+            sql(
+              "SELECT /*+ BROADCAST(two) */ k, v, two._1 FROM cached JOIN two ON v % 2 <= two._1")
+              .sortWithinPartitions("k")
+          val (_, plan) = checkSparkAnswer(df)
+          assert(plan.isInstanceOf[AdaptiveSparkPlanExec], plan)
+          val finalPlan = stripAQEPlan(plan)
+          val bnljs = collect(finalPlan) { case j: BroadcastNestedLoopJoinExec => j }
+          assert(bnljs.size == 1 && bnljs.head.outputOrdering.nonEmpty, plan)
+          assert(
+            collect(finalPlan) { case j: CometBroadcastNestedLoopJoinExec => j }.isEmpty,
+            plan)
+          assert(
+            collect(finalPlan) { case s @ (_: SortExec | _: CometSortExec) => s }.isEmpty,
+            plan)
+          assert(
+            new ExtendedExplainInfo()
+              .getFallbackReasons(plan)
+              .exists(_.contains(orderedBnljFallback)),
+            plan)
+          assert(partitionsInOrder(df, keyOrder(Ascending)), plan)
+        }
+      }
+    }
+  }
+
+  test("SortMergeJoin above BroadcastNestedLoopJoin over a sorted cache returns Spark's rows") {
+    withSortedCache() {
+      withParquetTable(Seq(Tuple1(0), Tuple1(1)), "two") {
+        withParquetTable((0 until 200).map(i => ((i % 40) * 1000, i)), "other") {
+          withSQLConf(SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+            def df: DataFrame =
+              sql("""SELECT /*+ BROADCAST(two) */ a.k, a.v, two._1 AS x, o._2 AS w
+                    |FROM cached a JOIN two ON a.v % 2 <= two._1
+                    |JOIN other o ON a.k = o._1""".stripMargin)
             sameRowsAsSpark(df)
             val plan = df.queryExecution.executedPlan
-            val reasons = new ExtendedExplainInfo().getFallbackReasons(plan)
-            assert(reasons.exists(_.contains(reason)), plan)
-            val nestedLoopJoins = collect(plan) { case j: CometBroadcastNestedLoopJoinExec => j }
-            assert(nestedLoopJoins.size == 1, plan)
-            val outer = collect(plan) { case j: BroadcastHashJoinExec => j.joinType }
-            assert(outer == Seq(LeftOuter), plan)
-            plan
+            val bnljs = collect(plan) { case j: BroadcastNestedLoopJoinExec => j }
+            assert(bnljs.size == 1 && bnljs.head.outputOrdering.nonEmpty, plan)
+            assert(collect(plan) { case j: CometBroadcastNestedLoopJoinExec => j }.isEmpty, plan)
+            val smjs = collect(plan) {
+              case j @ (_: SortMergeJoinExec | _: CometSortMergeJoinExec) =>
+                j
+            }
+            assert(smjs.size == 1, plan)
+            assert(
+              collect(plan) { case s @ (_: SortExec | _: CometSortExec) => s }
+                .forall(_.find(_.isInstanceOf[BroadcastNestedLoopJoinExec]).isEmpty),
+              plan)
+            assert(
+              new ExtendedExplainInfo()
+                .getFallbackReasons(plan)
+                .exists(_.contains(orderedBnljFallback)),
+              plan)
           }
-
-          checkFallback(sql(query("two")))
-
-          def ordered: DataFrame = sql(query("one")).sortWithinPartitions("k")
-          val plan = checkFallback(ordered)
-          assert(collect(plan) { case s @ (_: CometSortExec | _: SortExec) => s }.isEmpty, plan)
-          assert(partitionsInOrder(ordered, keyOrder(Ascending)), plan)
         }
+      }
+    }
+  }
+
+  test("Window above BroadcastNestedLoopJoin over a sorted cache returns Spark's rows") {
+    withSortedCache() {
+      withParquetTable(Seq(Tuple1(0), Tuple1(1)), "two") {
+        val df = sql("""SELECT k, v, x, sum(v) OVER (PARTITION BY k) AS s
+                       |FROM (
+                       |  SELECT /*+ BROADCAST(two) */ k, v, two._1 AS x
+                       |  FROM cached JOIN two ON v % 2 <= two._1
+                       |)""".stripMargin)
+        val (_, plan) = checkSparkAnswer(df)
+        val bnljs = collect(plan) { case j: BroadcastNestedLoopJoinExec => j }
+        assert(bnljs.size == 1 && bnljs.head.outputOrdering.nonEmpty, plan)
+        assert(collect(plan) { case j: CometBroadcastNestedLoopJoinExec => j }.isEmpty, plan)
+        assert(collect(plan) { case s @ (_: SortExec | _: CometSortExec) => s }.isEmpty, plan)
+        assert(
+          new ExtendedExplainInfo()
+            .getFallbackReasons(plan)
+            .exists(_.contains(orderedBnljFallback)),
+          plan)
+      }
+    }
+  }
+
+  test(
+    "BroadcastNestedLoopJoin over an ordered streamed side falls back for all supported shapes") {
+    withSortedCache() {
+      withParquetTable(Seq(Tuple1(0), Tuple1(1)), "two") {
+        val cases: Seq[(JoinType, BuildSide, String)] = Seq(
+          (
+            Inner,
+            BuildRight,
+            "SELECT /*+ BROADCAST(two) */ k, v, two._1 FROM cached JOIN two ON v % 2 <= two._1"),
+          (
+            Inner,
+            BuildLeft,
+            "SELECT /*+ BROADCAST(two) */ k, v, two._1 FROM two JOIN cached ON v % 2 <= two._1"),
+          (
+            LeftOuter,
+            BuildRight,
+            "SELECT /*+ BROADCAST(two) */ k, v, two._1 FROM cached LEFT JOIN two ON v % 2 < two._1"),
+          (
+            RightOuter,
+            BuildLeft,
+            "SELECT /*+ BROADCAST(two) */ k, v, two._1 FROM two RIGHT JOIN cached ON v % 2 < two._1"),
+          (
+            LeftSemi,
+            BuildRight,
+            "SELECT /*+ BROADCAST(two) */ k, v FROM cached LEFT SEMI JOIN two ON v % 2 <= two._1"),
+          (
+            LeftAnti,
+            BuildRight,
+            "SELECT /*+ BROADCAST(two) */ k, v FROM cached LEFT ANTI JOIN two ON v % 2 < two._1"))
+        cases.foreach { case (expectedJoinType, expectedBuildSide, query) =>
+          def df: DataFrame = sql(query).sortWithinPartitions("k")
+          val (_, plan) = checkSparkAnswer(df)
+          val context = s"$expectedJoinType $expectedBuildSide\n$plan"
+          val bnljs = collect(plan) { case j: BroadcastNestedLoopJoinExec => j }
+          assert(
+            bnljs.size == 1 &&
+              bnljs.head.joinType == expectedJoinType &&
+              bnljs.head.buildSide == expectedBuildSide &&
+              bnljs.head.outputOrdering.nonEmpty,
+            context)
+          assert(collect(plan) { case j: CometBroadcastNestedLoopJoinExec => j }.isEmpty, context)
+          assert(
+            collect(plan) { case s @ (_: SortExec | _: CometSortExec) => s }.isEmpty,
+            context)
+          assert(
+            new ExtendedExplainInfo()
+              .getFallbackReasons(plan)
+              .exists(_.contains(orderedBnljFallback)),
+            context)
+          assert(partitionsInOrder(df, keyOrder(Ascending)), context)
+        }
+      }
+    }
+  }
+
+  test("BroadcastNestedLoopJoin over a native SortMergeJoin falls back and keeps order") {
+    withSQLConf(
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+      SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+      CometConf.COMET_BATCH_SIZE.key -> "8") {
+      withParquetTable((0 until 500).map(i => ((i % 40) * 1000, i)), "left_t") {
+        withParquetTable((0 until 40).map(k => (k * 1000, k)), "right_t") {
+          withParquetTable(Seq(Tuple1(0), Tuple1(1)), "two") {
+            def df: DataFrame =
+              sql("""SELECT /*+ BROADCAST(two) */ s.k, s.v, two._1
+                    |FROM (
+                    |  SELECT /*+ MERGE(l, r) */ l._1 AS k, l._2 AS v
+                    |  FROM left_t l JOIN right_t r ON l._1 = r._1
+                    |) s
+                    |JOIN two ON s.v % 2 <= two._1""".stripMargin)
+                .sortWithinPartitions("k")
+            sameRowsAsSpark(df)
+            val plan = df.queryExecution.executedPlan
+            assert(collect(plan) { case j: CometSortMergeJoinExec => j }.size == 1, plan)
+            val bnljs = collect(plan) { case j: BroadcastNestedLoopJoinExec => j }
+            assert(bnljs.size == 1 && bnljs.head.outputOrdering.nonEmpty, plan)
+            assert(collect(plan) { case j: CometBroadcastNestedLoopJoinExec => j }.isEmpty, plan)
+            assert(
+              collect(plan) { case s @ (_: SortExec | _: CometSortExec) => s }
+                .forall(_.find(_.isInstanceOf[BroadcastNestedLoopJoinExec]).isEmpty),
+              plan)
+            assert(
+              new ExtendedExplainInfo()
+                .getFallbackReasons(plan)
+                .exists(_.contains(orderedBnljFallback)),
+              plan)
+            assert(partitionsInOrder(df, keyOrder(Ascending)), plan)
+          }
+        }
+      }
+    }
+  }
+
+  test("an outer hash join over a BroadcastNestedLoopJoin over a sorted cache keeps order") {
+    withSortedCache() {
+      withParquetTable(Seq(Tuple1(0), Tuple1(1)), "two") {
+        def df: DataFrame =
+          sql("""SELECT /*+ BROADCAST(two), BROADCAST(b) */ a.k, a.v, two._1 AS z, b._2 AS w
+                |FROM cached a JOIN two ON a.v % 2 <= two._1
+                |LEFT JOIN small b ON a.k = b._1""".stripMargin).sortWithinPartitions("k")
+        val (_, plan) = checkSparkAnswer(df)
+        val bnljs = collect(plan) { case j: BroadcastNestedLoopJoinExec => j }
+        assert(bnljs.size == 1 && bnljs.head.outputOrdering.nonEmpty, plan)
+        assert(collect(plan) { case j: CometBroadcastNestedLoopJoinExec => j }.isEmpty, plan)
+        val reasons = new ExtendedExplainInfo().getFallbackReasons(plan)
+        assert(reasons.exists(_.contains(orderedBnljFallback)), plan)
+        assert(!reasons.exists(_.contains(CometHashJoin.uncheckedStreamedOrderReason)), plan)
+        assert(collect(plan) { case s @ (_: CometSortExec | _: SortExec) => s }.isEmpty, plan)
+        assert(partitionsInOrder(df, keyOrder(Ascending)), plan)
       }
     }
   }

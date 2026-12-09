@@ -2987,16 +2987,15 @@ trait CometHashJoin {
     // it is. The null-aware anti join is the exception, as Comet builds that one on its streamed
     // side, but it runs natively only when that side reports no order, so it reports none.
     //
-    // The order Spark reports can be false to begin with. A Comet join that may move its
-    // streamed rows reports it all the same: a right outer join like this one whose probe input
-    // declared no order, and the nested loop join, which keeps the order of neither input. A
-    // cache reports the order of the plan that wrote it, so the rows of such a join can reach
-    // this one through a cache, as a JVM input that the native planner cannot look behind.
-    // Declaring the order there would let an operator above rely on it, an
-    // aggregate in sorted mode for instance, which then splits groups. So nothing is declared
-    // when such a join feeds the streamed side with no sort in between, or when a leaf reports
-    // an order that cannot be checked; see mayReportFalseOrder. When it comes from the JVM or a
-    // nested loop join, the join stays in Spark, as Spark may have dropped a sort above it.
+    // The order Spark reports can be false to begin with. A Comet outer hash join like this one
+    // whose probe input declared no order may move its streamed rows while still reporting that
+    // order. A cache reports the order of the plan that wrote it, so the rows of such a join can
+    // reach this one through a cache, as a JVM input that the native planner cannot look behind.
+    // Declaring the order there would let an operator above rely on it, an aggregate in sorted
+    // mode for instance, which then splits groups. So nothing is declared when such a join feeds
+    // the streamed side with no sort in between, or when a leaf reports an order that cannot be
+    // checked; see mayReportFalseOrder. When it comes from the JVM, the join stays in Spark, as
+    // Spark may have dropped a sort above it.
     //
     // Declaring any order makes DataFusion keep the probe rows in place, so the longest prefix
     // of the order that Comet can express is enough. A key that exprToProto takes counts as
@@ -3058,11 +3057,10 @@ trait CometHashJoin {
 
   // Whether the order that `plan` reports may be false, because something that feeds it with no
   // sort in between cannot be relied on to keep it. Comet's hash joins report the order of their
-  // streamed side, which Spark's own joins keep, but two Comet joins do not always: an outer join
-  // that runs as DataFusion's right outer join, which keeps its probe rows in place only if the
-  // planner declared an order on its probe input; and the nested loop join, which DataFusion runs
-  // build row by build row. So does a leaf that reports an order from state this walk cannot
-  // check, an RDD checkpointed from a plan that is gone for one.
+  // streamed side, which Spark's own joins keep, but an outer join that runs as DataFusion's right
+  // outer join keeps its probe rows in place only if the planner declared an order on its probe
+  // input. So does a leaf that reports an order from state this walk cannot check, an RDD
+  // checkpointed from a plan that is gone for one.
   //
   // The walk follows the order, so a hash join, which passes on only its streamed side's, is
   // walked through that side alone. A cache reports the order of the plan that wrote it, and the
@@ -3078,9 +3076,6 @@ trait CometHashJoin {
       mayReportFalseOrder(adaptive.executedPlan, countInPlan)
     case _ if plan.outputOrdering.isEmpty => false
     case _: SortExec | _: CometSortExec => false
-    // Its rows stay in order only over a one-row build side, and a native join above would move
-    // them. Over more build rows they are already out of order (#6898); drop this once fixed.
-    case _: CometBroadcastNestedLoopJoinExec => true
     case join: CometBroadcastHashJoinExec =>
       hashJoinMayReportFalseOrder(
         join.nativeOp,
@@ -3162,7 +3157,6 @@ case class CometBroadcastNestedLoopJoinExec(
     override val nativeOp: Operator,
     override val originalPlan: SparkPlan,
     override val output: Seq[Attribute],
-    override val outputOrdering: Seq[SortOrder],
     joinType: JoinType,
     condition: Option[Expression],
     buildSide: BuildSide,
@@ -3170,6 +3164,10 @@ case class CometBroadcastNestedLoopJoinExec(
     override val right: SparkPlan,
     override val serializedPlanOpt: SerializedPlan)
     extends CometBinaryExec {
+
+  // DataFusion's NestedLoopJoinExec keeps neither input's order, and the serde declines any
+  // ordered join.
+  override def outputOrdering: Seq[SortOrder] = Nil
 
   // Mirror Spark's BroadcastNestedLoopJoinExec: output partitioning derives from the streamed
   // (non-broadcast) side. Reading from live left/right rather than originalPlan keeps this
@@ -3224,11 +3222,21 @@ object CometBroadcastNestedLoopJoinExec extends CometOperatorSerde[BroadcastNest
       " DataFusion's NestedLoopJoinExec does not provide. Affects: LeftOuter+BuildLeft," +
       " RightOuter+BuildRight, FullOuter, LeftSemi+BuildLeft, LeftAnti+BuildLeft."
 
+  private[apache] val orderedStreamedSideReason =
+    "BroadcastNestedLoopJoin over an ordered streamed side is not supported natively, " +
+      "because the native join does not keep that order"
+
   override def getSupportLevel(op: BroadcastNestedLoopJoinExec): SupportLevel =
     (op.joinType, op.buildSide) match {
       case (Inner, _) | (LeftOuter, BuildRight) | (RightOuter, BuildLeft) |
           (LeftSemi, BuildRight) | (LeftAnti, BuildRight) =>
-        Compatible(None)
+        // DataFusion's NestedLoopJoinExec emits rows grouped by build row rather than keeping the
+        // streamed side's order, while Spark may have dropped redundant sorts above the join.
+        if (op.outputOrdering.nonEmpty) {
+          Unsupported(Some(orderedStreamedSideReason))
+        } else {
+          Compatible(None)
+        }
       case (LeftOuter | RightOuter | FullOuter | LeftSemi | LeftAnti, _) =>
         Unsupported(Some(broadcastBuildReplicationReason))
       case _ => Unsupported(Some(s"Join type ${op.joinType} is not supported"))
@@ -3302,7 +3310,6 @@ object CometBroadcastNestedLoopJoinExec extends CometOperatorSerde[BroadcastNest
       nativeOp,
       op,
       op.output,
-      op.outputOrdering,
       op.joinType,
       op.condition,
       op.buildSide,
