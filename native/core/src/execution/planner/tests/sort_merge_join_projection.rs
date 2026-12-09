@@ -1,0 +1,107 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::{create_bound_reference, create_proto_datatype, create_sort_order, PhysicalPlanner};
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion_comet_operators::CometSortMergeJoinExec;
+use datafusion_comet_proto::spark_operator::{self as op, operator::OpStruct, JoinType, Operator};
+
+fn sorted_scan() -> Operator {
+    let field = create_proto_datatype();
+    Operator {
+        children: vec![Operator {
+            op_struct: Some(OpStruct::Scan(op::Scan {
+                fields: vec![field.clone(); 2],
+                ..Default::default()
+            })),
+            ..Default::default()
+        }],
+        op_struct: Some(OpStruct::Sort(op::Sort {
+            sort_orders: vec![create_sort_order(0, field.type_id, false, true)],
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+}
+
+fn project_join(comet_impl: bool, project_list: Vec<i32>) -> std::sync::Arc<dyn ExecutionPlan> {
+    let join = Operator {
+        plan_id: 1,
+        children: vec![sorted_scan(), sorted_scan()],
+        op_struct: Some(OpStruct::SortMergeJoin(op::SortMergeJoin {
+            left_join_keys: vec![create_bound_reference(0)],
+            right_join_keys: vec![create_bound_reference(0)],
+            join_type: JoinType::Inner as i32,
+            sort_options: vec![create_sort_order(
+                0,
+                create_proto_datatype().type_id,
+                false,
+                true,
+            )],
+            comet_impl,
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let project = Operator {
+        plan_id: 2,
+        children: vec![join],
+        op_struct: Some(OpStruct::Projection(op::Projection {
+            project_list: project_list
+                .into_iter()
+                .map(create_bound_reference)
+                .collect(),
+        })),
+        ..Default::default()
+    };
+    let (_, _, plan) = PhysicalPlanner::default()
+        .create_plan(&project, &mut vec![], 1)
+        .unwrap();
+    std::sync::Arc::clone(&plan.native_plan)
+}
+
+#[test]
+fn pushes_a_projection_into_the_comet_sort_merge_join() {
+    let plan = project_join(true, vec![3, 1, 3]);
+    let projection = plan.downcast_ref::<ProjectionExec>().unwrap();
+    let join = projection
+        .input()
+        .downcast_ref::<CometSortMergeJoinExec>()
+        .unwrap();
+    assert_eq!(join.projection(), Some(&[1, 3][..]));
+    assert_eq!(join.schema().fields().len(), 2);
+    let indices: Vec<usize> = projection
+        .expr()
+        .iter()
+        .map(|e| e.expr.downcast_ref::<Column>().unwrap().index())
+        .collect();
+    assert_eq!(indices, [1, 0, 1]);
+    assert_eq!(plan.schema().fields().len(), 3);
+}
+
+#[test]
+fn keeps_a_join_whose_projection_reads_every_column() {
+    let plan = project_join(true, vec![3, 2, 1, 0]);
+    let projection = plan.downcast_ref::<ProjectionExec>().unwrap();
+    let join = projection
+        .input()
+        .downcast_ref::<CometSortMergeJoinExec>()
+        .unwrap();
+    assert_eq!(join.projection(), None);
+}

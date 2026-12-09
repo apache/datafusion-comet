@@ -429,6 +429,16 @@ object CometConf extends ShimCometConf {
         s"over a Comet shuffle. Supports a single column or coalesce expression. $TUNING_GUIDE.")
       .booleanConf
       .createWithDefault(false)
+  val COMET_EXEC_SORT_MERGE_JOIN_COMET_IMPL_ENABLED: ConfigEntry[Boolean] =
+    conf(s"$COMET_EXEC_CONFIG_PREFIX.sortMergeJoin.cometImpl.enabled")
+      .category(CATEGORY_EXEC)
+      .internal()
+      .doc(
+        "Experimental. Run sort-merge joins without a join condition with Comet's own " +
+          "sort-merge join operator, which accounts for all the memory it holds and spills a " +
+          "key group that does not fit, instead of DataFusion's.")
+      .booleanConf
+      .createWithDefault(false)
   val COMET_EXEC_EXISTENCE_JOIN_ENABLED: ConfigEntry[Boolean] =
     conf("spark.comet.exec.existenceJoin.enabled")
       .category(CATEGORY_ENABLE_EXEC)

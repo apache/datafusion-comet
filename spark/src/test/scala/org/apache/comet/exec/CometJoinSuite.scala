@@ -284,6 +284,48 @@ class CometJoinSuite extends CometTestBase {
     }
   }
 
+  test("Comet sort-merge join operator matches Spark for every join type") {
+    withSQLConf(
+      CometConf.COMET_EXEC_SORT_MERGE_JOIN_COMET_IMPL_ENABLED.key -> "true",
+      SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+      SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+      SQLConf.PREFER_SORTMERGEJOIN.key -> "true",
+      CometConf.COMET_BATCH_SIZE.key -> "7") {
+      withParquetTable(
+        (0 until 400).map(i => (if (i % 13 == 0) None else Some(i % 37), s"s${i % 5}", i.toLong)),
+        "l") {
+        withParquetTable(
+          (0 until 300).map(i =>
+            (if (i % 11 == 0) None else Some((i * 7) % 41), s"s${i % 3}", -i.toLong)),
+          "r") {
+          val joinTypes =
+            Seq("INNER", "LEFT OUTER", "RIGHT OUTER", "FULL OUTER", "LEFT SEMI", "LEFT ANTI")
+          for (joinType <- joinTypes; on <- Seq("l._1 = r._1", "l._1 = r._1 AND l._2 = r._2")) {
+            checkSparkAnswerAndOperator(
+              sql(s"SELECT * FROM l $joinType JOIN r ON $on"),
+              Seq(classOf[CometSortMergeJoinExec]))
+          }
+          // A projection above the join limits the columns the join keeps.
+          for (joinType <- joinTypes.take(4)) {
+            checkSparkAnswerAndOperator(
+              sql(s"SELECT r._3, l._3 + 1, r._3 FROM l $joinType JOIN r ON l._1 = r._1"),
+              Seq(classOf[CometSortMergeJoinExec]))
+            checkSparkAnswerAndOperator(
+              sql(s"SELECT count(*) FROM l $joinType JOIN r ON l._1 = r._1"),
+              Seq(classOf[CometSortMergeJoinExec]))
+          }
+          checkSparkAnswerAndOperator(
+            sql("SELECT l._3 FROM l LEFT SEMI JOIN r ON l._1 = r._1"),
+            Seq(classOf[CometSortMergeJoinExec]))
+          // String keys alone take a different comparison path.
+          checkSparkAnswerAndOperator(
+            sql("SELECT * FROM l FULL OUTER JOIN r ON l._2 = r._2"),
+            Seq(classOf[CometSortMergeJoinExec]))
+        }
+      }
+    }
+  }
+
   test("SortMergeJoin with composite (string, timestamp) key runs natively") {
     withSQLConf(
       SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
