@@ -130,6 +130,13 @@ fn inputs() -> Vec<Inputs> {
                 false,
             ),
         },
+        // Like TPC-H q5's orders/lineitem join: unique streamed keys, four buffered rows per key,
+        // and only one key in six on the streamed side.
+        Inputs {
+            name: "sparse_pk_fk_x4",
+            left: batches("l", (0..N / 4).map(|i| i * 6).collect(), false),
+            right: batches("r", (0..N * 6).map(|i| i / 4).collect(), false),
+        },
         Inputs {
             name: "string_key_fk_pk_x4",
             left: batches("l", (0..N).map(|i| i / 4).collect(), true),
@@ -200,6 +207,7 @@ fn criterion_benchmark(c: &mut Criterion) {
         ),
         ("sparse_1_in_10", &[JoinType::Inner, JoinType::Left]),
         ("random_dups", &[JoinType::Inner, JoinType::Full]),
+        ("sparse_pk_fk_x4", &[JoinType::Inner]),
         ("string_key_fk_pk_x4", &[JoinType::Inner]),
     ];
     let all = inputs();

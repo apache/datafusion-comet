@@ -47,8 +47,8 @@ use datafusion::{
     },
 };
 use datafusion_comet_operators::{
-    sort_merge_join_supports as is_supported_join_type, CometSortMergeJoinExec,
-    CometFilterExec, CometProjectionExec, MembershipKeyReductionExec,
+    sort_merge_join_supports as is_supported_join_type, CometFilterExec, CometProjectionExec,
+    CometSortMergeJoinExec, MembershipKeyReductionExec,
 };
 use datafusion_comet_proto::{
     spark_expression::Expr,
@@ -367,7 +367,10 @@ impl OperatorBuilder for SortMergeJoinBuilder {
                 sort_options.clone(),
             )
             .inspect_err(|e| {
-                log::debug!("Using DataFusion's sort-merge join for {}: {e}", spark_plan.plan_id)
+                log::debug!(
+                    "Using DataFusion's sort-merge join for {}: {e}",
+                    spark_plan.plan_id
+                )
             })
             .ok()
         })
