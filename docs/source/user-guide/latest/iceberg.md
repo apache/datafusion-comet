@@ -292,11 +292,18 @@ The following scenarios will fall back to the JVM Iceberg reader:
 - Scans that read a struct, array, or map column from a table with
   `schema.name-mapping.default`, including tables imported with `snapshot`, `migrate`, or
   `add_files` ([#6790](https://github.com/apache/datafusion-comet/issues/6790)). The native reader
-  does not apply name mappings to nested fields. Queries that read only primitive columns can
-  still run in Comet. The fallback remains while the property is set, even if the data files
-  have since been rewritten with field IDs. Iceberg's nullness rules are separate from the
+  does not apply name mappings to nested fields. Queries that read only non-`TIMESTAMP` primitive
+  columns can still run in Comet. The fallback remains while the property is set, even if the data
+  files have since been rewritten with field IDs. Iceberg's nullness rules are separate from the
   Parquet legacy setting; [#6934](https://github.com/apache/datafusion-comet/issues/6934) tracks
   the reader update and review of this fallback
+- Scans that read a `TIMESTAMP` column from a table with `schema.name-mapping.default`
+  ([#7212](https://github.com/apache/datafusion-comet/issues/7212)). The native reader can drop
+  INT96 `TIMESTAMP` columns when projecting them alongside other columns through a name mapping,
+  returning NULLs instead of the stored values. Because the check runs at planning time, the
+  fallback applies whenever `schema.name-mapping.default` is set, regardless of whether the data
+  files encode timestamps as INT96 or `TIMESTAMP_MICROS`. Queries that do not read `TIMESTAMP`
+  columns can still run in Comet (`TIMESTAMP_NTZ` is not affected)
 - Scans where no schema in the table's history gives a partition source or equality-delete key a
   name that the scan's other columns don't use (every task of a native scan must give such a
   column the same name)
@@ -1020,6 +1027,13 @@ Which entries apply depends on which of these features are enabled:
   metadata through reflection, it continues with an empty or partial result instead of falling
   back, which can resolve a column to a different field id
   ([#5257](https://github.com/apache/datafusion-comet/issues/5257)).
+- **INT96 `TIMESTAMP` columns in data files with embedded field ids and no name mapping.** When
+  the `TIMESTAMP` column in such a file is projected alongside another surviving column, the native
+  scan drops the `TIMESTAMP` column during field-id projection and returns NULL for an optional
+  column (or fails if the column is required and has no default). Scans that read a `TIMESTAMP`
+  column from tables with `schema.name-mapping.default` fall back to Spark as listed under
+  [Current limitations](#current-limitations)
+  ([#7212](https://github.com/apache/datafusion-comet/issues/7212)).
 
 ### Writes that differ from Spark
 

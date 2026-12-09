@@ -5359,6 +5359,91 @@ class CometIcebergNativeSuite
     }
   }
 
+  test("INT96 TIMESTAMP with name mapping (#7212)") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+
+    withTempIcebergDir { warehouseDir =>
+      withSQLConf(
+        "spark.sql.catalog.test_cat" -> "org.apache.iceberg.spark.SparkCatalog",
+        "spark.sql.catalog.test_cat.type" -> "hadoop",
+        "spark.sql.catalog.test_cat.warehouse" -> warehouseDir.getAbsolutePath,
+        CometConf.COMET_ENABLED.key -> "true",
+        CometConf.COMET_EXEC_ENABLED.key -> "true",
+        CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "true") {
+
+        val table = "test_cat.db.int96_name_mapping"
+        spark.sql("CREATE NAMESPACE IF NOT EXISTS test_cat.db")
+        spark.sql(
+          s"CREATE TABLE $table (id BIGINT, ts TIMESTAMP, ts_ntz TIMESTAMP_NTZ, s STRING) " +
+            "USING iceberg")
+
+        val icebergTable = Spark3Util.loadIcebergTable(spark, table)
+        icebergTable
+          .updateProperties()
+          .set(
+            "schema.name-mapping.default",
+            org.apache.iceberg.mapping.NameMappingParser
+              .toJson(org.apache.iceberg.mapping.MappingUtil.create(icebergTable.schema())))
+          .commit()
+
+        val rows = Seq(
+          Row(
+            -1L,
+            java.sql.Timestamp.from(java.time.Instant.ofEpochSecond(-86400L, 123000L)),
+            java.time.LocalDateTime.of(1969, 12, 31, 0, 0, 0, 123000),
+            "-1")) ++
+          (0L until 5L).map { id =>
+            val instant = java.time.Instant.ofEpochSecond(id, id * 3000L)
+            val ntz = java.time.LocalDateTime.of(2024, 1, 1, 0, 0, id.toInt, id.toInt * 1000)
+            Row(id, java.sql.Timestamp.from(instant), ntz, id.toString)
+          } ++ Seq(Row(5L, null, null, "5"))
+        val schema = StructType(
+          Seq(
+            StructField("id", org.apache.spark.sql.types.LongType, nullable = true),
+            StructField("ts", TimestampType, nullable = true),
+            StructField("ts_ntz", org.apache.spark.sql.types.TimestampNTZType, nullable = true),
+            StructField("s", StringType, nullable = true)))
+        val fileSchema = withSQLConf(SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key -> "INT96") {
+          appendParquetFile(table, warehouseDir, schema, rows)
+        }
+        assert(fileSchema.getFields.asScala.forall(_.getId == null), fileSchema)
+        val tsCol = fileSchema.getColumns.asScala.find(_.getPath.mkString(".") == "ts").get
+        assert(
+          tsCol.getPrimitiveType.getPrimitiveTypeName ==
+            org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT96,
+          fileSchema)
+
+        spark.sql(s"REFRESH TABLE $table")
+
+        // Multi-column projection and filter-only on ts fall back and match Spark.
+        for (query <- Seq(
+            s"SELECT id, ts, s FROM $table ORDER BY id",
+            s"SELECT id FROM $table WHERE ts > TIMESTAMP '1970-01-01 00:00:01Z' ORDER BY id")) {
+          val (_, plan) = checkSparkAnswerAndFallbackReason(query, "#7212")
+          assert(collectIcebergNativeScans(plan).isEmpty, s"$query unexpectedly used native scan")
+        }
+
+        // Queries that do not read TIMESTAMP (including TIMESTAMP_NTZ and COUNT(*)) stay native.
+        checkIcebergNativeScan(s"SELECT id, ts_ntz, s FROM $table ORDER BY id")
+        withSQLConf("spark.sql.iceberg.aggregate-push-down.enabled" -> "false") {
+          checkIcebergNativeScan(s"SELECT COUNT(*) FROM $table")
+        }
+
+        // An equality delete keyed on ts is applied via row_filter rather than output projection,
+        // so queries that do not project ts still run natively and match Spark.
+        val deleteTs =
+          java.time.Instant.ofEpochSecond(2L, 6000L).atOffset(java.time.ZoneOffset.UTC)
+        commitEqualityDelete("test_cat", "db", "int96_name_mapping", "ts", deleteTs, warehouseDir)
+        spark.sql(s"REFRESH TABLE $table")
+
+        checkIcebergNativeScan(s"SELECT id, s FROM $table ORDER BY id")
+        val remaining =
+          spark.sql(s"SELECT id FROM $table ORDER BY id").collect().map(_.getLong(0))
+        assert(remaining.toSeq == Seq(-1L, 0L, 1L, 3L, 4L, 5L), remaining.mkString(","))
+      }
+    }
+  }
+
   test("REST catalog with native Iceberg scan") {
     assume(!isSpark42Plus, "https://github.com/apache/datafusion-comet/issues/4969")
     assume(icebergAvailable, "Iceberg not available in classpath")
