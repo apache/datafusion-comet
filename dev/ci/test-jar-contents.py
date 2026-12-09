@@ -133,6 +133,17 @@ class JarContents(unittest.TestCase):
         self.rejected([self.main + ";" + artifact, artifact], entry)
         self.rejected([artifact, artifact], entry)
 
+    def test_unshaded_arrow_override(self):
+        allocator = "org/apache/arrow/memory/BufferAllocator.class"
+        artifact = self.jar("arrow.jar", allocator)
+        self.rejected([artifact], allocator)
+
+        override = [artifact, "", "false", "org/apache/arrow/**"]
+        self.passed(*override)
+        with zipfile.ZipFile(artifact, "a") as archive:
+            archive.writestr("org/apache/comet/shaded/arrow/memory/BufferAllocator.class", b"")
+        self.failed(override, "relocated Arrow", "clean")
+
     def test_module_descriptor(self):
         self.check_source_entry("module-info.java")
 
