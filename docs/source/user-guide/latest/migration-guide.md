@@ -120,7 +120,7 @@ lower `spark.comet.batchSize`, or leave every limit to Spark by setting
 ### S3 Request Addressing
 
 Comet's native Parquet and CSV scans now address S3 requests the way Hadoop S3A does (native
-Iceberg reads go through iceberg-rust's FileIO and are unchanged). With `fs.s3a.path.style.access`
+Iceberg scans go through iceberg-rust's FileIO and are unchanged). With `fs.s3a.path.style.access`
 unset or `false` they use virtual-hosted addressing (`<bucket>.<host>`), and with `true` they use
 path-style addressing (`<host>/<bucket>`). Comet `1.2.0` and earlier addressed every custom
 `fs.s3a.endpoint` path-style whatever the setting said, and applied the setting the wrong way round
