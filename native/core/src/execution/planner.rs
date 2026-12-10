@@ -6848,6 +6848,7 @@ mod tests {
                 }),
                 eval_mode: 0, // Legacy mode
                 check_divide_overflow: false,
+                null_short_circuit: false,
             }))),
             expr_id: None,
             query_context: None,
