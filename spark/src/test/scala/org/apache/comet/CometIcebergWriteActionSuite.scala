@@ -3757,12 +3757,11 @@ class CometIcebergWriteActionSuite
     val schemaClass = IcebergReflection.loadClass("org.apache.iceberg.Schema")
     val schema =
       IcebergReflection.loadClass("org.apache.iceberg.Table").getMethod("schema").invoke(table)
+    val asStruct = schemaClass.getMethod("asStruct")
     val names = IcebergReflection
       .loadClass("org.apache.iceberg.types.TypeUtil")
-      .getMethod(
-        "indexNameById",
-        IcebergReflection.loadClass("org.apache.iceberg.types.Types$StructType"))
-      .invoke(null, schemaClass.getMethod("asStruct").invoke(schema))
+      .getMethod("indexNameById", asStruct.getReturnType)
+      .invoke(null, asStruct.invoke(schema))
       .asInstanceOf[java.util.Map[Integer, String]]
       .asScala
     val findType = schemaClass.getMethod("findType", Integer.TYPE)
@@ -3789,7 +3788,8 @@ class CometIcebergWriteActionSuite
   /**
    * The table's data files, keyed so that the two writers' files from the same task match: the
    * partition directories, the Spark partition id that both writers put first in a file name, and
-   * the file's place among the files with that prefix.
+   * the file's place among the files with that prefix, ordered by the task attempt id that both
+   * put second (iceberg-java does not zero-pad it) and then by name.
    */
   private def dataFileMetrics(tableName: String): Map[String, FileMetrics] = {
     val fields = icebergFields(tableName)
@@ -3807,14 +3807,20 @@ class CometIcebergWriteActionSuite
       .map { row =>
         val segments = row.getString(0).split('/').toSeq
         val partition = segments.init.reverse.takeWhile(_.contains("=")).reverse
-        val prefix = (partition :+ segments.last.takeWhile(_ != '-')).mkString("/")
+        val name = segments.last
+        val prefix = (partition :+ name.takeWhile(_ != '-')).mkString("/")
+        val taskId = name
+          .split('-')
+          .lift(1)
+          .filter(id => id.nonEmpty && id.forall(_.isDigit))
+          .fold(Long.MaxValue)(_.toLong)
         val metrics = FileMetrics(
           row.getLong(1),
           countMetrics.zipWithIndex.map { case (m, i) => m -> byName[Long](row, i + 2) }.toMap,
           boundMetrics.zipWithIndex.map { case (m, i) =>
             m -> byName[Array[Byte]](row, i + 2 + countMetrics.size)
           }.toMap)
-        (prefix, segments.last, metrics)
+        (prefix, (taskId, name), metrics)
       }
     files
       .groupBy(_._1)
@@ -3925,36 +3931,57 @@ class CometIcebergWriteActionSuite
     }
   }
 
+  /** Creates `<baseName>_native` and `<baseName>_jvm` by running `ddl` for each. */
+  private def createTwinTables(baseName: String, ddl: String => Seq[String]): Unit =
+    Seq("native", "jvm").foreach(w => ddl(s"$catalog.$ns.${baseName}_$w").foreach(spark.sql))
+
   /**
-   * Creates `<baseName>_native` and `<baseName>_jvm` with `ddl`, appends `rows` to both and
-   * asserts that every data file's manifest metrics match. `rows` needs an `id` column. It is
-   * staged as Parquet in `files` files, hashed by `id`, and read back, so the native writer gets
-   * native input and both writers see the same rows in the same tasks. Returns iceberg-java's
-   * files for further checks.
+   * Appends `rows` to `<baseName>_native` and `<baseName>_jvm` and returns the manifest metrics
+   * that differ, as [[manifestMetricsMismatches]] does. `rows` needs an `id` column. It is staged
+   * as eight Parquet files, hashed and sorted by `id`, which both writes read back one file per
+   * task. So the native writer gets native input, and both writers write each file from the same
+   * rows in the same order. Asserts that each table got at least one data file per task.
    */
-  private def assertManifestMetricsMatch(
-      baseName: String,
-      ddl: String => String,
-      rows: DataFrame,
-      files: Int = 8): Map[String, FileMetrics] = {
-    Seq("native", "jvm").foreach(w => spark.sql(ddl(s"$catalog.$ns.${baseName}_$w")))
-    var javaFiles = Map.empty[String, FileMetrics]
+  private def stagedAppendMismatches(baseName: String, rows: DataFrame): Seq[MetricsMismatch] = {
+    val files = 8
+    var mismatches = Seq.empty[MetricsMismatch]
     withTempPath { dir =>
       // Microseconds rather than INT96, which Spark would rebase for old timestamps.
       withSQLConf(SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key -> "TIMESTAMP_MICROS") {
         rows
-          .repartition(files, org.apache.spark.sql.functions.col("id"))
+          .repartition(files, rows("id"))
+          .sortWithinPartitions("id")
           .write
           .parquet(dir.getCanonicalPath)
       }
-      val mismatches = manifestMetricsMismatches(baseName) { t =>
-        spark.read.parquet(dir.getCanonicalPath).writeTo(t).append()
+      // Without a minimum, Spark packs these small files several to a task, since each one
+      // counts as `spark.sql.files.openCostInBytes` (4 MB) towards a task's size.
+      withSQLConf("spark.sql.files.minPartitionNum" -> files.toString) {
+        mismatches = manifestMetricsMismatches(baseName) { t =>
+          spark.read.parquet(dir.getCanonicalPath).writeTo(t).append()
+        }
       }
-      assert(mismatches.isEmpty, s"manifest metrics differ:\n${mismatches.mkString("\n")}")
-      javaFiles = dataFileMetrics(s"${baseName}_jvm")
     }
-    assert(javaFiles.size > 1, s"expected several data files, got ${javaFiles.keys}")
-    javaFiles
+    Seq("native", "jvm").foreach { w =>
+      val written = dataFileMetrics(s"${baseName}_$w").size
+      assert(written >= files, s"expected $files tasks to write $baseName, got $written files")
+    }
+    mismatches
+  }
+
+  /**
+   * Creates `<baseName>_native` and `<baseName>_jvm` with `ddl`, appends `rows` to both as
+   * [[stagedAppendMismatches]] does and asserts that every data file's manifest metrics match.
+   * Returns iceberg-java's files for further checks.
+   */
+  private def assertManifestMetricsMatch(
+      baseName: String,
+      ddl: String => Seq[String],
+      rows: DataFrame): Map[String, FileMetrics] = {
+    createTwinTables(baseName, ddl)
+    val mismatches = stagedAppendMismatches(baseName, rows)
+    assert(mismatches.isEmpty, s"manifest metrics differ:\n${mismatches.mkString("\n")}")
+    dataFileMetrics(s"${baseName}_jvm")
   }
 
   /** The columns that have `metric` (`lower_bounds`, `null_value_counts`, ...) in some file. */
@@ -3994,12 +4021,12 @@ class CometIcebergWriteActionSuite
               END AS ts_ntz""")
         val files = assertManifestMetricsMatch(
           "times",
-          t => s"""
+          t => Seq(s"""
             CREATE TABLE $t (
               id BIGINT, i INT, l BIGINT, b BOOLEAN, d DATE, ts TIMESTAMP,
               ts_ntz TIMESTAMP_NTZ
             ) USING iceberg
-          """,
+          """),
           rows)
         val all = Set("id", "i", "l", "b", "d", "ts", "ts_ntz")
         assert(columnsWith(files, "lower_bounds") == all, s"bounds: $files")
@@ -4011,8 +4038,13 @@ class CometIcebergWriteActionSuite
   test("native acceleration: per-file manifest metrics match for floats and doubles") {
     assumeNativeAcceleration()
     withIcebergCatalog { _ =>
-      // NaN, infinities, the smallest subnormal, the largest finite value and both zeros. A
-      // file whose bound is a zero shows the accepted sign difference, which the check allows.
+      // `f` and `d` hold NaN, infinities, the smallest subnormal, the largest finite value and
+      // both zeros among ordinary values. A +0.0 is every file's lower bound in `f0` and `d0`,
+      // and a -0.0 every file's upper bound in `fn0` and `dn0`: there the native writer commits
+      // the widened zero that the user guide lists under "Accepted divergences". `fnan` holds
+      // only NaN and NULL, so it has no bounds. The native writer tracks NaN counts and bounds
+      // for every float and double column, and the metrics modes of `fcounts` and `dnone` must
+      // drop them as iceberg-java does.
       def values(t: String, min: String, max: String) =
         s"""CASE WHEN id % 31 = 0 THEN NULL
           WHEN id % 29 = 0 THEN CAST('NaN' AS $t)
@@ -4023,18 +4055,66 @@ class CometIcebergWriteActionSuite
           WHEN id % 17 = 0 THEN CAST('-0.0' AS $t)
           WHEN id % 19 = 0 THEN CAST('0.0' AS $t)
           ELSE CAST((id * 7919 % 2001 - 1000) / 8.0 AS $t) END"""
+      def zeroBound(t: String, zero: String, sign: String) =
+        s"""CASE WHEN id % 7 = 0 THEN NULL
+          WHEN id % 3 = 0 THEN CAST('$zero' AS $t)
+          ELSE CAST(${sign}id / 8.0 AS $t) END"""
       val rows = spark
         .range(400)
         .selectExpr(
           "id",
           s"${values("FLOAT", "1.4E-45", "3.4028235E38")} AS f",
-          s"${values("DOUBLE", "4.9E-324", "1.7976931348623157E308")} AS d")
+          s"${values("DOUBLE", "4.9E-324", "1.7976931348623157E308")} AS d",
+          s"${zeroBound("FLOAT", "0.0", "")} AS f0",
+          s"${zeroBound("DOUBLE", "0.0", "")} AS d0",
+          s"${zeroBound("FLOAT", "-0.0", "-")} AS fn0",
+          s"${zeroBound("DOUBLE", "-0.0", "-")} AS dn0",
+          "IF(id % 7 = 0, NULL, CAST('NaN' AS FLOAT)) AS fnan",
+          s"${values("FLOAT", "1.4E-45", "3.4028235E38")} AS fcounts",
+          s"${values("DOUBLE", "4.9E-324", "1.7976931348623157E308")} AS dnone")
       val files = assertManifestMetricsMatch(
         "floats",
-        t => s"CREATE TABLE $t (id BIGINT, f FLOAT, d DOUBLE) USING iceberg",
+        t => Seq(s"""
+          CREATE TABLE $t (
+            id BIGINT, f FLOAT, d DOUBLE, f0 FLOAT, d0 DOUBLE, fn0 FLOAT, dn0 DOUBLE,
+            fnan FLOAT, fcounts FLOAT, dnone DOUBLE
+          ) USING iceberg
+          TBLPROPERTIES (
+            'write.metadata.metrics.column.fcounts'='counts',
+            'write.metadata.metrics.column.dnone'='none')
+        """),
         rows)
-      assert(columnsWith(files, "lower_bounds") == Set("id", "f", "d"), s"bounds: $files")
-      assert(columnsWith(files, "nan_value_counts") == Set("f", "d"), s"NaN counts: $files")
+      // Iceberg 1.8 keeps float and double bounds under `counts`: its `ParquetUtil` drops them
+      // only under `none`. From 1.9, `ParquetMetrics` keeps no bounds under `counts`.
+      val bounded = Set("id", "f", "d", "f0", "d0", "fn0", "dn0") ++
+        (if (icebergVersionAtLeast(1, 9)) Set.empty[String] else Set("fcounts"))
+      assert(columnsWith(files, "lower_bounds") == bounded, s"lower bounds: $files")
+      assert(columnsWith(files, "upper_bounds") == bounded, s"upper bounds: $files")
+      val nanCounted = columnsWith(files, "nan_value_counts")
+      assert(
+        Set("f", "d", "fnan", "fcounts").subsetOf(nanCounted) && !nanCounted.contains("dnone"),
+        s"NaN counts: $nanCounted")
+      assert(!columnsWith(files, "value_counts").contains("dnone"), s"counts: $files")
+
+      // The check accepted the widened zeros; make sure each file had them to accept.
+      val nativeFiles = dataFileMetrics("floats_native")
+      val types = icebergFields("floats_jvm").values.toMap
+      for {
+        (file, javaFile) <- files
+        (field, metric) <- Seq(
+          "f0" -> "lower_bounds",
+          "d0" -> "lower_bounds",
+          "fn0" -> "upper_bounds",
+          "dn0" -> "upper_bounds")
+      } {
+        val nativeBound = nativeFiles(file).bounds(metric)(field)
+        val javaBound = javaFile.bounds(metric)(field)
+        assert(
+          isWidenedZero(types(field), metric, nativeBound, javaBound),
+          s"expected a widened zero for $file $field $metric: native " +
+            s"${describeBound(types(field), nativeBound)}, iceberg-java " +
+            describeBound(types(field), javaBound))
+      }
     }
   }
 
@@ -4060,12 +4140,12 @@ class CometIcebergWriteActionSuite
           s"${values(38, 10, "9999999999999999999999999999.9999999999")} AS d38")
       val files = assertManifestMetricsMatch(
         "decimals",
-        t => s"""
+        t => Seq(s"""
           CREATE TABLE $t (
             id BIGINT, d1 DECIMAL(1, 0), d1s DECIMAL(1, 1), d9 DECIMAL(9, 2),
             d18 DECIMAL(18, 6), d38 DECIMAL(38, 10)
           ) USING iceberg
-        """,
+        """),
         rows)
       assert(
         columnsWith(files, "lower_bounds") == Set("id", "d1", "d1s", "d9", "d18", "d38"),
@@ -4076,59 +4156,71 @@ class CometIcebergWriteActionSuite
   test("native acceleration: per-file manifest metrics match for strings and binary per mode") {
     assumeNativeAcceleration()
     withIcebergCatalog { _ =>
-      // The default truncate(16) and each mode per column. The values sit at the truncation
-      // edges: 16 and 17 code points, characters outside the BMP (two UTF-16 units each), and
-      // values made only of the highest code point or of 0xFF bytes, whose truncated upper bound
-      // cannot be incremented and so is dropped.
-      val emoji = "\uD83D\uDE00"
-      val highest = "\uDBFF\uDFFF"
-      val strings =
-        s"""CASE id % 11
-          WHEN 0 THEN NULL
-          WHEN 1 THEN ''
-          WHEN 2 THEN 'a'
-          WHEN 3 THEN '日本語のテキストです'
-          WHEN 4 THEN '${emoji * 17}'
-          WHEN 5 THEN 'abcdefghijklmnop'
-          WHEN 6 THEN 'abcdefghijklmnopq'
-          WHEN 7 THEN '${highest * 17}'
-          ELSE concat('k', CAST(id AS STRING)) END"""
-      val binaries =
-        """CASE id % 7
-          WHEN 0 THEN NULL
-          WHEN 1 THEN X''
-          WHEN 2 THEN X'00'
-          WHEN 3 THEN unhex(repeat('FF', 20))
-          WHEN 4 THEN unhex(repeat('00', 20))
-          ELSE CAST(concat('k', CAST(id AS STRING)) AS BINARY) END"""
-      val stringModes = Seq("s" -> "", "s4" -> "truncate(4)", "sfull" -> "full")
-      val otherModes = Seq("scounts" -> "counts", "snone" -> "none")
-      val binaryModes = Seq("b" -> "", "b4" -> "truncate(4)", "bfull" -> "full")
+      // Each column holds one kind of value, ending in a character that varies by row, so that
+      // every file's bounds are values of that kind. Each kind is written under the default
+      // truncate(16), under truncate(4) and under full:
+      // - `empty`: '' as the lower bound and short strings as the upper;
+      // - `ascii16` and `ascii17`: 16 and 17 code points, at and just past truncate(16);
+      // - `cjk`: characters of three UTF-8 bytes;
+      // - `emoji`: characters outside the BMP, two UTF-16 units each, so the bounds are cut
+      //   between surrogate pairs and the upper bound increments one;
+      // - `highest`: the highest code point, which cannot be incremented, so a truncated upper
+      //   bound is dropped.
+      // The binary columns do the same for X'' and for runs of 0x00 and of 0xFF bytes, and
+      // `scounts` and `snone` cover the two modes that keep no bounds.
+      val emoji = "😀"
+      val highest = "􏿿"
+      val letter = "chr(97 + id % 26)"
+      val strings = Seq(
+        "empty" -> "IF(id % 2 = 0, '', concat('k', CAST(id AS STRING)))",
+        "ascii16" -> s"concat('abcdefghijklmno', $letter)",
+        "ascii17" -> s"concat('abcdefghijklmnop', $letter)",
+        "cjk" -> s"concat(repeat('日本語', 6), $letter)",
+        "emoji" -> s"concat(repeat('$emoji', 16), $letter)",
+        "highest" -> s"concat(repeat('$highest', 16), $letter)")
+      val lastByte = "lpad(hex(id % 256), 2, '0')"
+      val binaries = Seq(
+        "bempty" -> "IF(id % 2 = 0, X'', CAST(concat('k', CAST(id AS STRING)) AS BINARY))",
+        "bzero" -> s"unhex(concat(repeat('00', 20), $lastByte))",
+        "bff" -> s"unhex(concat(repeat('FF', 20), $lastByte))")
+      val modes = Seq("" -> "", "_t4" -> "truncate(4)", "_full" -> "full")
+      def perMode(kinds: Seq[(String, String)], sqlType: String) =
+        for ((kind, value) <- kinds; (suffix, mode) <- modes)
+          yield (s"$kind$suffix", sqlType, value, mode)
+      val columns = perMode(strings, "STRING") ++
+        Seq(
+          ("scounts", "STRING", strings.toMap.apply("emoji"), "counts"),
+          ("snone", "STRING", strings.toMap.apply("emoji"), "none")) ++
+        perMode(binaries, "BINARY")
       val rows = spark
         .range(400)
-        .selectExpr(
-          Seq("id") ++ (stringModes ++ otherModes).map { case (c, _) => s"$strings AS $c" } ++
-            binaryModes.map { case (c, _) => s"$binaries AS $c" }: _*)
-      val properties = (stringModes ++ otherModes ++ binaryModes)
+        .selectExpr(Seq("id") ++ columns.map { case (column, _, value, _) =>
+          s"IF(id % 13 = 0, NULL, $value) AS $column"
+        }: _*)
+      val properties = columns
         .collect {
-          case (c, mode) if mode.nonEmpty =>
-            s"'write.metadata.metrics.column.$c'='$mode'"
+          case (column, _, _, mode) if mode.nonEmpty =>
+            s"'write.metadata.metrics.column.$column'='$mode'"
         }
         .mkString(", ")
       val files = assertManifestMetricsMatch(
         "strings",
-        t => s"""
+        t => Seq(s"""
           CREATE TABLE $t (
-            id BIGINT, s STRING, s4 STRING, sfull STRING, scounts STRING, snone STRING,
-            b BINARY, b4 BINARY, bfull BINARY
+            id BIGINT,
+            ${columns.map { case (column, sqlType, _, _) => s"$column $sqlType" }.mkString(", ")}
           ) USING iceberg
           TBLPROPERTIES ($properties)
-        """,
+        """),
         rows)
+      val bounded = Set("id") ++ columns.map(_._1).filterNot(Set("scounts", "snone"))
+      assert(columnsWith(files, "lower_bounds") == bounded, s"lower bounds: $files")
+      val notIncrementable = Set("highest", "highest_t4", "bff", "bff_t4")
       assert(
-        columnsWith(files, "lower_bounds") == Set("id", "s", "s4", "sfull", "b", "b4", "bfull"),
-        s"bounds: $files")
-      assert(!columnsWith(files, "value_counts").contains("snone"), s"counts: $files")
+        columnsWith(files, "upper_bounds") == bounded -- notIncrementable,
+        s"upper bounds: $files")
+      val counted = columnsWith(files, "value_counts")
+      assert(counted.contains("scounts") && !counted.contains("snone"), s"counts: $counted")
     }
   }
 
@@ -4137,7 +4229,8 @@ class CometIcebergWriteActionSuite
     withIcebergCatalog { _ =>
       // A column of NULLs of each type has counts but no bounds. A small row-group size splits
       // each file into several row groups, which the two writers cut at different rows; the
-      // file's metrics combine them either way.
+      // file's metrics combine them either way. `late` is NULL in the first half of each file's
+      // rows, so some row groups have no value of it and the others have bounds.
       val nullColumns = Seq(
         "n_i" -> "INT",
         "n_l" -> "BIGINT",
@@ -4151,27 +4244,38 @@ class CometIcebergWriteActionSuite
         "n_bin" -> "BINARY")
       val rows = spark
         .range(20000)
-        .selectExpr(
-          Seq(
-            "id",
-            "concat('v', CAST(id * 7919 % 20000 AS STRING)) AS v",
-            "IF(id % 9 = 0, CAST('NaN' AS DOUBLE), id * 7919 % 20000 / 3.0D) AS w") ++
-            nullColumns.map { case (c, t) => s"CAST(NULL AS $t) AS $c" }: _*)
+        .selectExpr(Seq(
+          "id",
+          "concat('v', CAST(id * 7919 % 20000 AS STRING)) AS v",
+          "IF(id % 9 = 0, CAST('NaN' AS DOUBLE), id * 7919 % 20000 / 3.0D) AS w",
+          "IF(id < 10000, NULL, CAST(id AS INT)) AS late") ++
+          nullColumns.map { case (c, t) => s"CAST(NULL AS $t) AS $c" }: _*)
       val files = assertManifestMetricsMatch(
         "nulls",
-        t => s"""
+        t => Seq(s"""
           CREATE TABLE $t (
-            id BIGINT, v STRING, w DOUBLE,
+            id BIGINT, v STRING, w DOUBLE, late INT,
             ${nullColumns.map { case (c, t) => s"$c $t" }.mkString(", ")}
           ) USING iceberg
           TBLPROPERTIES ('write.parquet.row-group-size-bytes'='8192')
-        """,
-        rows,
-        files = 4)
-      assert(columnsWith(files, "lower_bounds") == Set("id", "v", "w"), s"bounds: $files")
+        """),
+        rows)
+      assert(columnsWith(files, "lower_bounds") == Set("id", "v", "w", "late"), s"bounds: $files")
       files.values.foreach { f =>
         nullColumns.foreach { case (c, _) =>
           assert(f.counts("null_value_counts").get(c).contains(f.recordCount), s"$c: $f")
+        }
+      }
+      // The row groups the comment above relies on are there in both tables' files.
+      Seq("native", "jvm").foreach { w =>
+        dataFileFooters(s"nulls_$w").foreach { case (path, footer) =>
+          val lateAllNull = footer.getBlocks.asScala.map { block =>
+            val late = block.getColumns.asScala.find(_.getPath.toDotString == "late").get
+            late.getStatistics.getNumNulls == block.getRowCount
+          }
+          assert(
+            lateAllNull.toSet == Set(true, false),
+            s"expected row groups with and without values of late in $path: $lateAllNull")
         }
       }
     }
@@ -4203,46 +4307,37 @@ class CometIcebergWriteActionSuite
           """IF(id % 9 = 0, NULL, array(
               named_struct('a', CAST(id AS INT), 'b', CAST(NULL AS STRING)),
               CAST(NULL AS STRUCT<a: INT, b: STRING>))) AS ys""")
-      Seq("native", "jvm").foreach { w =>
-        spark.sql(s"""
-          CREATE TABLE $catalog.$ns.nested_$w (
+      createTwinTables(
+        "nested",
+        t => Seq(s"""
+          CREATE TABLE $t (
             id BIGINT,
             s STRUCT<i: INT, str: STRING, d: DOUBLE, inner: STRUCT<l: BIGINT>>,
             xs ARRAY<INT>,
             m MAP<STRING, DOUBLE>,
             ys ARRAY<STRUCT<a: INT, b: STRING>>
           ) USING iceberg
-        """)
+        """))
+      val mismatches = stagedAppendMismatches("nested", rows)
+      // From Iceberg 1.9, iceberg-java counts the values and NULLs of a float or double field
+      // under a struct from what its writer saw, which leaves out the rows whose struct is NULL;
+      // the footer counts them as NULL. The user guide lists this under "Accepted divergences":
+      // the footer counts are the correct ones (https://github.com/apache/iceberg/issues/17561).
+      val (documented, others) = mismatches.partition { m =>
+        m.field == "s.d" && Set("value_counts", "null_value_counts").contains(m.metric)
       }
-      withTempPath { dir =>
-        rows
-          .repartition(8, org.apache.spark.sql.functions.col("id"))
-          .write
-          .parquet(dir.getCanonicalPath)
-        val mismatches = manifestMetricsMismatches("nested") { t =>
-          spark.read.parquet(dir.getCanonicalPath).writeTo(t).append()
+      assert(others.isEmpty, s"manifest metrics differ:\n${others.mkString("\n")}")
+      if (icebergVersionAtLeast(1, 9)) {
+        assert(documented.nonEmpty, "expected the s.d counts to differ as documented")
+        documented.groupBy(_.file).foreach { case (file, diffs) =>
+          val extra = diffs.map(m => m.metric -> (m.nativeValue.toLong - m.javaValue.toLong))
+          assert(
+            extra.map(_._1).toSet == Set("value_counts", "null_value_counts") &&
+              extra.map(_._2).distinct.size == 1 && extra.head._2 > 0,
+            s"expected the native counts of $file to add the same rows to both: $diffs")
         }
-        // From Iceberg 1.9, iceberg-java counts the values and NULLs of a float or double
-        // field under a struct from what its writer saw, which leaves out the rows whose
-        // struct is NULL; the footer counts them as NULL. The user guide lists this under
-        // "Accepted divergences": the footer counts are the correct ones
-        // (https://github.com/apache/iceberg/issues/17561).
-        val (documented, others) = mismatches.partition { m =>
-          m.field == "s.d" && Set("value_counts", "null_value_counts").contains(m.metric)
-        }
-        assert(others.isEmpty, s"manifest metrics differ:\n${others.mkString("\n")}")
-        if (icebergVersionAtLeast(1, 9)) {
-          assert(documented.nonEmpty, "expected the s.d counts to differ as documented")
-          documented.groupBy(_.file).foreach { case (file, diffs) =>
-            val extra = diffs.map(m => m.metric -> (m.nativeValue.toLong - m.javaValue.toLong))
-            assert(
-              extra.map(_._1).toSet == Set("value_counts", "null_value_counts") &&
-                extra.map(_._2).distinct.size == 1 && extra.head._2 > 0,
-              s"expected the native counts of $file to add the same rows to both: $diffs")
-          }
-        } else {
-          assert(documented.isEmpty, s"manifest metrics differ:\n${documented.mkString("\n")}")
-        }
+      } else {
+        assert(documented.isEmpty, s"manifest metrics differ:\n${documented.mkString("\n")}")
       }
     }
   }
@@ -4252,28 +4347,33 @@ class CometIcebergWriteActionSuite
     withIcebergCatalog { _ =>
       // iceberg-java infers the default mode only for the first 100 columns
       // (`write.metadata.metrics.max-inferred-column-defaults`) and keeps no metrics for the
-      // rest, unless a column has its own mode.
+      // rest, unless a column has its own mode. `tail` is a double past the limit, for which the
+      // native writer still tracks NaN counts and bounds, and iceberg-java must drop them.
       val columns = (0 until 105).map(i => s"c$i")
-      val rows = spark
-        .range(200)
-        .selectExpr(Seq("id", "concat('s', CAST(id AS STRING)) AS s") ++
-          columns.zipWithIndex.map { case (c, i) =>
-            s"CAST(id * ${i + 1} % 97 - 48 AS INT) AS $c"
-          }: _*)
+      val expressions = Seq("id", "concat('s', CAST(id AS STRING)) AS s") ++
+        columns.zipWithIndex.map { case (c, i) =>
+          s"CAST(id * ${i + 1} % 97 - 48 AS INT) AS $c"
+        } :+
+        "IF(id % 5 = 0, CAST('NaN' AS DOUBLE), id / 3.0D) AS tail"
+      val rows = spark.range(200).selectExpr(expressions: _*)
       val files = assertManifestMetricsMatch(
         "wide",
-        t => s"""
-          CREATE TABLE $t (id BIGINT, s STRING, ${columns.map(c => s"$c INT").mkString(", ")})
-          USING iceberg
+        t => Seq(s"""
+          CREATE TABLE $t (
+            id BIGINT, s STRING, ${columns.map(c => s"$c INT").mkString(", ")}, tail DOUBLE
+          ) USING iceberg
           TBLPROPERTIES (
             'write.metadata.metrics.column.c50'='none',
             'write.metadata.metrics.column.c103'='full',
             'write.metadata.metrics.column.s'='truncate(2)')
-        """,
+        """),
         rows)
       val counted = columnsWith(files, "value_counts")
       assert(counted.contains("c103") && !counted.contains("c50"), s"counts: $counted")
       assert(!counted.contains("c104"), s"expected no metrics past the limit: $counted")
+      (countMetrics ++ boundMetrics).foreach { metric =>
+        assert(!columnsWith(files, metric).contains("tail"), s"expected no $metric for tail")
+      }
     }
   }
 
@@ -4281,36 +4381,90 @@ class CometIcebergWriteActionSuite
     assumeNativeAcceleration()
     withIcebergCatalog { _ =>
       // Each partition value goes to one task, so with AQE off the files of the two tables
-      // pair up by partition and task. The DELETE and UPDATE rewrite every file through the
-      // copy-on-write path.
+      // pair up by partition and task. The DELETE, UPDATE and MERGE rewrite every file through
+      // the copy-on-write path, and the MERGE also inserts rows.
       withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
-        val rows = spark
-          .range(400)
-          .selectExpr(
+        def columns(prefix: String) =
+          Seq(
             "id",
             "CAST(id % 8 AS INT) AS p",
             "IF(id % 7 = 0, NULL, IF(id % 5 = 0, CAST('NaN' AS DOUBLE), id / 3.0D)) AS f",
-            "IF(id % 11 = 0, NULL, concat('s', CAST(id AS STRING))) AS s",
+            s"IF(id % 11 = 0, NULL, concat('$prefix', CAST(id AS STRING))) AS s",
             "CAST(id * 7919 % 20001 - 10000 AS DECIMAL(18, 6)) AS amount")
         assertManifestMetricsMatch(
           "cow",
-          t => s"""
+          t => Seq(s"""
             CREATE TABLE $t (id BIGINT, p INT, f DOUBLE, s STRING, amount DECIMAL(18, 6))
             USING iceberg
             PARTITIONED BY (p)
             TBLPROPERTIES (
               'write.delete.mode'='copy-on-write',
-              'write.update.mode'='copy-on-write')
-          """,
-          rows)
+              'write.update.mode'='copy-on-write',
+              'write.merge.mode'='copy-on-write')
+          """),
+          spark.range(400).selectExpr(columns("s"): _*))
         Seq[(String, String => String)](
           ("DELETE", t => s"DELETE FROM $t WHERE id % 3 = 0"),
-          ("UPDATE", t => s"UPDATE $t SET f = f * 2, s = concat(s, 'x') WHERE id % 4 = 0"))
+          ("UPDATE", t => s"UPDATE $t SET f = f * 2, s = concat(s, 'x') WHERE id % 4 = 0"),
+          (
+            "MERGE",
+            t => s"""
+              MERGE INTO $t tgt
+              USING (SELECT ${columns("m").mkString(", ")} FROM range(380, 420)) src
+              ON tgt.id = src.id
+              WHEN MATCHED AND src.id % 5 = 0 THEN DELETE
+              WHEN MATCHED THEN UPDATE SET f = src.f, s = src.s
+              WHEN NOT MATCHED THEN INSERT *
+            """))
           .foreach { case (dml, sql) =>
             val mismatches = manifestMetricsMismatches("cow")(t => spark.sql(sql(t)))
             assert(mismatches.isEmpty, s"after the $dml:\n${mismatches.mkString("\n")}")
           }
       }
+    }
+  }
+
+  test("native acceleration: per-file manifest metrics match after schema evolution") {
+    assumeNativeAcceleration()
+    withIcebergCatalog { _ =>
+      // Manifest metrics are keyed by field id. After these changes the ids follow neither the
+      // column order nor the names: `a` is renamed, `b` is dropped and added back under a new
+      // id, `c` is moved first, the struct gains a field, and three columns are promoted, one
+      // of them from a decimal stored as INT32 to one stored as INT64.
+      val files = assertManifestMetricsMatch(
+        "evolved",
+        t =>
+          Seq(
+            s"""
+              CREATE TABLE $t (
+                id BIGINT, a INT, b STRING, c DOUBLE, i INT, f FLOAT, amount DECIMAL(9, 2),
+                st STRUCT<x: INT>
+              ) USING iceberg
+            """,
+            s"ALTER TABLE $t RENAME COLUMN a TO a2",
+            s"ALTER TABLE $t DROP COLUMN b",
+            s"ALTER TABLE $t ADD COLUMN b STRING",
+            s"ALTER TABLE $t ALTER COLUMN c FIRST",
+            s"ALTER TABLE $t ADD COLUMN st.y STRING",
+            s"ALTER TABLE $t ALTER COLUMN i TYPE BIGINT",
+            s"ALTER TABLE $t ALTER COLUMN f TYPE DOUBLE",
+            s"ALTER TABLE $t ALTER COLUMN amount TYPE DECIMAL(18, 2)"),
+        spark
+          .range(400)
+          .selectExpr(
+            "id",
+            "IF(id % 7 = 0, NULL, CAST(id * 3 AS INT)) AS a2",
+            "IF(id % 11 = 0, NULL, concat('b', CAST(id AS STRING))) AS b",
+            "IF(id % 13 = 0, NULL, id / 4.0D) AS c",
+            "IF(id % 17 = 0, NULL, id * 5000000000) AS i",
+            "IF(id % 19 = 0, NULL, IF(id % 5 = 0, CAST('NaN' AS DOUBLE), id / 3.0D)) AS f",
+            "CAST(id * 1000000 + 0.25 AS DECIMAL(18, 2)) AS amount",
+            "named_struct('x', CAST(id AS INT), 'y', concat('y', CAST(id AS STRING))) AS st"))
+      // Every field has metrics under its current name, and none under an id the schema no
+      // longer has, which `dataFileMetrics` would name `field <id>`.
+      val fields = Set("c", "id", "a2", "i", "f", "amount", "st.x", "st.y", "b")
+      assert(columnsWith(files, "value_counts") == fields, s"counts: $files")
+      assert(columnsWith(files, "lower_bounds") == fields, s"bounds: $files")
     }
   }
 
