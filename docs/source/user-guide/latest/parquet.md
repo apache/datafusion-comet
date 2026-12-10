@@ -217,6 +217,14 @@ page-index, and bloom-filter pruning happen regardless of this flag whenever Spa
 `spark.sql.parquet.filterPushdown` is on, except for filters that compare `FLOAT` or `DOUBLE` values,
 which do not prune while this flag is on (see [Floating-point Number Comparison](compatibility/floating-point.md)).
 
+With `spark.sql.parquet.binaryAsString=true`, static filters on a top-level string column prune as
+usual when Comet reads it as Arrow `Utf8`, as it does for strings written by Spark. When Comet reads
+the column as Arrow `Binary`, as it normally does for Parquet `ENUM` and unannotated `BINARY`,
+`IS [NOT] NULL` can still prune, as can `=` and `IN` when their literals contain no `U+FFFD`.
+Ranges and `LIKE` compare decoded strings and cannot use the column's statistics to skip row
+groups. A range such as `value < 'two'` on an `ENUM` column can therefore read more row groups
+with the setting on than with it off ([#7783](https://github.com/apache/datafusion-comet/issues/7783)).
+
 ### Row Group Assignment to Splits
 
 Spark and DataFusion's native Parquet scans use different rules to decide which row groups belong to a
@@ -295,14 +303,24 @@ for production, so do not turn it off to avoid an entry on this page.
   (roughly 1677 to 2262) in legacy lists, such as those written by Hive or by Spark with
   `spark.sql.parquet.writeLegacyFormat=true`
   ([#7029](https://github.com/apache/datafusion-comet/issues/7029)).
+- **Decimal-annotated BINARY read as STRING.** When an explicit read schema requests `STRING` for
+  a top-level, variable-length `BINARY` column annotated as `DECIMAL`, Spark returns the stored
+  bytes. With `spark.sql.parquet.binaryAsString=false`, Comet formats the decimal value as text.
+  For example, Comet reads `X'0041'` in a `DECIMAL(4,0)` column as `"65"` (`X'3635'`)
+  ([#7854](https://github.com/apache/datafusion-comet/issues/7854)).
 - **BINARY values that are not valid UTF-8, read as STRING.** This applies to a BINARY column
   without the UTF8 annotation that is read as `string`, through the read schema or
   `spark.sql.parquet.binaryAsString=true`. Spark keeps the bytes. In a struct field, list element
   or map value, Comet replaces each ill-formed sequence with `U+FFFD`, as described in
-  [Strings with non-UTF-8 bytes](compatibility/index.md#strings-with-non-utf-8-bytes). Top-level
-  values, and map keys at any depth, reach an Arrow string array unchecked, which keeps keys that
-  differ only in such bytes distinct: they match Spark in a release build, and a debug build
-  panics on top-level values ([#7032](https://github.com/apache/datafusion-comet/issues/7032), part of
+  [Strings with non-UTF-8 bytes](compatibility/index.md#strings-with-non-utf-8-bytes). With
+  `spark.sql.parquet.binaryAsString=true`, Comet also replaces these sequences in top-level columns
+  it reads as Arrow `Binary`. A top-level `BINARY` column with a `JSON` annotation or an embedded
+  `ARROW:schema` that declares it `Utf8` reaches Arrow without UTF-8 validation even with the
+  setting on. With the setting off, top-level values read through an explicit string schema can
+  reach an Arrow string array unchecked. Map keys at any depth keep their bytes with either setting,
+  so keys that differ only in malformed bytes stay distinct. Unchecked values match Spark in a
+  release build, and a debug build panics on unchecked top-level values
+  ([#7032](https://github.com/apache/datafusion-comet/issues/7032), part of
   [#4764](https://github.com/apache/datafusion-comet/issues/4764)).
   An exception is a top-level column that reaches Comet's schema adapter as binary. This can happen
   when the reader retains the binary dictionary type declared in `ARROW:schema`, or when Comet
