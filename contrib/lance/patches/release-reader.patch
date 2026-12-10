@@ -1,0 +1,41 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+diff --git a/native/core/src/lib.rs b/native/core/src/lib.rs
+--- a/native/core/src/lib.rs
++++ b/native/core/src/lib.rs
+@@ -225,2 +225,3 @@
+     match feature {
++        "lance-reader" => cfg!(feature = "contrib-lance"),
+         "jemalloc" => cfg!(feature = "jemalloc"),
+diff --git a/contrib/lance/spark/pom.xml b/contrib/lance/spark/pom.xml
+--- a/contrib/lance/spark/pom.xml
++++ b/contrib/lance/spark/pom.xml
+@@ -26,3 +26,3 @@
+     <artifactId>comet-parent-spark${spark.version.short}_${scala.binary.version}</artifactId>
+-    <version>1.4.0-SNAPSHOT</version>
++    <version>1.2.0</version>
+     <relativePath>../../../pom.xml</relativePath>
+diff --git a/contrib/lance/spark/src/main/scala/org/apache/spark/sql/comet/CometLanceNativeScanExec.scala b/contrib/lance/spark/src/main/scala/org/apache/spark/sql/comet/CometLanceNativeScanExec.scala
+--- a/contrib/lance/spark/src/main/scala/org/apache/spark/sql/comet/CometLanceNativeScanExec.scala
++++ b/contrib/lance/spark/src/main/scala/org/apache/spark/sql/comet/CometLanceNativeScanExec.scala
+@@ -69,3 +69,3 @@
+       commonByKey = Map(sourceKey -> commonData),
+-      perPartitionByKey = Map(sourceKey -> PartitionPlanData.wrap(perPartitionData)),
++      perPartitionByKey = Map(sourceKey -> perPartitionData),
+       serializedPlan = serializedPlan,
