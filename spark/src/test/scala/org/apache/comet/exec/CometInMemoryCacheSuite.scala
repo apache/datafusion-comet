@@ -39,7 +39,7 @@ import org.apache.spark.sql.catalyst.expressions.{And, Ascending, Attribute, Att
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
 import org.apache.spark.sql.catalyst.plans.{LeftOuter, RightOuter}
 import org.apache.spark.sql.columnar.{CachedBatch, SimpleMetricsCachedBatch}
-import org.apache.spark.sql.comet.{CometBroadcastHashJoinExec, CometBroadcastNestedLoopJoinExec, CometHashAggregateExec, CometHashJoin, CometHashJoinExec, CometInMemoryTableScanExec, CometNativeScanExec, CometSortAggregateExec, CometSortExec, CometSortMergeJoinExec, CometSparkToColumnarExec, CometWindowExec}
+import org.apache.spark.sql.comet.{CometBroadcastHashJoinExec, CometBroadcastNestedLoopJoinExec, CometCollectLimitExec, CometHashAggregateExec, CometHashJoin, CometHashJoinExec, CometInMemoryTableScanExec, CometNativeScanExec, CometSortAggregateExec, CometSortExec, CometSortMergeJoinExec, CometSparkToColumnarExec, CometWindowExec}
 import org.apache.spark.sql.comet.execution.arrow.{ArrowCachedBatchSerializer, CometCachedBatchHelper}
 import org.apache.spark.sql.comet.execution.shuffle.CometCelebornShuffleManager
 import org.apache.spark.sql.comet.util.Utils
@@ -318,6 +318,37 @@ class CometInMemoryCacheSuite extends CometTestBase {
                 assert(cacheScans.forall(scanClass.isInstance))
                 checkCometOperatorsInFinalPlan(plan, classOf[InMemoryTableScanExec])
               }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("make_date projections stay columnar when building the Arrow cache") {
+    // Spark can also build a cache from AQE's columnar output starting in 4.0.
+    val cases = Seq((false, false), (false, true), (true, true))
+    for ((adaptive, codegen) <- cases if !adaptive || isSpark40Plus) {
+      withAQECache {
+        withSQLConf(
+          SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString) {
+          withParquetDataFrame(Seq(1, 2, 3).map(Tuple1(_))) { months =>
+            val input = if (adaptive) months.repartition(1) else months
+            val dates = input.selectExpr("make_date(2024, _1, 1) AS d")
+            val cached = (if (adaptive) dates.limit(2) else dates).cache()
+            assert(cached.count() == (if (adaptive) 2 else 3))
+            val plan = spark.sharedState.cacheManager
+              .lookupCachedData(cached)
+              .get
+              .cachedRepresentation
+              .cacheBuilder
+              .cachedPlan
+            assert(plan.supportsColumnar, plan)
+            if (adaptive) {
+              assert(plan.isInstanceOf[AdaptiveSparkPlanExec], plan)
+              assert(collect(plan) { case l: CometCollectLimitExec => l }.nonEmpty, plan)
             }
           }
         }

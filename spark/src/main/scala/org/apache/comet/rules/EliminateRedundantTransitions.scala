@@ -178,7 +178,11 @@ case class EliminateRedundantTransitions(session: SparkSession)
         s.withNewChildren(Seq(child))
     }
 
-    eliminatedPlan match {
+    // A bare CometCollectLimitExec can be the columnar output of an adaptive cache build.
+    // Check the requested output before removing the transition that identifies a row request.
+    if (eliminatedPlan.supportsColumnar) return eliminatedPlan
+
+    val result = eliminatedPlan match {
       case ColumnarToRowExec(child: CometCollectLimitExec) =>
         child
       case CometColumnarToRowExec(child: CometCollectLimitExec) =>
@@ -186,6 +190,7 @@ case class EliminateRedundantTransitions(session: SparkSession)
       case other =>
         other
     }
+    MakeDateEvaluation.guardRowIterator(result)
   }
 
   /**

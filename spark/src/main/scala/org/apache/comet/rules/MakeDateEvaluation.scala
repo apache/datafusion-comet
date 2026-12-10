@@ -44,6 +44,30 @@ private[rules] object MakeDateEvaluation {
   private val collectProjectionLimit = TreeNodeTag[Int]("comet.makeDateCollectProjectionLimit")
   private val collectLimitReason = "make_date requires Spark evaluation below LIMIT"
 
+  // A prepared plan can serve both collect() and QueryExecution.toRdd, including javaToPython.
+  // Only the latter can stop inside the final batch, even inside an explicit collect limit.
+  def guardRowIterator(plan: SparkPlan): SparkPlan = {
+    def needsRows(node: SparkPlan): Boolean = node match {
+      case limit: CometCollectLimitExec => limit.limit != 1 && needsRows(limit.child)
+      case limit: CollectLimitExec => limit.limit != 1 && needsRows(limit.child)
+      case project: CometProjectExec =>
+        (containsMakeDate(project.projectList) &&
+          !project.projectList.forall(canEvaluateProjectionEagerly)) || needsRows(project.child)
+      case project: ProjectExec =>
+        // A Spark projection can get its year from an eager Comet cast below it.
+        (containsMakeDate(project.projectList) &&
+          project.child.exists(_.isInstanceOf[CometProjectExec])) || needsRows(project.child)
+      case op @ (_: CometFilterExec | _: CometExplodeExec | _: CometExpandExec) =>
+        containsMakeDate(op.expressions) || op.children.exists(needsRows)
+      case _: ColumnarToRowTransition | _: FilterExec | _: GenerateExec | _: ExpandExec |
+          _: CometCoalesceExec | _: CoalesceExec | _: UnionExec | _: CometUnionExec =>
+        node.children.exists(needsRows)
+      case _ => false
+    }
+
+    if (enabled(plan) && needsRows(plan)) CometRowIteratorExec(plan) else plan
+  }
+
   // Return a copy: failed cap conversion must leave the original guarded pipeline untouched.
   def collectLimitProjection(project: ProjectExec, limit: Int): Option[ProjectExec] =
     if (enabled(project) && project.getTagValue(collectProjectionLimit).contains(limit)) {
@@ -187,13 +211,14 @@ private[rules] object MakeDateEvaluation {
       .getOrElse(plan)
 
   /**
-   * Run before bottom-up conversion and join rewriting. Reasons propagate back to the consuming
-   * operator, keeping the row pipeline together instead of inserting an eager Arrow batch between
-   * a throwing projection and its lazy consumer. Exchanges materialize their input independently;
-   * local sorts and aggregates do so only after their consumer requests input.
+   * Before conversion, tag operators that must stay in Spark. For a prepared row iterator,
+   * restore those operators directly without changing the plan shared with collect(). Reasons
+   * propagate back to the consumer so no eager Arrow batch separates a throwing projection from
+   * its lazy consumer. Exchanges materialize their input independently. Local sorts and
+   * aggregates do so only after their consumer requests input.
    */
-  def preserve(plan: SparkPlan): SparkPlan = {
-    if (!enabled(plan)) return plan
+  def preserve(plan: SparkPlan, forIterator: Boolean = false): SparkPlan = {
+    if (!forIterator && !enabled(plan)) return plan
 
     def visit(
         node: SparkPlan,
@@ -201,10 +226,12 @@ private[rules] object MakeDateEvaluation {
         projectionDemand: Option[ProjectionDemand],
         directCollectLimit: Option[Int] = None): (SparkPlan, Option[String], AttributeSet) = {
       // Candidate tags describe this walk's parent context, not a previous AQE plan.
-      node.unsetTagValue(collectProjectionLimit)
+      if (!forIterator) node.unsetTagValue(collectProjectionLimit)
       node match {
         // Materialized stages are independent producers. Their plans have already been guarded.
         case _: QueryStageExec | _: ReusedExchangeExec => return (node, None, AttributeSet.empty)
+        // A copy would update a different accumulator from the one registered with Spark.
+        case _: CollectMetricsExec if forIterator => return (node, None, AttributeSet.empty)
         // These wrappers do not have the child shape of their original Spark operator.
         case wrapper: CometScanWrapper =>
           val (child, childReason, dateOutputs) =
@@ -248,6 +275,12 @@ private[rules] object MakeDateEvaluation {
         case _: TakeOrderedAndProjectExec => true
         case _ => false
       }
+      // Keep already prepared inputs intact, including their AQE stages and codegen.
+      // An Arrow map reads batches directly, so row demand stops at its output.
+      if (forIterator &&
+        (exchange || localMaterialization || node.isInstanceOf[CometMapInBatchExec])) {
+        return (node, None, AttributeSet.empty)
+      }
       val startsLimit = original match {
         case _: CollectLimitExec | _: LocalLimitExec | _: GlobalLimitExec => true
         case topK: TakeOrderedAndProjectExec =>
@@ -257,6 +290,10 @@ private[rules] object MakeDateEvaluation {
           true
         case _ => false
       }
+      // A row observation uses child.execute() even for collect. Plan its input once so
+      // iterators can reuse the observer and its accumulator without rebuilding either.
+      val rowObservation = original.isInstanceOf[CollectMetricsExec] &&
+        original.getTagValue(CometCollectMetricsExec.REQUIRES_ROW_CONSUMPTION).contains(true)
       val childDemand = original match {
         case _ if exchange => None
         // A join can leave a local sort or aggregate completely unpolled.
@@ -264,10 +301,16 @@ private[rules] object MakeDateEvaluation {
         case _ if startsLimit => Some("LIMIT")
         case _: SampleExec => Some("SAMPLE")
         case _: MapPartitionsExec => Some("a mapPartitions function")
+        case _ if rowObservation => Some("a row observation")
         case _ if localMaterialization => None
         case _ => rowDemand
       }
       val childProjectionDemand = original match {
+        case _ if rowObservation =>
+          // A date above the observer can skip a computed argument below it on unread rows.
+          projectionDemand.map { demand =>
+            demand.copy(guardedInputs = demand.guardedInputs ++ demand.dateInputs)
+          }
         // Generated filters can defer deterministic projection outputs until a row is accepted.
         case filter: FilterExec =>
           Some(
@@ -426,13 +469,26 @@ private[rules] object MakeDateEvaluation {
           Some(s"make_date requires Spark evaluation in ${original.nodeName}")
         case _ => None
       }
-      val ownReason = reason(node).orElse(rowReason).orElse(operatorReason)
+      // An existing Spark guard alone does not require rebuilding its codegen stage.
+      val ownReason =
+        if (forIterator && !node.isInstanceOf[CometExec]) None
+        else reason(node).orElse(rowReason).orElse(operatorReason)
       val fallbackReason = ownReason.orElse(if (exchange) None else childReason)
+      if (forIterator && fallbackReason.isEmpty) return (node, None, dateDerivedOutputs)
       val children = visited.map { case (child, _, _) =>
-        if (join && fallbackReason.isDefined) restoreBroadcast(child, fallbackReason.get)
-        else child
+        val input =
+          if (join && fallbackReason.isDefined) restoreBroadcast(child, fallbackReason.get)
+          else child
+        // Splitting a fused projection from its input makes that input a new block root.
+        if (forIterator && input.supportsColumnar) {
+          input match {
+            case block: CometNativeExec => ColumnarToRowExec(block.convertBlock())
+            case other => ColumnarToRowExec(other)
+          }
+        } else input
       }
       val rebuilt = node match {
+        case _: WholeStageCodegenExec | _: InputAdapter if forIterator => children.head
         case _: RowToColumnarExec | _: CometSparkToColumnarExec if childReason.isDefined =>
           children.head
         case _: ColumnarToRowExec | _: CometColumnarToRowExec
@@ -444,6 +500,8 @@ private[rules] object MakeDateEvaluation {
           original.withNewChildren(children)
         case _ => node.withNewChildren(children)
       }
+      // The iterator must leave the cached plan and its planning tags intact for later actions.
+      if (forIterator) return (rebuilt, fallbackReason, dateDerivedOutputs)
       CometExecRule.copyLogicalLinks(node, rebuilt, clearMissing = false)
       rebuilt.unsetTagValue(collectProjectionLimit)
       if (original.isInstanceOf[ProjectExec] && rowReason.contains(collectLimitReason) &&
@@ -462,7 +520,10 @@ private[rules] object MakeDateEvaluation {
       case _: FilterExec | _: ProjectExec => producesObjects(op.children.head)
       case _ => false
     }
-    val rootDemand = if (producesObjects(plan)) Some("code reading Dataset.rdd") else None
+    val rootDemand =
+      if (forIterator) Some("a row iterator")
+      else if (producesObjects(plan)) Some("code reading Dataset.rdd")
+      else None
     visit(plan, rootDemand, None)._1
   }
 }

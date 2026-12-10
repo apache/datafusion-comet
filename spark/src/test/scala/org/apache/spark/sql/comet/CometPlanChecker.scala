@@ -22,6 +22,8 @@ package org.apache.spark.sql.comet
 import org.apache.spark.sql.comet.execution.shuffle.CometShuffleExchangeExec
 import org.apache.spark.sql.execution.{ColumnarToRowExec, InputAdapter, SparkPlan, WholeStageCodegenExec}
 
+import org.apache.comet.rules.CometRowIteratorExec
+
 /**
  * Trait providing utilities to check if a Spark plan is fully running on Comet native operators.
  * Used by both CometTestBase and CometBenchmarkBase.
@@ -46,7 +48,7 @@ trait CometPlanChecker {
       case _: CometNativeScanExec | _: CometScanExec | _: CometBatchScanExec |
           _: CometIcebergNativeScanExec =>
       case _: CometSinkPlaceHolder | _: CometScanWrapper =>
-      case _: CometColumnarToRowExec =>
+      case _: CometColumnarToRowExec | _: CometRowIteratorExec =>
       case _: CometSparkToColumnarExec =>
       case _: CometExec | _: CometShuffleExchangeExec =>
       case _: CometBroadcastExchangeExec =>

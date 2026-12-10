@@ -19,10 +19,12 @@
 
 package org.apache.comet
 
+import scala.concurrent.{Await, ExecutionContext, Future}
+import scala.concurrent.duration._
 import scala.util.Random
 
 import org.apache.spark.SparkThrowable
-import org.apache.spark.sql.{CometTestBase, DataFrame, Row, SaveMode}
+import org.apache.spark.sql.{CometTestBase, DataFrame, Row, SaveMode, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.expressions.{Days, Hours, Literal}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
@@ -30,7 +32,7 @@ import org.apache.spark.sql.comet.{CometLocalLimitExec, CometProjectExec}
 import org.apache.spark.sql.execution.ProjectExec
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.joins.BroadcastHashJoinExec
-import org.apache.spark.sql.functions.col
+import org.apache.spark.sql.functions.{col, count}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DataTypes, StructField, StructType}
 
@@ -58,6 +60,99 @@ class CometTemporalExpressionSuite extends CometTestBase with AdaptiveSparkPlanH
       .lastOption
       .getOrElse(
         fail(s"No SparkThrowable in cause chain: ${causeChain(error).map(_.getClass.getName)}"))
+
+  test("make_date restores a prepared row iterator on a worker with no active session") {
+    withSQLConf(
+      SQLConf.ANSI_ENABLED.key -> "true",
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false") {
+      withTempPath { path =>
+        spark.range(1, 4, 1, 1).selectExpr("int(id) AS m").write.parquet(path.getCanonicalPath)
+        val dates = spark.read
+          .parquet(path.getCanonicalPath)
+          .selectExpr("unix_date(make_date(2024, m, 1)) AS d")
+        val query = dates.queryExecution
+        val expected = dates.collect().map(_.getInt(0))
+        assert(query.executedPlan.exists(_.isInstanceOf[CometProjectExec]))
+        val worker = Future {
+          val previous = SparkSession.getActiveSession
+          SparkSession.clearActiveSession()
+          try {
+            val actual = query.toRdd.map(_.getInt(0)).collect()
+            assert(SparkSession.getActiveSession.isEmpty)
+            assert(actual.sameElements(expected))
+          } finally {
+            previous.foreach(SparkSession.setActiveSession)
+          }
+        }(ExecutionContext.global)
+        Await.result(worker, 30.seconds)
+      }
+    }
+  }
+
+  test("make_date preserves observation counters across an eager local checkpoint") {
+    withSQLConf(
+      SQLConf.ANSI_ENABLED.key -> "true",
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false") {
+      withParquetDataFrame(Seq(1, 2, 3).map(Tuple1(_))) { months =>
+        val observed = months
+          .selectExpr("_1 AS m", "unix_date(make_date(2024, _1, 1)) AS d")
+          .observe("months", count("*").as("rows"))
+        // A row observation calls child.execute() even when the action is collect().
+        assert(observed.collect().length == 3)
+        assert(observed.queryExecution.observedMetrics == Map("months" -> Row(3L)))
+        assert(observed.queryExecution.executedPlan.exists(_.isInstanceOf[ProjectExec]))
+
+        val dates = observed.selectExpr("d", "unix_date(make_date(2025, m, 1)) AS next_year")
+        dates.localCheckpoint(eager = true)
+        assert(dates.queryExecution.observedMetrics == Map("months" -> Row(3L)))
+      }
+    }
+  }
+
+  test("make_date evaluates only rows requested from a prepared QueryExecution") {
+    withTempPath { path =>
+      withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+        spark
+          .range(0L, 2L, 1L, 1)
+          .selectExpr("if(id = 0, 2024, 6000000) AS y", "if(id = 0, 1, 13) AS m")
+          .write
+          .parquet(path.getCanonicalPath)
+      }
+
+      val cases = Seq(
+        (true, "2024, m", "MonthOfYear"),
+        (true, "y, 1", "ARITHMETIC_OVERFLOW"),
+        (false, "y, 1", "ARITHMETIC_OVERFLOW"))
+      for {
+        (ansi, args, error) <- cases
+        adaptive <- Seq(false, true)
+      } {
+        withSQLConf(
+          SQLConf.ANSI_ENABLED.key -> ansi.toString,
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+          CometConf.COMET_BATCH_SIZE.key -> "8192") {
+          val source = spark.read.parquet(path.getCanonicalPath)
+          // Give AQE an actual stage and keep both years in one partition.
+          val input = if (adaptive) source.repartition(1) else source
+          val dates = input.selectExpr(s"unix_date(make_date($args, 1)) AS d")
+          for (limited <- Seq(false, true)) {
+            val df = if (limited) dates.limit(2) else dates
+            val plan = df.queryExecution.executedPlan
+            val rows = df.queryExecution.toRdd
+            assert(rows.take(1).head.getInt(0) == 19723, plan.treeString)
+            assert(collect(plan) { case p: CometProjectExec => p }.nonEmpty, plan.treeString)
+            if (limited && !adaptive) {
+              assert(plan.exists(_.isInstanceOf[CometLocalLimitExec]), plan.treeString)
+            }
+            val failure = intercept[Exception](rows.count())
+            assert(causeChain(failure).exists(_.toString.contains(error)))
+          }
+        }
+      }
+    }
+  }
 
   test("make_date does not evaluate an invalid row beyond a partial consumer") {
     import testImplicits._
@@ -102,6 +197,9 @@ class CometTemporalExpressionSuite extends CometTestBase with AdaptiveSparkPlanH
               assert(df.collect().toSeq == expected)
 
               val unlimited = query.stripSuffix(" LIMIT 1")
+              val generated =
+                sql("SELECT explode(array(make_date(2024, m, 1))) FROM make_date_limit")
+              assert(generated.queryExecution.toRdd.take(1).head.getInt(0) == 19723)
               val partialConsumers: Seq[(String, DataFrame => Seq[Row])] = Seq(
                 ("RDD.take", df => df.rdd.take(1).toSeq),
                 (
@@ -127,6 +225,15 @@ class CometTemporalExpressionSuite extends CometTestBase with AdaptiveSparkPlanH
                 expected = sql(yearQuery).collect().toSeq
               }
               assert(expected.size == 1 && expected.head.getInt(1) == 19723)
+              withSQLConf(CometConf.getExprEnabledConfigKey("MakeDate") -> "false") {
+                val uncapped = sql(yearQuery.trim.stripSuffix("LIMIT 1"))
+                assert(uncapped.queryExecution.toRdd.take(1).head.getInt(1) == 19723)
+              }
+              val observedYear = sql("SELECT CAST(year_text AS INT) AS y FROM make_date_limit")
+                .observe("years", count("*").as("rows"))
+                .selectExpr("unix_date(make_date(y, 1, 1))")
+              assert(observedYear.queryExecution.toRdd.take(1).head.getInt(0) == 19723)
+
               val yearDf = sql(yearQuery)
               assert(yearDf.collect().toSeq == expected)
               val yearPlan = stripAQEPlan(yearDf.queryExecution.executedPlan)

@@ -138,7 +138,7 @@ FILTERS = {
     ],
     # A real Python worker against each Spark 4.x Arrow runner. The list is
     # deliberately narrow: the suite builds Comet three times, once per Spark
-    # version, and covers map-in-batch wiring and the native scalar Arrow UDF.
+    # version, and covers map-in-batch wiring, scalar Arrow UDFs and PySpark RDDs.
     "pyarrow_udf": [
         "pom.xml",
         "common/pom.xml",
@@ -152,7 +152,9 @@ FILTERS = {
         "spark/src/main/java/org/apache/comet/vector/**",
         "spark/src/main/java/org/apache/spark/sql/comet/execution/shuffle/SpillWriter.java",
         "spark/src/main/scala/org/apache/comet/CometConf.scala",
+        "spark/src/main/scala/org/apache/comet/rules/CometRowIteratorExec.scala",
         "spark/src/main/scala/org/apache/comet/rules/EliminateRedundantTransitions.scala",
+        "spark/src/main/scala/org/apache/comet/rules/MakeDateEvaluation.scala",
         "spark/src/main/scala/org/apache/comet/vector/**",
         "spark/src/main/scala/org/apache/spark/sql/comet/CometMapInBatchExec.scala",
         "spark/src/main/scala/org/apache/spark/sql/comet/shims/MapInBatchInfo.scala",
@@ -167,6 +169,7 @@ FILTERS = {
         "spark/src/main/spark-4.x/org/apache/spark/sql/execution/python/CometArrowPythonRunnerBase.scala",
         "spark/src/test/resources/pyspark/conftest.py",
         "spark/src/test/resources/pyspark/test_pyarrow_udf.py",
+        "spark/src/test/resources/pyspark/test_make_date_rdd.py",
         "spark/src/test/resources/pyspark/test_native_arrow_udf_files.py",
         "spark/src/test/resources/pyspark/test_pyarrow_udf_fuzz.py",
         "spark/src/test/resources/pyspark/test_pyarrow_udf_dictionary_shuffle.py",
