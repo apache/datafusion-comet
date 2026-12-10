@@ -331,6 +331,7 @@ async fn many_groups_multi_key() {
 async fn final_spills_by_partition() {
     let plan = check(200_000, 150_000, &["k"], Some(4 << 20)).await;
     assert!(metric(&plan, "spill_count") > 0);
+    assert!(metric(&plan, "spilled_bytes") > 0);
     assert!(metric(&plan, "spill_partitions_read") > 0);
 }
 

@@ -29,7 +29,10 @@
 //! - A final aggregate spills its groups' states by hash into partitions, and once its input is
 //!   done it aggregates one partition at a time. A partition that still doesn't fit splits again
 //!   on fresh hash bits. Nothing is sorted and no spill files are merged, so reading back needs
-//!   only one partition's groups, not a buffer per spill file.
+//!   only one partition's groups, not a buffer per spill file. The groups it still holds when
+//!   the input ends stay in memory, grouped by partition, when there is room for them. A spill
+//!   uses more partitions the more groups it writes, so each partition's table stays small
+//!   enough to aggregate in cache.
 //! - It emits batches that own their buffers, so an operator above it that counts a batch's
 //!   memory is not charged for every group the aggregate emitted.
 //!
@@ -65,16 +68,30 @@ use datafusion::physical_plan::{
 };
 use futures::StreamExt;
 
-use spill::{read_partition, PartitionedSpill, SpillContext, SpilledPartition, READ_BUFFER};
+use spill::{
+    partition_batches, PartitionedSpill, Resident, SpillContext, SpilledPartition, READ_BUFFER,
+};
 use table::GroupTable;
 
 /// What the aggregate assumes a group takes before it has seen any.
 const INITIAL_BYTES_PER_GROUP: usize = 64;
 
+/// The fewest groups a spill aims to write to each partition: fewer partitions with more rows
+/// each, rather than many small batches and files.
+const MIN_ROWS_PER_PARTITION: usize = 8192;
+
+/// The fewest partitions a level of spilling splits into.
+const MIN_PARTITION_BITS: u32 = 4;
+/// The most: a row's partition number is kept in a byte.
+const MAX_PARTITION_BITS: u32 = 8;
+
 /// Settings of [`CometPartitionedAggregateExec`].
 #[derive(Debug, Clone, Copy)]
 pub struct CometPartitionedAggregateConfig {
-    /// Each level of spilling splits the groups into `2^spill_partition_bits` partitions.
+    /// Each level of spilling splits the groups into at most `2^spill_partition_bits`
+    /// partitions, and at least 16 and at most 256. It uses fewer than the most when the groups it starts with
+    /// are few, so that each partition gets [`MIN_ROWS_PER_PARTITION`] of them. More partitions
+    /// make each one's table small enough to stay in cache when it is read back.
     pub spill_partition_bits: u32,
     /// The most levels of partitioning. A partition at the last level that doesn't fit is
     /// aggregated in memory anyway, past the aggregate's share.
@@ -84,7 +101,7 @@ pub struct CometPartitionedAggregateConfig {
 impl Default for CometPartitionedAggregateConfig {
     fn default() -> Self {
         Self {
-            spill_partition_bits: 4,
+            spill_partition_bits: 8,
             max_spill_levels: 6,
         }
     }
@@ -305,6 +322,7 @@ impl ExecutionPlan for CometPartitionedAggregateExec {
             output: None,
             input_spill: None,
             queue: Vec::new(),
+            resident: None,
             spill,
             metrics: AggregateMetrics::new(&self.metrics, partition),
         };
@@ -416,6 +434,9 @@ struct AggregateStream {
     input_spill: Option<PartitionedSpill>,
     /// Spilled partitions still to aggregate.
     queue: Vec<SpilledPartition>,
+    /// The groups held when the input ended, while a queued partition still reads them. Kept
+    /// here only to report their memory.
+    resident: Option<Arc<Resident>>,
     spill: SpillContext,
     metrics: AggregateMetrics,
 }
@@ -451,6 +472,9 @@ impl AggregateStream {
             }
             if let Some(partition) = self.queue.pop() {
                 self.aggregate_partition(partition)?;
+                if !self.queue.iter().any(|p| p.resident.is_some()) {
+                    self.resident = None;
+                }
                 continue;
             }
             return Ok(None);
@@ -477,9 +501,11 @@ impl AggregateStream {
     }
 
     fn note_peak(&self) {
-        self.metrics
-            .peak_mem_used
-            .set_max(self.reservation.size() + self.spill_reservation.size());
+        self.metrics.peak_mem_used.set_max(
+            self.reservation.size()
+                + self.spill_reservation.size()
+                + self.resident.as_ref().map_or(0, |r| r.size()),
+        );
     }
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<EvaluatedBatch> {
@@ -544,14 +570,46 @@ impl AggregateStream {
         match (self.stage, self.input_spill.is_some()) {
             (Stage::Partial, _) => self.emit_states(),
             (Stage::Final, false) => self.emit_results(),
-            (Stage::Final, true) => {
-                self.spill_input_table()?;
-                let spill = self.input_spill.take().unwrap();
-                self.queue.extend(spill.finish()?);
-                self.spill_reservation.resize(0);
-                Ok(())
+            (Stage::Final, true) => self.finish_spilled_input(),
+        }
+    }
+
+    /// Queues the spilled partitions of a final aggregate whose input has ended. The groups it
+    /// still holds stay in memory, grouped by partition, when their states take at most half of
+    /// what the table held and the pool has room for them; otherwise they are spilled with the
+    /// rest.
+    fn finish_spilled_input(&mut self) -> Result<()> {
+        let mut spill = self.input_spill.take().unwrap();
+        let mut resident = None;
+        if !self.table.is_empty() {
+            let rows = self.table.len();
+            let held = self.reservation.size();
+            let columns = self.table.take_states()?;
+            let batch = RecordBatch::try_new(Arc::clone(&self.spill.schema), columns)?;
+            self.reservation.resize(self.table.size());
+            let keep = self.reservation.new_empty();
+            let states = batch.get_array_memory_size();
+            // Held states leave the partitions' tables the rest of the share, so keep them only
+            // when that rest is at least half of it.
+            if states <= held / 2
+                && keep
+                    .try_resize(states + PartitionedSpill::scratch(rows, self.batch_size))
+                    .is_ok()
+            {
+                let partitioned = spill.partition_rows(&batch, self.batch_size)?;
+                keep.resize(states + partitioned.size());
+                resident = Some(Arc::new(Resident::new(batch, partitioned, keep)));
+            } else {
+                drop(keep);
+                let base = self.reserve_spill_scratch(&spill, rows);
+                self.write_spill(&mut spill, batch, base)?;
             }
         }
+        self.queue_partitions(spill.finish(resident.clone())?);
+        self.resident = resident;
+        self.spill_reservation.resize(0);
+        self.note_peak();
+        Ok(())
     }
 
     fn emit_states(&mut self) -> Result<()> {
@@ -587,9 +645,10 @@ impl AggregateStream {
     }
 
     fn spill_input_table(&mut self) -> Result<()> {
-        let mut spill = self.input_spill.take().unwrap_or_else(|| {
-            PartitionedSpill::new(0, 1 << self.config.spill_partition_bits, self.num_keys)
-        });
+        let mut spill = self
+            .input_spill
+            .take()
+            .unwrap_or_else(|| PartitionedSpill::new(0, self.num_partitions(), self.num_keys));
         let result = self.spill_table(&mut spill);
         self.input_spill = Some(spill);
         result
@@ -601,6 +660,15 @@ impl AggregateStream {
             return Ok(());
         }
         let rows = self.table.len();
+        let base = self.reserve_spill_scratch(spill, rows);
+        let columns = self.table.take_states()?;
+        let batch = RecordBatch::try_new(Arc::clone(&self.spill.schema), columns)?;
+        self.write_spill(spill, batch, base)
+    }
+
+    /// Reserves what writing `rows` groups to `spill` takes besides the groups, and returns
+    /// what the spill reservation held apart from `spill`'s open files.
+    fn reserve_spill_scratch(&mut self, spill: &PartitionedSpill, rows: usize) -> usize {
         // The files this spill may open and its scratch go past the share: the memory they
         // need is small, and only spilling frees the table's.
         let base =
@@ -608,15 +676,22 @@ impl AggregateStream {
         self.spill_reservation
             .resize(base + spill.max_buffered() + PartitionedSpill::scratch(rows, self.batch_size));
         self.note_peak();
-        let columns = self.table.take_states()?;
-        let batch = RecordBatch::try_new(Arc::clone(&self.spill.schema), columns)?;
-        let bytes = spill.write(&batch, &self.spill)?;
+        base
+    }
+
+    fn write_spill(
+        &mut self,
+        spill: &mut PartitionedSpill,
+        batch: RecordBatch,
+        base: usize,
+    ) -> Result<()> {
+        let rows = batch.num_rows();
+        spill.write(&batch, &self.spill)?;
         drop(batch);
         self.reservation.resize(self.table.size());
         self.spill_reservation.resize(base + spill.buffered());
         self.metrics.spill_count.add(1);
         self.metrics.spilled_rows.add(rows);
-        self.metrics.spilled_bytes.add(bytes);
         self.metrics
             .spill_levels
             .set_max(spill.level() as usize + 1);
@@ -632,7 +707,7 @@ impl AggregateStream {
         let can_split = partition.level + 1 < self.config.max_spill_levels;
         let mut split: Option<PartitionedSpill> = None;
         let no_filters = vec![None; self.args.len()];
-        for batch in read_partition(&partition)? {
+        for batch in partition_batches(&partition, self.batch_size)? {
             let batch = batch?;
             self.spill_reservation.resize(
                 split.as_ref().map_or(0, |s| s.buffered())
@@ -661,7 +736,7 @@ impl AggregateStream {
         match split {
             Some(mut split) => {
                 self.spill_table(&mut split)?;
-                self.queue.extend(split.finish()?);
+                self.queue_partitions(split.finish(None)?);
                 self.spill_reservation.resize(0);
                 Ok(())
             }
@@ -672,12 +747,29 @@ impl AggregateStream {
         }
     }
 
+    /// Queues finished partitions and counts their files' bytes as spilled.
+    fn queue_partitions(&mut self, partitions: Vec<SpilledPartition>) {
+        let bytes: u64 = partitions
+            .iter()
+            .filter_map(|p| p.file.as_ref()?.size())
+            .sum();
+        self.metrics.spilled_bytes.add(bytes as usize);
+        self.queue.extend(partitions);
+    }
+
     fn new_split(&self, partition: &SpilledPartition) -> PartitionedSpill {
-        PartitionedSpill::new(
-            partition.level + 1,
-            1 << self.config.spill_partition_bits,
-            self.num_keys,
-        )
+        PartitionedSpill::new(partition.level + 1, self.num_partitions(), self.num_keys)
+    }
+
+    /// How many partitions a spill of the table's groups splits them into.
+    fn num_partitions(&self) -> usize {
+        let wanted = (self.table.len() / MIN_ROWS_PER_PARTITION).max(1);
+        let most = self
+            .config
+            .spill_partition_bits
+            .clamp(MIN_PARTITION_BITS, MAX_PARTITION_BITS);
+        let bits = wanted.ilog2().clamp(MIN_PARTITION_BITS, most);
+        1 << bits
     }
 
     /// The keys and each aggregate's state columns of a spilled batch. Only a final aggregate

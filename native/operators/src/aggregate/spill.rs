@@ -29,6 +29,7 @@ use datafusion::common::hash_utils::{create_hashes, RandomState};
 use datafusion::common::{internal_datafusion_err, Result};
 use datafusion::config::SpillCompression;
 use datafusion::execution::disk_manager::DiskManager;
+use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::execution::{SpillFile, SpillWriter};
 
 /// Where and how the aggregate writes its spill files.
@@ -39,8 +40,11 @@ pub(super) struct SpillContext {
     pub(super) batch_size: usize,
 }
 
-/// The write buffer of each open partition file.
-pub(super) const WRITE_BUFFER: usize = 64 << 10;
+/// The write buffers of a level's open partition files together, at most.
+const WRITE_BUFFERS: usize = 1 << 20;
+/// The write buffer of one partition file: a share of [`WRITE_BUFFERS`] within these bounds.
+const MIN_WRITE_BUFFER: usize = 8 << 10;
+const MAX_WRITE_BUFFER: usize = 64 << 10;
 /// The read buffer of a partition being read back.
 pub(super) const READ_BUFFER: usize = 64 << 10;
 
@@ -50,7 +54,7 @@ struct PartitionFile {
 }
 
 impl PartitionFile {
-    fn create(ctx: &SpillContext) -> Result<Self> {
+    fn create(ctx: &SpillContext, write_buffer: usize) -> Result<Self> {
         let file = ctx
             .disk_manager
             .create_tmp_file("CometPartitionedAggregate spill")?;
@@ -61,7 +65,7 @@ impl PartitionFile {
         };
         let options = IpcWriteOptions::default().try_with_compression(compression)?;
         let writer = StreamWriter::try_new_with_options(
-            BufWriter::with_capacity(WRITE_BUFFER, file.open_writer()?),
+            BufWriter::with_capacity(write_buffer, file.open_writer()?),
             &ctx.schema,
             options,
         )?;
@@ -91,17 +95,92 @@ fn mix(hash: u64, level: u32) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Reads back the batches of one spilled partition, in the order they were written.
-pub(super) fn read_partition(
+/// The batches of one partition: its resident rows, then what its file holds in the order they
+/// were written.
+pub(super) fn partition_batches(
     partition: &SpilledPartition,
-) -> Result<StreamReader<BufReader<File>>> {
-    let path = partition.file.path().ok_or_else(|| {
-        internal_datafusion_err!("CometPartitionedAggregate needs a local spill directory")
-    })?;
-    Ok(StreamReader::try_new(
-        BufReader::with_capacity(READ_BUFFER, File::open(path)?),
-        None,
-    )?)
+    batch_size: usize,
+) -> Result<Box<dyn Iterator<Item = Result<RecordBatch>> + '_>> {
+    let resident = partition
+        .resident
+        .iter()
+        .flat_map(move |(r, p)| take_chunks(&r.batch, r.rows.rows(*p), batch_size));
+    let file = match &partition.file {
+        Some(file) => {
+            let path = file.path().ok_or_else(|| {
+                internal_datafusion_err!("CometPartitionedAggregate needs a local spill directory")
+            })?;
+            Some(StreamReader::try_new(
+                BufReader::with_capacity(READ_BUFFER, File::open(path)?),
+                None,
+            )?)
+        }
+        None => None,
+    };
+    let file = file.into_iter().flatten().map(|batch| Ok(batch?));
+    Ok(Box::new(resident.chain(file)))
+}
+
+/// The rows of `batch` at `indices`, at most `batch_size` at a time.
+fn take_chunks(
+    batch: &RecordBatch,
+    indices: UInt32Array,
+    batch_size: usize,
+) -> impl Iterator<Item = Result<RecordBatch>> + '_ {
+    let batch_size = batch_size.max(1);
+    (0..indices.len()).step_by(batch_size).map(move |offset| {
+        let chunk = indices.slice(offset, batch_size.min(indices.len() - offset));
+        let columns = batch
+            .columns()
+            .iter()
+            .map(|c| take(c, &chunk, None))
+            .collect::<std::result::Result<Vec<ArrayRef>, _>>()?;
+        Ok(RecordBatch::try_new(batch.schema(), columns)?)
+    })
+}
+
+/// The rows of a batch grouped by partition: `order[starts[p]..starts[p + 1]]` are the rows of
+/// partition `p`, in row order.
+pub(super) struct PartitionedRows {
+    order: UInt32Array,
+    starts: Vec<usize>,
+}
+
+impl PartitionedRows {
+    fn rows(&self, partition: usize) -> UInt32Array {
+        let start = self.starts[partition];
+        self.order.slice(start, self.starts[partition + 1] - start)
+    }
+
+    pub(super) fn size(&self) -> usize {
+        self.order.get_array_memory_size() + self.starts.capacity() * size_of::<usize>()
+    }
+}
+
+/// The groups a final aggregate held when its input ended, kept in memory and read with the
+/// partitions they belong to instead of being spilled and read back.
+pub(super) struct Resident {
+    batch: RecordBatch,
+    rows: PartitionedRows,
+    reservation: MemoryReservation,
+}
+
+impl Resident {
+    pub(super) fn new(
+        batch: RecordBatch,
+        rows: PartitionedRows,
+        reservation: MemoryReservation,
+    ) -> Self {
+        Self {
+            batch,
+            rows,
+            reservation,
+        }
+    }
+
+    pub(super) fn size(&self) -> usize {
+        self.reservation.size()
+    }
 }
 
 /// Group states spilled by hash into partitions, each written to its own file.
@@ -116,9 +195,11 @@ pub(super) struct PartitionedSpill {
     files: Vec<Option<PartitionFile>>,
 }
 
-/// One partition of spilled group states, to be read back and aggregated on its own.
+/// One partition of group states, to be read back and aggregated on its own.
 pub(super) struct SpilledPartition {
-    pub(super) file: Arc<dyn SpillFile>,
+    pub(super) file: Option<Arc<dyn SpillFile>>,
+    /// Resident groups of this partition: the resident set and the partition's number in it.
+    pub(super) resident: Option<(Arc<Resident>, usize)>,
     /// The level of partitioning that wrote it. Splitting it again uses `level + 1`.
     pub(super) level: u32,
 }
@@ -135,17 +216,22 @@ impl PartitionedSpill {
 
     /// The most memory the partition files hold once they are all open.
     pub(super) fn max_buffered(&self) -> usize {
-        self.files.len() * WRITE_BUFFER
+        self.files.len() * self.write_buffer()
     }
 
     /// The memory the open partition files hold.
     pub(super) fn buffered(&self) -> usize {
-        self.files.iter().flatten().count() * WRITE_BUFFER
+        self.files.iter().flatten().count() * self.write_buffer()
     }
 
-    /// The scratch memory that [`Self::write`] takes for a batch of `rows` rows.
+    fn write_buffer(&self) -> usize {
+        (WRITE_BUFFERS / self.files.len().max(1)).clamp(MIN_WRITE_BUFFER, MAX_WRITE_BUFFER)
+    }
+
+    /// The scratch memory that [`Self::write`] and [`Self::partition_rows`] take for a batch of
+    /// `rows` rows: a partition byte and a row index per row, and a batch of hashes.
     pub(super) fn scratch(rows: usize, batch_size: usize) -> usize {
-        rows + batch_size * (size_of::<u64>() + size_of::<u32>())
+        rows * (size_of::<u8>() + size_of::<u32>()) + batch_size * size_of::<u64>()
     }
 
     pub(super) fn level(&self) -> u32 {
@@ -153,18 +239,42 @@ impl PartitionedSpill {
     }
 
     /// Writes `batch`, in the spill format (keys, then states), to the partitions of its rows,
-    /// at most `batch_size` rows at a time. Returns the bytes written.
-    pub(super) fn write(&mut self, batch: &RecordBatch, ctx: &SpillContext) -> Result<usize> {
-        let n = batch.num_rows();
-        if n == 0 {
-            return Ok(0);
+    /// at most `batch_size` rows at a time.
+    pub(super) fn write(&mut self, batch: &RecordBatch, ctx: &SpillContext) -> Result<()> {
+        if batch.num_rows() == 0 {
+            return Ok(());
         }
+        let rows = self.partition_rows(batch, ctx.batch_size)?;
+        let write_buffer = self.write_buffer();
+        for (p, slot) in self.files.iter_mut().enumerate() {
+            let indices = rows.rows(p);
+            if indices.is_empty() {
+                continue;
+            }
+            let file = match slot {
+                Some(file) => file,
+                slot => slot.insert(PartitionFile::create(ctx, write_buffer)?),
+            };
+            for part in take_chunks(batch, indices, ctx.batch_size) {
+                file.writer.write(&part?)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Groups the rows of `batch`, in the spill format, by the partition each belongs to at
+    /// this level.
+    pub(super) fn partition_rows(
+        &self,
+        batch: &RecordBatch,
+        batch_size: usize,
+    ) -> Result<PartitionedRows> {
+        let n = batch.num_rows();
         let num_partitions = self.files.len();
         let shift = 64 - num_partitions.trailing_zeros();
-        let batch_size = ctx.batch_size.max(1);
+        let batch_size = batch_size.max(1);
 
-        // Each row's partition, from the top bits of its hash, one byte per row: the only
-        // scratch that grows with the groups.
+        // Each row's partition, from the top bits of its hash, one byte per row.
         let mut partitions = Vec::with_capacity(n);
         let mut hashes = vec![0u64; batch_size];
         let keys = &batch.columns()[..self.num_keys];
@@ -180,57 +290,45 @@ impl PartitionedSpill {
         }
         drop(hashes);
 
-        let mut bytes = 0;
-        let mut indices: Vec<u32> = Vec::with_capacity(batch_size);
-        for (p, slot) in self.files.iter_mut().enumerate() {
-            let mut rows = partitions
-                .iter()
-                .enumerate()
-                .filter(|(_, &part)| part as usize == p)
-                .map(|(row, _)| row as u32)
-                .peekable();
-            if rows.peek().is_none() {
-                continue;
-            }
-            let file = match slot {
-                Some(file) => file,
-                slot => slot.insert(PartitionFile::create(ctx)?),
-            };
-            loop {
-                indices.clear();
-                indices.extend(rows.by_ref().take(batch_size));
-                if indices.is_empty() {
-                    break;
-                }
-                let chunk = UInt32Array::from(std::mem::take(&mut indices));
-                let columns = batch
-                    .columns()
-                    .iter()
-                    .map(|c| take(c, &chunk, None))
-                    .collect::<std::result::Result<Vec<ArrayRef>, _>>()?;
-                indices = chunk
-                    .into_parts()
-                    .1
-                    .into_inner()
-                    .into_vec()
-                    .unwrap_or_default();
-                let part = RecordBatch::try_new(Arc::clone(&ctx.schema), columns)?;
-                bytes += part.get_array_memory_size();
-                file.writer.write(&part)?;
-            }
+        // A counting sort of the rows by partition, in one pass over them.
+        let mut starts = vec![0usize; num_partitions + 1];
+        for &p in &partitions {
+            starts[p as usize + 1] += 1;
         }
-        Ok(bytes)
+        for p in 0..num_partitions {
+            starts[p + 1] += starts[p];
+        }
+        let mut next = starts[..num_partitions].to_vec();
+        let mut order = vec![0u32; n];
+        for (row, &p) in partitions.iter().enumerate() {
+            let slot = &mut next[p as usize];
+            order[*slot] = row as u32;
+            *slot += 1;
+        }
+        Ok(PartitionedRows {
+            order: UInt32Array::from(order),
+            starts,
+        })
     }
 
-    /// Closes every partition's file and returns the partitions that hold rows.
-    pub(super) fn finish(self) -> Result<Vec<SpilledPartition>> {
+    /// Closes every partition's file and returns the partitions that hold rows, in the files or
+    /// in `resident`, which must be partitioned the way this level partitions.
+    pub(super) fn finish(self, resident: Option<Arc<Resident>>) -> Result<Vec<SpilledPartition>> {
         let level = self.level;
         let mut out = Vec::new();
-        for file in self.files.into_iter().flatten() {
-            out.push(SpilledPartition {
-                file: file.finish()?,
-                level,
-            });
+        for (p, file) in self.files.into_iter().enumerate() {
+            let file = file.map(PartitionFile::finish).transpose()?;
+            let resident = resident
+                .as_ref()
+                .filter(|r| !r.rows.rows(p).is_empty())
+                .map(|r| (Arc::clone(r), p));
+            if file.is_some() || resident.is_some() {
+                out.push(SpilledPartition {
+                    file,
+                    resident,
+                    level,
+                });
+            }
         }
         Ok(out)
     }
@@ -255,5 +353,31 @@ mod tests {
             let (min, max) = (pieces.iter().min().unwrap(), pieces.iter().max().unwrap());
             assert!(*min * 2 > *max, "level {level}: {pieces:?}");
         }
+    }
+
+    /// Every row lands in exactly one partition, in row order, and a key always lands in the
+    /// same partition.
+    #[test]
+    fn partition_rows_groups_each_row_once() {
+        use arrow::datatypes::{DataType, Field, Schema};
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
+        let keys = Int64Array::from_iter((0..50_000).map(|i| (i % 7 != 0).then_some(i % 9_000)));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(keys.clone())]).unwrap();
+        let spill = PartitionedSpill::new(1, 256, 1);
+        let rows = spill.partition_rows(&batch, 1024).unwrap();
+        let mut seen = vec![false; batch.num_rows()];
+        let mut partition_of_key = std::collections::HashMap::new();
+        for p in 0..256 {
+            let indices = rows.rows(p);
+            assert!(indices.values().windows(2).all(|w| w[0] < w[1]));
+            for &row in indices.values() {
+                assert!(!std::mem::replace(&mut seen[row as usize], true));
+                let key = keys
+                    .is_valid(row as usize)
+                    .then(|| keys.value(row as usize));
+                assert_eq!(*partition_of_key.entry(key).or_insert(p), p);
+            }
+        }
+        assert!(seen.iter().all(|&s| s));
     }
 }
