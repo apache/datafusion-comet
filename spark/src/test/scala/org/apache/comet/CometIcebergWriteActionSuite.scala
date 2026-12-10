@@ -3728,8 +3728,8 @@ class CometIcebergWriteActionSuite
   // record count, value, null and NaN counts, and lower and upper bounds, as committed to the
   // manifest. `column_sizes` is left out, because the two writers encode and compress
   // differently. Since the rebuild runs iceberg-java's `ParquetUtil.footerMetrics`, a difference
-  // can only come from what it reads: footer statistics from parquet-rs, and the float and double
-  // NaN counts and bounds from iceberg-rust.
+  // can only come from what it reads: footer statistics from parquet-rs, and the counts, NaN
+  // counts and bounds that iceberg-rust reports for float and double fields.
 
   /** One manifest metric of one data file that differs between the two writers. */
   private case class MetricsMismatch(
@@ -3946,7 +3946,8 @@ class CometIcebergWriteActionSuite
     val files = 8
     var mismatches = Seq.empty[MetricsMismatch]
     withTempPath { dir =>
-      // Microseconds rather than INT96, which Spark would rebase for old timestamps.
+      // Timestamps as INT64 microseconds, as Iceberg stores them, rather than Spark's default
+      // INT96, so the staged input does not depend on how INT96 is rebased or converted.
       withSQLConf(SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key -> "TIMESTAMP_MICROS") {
         rows
           .repartition(files, rows("id"))
@@ -4044,7 +4045,7 @@ class CometIcebergWriteActionSuite
       // the widened zero that the user guide lists under "Accepted divergences". `fnan` holds
       // only NaN and NULL, so it has no bounds. The native writer tracks NaN counts and bounds
       // for every float and double column, and the metrics modes of `fcounts` and `dnone` must
-      // drop them as iceberg-java does.
+      // apply to them as they do in iceberg-java.
       def values(t: String, min: String, max: String) =
         s"""CASE WHEN id % 31 = 0 THEN NULL
           WHEN id % 29 = 0 THEN CAST('NaN' AS $t)
@@ -4228,7 +4229,7 @@ class CometIcebergWriteActionSuite
     assumeNativeAcceleration()
     withIcebergCatalog { _ =>
       // A column of NULLs of each type has counts but no bounds. A small row-group size splits
-      // each file into several row groups, which the two writers cut at different rows; the
+      // each file into several row groups, which the two writers may cut at different rows; the
       // file's metrics combine them either way. `late` is NULL in the first half of each file's
       // rows, so some row groups have no value of it and the others have bounds.
       val nullColumns = Seq(
@@ -4381,8 +4382,9 @@ class CometIcebergWriteActionSuite
     assumeNativeAcceleration()
     withIcebergCatalog { _ =>
       // Each partition value goes to one task, so with AQE off the files of the two tables
-      // pair up by partition and task. The DELETE, UPDATE and MERGE rewrite every file through
-      // the copy-on-write path, and the MERGE also inserts rows.
+      // pair up by partition and task. The DELETE and the MERGE rewrite every file through the
+      // copy-on-write path, the UPDATE the files of two partitions, and the MERGE also inserts
+      // rows.
       withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
         def columns(prefix: String) =
           Seq(
