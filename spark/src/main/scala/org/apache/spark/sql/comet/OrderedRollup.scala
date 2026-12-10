@@ -49,9 +49,12 @@ object OrderedRollup {
       val first = top.sortOrder.head.child
       val path = for {
         (last, outer) <- consumer(top, first)
-        exchange <- nativeExchange(last.child)
-        partial <- Option(exchange.child).collect { case a: CometHashAggregateExec => a }
-        if eligible(last, partial, first)
+        exchange <- nativeExchange(last.child).filter { e =>
+          e.child match {
+            case partial: CometHashAggregateExec => eligible(last, partial, first)
+            case _ => false
+          }
+        }
       } yield (exchange, outer)
       path match {
         case Some((inner, outer)) =>
