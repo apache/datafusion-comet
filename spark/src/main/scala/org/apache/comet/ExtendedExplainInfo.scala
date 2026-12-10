@@ -33,6 +33,7 @@ import org.apache.spark.sql.execution.exchange.{Exchange, ReusedExchangeExec}
 
 import org.apache.comet.CometExplainInfo.getActualPlan
 import org.apache.comet.annotation.Public
+import org.apache.comet.rules.CometRowIteratorExec
 
 @Public
 class ExtendedExplainInfo extends ExtendedExplainGenerator {
@@ -185,7 +186,7 @@ class ExtendedExplainInfo extends ExtendedExplainGenerator {
     node match {
       case _: AdaptiveSparkPlanExec | _: InputAdapter | _: QueryStageExec |
           _: WholeStageCodegenExec | _: ReusedExchangeExec | _: ReusedSubqueryExec |
-          _: AQEShuffleReadExec =>
+          _: AQEShuffleReadExec | _: CometRowIteratorExec =>
       // Ignore. These nodes wrap another plan without doing work of their own. `ReusedSubqueryExec`
       // is pure reuse bookkeeping: the subquery it points at is counted where that subquery is
       // shown, so counting the wrapper too would invent an un-accelerated Spark operator.

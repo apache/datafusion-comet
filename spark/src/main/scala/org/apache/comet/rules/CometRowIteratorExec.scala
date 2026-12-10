@@ -24,11 +24,13 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, SortOrder}
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.comet.{CometExecUtils, CometPlan}
-import org.apache.spark.sql.execution.{SparkPlan, UnaryExecNode}
+import org.apache.spark.sql.execution.{ColumnarToRowTransition, SparkPlan, UnaryExecNode, WholeStageCodegenExec}
+import org.apache.spark.sql.vectorized.ColumnarBatch
 
 /**
- * Keeps the prepared Comet plan for collection. When Spark exposes an RDD, restore the part that
- * must evaluate expressions one row at a time, using the child after AQE and codegen.
+ * Keeps the prepared Comet plan for collection and columnar consumers. Row iterators restore lazy
+ * evaluation using the child after AQE and codegen. CometPlan tells CometExecRule to leave this
+ * wrapper alone when AQE revisits it.
  */
 private[apache] case class CometRowIteratorExec(child: SparkPlan)
     extends UnaryExecNode
@@ -36,6 +38,19 @@ private[apache] case class CometRowIteratorExec(child: SparkPlan)
   override def output: Seq[Attribute] = child.output
   override def outputPartitioning: Partitioning = child.outputPartitioning
   override def outputOrdering: Seq[SortOrder] = child.outputOrdering
+
+  // Expose the same batches Spark's cache builder would find by stripping the row transition.
+  private def columnarInput: SparkPlan = child match {
+    case transition: ColumnarToRowTransition => transition.child
+    case WholeStageCodegenExec(transition: ColumnarToRowTransition) => transition.child
+    case other => other
+  }
+
+  override def supportsRowBased: Boolean = true
+  override def supportsColumnar: Boolean = columnarInput.supportsColumnar
+
+  override protected def doExecuteColumnar(): RDD[ColumnarBatch] =
+    columnarInput.executeColumnar()
 
   override def executeCollect(): Array[InternalRow] = child.executeCollect()
 

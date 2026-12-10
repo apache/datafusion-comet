@@ -1178,8 +1178,8 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
         plan
       }
     } else {
+      preserveCollectMetricsRowConsumption(plan)
       val planWithDateEvaluation = MakeDateEvaluation.preserve(plan)
-      preserveCollectMetricsRowConsumption(planWithDateEvaluation)
       // The rewrite removes the sorts of each join it converts, so put back any sort a kept
       // operator above still needs. This runs before transform(), which converts the sorts it
       // adds like any other SortExec.

@@ -325,25 +325,32 @@ class CometInMemoryCacheSuite extends CometTestBase {
     }
   }
 
-  test("AQE keeps a limited make_date projection columnar when building the Arrow cache") {
-    assume(isSpark40Plus, "Spark builds a cache from AQE's columnar output only from 4.0")
-    withAQECache {
-      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
-        withParquetDataFrame(Seq(1, 2, 3).map(Tuple1(_))) { months =>
-          val cached = months
-            .repartition(1)
-            .selectExpr("make_date(2024, _1, 1) AS d")
-            .limit(2)
-            .cache()
-          assert(cached.count() == 2)
-          val plan = spark.sharedState.cacheManager
-            .lookupCachedData(cached)
-            .get
-            .cachedRepresentation
-            .cacheBuilder
-            .cachedPlan
-          assert(plan.isInstanceOf[AdaptiveSparkPlanExec] && plan.supportsColumnar, plan)
-          assert(collect(plan) { case l: CometCollectLimitExec => l }.nonEmpty, plan)
+  test("make_date projections stay columnar when building the Arrow cache") {
+    // Spark can also build a cache from AQE's columnar output starting in 4.0.
+    val cases = Seq((false, false), (false, true), (true, true))
+    for ((adaptive, codegen) <- cases if !adaptive || isSpark40Plus) {
+      withAQECache {
+        withSQLConf(
+          SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString) {
+          withParquetDataFrame(Seq(1, 2, 3).map(Tuple1(_))) { months =>
+            val input = if (adaptive) months.repartition(1) else months
+            val dates = input.selectExpr("make_date(2024, _1, 1) AS d")
+            val cached = (if (adaptive) dates.limit(2) else dates).cache()
+            assert(cached.count() == (if (adaptive) 2 else 3))
+            val plan = spark.sharedState.cacheManager
+              .lookupCachedData(cached)
+              .get
+              .cachedRepresentation
+              .cacheBuilder
+              .cachedPlan
+            assert(plan.supportsColumnar, plan)
+            if (adaptive) {
+              assert(plan.isInstanceOf[AdaptiveSparkPlanExec], plan)
+              assert(collect(plan) { case l: CometCollectLimitExec => l }.nonEmpty, plan)
+            }
+          }
         }
       }
     }

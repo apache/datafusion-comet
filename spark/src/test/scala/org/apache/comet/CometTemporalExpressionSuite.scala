@@ -32,7 +32,7 @@ import org.apache.spark.sql.comet.{CometLocalLimitExec, CometProjectExec}
 import org.apache.spark.sql.execution.ProjectExec
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.joins.BroadcastHashJoinExec
-import org.apache.spark.sql.functions.col
+import org.apache.spark.sql.functions.{col, count}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DataTypes, StructField, StructType}
 
@@ -86,6 +86,27 @@ class CometTemporalExpressionSuite extends CometTestBase with AdaptiveSparkPlanH
           }
         }(ExecutionContext.global)
         Await.result(worker, 30.seconds)
+      }
+    }
+  }
+
+  test("make_date preserves observation counters across an eager local checkpoint") {
+    withSQLConf(
+      SQLConf.ANSI_ENABLED.key -> "true",
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false") {
+      withParquetDataFrame(Seq(1, 2, 3).map(Tuple1(_))) { months =>
+        val observed = months
+          .selectExpr("_1 AS m", "unix_date(make_date(2024, _1, 1)) AS d")
+          .observe("months", count("*").as("rows"))
+        // A row observation calls child.execute() even when the action is collect().
+        assert(observed.collect().length == 3)
+        assert(observed.queryExecution.observedMetrics == Map("months" -> Row(3L)))
+        assert(observed.queryExecution.executedPlan.exists(_.isInstanceOf[ProjectExec]))
+
+        val dates = observed.selectExpr("d", "unix_date(make_date(2025, m, 1)) AS next_year")
+        dates.localCheckpoint(eager = true)
+        assert(dates.queryExecution.observedMetrics == Map("months" -> Row(3L)))
       }
     }
   }
@@ -208,6 +229,11 @@ class CometTemporalExpressionSuite extends CometTestBase with AdaptiveSparkPlanH
                 val uncapped = sql(yearQuery.trim.stripSuffix("LIMIT 1"))
                 assert(uncapped.queryExecution.toRdd.take(1).head.getInt(1) == 19723)
               }
+              val observedYear = sql("SELECT CAST(year_text AS INT) AS y FROM make_date_limit")
+                .observe("years", count("*").as("rows"))
+                .selectExpr("unix_date(make_date(y, 1, 1))")
+              assert(observedYear.queryExecution.toRdd.take(1).head.getInt(0) == 19723)
+
               val yearDf = sql(yearQuery)
               assert(yearDf.collect().toSeq == expected)
               val yearPlan = stripAQEPlan(yearDf.queryExecution.executedPlan)

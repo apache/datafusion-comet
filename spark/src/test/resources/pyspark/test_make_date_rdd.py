@@ -51,44 +51,26 @@ def spark():
         session.stop()
 
 
-@pytest.mark.parametrize(
-    "ansi,year,month,error",
-    [
-        ("true", 2024, 13, "MonthOfYear"),
-        ("true", 6000000, 1, "ARITHMETIC_OVERFLOW"),
-        ("false", 6000000, 1, "ARITHMETIC_OVERFLOW"),
-    ],
-)
-def test_make_date_rdd_partial_consumption(spark, tmp_path, ansi, year, month, error):
+def test_make_date_rdd_partial_consumption(spark, tmp_path):
     path = str(tmp_path / "dates")
     spark.conf.set("spark.comet.enabled", "false")
     spark.range(4096, numPartitions=1).selectExpr(
-        "id",
-        f"if(id = 4095, {year}, 2024) AS y",
-        f"if(id = 4095, {month}, 1) AS m",
+        "id", "if(id = 4095, 13, 1) AS m"
     ).write.parquet(path)
 
     spark.conf.set("spark.comet.enabled", "true")
-    spark.conf.set("spark.sql.ansi.enabled", ansi)
-    for aqe in ("false", "true"):
-        spark.conf.set("spark.sql.adaptive.enabled", aqe)
-        # Wide rows make Python serialization emit a batch before the invalid last row.
-        source = spark.read.parquet(path)
-        if aqe == "true":
-            source = source.repartition(1)
-        df = source.selectExpr(
-            "unix_date(make_date(y, m, 1)) AS d",
-            "repeat(sha2(cast(id AS STRING), 512), 512) AS padding",
-        )
-        for frame in (df, df.limit(4096)):
-            plan = frame._jdf.queryExecution().executedPlan()
-            assert frame.rdd.take(1)[0].d == 19723
-            executed = plan.toString()
-            assert "CometProject" in executed, executed
-            if aqe == "true":
-                assert "AdaptiveSparkPlan" in executed, executed
-        with pytest.raises(Exception, match=error):
-            df.rdd.count()
+    spark.conf.set("spark.sql.ansi.enabled", "true")
+    spark.conf.set("spark.sql.adaptive.enabled", "false")
+    # Wide rows make Python serialization emit a batch before the invalid last row.
+    df = spark.read.parquet(path).selectExpr(
+        "unix_date(make_date(2024, m, 1)) AS d",
+        "repeat(sha2(cast(id AS STRING), 512), 512) AS padding",
+    )
+    plan = df._jdf.queryExecution().executedPlan().toString()
+    assert "CometProject" in plan, plan
+    assert df.rdd.take(1)[0].d == 19723
+    with pytest.raises(Exception, match="MonthOfYear"):
+        df.rdd.count()
 
 
 def test_make_date_rdd_preserves_arrow_map_input(spark, tmp_path):

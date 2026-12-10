@@ -734,10 +734,21 @@ the join rejects before producing an output row.
 Selecting the date eagerly does not force conditionally used sibling expressions; those
 computations also retain Spark evaluation when needed.
 
-A caller of `QueryExecution.toRdd` or PySpark's `DataFrame.rdd` can stop before a
-later row raises an error, even when a SQL limit would include that row. For these
-iterators, Comet evaluates affected projections in Spark as rows are requested.
-Collecting the same DataFrame can still use the Comet projection and its input cap.
+For example, `df.limit(4096).rdd.take(1)` in PySpark can stop before an invalid
+date in row 4,096. The SQL limit alone cannot protect that reader. On affected
+plans, `CometRowIterator` chooses how to evaluate the date when Spark requests
+the result.
+
+- A direct `executeCollect` uses the prepared plan, including any native projection
+  and input cap. A columnar cache can also read the native batches directly.
+- `QueryExecution.toRdd`, PySpark's `DataFrame.rdd`, `Dataset.toLocalIterator` and
+  physical `executeTake` calls that read the wrapper through `execute()` evaluate
+  affected operators in Spark as rows are requested. This also applies when the
+  caller eventually reads every row. The SQL UI and `explain` show the prepared
+  plan, so a displayed `CometProject` can run as a Spark projection for these reads.
+- A row-based observation calls its child's `execute()` even during `collect()`.
+  Comet plans affected projections below that observation in Spark so all reads
+  update the same observation counters.
 
 With ANSI disabled, a direct date projection can run in Comet below these consumers when
 all its computations are safe to evaluate early. This includes `make_date(2024, month, day)`

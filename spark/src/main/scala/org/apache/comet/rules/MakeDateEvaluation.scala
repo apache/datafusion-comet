@@ -230,6 +230,8 @@ private[rules] object MakeDateEvaluation {
       node match {
         // Materialized stages are independent producers. Their plans have already been guarded.
         case _: QueryStageExec | _: ReusedExchangeExec => return (node, None, AttributeSet.empty)
+        // A copy would update a different accumulator from the one registered with Spark.
+        case _: CollectMetricsExec if forIterator => return (node, None, AttributeSet.empty)
         // These wrappers do not have the child shape of their original Spark operator.
         case wrapper: CometScanWrapper =>
           val (child, childReason, dateOutputs) =
@@ -288,6 +290,10 @@ private[rules] object MakeDateEvaluation {
           true
         case _ => false
       }
+      // A row observation uses child.execute() even for collect. Plan its input once so
+      // iterators can reuse the observer and its accumulator without rebuilding either.
+      val rowObservation = original.isInstanceOf[CollectMetricsExec] &&
+        original.getTagValue(CometCollectMetricsExec.REQUIRES_ROW_CONSUMPTION).contains(true)
       val childDemand = original match {
         case _ if exchange => None
         // A join can leave a local sort or aggregate completely unpolled.
@@ -295,10 +301,16 @@ private[rules] object MakeDateEvaluation {
         case _ if startsLimit => Some("LIMIT")
         case _: SampleExec => Some("SAMPLE")
         case _: MapPartitionsExec => Some("a mapPartitions function")
+        case _ if rowObservation => Some("a row observation")
         case _ if localMaterialization => None
         case _ => rowDemand
       }
       val childProjectionDemand = original match {
+        case _ if rowObservation =>
+          // A date above the observer can skip a computed argument below it on unread rows.
+          projectionDemand.map { demand =>
+            demand.copy(guardedInputs = demand.guardedInputs ++ demand.dateInputs)
+          }
         // Generated filters can defer deterministic projection outputs until a row is accepted.
         case filter: FilterExec =>
           Some(
