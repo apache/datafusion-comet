@@ -23,7 +23,7 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, SortOrder}
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
-import org.apache.spark.sql.comet.CometPlan
+import org.apache.spark.sql.comet.{CometExecUtils, CometPlan}
 import org.apache.spark.sql.execution.{SparkPlan, UnaryExecNode}
 
 /**
@@ -40,7 +40,9 @@ private[apache] case class CometRowIteratorExec(child: SparkPlan)
   override def executeCollect(): Array[InternalRow] = child.executeCollect()
 
   override protected def doExecute(): RDD[InternalRow] =
-    MakeDateEvaluation.preserve(child, forIterator = true).execute()
+    CometExecUtils.withActiveSession(session) {
+      MakeDateEvaluation.preserve(child, forIterator = true).execute()
+    }
 
   override protected def withNewChildInternal(newChild: SparkPlan): CometRowIteratorExec =
     copy(child = newChild)

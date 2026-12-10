@@ -19,10 +19,12 @@
 
 package org.apache.comet
 
+import scala.concurrent.{Await, ExecutionContext, Future}
+import scala.concurrent.duration._
 import scala.util.Random
 
 import org.apache.spark.SparkThrowable
-import org.apache.spark.sql.{CometTestBase, DataFrame, Row, SaveMode}
+import org.apache.spark.sql.{CometTestBase, DataFrame, Row, SaveMode, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.expressions.{Days, Hours, Literal}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
@@ -58,6 +60,35 @@ class CometTemporalExpressionSuite extends CometTestBase with AdaptiveSparkPlanH
       .lastOption
       .getOrElse(
         fail(s"No SparkThrowable in cause chain: ${causeChain(error).map(_.getClass.getName)}"))
+
+  test("make_date restores a prepared row iterator on a worker with no active session") {
+    withSQLConf(
+      SQLConf.ANSI_ENABLED.key -> "true",
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false") {
+      withTempPath { path =>
+        spark.range(1, 4, 1, 1).selectExpr("int(id) AS m").write.parquet(path.getCanonicalPath)
+        val dates = spark.read
+          .parquet(path.getCanonicalPath)
+          .selectExpr("unix_date(make_date(2024, m, 1)) AS d")
+        val query = dates.queryExecution
+        val expected = dates.collect().map(_.getInt(0))
+        assert(query.executedPlan.exists(_.isInstanceOf[CometProjectExec]))
+        val worker = Future {
+          val previous = SparkSession.getActiveSession
+          SparkSession.clearActiveSession()
+          try {
+            val actual = query.toRdd.map(_.getInt(0)).collect()
+            assert(SparkSession.getActiveSession.isEmpty)
+            assert(actual.sameElements(expected))
+          } finally {
+            previous.foreach(SparkSession.setActiveSession)
+          }
+        }(ExecutionContext.global)
+        Await.result(worker, 30.seconds)
+      }
+    }
+  }
 
   test("make_date evaluates only rows requested from a prepared QueryExecution") {
     withTempPath { path =>

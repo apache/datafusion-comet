@@ -89,3 +89,29 @@ def test_make_date_rdd_partial_consumption(spark, tmp_path, ansi, year, month, e
                 assert "AdaptiveSparkPlan" in executed, executed
         with pytest.raises(Exception, match=error):
             df.rdd.count()
+
+
+def test_make_date_rdd_preserves_arrow_map_input(spark, tmp_path):
+    session = spark.newSession()
+    session.conf.set("spark.comet.enabled", "true")
+    session.conf.set("spark.comet.exec.pyarrowUDF.enabled", "true")
+    session.conf.set("spark.sql.ansi.enabled", "true")
+    session.conf.set("spark.sql.adaptive.enabled", "false")
+    session.conf.set("spark.sql.codegen.wholeStage", "false")
+    session.conf.set("spark.sql.execution.arrow.useLargeVarTypes", "false")
+
+    path = str(tmp_path / "months")
+    session.range(1, 4, numPartitions=1).selectExpr("cast(id AS int) AS m").write.parquet(
+        path
+    )
+    dates = session.read.parquet(path).selectExpr(
+        "m", "unix_date(make_date(2024, m, 1)) AS d"
+    )
+    result = dates.mapInArrow(lambda batches: batches, dates.schema).selectExpr(
+        "d", "unix_date(make_date(2025, m, 1)) AS next_year"
+    )
+    plan = result._jdf.queryExecution().executedPlan().toString()
+    assert "CometMapInBatch" in plan, plan
+    assert "CometRowIterator" in plan, plan
+    expected = result.collect()
+    assert result.rdd.collect() == expected

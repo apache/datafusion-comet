@@ -65,8 +65,7 @@ private[rules] object MakeDateEvaluation {
       case _ => false
     }
 
-    val rowOutput = !plan.supportsColumnar || plan.isInstanceOf[CometCollectLimitExec]
-    if (rowOutput && enabled(plan) && needsRows(plan)) CometRowIteratorExec(plan) else plan
+    if (enabled(plan) && needsRows(plan)) CometRowIteratorExec(plan) else plan
   }
 
   // Return a copy: failed cap conversion must leave the original guarded pipeline untouched.
@@ -275,7 +274,9 @@ private[rules] object MakeDateEvaluation {
         case _ => false
       }
       // Keep already prepared inputs intact, including their AQE stages and codegen.
-      if (forIterator && (exchange || localMaterialization)) {
+      // An Arrow map reads batches directly, so row demand stops at its output.
+      if (forIterator &&
+        (exchange || localMaterialization || node.isInstanceOf[CometMapInBatchExec])) {
         return (node, None, AttributeSet.empty)
       }
       val startsLimit = original match {

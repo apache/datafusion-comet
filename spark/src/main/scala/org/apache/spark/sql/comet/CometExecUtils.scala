@@ -24,6 +24,7 @@ import scala.reflect.ClassTag
 
 import org.apache.spark.{Partition, SparkContext, TaskContext}
 import org.apache.spark.rdd.RDD
+import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, NamedExpression, SortOrder}
 import org.apache.spark.sql.catalyst.optimizer.NormalizeFloatingNumbers
 import org.apache.spark.sql.comet.execution.arrow.CometArrowStream
@@ -36,6 +37,10 @@ import org.apache.comet.serde.OperatorOuterClass.Operator
 import org.apache.comet.serde.QueryPlanSerde.{exprToProto, serializeDataType}
 
 object CometExecUtils {
+
+  // Spark 3.5 restricts SparkSession.withActive to the sql package.
+  private[apache] def withActiveSession[T](session: SparkSession)(body: => T): T =
+    session.withActive(body)
 
   /**
    * Expose Spark's package-private recursive floating-point normalizer to Comet serde.
