@@ -33,6 +33,7 @@ import org.scalatest.Tag
 
 import org.apache.arrow.vector.types.pojo.{ArrowType, DictionaryEncoding, Field => ArrowField, FieldType, Schema => ArrowSchema}
 import org.apache.hadoop.fs.Path
+import org.apache.parquet.crypto.keytools.{KeyToolkit, KmsClient}
 import org.apache.parquet.example.data.simple.SimpleGroup
 import org.apache.parquet.hadoop.example.ExampleParquetWriter
 import org.apache.parquet.io.api.Binary
@@ -414,7 +415,13 @@ abstract class ParquetReadSuite extends CometTestBase {
           "org.apache.parquet.crypto.keytools.mocks.InMemoryKMS",
         "parquet.encryption.key.list" -> "decimalKey: MDEyMzQ1Njc4OTAxMjM0NQ==",
         "parquet.encryption.uniform.key" -> "decimalKey") {
-        checkFile("PARE")
+        // Other encryption tests use the same KMS token with different keys.
+        KeyToolkit.removeCacheEntriesForToken(KmsClient.KEY_ACCESS_TOKEN_DEFAULT)
+        try {
+          checkFile("PARE")
+        } finally {
+          KeyToolkit.removeCacheEntriesForToken(KmsClient.KEY_ACCESS_TOKEN_DEFAULT)
+        }
       }
     }
   }
