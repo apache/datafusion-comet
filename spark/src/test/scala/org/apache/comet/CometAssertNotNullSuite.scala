@@ -425,6 +425,19 @@ class CometAssertNotNullSuite extends CometTestBase {
     }
   }
 
+  test("AssertNotNull from an encoder leaves a typed filter to the codegen dispatcher") {
+    import testImplicits._
+    withParquetTable((0 until 10).map(i => (i.toLong, i % 2 == 0)), "tbl") {
+      // The deserializer checks each nullable primitive column. Comet runs it through the JVM,
+      // as before it had a native AssertNotNull, so the filter stays in Comet.
+      val df = spark.table("tbl").as[(Long, Boolean)].filter(_._2).toDF()
+      val (_, plan) = checkSparkAnswerAndOperator(df)
+      assert(
+        plan.exists(_.expressions.exists(_.exists(_.isInstanceOf[AssertNotNull]))),
+        s"expected the encoder's check in:\n$plan")
+    }
+  }
+
   test("AssertNotNull falls back when disabled") {
     withParquetTable(Seq(Tuple1(1)), "tbl") {
       withSQLConf(CometConf.getExprEnabledConfigKey("AssertNotNull") -> "false") {

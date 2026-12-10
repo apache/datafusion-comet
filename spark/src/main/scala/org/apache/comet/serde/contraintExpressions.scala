@@ -125,9 +125,19 @@ object CometKnownNotNull extends CometExpressionSerde[KnownNotNull] {
  */
 object CometAssertNotNull extends CometExpressionSerde[AssertNotNull] {
 
-  /** Whether any of `exprs` holds an `AssertNotNull`. */
-  def containsCheck(exprs: Seq[Expression]): Boolean =
-    exprs.exists(_.exists(_.isInstanceOf[AssertNotNull]))
+  /**
+   * Whether any of `exprs` holds an `AssertNotNull` that Comet could run natively. Checks inside
+   * the object expressions an encoder builds, such as a typed `filter`'s deserializer, are left
+   * out: Comet runs those expressions through the JVM, as it did before it had this check.
+   */
+  def containsCheck(exprs: Seq[Expression]): Boolean = exprs.exists(nativeCheck)
+
+  private def nativeCheck(expr: Expression): Boolean = expr match {
+    case _: AssertNotNull => true
+    case _ if expr.getClass.getPackage.getName == classOf[AssertNotNull].getPackage.getName =>
+      false
+    case _ => expr.children.exists(nativeCheck)
+  }
 
   /**
    * Tag set on an operator holding `AssertNotNull` whose rows Spark may check only in part. See
