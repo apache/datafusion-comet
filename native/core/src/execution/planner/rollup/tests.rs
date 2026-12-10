@@ -213,6 +213,80 @@ async fn evaluate(input: Vec<RecordBatch>, deny_growth: bool) -> States {
 }
 
 #[tokio::test]
+async fn partial_compaction_spills_and_replays_every_chunk_once() {
+    use super::{
+        Drain, ExecutionPlanMetricsSet, Level, MemoryConsumer, SpillManager, SpillMetrics,
+    };
+
+    use futures::TryStreamExt;
+
+    const LIMIT: usize = 1024;
+    let rows = (0..4097)
+        .map(|i| {
+            (
+                Some(i),
+                Some(1),
+                (i % 7 != 0).then_some(i128::from(i) - 2000),
+            )
+        })
+        .collect::<Vec<_>>();
+    let expected = batch(&rows);
+    let level = Level {
+        keys: vec![0],
+        constants: vec![(1, ScalarValue::Int32(Some(1)))],
+    };
+    let cols = vec![
+        Arc::clone(expected.column(0)),
+        Arc::clone(expected.column(2)),
+    ];
+    let size = cols
+        .iter()
+        .map(|c| c.get_array_memory_size())
+        .sum::<usize>();
+    let mut drain = Drain {
+        level: 0,
+        cols,
+        chunks: Default::default(),
+        replay: None,
+        position: 0,
+        groups: rows.len(),
+        size,
+    };
+
+    // Copy the 16 KiB key, then refuse the 64 KiB decimal column. The
+    // spill must join the committed chunks to slices of the untouched column.
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(size + 32 * 1024));
+    let mut reservation = MemoryConsumer::new("CometHierarchicalRollup").register(&pool);
+    reservation.try_resize(size).unwrap();
+    assert_eq!(drain.compact(LIMIT, 0, &mut reservation).unwrap(), None);
+    assert_eq!(drain.cols.len(), 1);
+    assert!(drain.chunks.iter().all(|chunk| chunk.len() == 1));
+
+    let metrics = ExecutionPlanMetricsSet::new();
+    let manager = SpillManager::new(
+        TaskContext::default().runtime_env(),
+        SpillMetrics::new(&metrics, 0),
+        expected.schema(),
+    );
+    drain.spill(&manager, &level, LIMIT).unwrap();
+    assert!(drain.replay.is_some());
+    assert_eq!(drain.size, 0);
+    assert!(drain.cols.is_empty() && drain.chunks.is_empty());
+    drop(reservation);
+    assert_eq!(pool.reserved(), 0);
+
+    for start in (0..rows.len()).step_by(LIMIT) {
+        let replayed = drain.take(&level, manager.schema(), LIMIT).await.unwrap();
+        assert_eq!(
+            replayed,
+            expected.slice(start, LIMIT.min(rows.len() - start))
+        );
+    }
+    assert_eq!(drain.position, rows.len());
+    assert!(drain.replay.unwrap().try_next().await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn nullable_children_preserve_distinct_masks_and_empty_sums() {
     let input = vec![
         batch(&[(None, None, Some(7)), (Some(2), None, None)]),
