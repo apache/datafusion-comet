@@ -31,7 +31,7 @@ import org.apache.spark.sql.catalyst.expressions.{Cast, Literal}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateMode, CollectSet, Corr, Final, Partial, PartialMerge, RegrR2}
 import org.apache.spark.sql.catalyst.optimizer.EliminateSorts
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, RangePartitioning}
-import org.apache.spark.sql.comet.{CometBaseAggregateExec, CometFilterExec, CometHashAggregateExec, CometNativeExec, CometProjectExec, CometSortAggregateExec, CometSortExec, CometSortMergeJoinExec}
+import org.apache.spark.sql.comet.{CometBaseAggregateExec, CometFilterExec, CometHashAggregateExec, CometNativeExec, CometNativeScanExec, CometProjectExec, CometSortAggregateExec, CometSortExec, CometSortMergeJoinExec}
 import org.apache.spark.sql.comet.execution.shuffle.{CometColumnarShuffle, CometNativeShuffle, CometShuffleExchangeExec}
 import org.apache.spark.sql.execution.{LocalTableScanExec, SortExec, SparkPlan}
 import org.apache.spark.sql.execution.SQLExecution
@@ -3232,6 +3232,38 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
     }
   }
 
+  test("hierarchical rollup counts Parquet files in both Spark and Comet scans") {
+    withTempPath { dir =>
+      spark
+        .range(0, 4096, 1, 4)
+        .selectExpr("id % 4 AS region", "id % 7 AS store", "cast(id as decimal(18,2)) AS v")
+        .write
+        .parquet(dir.getAbsolutePath)
+      val query = s"""SELECT region, store, grouping_id(), sum(v)
+                     |FROM parquet.`${dir.getAbsolutePath}` GROUP BY ROLLUP(region, store)""".stripMargin
+      for (native <- Seq(false, true); enabled <- Seq(false, true)) {
+        withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          CometConf.COMET_NATIVE_SCAN_ENABLED.key -> native.toString,
+          CometConf.COMET_CONVERT_FROM_PARQUET_ENABLED.key -> "true",
+          CometConf.COMET_SHUFFLE_ENABLED.key -> "true",
+          CometConf.COMET_SHUFFLE_MODE.key -> "native",
+          CometConf.COMET_EXEC_AGGREGATE_HIERARCHICAL_ROLLUP_ENABLED.key -> enabled.toString) {
+          val (_, plan) = checkSparkAnswer(query)
+          assert(collect(plan) { case _: CometNativeScanExec => true }.nonEmpty == native, plan)
+          val aggregates = collect(plan) { case a: CometHashAggregateExec => a }
+          val measured = aggregates.flatMap(_.metrics.get("rollup_input_rows"))
+          assert(aggregates.nonEmpty, plan)
+          if (enabled) {
+            assert(measured.size == 1 && measured.head.value == 4096L, plan)
+          } else {
+            assert(measured.isEmpty, plan)
+          }
+        }
+      }
+    }
+  }
+
   test("hierarchical rollup preserves real nulls, decimal sums and duplicate groups") {
     val query =
       """SELECT a, b, grouping_id(), sum(v), sum(coalesce(v, cast(0 as decimal(18,2))))
@@ -3276,6 +3308,51 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
         a.metrics.get("rollup_tasks").map(_.value).getOrElse(0L)
       }
       assert(tasks.nonEmpty && tasks.sum == 0L, plan)
+    }
+  }
+
+  test("hierarchical rollup keeps a limited subquery's shuffle private from a full rollup") {
+    // The subquery needs only the first null-leading detail (m = 1). The outer
+    // query needs every group, including contributions the subquery can discard.
+    val query =
+      """WITH totals AS (
+        |  SELECT a, b, sum(v) AS m
+        |  FROM (SELECT if(id < 8, null, id % 9) a, id % 11 b,
+        |               cast(id + 1 as decimal(18,2)) v
+        |        FROM range(0, 1024, 1, 4)) t
+        |  GROUP BY ROLLUP(a, b))
+        |SELECT a, b, m FROM totals
+        |WHERE m >= (SELECT m FROM totals ORDER BY a NULLS FIRST, b NULLS LAST, m LIMIT 1)
+        |""".stripMargin
+    val flag = CometConf.COMET_EXEC_AGGREGATE_HIERARCHICAL_ROLLUP_ORDERED_LIMIT_ENABLED.key
+    for (adaptive <- Seq(false, true)) {
+      withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+        SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "4",
+        CometConf.COMET_EXEC_RANGE_ENABLED.key -> "true",
+        CometConf.COMET_SHUFFLE_ENABLED.key -> "true",
+        CometConf.COMET_SHUFFLE_MODE.key -> "native",
+        CometConf.COMET_EXEC_AGGREGATE_HIERARCHICAL_ROLLUP_ENABLED.key -> "true") {
+        withSQLConf(flag -> "false") {
+          val (_, plan) = checkSparkAnswer(query)
+          val reused = collectWithSubqueries(plan) {
+            case r: ReusedExchangeExec if r.child.isInstanceOf[CometShuffleExchangeExec] => r
+          }
+          assert(reused.nonEmpty, plan)
+        }
+        withSQLConf(flag -> "true") {
+          val (_, plan) = checkSparkAnswer(query)
+          val limits = collectWithSubqueries(plan) { case e: CometShuffleExchangeExec =>
+            e.orderedRollupLimit
+          }
+          assert(limits.toSet == Set(0, 1), plan)
+          val proofs = collectWithSubqueries(plan) { case a: CometHashAggregateExec =>
+            a.metrics.get("rollup_proofs").map(_.value).getOrElse(0L)
+          }
+          assert(proofs.exists(_ > 0L), plan)
+        }
+      }
     }
   }
 

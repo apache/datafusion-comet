@@ -822,7 +822,7 @@ object CometConf extends ShimCometConf {
         "Experimental opt-in for partial decimal SUM over nested grouping sets feeding a " +
           "Comet native shuffle. Compute subtotals from finer groups when the driver can " +
           "prove that regrouping cannot overflow. This can add planning work to inspect " +
-          "broadcast keys. Unsupported inputs keep the ordinary aggregate.")
+          "broadcast keys and file metadata. Unsupported inputs keep the ordinary aggregate.")
       .booleanConf
       .createWithDefault(false)
 

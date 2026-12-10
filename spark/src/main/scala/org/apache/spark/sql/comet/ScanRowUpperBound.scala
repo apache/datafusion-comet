@@ -19,15 +19,44 @@
 
 package org.apache.spark.sql.comet
 
-import org.apache.spark.sql.execution.FileSourceScanExec
+import scala.jdk.CollectionConverters._
 
-/**
- * Optional driver service for proving an upper bound on rows emitted by a file scan.
- *
- * Return a nonnegative bound for this exact scan and snapshot, counting duplicates. Return None
- * for unsupported scans or whenever completeness is uncertain. Optimizer estimates are unsafe
- * here because undercounting can change decimal overflow behavior.
- */
-trait ScanRowUpperBound {
-  def upperBound(scan: FileSourceScanExec): Option[BigInt]
+import org.apache.hadoop.fs.Path
+import org.apache.parquet.hadoop.ParquetFileReader
+import org.apache.parquet.hadoop.util.HadoopInputFile
+import org.apache.spark.sql.execution.datasources.HadoopFsRelation
+import org.apache.spark.util.ThreadUtils
+
+import org.apache.comet.rules.CometScanContrib
+
+object ScanRowUpperBound {
+  // Use the scan's cached file listing before dynamic pruning and splitting. A file appearing
+  // twice in that listing can contribute twice. A file split across tasks contributes only once.
+  private[comet] def apply(relation: HadoopFsRelation, files: Seq[Path]): Option[BigInt] =
+    if (CometScanExec.isFileFormatSupported(relation.fileFormat)) {
+      parquet(relation, files)
+    } else {
+      CometScanContrib.rowUpperBound(relation, files)
+    }
+
+  /** Physical Parquet rows, including any rows that the reader will subsequently discard. */
+  def parquet(relation: HadoopFsRelation, files: Seq[Path]): Option[BigInt] = {
+    // Bound additional planning I/O. Never sample or reuse counts across snapshots.
+    if (files.size > 4096) return None
+    val conf = relation.sparkSession.sessionState.newHadoopConfWithOptions(relation.options)
+    val counts = ThreadUtils
+      .parmap(files.distinct, "comet-rollup-footer", 8) { path =>
+        val reader = ParquetFileReader.open(HadoopInputFile.fromPath(path, conf))
+        try {
+          val rows = reader.getFooter.getBlocks.asScala.iterator.map { block =>
+            val count = block.getRowCount
+            require(count >= 0, "Invalid Parquet row count")
+            BigInt(count)
+          }.sum
+          path -> rows
+        } finally reader.close()
+      }
+      .toMap
+    Some(files.iterator.map(counts).sum)
+  }
 }

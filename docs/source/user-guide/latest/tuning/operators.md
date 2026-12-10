@@ -236,11 +236,15 @@ subtotal and an all-null group still returns null. The final aggregate is unchan
 Comet requires strictly nested grouping sets with distinct grouping IDs and deterministic,
 unfiltered, non-distinct decimal sums whose inputs are identical across sets. The driver
 must prove that every possible partial sum fits the decimal result type across all tasks.
-It can bound a range directly. File scans require a connector that provides a trusted upper
-bound for the exact scan through `org.apache.spark.sql.comet.ScanRowUpperBound` and Java's
-`ServiceLoader`. A connector must count duplicate rows and return `None` if it cannot
-establish the bound. No connector implementation is bundled. For supported inner broadcast
-joins, the driver also inspects completed broadcast keys to bound the number of matches.
+It can bound a range directly. For Spark and Comet V1 Parquet scans, the driver reads
+the row counts from file footers, with up to eight concurrent reads and a limit of 4,096
+file entries. A split file counts once, while duplicate entries count separately.
+The Delta Lake contrib can also use physical row counts from the prepared snapshot for
+either reader, even when `spark.comet.scan.delta.enabled=false`. It checks that the
+prepared files match the scan listing and includes deleted rows in the upper bound.
+If no complete count is available, the same Parquet footer limit applies. Driver-side
+metadata reads can increase planning time. For supported inner broadcast joins, the
+driver also inspects completed broadcast keys to bound the number of matches.
 An unavailable bound, an oversized broadcast or an unsupported plan keeps ordinary aggregation.
 
 The largest savings come when many rows share each detailed key. A large number of distinct
