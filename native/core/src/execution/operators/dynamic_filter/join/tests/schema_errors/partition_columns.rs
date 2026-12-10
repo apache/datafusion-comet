@@ -48,6 +48,7 @@ fn partitioned_scan(
         Arc::new(table_schema.project(&projection).unwrap()),
         Some(file_schema),
         Some(Arc::new(Schema::new(vec![partition_field]))),
+        vec![],
         ObjectStoreUrl::local_filesystem(),
         ObjectStoreBackend::Local,
         vec![files

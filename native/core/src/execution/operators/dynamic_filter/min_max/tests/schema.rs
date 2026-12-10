@@ -107,6 +107,7 @@ async fn reader_pruning_preserves_required_field_validation_for_null_defaults() 
                     Arc::clone(&schema),
                     Some(Arc::clone(&schema)),
                     None,
+                    vec![],
                     ObjectStoreUrl::local_filesystem(),
                     ObjectStoreBackend::Local,
                     vec![vec![&first, &missing_payload]

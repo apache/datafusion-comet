@@ -87,6 +87,7 @@ async fn assert_timestamp_overflow_preserved(nested: bool) {
             Arc::clone(&logical_schema),
             Some(Arc::clone(&logical_schema)),
             None,
+            vec![],
             ObjectStoreUrl::local_filesystem(),
             ObjectStoreBackend::Local,
             vec![vec![PartitionedFile::from_path(

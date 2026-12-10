@@ -66,6 +66,7 @@ fn scan(
         required_schema,
         Some(data_schema),
         None,
+        vec![],
         ObjectStoreUrl::local_filesystem(),
         ObjectStoreBackend::Local,
         vec![files

@@ -101,6 +101,7 @@ pub(super) fn parquet_scan(
         Arc::new(file_schema.project(&projection).unwrap()),
         Some(file_schema),
         None,
+        vec![],
         ObjectStoreUrl::local_filesystem(),
         ObjectStoreBackend::Local,
         vec![files
