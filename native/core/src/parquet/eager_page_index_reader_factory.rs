@@ -777,8 +777,11 @@ impl AsyncFileReader for EagerPageIndexReader {
                 // Only this check sees the Parquet type of a nanosecond timestamp leaf, so a
                 // `TIMESTAMP(NANOS)` rejection is deferred from here even without row filters.
                 let has_nanos = columns.iter().any(is_nanos_timestamp);
+                // A Spark that fails on a file field requested twice does so for every file, so
+                // the check also runs when nothing else needs it.
                 let needs_check = *row_filters
                     || has_nanos
+                    || conversion_options.fail_on_field_requested_more_than_once
                     || columns.iter().any(|column| {
                         column.self_type().get_basic_info().repetition()
                             == parquet::basic::Repetition::REPEATED

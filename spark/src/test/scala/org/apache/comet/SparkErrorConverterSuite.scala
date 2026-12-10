@@ -23,7 +23,9 @@ import java.time.DateTimeException
 
 import org.scalatest.funsuite.AnyFunSuite
 
-import org.apache.spark.{SparkException, SparkThrowable}
+import org.apache.spark.{SPARK_VERSION, SparkException, SparkThrowable}
+import org.apache.spark.sql.comet.shims.ShimParquetErrors
+import org.apache.spark.sql.comet.util.Utils
 
 import org.apache.comet.CometSparkSessionExtensions.isSpark40Plus
 
@@ -300,5 +302,40 @@ class SparkErrorConverterSuite extends AnyFunSuite {
   test("CastOverFlow conversion handles double standard numeric literal fallback") {
     assertCastOverflowContains("DOUBLE", "1.5", "1.5")
     assertCastOverflowContains("DOUBLE", "1.5d", "1.5")
+  }
+
+  test("a field requested more than once fails the read on the Spark releases that raise it") {
+    // SPARK-60262 is in 4.0.5, 4.1.4, 4.2.1 and 4.3.0, and never reaches the 3.5 line. Another
+    // build can carry it under an older version string, so only a plain release is pinned.
+    assume(SPARK_VERSION.matches("""\d+\.\d+\.\d+"""))
+    val raises = Utils.majorMinorPatchVersion(SPARK_VERSION).exists {
+      case (4, 0, patch) => patch >= 5
+      case (4, 1, patch) => patch >= 4
+      case (4, 2, patch) => patch >= 1
+      case (major, minor, _) => major > 4 || (major == 4 && minor >= 3)
+    }
+    assert(ShimParquetErrors.failsOnFieldRequestedMoreThanOnce == raises, SPARK_VERSION)
+  }
+
+  test("ParquetFieldRequestedMoreThanOnce converts to the read failure Spark raises") {
+    assume(ShimParquetErrors.failsOnFieldRequestedMoreThanOnce)
+    val error = SparkErrorConverter
+      .convertErrorType(
+        "ParquetFieldRequestedMoreThanOnce",
+        "PARQUET_FIELD_REQUESTED_MORE_THAN_ONCE",
+        Map(
+          "requestedFields" -> "`x`, `a`",
+          "parquetField" -> "`A`",
+          "filePath" -> "file:/tmp/f.parquet"),
+        Array.empty,
+        "")
+      .getOrElse(fail("Expected ParquetFieldRequestedMoreThanOnce to be converted"))
+    assert(error.asInstanceOf[SparkThrowable].getErrorClass == "FAILED_READ_FILE.NO_HINT")
+    val cause = error.getCause.asInstanceOf[SparkThrowable]
+    assert(cause.getErrorClass == "PARQUET_FIELD_REQUESTED_MORE_THAN_ONCE")
+    assert(
+      error.getCause.getMessage.contains(
+        "Requested fields `x`, `a` resolve to the same Parquet field `A`, which can be read " +
+          "only once."))
   }
 }

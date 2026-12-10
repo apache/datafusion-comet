@@ -20,7 +20,9 @@ use crate::parquet::datetime_rebase::{
     resolve_file_rebase_policies, wrap_datetime_rebase, FileRebasePolicies, RebaseReadMode,
     SessionRebaseModes,
 };
-use crate::parquet::field_resolver::{duplicate_name_error, FieldClaim, FieldResolver};
+use crate::parquet::field_resolver::{
+    check_requested_once, duplicate_name_error, FieldClaim, FieldResolver,
+};
 use crate::parquet::name_fold::{fold_name, fold_names, fold_schema_names};
 use crate::parquet::parquet_support::{
     duplicate_parquet_field_error, field_id, is_binary_string_source, match_struct_fields,
@@ -729,7 +731,7 @@ fn check_nested_conversion(
     match (physical_type, target_type) {
         (DataType::Struct(physical_fields), DataType::Struct(target_fields)) => {
             let physical_indices = match_struct_fields(physical_fields, target_fields, options)?;
-            combine_checks(
+            let verdict = combine_checks(
                 target_fields
                     .iter()
                     .zip(physical_indices.iter())
@@ -743,7 +745,17 @@ fn check_nested_conversion(
                             is_nanos_timestamp(physical_field),
                         ))
                     }),
-            )
+            )?;
+            // Spark clips every requested field, and raises a rejection of a field's shape there,
+            // before it checks that no file field was requested twice. That check comes before
+            // anything is decoded, so a deferred rejection in `verdict` follows it. Some
+            // rejections that `combine_checks` raises at open, as errors, are raised by Spark
+            // while it decodes, after this check. For those, and only when the group also holds
+            // a field requested twice, the error differs.
+            if options.fail_on_field_requested_more_than_once {
+                check_requested_once(target_fields, physical_fields, physical_indices.selected())?;
+            }
+            Ok(verdict)
         }
         (
             DataType::List(physical_item)
@@ -1611,13 +1623,22 @@ pub(crate) const NANOS_TIMESTAMP_KEY: &str = "comet.parquet.nanos_timestamp";
 
 /// Check only requested columns, using the same resolver and conversion rules as projection
 /// adaptation. Return the first deferred failure, but continue to let open-time errors win.
+///
+/// When `options` fails on a file field requested more than once, this also checks the required
+/// roots for one, after the per-column checks, as Spark checks its requested schema once it has
+/// clipped every field of it. Nested groups are checked by the per-column checks. Comet does not
+/// yet check the shape of a root field that loses its file column (apache/datafusion-comet#7207),
+/// so for a root conflict whose losing field has the wrong shape, Spark reports the shape and
+/// this reports the field requested twice.
 pub(crate) fn check_file_conversions(
     required: SchemaRef,
     physical: SchemaRef,
     options: SparkParquetOptions,
 ) -> DataFusionResult<Option<RejectOnNonEmpty>> {
+    let fail_on_requested_more_than_once = options.fail_on_field_requested_more_than_once;
+    let (case_sensitive, use_field_id) = (options.case_sensitive, options.use_field_id);
     let adapter = SparkPhysicalExprAdapterFactory::new(options, None)
-        .create(Arc::clone(&required), physical)?;
+        .create(Arc::clone(&required), Arc::clone(&physical))?;
     let mut deferred = None;
     for (index, field) in required.fields().iter().enumerate() {
         let expr = adapter.rewrite(Arc::new(Column::new(field.name(), index)))?;
@@ -1629,6 +1650,22 @@ pub(crate) fn check_file_conversions(
             }
             Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
         })?;
+    }
+    if fail_on_requested_more_than_once {
+        let required_folded = fold_schema_names(&required, case_sensitive)?;
+        let physical_folded = fold_schema_names(&physical, case_sensitive)?;
+        let resolver = FieldResolver::new(
+            required.fields(),
+            &required_folded,
+            physical.fields(),
+            &physical_folded,
+            case_sensitive,
+            use_field_id,
+        );
+        let selected = (0..required.fields().len())
+            .map(|requested| resolver.select(requested).map(|selection| selection.file()))
+            .collect::<DataFusionResult<Vec<_>>>()?;
+        check_requested_once(required.fields(), physical.fields(), &selected)?;
     }
     Ok(deferred)
 }
@@ -4523,6 +4560,91 @@ pub(crate) mod test {
             }
         }
         Ok(())
+    }
+
+    /// With `PARQUET_FIELD_REQUESTED_MORE_THAN_ONCE` on, a nested group fails on a file field that
+    /// two requested fields select. Spark rejects the shape of a requested field while it clips
+    /// the group, before that check, and rejects a leaf type only when it decodes, after it.
+    #[test]
+    fn nested_field_requested_more_than_once_follows_shape_and_precedes_deferred_errors() {
+        let physical = DataType::Struct(
+            vec![Arc::new(
+                Field::new("A", DataType::Int64, true).with_metadata(id_meta("1")),
+            )]
+            .into(),
+        );
+        let target = |losing_type: DataType| {
+            DataType::Struct(
+                vec![
+                    Arc::new(Field::new("x", DataType::Int64, true).with_metadata(id_meta("1"))),
+                    Arc::new(Field::new("a", losing_type, true)),
+                ]
+                .into(),
+            )
+        };
+        let mut options = default_options();
+        options.use_field_id = true;
+        // Without the error, the losing leaf is a deferred rejection.
+        assert!(matches!(
+            check_conversion(&physical, &target(DataType::Int32), "s", &options),
+            Ok(ConversionCheck::RejectOnNonEmpty { .. })
+        ));
+
+        options.fail_on_field_requested_more_than_once = true;
+        let message = check_conversion(&physical, &target(DataType::Int32), "s", &options)
+            .err()
+            .expect("a deferred rejection must not hide the field requested twice")
+            .to_string();
+        assert!(
+            message.contains(
+                "[PARQUET_FIELD_REQUESTED_MORE_THAN_ONCE] Requested fields `x`, `a` resolve to \
+                 the same Parquet field `A`"
+            ),
+            "{message}"
+        );
+
+        // A losing container is a shape error at open, which comes first.
+        let container = struct_type(vec![("v", DataType::Int64)]);
+        let message = check_conversion(&physical, &target(container), "s", &options)
+            .err()
+            .expect("the shape of a losing container must still be rejected")
+            .to_string();
+        assert!(message.contains("INT64"), "{message}");
+        assert!(
+            !message.contains("PARQUET_FIELD_REQUESTED_MORE_THAN_ONCE"),
+            "{message}"
+        );
+    }
+
+    /// The root check covers the required roots, as Spark's requested schema holds only those,
+    /// and not every root of the data schema.
+    #[test]
+    fn root_field_requested_more_than_once_is_checked_against_the_required_roots() {
+        let mut options = default_options();
+        options.use_field_id = true;
+        options.fail_on_field_requested_more_than_once = true;
+        let physical = Arc::new(Schema::new(vec![
+            Field::new("A", DataType::Int64, true).with_metadata(id_meta("1"))
+        ]));
+        let x = Field::new("x", DataType::Int64, true).with_metadata(id_meta("1"));
+        let a = Field::new("a", DataType::Int64, true);
+
+        let required = Arc::new(Schema::new(vec![x.clone(), a]));
+        let message =
+            super::check_file_conversions(required, Arc::clone(&physical), options.clone())
+                .expect_err("two required roots select the file field")
+                .to_string();
+        assert!(
+            message.contains(
+                "[PARQUET_FIELD_REQUESTED_MORE_THAN_ONCE] Requested fields `x`, `a` resolve to \
+                 the same Parquet field `A`"
+            ),
+            "{message}"
+        );
+
+        // Spark prunes `a` from its requested schema, so the file field is requested once.
+        let required = Arc::new(Schema::new(vec![x]));
+        assert!(super::check_file_conversions(required, physical, options).is_ok());
     }
 
     /// Positive: `INT32 -> bigint` inside a struct still converts when type promotion is

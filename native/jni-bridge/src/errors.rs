@@ -1000,6 +1000,7 @@ fn scan_file_path_mut(error: &mut SparkError) -> Option<&mut String> {
         | SparkError::ParquetSchemaConvert { file_path, .. }
         | SparkError::ParquetMissingFieldIds { file_path }
         | SparkError::DuplicateFieldByFieldId { file_path, .. }
+        | SparkError::ParquetFieldRequestedMoreThanOnce { file_path, .. }
         | SparkError::CannotReadFile { file_path, .. } => Some(file_path),
         _ => None,
     }
@@ -2075,6 +2076,11 @@ mod tests {
             SparkError::DuplicateFieldByFieldId {
                 required_id: 1,
                 matched_fields: "[a, b]".to_string(),
+                file_path: String::new(),
+            },
+            SparkError::ParquetFieldRequestedMoreThanOnce {
+                requested_fields: "[`x`, `a`]".to_string(),
+                parquet_field: "`a`".to_string(),
                 file_path: String::new(),
             },
             SparkError::ParquetMissingFieldIds {

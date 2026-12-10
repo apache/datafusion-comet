@@ -187,6 +187,12 @@ message NativeScanCommon {
   // True when Spark supplied a Parquet data filter, including when Comet could
   // not serialize any of those filters into data_filters.
   bool has_data_filters = 19;
+  // True when the running Spark fails a Parquet read where two requested fields select
+  // the same file field (SPARK-60262, PARQUET_FIELD_REQUESTED_MORE_THAN_ONCE). The native
+  // scan then raises the same error. When false it keeps the strongest claim and reads
+  // NULL for the other field, as earlier Spark releases' parquet-mr reader does. Set from
+  // ShimParquetErrors; only meaningful when use_field_id is true.
+  bool fail_on_field_requested_more_than_once = 20;
 }
 
 message NativeScan {

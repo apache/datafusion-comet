@@ -103,6 +103,7 @@ pub(crate) fn init_datasource_exec(
     encryption_enabled: bool,
     use_field_id: bool,
     require_field_ids: bool,
+    fail_on_field_requested_more_than_once: bool,
     rebase_from_file_metadata: bool,
     datetime_rebase_mode_in_read: &str,
     int96_rebase_mode_in_read: &str,
@@ -123,6 +124,8 @@ pub(crate) fn init_datasource_exec(
         &session_config.options().execution.parquet,
     );
     spark_parquet_options.use_field_id = use_field_id;
+    spark_parquet_options.fail_on_field_requested_more_than_once =
+        fail_on_field_requested_more_than_once;
     // Spark can discard filtered-out values before timestamp conversion using statistics,
     // dictionary, and row-level filters. Comet cannot mirror every pruning path, so applying
     // checked conversion in a filtered scan can fail on values Spark never reads. Preserve the
@@ -573,6 +576,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             "",
             "",
         )
@@ -709,6 +713,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             rebase_from_file_metadata,
             "",
             "",
@@ -782,6 +787,7 @@ mod tests {
             false,
             false,
             &session_ctx,
+            false,
             false,
             false,
             false,
@@ -894,6 +900,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
                 true,
                 "CORRECTED",
                 "CORRECTED",
@@ -987,6 +994,7 @@ mod tests {
             false,
             false,
             &session_ctx,
+            false,
             false,
             false,
             false,
@@ -1134,6 +1142,7 @@ mod tests {
             false,
             allow_timestamp_ltz_to_ntz,
             &session_ctx,
+            false,
             false,
             false,
             false,
@@ -1403,6 +1412,7 @@ mod tests {
             false,
             false,
             &session_ctx,
+            false,
             false,
             false,
             false,

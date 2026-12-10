@@ -47,6 +47,18 @@ pub(crate) enum Selection<'a> {
     ByName(&'a [usize]),
 }
 
+impl Selection<'_> {
+    /// The one file field this selection reads, or `None` for a missing column or an ambiguous
+    /// name, which is raised elsewhere.
+    pub(crate) fn file(self) -> Option<usize> {
+        match self {
+            Self::ById(file) => file,
+            Self::ByName([file]) => Some(*file),
+            Self::ByName(_) => None,
+        }
+    }
+}
+
 /// The strongest claim on one file field. Root remapping and nested conversion give a file
 /// field to this claimant only. Equal-strength claims keep the earliest requested field,
 /// retaining the root remap's tie order. Repeated required ids are declined during scan planning.
@@ -96,6 +108,12 @@ pub(crate) struct FieldMatches {
 }
 
 impl FieldMatches {
+    /// The file field each requested field selects, in request order, before losing selections
+    /// are masked. [`check_requested_once`] takes it.
+    pub(crate) fn selected(&self) -> &[Option<usize>] {
+        &self.selected
+    }
+
     /// Each independent file index paired with whether the requester owns that file field.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (Option<usize>, bool)> + '_ {
         self.selected.iter().enumerate().map(|(requested, file)| {
@@ -374,6 +392,49 @@ pub(crate) fn duplicate_name_error(
     )))
 }
 
+/// Raise `PARQUET_FIELD_REQUESTED_MORE_THAN_ONCE` when two requested fields select the same file
+/// field, as Spark's `ParquetReadSupport.checkNoFieldRequestedMoreThanOnce` does in the releases
+/// with SPARK-60262. Earlier releases read the file field for the strongest claim and give the
+/// other requested field NULL, which [`FieldClaim`] arbitrates, so callers check only when
+/// `SparkParquetOptions::fail_on_field_requested_more_than_once` is set.
+///
+/// `selected` holds the file field each field of `requested` reads, in request order. Spark clips
+/// every requested field of a group, and raises the errors that clipping raises, before it makes
+/// this check, so a caller raises the errors that selecting and validating the fields raise
+/// first. The error names the first file field that a second requested field selects and every
+/// requested field that selects it, in request order, both quoted as Spark's `toSQLId` quotes
+/// them.
+pub(crate) fn check_requested_once(
+    requested: &[FieldRef],
+    file: &[FieldRef],
+    selected: &[Option<usize>],
+) -> DataFusionResult<()> {
+    let mut taken = vec![false; file.len()];
+    for &index in selected.iter().flatten() {
+        if std::mem::replace(&mut taken[index], true) {
+            let requested_fields = selected
+                .iter()
+                .enumerate()
+                .filter(|(_, other)| **other == Some(index))
+                .map(|(position, _)| quote_identifier(requested[position].name()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(SparkError::ParquetFieldRequestedMoreThanOnce {
+                requested_fields,
+                parquet_field: quote_identifier(file[index].name()),
+                file_path: String::new(),
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Quote `name` the way Spark's `toSQLId` does: in backticks, with any backtick doubled.
+fn quote_identifier(name: &str) -> String {
+    format!("`{}`", name.replace('`', "``"))
+}
+
 fn field_names<'f>(fields: &'f [FieldRef], indices: &[usize]) -> Vec<&'f str> {
     indices
         .iter()
@@ -409,9 +470,10 @@ impl Indices {
 
 #[cfg(test)]
 mod test {
-    use super::{FieldClaim, FieldResolver, Selection};
+    use super::{check_requested_once, FieldClaim, FieldResolver, Selection};
     use crate::parquet::name_fold::fold_names;
     use arrow::datatypes::{DataType, Field, FieldRef};
+    use datafusion::common::Result as DataFusionResult;
     use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -450,6 +512,49 @@ mod test {
             case_sensitive,
             use_field_id,
         ))
+    }
+
+    /// The start of the message for `requested` and `parquet`, both quoted as Spark's `toSQLId`
+    /// quotes them.
+    fn requested_more_than_once(requested: &str, parquet: &str) -> String {
+        format!(
+            "[PARQUET_FIELD_REQUESTED_MORE_THAN_ONCE] Requested fields {requested} resolve to \
+             the same Parquet field {parquet}, which can be read only once."
+        )
+    }
+
+    /// The file field each requested field selects when the group is resolved as the roots of a
+    /// file, one `select` per requested field, as `check_file_conversions` does.
+    fn root_selections(resolver: &FieldResolver) -> Vec<Option<usize>> {
+        (0..resolver.requested_fields().len())
+            .map(|requested| resolver.select(requested).unwrap().file())
+            .collect()
+    }
+
+    /// `check_requested_once` over what a group selects when it is resolved as a nested group
+    /// (`resolve_all`) and as the roots of a file.
+    fn check_both_ways(resolver: &FieldResolver) -> [DataFusionResult<()>; 2] {
+        let (requested, file) = (resolver.requested_fields(), resolver.file_fields());
+        [
+            check_requested_once(requested, file, resolver.resolve_all().unwrap().selected()),
+            check_requested_once(requested, file, &root_selections(resolver)),
+        ]
+    }
+
+    /// Both ways of resolving a group raise the same error.
+    fn assert_requested_more_than_once(resolver: &FieldResolver, requested: &str, parquet: &str) {
+        let expected = requested_more_than_once(requested, parquet);
+        let [nested, root] =
+            check_both_ways(resolver).map(|result| result.unwrap_err().to_string());
+        assert!(nested.contains(&expected), "{nested}");
+        assert_eq!(root, nested);
+    }
+
+    /// Neither way of resolving a group finds a file field requested twice.
+    fn assert_no_field_requested_more_than_once(resolver: &FieldResolver) {
+        for result in check_both_ways(resolver) {
+            assert!(result.is_ok());
+        }
     }
 
     /// `matchIdField` selects by id even when another file field has the requested name.
@@ -695,6 +800,112 @@ mod test {
                 resolver.resolve_all().unwrap_err().to_string(),
                 resolver.resolve(2).unwrap_err().to_string()
             );
+        });
+    }
+
+    /// SPARK-60262: a requested field that selects a file field by id and one that selects it by
+    /// name both read it, which Spark refuses, in either request order.
+    #[test]
+    fn id_and_name_selecting_one_file_field_fail_in_either_request_order() {
+        for file_name in ["A", "a"] {
+            for reverse in [false, true] {
+                let mut requested = [field("x", Some(1)), field("a", None)];
+                if reverse {
+                    requested.reverse();
+                }
+                let file = [field(file_name, Some(1))];
+                with_resolver(&requested, &file, false, true, |resolver| {
+                    let names = if reverse { "`a`, `x`" } else { "`x`, `a`" };
+                    assert_requested_more_than_once(resolver, names, &format!("`{file_name}`"));
+                });
+            }
+        }
+    }
+
+    /// Case-sensitive reads conflict when the name is the file field's exact name.
+    #[test]
+    fn case_sensitive_name_equal_to_the_file_name_fails() {
+        let requested = [field("x", Some(1)), field("A", None)];
+        let file = [field("A", Some(1))];
+        with_resolver(&requested, &file, true, true, |resolver| {
+            assert_requested_more_than_once(resolver, "`x`, `A`", "`A`");
+        });
+        // A name that differs in case selects nothing in a case-sensitive read.
+        let requested = [field("x", Some(1)), field("a", None)];
+        with_resolver(
+            &requested,
+            &file,
+            true,
+            true,
+            assert_no_field_requested_more_than_once,
+        );
+    }
+
+    /// Two requested fields with one id select the same file field, with an unrelated field
+    /// between them, and every requested field that selects it is named in request order.
+    #[test]
+    fn every_requested_field_selecting_the_file_field_is_named() {
+        let file = [field("A", Some(1)), field("C", Some(4))];
+        let requested = [field("x", Some(1)), field("c", None), field("y", Some(1))];
+        with_resolver(&requested, &file, false, true, |resolver| {
+            assert_requested_more_than_once(resolver, "`x`, `y`", "`A`");
+        });
+        let requested = [field("x", Some(1)), field("y", Some(1)), field("a", None)];
+        with_resolver(&requested, &file, false, true, |resolver| {
+            assert_requested_more_than_once(resolver, "`x`, `y`, `a`", "`A`");
+        });
+    }
+
+    /// Requested fields that select different file fields, or none, are not a conflict. A field
+    /// that only shadows a file field, because its id is missing from the file, selects nothing.
+    #[test]
+    fn selecting_different_or_no_file_fields_is_not_requested_more_than_once() {
+        let file = [field("A", Some(1)), field("C", Some(4))];
+        for requested in [
+            vec![field("x", Some(1)), field("c", None)],
+            vec![field("x", Some(1)), field("b", None)],
+            vec![field("a", Some(7)), field("z", Some(1))],
+        ] {
+            with_resolver(
+                &requested,
+                &file,
+                false,
+                true,
+                assert_no_field_requested_more_than_once,
+            );
+        }
+    }
+
+    /// The names go into the message with any backtick doubled, like `toSQLId`.
+    #[test]
+    fn backticks_in_names_are_doubled() {
+        let requested = [field("x", Some(1)), field("a`b", None)];
+        let file = [field("A`B", Some(1))];
+        with_resolver(&requested, &file, false, true, |resolver| {
+            assert_requested_more_than_once(resolver, "`x`, `a``b`", "`A``B`");
+        });
+    }
+
+    /// Spark raises every error that clipping a requested field raises first, and only then
+    /// checks for a file field requested twice.
+    #[test]
+    fn a_selection_error_comes_before_the_requested_more_than_once_error() {
+        // `x` selects an id that two file fields carry, so its selection fails.
+        let requested = [field("x", Some(1)), field("a", None)];
+        let file = [field("A", Some(1)), field("B", Some(1))];
+        with_resolver(&requested, &file, false, true, |resolver| {
+            for error in [
+                resolver.resolve_all().unwrap_err().to_string(),
+                resolver.file_claims().unwrap_err().to_string(),
+            ] {
+                assert!(error.contains("_LEGACY_ERROR_TEMP_2094"), "{error}");
+            }
+        });
+        // `a` is ambiguous between two file fields, so a nested group reports that.
+        let file = [field("A", Some(1)), field("a", Some(2))];
+        with_resolver(&requested, &file, false, true, |resolver| {
+            let error = resolver.resolve_all().unwrap_err().to_string();
+            assert!(error.contains("_LEGACY_ERROR_TEMP_2093"), "{error}");
         });
     }
 }

@@ -281,6 +281,23 @@ mod tests {
         }
     }
 
+    /// A planner that fails the way the footer check does when two requested fields select one
+    /// field of the file: with the error wrapped as the Parquet reader wraps it, and no file.
+    #[derive(Debug)]
+    struct ConflictPlanner;
+
+    impl MorselPlanner for ConflictPlanner {
+        fn plan(self: Box<Self>) -> Result<Option<MorselPlan>> {
+            Err(DataFusionError::ParquetError(Box::new(
+                ParquetError::External(Box::new(SparkError::ParquetFieldRequestedMoreThanOnce {
+                    requested_fields: "[`x`, `a`]".to_string(),
+                    parquet_field: "`a`".to_string(),
+                    file_path: String::new(),
+                })),
+            )))
+        }
+    }
+
     fn spark_error(error: &DataFusionError) -> &SparkError {
         match error {
             DataFusionError::External(source) => source
@@ -343,6 +360,26 @@ mod tests {
             matches!(spark_error(&error),
                 SparkError::ParquetSchemaConvert { file_path, column, .. }
                     if file_path == path && column == "[a]"),
+            "{error:?}"
+        );
+    }
+
+    /// Two requested fields selecting one field of a file is found while the file is planned,
+    /// where nothing but the file's context knows the file (SPARK-60262).
+    #[tokio::test]
+    async fn field_requested_more_than_once_names_its_file() {
+        let path = "s3a://bucket/table/part-00000.parquet";
+        let Err(error) = Box::new(FileContext {
+            inner: Box::new(ConflictPlanner) as Box<dyn MorselPlanner>,
+            path: Arc::from(path),
+        })
+        .plan() else {
+            panic!("planning a file with a conflicting field must fail");
+        };
+        assert!(
+            matches!(spark_error(&error),
+                SparkError::ParquetFieldRequestedMoreThanOnce { file_path, parquet_field, .. }
+                    if file_path == path && parquet_field == "`a`"),
             "{error:?}"
         );
     }
