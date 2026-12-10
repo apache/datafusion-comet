@@ -291,12 +291,22 @@ impl OperatorBuilder for HashAggBuilder {
             Arc::clone(&child.native_plan),
             Arc::clone(&schema),
         )?;
-        let comet_config = planner
-            .session_ctx
-            .state_ref()
-            .read()
-            .config()
-            .get_extension::<CometPartitionedAggregateConfig>();
+        let (comet_config, may_skip_partial) = {
+            let state = planner.session_ctx.state_ref();
+            let state = state.read();
+            let config = state.config();
+            (
+                config.get_extension::<CometPartitionedAggregateConfig>(),
+                // `configure_skip_partial_aggregation` raises the threshold past 1 when this
+                // plan must not skip. Comet's partial aggregate never skips, so a partial that
+                // may skip keeps DataFusion's.
+                config
+                    .options()
+                    .execution
+                    .skip_partial_aggregation_probe_ratio_threshold
+                    <= 1.0,
+            )
+        };
         let aggregate: Arc<dyn ExecutionPlan> = if agg.dynamic_filter_enabled {
             match MinMaxReaderFilterExec::try_new(
                 &aggregate,
@@ -307,10 +317,12 @@ impl OperatorBuilder for HashAggBuilder {
             }
         } else if let Some(comet) = comet_config
             .filter(|_| {
-                matches!(
-                    proto_mode,
-                    ProtoAggregateMode::Partial | ProtoAggregateMode::Final
-                ) && !has_partial_merge
+                let eligible_mode = match proto_mode {
+                    ProtoAggregateMode::Partial => !may_skip_partial,
+                    ProtoAggregateMode::Final => true,
+                    _ => false,
+                };
+                eligible_mode && !has_partial_merge
             })
             .map(|config| CometPartitionedAggregateExec::try_from_aggregate(&aggregate, *config))
             .transpose()?
