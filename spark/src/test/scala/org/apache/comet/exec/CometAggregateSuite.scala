@@ -31,7 +31,7 @@ import org.apache.spark.sql.catalyst.expressions.{Cast, Literal}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateMode, CollectSet, Corr, Final, Partial, PartialMerge, RegrR2}
 import org.apache.spark.sql.catalyst.optimizer.EliminateSorts
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, RangePartitioning}
-import org.apache.spark.sql.comet.{CometBaseAggregateExec, CometFilterExec, CometHashAggregateExec, CometNativeExec, CometProjectExec, CometSortAggregateExec, CometSortExec, CometSortMergeJoinExec}
+import org.apache.spark.sql.comet.{CometBaseAggregateExec, CometFilterExec, CometHashAggregateExec, CometNativeExec, CometNativeScanExec, CometProjectExec, CometSortAggregateExec, CometSortExec, CometSortMergeJoinExec}
 import org.apache.spark.sql.comet.execution.shuffle.{CometColumnarShuffle, CometNativeShuffle, CometShuffleExchangeExec}
 import org.apache.spark.sql.execution.{LocalTableScanExec, SortExec, SparkPlan}
 import org.apache.spark.sql.execution.SQLExecution
@@ -3226,6 +3226,38 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
                     s" SUM(DISTINCT col2), COUNT(DISTINCT col2), col1 FROM $table group by col1")
               }
             }
+          }
+        }
+      }
+    }
+  }
+
+  test("hierarchical rollup counts Parquet files in both Spark and Comet scans") {
+    withTempPath { dir =>
+      spark
+        .range(0, 4096, 1, 4)
+        .selectExpr("id % 4 AS region", "id % 7 AS store", "cast(id as decimal(18,2)) AS v")
+        .write
+        .parquet(dir.getAbsolutePath)
+      val query = s"""SELECT region, store, grouping_id(), sum(v)
+                     |FROM parquet.`${dir.getAbsolutePath}` GROUP BY ROLLUP(region, store)""".stripMargin
+      for (native <- Seq(false, true); enabled <- Seq(false, true)) {
+        withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          CometConf.COMET_NATIVE_SCAN_ENABLED.key -> native.toString,
+          CometConf.COMET_CONVERT_FROM_PARQUET_ENABLED.key -> "true",
+          CometConf.COMET_SHUFFLE_ENABLED.key -> "true",
+          CometConf.COMET_SHUFFLE_MODE.key -> "native",
+          CometConf.COMET_EXEC_AGGREGATE_HIERARCHICAL_ROLLUP_ENABLED.key -> enabled.toString) {
+          val (_, plan) = checkSparkAnswer(query)
+          assert(collect(plan) { case _: CometNativeScanExec => true }.nonEmpty == native, plan)
+          val aggregates = collect(plan) { case a: CometHashAggregateExec => a }
+          val measured = aggregates.flatMap(_.metrics.get("rollup_input_rows"))
+          assert(aggregates.nonEmpty, plan)
+          if (enabled) {
+            assert(measured.size == 1 && measured.head.value == 4096L, plan)
+          } else {
+            assert(measured.isEmpty, plan)
           }
         }
       }

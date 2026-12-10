@@ -360,7 +360,7 @@ object CometMetricNode {
         "total time (in ms) spent in this operator"))
   }
 
-  def aggregateMetrics(sc: SparkContext): Map[String, SQLMetric] = {
+  def rollupMetrics(sc: SparkContext): Map[String, SQLMetric] = {
     Map(
       "rollup_tasks" -> SQLMetrics.createMetric(sc, "hierarchical rollup executions"),
       "rollup_input_rows" -> SQLMetrics.createMetric(sc, "rows entering the rollup"),
@@ -370,7 +370,11 @@ object CometMetricNode {
       "rollup_compact_rows" -> SQLMetrics.createMetric(sc, "rollup rows copied"),
       "rollup_compact_bytes" -> SQLMetrics.createMetric(sc, "rollup payload bytes copied"),
       "rollup_slice_rows" -> SQLMetrics.createMetric(sc, "rollup rows sliced"),
-      "rollup_fallbacks" -> SQLMetrics.createMetric(sc, "rollups resuming ordered aggregation"),
+      "rollup_fallbacks" -> SQLMetrics.createMetric(sc, "rollups resuming ordered aggregation"))
+  }
+
+  def aggregateMetrics(sc: SparkContext): Map[String, SQLMetric] = {
+    Map(
       "skipped_aggregation_rows" -> SQLMetrics.createMetric(
         sc,
         "rows bypassing partial aggregation"),

@@ -20,9 +20,8 @@
 package org.apache.spark.sql.comet
 
 import java.io.ByteArrayInputStream
-import java.util.{Arrays, ServiceLoader}
+import java.util.Arrays
 
-import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
 
 import org.apache.arrow.memory.RootAllocator
@@ -35,13 +34,13 @@ import org.apache.spark.sql.catalyst.expressions.{Attribute, Coalesce, Expressio
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Partial, Sum}
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight}
 import org.apache.spark.sql.catalyst.plans.Inner
+import org.apache.spark.sql.comet.shims.ShimCometScanExec
 import org.apache.spark.sql.execution.{FileSourceScanExec, RangeExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.BroadcastQueryStageExec
 import org.apache.spark.sql.types.{ByteType, Decimal, DecimalType, IntegerType, LongType, ShortType}
 
 import org.apache.comet.CometConf
 import org.apache.comet.serde.OperatorOuterClass.Operator
-import org.apache.comet.util.ClassLoaders
 
 /**
  * Decide once on the driver for the entire partial aggregation. Changing map flush boundaries can
@@ -84,7 +83,7 @@ private[comet] object RollupSafety extends Logging {
         op.toBuilder.setHashAgg(op.getHashAgg.toBuilder.setRollupSumSafe(true)).build()
       } else op
     } catch {
-      // Missing optional dependencies, discovery errors and failed proofs disable the rewrite.
+      // Missing optional dependencies, unreadable footers and failed proofs disable the rewrite.
       case e @ (_: LinkageError | NonFatal(_)) =>
         logWarning(s"RollupSafety unavailable: ${e.toString.take(240)}")
         op
@@ -116,7 +115,9 @@ private[comet] object RollupSafety extends Logging {
     case c: CometSparkToColumnarExec => rows(c.child)
     case f: CometFilterExec => rows(f.child)
     case p: CometProjectExec => rows(p.child)
-    case f: FileSourceScanExec => scanRows(f)
+    case f: FileSourceScanExec =>
+      ScanRowUpperBound(f.relation, ShimCometScanExec.filePaths(f))
+    case s: CometScanWithPlanData => s.rowUpperBound
     case j: CometBroadcastHashJoinExec
         if j.joinType == Inner && !j.isNullAwareAntiJoin &&
           j.leftKeys.size == 1 && j.rightKeys.size == 1 &&
@@ -130,22 +131,6 @@ private[comet] object RollupSafety extends Logging {
         factor <- multiplicity(build, key)
       } yield count * factor
     case _ => None
-  }
-
-  // Resolve providers through the driver context loader, including --jars. Exhaust discovery
-  // inside certify's error handler so a broken provider cannot leave a partial decision.
-  private def scanRows(scan: FileSourceScanExec): Option[BigInt] = {
-    val loader = ClassLoaders.contextOrDefault(getClass.getClassLoader)
-    ServiceLoader
-      .load(classOf[ScanRowUpperBound], loader)
-      .iterator()
-      .asScala
-      .flatMap(_.upperBound(scan))
-      .take(2)
-      .toList match {
-      case List(n) if n >= 0 => Some(n)
-      case _ => None
-    }
   }
 
   // Only completed native broadcasts with a directly bound integral key qualify.
