@@ -805,6 +805,17 @@ object CometConf extends ShimCometConf {
       .booleanConf
       .createWithDefault(false)
 
+  val COMET_EXEC_AGGREGATE_HIERARCHICAL_ROLLUP_ENABLED: ConfigEntry[Boolean] =
+    conf(s"$COMET_EXEC_CONFIG_PREFIX.aggregate.hierarchicalRollup.enabled")
+      .category(CATEGORY_EXEC)
+      .doc(
+        "Experimental opt-in for partial decimal SUM over nested grouping sets feeding a " +
+          "Comet native shuffle. Compute subtotals from finer groups when the driver can " +
+          "prove that regrouping cannot overflow. This can add planning work to inspect " +
+          "broadcast keys. Unsupported inputs keep the ordinary aggregate.")
+      .booleanConf
+      .createWithDefault(false)
+
   val COMET_EXEC_AGGREGATE_DYNAMIC_FILTER_ENABLED: ConfigEntry[Boolean] =
     conf(s"$COMET_EXEC_CONFIG_PREFIX.aggregate.dynamicFilter.enabled")
       .category(CATEGORY_EXEC)

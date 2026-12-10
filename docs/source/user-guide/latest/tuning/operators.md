@@ -221,6 +221,33 @@ skipping more likely. These settings only tune eligible plans. They cannot enabl
 while `spark.comet.exec.aggregate.skipPartial.enabled` is `false`, or for unsupported
 accumulators and modes.
 
+## Hierarchical Rollup
+
+Set `spark.comet.exec.aggregate.hierarchicalRollup.enabled=true` to let Comet compute
+subtotals from finer groups in a partial decimal `SUM` feeding a Comet native shuffle.
+This experimental option is disabled by default.
+
+For example, `GROUP BY ROLLUP(region, store)` normally expands each sale into three rows.
+With hierarchical rollup, Comet groups sales by region and store once, merges the store
+states into region totals, then merges the region states into a grand total. It keeps the
+grouping ID and the flag for an empty sum, so a missing store is distinct from a region
+subtotal and an all-null group still returns null. The final aggregate is unchanged.
+
+Comet requires strictly nested grouping sets with distinct grouping IDs and deterministic,
+unfiltered, non-distinct decimal sums whose inputs are identical across sets. The driver
+must prove that every possible partial sum fits the decimal result type across all tasks.
+It can bound a range directly. File scans require a connector that provides a trusted upper
+bound for the exact scan through `org.apache.spark.sql.comet.ScanRowUpperBound` and Java's
+`ServiceLoader`. A connector must count duplicate rows and return `None` if it cannot
+establish the bound. No connector implementation is bundled. For supported inner broadcast
+joins, the driver also inspects completed broadcast keys to bound the number of matches.
+An unavailable bound, an oversized broadcast or an unsupported plan keeps ordinary aggregation.
+
+The largest savings come when many rows share each detailed key. A large number of distinct
+keys can increase memory pressure. Check the SQL metrics for hierarchical rollup executions,
+rows entering the rollup and rollups resuming ordered aggregation. Under pressure, a task can
+resume ordinary aggregation from its accumulated states and unread input.
+
 ## MIN/MAX Reader Filtering
 
 For a Parquet table `events` with a `BIGINT` column `event_id`, enable reader filtering before

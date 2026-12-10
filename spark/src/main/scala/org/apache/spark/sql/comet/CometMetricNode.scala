@@ -362,6 +362,15 @@ object CometMetricNode {
 
   def aggregateMetrics(sc: SparkContext): Map[String, SQLMetric] = {
     Map(
+      "rollup_tasks" -> SQLMetrics.createMetric(sc, "hierarchical rollup executions"),
+      "rollup_input_rows" -> SQLMetrics.createMetric(sc, "rows entering the rollup"),
+      "rollup_merge_rows" -> SQLMetrics.createMetric(sc, "child states merged into subtotals"),
+      "rollup_flushes" -> SQLMetrics.createMetric(sc, "rollup flushes before end of input"),
+      "rollup_compact_ns" -> SQLMetrics.createNanoTimingMetric(sc, "time copying rollup output"),
+      "rollup_compact_rows" -> SQLMetrics.createMetric(sc, "rollup rows copied"),
+      "rollup_compact_bytes" -> SQLMetrics.createMetric(sc, "rollup payload bytes copied"),
+      "rollup_slice_rows" -> SQLMetrics.createMetric(sc, "rollup rows sliced"),
+      "rollup_fallbacks" -> SQLMetrics.createMetric(sc, "rollups resuming ordered aggregation"),
       "skipped_aggregation_rows" -> SQLMetrics.createMetric(
         sc,
         "rows bypassing partial aggregation"),

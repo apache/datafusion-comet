@@ -1,0 +1,252 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::RollupExec;
+use arrow::{
+    array::{Array, ArrayRef, BooleanArray, Decimal128Array, Int32Array, RecordBatch},
+    datatypes::{DataType, Field, Schema},
+};
+use datafusion::{
+    common::{DataFusionError, ScalarValue},
+    datasource::memory::MemorySourceConfig,
+    execution::{
+        memory_pool::{GreedyMemoryPool, MemoryLimit, MemoryPool, MemoryReservation},
+        runtime_env::RuntimeEnvBuilder,
+        TaskContext,
+    },
+    logical_expr::AggregateUDF,
+    physical_expr::{
+        aggregate::AggregateExprBuilder,
+        expressions::{Column, Literal},
+        PhysicalExpr,
+    },
+    physical_plan::{
+        aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy},
+        collect, ExecutionPlan,
+    },
+};
+use datafusion_comet_operators::ExpandExec;
+use datafusion_comet_spark_expr::{create_query_context_map, EvalMode, SumDecimal};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
+
+#[derive(Debug)]
+struct Pressure {
+    pool: GreedyMemoryPool,
+    deny_growth: bool,
+    denied: AtomicBool,
+}
+impl std::fmt::Display for Pressure {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "Pressure")
+    }
+}
+impl MemoryPool for Pressure {
+    fn name(&self) -> &str {
+        "Pressure"
+    }
+    fn grow(&self, r: &MemoryReservation, n: usize) {
+        self.pool.grow(r, n)
+    }
+    fn shrink(&self, r: &MemoryReservation, n: usize) {
+        self.pool.shrink(r, n)
+    }
+    fn reserved(&self) -> usize {
+        self.pool.reserved()
+    }
+    fn memory_limit(&self) -> MemoryLimit {
+        self.pool.memory_limit()
+    }
+    fn try_grow(&self, r: &MemoryReservation, n: usize) -> datafusion::common::Result<()> {
+        if r.consumer().name() == "CometHierarchicalRollup"
+            && self.deny_growth
+            && r.size() > 0
+            && !self.denied.swap(true, Ordering::SeqCst)
+        {
+            return Err(DataFusionError::ResourcesExhausted(
+                "targeted pressure".into(),
+            ));
+        }
+        self.pool.try_grow(r, n)
+    }
+}
+
+type Input = (Option<i32>, Option<i32>, Option<i128>);
+type States = BTreeMap<(Option<i32>, Option<i32>, i32), Option<i128>>;
+fn batch(rows: &[Input]) -> RecordBatch {
+    let keys = Int32Array::from_iter(rows.iter().map(|r| r.0));
+    let detail = Int32Array::from_iter(rows.iter().map(|r| r.1));
+    let sales = Decimal128Array::from_iter(rows.iter().map(|r| r.2))
+        .with_precision_and_scale(12, 2)
+        .unwrap();
+    RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+            Field::new("v", DataType::Decimal128(12, 2), true),
+        ])),
+        vec![
+            Arc::new(keys) as ArrayRef,
+            Arc::new(detail),
+            Arc::new(sales),
+        ],
+    )
+    .unwrap()
+}
+
+fn aggregate(input: Vec<RecordBatch>, subtotal_id: i32) -> AggregateExec {
+    let schema = input[0].schema();
+    let src = MemorySourceConfig::try_new_exec(&[input], schema, None).unwrap();
+    let fields = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int32, true),
+        Field::new("b", DataType::Int32, true),
+        Field::new("gid", DataType::Int32, false),
+        Field::new("v", DataType::Decimal128(12, 2), true),
+    ]));
+    let c = |name, i| Arc::new(Column::new(name, i)) as Arc<dyn PhysicalExpr>;
+    let l = |x| Arc::new(Literal::new(ScalarValue::Int32(x))) as Arc<dyn PhysicalExpr>;
+    let proj = vec![
+        vec![c("a", 0), c("b", 1), l(Some(0)), c("v", 2)],
+        vec![c("a", 0), l(None), l(Some(subtotal_id)), c("v", 2)],
+        vec![l(None), l(None), l(Some(3)), c("v", 2)],
+    ];
+    let expand = Arc::new(ExpandExec::new(proj, src, Arc::clone(&fields)));
+    let group = PhysicalGroupBy::new_single(
+        ["a", "b", "gid"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| (c(s, i), s.to_string()))
+            .collect(),
+    );
+    let udf = AggregateUDF::new_from_impl(
+        SumDecimal::try_new(
+            DataType::Decimal128(22, 2),
+            EvalMode::Ansi,
+            None,
+            create_query_context_map(),
+        )
+        .unwrap(),
+    );
+    let sum = AggregateExprBuilder::new(Arc::new(udf), vec![c("v", 3)])
+        .schema(Arc::clone(&fields))
+        .alias("total")
+        .build()
+        .unwrap();
+    AggregateExec::try_new(
+        AggregateMode::Partial,
+        group,
+        vec![Arc::new(sum)],
+        vec![None],
+        expand,
+        fields,
+    )
+    .unwrap()
+}
+fn nullable(a: &ArrayRef, i: usize) -> Option<i32> {
+    let a = a.as_any().downcast_ref::<Int32Array>().unwrap();
+    (!a.is_null(i)).then(|| a.value(i))
+}
+async fn evaluate(input: Vec<RecordBatch>, deny_growth: bool) -> States {
+    let rows = input.iter().map(RecordBatch::num_rows).sum::<usize>();
+    let agg = aggregate(input, 1);
+    let plan = Arc::new(RollupExec::try_new(&agg).unwrap());
+    let pool = Arc::new(Pressure {
+        pool: GreedyMemoryPool::new(512 << 20),
+        deny_growth,
+        denied: AtomicBool::new(false),
+    });
+    let rt = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::<Pressure>::clone(&pool))
+        .build()
+        .unwrap();
+    let task = Arc::new(TaskContext::default().with_runtime(Arc::new(rt)));
+    let output = collect(Arc::<RollupExec>::clone(&plan), task)
+        .await
+        .unwrap();
+    assert_eq!(pool.reserved(), 0);
+    assert_eq!(pool.denied.load(Ordering::SeqCst), deny_growth);
+    let m = plan.metrics().unwrap();
+    let metric = |s| m.sum_by_name(s).map(|v| v.as_usize()).unwrap_or(0);
+    assert_eq!(metric("rollup_input_rows"), rows);
+    assert_eq!(metric("rollup_fallbacks"), usize::from(deny_growth));
+    let mut states = States::new();
+    for b in output {
+        let sum = b
+            .column(3)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap();
+        let empty = b.column(4).as_any().downcast_ref::<BooleanArray>().unwrap();
+        for i in 0..b.num_rows() {
+            let g = (
+                nullable(b.column(0), i),
+                nullable(b.column(1), i),
+                nullable(b.column(2), i).unwrap(),
+            );
+            let s = states.entry(g).or_default();
+            if !empty.value(i) {
+                assert!(!sum.is_null(i));
+                *s = Some(s.unwrap_or(0) + sum.value(i));
+            }
+        }
+    }
+    states
+}
+
+#[tokio::test]
+async fn nullable_children_preserve_distinct_masks_and_empty_sums() {
+    let input = vec![
+        batch(&[(None, None, Some(7)), (Some(2), None, None)]),
+        batch(&[(Some(2), Some(3), Some(-5)), (None, None, Some(2))]),
+    ];
+    let expected = States::from([
+        ((None, None, 0), Some(9)),
+        ((Some(2), None, 0), None),
+        ((Some(2), Some(3), 0), Some(-5)),
+        ((None, None, 1), Some(9)),
+        ((Some(2), None, 1), Some(-5)),
+        ((None, None, 3), Some(4)),
+    ]);
+    assert_eq!(evaluate(input, false).await, expected);
+    assert!(evaluate(vec![batch(&[])], false).await.is_empty());
+}
+
+#[tokio::test]
+async fn pressure_replays_prefix_and_unread_tail_once() {
+    let more = (0..200)
+        .map(|i| (Some(i), None, Some(5)))
+        .collect::<Vec<_>>();
+    let input = vec![
+        batch(&[(None, None, Some(11))]),
+        batch(&more),
+        batch(&[(Some(2), None, Some(-2)), (None, None, None)]),
+    ];
+    let expected = evaluate(input.clone(), false).await;
+    assert_eq!(expected[&(None, None, 3)], Some(1009));
+    assert_eq!(evaluate(input, true).await, expected);
+}
+
+#[test]
+fn duplicate_grouping_ids_cannot_distinguish_real_nulls() {
+    let agg = aggregate(vec![batch(&[(Some(1), None, Some(1))])], 0);
+    assert!(RollupExec::try_new(&agg).is_none());
+}

@@ -3232,6 +3232,53 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
     }
   }
 
+  test("hierarchical rollup preserves real nulls, decimal sums and duplicate groups") {
+    val query =
+      """SELECT a, b, grouping_id(), sum(v), sum(coalesce(v, cast(0 as decimal(18,2))))
+        |FROM (SELECT if(id % 3 = 0, null, id % 4) a, id % 7 b,
+        |             cast(if(id % 5 = 0, null, id - 500) as decimal(18,2)) v
+        |      FROM range(0, 1024, 1, 4)) t
+        |GROUP BY ROLLUP(a, b)""".stripMargin
+    for (adaptive <- Seq(false, true)) {
+      withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+        CometConf.COMET_EXEC_RANGE_ENABLED.key -> "true",
+        CometConf.COMET_SHUFFLE_ENABLED.key -> "true",
+        CometConf.COMET_SHUFFLE_MODE.key -> "native",
+        CometConf.COMET_EXEC_AGGREGATE_HIERARCHICAL_ROLLUP_ENABLED.key -> "true") {
+        val (_, plan) = checkSparkAnswer(query)
+        val rows = collect(plan) { case a: CometHashAggregateExec =>
+          a.metrics.get("rollup_input_rows").map(_.value).getOrElse(0L)
+        }.sum
+        assert(rows == 1024L, plan)
+      }
+    }
+  }
+
+  test("hierarchical rollup requires a decimal bound for the whole shuffle") {
+    // A range partition has one decimal and a safe subtotal. Across partitions the
+    // absolute sum is too large, so regrouping could change the point of overflow.
+    val query =
+      """SELECT k, grouping_id(), sum(v)
+        |FROM (SELECT id % 2 AS k,
+        |             if(id = 0, 60000000000000000000000000000000000000BD,
+        |                        -60000000000000000000000000000000000000BD) v
+        |      FROM range(0, 2, 1, 2)) t
+        |GROUP BY ROLLUP(k)""".stripMargin
+    withSQLConf(
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      CometConf.COMET_EXEC_RANGE_ENABLED.key -> "true",
+      CometConf.COMET_SHUFFLE_ENABLED.key -> "true",
+      CometConf.COMET_SHUFFLE_MODE.key -> "native",
+      CometConf.COMET_EXEC_AGGREGATE_HIERARCHICAL_ROLLUP_ENABLED.key -> "true") {
+      val (_, plan) = checkSparkAnswer(query)
+      val tasks = collect(plan) { case a: CometHashAggregateExec =>
+        a.metrics.get("rollup_tasks").map(_.value).getOrElse(0L)
+      }
+      assert(tasks.nonEmpty && tasks.sum == 0L, plan)
+    }
+  }
+
   test("skip partial aggregation preserves post-shuffle distinct") {
     val writers = 8
     val rowsPerWriter = 300L
