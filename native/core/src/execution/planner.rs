@@ -79,7 +79,9 @@ use datafusion::{
     },
     prelude::SessionContext,
 };
-use datafusion_comet_operators::{range_exec, range_sort_expr, ExpandExec, SampleExec};
+use datafusion_comet_operators::{
+    range_exec, range_sort_expr, ExpandExec, SampleExec, SortInputCoalesceExec,
+};
 use datafusion_comet_spark_expr::{
     create_comet_physical_fun, create_comet_physical_fun_with_eval_mode, BinaryOutputStyle,
     BloomFilterMightContain, CheckedBinaryExpr, CsvWriteOptions, EvalMode, SparkArraysZipFunc,
@@ -1400,10 +1402,13 @@ impl PhysicalPlanner {
                 DataFusionOperator::Plus | DataFusionOperator::Minus | DataFusionOperator::Multiply,
                 Ok(DataType::Decimal128(p1, s1)),
                 Ok(DataType::Decimal128(p2, s2)),
-            ) if ((op == DataFusionOperator::Plus || op == DataFusionOperator::Minus)
-                && decimal128_add_sub_width(p1, s1, p2, s2) >= DECIMAL128_MAX_PRECISION as i16)
-                || (op == DataFusionOperator::Multiply
-                    && p1 as i16 + p2 as i16 >= DECIMAL128_MAX_PRECISION as i16) =>
+            ) if ((op == DataFusionOperator::Plus || op == DataFusionOperator::Minus) && {
+                let width = decimal128_add_sub_width(p1, s1, p2, s2);
+                // Arrow subtracts scale from precision in i8 before adding the scale back.
+                let integer_digits = width - i16::from(s1.max(s2));
+                width >= i16::from(DECIMAL128_MAX_PRECISION) || integer_digits > i16::from(i8::MAX)
+            }) || (op == DataFusionOperator::Multiply
+                && p1 as i16 + p2 as i16 >= DECIMAL128_MAX_PRECISION as i16) =>
             {
                 let data_type = required_return_type()?;
                 let (p_out, s_out) = match &data_type {
@@ -1799,12 +1804,34 @@ impl PhysicalPlanner {
                     .collect();
 
                 let fetch = sort.fetch.map(|num| num as usize);
+                let ordering = LexOrdering::new(exprs?).unwrap();
 
-                let sort_plan = SortExec::new(
-                    LexOrdering::new(exprs?).unwrap(),
-                    Arc::clone(&child.native_plan),
-                )
-                .with_fetch(fetch);
+                // Only a full sort over unordered input merges: TopK never does, and a sort passes
+                // ordered input through. The coalescer's reservation cannot spill, so Spark could
+                // spill another consumer in the task to grant it.
+                let (sort_input, coalescer): (Arc<dyn ExecutionPlan>, Vec<_>) =
+                    if sort.coalesce_input
+                        && fetch.is_none()
+                        && !child
+                            .native_plan
+                            .properties()
+                            .equivalence_properties()
+                            .ordering_satisfy(ordering.clone())?
+                        && !join::other_spark_consumer_holds_memory(self)?
+                    {
+                        let config = self.session_ctx.copied_config();
+                        let coalescer: Arc<dyn ExecutionPlan> =
+                            Arc::new(SortInputCoalesceExec::new(
+                                Arc::clone(&child.native_plan),
+                                config.batch_size(),
+                                config.options().execution.sort_in_place_threshold_bytes,
+                            ));
+                        (Arc::clone(&coalescer), vec![coalescer])
+                    } else {
+                        (Arc::clone(&child.native_plan), vec![])
+                    };
+
+                let sort_plan = SortExec::new(ordering, sort_input).with_fetch(fetch);
                 let mut sort_exec: Arc<dyn ExecutionPlan> = if sort.dynamic_filter_enabled {
                     match TopKReaderFilterExec::try_new(
                         &sort_plan,
@@ -1824,10 +1851,11 @@ impl PhysicalPlanner {
                 Ok((
                     scans,
                     shuffle_scans,
-                    Arc::new(SparkPlan::new(
+                    Arc::new(SparkPlan::new_with_additional(
                         spark_plan.plan_id,
                         sort_exec,
                         vec![Arc::clone(&child)],
+                        coalescer,
                     )),
                 ))
             }
@@ -3124,6 +3152,7 @@ mod tests {
     mod min_max_reader_filter;
     mod multi_store_scan;
     mod semi_join_reduction;
+    mod sort_input_coalesce;
 
     use futures::{poll, StreamExt};
     use std::{
@@ -6629,6 +6658,45 @@ mod tests {
             type_info: Some(Box::new(DataTypeInfo {
                 datatype_struct: Some(DatatypeStruct::Decimal(DecimalInfo { precision, scale })),
             })),
+        }
+    }
+
+    #[test]
+    fn decimal_add_sub_routes_at_arrow_integer_digit_limit() {
+        use super::{DataFusionOperator, WideDecimalBinaryExpr};
+
+        let planner = PhysicalPlanner::default();
+        for (scale, use_wide) in [
+            (-128, true),
+            (-125, true),
+            (-124, false),
+            (-1, false),
+            (0, false),
+        ] {
+            let (schema, left, right) = binary_expr_inputs(
+                DataType::Decimal128(3, scale),
+                decimal_proto_type(3, i32::from(scale)),
+            );
+            for op in [DataFusionOperator::Plus, DataFusionOperator::Minus] {
+                let expr = planner
+                    .create_binary_expr(
+                        &left,
+                        &left,
+                        &right,
+                        Some(&decimal_proto_type(4, i32::from(scale))),
+                        op,
+                        Arc::clone(&schema),
+                        EvalMode::Ansi,
+                    )
+                    .unwrap();
+                assert_eq!(expr.is::<WideDecimalBinaryExpr>(), use_wide);
+                // The outer CheckOverflow restores Spark's precision on array results.
+                // Check the intermediate type here, before that can hide Arrow's overflow.
+                assert_eq!(
+                    expr.data_type(&schema).unwrap(),
+                    DataType::Decimal128(4, scale)
+                );
+            }
         }
     }
 
