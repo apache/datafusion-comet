@@ -806,7 +806,7 @@ object CometConf extends ShimCometConf {
           "aggregates them one at a time, instead of sorting and merging its spills. Other " +
           "aggregates run with DataFusion's as before.")
       .booleanConf
-      .createWithDefault(false)
+      .createWithDefault(true)
 
   val COMET_EXEC_AGGREGATE_DYNAMIC_FILTER_ENABLED: ConfigEntry[Boolean] =
     conf(s"$COMET_EXEC_CONFIG_PREFIX.aggregate.dynamicFilter.enabled")
