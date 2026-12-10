@@ -1404,6 +1404,9 @@ abstract class CometLeafExec extends CometNativeExec with LeafExecNode {
  */
 trait CometScanWithPlanData { self: CometLeafExec =>
 
+  /** Guaranteed upper bound on rows from this scan, evaluated only during shuffle preparation. */
+  def rowUpperBound: Option[BigInt] = None
+
   /**
    * The key for this scan's planning data. It must be unique per scan node within a native plan,
    * so include the scan op's plan_id via `PlanDataInjector.withPlanId(..., op.getPlanId)`.
@@ -2822,7 +2825,14 @@ abstract class CometBaseAggregateExec
   override lazy val metrics: Map[String, SQLMetric] = {
     val baseline = CometMetricNode.baselineMetrics(sparkContext)
     val aggregateMetrics = if (groupingExpressions.nonEmpty) {
-      baseline ++ CometMetricNode.aggregateMetrics(sparkContext)
+      val grouped = baseline ++ CometMetricNode.aggregateMetrics(sparkContext)
+      if (CometConf.COMET_EXEC_AGGREGATE_HIERARCHICAL_ROLLUP_ENABLED.get(conf) &&
+        this.isInstanceOf[CometHashAggregateExec] && child.isInstanceOf[CometExpandExec] &&
+        aggregateExpressions.nonEmpty && aggregateExpressions.forall(a =>
+          a.mode == Partial && !a.isDistinct && a.filter.isEmpty &&
+            a.aggregateFunction.isInstanceOf[Sum] && a.dataType.isInstanceOf[DecimalType])) {
+        grouped ++ CometMetricNode.rollupMetrics(sparkContext)
+      } else grouped
     } else {
       baseline
     }
