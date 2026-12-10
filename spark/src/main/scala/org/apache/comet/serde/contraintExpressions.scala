@@ -19,8 +19,10 @@
 
 package org.apache.comet.serde
 
-import org.apache.spark.sql.catalyst.expressions.{Attribute, KnownFloatingPointNormalized, KnownNotNull, KnownNullable, TaggingExpression}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, KnownFloatingPointNormalized, KnownNotNull, KnownNullable, TaggingExpression}
+import org.apache.spark.sql.catalyst.expressions.objects.AssertNotNull
 import org.apache.spark.sql.catalyst.optimizer.NormalizeNaNAndZero
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 
 import org.apache.comet.serde.QueryPlanSerde.{exprToProtoInternal, serializeDataType}
 
@@ -114,4 +116,56 @@ object CometKnownNotNull extends CometExpressionSerde[KnownNotNull] {
       inputs: Seq[Attribute],
       binding: Boolean): Option[ExprOuterClass.Expr] =
     CometTaggingExpression.convert(expr, inputs, binding)
+}
+
+/**
+ * Spark adds `AssertNotNull` when writing a nullable value into a `NOT NULL` column or struct
+ * field of a V2 table, including UPDATE and MERGE assignments. The native check fails with the
+ * same error as Spark.
+ */
+object CometAssertNotNull extends CometExpressionSerde[AssertNotNull] {
+
+  /**
+   * Whether any of `exprs` holds an `AssertNotNull` that Comet could run natively. Checks inside
+   * the object expressions an encoder builds, such as a typed `filter`'s deserializer, are left
+   * out: Comet runs those expressions through the JVM, as it did before it had this check.
+   */
+  def containsCheck(exprs: Seq[Expression]): Boolean = exprs.exists(nativeCheck)
+
+  private def nativeCheck(expr: Expression): Boolean = expr match {
+    case _: AssertNotNull => true
+    case _ if expr.getClass.getPackage.getName == classOf[AssertNotNull].getPackage.getName =>
+      false
+    case _ => expr.children.exists(nativeCheck)
+  }
+
+  /**
+   * Tag set on an operator holding `AssertNotNull` whose rows Spark may check only in part. See
+   * `CometExecRule.tagPartlyCheckedRows`.
+   */
+  val PartlyCheckedRows: TreeNodeTag[Unit] = TreeNodeTag[Unit]("comet.partlyCheckedRows")
+
+  val PartlyCheckedRowsReason: String =
+    "Comet runs AssertNotNull only in a projection or aggregate result that a write, shuffle or " +
+      "sort reads in full. Here Spark may check only some rows, so this operator stays in Spark"
+
+  override def getCompatibleNotes(): Seq[String] = Seq(
+    "Checks a whole batch at a time, so when a batch holds more than one bad value the error " +
+      "can differ from Spark's. See \"Errors from AssertNotNull\" in the compatibility guide.")
+
+  override def convert(
+      expr: AssertNotNull,
+      inputs: Seq[Attribute],
+      binding: Boolean): Option[ExprOuterClass.Expr] = {
+    exprToProtoInternal(expr.child, inputs, binding).map { child =>
+      ExprOuterClass.Expr
+        .newBuilder()
+        .setAssertNotNull(
+          ExprOuterClass.AssertNotNull
+            .newBuilder()
+            .setChild(child)
+            .setWalkedTypePath(expr.walkedTypePath.mkString("\n", "\n", "\n")))
+        .build()
+    }
+  }
 }

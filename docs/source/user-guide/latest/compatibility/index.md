@@ -229,6 +229,40 @@ scan does not evaluate the predicates first. To run projections in Spark, set
 `spark.comet.enabled=false`. See
 [#7480](https://github.com/apache/datafusion-comet/issues/7480).
 
+## Errors from AssertNotNull
+
+Spark adds `AssertNotNull` when a nullable value is written into a `NOT NULL` column, struct field,
+array element or map value of a DataSource V2 table, such as an Iceberg table. This includes `UPDATE`
+and `MERGE` assignments. When the check finds a NULL, Comet raises the same error as Spark. The
+checks on array elements and map values sit inside a lambda, which runs through the JVM codegen
+dispatcher.
+
+Spark rejects `spark.sql.storeAssignmentPolicy=LEGACY` for DataSource V2 writes, so these writes
+always carry the check, and it raises the error whether or not ANSI mode is on.
+
+Comet checks a whole batch at a time, where Spark checks one row at a time. So a write whose batch
+holds more than one bad value can fail with a different error than Spark's: one that names another
+column, or another kind of error, such as a cast overflow from another row.
+
+Spark evaluates the check only for the rows and values that an operator above it reads. A limit,
+an offset, a filter, a join, a sample, a projection with an `IF`, or a caller such as `take` can
+read only some of them. Comet runs the check natively only in a projection, a `MERGE`, or an
+aggregate's result, and only when the operator above reads every row in full: a write, a shuffle or
+a sort. This is where Spark puts the check for a write. Anywhere else, the operator holding the check
+stays in Spark, and the plan shows why. For example, `INSERT INTO t SELECT * FROM src LIMIT 5`
+keeps the check's projection in Spark, while the write itself can still run in Comet. A write with
+`GROUP BY` or `DISTINCT` puts the check in the aggregate, so under a `LIMIT` or an `OFFSET` that
+aggregate stays in Spark.
+
+Inside such a projection, an `AssertNotNull` that you build yourself with the DataFrame API can
+still fail on a value that Spark never evaluates it for:
+
+- as an operand of a null-intolerant operator, such as `a + assertnotnull(b)` on a row where `a` is
+  NULL
+- in an `IN` list, such as `a IN (assertnotnull(b))` on a row where `a` is NULL
+
+Spark's own write plans do not put the check in these places.
+
 ## ANSI-mode error classes and messages
 
 Under `spark.sql.ansi.enabled=true`, several Rust error paths raise the error at the correct

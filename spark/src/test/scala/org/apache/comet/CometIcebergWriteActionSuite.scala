@@ -54,13 +54,14 @@ import org.apache.spark.sql.connector.write.{BatchWrite, DataWriterFactory, Phys
 import org.apache.spark.sql.execution.{ColumnarToRowTransition, LeafExecNode, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, AQEShuffleReadExec}
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeLike
+import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.Trigger
 import org.apache.spark.sql.types.{DoubleType, IntegerType, StringType, StructField, StructType}
 
 import org.apache.comet.CometSparkSessionExtensions.{isSpark41Plus, isSpark42Plus}
 import org.apache.comet.iceberg.{IcebergReflection, IcebergWriteReportListener, PositionDeltaWrite}
-import org.apache.comet.serde.Unsupported
+import org.apache.comet.serde.{CometAssertNotNull, Unsupported}
 import org.apache.comet.serde.operator.CometIcebergNativeWrite
 
 private case class WriteSnapshot(snapshotDelta: Long, plans: Seq[SparkPlan])
@@ -262,6 +263,422 @@ class CometIcebergWriteActionSuite
           "expected an IcebergCommitExec over a CometIcebergWriteExec. Plans:\n" +
             snapshot.plans.mkString("\n--\n"))
         assertRows("write_flag_only", expectedIds = 0 until 10)
+      }
+    }
+  }
+
+  // Spark wraps a nullable value written into a NOT NULL column or struct field in AssertNotNull.
+  // With no exchange in front of the writer, the write runs natively only if that projection does.
+  // https://github.com/apache/datafusion-comet/issues/7049
+  test("writes into NOT NULL columns of every shape read back the source rows") {
+    assumeNativeAcceleration()
+    withIcebergCatalog { _ =>
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        // Parquet reads every column back as nullable, so Spark adds the checks.
+        spark
+          .range(6)
+          .selectExpr(
+            "CAST(id AS INT) AS id",
+            "named_struct('a', CAST(id AS INT), 'b', array(named_struct('c', 'ü'))) AS s",
+            // IF makes the element and value types nullable without any NULLs, so Spark checks
+            // them when the target is NOT NULL.
+            "array(CAST(id AS INT), IF(id < 0, NULL, CAST(id + 1 AS INT))) AS arr",
+            "map('キー', IF(id < 0, NULL, CAST(id AS INT))) AS m")
+          .write
+          .parquet(path)
+        val expected = spark.read.parquet(path).collect().toSeq
+        def schema(
+            id: String = "INT",
+            s: String = "STRUCT<a: INT, b: ARRAY<STRUCT<c: STRING>>>"): String =
+          s"id $id, s $s, arr ARRAY<INT>, m MAP<STRING, INT>"
+        def createWithDdl(ddl: String, properties: String = "")(table: String): Unit =
+          spark.sql(s"CREATE TABLE $catalog.$ns.$table ($ddl) USING iceberg $properties")
+        // Spark's DDL has no syntax for NOT NULL array elements or map values, and a table created
+        // from a DataFrame gets a nullable schema, so create those with the Iceberg API.
+        def createWithIceberg(requiredElement: Boolean, requiredValue: Boolean)(
+            table: String): Unit = {
+          import org.apache.iceberg.{PartitionSpec, Schema}
+          import org.apache.iceberg.catalog.TableIdentifier
+          import org.apache.iceberg.spark.SparkCatalog
+          import org.apache.iceberg.types.Types
+          val element =
+            if (requiredElement) Types.ListType.ofRequired(8, Types.IntegerType.get())
+            else Types.ListType.ofOptional(8, Types.IntegerType.get())
+          val map =
+            if (requiredValue)
+              Types.MapType.ofRequired(10, 11, Types.StringType.get(), Types.IntegerType.get())
+            else Types.MapType.ofOptional(10, 11, Types.StringType.get(), Types.IntegerType.get())
+          val schema = new Schema(
+            Types.NestedField.optional(1, "id", Types.IntegerType.get()),
+            Types.NestedField.optional(
+              2,
+              "s",
+              Types.StructType.of(
+                Types.NestedField.optional(3, "a", Types.IntegerType.get()),
+                Types.NestedField.optional(
+                  4,
+                  "b",
+                  Types.ListType.ofOptional(
+                    5,
+                    Types.StructType.of(
+                      Types.NestedField.optional(6, "c", Types.StringType.get())))))),
+            Types.NestedField.optional(7, "arr", element),
+            Types.NestedField.optional(9, "m", map))
+          spark.sessionState.catalogManager
+            .catalog(catalog)
+            .asInstanceOf[SparkCatalog]
+            .icebergCatalog
+            .createTable(TableIdentifier.of(ns, table), schema, PartitionSpec.unpartitioned())
+        }
+        val notNullStruct = "STRUCT<a: INT NOT NULL, b: ARRAY<STRUCT<c: STRING NOT NULL>>>"
+        // (name, how to create the table, write with SQL INSERT or DataFrame append, whether the
+        // check itself is a native expression). The array and map checks sit inside a lambda that
+        // runs through codegen dispatch, so for them only the native write is asserted.
+        val cases = Seq[(String, String => Unit, Boolean, Boolean)](
+          (
+            "top_level_not_null",
+            createWithDdl(schema(id = "INT NOT NULL", s = notNullStruct)),
+            true,
+            true),
+          ("struct_not_null", createWithDdl(schema(s = s"$notNullStruct NOT NULL")), false, true),
+          (
+            "bucket_no_distribution",
+            createWithDdl(
+              schema(id = "INT NOT NULL"),
+              "PARTITIONED BY (bucket(4, id)) TBLPROPERTIES ('write.distribution-mode'='none')"),
+            false,
+            true),
+          (
+            "array_element",
+            createWithIceberg(requiredElement = true, requiredValue = false),
+            false,
+            false),
+          (
+            "map_value",
+            createWithIceberg(requiredElement = false, requiredValue = true),
+            false,
+            false))
+        for ((name, create, sqlInsert, nativeCheck) <- cases) {
+          create(name)
+          val table = s"$catalog.$ns.$name"
+          val snapshot = withNativeEnabled {
+            captureWrite(name) {
+              if (sqlInsert) spark.sql(s"INSERT INTO $table SELECT * FROM parquet.`$path`")
+              else spark.read.parquet(path).writeTo(table).append()
+            }
+          }
+          assert(snapshot.snapshotDelta == 1L, s"$name: expected 1 commit")
+          assert(
+            snapshot.plans.exists(_.toString.contains("assertnotnull")),
+            s"$name: expected Spark to add a check. Plans:\n${snapshot.plans.mkString("\n--\n")}")
+          assert(
+            hasNativeWrite(snapshot.plans) && (!nativeCheck || hasNativeCheck(snapshot.plans)),
+            s"$name: expected a CometIcebergWriteExec, over a native check if nativeCheck is set. " +
+              s"Plans:\n${snapshot.plans.mkString("\n--\n")}")
+          checkAnswer(spark.sql(s"SELECT * FROM $table"), expected)
+        }
+      }
+    }
+  }
+
+  test("a NULL written into a NOT NULL column fails natively with Spark's error") {
+    assumeNativeAcceleration()
+    withIcebergCatalog { _ =>
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        // Valid rows first, then one NULL of each kind in the last rows of a single file, so with
+        // one row per batch the writer has taken earlier batches before it fails.
+        spark
+          .range(1, 21)
+          .selectExpr("CAST(id AS INT) AS id", "named_struct('a', CAST(id AS INT)) AS s")
+          .union(spark.sql("""SELECT * FROM VALUES
+            (21, named_struct('a', CAST(NULL AS INT))),
+            (CAST(NULL AS INT), CAST(NULL AS STRUCT<a: INT>)) AS t(id, s)"""))
+          .orderBy(col("id").asc_nulls_last)
+          .coalesce(1)
+          .write
+          .parquet(path)
+        // Each table checks one kind of NULL: the NULL id, the NULL field of a non-null struct (a
+        // NULL struct skips the field check, as in Spark), or the NULL struct itself.
+        val cases = Seq(
+          "top" -> "id INT NOT NULL, s STRUCT<a: INT>",
+          "nested" -> "id INT, s STRUCT<a: INT NOT NULL>",
+          "struct" -> "id INT, s STRUCT<a: INT> NOT NULL")
+        for ((name, schema) <- cases) {
+          val tableName = s"not_null_$name"
+          val table = s"$catalog.$ns.$tableName"
+          spark.sql(s"CREATE TABLE $table ($schema) USING iceberg")
+          // A failed write commits nothing, so both engines write into the same empty table.
+          val insert = s"INSERT INTO $table SELECT * FROM parquet.`$path`"
+          val (plans, cometError) = withSessionConf(CometConf.COMET_BATCH_SIZE.key -> Some("1")) {
+            withNativeEnabled(captureFailedPlans(spark)(spark.sql(insert)))
+          }
+          assert(
+            hasNativeWrite(plans) && hasNativeCheck(plans),
+            s"$name: expected the failing write to run natively:\n${plans.mkString("\n--\n")}")
+          // If the native writer opened data files before it failed, it removed them.
+          assert(parquetFiles(dataDir(tableName)).isEmpty, s"$name: files left after the failure")
+          withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+            assertSameNotNullViolation(
+              intercept[Throwable](spark.sql(insert)),
+              cometError.getOrElse(fail(s"$name: native write did not fail")))
+          }
+        }
+      }
+    }
+  }
+
+  // Spark's optimizer moves the write's projection below the local limit, so the check must run
+  // only on the rows the limit reads.
+  test("INSERT ... LIMIT into a NOT NULL column checks only the rows it writes") {
+    assumeNativeAcceleration()
+    withIcebergCatalog { _ =>
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        // One file, read in order, with a NULL well past the limit.
+        spark
+          .range(1, 21)
+          .selectExpr("CAST(IF(id = 11, NULL, id) AS INT) AS id")
+          .coalesce(1)
+          .write
+          .parquet(path)
+        for (aqe <- Seq(true, false)) {
+          withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
+            val name = s"limit_not_null_aqe_$aqe"
+            val sparkName = s"${name}_spark"
+            Seq(name, sparkName).foreach { t =>
+              spark.sql(s"CREATE TABLE $catalog.$ns.$t (id INT NOT NULL) USING iceberg")
+            }
+            def insert(t: String): Unit =
+              spark.sql(s"INSERT INTO $catalog.$ns.$t SELECT * FROM parquet.`$path` LIMIT 5")
+            val snapshot = withNativeEnabled(captureWrite(name)(insert(name)))
+            assertOneCommit(snapshot)
+            // The limit reads only some rows of the projection, so the check stays in Spark.
+            assert(
+              hasNativeWrite(snapshot.plans) && !hasNativeCheck(snapshot.plans),
+              s"AQE $aqe: expected a native write and the check in Spark. Plans:\n" +
+                snapshot.plans.mkString("\n--\n"))
+            withSQLConf(CometConf.COMET_ENABLED.key -> "false")(insert(sparkName))
+            checkAnswer(
+              spark.sql(s"SELECT * FROM $catalog.$ns.$name"),
+              spark.sql(s"SELECT * FROM $catalog.$ns.$sparkName").collect().toSeq)
+          }
+        }
+      }
+    }
+  }
+
+  // Spark folds the write's NOT NULL check into the aggregate. Under a LIMIT it checks only the
+  // groups the limit reads, so Comet leaves that aggregate to Spark; with no LIMIT it does not.
+  test("INSERT ... GROUP BY into a NOT NULL column checks only the groups it writes") {
+    assumeNativeAcceleration()
+    withIcebergCatalog { _ =>
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        // Group 50 is the only NULL. max over a string makes Spark use a sort aggregate, and one
+        // shuffle partition makes it emit the groups in key order, so LIMIT 5 never reads group 50.
+        // It is not the last group, which the native aggregate would hold back anyway.
+        spark
+          .range(100)
+          .selectExpr("CAST(id AS INT) AS k", "IF(id = 50, NULL, CAST(id AS STRING)) AS s")
+          .coalesce(1)
+          .write
+          .parquet(path)
+        def fallbackReasons(plans: Seq[SparkPlan]): Set[String] =
+          plans.flatMap(new ExtendedExplainInfo().getFallbackReasons(_)).toSet
+        for ((name, query) <- Seq(
+            "group_limit" -> s"SELECT k, max(s) FROM parquet.`$path` GROUP BY k LIMIT 5",
+            "group" -> s"SELECT k, max(s) FROM parquet.`$path` WHERE k <> 50 GROUP BY k")) {
+          val table = s"group_not_null_$name"
+          val sparkTable = s"${table}_spark"
+          Seq(table, sparkTable).foreach { t =>
+            spark.sql(s"CREATE TABLE $catalog.$ns.$t (k INT, m STRING NOT NULL) USING iceberg")
+          }
+          def insert(t: String): Unit = spark.sql(s"INSERT INTO $catalog.$ns.$t $query")
+          val snapshot = withSessionConf(SQLConf.SHUFFLE_PARTITIONS.key -> Some("1")) {
+            withNativeEnabled(captureWrite(table)(insert(table)))
+          }
+          assertOneCommit(snapshot)
+          val keptInSpark = fallbackReasons(snapshot.plans).exists(
+            _.contains(CometAssertNotNull.PartlyCheckedRowsReason))
+          assert(
+            keptInSpark == (name == "group_limit"),
+            s"$name: aggregate kept in Spark = $keptInSpark. Plans:\n" +
+              snapshot.plans.mkString("\n--\n"))
+          withSessionConf(
+            SQLConf.SHUFFLE_PARTITIONS.key -> Some("1"),
+            CometConf.COMET_ENABLED.key -> Some("false"))(insert(sparkTable))
+          checkAnswer(
+            spark.sql(s"SELECT * FROM $catalog.$ns.$table"),
+            spark.sql(s"SELECT * FROM $catalog.$ns.$sparkTable").collect().toSeq)
+        }
+      }
+    }
+  }
+
+  // With no exchange in between, Spark computes a projection planned below an OFFSET only for the
+  // rows the OFFSET keeps, so Comet leaves that projection to Spark. Spark 4.1 plans the write's
+  // projection below the OFFSET; Spark 3.5 and 4.0 plan the OFFSET first, so the projection only
+  // ever sees kept rows and may run natively.
+  test("INSERT ... OFFSET into a NOT NULL column checks only the rows it keeps") {
+    assumeNativeAcceleration()
+    withIcebergCatalog { _ =>
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        // One file, read in order, with a NULL in the first row, which the OFFSET skips.
+        spark
+          .range(1, 11)
+          .selectExpr("CAST(IF(id = 1, NULL, id) AS INT) AS id")
+          .coalesce(1)
+          .write
+          .parquet(path)
+        for ((name, clause) <- Seq(
+            "limit_offset" -> "LIMIT 3 OFFSET 1",
+            "offset" -> "OFFSET 1")) {
+          val table = s"offset_not_null_$name"
+          val sparkTable = s"${table}_spark"
+          Seq(table, sparkTable).foreach { t =>
+            spark.sql(s"CREATE TABLE $catalog.$ns.$t (id INT NOT NULL) USING iceberg")
+          }
+          // COALESCE(1) gives a single partition, so nothing shuffles before the OFFSET.
+          def insert(t: String): Unit =
+            spark.sql(
+              s"INSERT INTO $catalog.$ns.$t SELECT /*+ COALESCE(1) */ * FROM parquet.`$path` " +
+                clause)
+          // The write must succeed and match Spark: checking the skipped row would fail it.
+          val snapshot = withNativeEnabled(captureWrite(table)(insert(table)))
+          assertOneCommit(snapshot)
+          withSQLConf(CometConf.COMET_ENABLED.key -> "false")(insert(sparkTable))
+          checkAnswer(
+            spark.sql(s"SELECT * FROM $catalog.$ns.$table"),
+            spark.sql(s"SELECT * FROM $catalog.$ns.$sparkTable").collect().toSeq)
+        }
+      }
+    }
+  }
+
+  test("copy-on-write UPDATE into a NOT NULL column writes natively and matches Spark") {
+    assumeNativeAcceleration()
+    withIcebergCatalog { _ =>
+      val table = s"$catalog.$ns.cow_not_null"
+      spark.sql(s"""CREATE TABLE $table (id INT, v INT NOT NULL) USING iceberg
+        TBLPROPERTIES ('write.update.mode'='copy-on-write')""")
+      seedOneFile("cow_not_null", "(1, 10), (2, 20), (3, 30)")
+      // The copy-on-write scan runs in Spark, so the projection holding the check does too. Only
+      // the write is native here.
+      def nativeUpdate(update: String): WriteSnapshot = {
+        val snapshot = withNativeEnabled(captureWrite("cow_not_null")(spark.sql(update)))
+        assertOneCommit(snapshot)
+        assert(
+          hasNativeWrite(snapshot.plans),
+          s"expected a native write. Plans:\n${snapshot.plans.mkString("\n--\n")}")
+        snapshot
+      }
+      // NULLIF makes the assigned value nullable, so Spark checks it with AssertNotNull.
+      nativeUpdate(s"UPDATE $table SET v = nullif(v * 2, -1) WHERE id = 2")
+      checkAnswer(spark.sql(s"SELECT * FROM $table"), Seq(Row(1, 10), Row(2, 40), Row(3, 30)))
+      // Copy-on-write rewrites the whole file, so row 1 goes through the projection too. Spark's
+      // projection checks only updated rows: nullif(v, 10) is NULL for row 1, which is not
+      // updated, and the native write must still commit.
+      nativeUpdate(s"UPDATE $table SET v = nullif(v, 10) WHERE id = 3")
+      checkAnswer(spark.sql(s"SELECT * FROM $table"), Seq(Row(1, 10), Row(2, 40), Row(3, 30)))
+
+      val update = s"UPDATE $table SET v = nullif(v, 30) WHERE id = 3"
+      val (plans, cometError) = withNativeEnabled(captureFailedPlans(spark)(spark.sql(update)))
+      assert(
+        hasNativeWrite(plans),
+        s"expected the failing UPDATE to write natively:\n${plans.mkString("\n--\n")}")
+      withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+        assertSameNotNullViolation(
+          intercept[Throwable](spark.sql(update)),
+          cometError.getOrElse(fail("native UPDATE did not fail")))
+      }
+      checkAnswer(spark.sql(s"SELECT * FROM $table"), Seq(Row(1, 10), Row(2, 40), Row(3, 30)))
+    }
+  }
+
+  // Spark's plan is If(IsNull(s), NULL, named_struct('a', assertnotnull(s.a))), where the NULL
+  // branch has the target type and so a non-nullable field under a nullable struct.
+  test("a NULL struct written into a struct with a NOT NULL field runs natively") {
+    assumeNativeAcceleration()
+    withIcebergCatalog { _ =>
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        spark
+          .sql("""SELECT * FROM VALUES
+            (1, named_struct('a', 1, 'b', 'x')),
+            (2, CAST(NULL AS STRUCT<a: INT, b: STRING>)),
+            (3, named_struct('a', 3, 'b', CAST(NULL AS STRING))) AS t(id, s)""")
+          // One file, so the NULL struct shares a batch with structs the check does run on.
+          .coalesce(1)
+          .write
+          .parquet(path)
+        val table = s"$catalog.$ns.null_struct"
+        spark.sql(
+          s"CREATE TABLE $table (id INT, s STRUCT<a: INT NOT NULL, b: STRING>) USING iceberg")
+        val snapshot = withNativeEnabled {
+          captureWrite("null_struct") {
+            spark.sql(s"INSERT INTO $table SELECT * FROM parquet.`$path`")
+          }
+        }
+        assertOneCommit(snapshot)
+        assert(
+          hasNativeWrite(snapshot.plans) && hasNativeCheck(snapshot.plans),
+          s"expected a native write and check. Plans:\n${snapshot.plans.mkString("\n--\n")}")
+        checkAnswer(spark.sql(s"SELECT * FROM $table"), spark.read.parquet(path).collect().toSeq)
+      }
+    }
+  }
+
+  test("copy-on-write MERGE into a NOT NULL column matches Spark") {
+    assumeNativeAcceleration()
+    withIcebergCatalog { _ =>
+      withTempPath { dir =>
+        val table = s"$catalog.$ns.merge_not_null"
+        spark.sql(s"""CREATE TABLE $table (id INT, v INT NOT NULL) USING iceberg
+          TBLPROPERTIES ('write.merge.mode'='copy-on-write')""")
+        seedOneFile("merge_not_null", "(1, 10), (2, 20), (3, 30)")
+        // Parquet reads the source columns back as nullable, so Spark checks the assignments.
+        def source(name: String, rows: String): String = {
+          val path = new File(dir, name).getCanonicalPath
+          spark.sql(s"SELECT * FROM VALUES $rows AS t(id, v)").write.parquet(path)
+          path
+        }
+        def merge(path: String): String =
+          s"""MERGE INTO $table t USING parquet.`$path` s ON t.id = s.id
+             |WHEN MATCHED THEN UPDATE SET v = s.v
+             |WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)""".stripMargin
+        // The target is one file, so copy-on-write sends rows 1 and 3 through MERGE as well. They
+        // have no source row, so their source columns are NULL, and only matched rows may run the
+        // UPDATE assignment's check. On Spark 4.1 and later Comet keeps Spark's MergeRowsExec, so
+        // there the check is not a native expression.
+        val good = merge(source("good", "(2, 200), (4, 40)"))
+        val snapshot =
+          withSessionConf(CometConf.COMET_EXEC_MERGE_ROWS_ENABLED.key -> Some("true")) {
+            withNativeEnabled(captureWrite("merge_not_null")(spark.sql(good)))
+          }
+        assertOneCommit(snapshot)
+        assert(
+          hasNativeWrite(snapshot.plans) && (isSpark41Plus || hasNativeCheck(snapshot.plans)),
+          s"expected a native write and check. Plans:\n${snapshot.plans.mkString("\n--\n")}")
+        val expected = Seq(Row(1, 10), Row(2, 200), Row(3, 30), Row(4, 40))
+        checkAnswer(spark.sql(s"SELECT * FROM $table"), expected)
+
+        val bad = merge(source("bad", "(3, CAST(NULL AS INT))"))
+        val (plans, cometError) =
+          withSessionConf(CometConf.COMET_EXEC_MERGE_ROWS_ENABLED.key -> Some("true")) {
+            withNativeEnabled(captureFailedPlans(spark)(spark.sql(bad)))
+          }
+        assert(
+          hasNativeWrite(plans) && (isSpark41Plus || hasNativeCheck(plans)),
+          s"expected the failing MERGE to run natively:\n${plans.mkString("\n--\n")}")
+        withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+          assertSameNotNullViolation(
+            intercept[Throwable](spark.sql(bad)),
+            cometError.getOrElse(fail("native MERGE did not fail")))
+        }
+        checkAnswer(spark.sql(s"SELECT * FROM $table"), expected)
       }
     }
   }
@@ -5194,10 +5611,7 @@ class CometIcebergWriteActionSuite
   }
 
   private def assertExactlyOneCommit(snapshot: WriteSnapshot): Unit = {
-    assert(
-      snapshot.snapshotDelta == 1L,
-      s"expected exactly 1 new Iceberg snapshot, got ${snapshot.snapshotDelta}. Plans:\n" +
-        snapshot.plans.mkString("\n--\n"))
+    assertOneCommit(snapshot)
     val (commits, writes) = collectIcebergWriteOps(snapshot.plans)
     assert(
       commits.nonEmpty,
@@ -5512,6 +5926,30 @@ class CometIcebergWriteActionSuite
     }
     writes
   }
+
+  /** Appends `rows` of `(id, v)` to the table as a single data file. */
+  private def seedOneFile(tableName: String, rows: String): Unit = {
+    spark
+      .sql(s"SELECT * FROM VALUES $rows AS t(id, v)")
+      .coalesce(1)
+      .writeTo(s"$catalog.$ns.$tableName")
+      .append()
+    assert(parquetFiles(dataDir(tableName)).size == 1, s"$tableName: expected one data file")
+  }
+
+  /** One new snapshot. Unlike [[assertExactlyOneCommit]], the write may be native. */
+  private def assertOneCommit(snapshot: WriteSnapshot): Unit =
+    assert(
+      snapshot.snapshotDelta == 1L,
+      s"expected exactly 1 new Iceberg snapshot, got ${snapshot.snapshotDelta}. Plans:\n" +
+        snapshot.plans.mkString("\n--\n"))
+
+  private def hasNativeWrite(plans: Seq[SparkPlan]): Boolean =
+    plans.exists(p => collectWithSubqueries(p) { case e: CometIcebergWriteExec => e }.nonEmpty)
+
+  /** Spark's own projection also prints `assertnotnull`, so ask Comet how it ran the check. */
+  private def hasNativeCheck(plans: Seq[SparkPlan]): Boolean =
+    plans.exists(p => new ExtendedExplainInfo().getNativeExpressions(p).contains("assertnotnull"))
 
   private def assertNativeWriteEngages(tableName: String, expectedIds: Seq[Int])(
       action: => Unit): Unit = {

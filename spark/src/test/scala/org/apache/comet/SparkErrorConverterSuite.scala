@@ -24,6 +24,9 @@ import java.time.DateTimeException
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.{SparkException, SparkThrowable}
+import org.apache.spark.sql.catalyst.expressions.Literal
+import org.apache.spark.sql.catalyst.expressions.objects.AssertNotNull
+import org.apache.spark.sql.types.IntegerType
 
 import org.apache.comet.CometSparkSessionExtensions.isSpark40Plus
 
@@ -44,6 +47,31 @@ class SparkErrorConverterSuite extends AnyFunSuite {
       assert(
         error.getMessage.contains(
           s"Use '$function' to tolerate overflow and return NULL instead."))
+    }
+  }
+
+  test("NotNullAssertViolation matches the error Spark's AssertNotNull throws") {
+    // Paths include a deep nested field and non-ASCII names, as Spark builds them for writes.
+    for (path <- Seq(
+        Nil,
+        Seq("col_1"),
+        Seq("s", "a"),
+        Seq("m", "value", "element", "x"),
+        Seq("列_1", "😀 field"))) {
+      val expected = intercept[Throwable](AssertNotNull(Literal(null, IntegerType), path).eval())
+      val actual = SparkErrorConverter
+        .convertErrorType(
+          "NotNullAssertViolation",
+          "NOT_NULL_ASSERT_VIOLATION",
+          Map("walkedTypePath" -> path.mkString("\n", "\n", "\n")),
+          Array.empty,
+          "")
+        .getOrElse(fail("Expected NotNullAssertViolation to be converted"))
+      assert(actual.getClass == expected.getClass)
+      assert(actual.getMessage == expected.getMessage)
+      if (isSpark40Plus) {
+        assert(actual.asInstanceOf[SparkThrowable].getErrorClass == "NOT_NULL_ASSERT_VIOLATION")
+      }
     }
   }
 
