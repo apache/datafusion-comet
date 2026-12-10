@@ -166,9 +166,19 @@ fn nullable(a: &ArrayRef, i: usize) -> Option<i32> {
     (!a.is_null(i)).then(|| a.value(i))
 }
 async fn evaluate(input: Vec<RecordBatch>, deny_growth: bool) -> States {
+    evaluate_limit(input, deny_growth, 0, 0, 0).await
+}
+
+async fn evaluate_limit(
+    input: Vec<RecordBatch>,
+    deny_growth: bool,
+    limit: usize,
+    proofs: usize,
+    skipped: usize,
+) -> States {
     let rows = input.iter().map(RecordBatch::num_rows).sum::<usize>();
     let agg = aggregate(input, 1);
-    let plan = Arc::new(RollupExec::try_new(&agg).unwrap());
+    let plan = Arc::new(RollupExec::try_new(&agg, limit).unwrap());
     let pool = Arc::new(Pressure {
         pool: GreedyMemoryPool::new(512 << 20),
         deny_growth,
@@ -188,6 +198,8 @@ async fn evaluate(input: Vec<RecordBatch>, deny_growth: bool) -> States {
     let metric = |s| m.sum_by_name(s).map(|v| v.as_usize()).unwrap_or(0);
     assert_eq!(metric("rollup_input_rows"), rows);
     assert_eq!(metric("rollup_fallbacks"), usize::from(deny_growth));
+    assert_eq!(metric("rollup_proofs"), proofs);
+    assert_eq!(metric("rollup_pruned_rows"), skipped);
     let mut states = States::new();
     for b in output {
         let sum = b
@@ -248,5 +260,73 @@ async fn pressure_replays_prefix_and_unread_tail_once() {
 #[test]
 fn duplicate_grouping_ids_cannot_distinguish_real_nulls() {
     let agg = aggregate(vec![batch(&[(Some(1), None, Some(1))])], 0);
-    assert!(RollupExec::try_new(&agg).is_none());
+    assert!(RollupExec::try_new(&agg, 0).is_none());
+}
+
+#[tokio::test]
+async fn skipped_rows_and_previously_accumulated_groups_contribute_once() {
+    let first = batch(&[
+        (Some(1), None, Some(10)),
+        (None, None, Some(8)),
+        (None, Some(2), Some(5)),
+        (Some(1), None, Some(-3)),
+    ]);
+    let later = batch(&[
+        (Some(1), Some(1), Some(999)),
+        (Some(2), Some(1), Some(20)),
+        (None, None, Some(-2)),
+        (Some(2), Some(1), None),
+    ]);
+    let input = vec![first, later.slice(1, 3)];
+    let mut expected = evaluate(input.clone(), false).await;
+    expected.retain(|k, _| k.0.is_none());
+    assert_eq!(expected[&(None, None, 3)], Some(38));
+    assert_eq!(evaluate_limit(input, false, 2, 1, 2).await, expected);
+}
+
+#[tokio::test]
+async fn repeated_keys_do_not_invent_groups() {
+    let repeated = batch(&[(None, Some(1), Some(9)), (Some(1), None, None)]);
+    let input = vec![repeated.clone(), repeated];
+    let all = evaluate(input.clone(), false).await;
+    assert_eq!(evaluate_limit(input, false, 2, 0, 0).await, all);
+}
+
+#[tokio::test]
+async fn null_measures_keep_the_grand_total_empty() {
+    let input = vec![
+        batch(&[(None, None, None), (None, Some(2), None)]),
+        batch(&[(Some(4), None, None)]),
+    ];
+    let states = evaluate_limit(input, false, 2, 1, 1).await;
+    assert_eq!(states[&(None, None, 3)], None);
+}
+
+#[tokio::test]
+async fn pressure_after_pruning_preserves_the_extra_grand_total() {
+    let more = (0..200)
+        .map(|i| (None, Some(i), Some(1)))
+        .collect::<Vec<_>>();
+    let input = vec![
+        batch(&[(None, None, Some(8)), (None, Some(2), Some(5))]),
+        batch(&[(Some(1), None, Some(20)), (Some(2), None, Some(-3))]),
+        batch(&more),
+        batch(&[(Some(2), None, Some(-2)), (None, None, None)]),
+    ];
+    let mut expected = evaluate(input.clone(), false).await;
+    let mut actual = evaluate_limit(input, true, 2, 1, 2).await;
+    expected.retain(|k, _| k.0.is_none());
+    actual.retain(|k, _| k.0.is_none());
+    assert_eq!(actual, expected);
+    assert_eq!(actual[&(None, None, 3)], Some(228));
+}
+
+#[test]
+fn only_a_complete_prefix_chain_with_a_bounded_limit_qualifies() {
+    let agg = aggregate(vec![batch(&[(Some(1), None, Some(1))])], 1);
+    let plan = RollupExec::try_new(&agg, 4097).unwrap();
+    assert_eq!(plan.prune_limit, 0);
+    let mut swapped = (*plan.spec).clone();
+    swapped.levels[1].keys = vec![1];
+    assert_eq!(super::pruning::Pruning::checked_limit(&swapped, 2), 0);
 }

@@ -970,6 +970,8 @@ message HashAggregate {
   bool dynamic_filter_enabled = 10;
   // The driver proved that every subset of every decimal SUM fits across all maps.
   bool rollup_sum_safe = 12;
+  // Certified NULLS FIRST limit for this specific rollup consumer. Zero disables pruning.
+  uint32 rollup_prune_limit = 13;
 }
 
 message Limit {

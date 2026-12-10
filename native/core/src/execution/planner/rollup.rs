@@ -19,6 +19,7 @@
 //! Only one level consumes raw input. No copies of input batches are retained.
 
 mod ordered;
+mod pruning;
 #[cfg(test)]
 mod tests;
 
@@ -52,10 +53,12 @@ use datafusion::{
     },
 };
 use futures::{stream, TryStreamExt};
+use pruning::Pruning;
 use std::{collections::VecDeque, fmt::Formatter, sync::Arc, time::Instant};
 
 #[derive(Debug, Clone)]
 pub(super) struct RollupExec {
+    prune_limit: usize,
     input: Arc<dyn ExecutionPlan>,
     spec: Arc<RollupSpec>,
     sums: Vec<Arc<AggregateFunctionExpr>>,
@@ -64,9 +67,10 @@ pub(super) struct RollupExec {
 }
 
 impl RollupExec {
-    pub(super) fn try_new(agg: &AggregateExec) -> Option<Self> {
+    pub(super) fn try_new(agg: &AggregateExec, prune_limit: usize) -> Option<Self> {
         let (spec, input) = recognize(agg)?;
         Some(Self {
+            prune_limit: Pruning::checked_limit(&spec, prune_limit),
             input,
             spec: Arc::new(spec),
             sums: agg.aggr_expr().to_vec(),
@@ -80,8 +84,9 @@ impl DisplayAs for RollupExec {
     fn fmt_as(&self, _: DisplayFormatType, f: &mut Formatter) -> std::fmt::Result {
         write!(
             f,
-            "CometHierarchicalRollupExec: levels={}",
-            self.spec.levels.len()
+            "CometHierarchicalRollupExec: levels={}, prune_limit={}",
+            self.spec.levels.len(),
+            self.prune_limit
         )
     }
 }
@@ -128,6 +133,8 @@ impl ExecutionPlan for RollupExec {
         let counter = |name| MetricBuilder::new(&self.metrics).counter(name, partition);
         counter("rollup_tasks").add(1);
         let stream = RollupStream {
+            pruning: (self.prune_limit > 0)
+                .then(|| Pruning::new(self.prune_limit, &self.metrics, partition)),
             input,
             spec: Arc::clone(&self.spec),
             sums: self.sums.clone(),
@@ -398,6 +405,7 @@ impl Drain {
 }
 
 struct RollupStream {
+    pruning: Option<Pruning>,
     input: SendableRecordBatchStream,
     spec: Arc<RollupSpec>,
     sums: Vec<Arc<AggregateFunctionExpr>>,
@@ -429,6 +437,10 @@ impl RollupStream {
             let mut drain = table.drain(level)?;
             let parents: usize = self.pending.iter().map(|b| b.size).sum();
             let pending = parents + self.ids.capacity() * size_of::<usize>();
+            // Prune only at EOF. The ordered fallback must consume the original prefix.
+            if level == 0 && self.done {
+                self.prune_leaf(&mut drain, pending)?;
+            }
             // Account for the drain pinned on both sides of the handoff and
             // the writer's row indices. The next grouping level can be much
             // smaller, so charge its actual growth in absorb instead of
@@ -498,7 +510,6 @@ impl RollupStream {
             return internal_err!("Missing rollup table");
         };
         if level == 0 {
-            self.inputs.add(batch.num_rows());
             table.intern(batch, &self.spec.sources, &mut self.ids)?;
             for (sum, &i) in table.sums.iter_mut().zip(&self.spec.arguments) {
                 let col = batch.column(i);
@@ -546,7 +557,9 @@ impl RollupStream {
                 if let Some(b) = &batch {
                     self.baseline.record_output(b.num_rows());
                 } else {
-                    self.baseline.done();
+                    self.ordered = None;
+                    self.done = true;
+                    return self.finish();
                 }
                 return Ok(batch);
             }
@@ -575,14 +588,18 @@ impl RollupStream {
                 return Ok(Some(out));
             }
             if self.done {
-                self.baseline.done();
-                return Ok(None);
+                return self.finish();
             }
             let batch = self.input.try_next().await?;
             let _timer = elapsed.timer();
             if let Some(batch) = batch {
                 if self.certified(&batch)? {
-                    self.absorb(0, &batch)?;
+                    self.inputs.add(batch.num_rows());
+                    if self.pruning.is_some() {
+                        self.absorb_candidates(&batch)?;
+                    } else {
+                        self.absorb(0, &batch)?;
+                    }
                 } else {
                     self.ordered = Some(self.resume_in_order(Some(batch))?);
                 }

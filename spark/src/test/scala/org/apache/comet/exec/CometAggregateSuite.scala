@@ -3279,6 +3279,65 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
     }
   }
 
+  test("hierarchical rollup prunes only after a task proves a NULLS FIRST limit") {
+    // Only the first range partition has enough distinct null-leading groups.
+    val grouped =
+      """SELECT a, b, sum(v) AS m
+        |FROM (SELECT if(id < 8, null, id % 9) a, id % 11 b,
+        |             cast(id + 1 as decimal(18,2)) v
+        |      FROM range(0, 1024, 1, 4)) t
+        |GROUP BY ROLLUP(a, b)""".stripMargin
+    val limit = " ORDER BY a NULLS FIRST, b, m LIMIT 4"
+    val ranked = "SELECT * FROM (SELECT *, rank() OVER (PARTITION BY a ORDER BY m DESC) " +
+      s"AS pos FROM ($grouped) g) w WHERE pos <= "
+    val flag = CometConf.COMET_EXEC_AGGREGATE_HIERARCHICAL_ROLLUP_ORDERED_LIMIT_ENABLED.key
+    for (adaptive <- Seq(false, true)) {
+      withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+        SQLConf.SHUFFLE_PARTITIONS.key -> "4",
+        SQLConf.ANSI_ENABLED.key -> "true",
+        CometConf.COMET_EXEC_RANGE_ENABLED.key -> "true",
+        CometConf.COMET_SHUFFLE_ENABLED.key -> "true",
+        CometConf.COMET_SHUFFLE_MODE.key -> "native",
+        CometConf.COMET_EXEC_AGGREGATE_HIERARCHICAL_ROLLUP_ENABLED.key -> "true",
+        flag -> "true") {
+        for (query <- Seq(grouped + limit, ranked + "4" + limit)) {
+          val (_, plan) = checkSparkAnswer(query)
+          val proofs = collect(plan) { case a: CometHashAggregateExec =>
+            a.metrics.get("rollup_proofs").map(_.value).getOrElse(0L)
+          }.sum
+          assert(proofs == 1, plan)
+          if (!adaptive) {
+            val exchanges = collect(plan) { case e: CometShuffleExchangeExec => e }
+            assert(exchanges.size == (if (query.startsWith(ranked)) 2 else 1), plan)
+            exchanges.foreach { e =>
+              assert(e.orderedRollupLimit == 4)
+              assert(e.canonicalized != e.copy(orderedRollupLimit = 0).canonicalized)
+              assert(e.canonicalized != e.copy(orderedRollupLimit = 5).canonicalized)
+            }
+          }
+        }
+
+        if (!adaptive) {
+          val guarded = Seq(
+            grouped + limit.replace("FIRST", "LAST"),
+            grouped + limit.replace("LIMIT 4", "LIMIT 4097"),
+            grouped + limit + " OFFSET 1",
+            grouped + " HAVING sum(v) > 1" + limit,
+            ranked + "3" + limit)
+          guarded.foreach { query =>
+            val plan = sql(query).queryExecution.executedPlan
+            assert(
+              plan.collect {
+                case e: CometShuffleExchangeExec if e.orderedRollupLimit > 0 => e
+              }.isEmpty,
+              plan)
+          }
+        }
+      }
+    }
+  }
+
   test("skip partial aggregation preserves post-shuffle distinct") {
     val writers = 8
     val rowsPerWriter = 300L

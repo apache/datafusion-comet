@@ -50,7 +50,7 @@ import org.apache.comet.util.ClassLoaders
  * distinct grouping ID per level, so one source row contributes at most once to a given group.
  */
 private[comet] object RollupSafety extends Logging {
-  def certify(child: CometNativeExec): Operator = {
+  def certify(child: CometNativeExec, orderedLimit: Int): Operator = {
     val op = child.nativeOp
     if (!op.hasHashAgg ||
       !CometConf.COMET_EXEC_AGGREGATE_HIERARCHICAL_ROLLUP_ENABLED.get(child.conf)) {
@@ -81,7 +81,10 @@ private[comet] object RollupSafety extends Logging {
       }
       val safe = bound.exists { case (n, limit) => n >= 0 && n <= limit }
       if (safe) {
-        op.toBuilder.setHashAgg(op.getHashAgg.toBuilder.setRollupSumSafe(true)).build()
+        op.toBuilder
+          .setHashAgg(
+            op.getHashAgg.toBuilder.setRollupSumSafe(true).setRollupPruneLimit(orderedLimit))
+          .build()
       } else op
     } catch {
       // Missing optional dependencies, discovery errors and failed proofs disable the rewrite.

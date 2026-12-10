@@ -248,6 +248,26 @@ keys can increase memory pressure. Check the SQL metrics for hierarchical rollup
 rows entering the rollup and rollups resuming ordered aggregation. Under pressure, a task can
 resume ordinary aggregation from its accumulated states and unread input.
 
+### Ordered Limits on Rollups
+
+Also set `spark.comet.exec.aggregate.hierarchicalRollup.orderedLimit.enabled=true` to
+let a task stop building groups that cannot appear in an ordered result. This setting
+is disabled by default. It requires a complete rollup with one decimal `SUM`, native
+shuffle and a limit of at most 4,096 rows with no offset. The order must start with
+the first grouping column, with nulls first. A `RANK` filter can intervene if its
+partition is that same column and its cutoff is at least the limit.
+
+For example, consider `ROLLUP(region, store) ORDER BY region NULLS FIRST, store LIMIT 10`.
+Once a task has ten different stores with a missing region, the final result can be
+filled entirely by rows with a null region. Sales with a known region still count
+toward the grand total. Comet accumulates their sum separately and sends one extra
+grand-total state to the final aggregate. Other tasks can keep all their groups.
+
+Check the SQL metrics for tasks proving the ordered limit and input rows used only for
+the grand total. The latter counts rows skipped during ingestion. It excludes groups
+discarded when the task finishes. If no task finds enough groups, the query still pays
+for tracking distinct groups and saves no aggregation work.
+
 ## MIN/MAX Reader Filtering
 
 For a Parquet table `events` with a `BIGINT` column `event_id`, enable reader filtering before

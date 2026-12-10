@@ -363,6 +363,12 @@ object CometMetricNode {
   def aggregateMetrics(sc: SparkContext): Map[String, SQLMetric] = {
     Map(
       "rollup_tasks" -> SQLMetrics.createMetric(sc, "hierarchical rollup executions"),
+      "rollup_pruned_rows" -> SQLMetrics.createMetric(
+        sc,
+        "input rows used only for the grand total"),
+      "rollup_proofs" -> SQLMetrics.createMetric(sc, "tasks proving the ordered limit"),
+      "rollup_witness_rows" -> SQLMetrics.createMetric(sc, "rows checked for distinct groups"),
+      "rollup_side_states" -> SQLMetrics.createMetric(sc, "additional grand totals"),
       "rollup_input_rows" -> SQLMetrics.createMetric(sc, "rows entering the rollup"),
       "rollup_merge_rows" -> SQLMetrics.createMetric(sc, "child states merged into subtotals"),
       "rollup_flushes" -> SQLMetrics.createMetric(sc, "rollup flushes before end of input"),

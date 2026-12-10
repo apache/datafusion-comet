@@ -295,7 +295,7 @@ impl OperatorBuilder for HashAggBuilder {
             && !has_partial_merge
             && mode == DFAggregateMode::Partial
         {
-            super::rollup::RollupExec::try_new(&aggregate)
+            super::rollup::RollupExec::try_new(&aggregate, agg.rollup_prune_limit as usize)
         } else {
             None
         };
