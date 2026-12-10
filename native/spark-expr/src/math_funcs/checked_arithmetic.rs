@@ -106,8 +106,8 @@ where
 }
 
 /// Wrapping `+`, `-` and `*` that also report whether they overflowed, written
-/// so that LLVM vectorizes a loop over them. This mirrors `OverflowingOp` in
-/// arrow-arith, which is private.
+/// so that LLVM vectorizes a loop over them. This mirrors the private
+/// `OverflowingOp` that apache/arrow-rs#12058 adds to arrow-arith.
 ///
 /// The signed `overflowing_add` and `overflowing_sub` lower to
 /// `llvm.sadd.with.overflow` and `llvm.ssub.with.overflow`, which LLVM doesn't
@@ -154,8 +154,8 @@ macro_rules! signed_mul_overflowing {
     }};
     // Widened to `i128`, an `i64` multiply stays a scalar `imul` on x86-64, and
     // LLVM packs each row's overflow flag into vector registers around it,
-    // which made the loop slower than the checked kernel with
-    // `-C target-cpu=x86-64-v3`.
+    // which measured 0.65x of arrow-rs's checked kernel with
+    // `-C target-cpu=x86-64-v3` (apache/arrow-rs#12058).
     ($l:expr, $r:expr, $t:ty) => {
         $l.overflowing_mul($r)
     };
@@ -176,8 +176,19 @@ where
         ColumnarValue::Array(array) => Ok((Arc::clone(array), false)),
         ColumnarValue::Scalar(scalar) => Ok::<_, DataFusionError>((scalar.to_array()?, true)),
     };
+    fn primitive<T: ArrowPrimitiveType>(
+        array: &ArrayRef,
+    ) -> Result<&PrimitiveArray<T>, DataFusionError> {
+        array.as_primitive_opt::<T>().ok_or_else(|| {
+            DataFusionError::Internal(format!(
+                "try arithmetic expected {} but got {}",
+                T::DATA_TYPE,
+                array.data_type()
+            ))
+        })
+    }
     let ((l, l_s), (r, r_s)) = (datum(left)?, datum(right)?);
-    let (l, r) = (l.as_primitive::<T>(), r.as_primitive::<T>());
+    let (l, r) = (primitive::<T>(&l)?, primitive::<T>(&r)?);
     let array = match op {
         MathOp::Add => overflowing_op(l, l_s, r, r_s, T::Native::add_overflowing)?,
         MathOp::Sub => overflowing_op(l, l_s, r, r_s, T::Native::sub_overflowing)?,
@@ -280,10 +291,10 @@ fn memory_error(e: TryReserveError) -> DataFusionError {
 /// This intentional `inline(never)` keeps `overflow` in a register. Inlined
 /// into a large caller under thin LTO, LLVM can keep the flag in memory and
 /// load and store it on every row, which serializes the loop and keeps it
-/// from vectorizing (apache/arrow-rs#12058). arrow-rs writes into the `Vec`'s
-/// spare capacity with `unsafe` because `collect` left its loop out of line
-/// for rescaled `Decimal128` add on aarch64. The integer loops here vectorize
-/// with `extend` on `neoverse-n1` and `x86-64-v3`.
+/// from vectorizing (apache/arrow-rs#12058). Unlike arrow-rs, this collects
+/// with `extend` instead of an `unsafe` loop over the spare capacity, because
+/// every instance here keeps the flag in a register with `extend` in release
+/// builds for `neoverse-n1` and `x86-64-v3`. All but `i64` `mul` vectorize.
 #[inline(never)]
 fn collect_overflowing<N>(
     iter: impl ExactSizeIterator<Item = (N, bool)>,
@@ -989,6 +1000,11 @@ mod tests {
             check_try_against_i128::<T>(scalar(None), pool_array.clone(), op, n);
             check_try_against_i128::<T>(pool_array.clone(), scalar(None), op, n);
             check_try_against_i128::<T>(scalar(None), scalar(Some(1)), op, 1);
+            let empty = array(&[]);
+            check_try_against_i128::<T>(empty.clone(), empty.clone(), op, 0);
+            check_try_against_i128::<T>(empty.clone(), scalar(Some(1)), op, 0);
+            check_try_against_i128::<T>(scalar(Some(1)), empty.clone(), op, 0);
+            check_try_against_i128::<T>(empty, scalar(None), op, 0);
         }
 
         // One overflowing row moved through a sliced batch of 300 rows, valid and null, in each
@@ -1035,6 +1051,21 @@ mod tests {
                     check_try_against_i128::<T>(scalar(Some(a)), r, op, LEN);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_try_invalid_operands_error() {
+        let int32 = |v: Vec<i32>| ColumnarValue::Array(Arc::new(Int32Array::from(v)) as ArrayRef);
+        for op in [MathOp::Add, MathOp::Sub, MathOp::Mul] {
+            let lengths = [int32(vec![1, 2]), int32(vec![1])];
+            assert!(
+                checked_arithmetic_internal(&lengths, &DataType::Int32, op, EvalMode::Try).is_err()
+            );
+            let types = [int32(vec![1]), int32(vec![2])];
+            assert!(
+                checked_arithmetic_internal(&types, &DataType::Int64, op, EvalMode::Try).is_err()
+            );
         }
     }
 

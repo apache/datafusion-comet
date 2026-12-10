@@ -192,27 +192,11 @@ fn try_benchmarks(c: &mut Criterion) {
             }
         }
 
-        let (l, r) = try_operands(Overflow::None, true, max, to_array);
+        let (l, _) = try_operands(Overflow::None, true, max, to_array);
         let scalar = ScalarValue::Int64(Some(42)).cast_to(&data_type).unwrap();
-        let args = [
-            ColumnarValue::Array(Arc::clone(&l)),
-            ColumnarValue::Scalar(scalar),
-        ];
+        let args = [ColumnarValue::Array(l), ColumnarValue::Scalar(scalar)];
         group.bench_function(format!("try_add_{ty}_scalar_right_with_nulls"), |b| {
             b.iter(|| black_box(checked_add(black_box(&args), &data_type, EvalMode::Try)))
-        });
-
-        // try_add(try_add(a, b), c): the second call reads what the first left in null slots.
-        let args = [
-            ColumnarValue::Array(l),
-            ColumnarValue::Array(Arc::clone(&r)),
-        ];
-        group.bench_function(format!("try_add_{ty}_chained_with_nulls"), |b| {
-            b.iter(|| {
-                let sum = checked_add(black_box(&args), &data_type, EvalMode::Try).unwrap();
-                let args = [sum, ColumnarValue::Array(Arc::clone(&r))];
-                black_box(checked_add(&args, &data_type, EvalMode::Try))
-            })
         });
     }
     group.finish();
