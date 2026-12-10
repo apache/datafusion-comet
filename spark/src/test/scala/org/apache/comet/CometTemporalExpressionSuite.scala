@@ -59,6 +59,49 @@ class CometTemporalExpressionSuite extends CometTestBase with AdaptiveSparkPlanH
       .getOrElse(
         fail(s"No SparkThrowable in cause chain: ${causeChain(error).map(_.getClass.getName)}"))
 
+  test("make_date evaluates only rows requested from a prepared QueryExecution") {
+    withTempPath { path =>
+      withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+        spark
+          .range(0L, 2L, 1L, 1)
+          .selectExpr("if(id = 0, 2024, 6000000) AS y", "if(id = 0, 1, 13) AS m")
+          .write
+          .parquet(path.getCanonicalPath)
+      }
+
+      val cases = Seq(
+        (true, "2024, m", "MonthOfYear"),
+        (true, "y, 1", "ARITHMETIC_OVERFLOW"),
+        (false, "y, 1", "ARITHMETIC_OVERFLOW"))
+      for {
+        (ansi, args, error) <- cases
+        adaptive <- Seq(false, true)
+      } {
+        withSQLConf(
+          SQLConf.ANSI_ENABLED.key -> ansi.toString,
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+          CometConf.COMET_BATCH_SIZE.key -> "8192") {
+          val source = spark.read.parquet(path.getCanonicalPath)
+          // Give AQE an actual stage and keep both years in one partition.
+          val input = if (adaptive) source.repartition(1) else source
+          val dates = input.selectExpr(s"unix_date(make_date($args, 1)) AS d")
+          for (limited <- Seq(false, true)) {
+            val df = if (limited) dates.limit(2) else dates
+            val plan = df.queryExecution.executedPlan
+            val rows = df.queryExecution.toRdd
+            assert(rows.take(1).head.getInt(0) == 19723, plan.treeString)
+            assert(collect(plan) { case p: CometProjectExec => p }.nonEmpty, plan.treeString)
+            if (limited && !adaptive) {
+              assert(plan.exists(_.isInstanceOf[CometLocalLimitExec]), plan.treeString)
+            }
+            val failure = intercept[Exception](rows.count())
+            assert(causeChain(failure).exists(_.toString.contains(error)))
+          }
+        }
+      }
+    }
+  }
+
   test("make_date does not evaluate an invalid row beyond a partial consumer") {
     import testImplicits._
 
@@ -102,6 +145,9 @@ class CometTemporalExpressionSuite extends CometTestBase with AdaptiveSparkPlanH
               assert(df.collect().toSeq == expected)
 
               val unlimited = query.stripSuffix(" LIMIT 1")
+              val generated =
+                sql("SELECT explode(array(make_date(2024, m, 1))) FROM make_date_limit")
+              assert(generated.queryExecution.toRdd.take(1).head.getInt(0) == 19723)
               val partialConsumers: Seq[(String, DataFrame => Seq[Row])] = Seq(
                 ("RDD.take", df => df.rdd.take(1).toSeq),
                 (
@@ -127,6 +173,10 @@ class CometTemporalExpressionSuite extends CometTestBase with AdaptiveSparkPlanH
                 expected = sql(yearQuery).collect().toSeq
               }
               assert(expected.size == 1 && expected.head.getInt(1) == 19723)
+              withSQLConf(CometConf.getExprEnabledConfigKey("MakeDate") -> "false") {
+                val uncapped = sql(yearQuery.trim.stripSuffix("LIMIT 1"))
+                assert(uncapped.queryExecution.toRdd.take(1).head.getInt(1) == 19723)
+              }
               val yearDf = sql(yearQuery)
               assert(yearDf.collect().toSeq == expected)
               val yearPlan = stripAQEPlan(yearDf.queryExecution.executedPlan)

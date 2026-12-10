@@ -28,7 +28,7 @@ import org.apache.spark.sql.comet.{CometCollectLimitExec, CometColumnarToRowExec
 import org.apache.spark.sql.comet.execution.shuffle.{CometColumnarShuffle, CometShuffleExchangeExec}
 import org.apache.spark.sql.comet.shims.{MapInBatchInfo, ShimCometMapInBatch}
 import org.apache.spark.sql.comet.util.Utils.containsVariantType
-import org.apache.spark.sql.execution.{ColumnarToRowExec, RowToColumnarExec, SparkPlan}
+import org.apache.spark.sql.execution.{CollectMetricsExec, ColumnarToRowExec, RowToColumnarExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.QueryStageExec
 import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
 
@@ -91,6 +91,9 @@ case class EliminateRedundantTransitions(session: SparkSession)
     val containsCometPlanMemo = new IdentityHashMap[SparkPlan, java.lang.Boolean]()
 
     val eliminatedPlan = stripIcebergWriteInputTransition(plan) transformUp {
+      // Keep the registered Spark observation in place when an iterator needs a row projection.
+      case observation: CollectMetricsExec if !observation.supportsColumnar =>
+        observation.withNewChildren(Seq(MakeDateEvaluation.guardRowIterator(observation.child)))
       case ColumnarToRowExec(shuffleExchangeExec: CometShuffleExchangeExec)
           if plan.conf.adaptiveExecutionEnabled =>
         shuffleExchangeExec
@@ -178,7 +181,7 @@ case class EliminateRedundantTransitions(session: SparkSession)
         s.withNewChildren(Seq(child))
     }
 
-    eliminatedPlan match {
+    val result = eliminatedPlan match {
       case ColumnarToRowExec(child: CometCollectLimitExec) =>
         child
       case CometColumnarToRowExec(child: CometCollectLimitExec) =>
@@ -186,6 +189,7 @@ case class EliminateRedundantTransitions(session: SparkSession)
       case other =>
         other
     }
+    MakeDateEvaluation.guardRowIterator(result)
   }
 
   /**
