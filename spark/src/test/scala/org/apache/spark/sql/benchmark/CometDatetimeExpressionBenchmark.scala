@@ -19,7 +19,10 @@
 
 package org.apache.spark.sql.benchmark
 
+import java.io.ByteArrayOutputStream
+
 import org.apache.spark.benchmark.Benchmark
+import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.expressions.MakeDate
 import org.apache.spark.sql.catalyst.optimizer.BuildRight
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.{withDefaultTimeZone, LA}
@@ -59,27 +62,17 @@ object CometDatetimeExpressionBenchmark extends CometBenchmarkBase {
         spark.read.parquet(probePath).createOrReplaceTempView("make_date_probe")
         spark.read.parquet(buildPath).createOrReplaceTempView("make_date_build")
 
-        val queries = Seq(
-          (
-            "MakeDate - LIMIT 10",
-            "SELECT make_date(y, m, d) AS dt FROM make_date_probe LIMIT 10",
-            true),
-          (
-            "MakeDate - broadcast join probe projection",
-            """SELECT /*+ BROADCAST(b) */ p.dt, b.k
-              |FROM (SELECT k, make_date(y, m, d) AS dt FROM make_date_probe) p
-              |JOIN make_date_build b ON p.k = b.k""".stripMargin,
-            false))
         val modes = Seq(
           ("Spark", false, true),
           ("Comet (default)", true, true),
           ("Comet (operator fallback disabled)", true, false))
-        queries.foreach { case (name, query, limited) =>
-          val benchmark = new Benchmark(
-            name,
-            if (limited) 10L else values.toLong,
-            minNumIters = 5,
-            output = output)
+
+        def benchmarkConsumer(
+            name: String,
+            query: String,
+            rows: Int,
+            checkJoinProbe: Boolean = false)(consume: DataFrame => Unit): Unit = {
+          val benchmark = new Benchmark(name, rows.toLong, minNumIters = 5, output = output)
           benchmark.out.println(
             s"Input: $values probe rows, 1024 build rows, ${spark.sparkContext.master}, AQE off")
           benchmark.out.println(query)
@@ -91,23 +84,13 @@ object CometDatetimeExpressionBenchmark extends CometBenchmarkBase {
               CometConf.COMET_EXEC_ENABLED.key -> comet.toString,
               CometConf.COMET_EXEC_MAKE_DATE_OPERATOR_FALLBACK_ENABLED.key ->
                 operatorFallback.toString)
-            def consume(): Unit = {
-              val df = spark.sql(query)
-              // Collect only ten rows for LIMIT. The noop writer consumes the full join output,
-              // preserving the date projection that count(*) would prune from the query.
-              if (limited) {
-                val _ = df.collect()
-              } else {
-                df.noop()
-              }
-            }
             withSQLConf(configs: _*) {
               // Capture the executed action, including the noop writer's actual query plan.
-              val plans = capturePlans { consume() }
+              val plans = capturePlans { consume(spark.sql(query)) }
               require(plans.nonEmpty, s"No executed plan captured for $name / $mode")
               benchmark.out.println(s"$mode executed plans:")
               plans.foreach(plan => benchmark.out.println(plan.treeString))
-              if (!limited) {
+              if (checkJoinProbe) {
                 val probes = collectAcross(plans) {
                   case join: BroadcastHashJoinExec =>
                     if (join.buildSide == BuildRight) join.left else join.right
@@ -127,12 +110,39 @@ object CometDatetimeExpressionBenchmark extends CometBenchmarkBase {
             }
             benchmark.addCase(mode) { _ =>
               withSQLConf(configs: _*) {
-                consume()
+                consume(spark.sql(query))
               }
             }
           }
           benchmark.run()
         }
+
+        val projection = "SELECT make_date(y, m, d) AS dt FROM make_date_probe"
+        benchmarkConsumer("MakeDate - root projection", projection, values)(_.collect())
+        benchmarkConsumer("MakeDate - LIMIT 10", s"$projection LIMIT 10", 10)(_.collect())
+        // show() requests one extra row to determine whether to print a truncation message.
+        benchmarkConsumer("MakeDate - show()", projection, 21) { df =>
+          Console.withOut(new ByteArrayOutputStream()) { df.show() }
+        }
+        benchmarkConsumer(
+          "MakeDate - distinct",
+          s"SELECT DISTINCT dt FROM ($projection)",
+          values)(_.collect())
+        val outputPath = s"${dir.getCanonicalPath}/output"
+        withSQLConf(
+          CometConf.COMET_NATIVE_PARQUET_WRITE_ENABLED.key -> "true",
+          CometConf.COMET_OPERATOR_DATA_WRITING_COMMAND_ALLOW_INCOMPAT.key -> "true") {
+          benchmarkConsumer("MakeDate - Parquet write", projection, values) { df =>
+            df.write.mode("overwrite").parquet(outputPath)
+          }
+        }
+        benchmarkConsumer(
+          "MakeDate - broadcast join probe projection",
+          """SELECT /*+ BROADCAST(b) */ p.dt, b.k
+            |FROM (SELECT k, make_date(y, m, d) AS dt FROM make_date_probe) p
+            |JOIN make_date_build b ON p.k = b.k""".stripMargin,
+          values,
+          checkJoinProbe = true)(_.noop())
       }
     }
   }
