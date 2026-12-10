@@ -4030,8 +4030,9 @@ class CometIcebergWriteActionSuite
           """),
           rows)
         val all = Set("id", "i", "l", "b", "d", "ts", "ts_ntz")
-        assert(columnsWith(files, "lower_bounds") == all, s"bounds: $files")
-        assert(columnsWith(files, "null_value_counts") == all)
+        Seq("value_counts", "null_value_counts", "lower_bounds", "upper_bounds").foreach { m =>
+          assert(columnsWith(files, m) == all, s"$m: $files")
+        }
       }
     }
   }
@@ -4123,7 +4124,8 @@ class CometIcebergWriteActionSuite
     assumeNativeAcceleration()
     withIcebergCatalog { _ =>
       // Precision 1 to 9 is stored as INT32, 10 to 18 as INT64 and above that as fixed-length
-      // binary. Each column gets its extremes, zero and NULL.
+      // binary; the columns sit at both ends of each range. Each gets its extremes, zero and
+      // NULL.
       def values(precision: Int, scale: Int, max: String) =
         s"""CASE WHEN id % 23 = 0 THEN NULL
           WHEN id % 13 = 0 THEN CAST(0 AS DECIMAL($precision, $scale))
@@ -4137,20 +4139,23 @@ class CometIcebergWriteActionSuite
           s"${values(1, 0, "9")} AS d1",
           s"${values(1, 1, "0.9")} AS d1s",
           s"${values(9, 2, "9999999.99")} AS d9",
+          s"${values(10, 2, "99999999.99")} AS d10",
           s"${values(18, 6, "999999999999.999999")} AS d18",
+          s"${values(19, 4, "999999999999999.9999")} AS d19",
           s"${values(38, 10, "9999999999999999999999999999.9999999999")} AS d38")
       val files = assertManifestMetricsMatch(
         "decimals",
         t => Seq(s"""
           CREATE TABLE $t (
             id BIGINT, d1 DECIMAL(1, 0), d1s DECIMAL(1, 1), d9 DECIMAL(9, 2),
-            d18 DECIMAL(18, 6), d38 DECIMAL(38, 10)
+            d10 DECIMAL(10, 2), d18 DECIMAL(18, 6), d19 DECIMAL(19, 4), d38 DECIMAL(38, 10)
           ) USING iceberg
         """),
         rows)
-      assert(
-        columnsWith(files, "lower_bounds") == Set("id", "d1", "d1s", "d9", "d18", "d38"),
-        s"bounds: $files")
+      val all = Set("id", "d1", "d1s", "d9", "d10", "d18", "d19", "d38")
+      Seq("null_value_counts", "lower_bounds", "upper_bounds").foreach { m =>
+        assert(columnsWith(files, m) == all, s"$m: $files")
+      }
     }
   }
 
@@ -4340,6 +4345,17 @@ class CometIcebergWriteActionSuite
       } else {
         assert(documented.isEmpty, s"manifest metrics differ:\n${documented.mkString("\n")}")
       }
+      // There is something to compare: iceberg-java counts every leaf field before 1.9 and
+      // only the struct fields from 1.9, and keeps bounds for the struct fields.
+      val files = dataFileMetrics("nested_jvm")
+      val structLeaves = Set("s.i", "s.str", "s.d", "s.inner.l")
+      val repeatedLeaves = Set("xs.element", "m.key", "m.value", "ys.element.a", "ys.element.b")
+      val counted = columnsWith(files, "value_counts") - "id"
+      assert(
+        counted == (if (icebergVersionAtLeast(1, 9)) structLeaves
+                    else structLeaves ++ repeatedLeaves),
+        s"value counts: $counted")
+      assert(structLeaves.subsetOf(columnsWith(files, "lower_bounds")), s"bounds: $files")
     }
   }
 
@@ -4393,7 +4409,7 @@ class CometIcebergWriteActionSuite
             "IF(id % 7 = 0, NULL, IF(id % 5 = 0, CAST('NaN' AS DOUBLE), id / 3.0D)) AS f",
             s"IF(id % 11 = 0, NULL, concat('$prefix', CAST(id AS STRING))) AS s",
             "CAST(id * 7919 % 20001 - 10000 AS DECIMAL(18, 6)) AS amount")
-        assertManifestMetricsMatch(
+        val files = assertManifestMetricsMatch(
           "cow",
           t => Seq(s"""
             CREATE TABLE $t (id BIGINT, p INT, f DOUBLE, s STRING, amount DECIMAL(18, 6))
@@ -4405,6 +4421,9 @@ class CometIcebergWriteActionSuite
               'write.merge.mode'='copy-on-write')
           """),
           spark.range(400).selectExpr(columns("s"): _*))
+        assert(
+          columnsWith(files, "lower_bounds") == Set("id", "p", "f", "s", "amount"),
+          s"bounds: $files")
         Seq[(String, String => String)](
           ("DELETE", t => s"DELETE FROM $t WHERE id % 3 = 0"),
           ("UPDATE", t => s"UPDATE $t SET f = f * 2, s = concat(s, 'x') WHERE id % 4 = 0"),
