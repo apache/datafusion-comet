@@ -19,6 +19,10 @@
 
 package org.apache.spark.sql.benchmark
 
+import org.apache.spark.sql.catalyst.expressions.Cast
+
+import org.apache.comet.CometConf
+
 case class CastNumericToNumericConfig(
     name: String,
     query: String,
@@ -90,14 +94,25 @@ object CometCastNumericToNumericBenchmark extends CometBenchmarkBase {
     ("DOUBLE", "c_double", "DECIMAL(10,2)"),
     ("DOUBLE", "c_double", "DECIMAL(38,18)"))
 
+  // On Spark releases without SPARK-60843, ANSI and TRY casts from this type to INT run Spark's
+  // generated code in the codegen dispatcher by default (#7866). The allowIncompatible arm
+  // measures the Rust cast for comparison.
+  private val highScaleDecimalToIntPairs = Seq(("DECIMAL(38,18)", "c_decimal_38_18", "INT"))
+
+  private val allowIncompatibleCast =
+    Map(CometConf.getExprAllowIncompatConfigKey(classOf[Cast]) -> "true")
+
   private def generateConfigs(
-      pairs: Seq[(String, String, String)]): Seq[CastNumericToNumericConfig] = {
+      pairs: Seq[(String, String, String)],
+      nameSuffix: String = "",
+      extraCometConfigs: Map[String, String] = Map.empty): Seq[CastNumericToNumericConfig] = {
     for {
       castFunc <- castFunctions
       (sourceType, colName, targetType) <- pairs
     } yield CastNumericToNumericConfig(
-      s"$castFunc $sourceType to $targetType",
-      s"SELECT $castFunc($colName AS $targetType) FROM parquetV1Table")
+      s"$castFunc $sourceType to $targetType$nameSuffix",
+      s"SELECT $castFunc($colName AS $targetType) FROM parquetV1Table",
+      extraCometConfigs)
   }
 
   override def runCometBenchmark(mainArgs: Array[String]): Unit = {
@@ -114,6 +129,7 @@ object CometCastNumericToNumericBenchmark extends CometBenchmarkBase {
           // - c_long: large positive values (0 to ~5 billion)
           // - c_float/c_double: 4% special values (NaN/Infinity), rest centered around 0
           // - c_decimal: values from -25000.00 to +25000.00
+          // - c_decimal_38_18: values within INT range with long fractional parts
           prepareTable(
             dir,
             spark.sql(s"""
@@ -136,7 +152,8 @@ object CometCastNumericToNumericBenchmark extends CometBenchmarkBase {
                   WHEN value % 100 = 11 THEN CAST('-Infinity' AS DOUBLE)
                   ELSE CAST((value - 2500000) / 100.0 AS DOUBLE)
                 END AS c_double,
-                CASE WHEN value % 100 = 12 THEN NULL ELSE CAST((value - 2500000) / 100.0 AS DECIMAL(10,2)) END AS c_decimal
+                CASE WHEN value % 100 = 12 THEN NULL ELSE CAST((value - 2500000) / 100.0 AS DECIMAL(10,2)) END AS c_decimal,
+                CASE WHEN value % 100 = 13 THEN NULL ELSE CAST(((value % 5000000) - 2500000) / 7 AS DECIMAL(38,18)) END AS c_decimal_38_18
               FROM $tbl
             """))
 
@@ -147,7 +164,12 @@ object CometCastNumericToNumericBenchmark extends CometBenchmarkBase {
             generateConfigs(intToFloatPairs) ++
             generateConfigs(floatToIntPairs) ++
             generateConfigs(decimalPairs) ++
-            generateConfigs(floatToDecimalPairs)).foreach { config =>
+            generateConfigs(floatToDecimalPairs) ++
+            generateConfigs(highScaleDecimalToIntPairs) ++
+            generateConfigs(
+              highScaleDecimalToIntPairs,
+              " (allowIncompatible)",
+              allowIncompatibleCast)).foreach { config =>
             runExpressionBenchmark(config.name, v.toLong, config.query, config.extraCometConfigs)
           }
         }
