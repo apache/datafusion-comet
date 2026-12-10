@@ -4445,6 +4445,47 @@ class CometIcebergWriteActionSuite
     }
   }
 
+  test("native acceleration: per-file manifest metrics match when tasks write many partitions") {
+    assumeNativeAcceleration()
+    withIcebergCatalog { _ =>
+      // With no write distribution, every task writes a file for each partition, so the native
+      // writer splits each batch by partition and iceberg-rust tracks the NaN counts and bounds
+      // of `f` and `d` per file after the split. The fanout writer keeps a file open for every
+      // partition; the clustered one writes them in turn after Iceberg's local sort.
+      Seq("true", "false").foreach { fanout =>
+        val files = assertManifestMetricsMatch(
+          s"spread_$fanout",
+          t => Seq(s"""
+            CREATE TABLE $t (
+              id BIGINT, p INT, f FLOAT, d DOUBLE, s STRING, amount DECIMAL(18, 6)
+            ) USING iceberg
+            PARTITIONED BY (p)
+            TBLPROPERTIES (
+              'write.distribution-mode'='none',
+              'write.spark.fanout.enabled'='$fanout')
+          """),
+          spark
+            .range(800)
+            .selectExpr(
+              "id",
+              "CAST(id % 8 AS INT) AS p",
+              """IF(id % 7 = 0, NULL,
+                IF(id % 5 = 0, CAST('NaN' AS FLOAT), CAST(id / 3.0D AS FLOAT))) AS f""",
+              "IF(id % 11 = 0, CAST('NaN' AS DOUBLE), (id * 7919 % 2001 - 1000) / 8.0D) AS d",
+              "IF(id % 13 = 0, NULL, concat('s', CAST(id * 7919 % 1000 AS STRING))) AS s",
+              "CAST(id * 7919 % 20001 - 10000 AS DECIMAL(18, 6)) AS amount"))
+        val filesPerTask = files.keys.groupBy(_.split('/').last.takeWhile(_ != '#'))
+        assert(
+          filesPerTask.size == 8 && filesPerTask.values.forall(_.size > 1),
+          s"expected each of 8 tasks to write several files, fanout=$fanout: ${files.keys}")
+        assert(
+          columnsWith(files, "lower_bounds") == Set("id", "p", "f", "d", "s", "amount"),
+          s"bounds, fanout=$fanout: $files")
+        assert(Set("f", "d").subsetOf(columnsWith(files, "nan_value_counts")))
+      }
+    }
+  }
+
   test("native acceleration: per-file manifest metrics match after schema evolution") {
     assumeNativeAcceleration()
     withIcebergCatalog { _ =>
