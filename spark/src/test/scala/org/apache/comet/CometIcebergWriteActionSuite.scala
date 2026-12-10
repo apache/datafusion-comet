@@ -797,27 +797,38 @@ class CometIcebergWriteActionSuite
     }
   }
 
+  private val pushProjectionThroughUnion =
+    "org.apache.spark.sql.catalyst.optimizer.PushProjectionThroughUnion"
+
   Seq(
     "coalesce",
     "union",
     "native shuffle",
     "JVM shuffle",
-    "mixed union",
+    "JVM shuffle of RDD strings",
     "adaptive shuffle",
     "adaptive rule probe").foreach { producer =>
     test(s"required-field bridge with $producer input") {
       assume(icebergAvailable)
       withIcebergCatalog { _ =>
         withTempPath { path =>
-          sql("SELECT 1 AS id, '東京' AS value UNION ALL SELECT 2, 'é'").write.parquet(
-            path.toString)
-          val parquet = spark.read.parquet(path.toString)
+          lazy val parquet = {
+            sql("SELECT 1 AS id, '東京' AS value UNION ALL SELECT 2, 'é'").write.parquet(
+              path.toString)
+            spark.read.parquet(path.toString)
+          }
+          val jvmRddShuffle = producer == "JVM shuffle of RDD strings"
+          val rddShuffle = producer == "native shuffle" || jvmRddShuffle
           val input = producer match {
             case "coalesce" => parquet.coalesce(1)
             case "union" => parquet.union(parquet)
-            case "mixed union" =>
-              val rows = spark.sparkContext.parallelize(Seq(Row(3, "other")), 1)
-              parquet.union(spark.createDataFrame(rows, parquet.schema))
+            case _ if rddShuffle =>
+              val schema = new StructType()
+                .add("id", IntegerType, nullable = true)
+                .add("value", StringType, nullable = true)
+              val rows = spark.sparkContext.parallelize(Seq(Row(1, "東京"), Row(2, "é")), 2)
+              val rdd = spark.createDataFrame(rows, schema)
+              rdd.repartition(2, rdd("id"))
             case _ => parquet.repartition(2, parquet("id"))
           }
           val suffix = producer.toLowerCase(java.util.Locale.ROOT).replace(' ', '_')
@@ -829,28 +840,45 @@ class CometIcebergWriteActionSuite
           }
           val ruleProbe = producer == "adaptive rule probe"
           val adaptive = producer == "adaptive shuffle" || ruleProbe
-          val snapshot = withSessionConf(
+          val mode = if (producer == "JVM shuffle" || jvmRddShuffle) "jvm" else "native"
+          val producerSettings = producer match {
+            case "union" =>
+              Seq(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> Some(pushProjectionThroughUnion))
+            case _ if rddShuffle =>
+              Seq(CometConf.COMET_CONVERT_FROM_SHUFFLE_INPUT_ENABLED.key -> Some("false"))
+            case _ => Seq.empty
+          }
+          val settings = Seq(
             SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> Some(adaptive.toString),
-            SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> Some(
-              "org.apache.spark.sql.catalyst.optimizer.PushProjectionThroughUnion"),
-            CometConf.COMET_SHUFFLE_MODE.key -> Some(
-              if (producer == "JVM shuffle") "jvm" else "native"),
-            CometConf.COMET_CONVERT_FROM_RDD_ENABLED.key -> Some("false"),
+            CometConf.COMET_SHUFFLE_MODE.key -> Some(mode),
+            CometConf.COMET_CONVERT_FROM_RDD_ENABLED.key -> Some(rddShuffle.toString),
             CometConf.COMET_SPARK_TO_ARROW_ENABLED.key -> Some("false"),
-            CometConf.COMET_ICEBERG_NATIVE_WRITE_ENABLED.key -> Some((!ruleProbe).toString)) {
+            CometConf.COMET_ICEBERG_NATIVE_WRITE_ENABLED.key -> Some((!ruleProbe).toString)) ++
+            producerSettings
+          val snapshot = withSessionConf(settings: _*) {
             captureWrite(table)(input.writeTo(s"cat.db.$table").append())
           }
           assert(snapshot.snapshotDelta == 1)
+          withSessionConf(CometConf.COMET_ENABLED.key -> Some("false")) {
+            input.writeTo(s"cat.db.$reference").append()
+            val rows = spark.table(s"cat.db.$reference").collect().toSeq
+            checkAnswer(spark.table(s"cat.db.$table"), rows)
+            if (rddShuffle) {
+              assert(rows.size == 2, rows)
+              info(
+                s"Spark read $rows, snapshots=${snapshot.snapshotDelta}\n${snapshot.plans.mkString("\n")}")
+            }
+          }
           def matchesProducer(plan: SparkPlan): Boolean = (producer, plan) match {
-            case ("coalesce", _: CometCoalesceExec) => true
-            case ("union", _: CometUnionExec) => true
-            case ("mixed union", union: UnionExec) =>
-              union.children.exists(p => find(p)(_.isInstanceOf[RDDScanExec]).nonEmpty) &&
-              union.children.exists(p => find(p)(_.isInstanceOf[CometNativeScanExec]).nonEmpty)
-            case ("JVM shuffle", shuffle: CometShuffleExchangeExec) =>
-              shuffle.shuffleType == CometColumnarShuffle
+            case ("coalesce", _) => plan.isInstanceOf[CometCoalesceExec]
+            case ("union", _) => plan.isInstanceOf[CometUnionExec]
             case (_, shuffle: CometShuffleExchangeExec) =>
-              shuffle.shuffleType == CometNativeShuffle
+              val shuffleType = if (mode == "jvm") CometColumnarShuffle else CometNativeShuffle
+              shuffle.shuffleType == shuffleType && (!rddShuffle || find(shuffle.child) {
+                case b: CometSparkToColumnarExec =>
+                  find(b.child)(_.isInstanceOf[RDDScanExec]).nonEmpty
+                case _ => false
+              }.nonEmpty)
             case _ => false
           }
           def matchesStage(plan: SparkPlan): Boolean = plan match {
@@ -858,6 +886,12 @@ class CometIcebergWriteActionSuite
               stage.isMaterialized && find(stage.plan)(matchesProducer).nonEmpty
             case _ => false
           }
+          def hasRequiredProducer(plan: SparkPlan): Boolean = find(plan) {
+            case p: ProjectExec if isRequiredProjection(p) =>
+              if (adaptive) find(p.child)(matchesStage).nonEmpty
+              else find(p.child)(matchesProducer).nonEmpty
+            case _ => false
+          }.nonEmpty
           if (ruleProbe) {
             val writer = assertJvmRequiredWrite(snapshot.plans).head
             val projection = collect(writer.child) {
@@ -895,27 +929,33 @@ class CometIcebergWriteActionSuite
               }.nonEmpty,
               planned)
             info(s"Materialized-stage writer rule input:\n$probe\nRule output:\n$planned")
-          } else if (producer == "mixed union") {
+          } else if (jvmRddShuffle) {
             val writers = assertJvmRequiredWrite(snapshot.plans)
-            assert(writers.forall(w => find(w.child)(matchesProducer).nonEmpty), snapshot.plans)
+            writers.foreach { writer =>
+              assert(hasRequiredProducer(writer.child), writer)
+              assert(
+                find(writer.child) {
+                  case b: CometSparkToColumnarExec => hasRequiredProjection(b.child)
+                  case _ => false
+                }.isEmpty,
+                writer)
+            }
             assertWriteFallback(
               snapshot.plans,
-              "row conversion requires input from Comet operators")
+              "cannot prove that string outputs contain valid UTF-8")
           } else {
-            assertSparkRequiredWrite(snapshot.plans)
+            val reasons = snapshot.plans.flatMap(new ExtendedExplainInfo().getFallbackReasons(_))
+            assertSparkRequiredWrite(
+              snapshot.plans,
+              writerClue =
+                s"Expected a Comet writer over $producer input. ${reasons.mkString(", ")}\n")
             val writers =
               snapshot.plans.flatMap(p => collect(p) { case w: CometIcebergWriteExec => w })
-            val expectedInput: SparkPlan => Boolean =
-              if (adaptive) matchesStage else matchesProducer
             assert(
               writers.forall(w =>
-                collect(w.child) {
-                  case bridge: CometSparkToColumnarExec if collect(bridge.child) {
-                        case p: ProjectExec
-                            if isRequiredProjection(p) && find(p.child)(expectedInput).nonEmpty =>
-                          p
-                      }.nonEmpty =>
-                    bridge
+                find(w.child) {
+                  case bridge: CometSparkToColumnarExec => hasRequiredProducer(bridge.child)
+                  case _ => false
                 }.nonEmpty),
               s"Expected $producer below AssertNotNull and writer bridge:\n${writers.mkString("\n")}")
             if (adaptive) {
@@ -935,11 +975,111 @@ class CometIcebergWriteActionSuite
                   s"\nFinal write plan:\n${snapshot.plans.mkString("\n")}")
             }
           }
-          withSessionConf(CometConf.COMET_ENABLED.key -> Some("false")) {
+        }
+      }
+    }
+  }
+
+  Seq("Spark union", "mixed union", "union with unproven strings").foreach { producer =>
+    test(s"required-field bridge with $producer input") {
+      assume(icebergAvailable)
+      val mixed = producer == "mixed union"
+      val unsafeStrings = producer == "union with unproven strings"
+      withIcebergCatalog { _ =>
+        withTempPath { path =>
+          sql(
+            "SELECT 1 AS id, '東京' AS value, X'FF' AS bytes UNION ALL SELECT 2, 'é', X'FF'").write
+            .parquet(path.toString)
+          val parquet = spark.read.parquet(path.toString)
+          val left = parquet.select("id", "value")
+          val right = if (mixed) {
+            val rows = spark.sparkContext.parallelize(Seq(Row(3, "other")), 1)
+            spark.createDataFrame(rows, left.schema)
+          } else if (unsafeStrings) {
+            parquet.selectExpr("id", "CAST(bytes AS STRING) AS value")
+          } else {
+            left
+          }
+          val input = left.union(right)
+          val suffix = producer.toLowerCase(java.util.Locale.ROOT).replace(' ', '_')
+          val table = s"bridge_producer_$suffix"
+          val reference = s"${table}_jvm"
+          Seq(table, reference).foreach { name =>
+            sql(s"""CREATE TABLE cat.db.$name (id INT NOT NULL, value STRING) USING iceberg
+               |TBLPROPERTIES ('write.distribution-mode'='none')""".stripMargin)
+          }
+          val snapshot = withSessionConf(
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> Some("false"),
+            CometConf.COMET_CONVERT_FROM_RDD_ENABLED.key -> Some("false"),
+            CometConf.COMET_SPARK_TO_ARROW_ENABLED.key -> Some("false"),
+            CometConf.COMET_ICEBERG_NATIVE_WRITE_ENABLED.key -> Some("true")) {
+            assert(
+              !spark.conf
+                .getOption(SQLConf.OPTIMIZER_EXCLUDED_RULES.key)
+                .exists(_.split(",").map(_.trim).contains(pushProjectionThroughUnion)))
+            def append(): WriteSnapshot =
+              captureWrite(table)(input.writeTo(s"cat.db.$table").append())
+            if (unsafeStrings) {
+              withSessionConf("spark.comet.expression.Cast.enabled" -> Some("false"))(append())
+            } else append()
+          }
+          assert(snapshot.snapshotDelta == 1)
+          withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
             input.writeTo(s"cat.db.$reference").append()
-            checkAnswer(
-              sql(s"SELECT * FROM cat.db.$table"),
-              sql(s"SELECT * FROM cat.db.$reference"))
+            val select = if (unsafeStrings) "id, hex(CAST(value AS BINARY))" else "*"
+            val rows = sql(s"SELECT $select FROM cat.db.$reference").collect().toSeq
+            checkAnswer(sql(s"SELECT $select FROM cat.db.$table"), rows)
+            assert(rows.size == (if (mixed) 3 else 4), rows)
+            if (unsafeStrings) assert(rows.count(_.getString(1) == "FF") == 2, rows)
+            info(
+              s"Spark read $rows, snapshots=${snapshot.snapshotDelta}\n${snapshot.plans.mkString("\n")}")
+          }
+          val eligible = !mixed && !unsafeStrings
+          val writers: Seq[SparkPlan] = if (eligible) {
+            val reasons = snapshot.plans.flatMap(new ExtendedExplainInfo().getFallbackReasons(_))
+            assertSparkRequiredWrite(
+              snapshot.plans,
+              writerClue =
+                s"Expected a Comet writer over the Spark union. ${reasons.mkString(", ")}\n")
+            snapshot.plans.flatMap(p => collect(p) { case w: CometIcebergWriteExec => w })
+          } else {
+            val reason =
+              if (mixed) "row conversion requires input from Comet operators"
+              else "cannot prove that string outputs contain valid UTF-8"
+            val jvmWriters = assertJvmRequiredWrite(snapshot.plans)
+            assertWriteFallback(snapshot.plans, reason)
+            jvmWriters
+          }
+          assert(writers.size == 1, snapshot.plans)
+          val writer = writers.head
+          val unions = collect(writer) { case u: UnionExec => u }
+          assert(unions.size == 1 && unions.head.children.size == 2, writer)
+          val union = unions.head
+          val bridges = collect(writer) {
+            case b: CometSparkToColumnarExec if hasRequiredProjection(b.child) => b
+          }
+          assert(bridges.size == (if (eligible) 1 else 0), writer)
+          assert(bridges.forall(b => find(b.child)(_ eq union).nonEmpty), writer)
+          val projects = union.children.map { arm =>
+            val required = collect(arm) { case p: ProjectExec if isRequiredProjection(p) => p }
+            assert(required.size == 1, arm)
+            required.head
+          }
+          assert(find(projects.head.child)(_.isInstanceOf[CometNativeScanExec]).nonEmpty, union)
+          val rightSource: Class[_] =
+            if (mixed) classOf[RDDScanExec] else classOf[CometNativeScanExec]
+          assert(find(projects(1).child)(rightSource.isInstance).nonEmpty, union)
+          if (unsafeStrings) {
+            val binaryCasts = projects.map(p =>
+              find(p) {
+                case project: ProjectExec =>
+                  project.projectList.exists(_.exists {
+                    case c: Cast => c.child.dataType == BinaryType && c.dataType == StringType
+                    case _ => false
+                  })
+                case _ => false
+              }.nonEmpty)
+            assert(binaryCasts == Seq(false, true), union)
           }
         }
       }

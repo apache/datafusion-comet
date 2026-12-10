@@ -36,14 +36,15 @@ import org.apache.spark.{SparkConf, SparkEnv, SparkException}
 import org.apache.spark.CometDriverPlugin
 import org.apache.spark.sql.{CometTestBase, DataFrame, Observation, QueryTest, Row}
 import org.apache.spark.sql.catalyst.expressions.{And, Ascending, Attribute, AttributeReference, EqualTo, Expression, GreaterThan, GreaterThanOrEqual, LessThan, Literal}
+import org.apache.spark.sql.catalyst.expressions.objects.AssertNotNull
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
 import org.apache.spark.sql.catalyst.plans.{LeftOuter, RightOuter}
 import org.apache.spark.sql.columnar.{CachedBatch, SimpleMetricsCachedBatch}
-import org.apache.spark.sql.comet.{CometBroadcastHashJoinExec, CometBroadcastNestedLoopJoinExec, CometHashAggregateExec, CometHashJoin, CometHashJoinExec, CometInMemoryTableScanExec, CometNativeScanExec, CometSortAggregateExec, CometSortExec, CometSortMergeJoinExec, CometSparkToColumnarExec, CometWindowExec}
+import org.apache.spark.sql.comet.{CometBroadcastHashJoinExec, CometBroadcastNestedLoopJoinExec, CometHashAggregateExec, CometHashJoin, CometHashJoinExec, CometIcebergWriteExec, CometInMemoryTableScanExec, CometNativeScanExec, CometSortAggregateExec, CometSortExec, CometSortMergeJoinExec, CometSparkToColumnarExec, CometWindowExec, IcebergWriteExec}
 import org.apache.spark.sql.comet.execution.arrow.{ArrowCachedBatchSerializer, CometCachedBatchHelper}
 import org.apache.spark.sql.comet.execution.shuffle.CometCelebornShuffleManager
 import org.apache.spark.sql.comet.util.Utils
-import org.apache.spark.sql.execution.{ColumnarToRowExec, CometSparkPlanInfoHelper, FileSourceScanExec, FilterExec, FormattedMode, RowToColumnarExec, SortExec, SparkPlan, SparkPlanInfo, WholeStageCodegenExec}
+import org.apache.spark.sql.execution.{ColumnarToRowExec, CometSparkPlanInfoHelper, FileSourceScanExec, FilterExec, FormattedMode, ProjectExec, RowToColumnarExec, SortExec, SparkPlan, SparkPlanInfo, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AQEShuffleReadExec, QueryStageExec, ShuffleQueryStageExec}
 import org.apache.spark.sql.execution.columnar.{CometInMemoryRelationHelper, InMemoryRelation, InMemoryTableScanExec}
 import org.apache.spark.sql.execution.exchange.{Exchange, ReusedExchangeExec, ShuffleExchangeLike}
@@ -55,14 +56,14 @@ import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
 import org.apache.spark.storage.StorageLevel
 
-import org.apache.comet.{CometArrowAllocator, CometConf, CometKryoRegistrator, ExtendedExplainInfo}
+import org.apache.comet.{CometArrowAllocator, CometConf, CometIcebergTestBase, CometKryoRegistrator, ExtendedExplainInfo}
 import org.apache.comet.CometSparkSessionExtensions.isSpark40Plus
 import org.apache.comet.rules.{CometCacheBuildRule, CometCacheColumnarRule}
 import org.apache.comet.vector.{CometPlainVector, CometVector}
 
 import net.jpountz.lz4.LZ4FrameInputStream
 
-class CometInMemoryCacheSuite extends CometTestBase {
+class CometInMemoryCacheSuite extends CometTestBase with CometIcebergTestBase {
 
   import testImplicits._
 
@@ -318,6 +319,105 @@ class CometInMemoryCacheSuite extends CometTestBase {
                 assert(cacheScans.forall(scanClass.isInstance))
                 checkCometOperatorsInFinalPlan(plan, classOf[InMemoryTableScanExec])
               }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  for {
+    source <- Seq("Comet cache", "Spark cache", "Comet cache with strings")
+    adaptive <- if (source == "Comet cache") Seq(false, true) else Seq(true)
+  } {
+    test(s"required-field bridge with $source input AQE=$adaptive") {
+      assume(icebergAvailable)
+      val cometCache = source != "Spark cache"
+      val withStrings = source == "Comet cache with strings"
+      val catalog = s"cache_write_${cometCache}_${withStrings}_$adaptive"
+      val target = s"$catalog.db.target"
+      val reference = s"$catalog.db.reference"
+      withHadoopCatalog(catalog) {
+        withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+          "spark.sql.adaptive.forceApply" -> adaptive.toString,
+          SQLConf.CAN_CHANGE_CACHED_PLAN_OUTPUT_PARTITIONING.key -> "true",
+          CometConf.COMET_EXEC_IN_MEMORY_CACHE_ENABLED.key -> cometCache.toString,
+          CometConf.COMET_CONVERT_FROM_IN_MEMORY_CACHE_ENABLED.key -> "false",
+          CometConf.COMET_SPARK_TO_ARROW_ENABLED.key -> "false",
+          CometConf.COMET_ICEBERG_NATIVE_WRITE_ENABLED.key -> "true") {
+          withTempPath { path =>
+            sql("SELECT 1 AS id, '東京' AS value UNION ALL SELECT 2, 'é'").write.parquet(
+              path.toString)
+            val parquet = spark.read.parquet(path.toString)
+            val input = if (withStrings) parquet else parquet.select("id")
+            val schema = if (withStrings) "id INT NOT NULL, value STRING" else "id INT NOT NULL"
+            Seq(target, reference).foreach { table =>
+              sql(s"""CREATE TABLE $table ($schema) USING iceberg
+                 |TBLPROPERTIES ('write.distribution-mode'='none')""".stripMargin)
+            }
+            withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+              input.writeTo(reference).append()
+            }
+            val cached = input.repartition(2, input("id")).cache()
+            try {
+              val plans = capturePlans(spark)(cached.writeTo(target).append())
+              withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+                val rows = spark.table(reference).collect().toSeq
+                checkAnswer(spark.table(target), rows)
+                val snapshots = spark.table(s"$target.snapshots").count()
+                assert(rows.size == 2 && snapshots == 1)
+                info(s"Spark read $rows, snapshots=$snapshots\n${plans.mkString("\n")}")
+              }
+              val writers = plans.flatMap(p =>
+                collect(p) { case w @ (_: CometIcebergWriteExec | _: IcebergWriteExec) =>
+                  w
+                })
+              assert(writers.size == 1, plans.mkString("\n"))
+              val writer = writers.head
+              val projects = collect(writer) {
+                case p: ProjectExec
+                    if p.projectList.exists(_.exists(_.isInstanceOf[AssertNotNull])) =>
+                  p
+              }
+              assert(projects.size == 1, writer)
+              val project = projects.head
+              val scanClass: Class[_] =
+                if (cometCache) classOf[CometInMemoryTableScanExec]
+                else classOf[InMemoryTableScanExec]
+              assert(find(project.child)(scanClass.isInstance).nonEmpty, writer)
+              assert(project.output.exists(_.dataType == StringType) == withStrings, writer)
+              val stages = collect(project.child) {
+                case s: QueryStageExec if isTableCacheStage(s) => s
+              }
+              assert(stages.size == (if (adaptive) 1 else 0), writer)
+              assert(stages.forall(s => s.isMaterialized && scanClass.isInstance(s.plan)), writer)
+              val adaptiveWrites = plans.flatMap(p =>
+                collect(p) {
+                  case a: AdaptiveSparkPlanExec if find(a.executedPlan)(_ eq writer).nonEmpty => a
+                })
+              assert(
+                adaptiveWrites.nonEmpty == adaptive && adaptiveWrites.forall(_.isFinalPlan),
+                writer)
+              val explanation = new ExtendedExplainInfo().generateExtendedInfo(writer)
+              if (cometCache && !withStrings) {
+                assert(
+                  writer.isInstanceOf[CometIcebergWriteExec],
+                  s"Expected a Comet writer over the string-free cache (AQE=$adaptive).\n$explanation")
+              } else {
+                assert(writer.isInstanceOf[IcebergWriteExec], writer)
+                val reason =
+                  if (withStrings) "cannot prove that string outputs contain valid UTF-8"
+                  else "row conversion requires input from Comet operators"
+                assert(explanation.contains(reason), explanation)
+              }
+              val bridge = find(writer) {
+                case b: CometSparkToColumnarExec => find(b.child)(_ eq project).nonEmpty
+                case _ => false
+              }
+              assert(bridge.nonEmpty == (cometCache && !withStrings), writer)
+            } finally {
+              cached.unpersist(blocking = true)
             }
           }
         }

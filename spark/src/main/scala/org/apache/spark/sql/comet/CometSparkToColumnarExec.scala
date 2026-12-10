@@ -33,8 +33,8 @@ import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.comet.execution.arrow.{CometArrowStream, CometNativeArrowSource, RowArrowReader, SparkColumnarArrowReader}
 import org.apache.spark.sql.comet.execution.shuffle.{CometNativeShuffle, CometShuffleExchangeExec}
 import org.apache.spark.sql.comet.util.Utils
-import org.apache.spark.sql.execution.{CoalesceExec, CollectLimitExec, ColumnarToRowTransition, FilterExec, GlobalLimitExec, LocalLimitExec, ProjectExec, RowToColumnarTransition, SortExec, SparkPlan}
-import org.apache.spark.sql.execution.adaptive.{AQEShuffleReadExec, ShuffleQueryStageExec}
+import org.apache.spark.sql.execution.{CoalesceExec, CollectLimitExec, ColumnarToRowTransition, FilterExec, GlobalLimitExec, LocalLimitExec, ProjectExec, RowToColumnarTransition, SortExec, SparkPlan, UnionExec}
+import org.apache.spark.sql.execution.adaptive.{AQEShuffleReadExec, ShuffleQueryStageExec, TableCacheQueryStageExec}
 import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.types.{CalendarIntervalType, DataType, StringType}
@@ -172,6 +172,9 @@ object CometSparkToColumnarExec
         case CometScanWrapper(_, source) => supportsRowInput(source, checkStrings)
         case CometSinkPlaceHolder(_, _, child) => supportsRowInput(child, checkStrings)
         case stage: ShuffleQueryStageExec => supportsRowInput(stage.plan, checkStrings)
+        case stage: TableCacheQueryStageExec
+            if stage.plan.isInstanceOf[CometInMemoryTableScanExec] =>
+          supportsRowInput(stage.plan, checkStrings)
         case ReusedExchangeExec(_, shuffle: CometShuffleExchangeExec) =>
           supportsRowInput(shuffle, checkStrings)
         case read: AQEShuffleReadExec => supportsRowInput(read.child, checkStrings)
@@ -194,7 +197,7 @@ object CometSparkToColumnarExec
             preservesValidStrings(_, project.child.outputSet)))
         case _: SortExec | _: LocalLimitExec | _: GlobalLimitExec | _: CollectLimitExec |
             _: FilterExec | _: CoalesceExec | _: CometCoalesceExec | _: CometUnionExec |
-            _: ColumnarToRowTransition =>
+            _: UnionExec | _: ColumnarToRowTransition =>
           plan.children.forall(supportsRowInput(_, checkStrings))
         case _ => false
       }
