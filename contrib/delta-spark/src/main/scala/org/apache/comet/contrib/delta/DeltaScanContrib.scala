@@ -52,8 +52,9 @@ class DeltaScanContrib extends CometScanContrib with Logging {
         // Delta may relist files when the live filters differ from the prepared filters.
         // Compare the complete multiset, not just its size. Physical rows include DV deletions.
         if (scan.version != scan.scannedSnapshot.version ||
-          !index.inputFiles.sorted.sameElements(files.map(_.toString).sorted)) None
-        else {
+          !index.inputFiles.sorted.sameElements(files.map(_.toString).sorted)) {
+          None
+        } else {
           val records = scan.files.map(_.numPhysicalRecords)
           if (records.forall(_.exists(_ >= 0))) {
             Some(records.iterator.flatten.map(n => BigInt(n)).sum)
