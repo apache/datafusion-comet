@@ -149,8 +149,13 @@ The conversion requires a Comet producer or an upstream conversion already selec
 planner, and the recursive types supported by `RowArrowReader`. The source requirement also
 applies to schemas without strings. For string outputs, including nested strings,
 `isRowConversionSupported` traces inputs through supported Spark operators and projections
-that preserve strings. It checks each union input and follows AQE shuffle stages to their
-exchange. A Comet shuffle selected by the planner qualifies as a source under the shuffle
+that preserve strings. Each branch of a Spark `UnionExec` or a `CometUnionExec` must pass
+both the source and UTF-8 checks, including when Spark pushes the assertions into the branches.
+An AQE table cache stage qualifies as a source when it directly wraps a
+`CometInMemoryTableScanExec`. That scan supplies no UTF-8 guarantee for its string outputs.
+For an AQE shuffle stage, the check follows its exchange.
+
+A Comet shuffle selected by the planner qualifies as a source under the shuffle
 settings, independently of the conversion settings for its input. A Rust-implemented shuffle
 has already imported its batches. A JVM columnar shuffle still requires proof that its input
 strings are valid UTF-8. Its UnsafeRow encoding can normalize invalid strings. The bridge checks

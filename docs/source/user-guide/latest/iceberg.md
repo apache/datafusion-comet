@@ -540,7 +540,8 @@ Parquet error.
 
 This conversion requires input from Comet operators or an upstream conversion selected by the
 planner. Spark row sources still follow their existing conversion settings, even for schemas
-without string fields.
+without string fields. A Comet in-memory cache scan qualifies as a source with or without an
+adaptive table cache stage directly around the scan.
 
 The conversion also requires proof that string values, including nested strings, contain valid UTF-8.
 For example, it accepts input from Comet operators through recognized Spark projections that
@@ -548,7 +549,8 @@ preserve those strings or use validated literals. Extracting existing map keys a
 from arrays whose strings are already proven valid also qualify. Unproven sources or
 string-producing expressions, such as Spark text input, Spark binary-to-string casts, or unproven
 string-bearing collection transforms, keep the iceberg-java writer to preserve the original bytes.
-The same table and schema eligibility checks apply.
+Every branch of a union must satisfy the source and UTF-8 checks, including when Spark checks
+required fields in each branch before the union. The same table and schema eligibility checks apply.
 
 A write fed directly by a local relation, such as `INSERT ... VALUES` or
 `df.writeTo(...).append()` on a DataFrame built from local data, is fed by Spark's
@@ -797,8 +799,9 @@ Not planned:
 - `fixed(N)` fields when the writer needs to convert Spark rows to Arrow batches. Falling back
   preserves iceberg-java's fixed-width validation and error ordering. Writes that already get
   Arrow batches from Comet operators retain their eligibility.
-- Row conversion when Comet cannot prove that the string output contains valid UTF-8. Falling
-  back preserves the original string bytes.
+- Row conversion when Comet cannot prove that the string output contains valid UTF-8, including
+  strings read directly from a Comet in-memory cache scan. Falling back preserves the original
+  string bytes.
 - Spark row input without a qualifying Comet producer or upstream conversion. Falling back
   respects the existing source conversion settings.
 - Avro and ORC data files. The native writer writes Parquet only, and iceberg-rust has no Avro or
