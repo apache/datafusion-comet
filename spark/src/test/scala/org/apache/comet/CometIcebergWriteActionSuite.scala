@@ -2349,81 +2349,6 @@ class CometIcebergWriteActionSuite
     }
   }
 
-  // Java sources float/double manifest metrics from writer-tracked state (FloatFieldMetrics):
-  // NaN counted separately, bounds computed over non-NaN values, bounds dropped when every
-  // value is NaN. The native path must reproduce those decisions via the JVM-side metrics
-  // rebuild, so write identical data through both paths and pin the aggregated per-column
-  // manifest metrics against each other.
-  test("native acceleration: NaN float/double manifest metrics match the JVM writer") {
-    assumeNativeAcceleration()
-    withIcebergCatalog { _ =>
-      Seq("nan_native", "nan_jvm").foreach { t =>
-        spark.sql(s"""
-          CREATE TABLE $catalog.$ns.$t (
-            id INT,
-            f FLOAT,
-            d DOUBLE,
-            all_nan FLOAT
-          ) USING iceberg
-        """)
-      }
-      // `f`'s zero is deliberately -0.0: parquet-rs normalises zero lower bounds to -0.0 while
-      // Java preserves the sign it saw (an accepted divergence), so -0.0 is the one zero where
-      // both paths agree bit-for-bit and Row equality below stays exact.
-      def insert(t: String): Unit = {
-        spark.sql(s"""
-          INSERT INTO $catalog.$ns.$t VALUES
-            (1, CAST('NaN' AS FLOAT), 1.5D, CAST('NaN' AS FLOAT)),
-            (2, 2.5, CAST('NaN' AS DOUBLE), CAST('NaN' AS FLOAT)),
-            (3, -0.0, CAST('NaN' AS DOUBLE), CAST('NaN' AS FLOAT)),
-            (4, NULL, 0.25D, NULL)
-        """)
-      }
-
-      val snapshot = withNativeEnabled { captureWrite("nan_native")(insert("nan_native")) }
-      assert(snapshot.snapshotDelta == 1L)
-      val nativeExecs = snapshot.plans.flatMap { p =>
-        collectWithSubqueries(p) { case e: CometIcebergWriteExec => e }
-      }
-      assert(nativeExecs.nonEmpty, "expected the NaN write to engage the native path")
-      insert("nan_jvm")
-
-      // Aggregate across data files so the assertion is robust to how the insert splits into
-      // tasks; both paths run the identical upstream plan, so the file split is the same.
-      def columnMetrics(t: String): Seq[Row] = {
-        spark
-          .sql(s"""
-            SELECT
-              sum(readable_metrics.f.nan_value_count),
-              min(readable_metrics.f.lower_bound),
-              max(readable_metrics.f.upper_bound),
-              sum(readable_metrics.d.nan_value_count),
-              min(readable_metrics.d.lower_bound),
-              max(readable_metrics.d.upper_bound),
-              sum(readable_metrics.all_nan.nan_value_count),
-              min(readable_metrics.all_nan.lower_bound),
-              max(readable_metrics.all_nan.upper_bound)
-            FROM $catalog.$ns.$t.data_files
-          """)
-          .collect()
-          .toSeq
-      }
-
-      val native = columnMetrics("nan_native")
-      val jvm = columnMetrics("nan_jvm")
-      assert(
-        native == jvm,
-        s"native manifest metrics ${native.mkString} != JVM manifest metrics ${jvm.mkString}")
-
-      val row = native.head
-      assert(row.getLong(0) == 1L, "f has exactly one NaN")
-      assert(row.getFloat(1) == -0.0f && row.getFloat(2) == 2.5f, "f bounds skip NaN")
-      assert(row.getLong(3) == 2L, "d has exactly two NaNs")
-      assert(row.getLong(6) == 3L, "all_nan counts every non-null value as NaN")
-      assert(row.isNullAt(7) && row.isNullAt(8), "all-NaN column has no bounds")
-    }
-  }
-
   // An OFFSET hands the writer a slice of the scan's batch, and a sliced list or map keeps its
   // whole child array, including the rows before the slice. iceberg-rust counts NaNs over that
   // whole child, so the native path counted NaNs from rows it skipped. (A plain LIMIT does not
@@ -3537,199 +3462,16 @@ class CometIcebergWriteActionSuite
     }
   }
 
-  // --- Manifest metadata parity ---------------------------------------------------------------
+  // --- Manifest metrics parity (#7639) -------------------------------------------------------
   //
-  // The JVM-side metrics rebuild must reproduce iceberg-java's manifest judgment calls exactly:
-  // metrics modes, truncate(N) bound adjustment, per-column overrides, and the sorted-column
-  // promotion inside MetricsConfig.forTable. Each test writes identical data through the native
-  // and JVM paths and compares the readable per-column manifest metrics.
-
-  /**
-   * Create `nameNative`/`nameJvm` twins via `createSql`, run `insertSql` through the native path
-   * (asserting it engaged) and the JVM path, then return both tables' aggregated
-   * `readable_metrics` rows produced by `metricsSql` for comparison.
-   */
-  private def manifestMetricsParity(
-      baseName: String,
-      createSql: String => Seq[String],
-      insertSql: String => String,
-      metricsSql: String => String): (Row, Row) = {
-    val nativeTable = s"${baseName}_native"
-    val jvmTable = s"${baseName}_jvm"
-    Seq(nativeTable, jvmTable).foreach(t => createSql(s"$catalog.$ns.$t").foreach(spark.sql))
-    val snapshot = withNativeEnabled {
-      captureWrite(nativeTable)(spark.sql(insertSql(s"$catalog.$ns.$nativeTable")))
-    }
-    assert(snapshot.snapshotDelta == 1L)
-    val nativeExecs = snapshot.plans.flatMap { p =>
-      collectWithSubqueries(p) { case e: CometIcebergWriteExec => e }
-    }
-    assert(nativeExecs.nonEmpty, s"expected the $baseName write to engage the native path")
-    spark.sql(insertSql(s"$catalog.$ns.$jvmTable"))
-
-    def collectMetrics(t: String): Row = {
-      val rows = spark.sql(metricsSql(s"$catalog.$ns.$t.data_files")).collect()
-      assert(rows.length == 1, s"expected one aggregated metrics row for $t")
-      rows.head
-    }
-    (collectMetrics(nativeTable), collectMetrics(jvmTable))
-  }
-
-  test("native acceleration: string bounds are truncated like the JVM writer") {
-    assumeNativeAcceleration()
-    withIcebergCatalog { _ =>
-      // Both values exceed Iceberg's default truncate(16): the manifest lower bound must be the
-      // 16-code-point prefix and the upper bound the prefix with its last code point incremented.
-      val (native, jvm) = manifestMetricsParity(
-        "trunc",
-        t => Seq(s"CREATE TABLE $t (id INT, s STRING) USING iceberg"),
-        t => s"""
-          INSERT INTO $t VALUES
-            (1, 'aaaaaaaaaaaaaaaaAAAA'),
-            (2, 'zzzzzzzzzzzzzzzzZZZZ')
-        """,
-        f => s"""
-          SELECT
-            min(readable_metrics.s.lower_bound),
-            max(readable_metrics.s.upper_bound),
-            sum(readable_metrics.s.value_count)
-          FROM $f
-        """)
-      assert(native == jvm, s"native $native != jvm $jvm")
-      assert(native.getString(0) == "aaaaaaaaaaaaaaaa", "lower bound is the truncated prefix")
-      assert(
-        native.getString(1) == "zzzzzzzzzzzzzzz{",
-        "upper bound is the truncated prefix with the last code point incremented")
-    }
-  }
-
-  test("native acceleration: metrics mode none drops counts and bounds like the JVM writer") {
-    assumeNativeAcceleration()
-    withIcebergCatalog { _ =>
-      // `id` is overridden to full and must keep everything; `s` follows the `none` default and
-      // must lose counts and bounds entirely.
-      val (native, jvm) = manifestMetricsParity(
-        "mode_none",
-        t => Seq(s"""
-          CREATE TABLE $t (id INT, s STRING) USING iceberg
-          TBLPROPERTIES (
-            'write.metadata.metrics.default'='none',
-            'write.metadata.metrics.column.id'='full'
-          )
-        """),
-        t => s"INSERT INTO $t VALUES (1, 'aaa'), (7, 'zzz')",
-        f => s"""
-          SELECT
-            min(readable_metrics.id.lower_bound),
-            max(readable_metrics.id.upper_bound),
-            sum(readable_metrics.id.value_count),
-            min(readable_metrics.s.lower_bound),
-            max(readable_metrics.s.upper_bound),
-            sum(readable_metrics.s.value_count),
-            sum(readable_metrics.s.null_value_count)
-          FROM $f
-        """)
-      assert(native == jvm, s"native $native != jvm $jvm")
-      assert(native.getInt(0) == 1 && native.getInt(1) == 7 && native.getLong(2) == 2L)
-      assert((3 to 6).forall(native.isNullAt), s"expected no metrics for s, got $native")
-    }
-  }
-
-  test("native acceleration: counts mode with a sort order promotes sorted-column bounds") {
-    assumeNativeAcceleration()
-    withIcebergCatalog { _ =>
-      // Under `counts`, plain columns keep counts but no bounds; MetricsConfig.forTable promotes
-      // columns of the table sort order to truncate(16), so `s` regains bounds. Pins that the
-      // rebuild resolves the config from the table (with sort order), not from raw properties.
-      val (native, jvm) = manifestMetricsParity(
-        "mode_counts",
-        t =>
-          Seq(
-            s"""
-          CREATE TABLE $t (id INT, s STRING) USING iceberg
-          TBLPROPERTIES ('write.metadata.metrics.default'='counts')
-        """,
-            s"ALTER TABLE $t WRITE ORDERED BY s"),
-        t => s"INSERT INTO $t VALUES (1, 'aaa'), (7, 'zzz')",
-        f => s"""
-          SELECT
-            sum(readable_metrics.id.value_count),
-            min(readable_metrics.id.lower_bound),
-            max(readable_metrics.id.upper_bound),
-            min(readable_metrics.s.lower_bound),
-            max(readable_metrics.s.upper_bound)
-          FROM $f
-        """)
-      assert(native == jvm, s"native $native != jvm $jvm")
-      assert(native.getLong(0) == 2L, "counts mode keeps value counts")
-      assert(native.isNullAt(1) && native.isNullAt(2), "counts mode drops unsorted bounds")
-      assert(
-        native.getString(3) == "aaa" && native.getString(4) == "zzz",
-        "sorted column is promoted to truncate(16) and keeps bounds")
-    }
-  }
-
-  // parquet-java leaves a column chunk's statistics out of the file it writes when the chunk's min
-  // and max together take 4096 bytes or more (`ParquetMetadataConverter.MAX_STATS_SIZE`), but
-  // iceberg-java takes its manifest metrics from the footer it still holds in memory, which keeps
-  // them. The native path reads the footer back from the file, where parquet-rs keeps statistics
-  // of any size, so both commit the same counts and bounds. A single 2047-byte value stays under
-  // the limit (2047 + 2047); a 2048-byte value reaches it (2048 + 2048). Under `full` the bounds
-  // are the whole values, which pins that the native footer keeps its statistics untruncated.
-  test("native acceleration: string and binary bounds past parquet-java's 4 KiB stats limit") {
-    assumeNativeAcceleration()
-    withIcebergCatalog { _ =>
-      val (native, jvm) = manifestMetricsParity(
-        "stats_limit",
-        t => Seq(s"""
-          CREATE TABLE $t (id INT, under STRING, over STRING, bin_over BINARY, over_full STRING)
-          USING iceberg
-          TBLPROPERTIES ('write.metadata.metrics.column.over_full'='full')
-        """),
-        t => s"""
-          INSERT INTO $t VALUES
-            (1, repeat('a', 2047), repeat('b', 2048), CAST(repeat('c', 2048) AS BINARY),
-              repeat('d', 2048)),
-            (2, NULL, NULL, NULL, NULL)
-        """,
-        f => s"""
-          SELECT
-            sum(readable_metrics.under.value_count),
-            sum(readable_metrics.under.null_value_count),
-            min(readable_metrics.under.lower_bound),
-            max(readable_metrics.under.upper_bound),
-            sum(readable_metrics.over.value_count),
-            sum(readable_metrics.over.null_value_count),
-            min(readable_metrics.over.lower_bound),
-            max(readable_metrics.over.upper_bound),
-            sum(readable_metrics.bin_over.value_count),
-            sum(readable_metrics.bin_over.null_value_count),
-            hex(min(readable_metrics.bin_over.lower_bound)),
-            hex(max(readable_metrics.bin_over.upper_bound)),
-            sum(readable_metrics.over_full.value_count),
-            sum(readable_metrics.over_full.null_value_count),
-            length(min(readable_metrics.over_full.lower_bound)),
-            md5(min(readable_metrics.over_full.lower_bound)),
-            md5(max(readable_metrics.over_full.upper_bound))
-          FROM $f
-        """)
-      assert(
-        Seq(2, 3, 6, 7, 10, 11, 15, 16).forall(i => !jvm.isNullAt(i)),
-        s"expected iceberg-java to keep bounds for every column, got $jvm")
-      assert(jvm.getInt(14) == 2048, s"expected the whole value as the `full` bound, got $jvm")
-      assert(native == jvm, s"native $native != jvm $jvm")
-    }
-  }
-
-  // --- Per-file manifest metrics parity (#7639) ----------------------------------------------
-  //
-  // The tests above compare `readable_metrics` aggregated over a table's data files. The ones
-  // below compare each data file the two writers produce from the same task, field by field:
-  // record count, value, null and NaN counts, and lower and upper bounds, as committed to the
-  // manifest. `column_sizes` is left out, because the two writers encode and compress
-  // differently. Since the rebuild runs iceberg-java's `ParquetUtil.footerMetrics`, a difference
-  // can only come from what it reads: footer statistics from parquet-rs, and the counts, NaN
-  // counts and bounds that iceberg-rust reports for float and double fields.
+  // The JVM-side metrics rebuild must reproduce iceberg-java's manifest metrics exactly. Each test
+  // writes the same rows through both writers and compares each data file the two produce from
+  // the same task, field by field: record count, value, null and NaN counts, and lower and upper
+  // bounds, as committed to the manifest. `column_sizes` is left out, because the two writers
+  // encode and compress differently. Since the rebuild runs iceberg-java's
+  // `ParquetUtil.footerMetrics` with `MetricsConfig.forTable`, a difference can only come from
+  // what it reads: footer statistics from parquet-rs, and the counts, NaN counts and bounds that
+  // iceberg-rust reports for float and double fields.
 
   /** One manifest metric of one data file that differs between the two writers. */
   private case class MetricsMismatch(
@@ -3870,14 +3612,7 @@ class CometIcebergWriteActionSuite
       write: String => Unit): Seq[MetricsMismatch] = {
     val nativeTable = s"${baseName}_native"
     val jvmTable = s"${baseName}_jvm"
-    val snapshot = withNativeEnabled {
-      captureWrite(nativeTable)(write(s"$catalog.$ns.$nativeTable"))
-    }
-    assert(snapshot.snapshotDelta == 1L, s"expected one commit, got ${snapshot.snapshotDelta}")
-    val nativeExecs = snapshot.plans.flatMap { p =>
-      collectWithSubqueries(p) { case e: CometIcebergWriteExec => e }
-    }
-    assert(nativeExecs.nonEmpty, s"expected the $baseName write to engage the native path")
+    assertSingleNativeCommit(nativeTable)(write(s"$catalog.$ns.$nativeTable"))
     write(s"$catalog.$ns.$jvmTable")
 
     val nativeFiles = dataFileMetrics(nativeTable)
@@ -4021,7 +3756,7 @@ class CometIcebergWriteActionSuite
               ELSE CAST(timestamp_micros((200 - id) * 7200000777) AS TIMESTAMP_NTZ)
               END AS ts_ntz""")
         val files = assertManifestMetricsMatch(
-          "times",
+          "pf_times",
           t => Seq(s"""
             CREATE TABLE $t (
               id BIGINT, i INT, l BIGINT, b BOOLEAN, d DATE, ts TIMESTAMP,
@@ -4075,7 +3810,7 @@ class CometIcebergWriteActionSuite
           s"${values("FLOAT", "1.4E-45", "3.4028235E38")} AS fcounts",
           s"${values("DOUBLE", "4.9E-324", "1.7976931348623157E308")} AS dnone")
       val files = assertManifestMetricsMatch(
-        "floats",
+        "pf_floats",
         t => Seq(s"""
           CREATE TABLE $t (
             id BIGINT, f FLOAT, d DOUBLE, f0 FLOAT, d0 DOUBLE, fn0 FLOAT, dn0 DOUBLE,
@@ -4097,10 +3832,24 @@ class CometIcebergWriteActionSuite
         Set("f", "d", "fnan", "fcounts").subsetOf(nanCounted) && !nanCounted.contains("dnone"),
         s"NaN counts: $nanCounted")
       assert(!columnsWith(files, "value_counts").contains("dnone"), s"counts: $files")
+      // Absolute values, not only parity: the NaN counts are those of the rows, and no bound is
+      // a NaN.
+      Seq("f", "d", "fnan").foreach { c =>
+        val nans = rows.where(s"isnan($c)").count()
+        val counted = files.values.map(_.counts("nan_value_counts")(c)).sum
+        assert(counted == nans, s"expected $nans NaNs in $c, the manifest has $counted")
+      }
+      for (file <- files.values; c <- Seq("f", "d"); metric <- boundMetrics) {
+        file.bounds(metric).get(c).foreach { bytes =>
+          val buffer = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+          val value = if (c == "f") buffer.getFloat.toDouble else buffer.getDouble
+          assert(!value.isNaN, s"the $metric of $c is a NaN: $file")
+        }
+      }
 
       // The check accepted the widened zeros; make sure each file had them to accept.
-      val nativeFiles = dataFileMetrics("floats_native")
-      val types = icebergFields("floats_jvm").values.toMap
+      val nativeFiles = dataFileMetrics("pf_floats_native")
+      val types = icebergFields("pf_floats_jvm").values.toMap
       for {
         (file, javaFile) <- files
         (field, metric) <- Seq(
@@ -4144,7 +3893,7 @@ class CometIcebergWriteActionSuite
           s"${values(19, 4, "999999999999999.9999")} AS d19",
           s"${values(38, 10, "9999999999999999999999999999.9999999999")} AS d38")
       val files = assertManifestMetricsMatch(
-        "decimals",
+        "pf_decimals",
         t => Seq(s"""
           CREATE TABLE $t (
             id BIGINT, d1 DECIMAL(1, 0), d1s DECIMAL(1, 1), d9 DECIMAL(9, 2),
@@ -4210,7 +3959,7 @@ class CometIcebergWriteActionSuite
         }
         .mkString(", ")
       val files = assertManifestMetricsMatch(
-        "strings",
+        "pf_strings",
         t => Seq(s"""
           CREATE TABLE $t (
             id BIGINT,
@@ -4227,6 +3976,70 @@ class CometIcebergWriteActionSuite
         s"upper bounds: $files")
       val counted = columnsWith(files, "value_counts")
       assert(counted.contains("scounts") && !counted.contains("snone"), s"counts: $counted")
+      // Absolute values, not only parity: under truncate(16) the lower bound of 17 code points is
+      // its first 16, and the upper bound is that prefix with its last code point incremented.
+      files.values.foreach { file =>
+        def bound(metric: String) =
+          new String(file.bounds(metric)("ascii17"), java.nio.charset.StandardCharsets.UTF_8)
+        assert(
+          bound("lower_bounds") == "abcdefghijklmnop" &&
+            bound("upper_bounds") == "abcdefghijklmnoq",
+          s"ascii17 bounds: ${bound("lower_bounds")}, ${bound("upper_bounds")}")
+      }
+    }
+  }
+
+  // parquet-java leaves a column chunk's statistics out of the file it writes when the chunk's min
+  // and max together take 4096 bytes or more (`ParquetMetadataConverter.MAX_STATS_SIZE`), but
+  // iceberg-java takes its manifest metrics from the footer it still holds in memory, which keeps
+  // them. The native path reads the footer back from the file, where parquet-rs keeps statistics
+  // of any size, so both commit the same counts and bounds. A 2047-byte value stays under the
+  // limit (2047 + 2047); a 2048-byte value reaches it (2048 + 2048). Under `full` the bounds are
+  // the whole values, which pins that the native footer keeps its statistics untruncated.
+  test("native acceleration: per-file manifest metrics match past parquet-java's 4 KiB limit") {
+    assumeNativeAcceleration()
+    withIcebergCatalog { _ =>
+      // Each value repeats one character and ends in the row's id, so the files' bounds differ.
+      def text(bytes: Int, c: Char) =
+        s"concat(repeat('$c', ${bytes - 4}), lpad(CAST(id AS STRING), 4, '0'))"
+      val columns = Seq("under", "over", "bin_over", "over_full")
+      val files = assertManifestMetricsMatch(
+        "pf_stats_limit",
+        t => Seq(s"""
+          CREATE TABLE $t (
+            id BIGINT, under STRING, over STRING, bin_over BINARY, over_full STRING
+          ) USING iceberg
+          TBLPROPERTIES ('write.metadata.metrics.column.over_full'='full')
+        """),
+        spark
+          .range(200)
+          .selectExpr(
+            "id",
+            s"IF(id % 5 = 0, NULL, ${text(2047, 'a')}) AS under",
+            s"IF(id % 5 = 0, NULL, ${text(2048, 'b')}) AS over",
+            s"IF(id % 5 = 0, NULL, CAST(${text(2048, 'c')} AS BINARY)) AS bin_over",
+            s"IF(id % 5 = 0, NULL, ${text(2048, 'd')}) AS over_full"))
+      boundMetrics.foreach { metric =>
+        assert(columnsWith(files, metric) == columns.toSet + "id", s"$metric: $files")
+      }
+      assert(
+        files.values.forall(_.bounds("lower_bounds")("over_full").length == 2048),
+        "expected the whole value as the `full` bound")
+      // The physical difference the user guide lists: past the limit, only the native files
+      // carry the chunk's min and max.
+      Seq("native" -> columns, "jvm" -> Seq("under")).foreach { case (w, kept) =>
+        dataFileFooters(s"pf_stats_limit_$w").foreach { case (path, footer) =>
+          footer.getBlocks.asScala.foreach { block =>
+            val withMinMax = block.getColumns.asScala.collect {
+              case c if c.getStatistics != null && c.getStatistics.hasNonNullValue =>
+                c.getPath.toDotString
+            }
+            assert(
+              withMinMax.toSet == kept.toSet + "id",
+              s"expected min and max only for id and $kept in $path, got $withMinMax")
+          }
+        }
+      }
     }
   }
 
@@ -4257,7 +4070,7 @@ class CometIcebergWriteActionSuite
           "IF(id < 10000, NULL, CAST(id AS INT)) AS late") ++
           nullColumns.map { case (c, t) => s"CAST(NULL AS $t) AS $c" }: _*)
       val files = assertManifestMetricsMatch(
-        "nulls",
+        "pf_nulls",
         t => Seq(s"""
           CREATE TABLE $t (
             id BIGINT, v STRING, w DOUBLE, late INT,
@@ -4274,7 +4087,7 @@ class CometIcebergWriteActionSuite
       }
       // The row groups the comment above relies on are there in both tables' files.
       Seq("native", "jvm").foreach { w =>
-        dataFileFooters(s"nulls_$w").foreach { case (path, footer) =>
+        dataFileFooters(s"pf_nulls_$w").foreach { case (path, footer) =>
           val lateAllNull = footer.getBlocks.asScala.map { block =>
             val late = block.getColumns.asScala.find(_.getPath.toDotString == "late").get
             late.getStatistics.getNumNulls == block.getRowCount
@@ -4314,7 +4127,7 @@ class CometIcebergWriteActionSuite
               named_struct('a', CAST(id AS INT), 'b', CAST(NULL AS STRING)),
               CAST(NULL AS STRUCT<a: INT, b: STRING>))) AS ys""")
       createTwinTables(
-        "nested",
+        "pf_nested",
         t => Seq(s"""
           CREATE TABLE $t (
             id BIGINT,
@@ -4324,7 +4137,7 @@ class CometIcebergWriteActionSuite
             ys ARRAY<STRUCT<a: INT, b: STRING>>
           ) USING iceberg
         """))
-      val mismatches = stagedAppendMismatches("nested", rows)
+      val mismatches = stagedAppendMismatches("pf_nested", rows)
       // From Iceberg 1.9, iceberg-java counts the values and NULLs of a float or double field
       // under a struct from what its writer saw, which leaves out the rows whose struct is NULL;
       // the footer counts them as NULL. The user guide lists this under "Accepted divergences":
@@ -4347,7 +4160,7 @@ class CometIcebergWriteActionSuite
       }
       // There is something to compare: iceberg-java counts every leaf field before 1.9 and
       // only the struct fields from 1.9, and keeps bounds for the struct fields.
-      val files = dataFileMetrics("nested_jvm")
+      val files = dataFileMetrics("pf_nested_jvm")
       val structLeaves = Set("s.i", "s.str", "s.d", "s.inner.l")
       val repeatedLeaves = Set("xs.element", "m.key", "m.value", "ys.element.a", "ys.element.b")
       val counted = columnsWith(files, "value_counts") - "id"
@@ -4374,7 +4187,7 @@ class CometIcebergWriteActionSuite
         "IF(id % 5 = 0, CAST('NaN' AS DOUBLE), id / 3.0D) AS tail"
       val rows = spark.range(200).selectExpr(expressions: _*)
       val files = assertManifestMetricsMatch(
-        "wide",
+        "pf_wide",
         t => Seq(s"""
           CREATE TABLE $t (
             id BIGINT, s STRING, ${columns.map(c => s"$c INT").mkString(", ")}, tail DOUBLE
@@ -4390,6 +4203,65 @@ class CometIcebergWriteActionSuite
       assert(!counted.contains("c104"), s"expected no metrics past the limit: $counted")
       (countMetrics ++ boundMetrics).foreach { metric =>
         assert(!columnsWith(files, metric).contains("tail"), s"expected no $metric for tail")
+      }
+    }
+  }
+
+  test("native acceleration: per-file manifest metrics match with metrics off by default") {
+    assumeNativeAcceleration()
+    withIcebergCatalog { _ =>
+      // `write.metadata.metrics.default` is `none`, so only `id`, set to `full`, keeps metrics,
+      // even though the native writer tracks NaN counts and bounds for `d`.
+      val files = assertManifestMetricsMatch(
+        "pf_mode_none",
+        t => Seq(s"""
+          CREATE TABLE $t (id BIGINT, s STRING, d DOUBLE) USING iceberg
+          TBLPROPERTIES (
+            'write.metadata.metrics.default'='none',
+            'write.metadata.metrics.column.id'='full')
+        """),
+        spark
+          .range(400)
+          .selectExpr(
+            "id",
+            "IF(id % 7 = 0, NULL, concat('s', CAST(id AS STRING))) AS s",
+            "IF(id % 5 = 0, CAST('NaN' AS DOUBLE), id / 3.0D) AS d"))
+      (countMetrics ++ boundMetrics).foreach { metric =>
+        val expected = if (metric == "nan_value_counts") Set.empty[String] else Set("id")
+        assert(columnsWith(files, metric) == expected, s"$metric: $files")
+      }
+    }
+  }
+
+  test("native acceleration: per-file manifest metrics match under counts with a sort order") {
+    assumeNativeAcceleration()
+    withIcebergCatalog { _ =>
+      // Under `counts` a column keeps its counts but no bounds, and `MetricsConfig.forTable`
+      // promotes the sort order's columns to truncate(16), so `s` keeps its bounds. This pins
+      // that the rebuild takes the config from the table, sort order included. A sorted table
+      // defaults to range distribution, whose sampled bounds would give the two writers
+      // different files, and `WRITE LOCALLY ORDERED BY` leaves the distribution mode as it is,
+      // so the table sets it to `none`: each task sorts its own rows and the files pair up.
+      val files = assertManifestMetricsMatch(
+        "pf_mode_counts",
+        t =>
+          Seq(
+            s"""
+              CREATE TABLE $t (id BIGINT, s STRING, n INT) USING iceberg
+              TBLPROPERTIES (
+                'write.metadata.metrics.default'='counts',
+                'write.distribution-mode'='none')
+            """,
+            s"ALTER TABLE $t WRITE LOCALLY ORDERED BY s"),
+        spark
+          .range(400)
+          .selectExpr(
+            "id",
+            "IF(id % 7 = 0, NULL, concat('s', CAST(id * 7919 % 1000 AS STRING))) AS s",
+            "CAST(id % 97 AS INT) AS n"))
+      assert(columnsWith(files, "value_counts") == Set("id", "s", "n"), s"counts: $files")
+      boundMetrics.foreach { metric =>
+        assert(columnsWith(files, metric) == Set("s"), s"$metric: $files")
       }
     }
   }
@@ -4410,7 +4282,7 @@ class CometIcebergWriteActionSuite
             s"IF(id % 11 = 0, NULL, concat('$prefix', CAST(id AS STRING))) AS s",
             "CAST(id * 7919 % 20001 - 10000 AS DECIMAL(18, 6)) AS amount")
         val files = assertManifestMetricsMatch(
-          "cow",
+          "pf_cow",
           t => Seq(s"""
             CREATE TABLE $t (id BIGINT, p INT, f DOUBLE, s STRING, amount DECIMAL(18, 6))
             USING iceberg
@@ -4438,7 +4310,7 @@ class CometIcebergWriteActionSuite
               WHEN NOT MATCHED THEN INSERT *
             """))
           .foreach { case (dml, sql) =>
-            val mismatches = manifestMetricsMismatches("cow")(t => spark.sql(sql(t)))
+            val mismatches = manifestMetricsMismatches("pf_cow")(t => spark.sql(sql(t)))
             assert(mismatches.isEmpty, s"after the $dml:\n${mismatches.mkString("\n")}")
           }
       }
@@ -4454,7 +4326,7 @@ class CometIcebergWriteActionSuite
       // partition; the clustered one writes them in turn after Iceberg's local sort.
       Seq("true", "false").foreach { fanout =>
         val files = assertManifestMetricsMatch(
-          s"spread_$fanout",
+          s"pf_spread_$fanout",
           t => Seq(s"""
             CREATE TABLE $t (
               id BIGINT, p INT, f FLOAT, d DOUBLE, s STRING, amount DECIMAL(18, 6)
@@ -4494,7 +4366,7 @@ class CometIcebergWriteActionSuite
       // id, `c` is moved first, the struct gains a field, and three columns are promoted, one
       // of them from a decimal stored as INT32 to one stored as INT64.
       val files = assertManifestMetricsMatch(
-        "evolved",
+        "pf_evolved",
         t =>
           Seq(
             s"""
@@ -5220,19 +5092,19 @@ class CometIcebergWriteActionSuite
         .contains("trailing byte"))
   }
 
-  test("native acceleration: wide primitive types keep JVM-parity values and manifest metrics") {
+  test("native acceleration: wide primitive types keep JVM-parity values") {
     assumeNativeAcceleration()
     withIcebergCatalog { _ =>
       // A non-UTC session zone is the case where a silent timestamp shift would hide: `ts`
       // (timestamptz) must be normalised through the zone while `ts_ntz` must pass through
       // untouched. The remaining columns widen the type surface the native writer is pinned on:
       // both decimal encodings (int64-backed and fixed-16-backed), date, binary, boolean, bigint,
-      // and float.
+      // and float. The manifest metrics of these types are compared per file under "Manifest
+      // metrics parity".
       withSQLConf("spark.sql.session.timeZone" -> "America/New_York") {
-        val (native, jvm) = manifestMetricsParity(
-          "wide",
-          t => Seq(s"""
-            CREATE TABLE $t (
+        Seq("wide_native", "wide_jvm").foreach { t =>
+          spark.sql(s"""
+            CREATE TABLE $catalog.$ns.$t (
               id BIGINT,
               flag BOOLEAN,
               f FLOAT,
@@ -5243,29 +5115,20 @@ class CometIcebergWriteActionSuite
               ts_ntz TIMESTAMP_NTZ,
               bin BINARY
             ) USING iceberg
-          """),
-          t => s"""
-            INSERT INTO $t VALUES
+          """)
+        }
+        def insert(t: String): Unit =
+          spark.sql(s"""
+            INSERT INTO $catalog.$ns.$t VALUES
               (1, true, 1.5, 12345.67, 1234567890.1234567890,
                DATE'2024-03-15', TIMESTAMP'2024-03-15 10:30:00',
                TIMESTAMP_NTZ'2024-03-15 10:30:00', X'0102'),
               (2, false, -2.25, -0.01, -0.0000000001,
                DATE'1969-12-31', TIMESTAMP'1969-12-31 23:59:59',
                TIMESTAMP_NTZ'1969-12-31 23:59:59', X'FF00')
-          """,
-          f => s"""
-            SELECT
-              min(readable_metrics.ts.lower_bound), max(readable_metrics.ts.upper_bound),
-              min(readable_metrics.ts_ntz.lower_bound), max(readable_metrics.ts_ntz.upper_bound),
-              min(readable_metrics.d.lower_bound), max(readable_metrics.d.upper_bound),
-              min(readable_metrics.dec9.lower_bound), max(readable_metrics.dec9.upper_bound),
-              min(readable_metrics.dec38.lower_bound), max(readable_metrics.dec38.upper_bound),
-              min(readable_metrics.f.lower_bound), max(readable_metrics.f.upper_bound),
-              min(readable_metrics.bin.lower_bound), max(readable_metrics.bin.upper_bound),
-              sum(readable_metrics.flag.value_count), sum(readable_metrics.id.value_count)
-            FROM $f
           """)
-        assert(native == jvm, s"native $native != jvm $jvm")
+        assertSingleNativeCommit("wide_native")(insert("wide_native"))
+        insert("wide_jvm")
 
         def rows(t: String): Seq[Row] =
           spark.table(s"$catalog.$ns.$t").orderBy("id").collect().toSeq
@@ -5291,38 +5154,28 @@ class CometIcebergWriteActionSuite
     withIcebergCatalog { _ =>
       // Spark DDL cannot declare `fixed(N)`, so evolve the schema through the Iceberg API. Spark
       // plans the column as BinaryType; the native writer casts Binary -> FixedSizeBinary(4),
-      // which only holds when every value is exactly 4 bytes -- pinned here.
-      Seq("fx_native", "fx_jvm").foreach { t =>
-        spark.sql(s"CREATE TABLE $catalog.$ns.$t (id INT) USING iceberg")
+      // which only holds when every value is exactly 4 bytes -- pinned here. Each data file's
+      // manifest metrics are compared as under "Manifest metrics parity".
+      Seq("pf_fixed_native", "pf_fixed_jvm").foreach { t =>
+        spark.sql(s"CREATE TABLE $catalog.$ns.$t (id BIGINT) USING iceberg")
         addIcebergColumn(loadIcebergTable(spark, catalog, ns, t), "fx", icebergFixedType(4))
         spark.sql(s"REFRESH TABLE $catalog.$ns.$t")
       }
-      def insert(t: String): Unit =
-        spark.sql(s"INSERT INTO $catalog.$ns.$t VALUES (1, X'DEADBEEF'), (2, X'00FF10AB')")
-      val snapshot = withNativeEnabled {
-        captureWrite("fx_native")(insert("fx_native"))
-      }
-      assert(snapshot.snapshotDelta == 1L)
-      val nativeExecs = snapshot.plans.flatMap { p =>
-        collectWithSubqueries(p) { case e: CometIcebergWriteExec => e }
-      }
-      assert(nativeExecs.nonEmpty, "expected the fixed(N) write to engage the native path")
-      insert("fx_jvm")
+      val mismatches = stagedAppendMismatches(
+        "pf_fixed",
+        spark
+          .range(400)
+          .selectExpr(
+            "id",
+            """CASE WHEN id % 13 = 0 THEN NULL WHEN id = 1 THEN X'FFFFFFFF'
+            ELSE unhex(lpad(hex(id * 2654435761 % 4294967296), 8, '0')) END AS fx"""))
+      assert(mismatches.isEmpty, s"manifest metrics differ:\n${mismatches.mkString("\n")}")
+      val files = dataFileMetrics("pf_fixed_jvm")
+      assert(columnsWith(files, "lower_bounds") == Set("id", "fx"), s"bounds: $files")
 
       def rows(t: String): Seq[Row] =
         spark.table(s"$catalog.$ns.$t").orderBy("id").collect().toSeq
-      assert(rows("fx_native") == rows("fx_jvm"))
-      def metrics(t: String): Row = spark
-        .sql(s"""
-          SELECT
-            min(readable_metrics.fx.lower_bound),
-            max(readable_metrics.fx.upper_bound),
-            sum(readable_metrics.fx.value_count)
-          FROM $catalog.$ns.$t.data_files
-        """)
-        .collect()
-        .head
-      assert(metrics("fx_native") == metrics("fx_jvm"))
+      assert(rows("pf_fixed_native") == rows("pf_fixed_jvm"))
     }
   }
 
@@ -6374,8 +6227,11 @@ class CometIcebergWriteActionSuite
     writes
   }
 
-  private def assertNativeWriteEngages(tableName: String, expectedIds: Seq[Int])(
-      action: => Unit): Unit = {
+  /**
+   * Runs `action` with the native writer enabled and asserts that it made exactly one commit to
+   * `tableName` and that a `CometIcebergWriteExec` ran it.
+   */
+  private def assertSingleNativeCommit(tableName: String)(action: => Unit): Unit = {
     val snapshot = withNativeEnabled { captureWrite(tableName)(action) }
     assert(
       snapshot.snapshotDelta == 1L,
@@ -6388,6 +6244,11 @@ class CometIcebergWriteActionSuite
       nativeExecs.nonEmpty,
       "expected >= 1 CometIcebergWriteExec in captured plans, got 0. Plans:\n" +
         snapshot.plans.mkString("\n--\n"))
+  }
+
+  private def assertNativeWriteEngages(tableName: String, expectedIds: Seq[Int])(
+      action: => Unit): Unit = {
+    assertSingleNativeCommit(tableName)(action)
     assertRows(tableName, expectedIds)
   }
 

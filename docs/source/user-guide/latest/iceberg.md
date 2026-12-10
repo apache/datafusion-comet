@@ -882,10 +882,10 @@ a data file but not what any reader computes from it:
   writers produce.
 - Column chunk statistics are written at any size: parquet-mr leaves a chunk's statistics out of
   the file when its min and max together take 4096 bytes or more, which only long string or binary
-  values reach, and parquet-rs keeps them. A reader that skips row groups by these statistics can
-  skip more of a native file, and the values are correct either way. The manifest metrics are the
-  same, because iceberg-java takes them from the footer it still holds in memory, which keeps the
-  statistics.
+  values reach, and parquet-rs keeps them. This changes only which row groups a reader can skip by
+  these statistics, never a query result, because the statistics are correct either way. The
+  manifest metrics are the same, because iceberg-java takes them from the footer it still holds
+  in memory, which keeps the statistics.
 - Dictionary-encoded pages are labeled `RLE_DICTIONARY` (parquet-mr v1 files: `PLAIN_DICTIONARY`).
 - The native writer uses parquet-mr's size accounting to choose dictionary encoding: a column
   whose sampled rows show the dictionary saving no space is written plain, with no dictionary page,
@@ -972,10 +972,11 @@ and `MetricsConfig.forTable` (see above). Metrics modes, lower/upper bound trunc
 null-count conventions, and list/map bounds suppression are therefore iceberg-java's code
 making iceberg-java's decisions. The parity tests write the same rows through both writers and
 compare each data file's committed value, null and NaN counts and lower and upper bounds, field by
-field, for booleans, integers, floats, decimals, dates, timestamps, strings, binary, columns that
-are all NULL, and fields of structs, lists and maps, under each metrics mode and after schema
-changes. Two footer-derived values can still differ from what iceberg-java's _writer-tracked_
-state would have recorded, and both are analyzed safe:
+field, for booleans, integers, floats, decimals, dates, timestamps, strings, binary, `fixed(N)`,
+columns that are all NULL, fields of structs, and fields of lists and maps on Iceberg 1.8 (later
+versions keep no metrics for them), under each metrics mode and after schema changes. Two
+footer-derived values can still differ from what iceberg-java's _writer-tracked_ state would have
+recorded, and both are analyzed safe:
 
 - Float/double bounds involving zero may differ in sign: parquet-rs normalises footer
   statistics to min `-0.0` / max `+0.0` (the parquet-format recommendation), while
