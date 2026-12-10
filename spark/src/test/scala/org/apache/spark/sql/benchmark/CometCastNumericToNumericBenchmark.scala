@@ -20,13 +20,15 @@
 package org.apache.spark.sql.benchmark
 
 import org.apache.spark.sql.catalyst.expressions.Cast
+import org.apache.spark.sql.internal.SQLConf
 
 import org.apache.comet.CometConf
 
 case class CastNumericToNumericConfig(
     name: String,
     query: String,
-    extraCometConfigs: Map[String, String] = Map.empty)
+    extraCometConfigs: Map[String, String] = Map.empty,
+    ansiEnabled: Boolean = false)
 
 /**
  * Benchmark to measure performance of Comet cast between numeric types. To run this benchmark:
@@ -105,14 +107,16 @@ object CometCastNumericToNumericBenchmark extends CometBenchmarkBase {
   private def generateConfigs(
       pairs: Seq[(String, String, String)],
       nameSuffix: String = "",
-      extraCometConfigs: Map[String, String] = Map.empty): Seq[CastNumericToNumericConfig] = {
+      extraCometConfigs: Map[String, String] = Map.empty,
+      ansiEnabled: Boolean = false): Seq[CastNumericToNumericConfig] = {
     for {
       castFunc <- castFunctions
       (sourceType, colName, targetType) <- pairs
     } yield CastNumericToNumericConfig(
       s"$castFunc $sourceType to $targetType$nameSuffix",
       s"SELECT $castFunc($colName AS $targetType) FROM parquetV1Table",
-      extraCometConfigs)
+      extraCometConfigs,
+      ansiEnabled)
   }
 
   override def runCometBenchmark(mainArgs: Array[String]): Unit = {
@@ -165,12 +169,27 @@ object CometCastNumericToNumericBenchmark extends CometBenchmarkBase {
             generateConfigs(floatToIntPairs) ++
             generateConfigs(decimalPairs) ++
             generateConfigs(floatToDecimalPairs) ++
-            generateConfigs(highScaleDecimalToIntPairs) ++
+            generateConfigs(highScaleDecimalToIntPairs, " (ANSI)", ansiEnabled = true) ++
             generateConfigs(
               highScaleDecimalToIntPairs,
-              " (allowIncompatible)",
-              allowIncompatibleCast)).foreach { config =>
-            runExpressionBenchmark(config.name, v.toLong, config.query, config.extraCometConfigs)
+              " (ANSI, allowIncompatible)",
+              allowIncompatibleCast,
+              ansiEnabled = true)).foreach { config =>
+            if (config.ansiEnabled) {
+              withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+                runExpressionBenchmark(
+                  config.name,
+                  v.toLong,
+                  config.query,
+                  config.extraCometConfigs)
+              }
+            } else {
+              runExpressionBenchmark(
+                config.name,
+                v.toLong,
+                config.query,
+                config.extraCometConfigs)
+            }
           }
         }
       }
