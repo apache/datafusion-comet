@@ -237,6 +237,8 @@ impl<'a> FieldResolver<'a> {
                 // Bracketed and comma-joined the way Spark's `matchIdField` renders the list, so
                 // the message reads `id=1 matches [x, y]` on both sides.
                 matched_fields: format!("[{}]", field_names(self.file, matches).join(", ")),
+                // The native Parquet scan fills in the file's Spark path.
+                file_path: String::new(),
             }
             .into()),
         }

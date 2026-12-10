@@ -37,7 +37,7 @@ import org.apache.parquet.example.data.simple.SimpleGroup
 import org.apache.parquet.hadoop.example.ExampleParquetWriter
 import org.apache.parquet.io.api.Binary
 import org.apache.parquet.schema.MessageTypeParser
-import org.apache.spark.SparkException
+import org.apache.spark.{SparkException, SparkThrowable}
 import org.apache.spark.sql.{CometTestBase, DataFrame, Row}
 import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, OptimizeIn}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
@@ -97,6 +97,11 @@ abstract class ParquetReadSuite extends CometTestBase {
   // With binaryAsString, Spark maps unannotated BINARY to StringType:
   // https://github.com/apache/spark/blob/v4.2.0/sql/core/src/main/scala/org/apache/spark/sql/execution/datasources/parquet/ParquetSchemaConverter.scala#L344-L350
   test("native scan casts Arrow dictionary binary values with Spark semantics") {
+    checkDictionaryBinaryAsString(ArrowType.Binary.INSTANCE, inferSchema = true)
+    checkDictionaryBinaryAsString(ArrowType.LargeBinary.INSTANCE, inferSchema = false)
+  }
+
+  private def checkDictionaryBinaryAsString(valueType: ArrowType, inferSchema: Boolean): Unit = {
     withTempDir { dir =>
       val path = new Path(dir.toURI.toString, "dictionary-binary.parquet")
       val parquetSchema = MessageTypeParser.parseMessageType("""message root {
@@ -107,7 +112,7 @@ abstract class ParquetReadSuite extends CometTestBase {
         "value",
         new FieldType(
           true,
-          ArrowType.Binary.INSTANCE,
+          valueType,
           new DictionaryEncoding(0L, false, new ArrowType.Int(32, true))),
         Collections.emptyList[ArrowField]())
       val arrowSchema = new ArrowSchema(Collections.singletonList(arrowField))
@@ -131,18 +136,25 @@ abstract class ParquetReadSuite extends CometTestBase {
           row.add(0, Binary.fromConstantByteArray(bytes))
           writer.write(row)
         }
+        writer.write(new SimpleGroup(parquetSchema))
       } finally {
         writer.close()
       }
 
-      withSQLConf(SQLConf.PARQUET_BINARY_AS_STRING.key -> "true") {
-        withParquetTable(path.toString, "dictionary_binary") {
-          val (_, cometPlan) =
-            checkSparkAnswerAndOperator(sql("SELECT value FROM dictionary_binary"))
-          assert(
-            collect(cometPlan) { case scan: CometNativeScanExec => scan }.nonEmpty,
-            "Expected a CometNativeScanExec")
-        }
+      withSQLConf(SQLConf.PARQUET_BINARY_AS_STRING.key -> inferSchema.toString) {
+        val reader = if (inferSchema) spark.read else spark.read.schema("value string")
+        val df = reader.parquet(path.toString)
+        val (_, cometPlan) = checkSparkAnswerAndOperator(df)
+        assert(
+          collect(cometPlan) { case scan: CometNativeScanExec => scan }.nonEmpty,
+          "Expected a CometNativeScanExec")
+        checkAnswer(
+          df.selectExpr("hex(value)", "value IS NULL"),
+          Seq(
+            Row("66EFBFBD6F", false),
+            Row("66EFBFBD6F", false),
+            Row("76616C6964", false),
+            Row(null, true)))
       }
     }
   }
@@ -358,6 +370,83 @@ abstract class ParquetReadSuite extends CometTestBase {
                 Row(ts, ts, ts, ldt, ts, ldt)
             })
         }
+      }
+    }
+  }
+
+  // https://github.com/apache/datafusion-comet/issues/7213
+  test("native scan read failure names only the corrupt file of a multi-file task") {
+    val errorClass =
+      if (isSpark40Plus) "FAILED_READ_FILE.NO_HINT" else "_LEGACY_ERROR_TEMP_2064"
+    withTempDir { dir =>
+      // Spark orders a task's files by size, largest first. Make the healthy file the larger one,
+      // so the task reads it first and the error cannot just name the task's first file.
+      val healthyPath = new Path(dir.toURI.toString, "healthy.parquet")
+      makeParquetFileAllPrimitiveTypes(healthyPath, dictionaryEnabled = false, 5000)
+      val corruptPath = new Path(dir.toURI.toString, "corrupt.parquet")
+      makeParquetFileAllPrimitiveTypes(corruptPath, dictionaryEnabled = false, 1000)
+      // Overwrite page data after the magic header and keep the footer, so the file still plans
+      // and the native reader fails while decoding it.
+      val raf = new java.io.RandomAccessFile(new java.io.File(corruptPath.toUri), "rw")
+      try {
+        raf.seek(8)
+        raf.write(Array.fill[Byte](math.min(2048, (raf.length() / 2).toInt))(0xff.toByte))
+      } finally {
+        raf.close()
+      }
+
+      withSQLConf(
+        SQLConf.FILES_MIN_PARTITION_NUM.key -> "1",
+        SQLConf.FILES_MAX_PARTITION_BYTES.key -> "134217728") {
+        readParquetFile(dir.toString) { df =>
+          val scans = collect(df.queryExecution.executedPlan) { case scan: CometNativeScanExec =>
+            scan
+          }
+          // One task reads both files.
+          assert(scans.flatMap(_.perPartitionFilePaths.map(_.size)).toSeq == Seq(2))
+          val error = intercept[SparkException](df.collect())
+          val chain = causeChain(error)
+          val readError = chain
+            .collectFirst {
+              case e: SparkThrowable if e.getErrorClass == errorClass => e
+            }
+            .getOrElse(fail(s"Expected $errorClass in:\n  ${chain.mkString("\n  ")}"))
+          // Path normalizes file:/// and file:/ spellings of the same file.
+          assert(new Path(readError.getMessageParameters.get("path")) == corruptPath, readError)
+        }
+      }
+    }
+  }
+
+  // https://github.com/apache/datafusion-comet/issues/4316
+  test("native scan schema conversion error names the file that cannot be converted") {
+    withTempDir { dir =>
+      val goodDir = new File(dir, "good").getCanonicalPath
+      val badDir = new File(dir, "bad").getCanonicalPath
+      // The good file is larger, so the task reads it before the bad one.
+      spark.range(5000).selectExpr("CAST(id AS INT) AS a").coalesce(1).write.parquet(goodDir)
+      Seq("x").toDF("a").coalesce(1).write.parquet(badDir)
+      val badFile = new File(badDir).listFiles().map(_.getName).find(_.endsWith(".parquet")).get
+
+      withSQLConf(
+        SQLConf.FILES_MIN_PARTITION_NUM.key -> "1",
+        SQLConf.FILES_MAX_PARTITION_BYTES.key -> "134217728") {
+        val df = spark.read.schema("a int").parquet(goodDir, badDir)
+        assert(collect(df.queryExecution.executedPlan) { case s: CometNativeScanExec =>
+          s
+        }.nonEmpty)
+        val error = intercept[SparkException](df.collect())
+        val messages = causeChain(error).map(e => String.valueOf(e.getMessage))
+        val chain = messages.mkString("\n  ")
+        assert(
+          causeChain(error).exists(_.isInstanceOf[SchemaColumnConvertNotSupportedException]),
+          chain)
+        // Spark 3.5 says "Parquet column cannot be converted in file <path>", and Spark 4 raises
+        // FAILED_READ_FILE.PARQUET_COLUMN_DATA_TYPE_MISMATCH naming the file.
+        assert(
+          messages.exists(_.contains(badFile)),
+          s"Expected the error to name $badFile:\n  $chain")
+        assert(!messages.exists(_.contains(goodDir)), s"Expected only the bad file:\n  $chain")
       }
     }
   }
@@ -2680,6 +2769,26 @@ abstract class ParquetReadSuite extends CometTestBase {
   // The duplicate field id error Comet raises for `df` must carry the message Spark raises
   // for the same read, with the matching file fields listed the way `matchIdField` lists
   // them. `matched` is that list, for instance `"1": [x, y]`.
+  // Spark 4 wraps field-id errors in FAILED_READ_FILE.NO_HINT, whose `path` names the data file
+  // in `dir` that failed. Spark 3.5 raises them unwrapped, naming no file.
+  private def assertFailedReadFileIn(error: Throwable, dir: File): Unit = {
+    if (isSpark40Plus) {
+      val chain = causeChain(error)
+      val readError = chain
+        .collectFirst {
+          case e: SparkThrowable if e.getErrorClass == "FAILED_READ_FILE.NO_HINT" => e
+        }
+        .getOrElse(fail(s"Expected FAILED_READ_FILE.NO_HINT in:\n  ${chain.mkString("\n  ")}"))
+      val path = readError.getMessageParameters.get("path")
+      // Compare decoded local paths, so file:/// and file:/ spellings of the same file agree.
+      val file = new File(new Path(path).toUri.getPath)
+      assert(
+        file.getParentFile.getCanonicalPath == dir.getCanonicalPath &&
+          file.getName.endsWith(".parquet"),
+        s"Expected a data file in $dir, got $path")
+    }
+  }
+
   private def checkDuplicateFieldIdMessage(df: => DataFrame, matched: String): Unit = {
     val (sparkError, cometError) = checkSparkAnswerMaybeThrows(df)
     // The deepest cause carrying the text: the wrappers above it quote it with a stack trace.
@@ -2766,12 +2875,14 @@ abstract class ParquetReadSuite extends CometTestBase {
           case scan: CometNativeScanExec => scan
         }
         assert(scans.nonEmpty, "expected CometNativeScanExec in the plan")
-        val cause = intercept[SparkException] {
+        val error = intercept[SparkException] {
           df.collect()
-        }.getCause
+        }
+        val cause = error.getCause
         assert(
           cause.isInstanceOf[RuntimeException] &&
             cause.getMessage.contains("Found duplicate field(s)"))
+        assertFailedReadFileIn(error, dir)
         checkDuplicateFieldIdMessage(df, """"1": [x, y]""")
       }
     }
@@ -2805,11 +2916,13 @@ abstract class ParquetReadSuite extends CometTestBase {
           val idZeroSchema = new StructType().add("a", IntegerType, true, withId(0))
           Seq(readSchema, readSchema.add("b", StringType, true), idZeroSchema).foreach { schema =>
             withClue(s"read flag $readEnabled, schema $schema: ") {
-              val cause = intercept[SparkException] {
+              val error = intercept[SparkException] {
                 spark.read.schema(schema).parquet(dir.getCanonicalPath).collect()
-              }.getCause
+              }
+              val cause = error.getCause
               assert(cause.isInstanceOf[RuntimeException] &&
                 cause.getMessage.contains("Parquet file schema doesn't contain any field Ids"))
+              assertFailedReadFileIn(error, dir)
               withSQLConf(SQLConf.IGNORE_MISSING_PARQUET_FIELD_ID.key -> "true") {
                 val df = spark.read.schema(schema).parquet(dir.getCanonicalPath)
                 if (readEnabled.toBoolean) {

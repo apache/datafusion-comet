@@ -312,11 +312,8 @@ pub(crate) fn init_datasource_exec(
         _ => Arc::new(parquet_source),
     };
 
-    let file_source = if spark_parquet_options.checked_timestamp_overflow {
-        ParquetErrorContext::wrap(file_source)
-    } else {
-        file_source
-    };
+    // Every native Parquet scan names the failing file in its per-file errors.
+    let file_source = ParquetErrorContext::wrap(file_source);
     let expr_adapter_factory: Arc<dyn PhysicalExprAdapterFactory> = Arc::new(
         SparkPhysicalExprAdapterFactory::new(spark_parquet_options, default_values),
     );
