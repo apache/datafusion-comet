@@ -1518,14 +1518,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "comet-contrib-lance"
-version = "1.3.0"
-dependencies = [
- "datafusion",
- "datafusion-comet-proto",
-]
-
-[[package]]
 name = "comet-test-udfs"
 version = "1.3.0"
 dependencies = [
@@ -2060,7 +2052,6 @@ dependencies = [
  "bytes",
  "chrono-tz",
  "comet-contrib-delta",
- "comet-contrib-lance",
  "comet-test-udfs",
  "comet-udf-sdk",
  "crc32fast",
