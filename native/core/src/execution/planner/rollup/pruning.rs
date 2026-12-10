@@ -74,11 +74,14 @@ impl Pruning {
     // reset while observing witnesses. Collisions can only delay the proof.
     fn observe(&mut self, leading: &ArrayRef, ids: &[usize]) {
         self.witnesses.add(leading.len());
-        if leading.null_count() == 0 {
+        let Some(nulls) = leading.logical_nulls() else {
+            return;
+        };
+        if nulls.null_count() == 0 {
             return;
         }
         for (i, &id) in ids.iter().enumerate() {
-            if leading.is_null(i) {
+            if nulls.is_null(i) {
                 let word = &mut self.seen[(id % BITS) / 64];
                 let bit = 1_u64 << (id % 64);
                 if *word & bit == 0 {
@@ -106,7 +109,8 @@ impl RollupStream {
             return Ok(());
         }
 
-        let keep = leading.null_count();
+        let logical = leading.logical_nulls();
+        let keep = logical.as_ref().map_or(0, |n| n.null_count());
         let skip = batch.num_rows() - keep;
         // Avoid copying dense batches when little of the work would disappear.
         if skip == 0 || keep > skip {
@@ -115,8 +119,18 @@ impl RollupStream {
         let scratch = self.reservation.new_empty();
         let mut bytes = batch.num_rows().saturating_mul(size_of::<usize>());
         if keep != 0 {
+            // Filtering dictionary keys shares their existing dictionary values.
+            let copied = batch.columns().iter().fold(0usize, |n, a| {
+                n.saturating_add(if matches!(a.data_type(), DataType::Dictionary(_, _)) {
+                    a.len()
+                        .saturating_mul(4)
+                        .saturating_add(a.len().div_ceil(8))
+                } else {
+                    a.get_array_memory_size()
+                })
+            });
             bytes = bytes
-                .saturating_add(batch.get_array_memory_size())
+                .saturating_add(copied)
                 .saturating_add(batch.num_rows().saturating_mul(16));
         }
         match scratch.try_grow(bytes) {
@@ -126,14 +140,9 @@ impl RollupStream {
             }
             Err(e) => return Err(e),
         }
-        let mask = if keep == 0 {
-            None
-        } else {
-            Some(BooleanArray::new(
-                leading.nulls().unwrap().inner().clone(),
-                None,
-            ))
-        };
+        let mask = logical
+            .filter(|n| n.null_count() != 0)
+            .map(|n| BooleanArray::new(n.inner().clone(), None));
 
         // Exactly the omitted rows contribute to this second grand total.
         // Reuse SUM's normal state and empty flag, including all-null inputs.

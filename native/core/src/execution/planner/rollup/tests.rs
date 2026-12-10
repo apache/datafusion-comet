@@ -330,3 +330,5 @@ fn only_a_complete_prefix_chain_with_a_bounded_limit_qualifies() {
     swapped.levels[1].keys = vec![1];
     assert_eq!(super::pruning::Pruning::checked_limit(&swapped, 2), 0);
 }
+
+mod deferred;

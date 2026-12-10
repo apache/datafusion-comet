@@ -268,6 +268,22 @@ the grand total. The latter counts rows skipped during ingestion. It excludes gr
 discarded when the task finishes. If no task finds enough groups, the query still pays
 for tracking distinct groups and saves no aggregation work.
 
+### Defer string keys from a hash join
+
+When ordered rollup pruning is enabled, set
+`spark.comet.exec.aggregate.hierarchicalRollup.deferStrings.enabled=true` to keep eligible
+build-side string keys encoded until the rollup groups a row. This experimental option is
+disabled by default. It applies to an inner hash join with one direct signed integer key,
+no residual condition or dynamic filter, and a direct UTF-8 build column as the leading
+rollup key. It does not change the broadcast or shuffle format.
+
+Comet builds an Arrow dictionary for each eligible string column in the task. The join
+copies indices for its matches. Once the task can prove that later groups with a non-null
+leading key cannot enter the ordered result, it can update the grand total for those rows
+without copying their strings. Rows that still need grouping are decoded first, so equal
+strings from different dictionaries produce the same group. The ordinary fallback also
+receives decoded keys. Encoding costs extra work when few rows can be skipped.
+
 ## MIN/MAX Reader Filtering
 
 For a Parquet table `events` with a `BIGINT` column `event_id`, enable reader filtering before

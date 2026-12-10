@@ -125,14 +125,21 @@ impl RollupStream {
         // The prefix has already been counted. The suffix starts with the
         // triggering batch only when it has not yet entered the leaf table.
         let inputs = self.inputs.clone();
+        let deferred = self
+            .deferred
+            .then(|| (self.deferred_rows.clone(), self.decoded_rows.clone()));
         let suffix = stream::iter(batch.map(Ok)).chain(tail).and_then(move |b| {
             inputs.add(b.num_rows());
+            if let Some((deferred_rows, decoded_rows)) = &deferred {
+                deferred_rows.add(b.num_rows());
+                decoded_rows.add(b.num_rows());
+            }
             let result = (|| -> Result<RecordBatch> {
                 let mut cols: Vec<_> = spec
                     .sources
                     .iter()
-                    .map(|&i| Arc::clone(b.column(i)))
-                    .collect();
+                    .map(|&i| deferred::materialize(b.column(i)))
+                    .collect::<Result<Vec<_>>>()?;
                 for (&i, &p) in spec.arguments.iter().zip(&spec.precisions) {
                     let a = decimal(b.column(i))?;
                     cols.push(Arc::new(a.clone().with_precision_and_scale(p, a.scale())?));

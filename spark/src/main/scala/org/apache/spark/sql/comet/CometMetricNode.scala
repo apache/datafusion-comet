@@ -363,6 +363,11 @@ object CometMetricNode {
   def aggregateMetrics(sc: SparkContext): Map[String, SQLMetric] = {
     Map(
       "rollup_tasks" -> SQLMetrics.createMetric(sc, "hierarchical rollup executions"),
+      "rollup_deferred_columns" -> SQLMetrics.createMetric(
+        sc,
+        "deferred string keys across tasks"),
+      "rollup_deferred_rows" -> SQLMetrics.createMetric(sc, "matches carrying encoded strings"),
+      "rollup_decoded_rows" -> SQLMetrics.createMetric(sc, "matches decoding string keys"),
       "rollup_pruned_rows" -> SQLMetrics.createMetric(
         sc,
         "input rows used only for the grand total"),

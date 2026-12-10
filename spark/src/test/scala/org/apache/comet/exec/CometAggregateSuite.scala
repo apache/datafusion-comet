@@ -3338,6 +3338,44 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
     }
   }
 
+  test("hierarchical rollup defers build strings without losing duplicate matches") {
+    // One id has both a NULL and a non-NULL match. Both amounts belong to the
+    // grand total, even when only the first contributes a surviving detail row.
+    val query =
+      """SELECT /*+ BROADCAST(d) */ d.region, d.shop, sum(f.amount) total
+        |FROM (SELECT id % 8 k, cast(id % 13 as decimal(12,2)) amount
+        |      FROM range(0, 65536, 1, 4)) f
+        |JOIN (SELECT id % 8 k, if(id < 8, null, 'west') region,
+        |             concat('shop-', cast(id % 8 as string)) shop
+        |      FROM range(0, 16, 1, 2)) d ON f.k = d.k
+        |GROUP BY ROLLUP(d.region, d.shop)
+        |ORDER BY region NULLS FIRST, shop NULLS FIRST, total LIMIT 4""".stripMargin
+    withSQLConf(
+      SQLConf.SHUFFLE_PARTITIONS.key -> "4",
+      SQLConf.ANSI_ENABLED.key -> "true",
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+      CometConf.COMET_EXEC_RANGE_ENABLED.key -> "true",
+      CometConf.COMET_SHUFFLE_ENABLED.key -> "true",
+      CometConf.COMET_SHUFFLE_MODE.key -> "native",
+      CometConf.COMET_EXEC_TRANSITION_REVERT_ENABLED.key -> "false",
+      CometConf.COMET_EXEC_JOIN_DYNAMIC_FILTER_ENABLED.key -> "false",
+      CometConf.COMET_EXEC_AGGREGATE_HIERARCHICAL_ROLLUP_ENABLED.key -> "true",
+      CometConf.COMET_EXEC_AGGREGATE_HIERARCHICAL_ROLLUP_ORDERED_LIMIT_ENABLED.key -> "true") {
+      for (enabled <- Seq(false, true)) {
+        withSQLConf(CometConf.COMET_EXEC_AGGREGATE_ROLLUP_DEFER_STRINGS.key -> enabled.toString) {
+          val (_, plan) = checkSparkAnswer(query)
+          def rows(key: String): Long = collect(plan) { case a: CometHashAggregateExec =>
+            a.metrics.get(key).map(_.value).getOrElse(0L)
+          }.sum
+          assert(rows("rollup_deferred_rows") == (if (enabled) 131072L else 0L), plan)
+          if (enabled) {
+            assert(rows("rollup_decoded_rows") + rows("rollup_pruned_rows") == 131072L)
+          }
+        }
+      }
+    }
+  }
+
   test("skip partial aggregation preserves post-shuffle distinct") {
     val writers = 8
     val rowsPerWriter = 300L

@@ -826,6 +826,16 @@ object CometConf extends ShimCometConf {
       .booleanConf
       .createWithDefault(false)
 
+  val COMET_EXEC_AGGREGATE_ROLLUP_DEFER_STRINGS: ConfigEntry[Boolean] =
+    conf(s"$COMET_EXEC_CONFIG_PREFIX.aggregate.hierarchicalRollup.deferStrings.enabled")
+      .category(CATEGORY_EXEC)
+      .doc(
+        "Experimental opt-in for ordered hierarchical rollups over eligible inner hash joins. " +
+          "Carry string keys from the build side as Arrow dictionary indices and decode them " +
+          "before grouping. Encoding may cost more than it saves when few rows are pruned.")
+      .booleanConf
+      .createWithDefault(false)
+
   val COMET_EXEC_AGGREGATE_DYNAMIC_FILTER_ENABLED: ConfigEntry[Boolean] =
     conf(s"$COMET_EXEC_CONFIG_PREFIX.aggregate.dynamicFilter.enabled")
       .category(CATEGORY_EXEC)

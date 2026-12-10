@@ -18,6 +18,7 @@
 //! Build each nested subtotal from the preceding level's unfinalized states.
 //! Only one level consumes raw input. No copies of input batches are retained.
 
+mod deferred;
 mod ordered;
 mod pruning;
 #[cfg(test)]
@@ -58,6 +59,7 @@ use std::{collections::VecDeque, fmt::Formatter, sync::Arc, time::Instant};
 
 #[derive(Debug, Clone)]
 pub(super) struct RollupExec {
+    defer_strings: bool,
     prune_limit: usize,
     input: Arc<dyn ExecutionPlan>,
     spec: Arc<RollupSpec>,
@@ -67,9 +69,15 @@ pub(super) struct RollupExec {
 }
 
 impl RollupExec {
+    pub(super) fn with_deferred_strings(mut self, enabled: bool) -> Self {
+        self.defer_strings = enabled && self.prune_limit > 0;
+        self
+    }
+
     pub(super) fn try_new(agg: &AggregateExec, prune_limit: usize) -> Option<Self> {
         let (spec, input) = recognize(agg)?;
         Some(Self {
+            defer_strings: false,
             prune_limit: Pruning::checked_limit(&spec, prune_limit),
             input,
             spec: Arc::new(spec),
@@ -129,9 +137,29 @@ impl ExecutionPlan for RollupExec {
         partition: usize,
         ctx: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        let input = self.input.execute(partition, Arc::clone(&ctx))?;
+        let narrow = self
+            .defer_strings
+            .then(|| deferred::defer(&self.input, &self.spec))
+            .flatten();
+        let plan = narrow.as_ref().unwrap_or(&self.input);
+        let input = plan.execute(partition, Arc::clone(&ctx))?;
         let counter = |name| MetricBuilder::new(&self.metrics).counter(name, partition);
         counter("rollup_tasks").add(1);
+        let deferred = narrow.is_some();
+        if deferred {
+            counter("rollup_deferred_columns").add(
+                self.spec
+                    .sources
+                    .iter()
+                    .filter(|&&i| {
+                        matches!(
+                            input.schema().field(i).data_type(),
+                            DataType::Dictionary(_, _)
+                        )
+                    })
+                    .count(),
+            );
+        }
         let stream = RollupStream {
             pruning: (self.prune_limit > 0)
                 .then(|| Pruning::new(self.prune_limit, &self.metrics, partition)),
@@ -160,6 +188,9 @@ impl ExecutionPlan for RollupExec {
                 .map(|p| 10_u128.pow(*p as u32) - 1)
                 .collect(),
             baseline: BaselineMetrics::new(&self.metrics, partition),
+            deferred,
+            deferred_rows: counter("rollup_deferred_rows"),
+            decoded_rows: counter("rollup_decoded_rows"),
             inputs: counter("rollup_input_rows"),
             merges: counter("rollup_merge_rows"),
             flushes: counter("rollup_flushes"),
@@ -232,8 +263,8 @@ impl Table {
         if let Some(keys) = &mut self.keys {
             let cols = columns
                 .iter()
-                .map(|&i| Arc::clone(batch.column(i)))
-                .collect::<Vec<_>>();
+                .map(|&i| deferred::materialize(batch.column(i)))
+                .collect::<Result<Vec<_>>>()?;
             // A retained string key cannot occupy more payload than all occurrences
             // seen since the last emission. Track each offset buffer separately.
             for (bytes, col) in self.key_bytes.iter_mut().zip(&cols) {
@@ -418,6 +449,9 @@ struct RollupStream {
     ordered: Option<SendableRecordBatchStream>,
     fallbacks: Count,
     baseline: BaselineMetrics,
+    deferred: bool,
+    deferred_rows: Count,
+    decoded_rows: Count,
     inputs: Count,
     merges: Count,
     flushes: Count,
@@ -510,6 +544,9 @@ impl RollupStream {
             return internal_err!("Missing rollup table");
         };
         if level == 0 {
+            if self.deferred {
+                self.decoded_rows.add(batch.num_rows());
+            }
             table.intern(batch, &self.spec.sources, &mut self.ids)?;
             for (sum, &i) in table.sums.iter_mut().zip(&self.spec.arguments) {
                 let col = batch.column(i);
@@ -594,6 +631,9 @@ impl RollupStream {
             let _timer = elapsed.timer();
             if let Some(batch) = batch {
                 if self.certified(&batch)? {
+                    if self.deferred {
+                        self.deferred_rows.add(batch.num_rows());
+                    }
                     self.inputs.add(batch.num_rows());
                     if self.pruning.is_some() {
                         self.absorb_candidates(&batch)?;

@@ -17,7 +17,9 @@
 
 use crate::errors::CometError;
 use crate::execution::spark_plan::SparkPlan;
-use datafusion::physical_plan::metrics::MetricValue;
+use datafusion::physical_plan::{
+    joins::HashJoinExec, metrics::MetricValue, projection::ProjectionExec,
+};
 use datafusion_comet_proto::spark_metric::NativeMetricNode;
 use jni::{objects::JObject, Env};
 use prost::Message;
@@ -54,11 +56,24 @@ pub(crate) fn to_native_metric_node(
         spark_plan.native_plan.metrics()
     } else {
         let mut metrics = spark_plan.native_plan.metrics().unwrap_or_default();
+        // A build-right join restores column order with a one-to-one projection.
+        // A private consumer may replace this projection while sharing the join
+        // metrics. Only use its direct child's rows if the original projection
+        // never registered an output counter. A registered zero is meaningful.
+        let missing_rows = !metrics
+            .iter()
+            .any(|m| matches!(m.value(), MetricValue::OutputRows(_)));
         for plan in &spark_plan.additional_native_plans {
+            let use_join_rows = missing_rows
+                && plan.is::<HashJoinExec>()
+                && spark_plan
+                    .native_plan
+                    .downcast_ref::<ProjectionExec>()
+                    .is_some_and(|p| Arc::ptr_eq(p.input(), plan));
             let additional_metrics = plan.metrics().unwrap_or_default();
             for c in additional_metrics.iter() {
                 match c.value() {
-                    MetricValue::OutputRows(_) => {
+                    MetricValue::OutputRows(_) if !use_join_rows => {
                         // we do not want to double count output rows
                     }
                     _ => metrics.push(c.to_owned()),

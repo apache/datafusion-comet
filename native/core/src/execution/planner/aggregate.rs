@@ -296,6 +296,7 @@ impl OperatorBuilder for HashAggBuilder {
             && mode == DFAggregateMode::Partial
         {
             super::rollup::RollupExec::try_new(&aggregate, agg.rollup_prune_limit as usize)
+                .map(|rollup| rollup.with_deferred_strings(agg.rollup_defer_strings))
         } else {
             None
         };

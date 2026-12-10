@@ -83,7 +83,12 @@ private[comet] object RollupSafety extends Logging {
       if (safe) {
         op.toBuilder
           .setHashAgg(
-            op.getHashAgg.toBuilder.setRollupSumSafe(true).setRollupPruneLimit(orderedLimit))
+            op.getHashAgg.toBuilder
+              .setRollupSumSafe(true)
+              .setRollupPruneLimit(orderedLimit)
+              .setRollupDeferStrings(
+                orderedLimit > 0 && CometConf.COMET_EXEC_AGGREGATE_ROLLUP_DEFER_STRINGS
+                  .get(child.conf)))
           .build()
       } else op
     } catch {

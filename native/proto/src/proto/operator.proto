@@ -972,6 +972,8 @@ message HashAggregate {
   bool rollup_sum_safe = 12;
   // Certified NULLS FIRST limit for this specific rollup consumer. Zero disables pruning.
   uint32 rollup_prune_limit = 13;
+  // Allow build strings to remain encoded until the ordered rollup selects its detail rows.
+  bool rollup_defer_strings = 14;
 }
 
 message Limit {
