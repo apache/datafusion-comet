@@ -15,15 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use arrow::array::{
-    new_null_array, Array, ArrowNativeTypeOp, BooleanBufferBuilder, PrimitiveArray,
-};
+use arrow::array::{Array, ArrowNativeTypeOp, BooleanBufferBuilder, PrimitiveArray};
 use arrow::array::{ArrayRef, AsArray};
 
 use crate::{divide_by_zero_error, EvalMode, SparkError};
 use array::{Datum, Scalar};
 use arrow::array;
-use arrow::buffer::{BooleanBuffer, NullBuffer, ScalarBuffer};
+use arrow::buffer::{BooleanBuffer, NullBuffer};
 use arrow::compute::kernels::{arity, numeric};
 use arrow::datatypes::{
     ArrowPrimitiveType, DataType, Float16Type, Float32Type, Float64Type, Int16Type, Int32Type,
@@ -33,6 +31,7 @@ use arrow::error::ArrowError;
 use datafusion::common::DataFusionError;
 use datafusion::common::ScalarValue;
 use datafusion::physical_plan::ColumnarValue;
+use std::collections::TryReserveError;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,51 +105,63 @@ where
     checked_binary(left, right, |l, r| l.div_checked(r))
 }
 
-/// Wrapping integer arithmetic that also reports whether the exact result overflowed. Add and
-/// sub test sign bits, because the signed `overflowing_add` and `overflowing_sub` don't
-/// vectorize (apache/arrow-rs#12058).
-trait TryArithmetic: ArrowNativeTypeOp {
-    fn try_add(self, rhs: Self) -> (Self, bool);
-    fn try_sub(self, rhs: Self) -> (Self, bool);
-    fn try_mul(self, rhs: Self) -> (Self, bool);
+/// Wrapping `+`, `-` and `*` that also report whether they overflowed, written
+/// so that LLVM vectorizes a loop over them. This mirrors `OverflowingOp` in
+/// arrow-arith, which is private.
+///
+/// The signed `overflowing_add` and `overflowing_sub` lower to
+/// `llvm.sadd.with.overflow` and `llvm.ssub.with.overflow`, which LLVM doesn't
+/// vectorize, so the impls test the sign bits instead.
+trait OverflowingOp: Sized {
+    fn add_overflowing(self, rhs: Self) -> (Self, bool);
+    fn sub_overflowing(self, rhs: Self) -> (Self, bool);
+    fn mul_overflowing(self, rhs: Self) -> (Self, bool);
 }
 
-macro_rules! impl_try_arithmetic {
-    ($native:ty, $mul:expr) => {
-        impl TryArithmetic for $native {
+macro_rules! signed_overflowing_op {
+    ($($t:ty $(=> $wide:ty)?),*) => {$(
+        impl OverflowingOp for $t {
             #[inline]
-            fn try_add(self, rhs: Self) -> (Self, bool) {
-                let res = self.wrapping_add(rhs);
-                (res, (self ^ res) & (rhs ^ res) < 0)
+            fn add_overflowing(self, rhs: Self) -> (Self, bool) {
+                let sum = self.wrapping_add(rhs);
+                // Overflow iff both operands have the same sign and `sum` has the other.
+                (sum, (self ^ sum) & (rhs ^ sum) < 0)
             }
+
             #[inline]
-            fn try_sub(self, rhs: Self) -> (Self, bool) {
-                let res = self.wrapping_sub(rhs);
-                (res, (self ^ rhs) & (self ^ res) < 0)
+            fn sub_overflowing(self, rhs: Self) -> (Self, bool) {
+                let difference = self.wrapping_sub(rhs);
+                // Overflow iff the operands have different signs and `difference`
+                // doesn't have the sign of `self`.
+                (difference, (self ^ rhs) & (self ^ difference) < 0)
             }
+
             #[inline]
-            fn try_mul(self, rhs: Self) -> (Self, bool) {
-                $mul(self, rhs)
+            fn mul_overflowing(self, rhs: Self) -> (Self, bool) {
+                signed_mul_overflowing!(self, rhs, $t $(, $wide)?)
             }
         }
+    )*};
+}
+
+/// The wrapping product of two signed integers and whether it overflowed.
+macro_rules! signed_mul_overflowing {
+    // The truncating cast is the wrapping product. It overflowed iff widening
+    // it back doesn't give the full product.
+    ($l:expr, $r:expr, $t:ty, $wide:ty) => {{
+        let product = <$wide>::from($l) * <$wide>::from($r);
+        (product as $t, <$wide>::from(product as $t) != product)
+    }};
+    // Widened to `i128`, an `i64` multiply stays a scalar `imul` on x86-64, and
+    // LLVM packs each row's overflow flag into vector registers around it,
+    // which made the loop slower than the checked kernel with
+    // `-C target-cpu=x86-64-v3`.
+    ($l:expr, $r:expr, $t:ty) => {
+        $l.overflowing_mul($r)
     };
 }
 
-// The narrower types multiply in the next wider type. `i64` uses `overflowing_mul`, because in
-// `i128` it measured 0.65x on `x86-64-v3` in apache/arrow-rs#12058.
-impl_try_arithmetic!(i8, |l: i8, r: i8| {
-    let wide = l as i16 * r as i16;
-    (wide as i8, wide != wide as i8 as i16)
-});
-impl_try_arithmetic!(i16, |l: i16, r: i16| {
-    let wide = l as i32 * r as i32;
-    (wide as i16, wide != wide as i16 as i32)
-});
-impl_try_arithmetic!(i32, |l: i32, r: i32| {
-    let wide = l as i64 * r as i64;
-    (wide as i32, wide != wide as i32 as i64)
-});
-impl_try_arithmetic!(i64, i64::overflowing_mul);
+signed_overflowing_op!(i8 => i16, i16 => i32, i32 => i64, i64);
 
 fn try_integer_arithmetic<T>(
     left: &ColumnarValue,
@@ -159,56 +170,51 @@ fn try_integer_arithmetic<T>(
 ) -> Result<ColumnarValue, DataFusionError>
 where
     T: ArrowPrimitiveType,
-    T::Native: TryArithmetic,
+    T::Native: OverflowingOp,
 {
-    match op {
-        MathOp::Add => try_binary::<T, _>(left, right, T::Native::try_add),
-        MathOp::Sub => try_binary::<T, _>(left, right, T::Native::try_sub),
-        MathOp::Mul => try_binary::<T, _>(left, right, T::Native::try_mul),
-        MathOp::Div => Err(DataFusionError::Internal(
-            "try_integer_arithmetic doesn't divide".to_string(),
-        )),
+    let datum = |value: &ColumnarValue| match value {
+        ColumnarValue::Array(array) => Ok((Arc::clone(array), false)),
+        ColumnarValue::Scalar(scalar) => Ok::<_, DataFusionError>((scalar.to_array()?, true)),
+    };
+    let ((l, l_s), (r, r_s)) = (datum(left)?, datum(right)?);
+    let (l, r) = (l.as_primitive::<T>(), r.as_primitive::<T>());
+    let array = match op {
+        MathOp::Add => overflowing_op(l, l_s, r, r_s, T::Native::add_overflowing)?,
+        MathOp::Sub => overflowing_op(l, l_s, r, r_s, T::Native::sub_overflowing)?,
+        MathOp::Mul => overflowing_op(l, l_s, r, r_s, T::Native::mul_overflowing)?,
+        MathOp::Div => {
+            return Err(DataFusionError::Internal(
+                "try_integer_arithmetic doesn't divide".to_string(),
+            ))
+        }
+    };
+    if l_s && r_s {
+        Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
+            &array, 0,
+        )?))
+    } else {
+        Ok(ColumnarValue::Array(Arc::new(array)))
     }
 }
 
-fn scalar_value<T: ArrowPrimitiveType>(
-    scalar: &ScalarValue,
-) -> Result<Option<T::Native>, DataFusionError> {
-    let array = scalar.to_array()?;
-    let array = array.as_primitive::<T>();
-    Ok(array.is_valid(0).then(|| array.value(0)))
-}
-
-/// Wrapping values and whether any of them overflowed, in one pass.
-fn values_and_overflow<T: ArrowNativeTypeOp>(
-    results: impl Iterator<Item = (T, bool)>,
-) -> (ScalarBuffer<T>, bool) {
-    let mut overflow = false;
-    let values: Vec<T> = results
-        .map(|(value, o)| {
-            overflow |= o;
-            value
-        })
-        .collect();
-    (values.into(), overflow)
-}
-
-/// Spark's try mode: a row whose result overflows is null. When no row overflowed, the result's
-/// validity is the inputs' validity. Otherwise a second pass finds the rows that didn't
-/// overflow. Rows under a null may overflow and take that pass too. Their values are left as
-/// computed.
-fn try_binary<T, F>(
-    left: &ColumnarValue,
-    right: &ColumnarValue,
+/// Applies `op` to every slot of `l` and `r`, including null slots, without
+/// branching on overflow, and makes every row that overflowed null.
+///
+/// `l_s` and `r_s` say whether each side is a scalar, held as a one-row array.
+fn overflowing_op<T, F>(
+    l: &PrimitiveArray<T>,
+    l_s: bool,
+    r: &PrimitiveArray<T>,
+    r_s: bool,
     op: F,
-) -> Result<ColumnarValue, DataFusionError>
+) -> Result<PrimitiveArray<T>, DataFusionError>
 where
     T: ArrowPrimitiveType,
+    T::Native: OverflowingOp,
     F: Fn(T::Native, T::Native) -> (T::Native, bool),
 {
-    let (values, nulls, valid) = match (left, right) {
-        (ColumnarValue::Array(l), ColumnarValue::Array(r)) => {
-            let (l, r) = (l.as_primitive::<T>(), r.as_primitive::<T>());
+    match (l_s, r_s) {
+        (true, true) | (false, false) => {
             if l.len() != r.len() {
                 return Err(DataFusionError::Internal(format!(
                     "try arithmetic on arrays of length {} and {}",
@@ -216,57 +222,80 @@ where
                     r.len()
                 )));
             }
-            // Equal slice lengths let LLVM drop the bounds checks in the bitmap pass.
-            let (lv, rv) = (l.values().as_ref(), &r.values()[..l.len()]);
-            let (values, overflow) =
-                values_and_overflow(lv.iter().zip(rv.iter()).map(|(&a, &b)| op(a, b)));
-            let valid =
-                overflow.then(|| BooleanBuffer::collect_bool(lv.len(), |i| !op(lv[i], rv[i]).1));
-            (values, NullBuffer::union(l.nulls(), r.nulls()), valid)
+            let pairs = l.values().iter().zip(r.values());
+            let values = collect_overflowing(pairs.map(|(&l, &r)| op(l, r)))?;
+            let nulls = NullBuffer::union(l.nulls(), r.nulls());
+            let (l, r) = (l.values(), r.values());
+            Ok(null_overflows(values, nulls, |i| op(l[i], r[i]).1))
         }
-        (ColumnarValue::Array(l), ColumnarValue::Scalar(r)) => {
-            let Some(r) = scalar_value::<T>(r)? else {
-                return Ok(ColumnarValue::Array(new_null_array(&T::DATA_TYPE, l.len())));
-            };
-            let l = l.as_primitive::<T>();
-            let lv = l.values();
-            let (values, overflow) = values_and_overflow(lv.iter().map(|&a| op(a, r)));
-            let valid =
-                overflow.then(|| BooleanBuffer::collect_bool(lv.len(), |i| !op(lv[i], r).1));
-            (values, l.nulls().cloned(), valid)
-        }
-        (ColumnarValue::Scalar(l), ColumnarValue::Array(r)) => {
-            let Some(l) = scalar_value::<T>(l)? else {
-                return Ok(ColumnarValue::Array(new_null_array(&T::DATA_TYPE, r.len())));
-            };
-            let r = r.as_primitive::<T>();
-            let rv = r.values();
-            let (values, overflow) = values_and_overflow(rv.iter().map(|&b| op(l, b)));
-            let valid =
-                overflow.then(|| BooleanBuffer::collect_bool(rv.len(), |i| !op(l, rv[i]).1));
-            (values, r.nulls().cloned(), valid)
-        }
-        (ColumnarValue::Scalar(l), ColumnarValue::Scalar(r)) => {
-            let value = match (scalar_value::<T>(l)?, scalar_value::<T>(r)?) {
-                (Some(l), Some(r)) => match op(l, r) {
-                    (value, false) => Some(value),
-                    (_, true) => None,
-                },
-                _ => None,
-            };
-            return Ok(ColumnarValue::Scalar(ScalarValue::new_primitive::<T>(
-                value,
-                &T::DATA_TYPE,
-            )?));
-        }
+        (true, false) => match (l.null_count() == 0).then(|| l.value(0)) {
+            None => Ok(PrimitiveArray::new_null(r.len())),
+            Some(l) => {
+                let values = collect_overflowing(r.values().iter().map(|&r| op(l, r)))?;
+                let (nulls, r) = (r.nulls().cloned(), r.values());
+                Ok(null_overflows(values, nulls, |i| op(l, r[i]).1))
+            }
+        },
+        (false, true) => match (r.null_count() == 0).then(|| r.value(0)) {
+            None => Ok(PrimitiveArray::new_null(l.len())),
+            Some(r) => {
+                let values = collect_overflowing(l.values().iter().map(|&l| op(l, r)))?;
+                let (nulls, l) = (l.nulls().cloned(), l.values());
+                Ok(null_overflows(values, nulls, |i| op(l[i], r).1))
+            }
+        },
+    }
+}
+
+/// Builds the array from the output of [`collect_overflowing`], with every row
+/// that overflowed set to null.
+///
+/// Only a batch where a slot overflowed recomputes the overflow of every row.
+fn null_overflows<T: ArrowPrimitiveType>(
+    (values, overflow): (Vec<T::Native>, bool),
+    nulls: Option<NullBuffer>,
+    overflowed: impl Fn(usize) -> bool,
+) -> PrimitiveArray<T> {
+    let nulls = if overflow {
+        let valid = BooleanBuffer::collect_bool(values.len(), |i| !overflowed(i));
+        NullBuffer::union(nulls.as_ref(), Some(&NullBuffer::new(valid)))
+    } else {
+        nulls
     };
-    let nulls = match valid {
-        Some(valid) => NullBuffer::union(nulls.as_ref(), Some(&NullBuffer::new(valid))),
-        None => nulls,
-    };
-    Ok(ColumnarValue::Array(Arc::new(PrimitiveArray::<T>::new(
-        values, nulls,
-    ))))
+    PrimitiveArray::new(values.into(), nulls)
+}
+
+/// Converts an allocation failure in [`collect_overflowing`].
+///
+/// One shared, out-of-line copy keeps the formatting code out of every
+/// instance of [`collect_overflowing`].
+#[cold]
+#[inline(never)]
+fn memory_error(e: TryReserveError) -> DataFusionError {
+    DataFusionError::ResourcesExhausted(e.to_string())
+}
+
+/// Collects the values of `iter`, and whether any was flagged as overflowed.
+///
+/// This intentional `inline(never)` keeps `overflow` in a register. Inlined
+/// into a large caller under thin LTO, LLVM can keep the flag in memory and
+/// load and store it on every row, which serializes the loop and keeps it
+/// from vectorizing (apache/arrow-rs#12058). arrow-rs writes into the `Vec`'s
+/// spare capacity with `unsafe` because `collect` left its loop out of line
+/// for rescaled `Decimal128` add on aarch64. The integer loops here vectorize
+/// with `extend` on `neoverse-n1` and `x86-64-v3`.
+#[inline(never)]
+fn collect_overflowing<N>(
+    iter: impl ExactSizeIterator<Item = (N, bool)>,
+) -> Result<(Vec<N>, bool), DataFusionError> {
+    let mut values = Vec::new();
+    values.try_reserve_exact(iter.len()).map_err(memory_error)?;
+    let mut overflow = false;
+    values.extend(iter.map(|(value, overflowed)| {
+        overflow |= overflowed;
+        value
+    }));
+    Ok((values, overflow))
 }
 
 fn integer_type_name(data_type: &DataType) -> Result<&'static str, DataFusionError> {
