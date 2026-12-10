@@ -1809,14 +1809,17 @@ abstract class ParquetReadSuite extends CometTestBase {
           withSQLConf(
             CometConf.COMET_ENABLED.key -> "false",
             SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key -> encoding) {
-            spark.sql("select TIMESTAMP'2020-01-01 00:00:01' as t").write.parquet(path)
+            spark
+              .sql("select 1 as id, TIMESTAMP'2020-01-01 00:00:01' as t")
+              .write
+              .parquet(path)
           }
           for (pushdown <- Seq(false, true)) {
             withSQLConf(
               CometConf.COMET_PARQUET_ROW_FILTER_PUSHDOWN_ENABLED.key -> pushdown.toString) {
               for (readType <- Seq("string", "decimal(20,0)")) {
                 withClue(s"$encoding -> $readType, row filters $pushdown: ") {
-                  val df = spark.read.schema(s"t $readType").parquet(path)
+                  val df = spark.read.schema(s"id int, t $readType").parquet(path).where("id > 0")
                   checkCometOperators(stripAQEPlan(df.queryExecution.executedPlan))
                   val (sparkError, cometError) = checkSparkAnswerMaybeThrows(df)
                   assert(
@@ -1824,7 +1827,8 @@ abstract class ParquetReadSuite extends CometTestBase {
                     s"$sparkError, $cometError")
                 }
               }
-              checkSparkAnswerAndOperator(spark.read.schema("t timestamp").parquet(path))
+              checkSparkAnswerAndOperator(
+                spark.read.schema("id int, t timestamp").parquet(path).where("id > 0"))
             }
           }
         }

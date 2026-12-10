@@ -340,6 +340,16 @@ fn parquet_primitive_name(dt: &DataType) -> &'static str {
     }
 }
 
+/// [`parquet_primitive_name`] for a leaf whose Parquet type the footer check marked: an INT96
+/// leaf surfaces as an Arrow timestamp, which [`parquet_primitive_name`] alone reports as `INT64`,
+/// while Spark's error names the leaf's real physical type, `INT96`.
+fn parquet_leaf_primitive_name(dt: &DataType, leaf: ParquetLeaf) -> &'static str {
+    match (dt, leaf) {
+        (DataType::Timestamp(_, _), ParquetLeaf::Int96) => "INT96",
+        _ => parquet_primitive_name(dt),
+    }
+}
+
 fn is_string_or_binary(dt: &DataType) -> bool {
     matches!(
         dt,
@@ -373,12 +383,13 @@ fn reject_on_non_empty_expr(
     column: &str,
     physical_type: &DataType,
     target_type: &DataType,
+    leaf: ParquetLeaf,
 ) -> Arc<dyn PhysicalExpr> {
     Arc::new(RejectOnNonEmpty {
         child,
         target_field: Arc::clone(target_field),
         column: format!("[{}]", column),
-        physical_type: parquet_primitive_name(physical_type).to_string(),
+        physical_type: parquet_leaf_primitive_name(physical_type, leaf).to_string(),
         spark_type: spark_catalog_name(target_type),
     })
 }
@@ -397,6 +408,8 @@ enum ConversionCheck {
         column: String,
         physical_type: DataType,
         target_type: DataType,
+        /// What the footer check marked on the leaf, so the error can name INT96.
+        leaf: ParquetLeaf,
     },
 }
 
@@ -463,6 +476,7 @@ fn check_leaf_conversion(
         column: column.to_string(),
         physical_type: physical_type.clone(),
         target_type: target_type.clone(),
+        leaf,
     })
 }
 
@@ -1387,6 +1401,7 @@ impl SparkPhysicalExprAdapter {
                                 column,
                                 physical_type: leaf_physical_type,
                                 target_type: leaf_target_type,
+                                leaf,
                             } => {
                                 let rejected = reject_on_non_empty_expr(
                                     remapped,
@@ -1394,6 +1409,7 @@ impl SparkPhysicalExprAdapter {
                                     &column,
                                     &leaf_physical_type,
                                     &leaf_target_type,
+                                    leaf,
                                 );
                                 return Ok(Transformed::yes(checked_decoded_expr(
                                     physical_field.data_type(),
@@ -1507,6 +1523,7 @@ impl SparkPhysicalExprAdapter {
                     column,
                     physical_type: leaf_physical_type,
                     target_type: leaf_target_type,
+                    leaf,
                 } => {
                     let rejected = reject_on_non_empty_expr(
                         child,
@@ -1514,6 +1531,7 @@ impl SparkPhysicalExprAdapter {
                         &column,
                         &leaf_physical_type,
                         &leaf_target_type,
+                        leaf,
                     );
                     return Ok(Transformed::yes(checked_decoded_expr(
                         physical_type,
@@ -2699,7 +2717,9 @@ pub(crate) mod test {
             }
             let msg = error.unwrap_or_else(|| panic!("row filters {row_filters}: read succeeded"));
             assert!(
-                msg.contains("Column: [[t]]") && msg.contains("Expected: bigint"),
+                msg.contains("Column: [[t]]")
+                    && msg.contains("Found: INT96")
+                    && msg.contains("Expected: bigint"),
                 "row filters {row_filters}: unexpected error: {msg}"
             );
         }
@@ -4848,6 +4868,7 @@ pub(crate) mod test {
                                 column,
                                 physical_type: DataType::Int64,
                                 target_type: DataType::Int32,
+                                ..
                             } if column.ends_with(", A")
                         ));
                     } else {
