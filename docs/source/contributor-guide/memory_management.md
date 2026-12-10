@@ -793,7 +793,7 @@ A checklist for triaging an executor OOM kill:
    simply being too small, or at the JVM side, which the same lines report as `JVM Arrow allocated`.
 3. Check `spark.comet.batchSize` against the schema width. Peak memory scales with
    `batch_size * columns`, and wide or deeply nested schemas amplify it.
-4. Check whether the operators involved can spill at all. A `ShuffledHashJoin` that runs in Comet spills unless
-   `spark.comet.exec.hashJoin.spill.enabled` is off, an operator above may read its output order,
+4. Check whether the operators involved can spill at all. A `ShuffledHashJoin` that runs in Comet spills only
+   when `spark.comet.exec.hashJoin.spill.enabled` is on, and not when an operator above may read its output order,
    Comet passes its streamed side's order to the Rust plan, or it uses the join runtime filter. A join that cannot spill fails when its build
    side does not fit.

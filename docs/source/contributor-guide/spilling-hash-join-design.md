@@ -34,8 +34,9 @@ never implements join semantics itself. Every bucket is joined by a stock `HashJ
 Comet plans, so all of DataFusion's join types, residual filters and null handling are reused unchanged.
 While nothing spills, the operator runs a plain `HashJoinExec` on the join's own inputs.
 
-The new join is enabled by default (`spark.comet.exec.hashJoin.spill.enabled`, default `true`), so every CI suite
-that plans a native shuffled hash join runs it. Setting the key to `false` runs a plain `HashJoinExec`. The
+The new join is off by default (`spark.comet.exec.hashJoin.spill.enabled`, default `false`), and a plain
+`HashJoinExec` runs. Comet's own test suites turn it on, so every Comet suite that plans a native shuffled hash join
+runs it. The
 Spark plan node and its name do not change. The join applies to shuffled hash joins only, because broadcast build
 sides are already bounded by the broadcast threshold.
 
@@ -337,12 +338,26 @@ that batch only by reserving twice its size at once, and could not spill it, so 
 indices by the join keys instead, and the sort-merge join reads the rows in that order. The memory for that sort
 is what the inner join's hash table, which it drops, had reserved. The `SortExec` of the probe side fails rather
 than spills if it cannot reserve its merge memory (`sort_spill_reservation_bytes`) and its first batch, so before it
-switches the handoff reserves what the index sort needs beyond the table, that merge memory, and twice the probe
-batch it switches before, and releases it as the sort-merge join starts. Without that memory the join carries on as
+switches the handoff reserves what the index sort needs beyond the table, that merge memory, and what the sort
+reserves for the probe batch it switches before, and releases it as the sort-merge join starts. The sort reserves
+a batch's memory plus its size with each column sliced on its own, which counts a buffer that columns share once
+for each column, and the handoff sizes the batch the same way. Without that memory the join carries on as
 a hash join, and tries again at the next batch. After a switch, a spilled pair that follows is joined the same way,
 with its build side read back as one batch and its indices sorted, when the pool grants its build side, the index
 sort, the start of the probe side's sort and the probe file's read-ahead. A pair it does not is joined as a hash
 join, which can split it or join it in chunks.
+
+A join that has switched takes on limits that its hash join did not have:
+
+- What the handoff reserves covers the probe sort's first batch. A later probe batch much larger than that one can
+  fail the sort where the hash join would have completed.
+- Under `fair_unified`, what the handoff reserved goes back to the pool as the sort-merge join starts, and the
+  sort's two consumers then reserve their own. Their shares of the task's share can be smaller than what was
+  admitted, so the sort can still fail after a successful admission.
+- `SortMergeJoinExec` gathers every candidate pair's columns before it evaluates the residual filter, where
+  `HashJoinExec` evaluates the filter first. A key with many matches and a wide variable-length or nested column
+  can then overflow Arrow's 32-bit offsets, even when the filter rejects every match. Every filtered sort-merge
+  join that Comet runs has the same limit.
 
 The sort-merge join takes the inner join's residual filter with its columns reordered. In DataFusion 55,
 `SortMergeJoinExec` passes a filter the left side's columns and then the right side's, whatever order the filter
@@ -372,10 +387,14 @@ keys or a sorted bucketed scan, Spark reports that order, but it matters only if
   without a sort.
 - The root of the plan relies on it, because `RemoveRedundantSorts` may have dropped a sort that the order
   satisfied.
-- Only an operator that cannot see its input's order ends it: an exchange, a hash aggregate, an operator that sorts
-  its input itself, and the build side of a hash join. Any other operator passes it on, also one that reports no
-  order, such as `mapPartitions`, a limit, a union or a write, because it can still read its input in the order of a
-  sort that `RemoveRedundantSorts` dropped.
+- Only an operator that keeps its input's order without reading it asks its parent: a project, a filter, an
+  expand, a union, a row or columnar transition, and a hash join for its streamed side.
+- Only an operator that cannot see its input's order ends it: an exchange, an operator that sorts its input itself,
+  the build side of a hash join, and a hash aggregate whose functions do not depend on the order of their input.
+  `first`, `last`, `collect_list`, `collect_set`, `max_by`, `min_by`, `mode` and `listagg` do.
+- Any other operator relies on the order, also one that reports no order, such as `mapPartitions`, a limit or a
+  write, because it can still read its input in the order of a sort that `RemoveRedundantSorts` dropped. That holds
+  whatever is above it: an exchange above `mapPartitions` discards the order only after the function has read it.
 
 A join whose order nothing relies on is tagged, and its serde runs it with spilling. A spilling join reports no
 output order. In TPC-H q21, the anti join of `NOT EXISTS` probes the output of the sort-merge join of `EXISTS` and
@@ -408,8 +427,16 @@ The rule is to reserve, as far as it can be known, every byte the join holds, in
   DataFusion does not reserve. The copy is reserved for the duration of the inner build and released
   when the inner join first reads its probe input, by which point `collect_left_input` has dropped the
   originals.
+- It reserves the hash of each row of the build batch that `collect_left_input` hashes at once, which it does not
+  reserve either. When the build side is one batch, that is a hash for every build row. It is released with the
+  copy.
 - Also reserved: the parts that spill files' writers hold, the probe filters, two batches of read-ahead for each
-  open spill stream, the per-batch hash and routing scratch, and the chunked fallback's matched bitmap. The
+  open spill stream, the per-batch hash and routing scratch, and the chunked fallback's matched bitmap. The bitmap
+  is reserved before it is allocated, and the join fails if the pool refuses it, since neither splitting nor
+  chunking can shrink it.
+- A bucket being destaged stays reserved batch by batch until each batch is written. Its probe filter is reserved
+  while the bucket is still held. If the pool refuses a filter for the whole bucket, the operator starts one sized
+  for the first batch, which grows as the written batches release their memory. The
   scratch, the headroom, is three times the largest input batch: one copy while its rows are routed, and when a
   writer writes the parts it holds, one while they are concatenated and one while the result is encoded.
 - A batch read back from a spill file can hold up to twice the memory it held when written, as `HashJoinExec`
@@ -444,8 +471,8 @@ some rows, the chunked fallback replays probe rows, and its final pass emits row
 - `build_mem_used` is the most memory it has reserved at once.
 
 It adds DataFusion's spill metrics (`spill_count`, `spilled_bytes`, `spilled_rows`), which Comet already feeds
-into the task's spill totals, and `spilled_buckets`, `split_buckets`, `chunked_buckets`, `sort_merge_joins` and
-`budget_overflow_bytes`. The sorts of a sort-merge fallback report no metrics of their own yet.
+into the task's spill totals, and `spilled_buckets`, `split_buckets`, `chunked_buckets`, `chunk_replays`,
+`chunk_replay_bytes`, `sort_merge_joins` and `budget_overflow_bytes`. The sorts of a sort-merge fallback report no metrics of their own yet.
 
 ### Spill files
 
@@ -472,7 +499,7 @@ so native explain output does not change either. Whether a join spilled shows in
 
 | Key                                                         | Default | Purpose                                                                                                                                                                                                      |
 | ----------------------------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `spark.comet.exec.hashJoin.spill.enabled`                   | `true`  | Run eligible shuffled hash joins with the spilling join. `false` runs a plain `HashJoinExec`                                                                                                                 |
+| `spark.comet.exec.hashJoin.spill.enabled`                   | `false` | Run eligible shuffled hash joins with the spilling join. `false` runs a plain `HashJoinExec`. Comet's test suites set it to `true`                                                                           |
 | `spark.comet.exec.hashJoin.spill.maxBuildBufferBytes`       | `0`     | Spill once the build side buffers this many bytes, even if the pool would grant more. `0` means spill only when the pool refuses. Tests set it low to force every join to spill                              |
 | `spark.comet.exec.hashJoin.spill.sortMergeFallback.enabled` | `true`  | Let an inner join switch to a sort-merge join, see [Sort-merge fallback](#sort-merge-fallback). A testing key, `...sortMergeFallback.always`, switches every inner join after its first matching probe batch |
 
@@ -539,12 +566,25 @@ can spill to a share of the task's share ([#7096], [#7630]). In summary:
    leaves a sort that has not started its own share, so measure q21 again. The join could also keep resident only
    part of what the pool grants when its probe side has operators in the same native plan that need memory.
 2. **Extend the sort-merge fallback.** Give the fallback's sorts metrics of their own, see [Metrics](#metrics).
+   Hand the memory the handoff admits to the sorts rather than back to the pool, or keep the hash table until they
+   have their reservations, see [Sort-merge fallback](#sort-merge-fallback). Evaluate the residual filter before
+   gathering payload columns, or leave joins at risk of offset overflow as hash joins: Comet's own sort-merge join
+   ([#7895]) is the natural place for the first.
    Switch the other join types at a spilled pair's boundary. The 20 ns threshold was set on a CPU with a large
    cache, so check it on one with a smaller cache, or derive it from the sizes of the build side and the cache.
 3. **Make spilling cheaper.** In the native benchmark at 64 MiB, compressing spill files takes about 12% of the
    time, reading them back 6%, copying 10%, the inner joins' hash tables 15%, `take` 15% and routing probe rows 9%.
    Build a spilled bucket with nested, dictionary or view columns as one batch too, read the next spilled pair's
-   files ahead while the current pair is joined, and revisit the fan-out of 16 buckets per level.
+   files ahead while the current pair is joined, and revisit the fan-out of 16 buckets per level. Compaction
+   handles view and dictionary columns at the top level only. One nested in a struct or a list is written and read
+   back uncompacted, so it can spill far more than its data, and split and chunk buckets that would otherwise fit.
+   Comet does not produce such columns today, but compaction should recurse into children the way the shuffle
+   writer's `contains_view_type` does.
+   Grow a chunk when the pool grants more than `chunk_bound` assumed, since each chunk replays every probe row of
+   the bucket (`chunk_replays`, `chunk_replay_bytes`), and join a pair with the sides swapped when its probe side
+   is the smaller.
+   Track a chunked bucket's matched probe rows on disk when the pool refuses the bitmap, merging each chunk's
+   matches into the previous ones in fixed-size blocks, as the probe rows replay in the same order every time.
 4. **Decide how to account for the concatenated copy.** Measure RSS against reserved bytes under memory pressure,
    to see what the copy really costs. Then keep the reservation, or fix the copy upstream: `collect_left_input`
    could reserve it, which is the F1 item of [apache/datafusion#24768], or build it without holding all of its
@@ -608,6 +648,7 @@ The native code is in `native/operators/src/spilling_hash_join/`, and `mod.rs` t
 [#7057]: https://github.com/apache/datafusion-comet/pull/7057
 [#7096]: https://github.com/apache/datafusion-comet/pull/7096
 [#7630]: https://github.com/apache/datafusion-comet/pull/7630
+[#7895]: https://github.com/apache/datafusion-comet/pull/7895
 [apache/arrow-rs#8423]: https://github.com/apache/arrow-rs/issues/8423
 [apache/datafusion#17494]: https://github.com/apache/datafusion/issues/17494
 [apache/datafusion#24592]: https://github.com/apache/datafusion/pull/24592

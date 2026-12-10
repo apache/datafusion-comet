@@ -27,6 +27,7 @@ use arrow::array::{
     StringViewArray, StructArray, TimestampMicrosecondArray,
 };
 use arrow::buffer::NullBuffer;
+use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef, TimeUnit};
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use datafusion::common::config::SpillCompression;
@@ -51,7 +52,8 @@ use datafusion::physical_plan::{collect, ExecutionPlan};
 use datafusion::prelude::SessionConfig;
 use futures::{StreamExt, TryStreamExt};
 
-use super::fallback::{JoinProgress, ProbeHandoff};
+use super::fallback::{sort_batch_bytes, JoinProgress, ProbeHandoff};
+use super::memory::hash_map_bytes;
 use super::source::batches_stream;
 use super::stream::{emits_build_rows_without_probe, emits_probe_rows_without_build};
 use super::{SortMergeFallback, SpillingHashJoinConfig, SpillingHashJoinExec};
@@ -301,6 +303,7 @@ struct Spilled {
     spilled_buckets: usize,
     split_buckets: usize,
     chunked_buckets: usize,
+    chunk_replays: usize,
     bloom_filtered_rows: usize,
     sort_merge_joins: usize,
 }
@@ -378,6 +381,7 @@ async fn check_input(
             spilled_buckets: metric(spilling.as_ref(), "spilled_buckets"),
             split_buckets: metric(spilling.as_ref(), "split_buckets"),
             chunked_buckets: metric(spilling.as_ref(), "chunked_buckets"),
+            chunk_replays: metric(spilling.as_ref(), "chunk_replays"),
             bloom_filtered_rows: metric(spilling.as_ref(), "bloom_filtered_rows"),
             sort_merge_joins: metric(spilling.as_ref(), "sort_merge_joins"),
         };
@@ -469,6 +473,95 @@ async fn bucketed() -> Result<()> {
     Ok(())
 }
 
+/// An inner join that may switch takes its build side as one batch, so `HashJoinExec` hashes
+/// every build row at once into a buffer it does not reserve. The operator reserves it.
+#[tokio::test]
+async fn the_hashes_of_a_one_batch_build_are_reserved() -> Result<()> {
+    let sparse = Keys {
+        range: 1 << 40,
+        null_every: 0,
+        hot_percent: 0,
+    };
+    let build = table(20000, sparse, 41);
+    let probe = table(1000, sparse, 42);
+    let plain = hash_join(&build, &probe, JoinType::Inner, false, &["k"])?;
+    let config = SpillingHashJoinConfig {
+        max_build_buffer_bytes: None,
+        sort_merge_fallback: Some(SortMergeFallback::default()),
+    };
+    let spilling = Arc::new(SpillingHashJoinExec::try_new(&plain, config)?.expect("wrapped"));
+    let context = context(None, SpillCompression::Uncompressed);
+    collect(Arc::clone(&spilling) as _, context).await?;
+    let one_batch = concat_batches(&schema(), &build)?;
+    let (table, chain) = hash_map_bytes(20000)?;
+    let at_least = get_record_batch_memory_size(&one_batch) + table + chain + 20000 * 8;
+    let peak = metric(spilling.as_ref(), "build_mem_used");
+    assert!(peak >= at_least, "peak {peak} under {at_least}");
+    Ok(())
+}
+
+/// A sort reserves a column that shares its buffers with another once for each column, so the
+/// switch reserves it that way too.
+#[test]
+fn aliased_columns_count_once_for_each_column() -> Result<()> {
+    let values: ArrayRef = Arc::new(Int64Array::from_iter_values(0..100_000));
+    let aliased = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ])),
+        vec![Arc::clone(&values), values],
+    )?;
+    let retained = get_record_batch_memory_size(&aliased);
+    assert!(sort_batch_bytes(&aliased)? >= 3 * retained);
+    Ok(())
+}
+
+/// A join that matches null keys is left to `HashJoinExec`: probe rows with a null key are
+/// joined only with the buckets left in memory, so they would miss null-key build rows that
+/// spilled.
+#[test]
+fn null_equals_null_is_not_wrapped() -> Result<()> {
+    let build = table(100, UNIFORM, 1);
+    let probe = table(100, UNIFORM, 2);
+    let join = hash_join(&build, &probe, JoinType::Inner, false, &["k"])?
+        .builder()
+        .with_null_equality(NullEquality::NullEqualsNull)
+        .build()?;
+    assert!(SpillingHashJoinExec::try_new(&join, limit(1))?.is_none());
+    Ok(())
+}
+
+/// Spilled buckets whose key range makes `HashJoinExec` build an `ArrayMap` larger than a hash
+/// map's table but not larger than its table and chain, which the estimate for a build side
+/// read back from disk has to reserve in full.
+#[tokio::test]
+async fn array_map_larger_than_a_hash_table() -> Result<()> {
+    for range in [8000, 8300] {
+        let keys = Keys {
+            range,
+            null_every: 0,
+            hot_percent: 0,
+        };
+        let build = table(20000, keys, 31);
+        let probe = table(20000, keys, 32);
+        for limit_bytes in [64 * 1024, 128 * 1024, 256 * 1024] {
+            let spilled = check(
+                &build,
+                &probe,
+                JoinType::Inner,
+                false,
+                &["k"],
+                limit(limit_bytes),
+                None,
+            )
+            .await?;
+            assert!(spilled.spilled_buckets > 0);
+        }
+    }
+    Ok(())
+}
+
 /// Every bucket spills and has to be split again before it fits: a bucket holds about 10 KB of
 /// build rows, over the limit, and a bucket split again about 600 bytes.
 #[tokio::test]
@@ -530,6 +623,12 @@ async fn hot_key_in_chunks() -> Result<()> {
             )
             .await?;
             assert!(spilled.chunked_buckets > 0, "{join_type} was not chunked");
+            // Each chunk reads the probe rows again, and a chunked bucket has more than one.
+            assert!(
+                spilled.chunk_replays > spilled.chunked_buckets,
+                "{join_type} replayed {} times",
+                spilled.chunk_replays
+            );
         }
     }
     Ok(())
@@ -1188,7 +1287,7 @@ async fn sort_merge_fallback_waits_for_memory() -> Result<()> {
     let total: usize = probe.iter().map(RecordBatch::num_rows).sum();
     let pool_size = 1024 * 1024;
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(pool_size));
-    let batch = 2 * get_record_batch_memory_size(&probe[0]);
+    let batch = sort_batch_bytes(&probe[0])?;
     for (needed, switches) in [(pool_size - batch + 1, false), (pool_size - batch, true)] {
         let memory = MemoryConsumer::new("sort").register(&pool);
         let input = batches_stream(schema(), probe.clone());

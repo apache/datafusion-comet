@@ -45,7 +45,8 @@ use super::fallback::{
     SortedBuild,
 };
 use super::memory::{
-    try_reserve, BudgetPool, BuildMemory, BuildMemoryEstimator, PerfectHashConfig,
+    hash_buffer_bytes, try_reserve, BudgetPool, BuildMemory, BuildMemoryEstimator,
+    PerfectHashConfig,
 };
 use super::probe::{ProbeRouter, RoutedProbeStream};
 use super::routing::{rows_by_bucket, take_rows, Router, MAX_LEVEL, NUM_BUCKETS};
@@ -170,8 +171,11 @@ impl BuildBuckets {
     }
 
     /// Writes a resident bucket to `writer`, which then takes the bucket's later rows, and starts
-    /// the filter of the bucket's keys. The bucket's memory leaves `held` before its rows are
-    /// written, so that the writer can hold the last of them until they make a full batch.
+    /// the filter of the bucket's keys. Each batch's memory leaves `held` once the batch has been
+    /// added to the filter, and as it is written, so that the writer can hold the last of them
+    /// until they make a full batch. The filter is reserved while the bucket is still held: if
+    /// the pool refuses a filter for the whole bucket, one for its first batch is started, which
+    /// grows as the batches written release their memory, or is dropped if the pool still refuses.
     fn destage(
         &mut self,
         bucket: usize,
@@ -182,11 +186,18 @@ impl BuildBuckets {
             return internal_err!("bucket {bucket} is already spilled");
         };
         let batches = mem::take(batches);
-        held.shrink(mem::take(bytes));
+        *bytes = 0;
         let rows = batches.iter().map(RecordBatch::num_rows).sum();
-        let mut filter = KeyFilter::try_new(rows, Arc::clone(&self.filter_memory))?;
+        let mut filter = match KeyFilter::try_new(rows, Arc::clone(&self.filter_memory))? {
+            Some(filter) => Some(filter),
+            None => {
+                let first = batches.first().map_or(0, RecordBatch::num_rows);
+                KeyFilter::try_new(first, Arc::clone(&self.filter_memory))?
+            }
+        };
         for batch in batches {
             add_to_filter(&mut filter, &mut self.filter_router, &batch)?;
+            held.shrink(get_record_batch_memory_size(&batch));
             writer.append(batch)?;
         }
         self.buckets[bucket] = BuildBucket::Spilled {
@@ -279,6 +290,10 @@ pub(super) struct Driver {
     spilled_buckets: Count,
     split_buckets: Count,
     chunked_buckets: Count,
+    /// Reads of a chunked pair's probe file, one for each chunk.
+    chunk_replays: Count,
+    /// The bytes of the probe batches those reads replay.
+    chunk_replay_bytes: Count,
     /// The most memory the operator has reserved at once.
     build_mem_used: Gauge,
     /// Build batches held in memory: the whole build side while it fits, the resident buckets,
@@ -407,6 +422,9 @@ impl Driver {
                 .peak_memory_usage("build_mem_used", partition),
             chunked_buckets: MetricBuilder::new(&plan_metrics)
                 .counter("chunked_buckets", partition),
+            chunk_replays: MetricBuilder::new(&plan_metrics).counter("chunk_replays", partition),
+            chunk_replay_bytes: MetricBuilder::new(&plan_metrics)
+                .counter("chunk_replay_bytes", partition),
             filtered_probe_rows: MetricBuilder::new(&plan_metrics)
                 .counter("bloom_filtered_rows", partition),
             sort_merge_joins: MetricBuilder::new(&plan_metrics)
@@ -795,6 +813,12 @@ impl Driver {
             return internal_err!("a pair without build rows always fits in memory");
         };
         self.chunked_buckets.add(1);
+        // The record of matched probe rows is kept for every chunk, and splitting cannot shrink
+        // it, so the join fails if the pool refuses it.
+        self.bitmap.try_grow(ChunkedPair::bitmap_bytes(
+            pair.probe.as_ref(),
+            self.spec.template.join_type,
+        ))?;
         let chunked = ChunkedPair::try_new(
             &build,
             pair.probe,
@@ -802,8 +826,6 @@ impl Driver {
             &self.spec.template,
             &self.build_reader,
         )?;
-        // The record of matched probe rows is needed whether or not the pool grants it.
-        self.bitmap.grow(chunked.bitmap_bytes());
         self.next_chunk(Box::new(chunked)).await
     }
 
@@ -843,9 +865,13 @@ impl Driver {
         let memory = self.estimator.for_batches(&batches, self.held.size())?;
         self.inner
             .resize(memory.reserved + memory.unreserved + chunked.read_ahead_bytes());
-        self.concat.resize(memory.transient);
+        self.concat.resize(memory.transient + memory.hashes);
         let budget = self.held.size() + memory.reserved;
         let join = chunked.chunk_join(&self.spec.template, batches, &self.probe_reader)?;
+        if let Some(bytes) = chunked.probe_bytes() {
+            self.chunk_replays.add(1);
+            self.chunk_replay_bytes.add(bytes);
+        }
         self.start_inner(join, budget, After::Chunk(chunked))?;
         Ok(())
     }
@@ -928,7 +954,9 @@ impl Driver {
             return Ok(());
         };
         let build = one_batch(&self.spec.build_schema(), build)?;
-        self.concat.free();
+        // The copy is made, and what was reserved for it holds the hashes of its rows until the
+        // inner join has built its table.
+        self.concat.resize(hash_buffer_bytes(build.num_rows()));
         // The copy can take a few bytes more than the batches it was made from, for padding, and
         // the inner join reserves what it takes.
         let extra = RecordBatchMemoryCounter::new()
@@ -1090,7 +1118,7 @@ impl Driver {
         )? {
             return Ok(false);
         }
-        if !try_reserve(&self.concat, memory.transient)? {
+        if !try_reserve(&self.concat, memory.transient + memory.hashes)? {
             self.inner.free();
             return Ok(false);
         }

@@ -22,7 +22,8 @@ package org.apache.comet.exec
 import org.apache.spark.SparkException
 import org.apache.spark.sql.{CometTestBase, DataFrame}
 import org.apache.spark.sql.comet.{CometBroadcastHashJoinExec, CometHashJoinExec}
-import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.{ProjectExec, SparkPlan}
+import org.apache.spark.sql.functions.{first, last, max, min}
 import org.apache.spark.sql.internal.SQLConf
 
 import org.apache.comet.CometConf
@@ -236,8 +237,55 @@ class CometSpillingHashJoinSuite extends CometTestBase {
                 val rows = limited.collect().map(_.getInt(0)).toSeq
                 assert(rows == rows.sorted)
                 assert(spillEnabled(limited) == Seq(false))
+
+                // An exchange or an aggregate above `mapPartitions` does not stop it reading the
+                // order below it.
+                val repartitioned = inOrder.repartition(3)
+                assert(repartitioned.collect().forall(identity))
+                assert(spillEnabled(repartitioned.toDF()) == Seq(false))
+                val grouped = inOrder.toDF("ok").groupBy("ok").count()
+                assert(grouped.collect().forall(_.getBoolean(0)))
+                assert(spillEnabled(grouped) == Seq(false))
+              }
+
+              // With one partition no exchange separates the aggregate from the join, and
+              // `first` and `last` read the order the dropped sort promised.
+              withSQLConf(SQLConf.SHUFFLE_PARTITIONS.key -> "1") {
+                val firstLast = sql("SELECT /*+ MERGE(a, b), SHUFFLE_HASH(c) */ a._1 FROM a " +
+                  "JOIN b ON a._1 = b._1 JOIN c ON a._1 = c._1")
+                  .sortWithinPartitions("_1")
+                  .agg(first("_1"), last("_1"), min("_1"), max("_1"))
+                val row = firstLast.collect().head
+                assert(row.get(0) == row.get(2) && row.get(1) == row.get(3))
+                assert(spillEnabled(firstLast) == Seq(false))
               }
             }
+          }
+        }
+      }
+    }
+  }
+
+  test("a join that spills is not equal to the same join that keeps its order") {
+    withSQLConf(shuffledHashJoins: _*) {
+      withParquetTable((0 until 100).map(i => (i, i)), "a") {
+        withParquetTable((0 until 100).map(i => (i, i)), "b") {
+          withParquetTable((0 until 100).map(i => (i, i)), "c") {
+            val df = sql(
+              "SELECT /*+ MERGE(a, b), SHUFFLE_HASH(c) */ * FROM a JOIN b ON a._1 = b._1 " +
+                "JOIN c ON a._1 = c._1")
+            df.collect()
+            val ordinary = hashJoins(df.queryExecution.executedPlan).head
+            assert(ordinary.outputOrdering.nonEmpty)
+            val hashJoin = ordinary.nativeOp.getHashJoin.toBuilder.setSpillEnabled(true)
+            val spillable = ordinary.copy(
+              nativeOp = ordinary.nativeOp.toBuilder.setHashJoin(hashJoin).build(),
+              outputOrdering = Nil)
+            assert(spillable != ordinary)
+            assert(!spillable.fastEquals(ordinary))
+            val parent = ProjectExec(ordinary.output, ordinary)
+            val replaced = parent.withNewChildren(Seq(spillable))
+            assert(replaced.children.head eq spillable)
           }
         }
       }

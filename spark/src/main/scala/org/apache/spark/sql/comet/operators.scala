@@ -3523,6 +3523,8 @@ case class CometHashJoinExec(
         this.buildSide == other.buildSide &&
         this.left == other.left &&
         this.right == other.right &&
+        this.spillEnabled == other.spillEnabled &&
+        this.outputOrdering == other.outputOrdering &&
         this.serializedPlanOpt == other.serializedPlanOpt
       case _ =>
         false
@@ -3530,7 +3532,18 @@ case class CometHashJoinExec(
   }
 
   override def hashCode(): Int =
-    Objects.hashCode(output, leftKeys, rightKeys, joinType, condition, buildSide, left, right)
+    Objects.hashCode(
+      output,
+      leftKeys,
+      rightKeys,
+      joinType,
+      condition,
+      buildSide,
+      left,
+      right,
+      Boolean.box(spillEnabled))
+
+  private def spillEnabled: Boolean = nativeOp.getHashJoin.getSpillEnabled
 
   override lazy val metrics: Map[String, SQLMetric] = {
     val hashJoin = nativeOp.getHashJoin

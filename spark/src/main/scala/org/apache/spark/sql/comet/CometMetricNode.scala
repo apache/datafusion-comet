@@ -577,6 +577,10 @@ object CometMetricNode {
         SQLMetrics.createMetric(sc, "Number of spilled buckets split again to fit"),
       "chunked_buckets" ->
         SQLMetrics.createMetric(sc, "Number of spilled buckets joined in chunks"),
+      "chunk_replays" ->
+        SQLMetrics.createMetric(sc, "Number of reads of a chunked bucket's probe rows"),
+      "chunk_replay_bytes" ->
+        SQLMetrics.createSizeMetric(sc, "Probe bytes read again for chunked buckets"),
       "bloom_filtered_rows" ->
         SQLMetrics.createMetric(sc, "Number of probe rows of spilled buckets kept off disk"),
       "sort_merge_joins" ->

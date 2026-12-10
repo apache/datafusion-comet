@@ -128,11 +128,18 @@ impl ChunkedPair {
         })
     }
 
-    /// The bytes of the record of matched probe rows.
-    pub(super) fn bitmap_bytes(&self) -> usize {
-        self.tracking
-            .as_ref()
-            .map_or(0, |(_, matched)| matched.len().div_ceil(8))
+    /// The in-memory bytes of the probe batches each chunk reads, or None without probe rows.
+    pub(super) fn probe_bytes(&self) -> Option<usize> {
+        self.probe.as_ref().map(|file| file.bytes)
+    }
+
+    /// The bytes of the record of matched probe rows that a pair of `join_type` with `probe`
+    /// keeps across its chunks.
+    pub(super) fn bitmap_bytes(probe: Option<&SpilledFile>, join_type: JoinType) -> usize {
+        match Tracking::for_join(join_type) {
+            Some(_) => probe.map_or(0, |file| file.rows.div_ceil(8)),
+            None => 0,
+        }
     }
 
     /// What reading the build side and replaying the probe side hold besides the chunk.

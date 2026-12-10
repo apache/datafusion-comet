@@ -831,7 +831,7 @@ object CometConf extends ShimCometConf {
         "not to joins that use " +
         s"`${COMET_EXEC_JOIN_DYNAMIC_FILTER_ENABLED.key}`. $TUNING_GUIDE.")
       .booleanConf
-      .createWithDefault(true)
+      .createWithDefault(false)
 
   val COMET_EXEC_HASH_JOIN_SPILL_MAX_BUILD_BUFFER_BYTES: ConfigEntry[Long] =
     conf(s"$COMET_EXEC_CONFIG_PREFIX.hashJoin.spill.maxBuildBufferBytes")
@@ -857,7 +857,10 @@ object CometConf extends ShimCometConf {
           "its build side does not fit in the CPU cache, and its probe has taken several times " +
           "as long as its build, whether or not it has spilled. A hash join is then several " +
           "times slower than a sort-merge join. Applies to the join key types that Comet's " +
-          "sort-merge join supports. Has no effect unless " +
+          "sort-merge join supports. A join that has switched can fail where its hash join " +
+          "would have completed: when a later probe batch is much larger than the one it " +
+          "switched at, or under the fair_unified memory pool, when the sort cannot get the " +
+          "memory the switch was admitted with. Has no effect unless " +
           s"`${COMET_EXEC_HASH_JOIN_SPILL_ENABLED.key}` is enabled.")
       .booleanConf
       .createWithDefault(true)

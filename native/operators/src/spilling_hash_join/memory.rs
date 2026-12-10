@@ -184,6 +184,14 @@ pub(super) struct BuildMemory {
     /// What it allocates without reserving only until its build completes: the single batch it
     /// concatenates the build batches into, while the batches themselves are still held.
     pub(super) transient: usize,
+    /// What it allocates without reserving only while it hashes its build batches: a hash for
+    /// each row of the largest batch, which is every row when the build side is one batch.
+    pub(super) hashes: usize,
+}
+
+/// The hashes `HashJoinExec` computes at once for a build batch of `rows` rows.
+pub(super) fn hash_buffer_bytes(rows: usize) -> usize {
+    rows.saturating_mul(size_of::<u64>())
 }
 
 /// The settings of DataFusion's perfect hash join, `ArrayMap`, which a single integer key uses
@@ -252,7 +260,12 @@ impl BuildMemoryEstimator {
                 }
             }
         }
-        self.estimate(rows, batch_bytes, array_map, computed_key_bytes)
+        let table = match array_map {
+            // An `ArrayMap` reserves its chain of row indices along with its slots.
+            Some(bytes) => (bytes, 0),
+            None => hash_map_bytes(rows)?,
+        };
+        self.estimate(rows, batch_bytes, table, computed_key_bytes)
     }
 
     /// For a build side that is on disk, whose key range is unknown, so an `ArrayMap` has to be
@@ -261,14 +274,22 @@ impl BuildMemoryEstimator {
         // About what a computed key costs per row, whether fixed width or not.
         let computed_key_bytes = rows.saturating_mul(32 * self.computed_keys.len());
         let (table, chain) = hash_map_bytes(rows)?;
-        // Either structure may be built, so assume the larger.
-        let array_map = if self.integer_key {
+        // Either structure may be built. A hash map reserves its table and not its chain, and an
+        // `ArrayMap` reserves its slots and chain together, so reserve the larger of what either
+        // reserves, and count the rest of the larger total as unreserved.
+        let largest = if self.integer_key {
             self.largest_array_map_bytes(rows)
-                .filter(|bytes| *bytes > table.saturating_add(chain))
         } else {
             None
         };
-        self.estimate(rows, batch_bytes, array_map, computed_key_bytes)
+        let reserved = largest.map_or(table, |bytes| bytes.max(table));
+        let unreserved = table.saturating_add(chain).saturating_sub(reserved);
+        self.estimate(
+            rows,
+            batch_bytes,
+            (reserved, unreserved),
+            computed_key_bytes,
+        )
     }
 
     /// An upper bound of what one build batch adds to an inner join besides the batch itself,
@@ -277,11 +298,11 @@ impl BuildMemoryEstimator {
     /// A hash map holds a (u32 or u64, u64) entry and a control byte per slot, in a table of at
     /// most 16/7 slots per row, plus up to 8 bytes of chain per row: under 48 bytes a row. An
     /// `ArrayMap` that `HashJoinExec` chooses is smaller per row, apart from a range of up to the
-    /// small build threshold, which the constant covers. Then the bitmap, computed keys, and the
-    /// batch's share of the concatenated copy.
+    /// small build threshold, which the constant covers. Then the bitmap, computed keys, the
+    /// row's hash while the table is built, and the batch's share of the concatenated copy.
     pub(super) fn chunk_bound(&self, batch: &RecordBatch, batch_bytes: usize) -> usize {
         let rows = batch.num_rows();
-        let per_row = 48 + 32 * self.computed_keys.len();
+        let per_row = 48 + size_of::<u64>() + 32 * self.computed_keys.len();
         rows.saturating_mul(per_row)
             .saturating_add(rows.div_ceil(8))
             .saturating_add(self.perfect_hash.small_build_threshold.saturating_mul(4))
@@ -292,14 +313,9 @@ impl BuildMemoryEstimator {
         &self,
         rows: usize,
         batch_bytes: usize,
-        array_map: Option<usize>,
+        (table, chain): (usize, usize),
         computed_key_bytes: usize,
     ) -> Result<BuildMemory> {
-        let (table, chain) = match array_map {
-            // An `ArrayMap` reserves its chain of row indices along with its slots.
-            Some(bytes) => (bytes, 0),
-            None => hash_map_bytes(rows)?,
-        };
         let bitmap = if self.visited_bitmap {
             rows.div_ceil(8)
         } else {
@@ -309,6 +325,7 @@ impl BuildMemoryEstimator {
             reserved: table.saturating_add(bitmap),
             unreserved: chain.saturating_add(computed_key_bytes),
             transient: batch_bytes,
+            hashes: hash_buffer_bytes(rows),
         })
     }
 
@@ -380,7 +397,7 @@ fn array_map_estimate(range: u64, rows: usize) -> usize {
 
 /// The bytes `HashJoinExec` reserves for its hash map, and the bytes of the chain of row indices
 /// it allocates without reserving them.
-fn hash_map_bytes(rows: usize) -> Result<(usize, usize)> {
+pub(super) fn hash_map_bytes(rows: usize) -> Result<(usize, usize)> {
     if rows > u32::MAX as usize {
         Ok((
             estimate_memory_size::<(u64, u64)>(rows, size_of::<JoinHashMapU64>())?,

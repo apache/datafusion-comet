@@ -27,7 +27,7 @@ import scala.jdk.CollectionConverters._
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Expression, SortOrder}
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateMode, Final, Partial, PartialMerge}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateMode, Final, Partial, PartialMerge}
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -234,6 +234,10 @@ object CometExecRule {
    */
   val JOIN_ORDER_UNUSED_TAG: org.apache.spark.sql.catalyst.trees.TreeNodeTag[Unit] =
     org.apache.spark.sql.catalyst.trees.TreeNodeTag[Unit]("comet.joinOrderUnused")
+
+  /** Aggregate functions whose result can depend on the order of their input rows. */
+  val ORDER_SENSITIVE_AGGREGATES: Set[String] =
+    Set("First", "Last", "CollectList", "CollectSet", "ListAgg", "MaxBy", "MinBy", "Mode")
 }
 
 /**
@@ -1783,12 +1787,15 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
    * if it requires a child ordering, which `EnsureRequirements` may have left without a sort
    * because the order already satisfied it, or if the order reaches the root of the plan, whose
    * output order a query relies on once `RemoveRedundantSorts` has dropped a sort that the order
-   * satisfied. Any other operator is taken to read its input in order, because it may: one that
-   * reports no order, such as `mapPartitions`, a limit or a union, can still consume rows in the
-   * order a sort that `RemoveRedundantSorts` dropped promised. Only an operator that cannot see
-   * its input's order ends it: an exchange, a hash aggregate, an operator that sorts its input
-   * itself, and the build side of a hash join. A tag left by an earlier pass is cleared if the
-   * order is relied on now.
+   * satisfied. Only an operator that keeps its input's order without reading it passes the
+   * question on to its child: a project, a filter, an expand, a union, a row or columnar
+   * transition, and the streamed side of a hash join. Only an operator that cannot see its
+   * input's order ends it: an exchange, an operator that sorts its input itself, the build side
+   * of a hash join, and a hash aggregate none of whose functions depends on the order of its
+   * input. Any other operator is taken to read its input in order, because it may: one that
+   * reports no order, such as `mapPartitions` or a limit, can still consume rows in the order a
+   * sort that `RemoveRedundantSorts` dropped promised. A tag left by an earlier pass is cleared
+   * if the order is relied on now.
    */
   private def tagJoinsWhoseOrderIsUnused(plan: SparkPlan): Unit = {
     def visit(node: SparkPlan, orderRelied: Boolean): Unit = {
@@ -1814,17 +1821,34 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
               _: CometTakeOrderedAndProjectExec =>
             false
           case _ if required.lift(i).exists(_.nonEmpty) => true
-          case _: ShuffleExchangeLike | _: BroadcastExchangeLike | _: HashAggregateExec |
-              _: ObjectHashAggregateExec | _: CometHashAggregateExec =>
-            false
+          case _: ShuffleExchangeLike | _: BroadcastExchangeLike => false
+          case agg: HashAggregateExec => readsInputOrder(agg.aggregateExpressions)
+          case agg: ObjectHashAggregateExec => readsInputOrder(agg.aggregateExpressions)
+          case agg: CometHashAggregateExec => readsInputOrder(agg.aggregateExpressions)
           case _ if buildChild.contains(if (i == 0) BuildLeft else BuildRight) => false
-          case _ => orderRelied
+          case _ if buildChild.isDefined => orderRelied
+          case _: ProjectExec | _: CometProjectExec | _: FilterExec | _: CometFilterExec |
+              _: ExpandExec | _: CometExpandExec | _: UnionExec | _: CometUnionExec |
+              _: ColumnarToRowTransition | _: RowToColumnarTransition | _: InputAdapter |
+              _: WholeStageCodegenExec =>
+            orderRelied
+          case _ => true
         }
         visit(child, childOrderRelied)
       }
     }
     visit(plan, orderRelied = true)
   }
+
+  /**
+   * Whether an aggregate's result can depend on the order of its input rows, as that of `first`,
+   * `last`, `collect_list` or `max_by` can. Matched by name, because some of these functions
+   * exist only in some Spark versions.
+   */
+  private def readsInputOrder(aggregates: Seq[AggregateExpression]): Boolean =
+    aggregates.exists(agg =>
+      CometExecRule.ORDER_SENSITIVE_AGGREGATES.contains(
+        agg.aggregateFunction.getClass.getSimpleName))
 
   /**
    * Tag the file-source scan leaves on a broadcast join's build side so

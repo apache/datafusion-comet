@@ -19,7 +19,7 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::Result;
+use datafusion::common::{NullEquality, Result};
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::distribution_requirements::InputDistributionRequirements;
@@ -66,10 +66,13 @@ pub struct SpillingHashJoinExec {
 impl SpillingHashJoinExec {
     /// Runs `join` with spilling, or returns None when `join` is not a join this operator runs:
     /// it must be a partitioned join with no embedded projection, limit or dynamic filter, and
-    /// must not be null-aware, whose result depends on every build row at once.
+    /// must not be null-aware, whose result depends on every build row at once, and must not
+    /// match null keys, because probe rows with a null key are joined only with the buckets left
+    /// in memory.
     pub fn try_new(join: &HashJoinExec, config: SpillingHashJoinConfig) -> Result<Option<Self>> {
         if join.mode != PartitionMode::Partitioned
             || join.null_aware
+            || join.null_equality() == NullEquality::NullEqualsNull
             || join.projection.is_some()
             || join.fetch().is_some()
             || !join.dynamic_expressions_produced().is_empty()

@@ -55,7 +55,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{ready, Context, Poll};
 
-use arrow::array::{Array, UInt32Array};
+use arrow::array::{Array, AsArray, UInt32Array};
 use arrow::compute::{lexsort_to_indices, take_record_batch, SortColumn, SortOptions};
 use arrow::datatypes::{Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
@@ -267,10 +267,9 @@ impl Stream for HandoffStream {
         if switch
             && try_reserve(
                 &state.sort_memory,
-                sort_input_memory(
-                    state.sort_memory_needed,
-                    get_record_batch_memory_size(&batch),
-                ),
+                state
+                    .sort_memory_needed
+                    .saturating_add(sort_batch_bytes(&batch)?),
             )?
         {
             state.switched = true;
@@ -288,9 +287,30 @@ impl RecordBatchStream for HandoffStream {
 }
 
 /// What a `SortExec` reserves before it can spill: `merge_bytes` for its merge, and twice its first
-/// batch of `batch_bytes`. Without it, the sort fails on its first batch.
+/// batch of `batch_bytes`, which [`sort_batch_bytes`] comes to for a batch read back from a spill
+/// file, whose columns share no buffers. Without it, the sort fails on its first batch.
 pub(super) fn sort_input_memory(merge_bytes: usize, batch_bytes: usize) -> usize {
     merge_bytes.saturating_add(batch_bytes.saturating_mul(2))
+}
+
+/// What a `SortExec` reserves for `batch`: its memory, and its size when each column is sliced,
+/// which counts a buffer that columns share once for each column. Follows
+/// `get_reserved_bytes_for_record_batch` in DataFusion, which is not public.
+pub(super) fn sort_batch_bytes(batch: &RecordBatch) -> Result<usize> {
+    let mut sliced = 0;
+    for array in batch.columns() {
+        sliced += array.to_data().get_slice_memory_size()?;
+        // The slice size of a view array counts only its views, and a slice keeps its data buffers.
+        let data_buffers = if let Some(views) = array.as_string_view_opt() {
+            views.data_buffers()
+        } else if let Some(views) = array.as_binary_view_opt() {
+            views.data_buffers()
+        } else {
+            &[]
+        };
+        sliced += data_buffers.iter().map(|b| b.capacity()).sum::<usize>();
+    }
+    Ok(get_record_batch_memory_size(batch).saturating_add(sliced))
 }
 
 /// The memory that sorting the row indices of `rows` build rows by `keys` join keys can take: the

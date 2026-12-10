@@ -30,8 +30,8 @@ so it is best to test with both for your specific workloads.
 
 ### Spilling Shuffled Hash Joins
 
-A `ShuffledHashJoin` that runs in Comet spills its build side to disk when it does not fit in memory, instead of
-failing the task. A join whose build side fits writes nothing to disk. When memory runs out, the join splits
+With `spark.comet.exec.hashJoin.spill.enabled=true`, a `ShuffledHashJoin` that runs in Comet spills its build side
+to disk when it does not fit in memory, instead of failing the task. A join whose build side fits writes nothing to disk. When memory runs out, the join splits
 both sides into buckets by a hash of the join keys, keeps as many buckets in memory as fit, writes the rest to disk,
 and joins those buckets one at a time afterwards. A bucket that still does not fit is split again, and a bucket that
 splitting cannot shrink, because most of its rows share one key or have a null key, is joined in chunks.
@@ -49,7 +49,8 @@ pool can grant what the sorts need, and only for the join key types that Comet's
 bucket joined by one after it. Set
 `spark.comet.exec.hashJoin.spill.sortMergeFallback.enabled=false` to keep every join a hash join.
 
-Spilling is enabled by default with `spark.comet.exec.hashJoin.spill.enabled`. It does not apply to:
+Spilling is off by default. Set `spark.comet.exec.hashJoin.spill.enabled=true` to enable it. It does not apply
+to:
 
 - broadcast hash joins, whose build side is bounded by the broadcast threshold;
 - joins that report an output order which an operator above them may read, such as a join probing the sorted
