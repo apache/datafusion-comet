@@ -3279,6 +3279,51 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
     }
   }
 
+  test("hierarchical rollup keeps a limited subquery's shuffle private from a full rollup") {
+    // The subquery needs only the first null-leading detail (m = 1). The outer
+    // query needs every group, including contributions the subquery can discard.
+    val query =
+      """WITH totals AS (
+        |  SELECT a, b, sum(v) AS m
+        |  FROM (SELECT if(id < 8, null, id % 9) a, id % 11 b,
+        |               cast(id + 1 as decimal(18,2)) v
+        |        FROM range(0, 1024, 1, 4)) t
+        |  GROUP BY ROLLUP(a, b))
+        |SELECT a, b, m FROM totals
+        |WHERE m >= (SELECT m FROM totals ORDER BY a NULLS FIRST, b NULLS LAST, m LIMIT 1)
+        |""".stripMargin
+    val flag = CometConf.COMET_EXEC_AGGREGATE_HIERARCHICAL_ROLLUP_ORDERED_LIMIT_ENABLED.key
+    for (adaptive <- Seq(false, true)) {
+      withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+        SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "4",
+        CometConf.COMET_EXEC_RANGE_ENABLED.key -> "true",
+        CometConf.COMET_SHUFFLE_ENABLED.key -> "true",
+        CometConf.COMET_SHUFFLE_MODE.key -> "native",
+        CometConf.COMET_EXEC_AGGREGATE_HIERARCHICAL_ROLLUP_ENABLED.key -> "true") {
+        withSQLConf(flag -> "false") {
+          val (_, plan) = checkSparkAnswer(query)
+          val reused = collectWithSubqueries(plan) {
+            case r: ReusedExchangeExec if r.child.isInstanceOf[CometShuffleExchangeExec] => r
+          }
+          assert(reused.nonEmpty, plan)
+        }
+        withSQLConf(flag -> "true") {
+          val (_, plan) = checkSparkAnswer(query)
+          val limits = collectWithSubqueries(plan) { case e: CometShuffleExchangeExec =>
+            e.orderedRollupLimit
+          }
+          assert(limits.toSet == Set(0, 1), plan)
+          val proofs = collectWithSubqueries(plan) { case a: CometHashAggregateExec =>
+            a.metrics.get("rollup_proofs").map(_.value).getOrElse(0L)
+          }
+          assert(proofs.exists(_ > 0L), plan)
+        }
+      }
+    }
+  }
+
   test("hierarchical rollup prunes only after a task proves a NULLS FIRST limit") {
     // Only the first range partition has enough distinct null-leading groups.
     val grouped =
