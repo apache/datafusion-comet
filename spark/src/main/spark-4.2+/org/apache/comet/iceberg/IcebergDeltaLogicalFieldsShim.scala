@@ -23,7 +23,7 @@ import org.apache.spark.sql.catalyst.analysis.NamedRelation
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, WriteDelta}
 import org.apache.spark.sql.connector.write.RowLevelOperation.Command.{DELETE, MERGE, UPDATE}
 
-/** Spark 4.2 exposes the row-level fields directly; keep this extraction fully typed. */
+/** Spark 4.2 and later expose the row-level fields directly; keep this extraction fully typed. */
 private[iceberg] object IcebergDeltaLogicalFieldsShim extends IcebergDeltaLogicalFieldsShimApi {
   override def extract(plan: LogicalPlan): Option[DeltaLogicalFields] = plan match {
     case delta: WriteDelta =>
