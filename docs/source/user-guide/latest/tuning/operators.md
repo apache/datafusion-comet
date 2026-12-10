@@ -284,6 +284,12 @@ without copying their strings. Rows that still need grouping are decoded first, 
 strings from different dictionaries produce the same group. The ordinary fallback also
 receives decoded keys. Encoding costs extra work when few rows can be skipped.
 
+Before decoding, Comet reserves memory for the repeated string values and temporary
+buffers. For example, 256 matches for one 64 KiB label would need 16 MiB for that label
+alone. If a batch would require more than 8 MiB of decode space or its reservation fails,
+the task resumes ordinary aggregation and decodes the remaining input in smaller slices.
+A single row can exceed 8 MiB and must fit in the available memory.
+
 ## MIN/MAX Reader Filtering
 
 For a Parquet table `events` with a `BIGINT` column `event_id`, enable reader filtering before

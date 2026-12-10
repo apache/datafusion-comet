@@ -69,11 +69,6 @@ pub(super) struct RollupExec {
 }
 
 impl RollupExec {
-    pub(super) fn with_deferred_strings(mut self, enabled: bool) -> Self {
-        self.defer_strings = enabled && self.prune_limit > 0;
-        self
-    }
-
     pub(super) fn try_new(agg: &AggregateExec, prune_limit: usize) -> Option<Self> {
         let (spec, input) = recognize(agg)?;
         Some(Self {
@@ -137,15 +132,10 @@ impl ExecutionPlan for RollupExec {
         partition: usize,
         ctx: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        let narrow = self
-            .defer_strings
-            .then(|| deferred::defer(&self.input, &self.spec))
-            .flatten();
-        let plan = narrow.as_ref().unwrap_or(&self.input);
-        let input = plan.execute(partition, Arc::clone(&ctx))?;
+        let input = self.input.execute(partition, Arc::clone(&ctx))?;
         let counter = |name| MetricBuilder::new(&self.metrics).counter(name, partition);
         counter("rollup_tasks").add(1);
-        let deferred = narrow.is_some();
+        let deferred = self.defer_strings;
         if deferred {
             counter("rollup_deferred_columns").add(
                 self.spec
@@ -536,6 +526,13 @@ impl RollupStream {
         if batch.num_rows() == 0 {
             return Ok(());
         }
+        // Switch before mutating the leaf. The ordered suffix can decode in
+        // smaller pieces after releasing or spilling the accumulated prefix.
+        let scratch = self.reservation.new_empty();
+        if level == 0 && self.deferred && !deferred::admit(batch, &self.spec.sources, &scratch)? {
+            self.ordered = Some(self.resume_in_order(Some(batch.clone()))?);
+            return Ok(());
+        }
         let shape = &self.spec.levels[level];
         if self.table.is_none() {
             self.table = Some(Table::new(&self.schema, shape, &self.sums)?);
@@ -548,6 +545,7 @@ impl RollupStream {
                 self.decoded_rows.add(batch.num_rows());
             }
             table.intern(batch, &self.spec.sources, &mut self.ids)?;
+            scratch.free();
             for (sum, &i) in table.sums.iter_mut().zip(&self.spec.arguments) {
                 let col = batch.column(i);
                 sum.update_batch(std::slice::from_ref(col), &self.ids, None, table.groups)?;
@@ -630,11 +628,11 @@ impl RollupStream {
             let batch = self.input.try_next().await?;
             let _timer = elapsed.timer();
             if let Some(batch) = batch {
+                if self.deferred {
+                    self.deferred_rows.add(batch.num_rows());
+                }
+                self.inputs.add(batch.num_rows());
                 if self.certified(&batch)? {
-                    if self.deferred {
-                        self.deferred_rows.add(batch.num_rows());
-                    }
-                    self.inputs.add(batch.num_rows());
                     if self.pruning.is_some() {
                         self.absorb_candidates(&batch)?;
                     } else {

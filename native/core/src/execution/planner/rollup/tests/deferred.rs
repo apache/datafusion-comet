@@ -32,7 +32,13 @@ fn label(a: &ArrayRef, i: usize) -> Option<String> {
     (!a.is_null(i)).then(|| a.value(i).to_string())
 }
 
-fn joined(k: usize, cast_label: bool, empty: bool, cancel: bool) -> RollupExec {
+fn joined(
+    k: usize,
+    cast_label: bool,
+    empty: bool,
+    cancel: bool,
+    wide: bool,
+) -> (Arc<RollupExec>, Arc<SparkPlan>) {
     let build = |ks: Vec<Option<i32>>, aa: Vec<Option<&str>>, bb: Vec<Option<&str>>| {
         RecordBatch::try_from_iter_with_nullable([
             ("key", Arc::new(Int32Array::from(ks)) as ArrayRef, true),
@@ -45,9 +51,14 @@ fn joined(k: usize, cast_label: bool, empty: bool, cancel: bool) -> RollupExec {
         ])
         .unwrap()
     };
+    let label = if wide {
+        "x".repeat(65536)
+    } else {
+        "x".to_string()
+    };
     let b1 = build(
         vec![Some(1), Some(2), None, Some(3)],
-        vec![None, None, Some("no match"), Some("x")],
+        vec![None, None, Some("no match"), Some(&label)],
         vec![Some("a"), Some("b"), None, Some("c")],
     );
     let b2 = build(
@@ -79,20 +90,24 @@ fn joined(k: usize, cast_label: bool, empty: bool, cancel: bool) -> RollupExec {
     };
     let first = if cancel { 3 * 10_i128.pow(37) } else { 10 };
     let second = if cancel { -first } else { 20 };
-    let probes = vec![
-        probe_batch(
-            vec![Some(1), Some(2), Some(77), None],
-            vec![Some(first), Some(second), Some(999), Some(111)],
-        ),
-        probe_batch(
-            vec![Some(3), Some(4), Some(5), Some(3)],
-            vec![Some(9), Some(3), Some(-8), None],
-        ),
-        probe_batch(
-            vec![Some(1), Some(4), Some(77), None],
-            vec![None, Some(13), Some(555), Some(-123)],
-        ),
-    ];
+    let probes = if wide {
+        vec![probe_batch(vec![Some(3); 256], vec![Some(1); 256])]
+    } else {
+        vec![
+            probe_batch(
+                vec![Some(1), Some(2), Some(77), None],
+                vec![Some(first), Some(second), Some(999), Some(111)],
+            ),
+            probe_batch(
+                vec![Some(3), Some(4), Some(5), Some(3)],
+                vec![Some(9), Some(3), Some(-8), None],
+            ),
+            probe_batch(
+                vec![Some(1), Some(4), Some(77), None],
+                vec![None, Some(13), Some(555), Some(-123)],
+            ),
+        ]
+    };
     let pschema = probes[0].schema();
     let probe = MemorySourceConfig::try_new_exec(&[probes], pschema, None).unwrap();
     let c = |name, i| Arc::new(Column::new(name, i)) as Arc<dyn PhysicalExpr>;
@@ -177,14 +192,25 @@ fn joined(k: usize, cast_label: bool, empty: bool, cancel: bool) -> RollupExec {
         fields,
     )
     .unwrap();
-    RollupExec::try_new(&agg, k)
-        .expect("hierarchy")
-        .with_deferred_strings(true)
+    let plan = RollupExec::try_new(&agg, k).expect("hierarchy");
+    let projected = Arc::clone(plan.children()[0]);
+    let restore = Arc::clone(projected.children()[0]);
+    let join = Arc::clone(restore.children()[0]);
+    assert!(restore.is::<ProjectionExec>() && join.is::<HashJoinExec>());
+    let owner = Arc::new(SparkPlan::new_with_additional(
+        1,
+        restore,
+        vec![],
+        vec![join],
+    ));
+    let mut project = Arc::new(SparkPlan::new(2, projected, vec![owner]));
+    let plan = plan.with_deferred_strings(true, &mut project);
+    (Arc::new(plan), project)
 }
 
 async fn join_run(k: usize, cast: bool, empty: bool, pressure: bool) -> Labels {
-    let plan = Arc::new(joined(k, cast, empty, false));
-    let join_node = join_metric_plan(&plan);
+    let (plan, project) = joined(k, cast, empty, false, false);
+    let join_node = &project.children[0];
     let pool = Arc::new(Pressure {
         pool: GreedyMemoryPool::new(512 << 20),
         deny_growth: pressure,
@@ -214,8 +240,13 @@ async fn join_run(k: usize, cast: bool, empty: bool, pressure: bool) -> Labels {
     assert_eq!(metric("rollup_fallbacks"), usize::from(pressure));
     let expected = if empty { 0 } else { 11 };
     assert_eq!(metric("rollup_input_rows"), expected);
-    assert_eq!(export_rows(&join_node), expected);
-    assert_eq!(export_rows(&join_node), expected); // repeated publication
+    assert_eq!(export_rows(join_node), expected);
+    assert_eq!(export_rows(&project), expected);
+    assert_eq!(export_rows(&project), expected); // repeated publication
+    assert!(to_native_metric_node(&project)
+        .unwrap()
+        .metrics
+        .contains_key("elapsed_compute"));
     if eligible {
         assert_eq!(metric("rollup_deferred_rows"), expected);
         assert_eq!(
@@ -290,27 +321,15 @@ async fn memory_pressure_decodes_the_unconsumed_suffix() {
     );
 }
 
-fn join_metric_plan(plan: &RollupExec) -> Arc<SparkPlan> {
-    let projected = Arc::clone(plan.children()[0]);
-    let restore = Arc::clone(projected.children()[0]);
-    let join = Arc::clone(restore.children()[0]);
-    assert!(restore.is::<ProjectionExec>() && join.is::<HashJoinExec>());
-    Arc::new(SparkPlan::new_with_additional(
-        1,
-        restore,
-        vec![],
-        vec![join],
-    ))
-}
 fn export_rows(node: &Arc<SparkPlan>) -> usize {
     let m = to_native_metric_node(node).unwrap();
     *m.metrics.get("output_rows").expect("row counter") as usize
 }
 #[tokio::test]
 async fn reject_unrelated_additional_join() {
-    let plan = Arc::new(joined(2, false, false, false));
-    let actual = join_metric_plan(&plan);
-    let mut wrong = join_metric_plan(&joined(2, false, false, false));
+    let (plan, project) = joined(2, false, false, false, false);
+    let actual = Arc::clone(&project.children[0]);
+    let mut wrong = Arc::clone(&joined(2, false, false, false, false).1.children[0]);
     Arc::make_mut(&mut wrong).additional_native_plans = actual.additional_native_plans.clone();
     collect(plan, Arc::new(TaskContext::default()))
         .await
@@ -323,8 +342,7 @@ async fn reject_unrelated_additional_join() {
 }
 #[tokio::test]
 async fn deferred_uncertified_batch_and_tail_count_once() {
-    let plan = Arc::new(joined(2, false, false, true));
-    let owner = join_metric_plan(&plan);
+    let (plan, owner) = joined(2, false, false, true, false);
     let context = TaskContext::default().with_session_config(
         datafusion::execution::context::SessionConfig::new().with_batch_size(4),
     );
@@ -339,4 +357,56 @@ async fn deferred_uncertified_batch_and_tail_count_once() {
     assert_eq!(metric("rollup_deferred_rows"), 11);
     assert_eq!(metric("rollup_decoded_rows"), 11);
     assert_eq!(export_rows(&owner), 11);
+}
+
+#[tokio::test]
+async fn wide_labels_decode_in_bounded_slices() {
+    // A single 64 KiB dictionary value would expand to 16 MiB.
+    let (plan, project) = joined(2, false, false, false, true);
+    let out = collect(
+        Arc::<RollupExec>::clone(&plan),
+        Arc::new(TaskContext::default()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(export_rows(&project), 256);
+    let metrics = plan.metrics().unwrap();
+    let count = |name| metrics.sum_by_name(name).unwrap().as_usize();
+    assert_eq!(count("rollup_fallbacks"), 1);
+    assert_eq!(count("rollup_input_rows"), 256);
+    assert_eq!(count("rollup_decoded_rows"), 256);
+    let mut totals = BTreeMap::new();
+    for batch in out {
+        let sums = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap();
+        for i in 0..batch.num_rows() {
+            *totals
+                .entry(nullable(batch.column(2), i).unwrap())
+                .or_insert(0) += sums.value(i);
+        }
+    }
+    assert_eq!(totals, BTreeMap::from([(0, 256), (1, 256), (3, 256)]));
+}
+
+#[test]
+fn decode_reserves_repeated_payload_before_materializing() {
+    use arrow::{array::DictionaryArray, datatypes::Int32Type};
+    use datafusion::execution::memory_pool::MemoryConsumer;
+
+    let labels = Arc::new(StringArray::from(vec!["x".repeat(512)]));
+    let keys = Int32Array::from(vec![Some(0), None, Some(0), Some(0), Some(0)]);
+    let column = DictionaryArray::<Int32Type>::try_new(keys, labels).unwrap();
+    let batch = RecordBatch::try_from_iter([("label", Arc::new(column) as ArrayRef)]).unwrap();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(2048));
+    let scratch = MemoryConsumer::new("decode").register(&pool);
+    let admit = super::super::deferred::admit;
+    assert!(!admit(&batch, &[0], &scratch).unwrap());
+    assert_eq!(pool.reserved(), 0);
+    assert!(admit(&batch.slice(1, 3), &[0], &scratch).unwrap());
+    assert!(pool.reserved() >= 1024);
+    drop(scratch);
+    assert_eq!(pool.reserved(), 0);
 }

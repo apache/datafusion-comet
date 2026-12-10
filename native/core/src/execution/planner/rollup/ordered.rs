@@ -125,29 +125,60 @@ impl RollupStream {
         // The prefix has already been counted. The suffix starts with the
         // triggering batch only when it has not yet entered the leaf table.
         let inputs = self.inputs.clone();
-        let deferred = self
-            .deferred
-            .then(|| (self.deferred_rows.clone(), self.decoded_rows.clone()));
-        let suffix = stream::iter(batch.map(Ok)).chain(tail).and_then(move |b| {
+        let deferred = self.deferred;
+        let encoded = self.deferred_rows.clone();
+        let decoded = self.decoded_rows.clone();
+        let tail = tail.inspect_ok(move |b| {
             inputs.add(b.num_rows());
-            if let Some((deferred_rows, decoded_rows)) = &deferred {
-                deferred_rows.add(b.num_rows());
-                decoded_rows.add(b.num_rows());
+            if deferred {
+                encoded.add(b.num_rows());
             }
-            let result = (|| -> Result<RecordBatch> {
-                let mut cols: Vec<_> = spec
-                    .sources
-                    .iter()
-                    .map(|&i| deferred::materialize(b.column(i)))
-                    .collect::<Result<Vec<_>>>()?;
-                for (&i, &p) in spec.arguments.iter().zip(&spec.precisions) {
-                    let a = decimal(b.column(i))?;
-                    cols.push(Arc::new(a.clone().with_precision_and_scale(p, a.scale())?));
-                }
-                Ok(RecordBatch::try_new(Arc::clone(&source_schema), cols)?)
-            })();
-            futures::future::ready(result)
         });
+        // The triggering batch has already been counted. Keep the grant
+        // through Expand's last use of each decoded slice.
+        let scratch = self.reservation.new_empty();
+        let suffix = stream::try_unfold(
+            (batch, tail, scratch, limit),
+            move |(mut pending, mut tail, scratch, mut step)| {
+                let spec = Arc::clone(&spec);
+                let schema = Arc::clone(&source_schema);
+                let decoded = decoded.clone();
+                async move {
+                    scratch.free();
+                    if pending.is_none() {
+                        pending = tail.try_next().await?;
+                        step = limit;
+                    }
+                    let Some(b) = pending else { return Ok(None) };
+                    let mut slice = b;
+                    let mut rest = None;
+                    if deferred {
+                        step = step.min(slice.num_rows());
+                        while !deferred::admit(&slice.slice(0, step), &spec.sources, &scratch)? {
+                            step /= 2;
+                        }
+                        if step < slice.num_rows() {
+                            rest = Some(slice.slice(step, slice.num_rows() - step));
+                            slice = slice.slice(0, step);
+                        }
+                        decoded.add(step);
+                    }
+                    let mut cols: Vec<_> = spec
+                        .sources
+                        .iter()
+                        .map(|&i| deferred::materialize(slice.column(i)))
+                        .collect::<Result<Vec<_>>>()?;
+                    for (&i, &p) in spec.arguments.iter().zip(&spec.precisions) {
+                        let a = decimal(slice.column(i))?;
+                        cols.push(Arc::new(a.clone().with_precision_and_scale(p, a.scale())?));
+                    }
+                    Ok(Some((
+                        RecordBatch::try_new(schema, cols)?,
+                        (rest, tail, scratch, step),
+                    )))
+                }
+            },
+        );
         let input = Arc::new(Once {
             schema: Arc::clone(&raw),
             stream: Mutex::new(Some(Box::pin(RecordBatchStreamAdapter::new(

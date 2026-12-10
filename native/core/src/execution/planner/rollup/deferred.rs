@@ -20,6 +20,8 @@
 //! distinct dictionaries never make identical keys appear different.
 
 use super::*;
+use crate::execution::spark_plan::SparkPlan;
+use arrow::{array::AsArray, datatypes::Int32Type};
 use datafusion::{
     common::{JoinType, NullEquality},
     physical_expr::expressions::{CastExpr, Column},
@@ -38,10 +40,45 @@ fn independent(expr: &Arc<dyn PhysicalExpr>, changed: &[bool]) -> bool {
         .all(|child| independent(child, changed))
 }
 
-pub(super) fn defer(
-    input: &Arc<dyn ExecutionPlan>,
-    spec: &RollupSpec,
-) -> Option<Arc<dyn ExecutionPlan>> {
+impl RollupExec {
+    pub(in crate::execution::planner) fn with_deferred_strings(
+        mut self,
+        enabled: bool,
+        child: &mut Arc<SparkPlan>,
+    ) -> Self {
+        if enabled && self.prune_limit > 0 {
+            if let Some(input) = defer(&self.input, &self.spec) {
+                // Projectors allocate new metrics when the result types change.
+                // Match the exact replaced operators, including any projection
+                // folded into the build-right join's Spark metric node.
+                let (mut old, mut new) = (&self.input, &input);
+                while let Some(project) = old.downcast_ref::<ProjectionExec>() {
+                    rebind(child, old, new);
+                    old = project.input();
+                    new = new.children()[0];
+                }
+                rebind(child, old, new);
+                self.input = input;
+                self.defer_strings = true;
+            }
+        }
+        self
+    }
+}
+
+fn rebind(plan: &mut Arc<SparkPlan>, old: &Arc<dyn ExecutionPlan>, new: &Arc<dyn ExecutionPlan>) {
+    let node = Arc::make_mut(plan);
+    for op in std::iter::once(&mut node.native_plan).chain(&mut node.additional_native_plans) {
+        if Arc::ptr_eq(op, old) {
+            *op = Arc::clone(new);
+        }
+    }
+    if let [child] = node.children.as_mut_slice() {
+        rebind(child, old, new);
+    }
+}
+
+fn defer(input: &Arc<dyn ExecutionPlan>, spec: &RollupSpec) -> Option<Arc<dyn ExecutionPlan>> {
     let mut chain = vec![];
     let mut node = input;
     while let Some(p) = node.downcast_ref::<ProjectionExec>() {
@@ -89,8 +126,7 @@ pub(super) fn defer(
         (e, f.name().clone())
     });
     let build = Arc::new(ProjectionExec::try_new(projected, Arc::clone(join.left())).ok()?);
-    // Reuse the original join's metrics and keep the full matching algorithm,
-    // including every duplicate pair and the original null semantics.
+    // Keep the full matching algorithm including duplicate pairs and null semantics.
     let mut narrow = join
         .builder()
         .with_new_children(vec![build, Arc::clone(join.right())])
@@ -129,5 +165,37 @@ pub(super) fn materialize(a: &ArrayRef) -> Result<ArrayRef> {
         Ok(arrow::compute::cast(a, value)?)
     } else {
         Ok(Arc::clone(a))
+    }
+}
+
+// Arrow take allocates an offset buffer, validity bits and (for nullable
+// inputs) a temporary pair of source offsets per valid row. Count each
+// referenced payload, including repeated references to the same value.
+pub(super) fn admit(
+    batch: &RecordBatch,
+    sources: &[usize],
+    scratch: &MemoryReservation,
+) -> Result<bool> {
+    const TARGET: usize = 8 * 1024 * 1024;
+    let mut bytes = 0usize;
+    for &i in sources {
+        let Some(dict) = batch.column(i).as_dictionary_opt::<Int32Type>() else {
+            continue;
+        };
+        let labels = dict.values().as_string::<i32>();
+        bytes = bytes.saturating_add(dict.len().saturating_mul(32).saturating_add(128));
+        for key in dict.keys_iter().flatten() {
+            bytes = bytes.saturating_add(labels.value_length(key) as usize);
+        }
+        if bytes > TARGET && batch.num_rows() > 1 {
+            return Ok(false);
+        }
+    }
+    match scratch.try_resize(bytes) {
+        Ok(()) => Ok(true),
+        Err(datafusion::common::DataFusionError::ResourcesExhausted(_)) if batch.num_rows() > 1 => {
+            Ok(false)
+        }
+        Err(e) => Err(e),
     }
 }
