@@ -3314,16 +3314,16 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
   test("hierarchical rollup keeps a limited subquery's shuffle private from a full rollup") {
     // The subquery needs only the first null-leading detail (m = 1). The outer
     // query needs every group, including contributions the subquery can discard.
+    val grouped =
+      """SELECT a, b, sum(v) AS m
+        |FROM (SELECT if(id < 8, null, id % 9) a, id % 11 b,
+        |             cast(id + 1 as decimal(18,2)) v
+        |      FROM range(0, 1024, 1, 4)) t
+        |GROUP BY ROLLUP(a, b)""".stripMargin
     val query =
-      """WITH totals AS (
-        |  SELECT a, b, sum(v) AS m
-        |  FROM (SELECT if(id < 8, null, id % 9) a, id % 11 b,
-        |               cast(id + 1 as decimal(18,2)) v
-        |        FROM range(0, 1024, 1, 4)) t
-        |  GROUP BY ROLLUP(a, b))
-        |SELECT a, b, m FROM totals
-        |WHERE m >= (SELECT m FROM totals ORDER BY a NULLS FIRST, b NULLS LAST, m LIMIT 1)
-        |""".stripMargin
+      s"""SELECT a, b, m FROM ($grouped) all_groups
+         |WHERE m >= (SELECT m FROM ($grouped) peer
+         |            ORDER BY a NULLS FIRST, b NULLS LAST, m LIMIT 1)""".stripMargin
     val flag = CometConf.COMET_EXEC_AGGREGATE_HIERARCHICAL_ROLLUP_ORDERED_LIMIT_ENABLED.key
     for (adaptive <- Seq(false, true)) {
       withSQLConf(
