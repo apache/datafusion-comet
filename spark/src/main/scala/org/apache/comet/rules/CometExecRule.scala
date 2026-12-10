@@ -26,7 +26,7 @@ import scala.collection.mutable.ListBuffer
 import scala.jdk.CollectionConverters._
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Expression, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeSet, Expression, SortOrder}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateMode, Final, Partial, PartialMerge}
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
@@ -48,7 +48,7 @@ import org.apache.spark.sql.execution.datasources.csv.CSVFileFormat
 import org.apache.spark.sql.execution.datasources.json.JsonFileFormat
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.datasources.text.TextFileFormat
-import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, V2CommandExec}
+import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, V2CommandExec, V2TableWriteExec}
 import org.apache.spark.sql.execution.datasources.v2.csv.CSVScan
 import org.apache.spark.sql.execution.datasources.v2.json.JsonScan
 import org.apache.spark.sql.execution.datasources.v2.parquet.ParquetScan
@@ -200,16 +200,6 @@ object CometExecRule {
    */
   private val TYPED_DATASET_PARTIAL_READER: TreeNodeTag[String] =
     TreeNodeTag[String]("comet.typedDatasetPartialReader")
-
-  /**
-   * Tag set on a projection holding `AssertNotNull` that an OFFSET in the same stage skips rows
-   * of. See `tagOffsetSkippedChecks`.
-   */
-  private val OFFSET_SKIPPED_CHECK: TreeNodeTag[Unit] =
-    TreeNodeTag[Unit]("comet.offsetSkippedCheck")
-
-  private[comet] val OffsetSkippedCheckReason: String =
-    "AssertNotNull under an OFFSET stays in Spark, which checks only the rows the OFFSET keeps"
 
   /** Why Comet does not convert rows to Arrow in a plan that reads `InputFileBlockHolder`. */
   private val INPUT_FILE_BLOCK_FALLBACK_REASON: String =
@@ -464,15 +454,13 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
     if (CometConf.COMET_CONVERT_FROM_TYPED_DATASET_ENABLED.get(conf)) {
       tagPartiallyReadTypedDatasetOutputs(plan)
     }
-    tagOffsetSkippedChecks(plan)
 
     def convertNode(op: SparkPlan): SparkPlan = op match {
       case op if MakeDateEvaluation.reason(op).isDefined =>
         withFallbackReason(op, MakeDateEvaluation.reason(op).get)
 
-      case project: ProjectExec
-          if project.getTagValue(CometExecRule.OFFSET_SKIPPED_CHECK).isDefined =>
-        withFallbackReason(project, CometExecRule.OffsetSkippedCheckReason)
+      case op if op.getTagValue(CometAssertNotNull.PartlyCheckedRows).isDefined =>
+        withFallbackReason(op, CometAssertNotNull.PartlyCheckedRowsReason)
 
       // Scan marker produced by an optional, out-of-tree scan contrib (e.g. contrib/delta).
       // Matched by trait (no compile-time dependency on the contrib) and present only when that
@@ -1210,7 +1198,7 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
       // corresponding Final or PartialMerge cannot be converted and the intermediate buffer
       // formats are incompatible. This runs before transform() so the tags are checked
       // during the bottom-up conversion. Tags persist through AQE stage creation.
-      tagLimitedAggregateChecks(planWithJoinRewritten)
+      tagPartlyCheckedRows(planWithJoinRewritten)
       tagUnsafePartialAggregates(planWithJoinRewritten)
 
       // Tag leaves on broadcast join build sides so shouldApplySparkToColumnar can bridge an
@@ -1537,49 +1525,64 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
     allExecs.get(op.getClass).exists(_.enabledConfig.forall(_.get(op.conf)))
 
   /**
-   * Tags each projection holding `AssertNotNull` directly under a global limit with an OFFSET, or
-   * under the local limit right below it, so `transform` leaves it in Spark. With no exchange in
-   * between, Spark computes the projection in the same stage as the OFFSET, only for the rows the
-   * OFFSET keeps, while a native projection would check the skipped rows too. Conversion is
-   * bottom-up, so this runs first.
+   * Tags each operator holding `AssertNotNull` unless Spark is sure to check every one of its
+   * rows, so `transform` leaves it in Spark. Spark checks a row only when an operator above reads
+   * that value, and many operators read only some rows or some values: a limit, a filter, a join,
+   * a sample, a projection with an `IF`, or an outside caller such as `take`. A native check runs
+   * on the whole batch. So the check runs natively only in an operator that computes whole rows,
+   * a projection, `MergeRows` or an aggregate's result, read by an operator that reads every row
+   * in full: a write, a shuffle or a sort, possibly through projections that only select columns.
+   * This is where Spark puts the checks for a write into a NOT NULL column. Leaves are skipped,
+   * since a scan does not push these filters (see `CometScanExec.supportedDataFilters`).
    */
-  private def tagOffsetSkippedChecks(plan: SparkPlan): Unit = plan.foreach {
-    case limit: GlobalLimitExec if limit.offset > 0 =>
-      val project = limit.child match {
-        case p: ProjectExec => Some(p)
-        case LocalLimitExec(_, p: ProjectExec) => Some(p)
-        case _ => None
+  private def tagPartlyCheckedRows(plan: SparkPlan): Unit = {
+    def computesWholeRows(op: SparkPlan): Boolean = op match {
+      case _: ProjectExec => true
+      case agg: BaseAggregateExec =>
+        !CometAssertNotNull.containsCheck(agg.groupingExpressions ++ agg.aggregateExpressions)
+      case other => ShimCometMergeRows.nativeExecs.contains(other.getClass)
+    }
+    def readsEveryRow(op: SparkPlan): Boolean = op match {
+      case _: ShuffleExchangeExec | _: CometShuffleExchangeExec | _: SortExec => true
+      case _: IcebergWriteExec | _: V2TableWriteExec | _: WriteFilesExec => true
+      // AQE re-plans a stage with the write above it already converted.
+      case _: CometIcebergWriteExec | _: CometNativeWriteExec | _: CometWriteFilesExec => true
+      case _ => false
+    }
+    // Columns of `op` that hold a check. MergeRows computes every column of each row it reads.
+    def checkedColumns(op: SparkPlan): AttributeSet = {
+      val exprs = op match {
+        case p: ProjectExec => p.projectList
+        case agg: BaseAggregateExec => agg.resultExpressions
+        case _ => Nil
       }
-      project
-        .filter(p => CometAssertNotNull.containsCheck(p.projectList))
-        .foreach(_.setTagValue(CometExecRule.OFFSET_SKIPPED_CHECK, ()))
-    case _ =>
-  }
-
-  /**
-   * Tags each aggregate whose result expressions hold `AssertNotNull` when a limit in the same
-   * stage reads its output, directly or through filters and projections, which pass rows through
-   * one at a time. Spark folds a write's NOT NULL checks into the aggregate (`CollapseProject`)
-   * and evaluates them only for the groups the limit reads, while a native aggregate would check
-   * every group. An aggregate with no limit over it checks every group in Spark too, so it is
-   * left alone. Runs before `tagUnsafePartialAggregates`, whose conversion check reads the tag.
-   */
-  private def tagLimitedAggregateChecks(plan: SparkPlan): Unit = {
-    def rowSource(op: SparkPlan): SparkPlan = op match {
-      case filter: FilterExec => rowSource(filter.child)
-      case project: ProjectExec => rowSource(project.child)
-      case other => other
+      AttributeSet(exprs.filter(e => CometAssertNotNull.containsCheck(Seq(e))).map(_.toAttribute))
     }
-    plan.foreach {
-      case limit @ (_: LocalLimitExec | _: CollectLimitExec | _: GlobalLimitExec) =>
-        rowSource(limit.children.head) match {
-          case agg: BaseAggregateExec
-              if CometAssertNotNull.containsCheck(agg.resultExpressions) =>
-            agg.setTagValue(CometAssertNotNull.LimitedAggregateCheck, ())
-          case _ =>
-        }
-      case _ =>
+    // Whether `op`, itself read in full when `readInFull`, reads every row of `child` in full.
+    // A projection that only selects columns passes rows through, as long as it keeps every
+    // column holding a check: Spark never computes a column nobody reads.
+    def readsChildInFull(op: SparkPlan, readInFull: Boolean, child: SparkPlan): Boolean =
+      readsEveryRow(op) || (op match {
+        case p: ProjectExec =>
+          readInFull && p.projectList.forall(_.isInstanceOf[Attribute]) &&
+          checkedColumns(child).subsetOf(p.references)
+        case _ => false
+      })
+    def visit(op: SparkPlan, readInFull: Boolean): Unit = {
+      // A node Comet already converted passed this check when it was converted. An object
+      // operator's encoder checks run in the JVM, never natively.
+      val skip = op match {
+        case _: LeafExecNode | _: CometPlan | _: ObjectProducerExec | _: ObjectConsumerExec =>
+          true
+        case _ => false
+      }
+      if (!skip && CometAssertNotNull.containsCheck(op.expressions) &&
+        !(computesWholeRows(op) && readInFull)) {
+        op.setTagValue(CometAssertNotNull.PartlyCheckedRows, ())
+      }
+      op.children.foreach(child => visit(child, readsChildInFull(op, readInFull, child)))
     }
+    visit(plan, readInFull = false)
   }
 
   /**
@@ -2233,8 +2236,8 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
     val aggregateExpressions = agg.aggregateExpressions
     val groupingExpressions = agg.groupingExpressions
 
-    // The aggregate serde leaves these to Spark; see CometAssertNotNull.LimitedAggregateCheck.
-    if (agg.getTagValue(CometAssertNotNull.LimitedAggregateCheck).isDefined) {
+    // The aggregate serde leaves these to Spark; see CometAssertNotNull.PartlyCheckedRows.
+    if (agg.getTagValue(CometAssertNotNull.PartlyCheckedRows).isDefined) {
       return false
     }
 

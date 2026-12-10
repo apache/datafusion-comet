@@ -24,7 +24,6 @@ import org.apache.spark.sql.catalyst.expressions.objects.AssertNotNull
 import org.apache.spark.sql.catalyst.optimizer.NormalizeNaNAndZero
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 
-import org.apache.comet.CometConf
 import org.apache.comet.serde.QueryPlanSerde.{exprToProtoInternal, serializeDataType}
 
 object CometKnownFloatingPointNormalized
@@ -131,22 +130,14 @@ object CometAssertNotNull extends CometExpressionSerde[AssertNotNull] {
     exprs.exists(_.exists(_.isInstanceOf[AssertNotNull]))
 
   /**
-   * Tag set on an aggregate whose result expressions hold `AssertNotNull` and whose output a
-   * limit in the same stage reads only part of. Spark evaluates the check only for the groups the
-   * limit reads, so the aggregate stays in Spark.
+   * Tag set on an operator holding `AssertNotNull` whose rows Spark may check only in part. See
+   * `CometExecRule.tagPartlyCheckedRows`.
    */
-  val LimitedAggregateCheck: TreeNodeTag[Unit] = TreeNodeTag[Unit]("comet.limitedAggregateCheck")
-  private val localLimitsOff =
-    s"Comet runs this check only when ${CometConf.COMET_EXEC_LOCAL_LIMIT_ENABLED.key}=true, " +
-      "so that it reads only the rows a LIMIT reads"
+  val PartlyCheckedRows: TreeNodeTag[Unit] = TreeNodeTag[Unit]("comet.partlyCheckedRows")
 
-  // Spark puts a write's check directly under a LIMIT, and only a native local limit stops a
-  // native projection from checking rows past it.
-  override def getSupportLevel(expr: AssertNotNull): SupportLevel =
-    if (CometConf.COMET_EXEC_LOCAL_LIMIT_ENABLED.get()) Compatible()
-    else Unsupported(Some(localLimitsOff))
-
-  override def getUnsupportedReasons(): Seq[String] = Seq(localLimitsOff)
+  val PartlyCheckedRowsReason: String =
+    "Comet runs AssertNotNull only in a projection or aggregate result that a write, shuffle or " +
+      "sort reads in full. Here Spark may check only some rows, so this operator stays in Spark"
 
   override def getCompatibleNotes(): Seq[String] = Seq(
     "Checks a whole batch at a time, so when a batch holds more than one bad value the error " +

@@ -61,7 +61,7 @@ import org.apache.spark.sql.types.{DoubleType, IntegerType, StringType, StructFi
 
 import org.apache.comet.CometSparkSessionExtensions.{isSpark41Plus, isSpark42Plus}
 import org.apache.comet.iceberg.{IcebergReflection, IcebergWriteReportListener, PositionDeltaWrite}
-import org.apache.comet.serde.Unsupported
+import org.apache.comet.serde.{CometAssertNotNull, Unsupported}
 import org.apache.comet.serde.operator.CometIcebergNativeWrite
 
 private case class WriteSnapshot(snapshotDelta: Long, plans: Seq[SparkPlan])
@@ -454,9 +454,10 @@ class CometIcebergWriteActionSuite
               spark.sql(s"INSERT INTO $catalog.$ns.$t SELECT * FROM parquet.`$path` LIMIT 5")
             val snapshot = withNativeEnabled(captureWrite(name)(insert(name)))
             assertOneCommit(snapshot)
+            // The limit reads only some rows of the projection, so the check stays in Spark.
             assert(
-              hasNativeWrite(snapshot.plans) && hasNativeCheck(snapshot.plans),
-              s"AQE $aqe: expected a native write and check. Plans:\n" +
+              hasNativeWrite(snapshot.plans) && !hasNativeCheck(snapshot.plans),
+              s"AQE $aqe: expected a native write and the check in Spark. Plans:\n" +
                 snapshot.plans.mkString("\n--\n"))
             withSQLConf(CometConf.COMET_ENABLED.key -> "false")(insert(sparkName))
             checkAnswer(
@@ -475,11 +476,12 @@ class CometIcebergWriteActionSuite
     withIcebergCatalog { _ =>
       withTempPath { dir =>
         val path = dir.getCanonicalPath
-        // Group 99 is the only NULL. max over a string makes Spark use a sort aggregate, and one
-        // shuffle partition makes it emit the groups in key order, so LIMIT 5 never reads group 99.
+        // Group 50 is the only NULL. max over a string makes Spark use a sort aggregate, and one
+        // shuffle partition makes it emit the groups in key order, so LIMIT 5 never reads group 50.
+        // It is not the last group, which the native aggregate would hold back anyway.
         spark
           .range(100)
-          .selectExpr("CAST(id AS INT) AS k", "IF(id = 99, NULL, CAST(id AS STRING)) AS s")
+          .selectExpr("CAST(id AS INT) AS k", "IF(id = 50, NULL, CAST(id AS STRING)) AS s")
           .coalesce(1)
           .write
           .parquet(path)
@@ -487,7 +489,7 @@ class CometIcebergWriteActionSuite
           plans.flatMap(new ExtendedExplainInfo().getFallbackReasons(_)).toSet
         for ((name, query) <- Seq(
             "group_limit" -> s"SELECT k, max(s) FROM parquet.`$path` GROUP BY k LIMIT 5",
-            "group" -> s"SELECT k, max(s) FROM parquet.`$path` WHERE k < 99 GROUP BY k")) {
+            "group" -> s"SELECT k, max(s) FROM parquet.`$path` WHERE k <> 50 GROUP BY k")) {
           val table = s"group_not_null_$name"
           val sparkTable = s"${table}_spark"
           Seq(table, sparkTable).foreach { t =>
@@ -499,7 +501,7 @@ class CometIcebergWriteActionSuite
           }
           assertOneCommit(snapshot)
           val keptInSpark = fallbackReasons(snapshot.plans).exists(
-            _.contains(org.apache.spark.sql.comet.CometBaseAggregate.AssertNotNullInResult))
+            _.contains(CometAssertNotNull.PartlyCheckedRowsReason))
           assert(
             keptInSpark == (name == "group_limit"),
             s"$name: aggregate kept in Spark = $keptInSpark. Plans:\n" +
