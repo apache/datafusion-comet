@@ -878,6 +878,12 @@ a data file but not what any reader computes from it:
 - `created_by` reads `Apache Iceberg <version> (Comet)`, where iceberg-java's files carry
   parquet-mr's version string.
 - No page CRC checksums: iceberg-java writes one in every page header, and parquet-rs writes none.
+- Column chunk statistics are written at any size: parquet-mr leaves a chunk's statistics out of
+  the file when its min and max together take 4096 bytes or more, which only long string or binary
+  values reach, and parquet-rs keeps them. A reader that skips row groups by these statistics can
+  skip more of a native file, and the values are correct either way. The manifest metrics are the
+  same, because iceberg-java takes them from the footer it still holds in memory, which keeps the
+  statistics.
   Neither writer puts statistics in page headers; page pruning uses the column index, which both
   writers produce.
 - Dictionary-encoded pages are labeled `RLE_DICTIONARY` (parquet-mr v1 files: `PLAIN_DICTIONARY`).
@@ -965,8 +971,9 @@ from each written file's parquet footer through iceberg-java's own `ParquetUtil.
 and `MetricsConfig.forTable` (see above). Metrics modes, lower/upper bound truncation, the
 null-count conventions, and list/map bounds suppression are therefore iceberg-java's code
 making iceberg-java's decisions. The parity tests write the same rows through both writers and
-compare the committed `readable_metrics` (value, null and NaN counts, and lower and upper bounds)
-for the column types they cover. Two footer-derived values can still differ from what
+compare each data file's committed value, null and NaN counts and lower and upper bounds, field by
+field, for booleans, integers, floats, decimals, dates, timestamps, strings, binary, columns that
+are all NULL, and fields of structs, lists and maps. Two footer-derived values can still differ from what
 iceberg-java's _writer-tracked_ state would have recorded, and both are analyzed safe:
 
 - Float/double bounds involving zero may differ in sign: parquet-rs normalises footer

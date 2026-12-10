@@ -453,7 +453,7 @@ the same tiers the user guide's "accepted divergences" section uses:
    pruning decision.
 2. **Physical file layout may differ** where no reader bases a decision on it: footer key-value
    metadata, `created_by`, encodings, compressed bytes, row-group and file roll points, file names,
-   and fanout file order.
+   fanout file order, and which column chunks carry statistics.
 3. **Anything else is a fallback.** If the native writer cannot match tier 1 for some table or
    setting, add a gate rule rather than documenting a new divergence.
 
@@ -463,7 +463,8 @@ observe it, not only in a code comment.
 Useful places to look when checking parity:
 
 - `CometIcebergWriteActionSuite` writes the same data through both writers into sibling tables and
-  compares rows, `readable_metrics` and partition paths.
+  compares rows, partition paths and the manifest metrics of each data file
+  (`manifestMetricsMismatches`).
 - iceberg-rust's own code, at the pinned revision. iceberg-rust makes different choices from
   iceberg-java in places that matter to the table's contents. For example, until
   [apache/iceberg-rust#3327](https://github.com/apache/iceberg-rust/pull/3327) it grouped
