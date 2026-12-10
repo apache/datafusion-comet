@@ -21,12 +21,14 @@ package org.apache.spark.sql.benchmark
 
 import java.io.ByteArrayOutputStream
 
+import scala.jdk.CollectionConverters._
+
 import org.apache.spark.benchmark.Benchmark
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.expressions.MakeDate
 import org.apache.spark.sql.catalyst.optimizer.BuildRight
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.{withDefaultTimeZone, LA}
-import org.apache.spark.sql.comet.{CometBroadcastHashJoinExec, CometProjectExec}
+import org.apache.spark.sql.comet.{CometBroadcastHashJoinExec, CometNativeScanExec, CometProjectExec}
 import org.apache.spark.sql.execution.ProjectExec
 import org.apache.spark.sql.execution.joins.BroadcastHashJoinExec
 import org.apache.spark.sql.internal.SQLConf
@@ -62,10 +64,16 @@ object CometDatetimeExpressionBenchmark extends CometBenchmarkBase {
         spark.read.parquet(probePath).createOrReplaceTempView("make_date_probe")
         spark.read.parquet(buildPath).createOrReplaceTempView("make_date_build")
 
+        val projection = "SELECT make_date(y, m, d) AS dt FROM make_date_probe"
+        val comet =
+          Seq(CometConf.COMET_ENABLED.key -> "true", CometConf.COMET_EXEC_ENABLED.key -> "true")
         val modes = Seq(
-          ("Spark", false, true),
-          ("Comet (default)", true, true),
-          ("Comet (operator fallback disabled)", true, false))
+          "Spark" -> Seq(CometConf.COMET_ENABLED.key -> "false"),
+          "Comet (default)" -> comet,
+          "Comet (operator fallback disabled)" -> (comet :+
+            (CometConf.COMET_EXEC_MAKE_DATE_OPERATOR_FALLBACK_ENABLED.key -> "false")),
+          "Comet (Spark projection)" -> (comet :+
+            (CometConf.getExprEnabledConfigKey("MakeDate") -> "false")))
 
         def benchmarkConsumer(
             name: String,
@@ -76,20 +84,27 @@ object CometDatetimeExpressionBenchmark extends CometBenchmarkBase {
           benchmark.out.println(
             s"Input: $values probe rows, 1024 build rows, ${spark.sparkContext.master}, AQE off")
           benchmark.out.println(query)
-          modes.foreach { case (mode, comet, operatorFallback) =>
-            val configs = Seq(
+          modes.foreach { case (mode, settings) =>
+            val configs = settings ++ Seq(
               SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
-              SQLConf.SHUFFLE_PARTITIONS.key -> "1",
-              CometConf.COMET_ENABLED.key -> comet.toString,
-              CometConf.COMET_EXEC_ENABLED.key -> comet.toString,
-              CometConf.COMET_EXEC_MAKE_DATE_OPERATOR_FALLBACK_ENABLED.key ->
-                operatorFallback.toString)
+              SQLConf.SHUFFLE_PARTITIONS.key -> "1")
             withSQLConf(configs: _*) {
-              // Capture the executed action, including the noop writer's actual query plan.
-              val plans = capturePlans { consume(spark.sql(query)) }
-              require(plans.nonEmpty, s"No executed plan captured for $name / $mode")
-              benchmark.out.println(s"$mode executed plans:")
+              val df = spark.sql(query)
+              // A raw RDD action does not notify SQL listeners. For it, print the prepared plan.
+              val captured = capturePlans { consume(df) }
+              val plans = if (captured.nonEmpty) captured else Seq(df.queryExecution.executedPlan)
+              benchmark.out.println(s"$mode plans:")
               plans.foreach(plan => benchmark.out.println(plan.treeString))
+              if (query == projection && !CometConf.isExprEnabled("MakeDate")) {
+                require(
+                  df.queryExecution.executedPlan.exists {
+                    case p: ProjectExec =>
+                      p.projectList.exists(_.exists(_.isInstanceOf[MakeDate])) &&
+                      p.child.exists(_.isInstanceOf[CometNativeScanExec])
+                    case _ => false
+                  },
+                  "Expected a Spark make_date projection over a Comet scan")
+              }
               if (checkJoinProbe) {
                 val probes = collectAcross(plans) {
                   case join: BroadcastHashJoinExec =>
@@ -117,8 +132,13 @@ object CometDatetimeExpressionBenchmark extends CometBenchmarkBase {
           benchmark.run()
         }
 
-        val projection = "SELECT make_date(y, m, d) AS dt FROM make_date_probe"
         benchmarkConsumer("MakeDate - root projection", projection, values)(_.collect())
+        benchmarkConsumer("MakeDate - toRdd", projection, values) { df =>
+          df.queryExecution.toRdd.foreachPartition(_.foreach(_.getInt(0)))
+        }
+        benchmarkConsumer("MakeDate - toLocalIterator", projection, values) { df =>
+          df.toLocalIterator().asScala.foreach(_.getDate(0))
+        }
         benchmarkConsumer("MakeDate - LIMIT 10", s"$projection LIMIT 10", 10)(_.collect())
         // show() requests one extra row to determine whether to print a truncation message.
         benchmarkConsumer("MakeDate - show()", projection, 21) { df =>
