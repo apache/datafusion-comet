@@ -27,18 +27,24 @@ import org.apache.arrow.vector.ipc.ArrowReader
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Attribute, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeSet, CreateNamedStruct, Expression, GetStructField, If, Literal, MapFromArrays, MapKeys, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.objects.AssertNotNull
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.comet.execution.arrow.{CometArrowStream, CometNativeArrowSource, RowArrowReader, SparkColumnarArrowReader}
+import org.apache.spark.sql.comet.execution.shuffle.{CometNativeShuffle, CometShuffleExchangeExec}
 import org.apache.spark.sql.comet.util.Utils
-import org.apache.spark.sql.execution.{RowToColumnarTransition, SparkPlan}
+import org.apache.spark.sql.execution.{CoalesceExec, CollectLimitExec, ColumnarToRowTransition, FilterExec, GlobalLimitExec, LocalLimitExec, ProjectExec, RowToColumnarTransition, SortExec, SparkPlan, UnionExec}
+import org.apache.spark.sql.execution.adaptive.{AQEShuffleReadExec, ShuffleQueryStageExec, TableCacheQueryStageExec}
+import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
-import org.apache.spark.sql.types.{CalendarIntervalType, DataType}
+import org.apache.spark.sql.types.{CalendarIntervalType, DataType, StringType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
+import org.apache.spark.unsafe.types.UTF8String
 
 import org.apache.comet.{CometConf, DataTypeSupport}
 import org.apache.comet.serde.OperatorOuterClass
 import org.apache.comet.serde.operator.CometSink
+import org.apache.comet.shims.CometTypeShim
 
 case class CometSparkToColumnarExec(child: SparkPlan, batchSize: Option[Int] = None)
     extends RowToColumnarTransition
@@ -129,7 +135,99 @@ case class CometSparkToColumnarExec(child: SparkPlan, batchSize: Option[Int] = N
 
 }
 
-object CometSparkToColumnarExec extends CometSink[SparkPlan] with DataTypeSupport {
+object CometSparkToColumnarExec
+    extends CometSink[SparkPlan]
+    with DataTypeSupport
+    with CometTypeShim {
+
+  /**
+   * Whether the Iceberg writer may convert this Spark row subtree to Arrow. Native import
+   * normalizes invalid UTF-8, while Spark rows can retain those bytes. A new conversion is safe
+   * only when its string outputs preserve already valid strings or contain validated literals.
+   */
+  def isRowConversionSupported(plan: SparkPlan, fallbackReasons: ListBuffer[String]): Boolean = {
+    if (!isSchemaSupported(plan.schema, fallbackReasons)) {
+      false
+    } else if (!supportsRowInput(plan, checkStrings = false)) {
+      fallbackReasons += "Iceberg writer row conversion requires input from Comet operators"
+      false
+    } else if (supportsRowInput(plan, checkStrings = true)) {
+      true
+    } else {
+      fallbackReasons += "Iceberg writer row conversion cannot prove that string outputs contain " +
+        "valid UTF-8; native Arrow import could change their bytes"
+      false
+    }
+  }
+
+  private def containsString(dt: DataType): Boolean =
+    dt.existsRecursively(_.isInstanceOf[StringType])
+
+  private def supportsRowInput(plan: SparkPlan, checkStrings: Boolean): Boolean = {
+    if (checkStrings && !containsString(plan.schema)) {
+      true
+    } else {
+      plan match {
+        // These planning placeholders disappear without running a native import.
+        case CometScanWrapper(_, source) => supportsRowInput(source, checkStrings)
+        case CometSinkPlaceHolder(_, _, child) => supportsRowInput(child, checkStrings)
+        case stage: ShuffleQueryStageExec => supportsRowInput(stage.plan, checkStrings)
+        case stage: TableCacheQueryStageExec
+            if stage.plan.isInstanceOf[CometInMemoryTableScanExec] =>
+          supportsRowInput(stage.plan, checkStrings)
+        case ReusedExchangeExec(_, shuffle: CometShuffleExchangeExec) =>
+          supportsRowInput(shuffle, checkStrings)
+        case read: AQEShuffleReadExec => supportsRowInput(read.child, checkStrings)
+        case shuffle: CometShuffleExchangeExec =>
+          // The upstream planner selected this producer under the shuffle settings, independently
+          // of row-source conversion. Native shuffle has already imported its batches. For JVM
+          // shuffle, prove the input strings without relying on any normalization during encoding.
+          !checkStrings || shuffle.shuffleType == CometNativeShuffle ||
+          supportsRowInput(shuffle.child, checkStrings)
+        case conversion: CometSparkToColumnarExec =>
+          // The upstream planner already selected this conversion. Creating Arrow batches
+          // on the JVM does not itself prove that their strings have valid bytes.
+          !checkStrings || supportsRowInput(conversion.child, checkStrings)
+        case _: CometLocalTableScanExec | _: CometBatchScanExec | _: CometInMemoryTableScanExec =>
+          !checkStrings
+        case _: CometNativeExec => true
+        case project: ProjectExec =>
+          supportsRowInput(project.child, checkStrings) &&
+          (!checkStrings || project.projectList.forall(
+            preservesValidStrings(_, project.child.outputSet)))
+        case _: SortExec | _: LocalLimitExec | _: GlobalLimitExec | _: CollectLimitExec |
+            _: FilterExec | _: CoalesceExec | _: CometCoalesceExec | _: CometUnionExec |
+            _: UnionExec | _: ColumnarToRowTransition =>
+          plan.children.forall(supportsRowInput(_, checkStrings))
+        case _ => false
+      }
+    }
+  }
+
+  private def preservesValidStrings(expr: Expression, input: AttributeSet): Boolean = {
+    if (!containsString(expr.dataType)) {
+      true
+    } else {
+      expr match {
+        case attr: Attribute => input.contains(attr)
+        case alias: Alias => preservesValidStrings(alias.child, input)
+        case assertion: AssertNotNull => preservesValidStrings(assertion.child, input)
+        case field: GetStructField => preservesValidStrings(field.child, input)
+        case struct: CreateNamedStruct => struct.valExprs.forall(preservesValidStrings(_, input))
+        // Spark aligns struct-valued maps by rebuilding them with their existing keys.
+        case keys: MapKeys => preservesValidStrings(keys.child, input)
+        case map: MapFromArrays =>
+          preservesValidStrings(map.left, input) && preservesValidStrings(map.right, input)
+        case conditional: If =>
+          preservesValidStrings(conditional.trueValue, input) &&
+          preservesValidStrings(conditional.falseValue, input)
+        case Literal(null, _) => true
+        case Literal(value: UTF8String, _: StringType) => isValidUtf8(value)
+        // String-bearing collection transforms and other producers need their own proof.
+        case _ => false
+      }
+    }
+  }
 
   override def createExec(
       nativeOp: OperatorOuterClass.Operator,

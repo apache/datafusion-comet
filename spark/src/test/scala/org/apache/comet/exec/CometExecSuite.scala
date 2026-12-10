@@ -4579,6 +4579,9 @@ class CometExecSuite extends CometTestBase {
     val interval = StructType(Seq(StructField("i", CalendarIntervalType)))
     assert(!CometSparkToColumnarExec.isSchemaSupported(interval, reasons))
     assert(reasons.exists(_.contains("issues/5279")), reasons)
+
+    val emptyStruct = new StructType().add("value", MapType(StringType, new StructType()))
+    assert(!CometSparkToColumnarExec.isSchemaSupported(emptyStruct, ListBuffer.empty))
   }
 
   // A column of each array and map shape the conversion admits, as its type, an expression over
@@ -4798,6 +4801,11 @@ class CometExecSuite extends CometTestBase {
         val rows = Seq(Row(1, value), Row(2, null))
         withSQLConf(CometConf.COMET_CONVERT_FROM_RDD_ENABLED.key -> "true") {
           val df = spark.createDataFrame(spark.sparkContext.parallelize(rows, 1), schema)
+          val reasons = ListBuffer.empty[String]
+          assert(
+            !CometSparkToColumnarExec
+              .isRowConversionSupported(df.queryExecution.sparkPlan, reasons))
+          assert(reasons.exists(_.contains("issues/5279")), reasons)
           val (_, plan) = checkSparkAnswer(df.filter("id > 0"))
           assert(collect(plan) { case c: CometSparkToColumnarExec => c }.isEmpty, plan)
         }

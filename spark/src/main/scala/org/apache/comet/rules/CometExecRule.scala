@@ -28,6 +28,7 @@ import scala.jdk.CollectionConverters._
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Expression, SortOrder}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateMode, Final, Partial, PartialMerge}
+import org.apache.spark.sql.catalyst.expressions.objects.AssertNotNull
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -627,7 +628,42 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
       // A shuffle directly under the native write stays in the child stage and is not wrapped
       // again.
       case op: IcebergWriteExec if CometConf.COMET_ICEBERG_NATIVE_WRITE_ENABLED.get(op.conf) =>
-        convertToComet(op, CometIcebergNativeWrite).getOrElse(op)
+        if (!isOperatorEnabled(CometIcebergNativeWrite, op)) {
+          op
+        } else {
+          // Spark inserts AssertNotNull projections for nullable input to required Iceberg fields.
+          // Keep their row-wise evaluation in Spark, including any sort or limit above them, and
+          // convert the writer's input to Arrow only after Spark has evaluated those operators.
+          val needsRowConversion = !op.child.isInstanceOf[CometNativeExec] &&
+            op.child.exists {
+              case project: ProjectExec =>
+                project.projectList.exists(_.exists(_.isInstanceOf[AssertNotNull]))
+              case _ => false
+            }
+          val rowConversionReasons = ListBuffer.empty[String]
+          val prepared =
+            if (needsRowConversion &&
+              CometSparkToColumnarExec.isRowConversionSupported(op.child, rowConversionReasons) &&
+              CometIcebergNativeWrite.isRowInputEvaluationSupported(op, rowConversionReasons)) {
+              val rows =
+                ApplyColumnarRulesAndInsertTransitions(Seq.empty, outputsColumnar = false)
+                  .apply(op.child)
+              convertToComet(rows, CometSparkToColumnarExec)
+                .map(child => op.withNewChildren(Seq(child)).asInstanceOf[IcebergWriteExec])
+                .getOrElse(op)
+            } else {
+              rowConversionReasons.foreach(reason => withFallbackReason(op, reason))
+              op
+            }
+          withConversionFallback(prepared) {
+            convertEnabledOperator(prepared, CometIcebergNativeWrite)
+          }.getOrElse {
+            prepared
+              .getTagValue(CometExplainInfo.FALLBACK_REASONS)
+              .foreach(reasons => withFallbackReasons(op, reasons))
+            op
+          }
+        }
 
       // For AQE broadcast stage on a Comet broadcast exchange
       case s @ BroadcastQueryStageExec(_, _: CometBroadcastExchangeExec, _) =>
@@ -1305,79 +1341,77 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
 
   /** Convert a Spark plan to a Comet plan using the specified serde handler */
   private def convertToComet(op: SparkPlan, handler: CometOperatorSerde[_]): Option[SparkPlan] =
+    withConversionFallback(op) {
+      val serde = handler.asInstanceOf[CometOperatorSerde[SparkPlan]]
+      if (isOperatorEnabled(serde, op)) convertEnabledOperator(op, serde) else None
+    }
+
+  private def withConversionFallback(op: SparkPlan)(
+      convert: => Option[SparkPlan]): Option[SparkPlan] =
     CometExplainInfo.withFallbackReasonScope {
-      val converted = tryConvertToComet(op, handler)
+      val converted = convert
       if (converted.isEmpty) {
-        // Comet looked at this operator and declined it, so it stays in the Spark plan. Lift any
-        // reasons recorded on its expressions onto the operator itself - see
-        // `rollUpFallbackReasons` for why this is needed - and then make sure something was
-        // recorded. `reportUnexplainedFallback` inspects only the operator's own tag, so a reason
-        // still sitting on an expression would look like no reason at all and trip the strict
-        // check. Keep these two calls together and in this order.
+        // Explain walks plan nodes, so reasons recorded on expressions must first be attached
+        // to the operator.
         rollUpFallbackReasons(op)
         reportUnexplainedFallback(op)
       }
       converted
     }
 
-  private def tryConvertToComet(
-      op: SparkPlan,
-      handler: CometOperatorSerde[_]): Option[SparkPlan] = {
-    val serde = handler.asInstanceOf[CometOperatorSerde[SparkPlan]]
-    if (isOperatorEnabled(serde, op)) {
-      // Get the actual data-producing children (unwrap WriteFilesExec).
-      val dataProducingChildren = op.children.flatMap {
-        case writeFiles: WriteFilesExec => Seq(writeFiles.child)
-        case other => Seq(other)
-      }
-      if (!op.isInstanceOf[CometScanExec] &&
-        (op.output ++ dataProducingChildren.flatMap(_.output)).exists(attr =>
-          containsVariantType(attr.dataType))) {
-        withFallbackReason(
-          op,
-          "Native operators do not support schemas containing type VariantType")
-        return None
-      }
+  private def convertEnabledOperator[T <: SparkPlan](
+      op: T,
+      serde: CometOperatorSerde[T]): Option[SparkPlan] = {
+    // Get the actual data-producing children (unwrap WriteFilesExec).
+    val dataProducingChildren = op.children.flatMap {
+      case writeFiles: WriteFilesExec => Seq(writeFiles.child)
+      case other => Seq(other)
+    }
+    if (!op.isInstanceOf[CometScanExec] &&
+      (op.output ++ dataProducingChildren.flatMap(_.output)).exists(attr =>
+        containsVariantType(attr.dataType))) {
+      withFallbackReason(
+        op,
+        "Native operators do not support schemas containing type VariantType")
+      return None
+    }
 
-      // For operators that require native children (like writes), check if all data-producing
-      // children are CometNativeExec. This prevents runtime failures when the native operator
-      // expects Arrow arrays but receives non-Arrow data (e.g., OnHeapColumnVector).
-      if (serde.requiresNativeChildren && op.children.nonEmpty) {
-        if (!dataProducingChildren.forall(_.isInstanceOf[CometNativeExec])) {
-          withFallbackReason(
-            op,
-            "Cannot perform native operation because input is not in Arrow format")
-          return None
-        }
-      }
+    // For operators that require native children (like writes), check if all data-producing
+    // children are CometNativeExec. This prevents runtime failures when the native operator
+    // expects Arrow arrays but receives non-Arrow data (e.g., OnHeapColumnVector).
+    if (serde.requiresNativeChildren && op.children.nonEmpty &&
+      !dataProducingChildren.forall(_.isInstanceOf[CometNativeExec])) {
+      withFallbackReason(
+        op,
+        "Cannot perform native operation because input is not in Arrow format")
+      return None
+    }
 
-      val builder = OperatorOuterClass.Operator.newBuilder().setPlanId(op.id)
-      // Which subexpressions Spark evaluates for every row decides where native execution may
-      // skip a function's arguments (see `QueryPlanSerde.canShortCircuitNulls`). Spark's
-      // generated code for an aggregate shares them whatever
-      // spark.sql.subexpressionElimination.enabled says, and other operators only when it is on.
-      // Only a project shares however Spark runs it, unless the factory mode is NO_CODEGEN. A
-      // filter in whole-stage code does not through Spark 4.1, and an aggregate's expressions
-      // mix its functions' inputs, which share, with its results.
-      val nativeOp = QueryPlanSerde.withSharedSubexpressions(
-        op.expressions,
-        alwaysShared = op.isInstanceOf[BaseAggregateExec],
-        certain = op.isInstanceOf[ProjectExec]) {
-        if (op.children.nonEmpty && op.children.forall(_.isInstanceOf[CometNativeExec])) {
-          val childOp = op.children.map(_.asInstanceOf[CometNativeExec].nativeOp)
-          childOp.foreach(builder.addChildren)
-          serde.convert(op, builder, childOp: _*)
-        } else {
-          serde.convert(op, builder)
-        }
-      }
-      return nativeOp.map { nativeOp =>
-        val exec = serde.createExec(nativeOp, op)
-        rollUpInfoMessages(op, exec)
-        exec
+    val builder = OperatorOuterClass.Operator.newBuilder().setPlanId(op.id)
+    // Which subexpressions Spark evaluates for every row decides where native execution may
+    // skip a function's arguments (see `QueryPlanSerde.canShortCircuitNulls`). Spark's
+    // generated code for an aggregate shares them whatever
+    // spark.sql.subexpressionElimination.enabled says, and other operators only when it is on.
+    // Only a project shares however Spark runs it, unless the factory mode is NO_CODEGEN. A
+    // filter in whole-stage code does not through Spark 4.1, and an aggregate's expressions
+    // mix its functions' inputs, which share, with its results.
+    val nativeOp = QueryPlanSerde.withSharedSubexpressions(
+      op.expressions,
+      alwaysShared = op.isInstanceOf[BaseAggregateExec],
+      certain = op.isInstanceOf[ProjectExec]) {
+      if (op.children.nonEmpty && op.children.forall(_.isInstanceOf[CometNativeExec])) {
+        val childOp = op.children.map(_.asInstanceOf[CometNativeExec].nativeOp)
+        childOp.foreach(builder.addChildren)
+        serde.convert(op, builder, childOp: _*)
+      } else {
+        serde.convert(op, builder)
       }
     }
-    None
+    nativeOp.map { nativeOp =>
+      val exec = serde.createExec(nativeOp, op)
+      rollUpInfoMessages(op, exec)
+      exec
+    }
   }
 
   /**
@@ -1425,8 +1459,8 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
    * Must run *after* [[rollUpFallbackReasons]] for the same operator. The check reads only `op`'s
    * own tag, because `hasFallbackReason` deliberately does not traverse expressions (it is a
    * planning control signal, not explain output), so an expression-level reason that has not been
-   * lifted yet would be mistaken for no reason at all. [[convertToComet]] is the only production
-   * caller and keeps the two calls together.
+   * lifted yet would be mistaken for no reason at all. [[withConversionFallback]] is the only
+   * production caller and keeps the two calls together.
    *
    * Package-visible so `CometExecRuleSuite` can drive the strict failure directly: no serde in
    * the tree reaches this state, which is exactly what the check enforces, so the only way to
@@ -1474,9 +1508,9 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
     }
   }
 
-  private def isOperatorEnabled(
-      handler: CometOperatorSerde[SparkPlan],
-      op: SparkPlan): Boolean = {
+  private def isOperatorEnabled[T <: SparkPlan](
+      handler: CometOperatorSerde[T],
+      op: T): Boolean = {
     val opName = op.getClass.getSimpleName
     if (handler.enabledConfig.forall(_.get(op.conf))) {
       handler.getSupportLevel(op) match {

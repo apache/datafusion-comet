@@ -117,13 +117,59 @@ serializer requires that tag on Spark 4.1+, leaving stock writers on Spark throu
 
 `CometExecRule` converts an `IcebergWriteExec` with the `CometIcebergNativeWrite` operator serde
 when `spark.comet.write.iceberg.enabled` is on. A single arm in `CometExecRule` handles the
-conversion by calling `convertToComet`. The converted node keeps the `IcebergWriteExec` as its
-`originalPlan`, so AQE re-plans the write from that node.
+conversion. It checks the original writer's eligibility before preparing an input conversion.
+A position-delta write stays with iceberg-java's DeltaWriter and retains that fallback reason.
+Conversion can still fail after preparation. Comet reports those reasons on the original
+`IcebergWriteExec`. A converted node keeps an `IcebergWriteExec` as its `originalPlan`, so AQE
+re-plans the write from that node.
 
 `CometIcebergNativeWrite.requiresNativeChildren` is `true`. The native writer consumes Arrow
-batches from its child over FFI, so the conversion is declined unless the child is already a
-`CometNativeExec`. This is why a write fed by a `LocalTableScanExec` (`INSERT ... VALUES`, a local
-DataFrame) stays on the JVM writer unless `spark.comet.exec.localTableScan.enabled` is also set.
+batches from its child over FFI. If Spark has inserted an `AssertNotNull` projection for required
+fields, `CometExecRule` keeps that projection in Spark. When row conversion is safe, it wraps the
+writer's input in `CometSparkToColumnarExec`. Any Spark sort or limit above the projection stays
+below that conversion, and Spark evaluates the assertions and their child expressions.
+
+For partitioned clustered writers, `isRowInputEvaluationSupported` also requires Spark to
+materialize each writer partition before conversion. It accepts `SortExec`, optionally wrapped
+only in `LocalLimitExec` or `GlobalLimitExec`. Unsorted or otherwise
+deferred row input keeps the JVM writer: if one row violates partition order and a later row
+violates a required-field assertion, batch read-ahead must not report the assertion first. This
+condition does not apply to unpartitioned or fanout writers.
+
+This new row conversion also keeps writes with `fixed(N)` fields, including nested fields, on the
+JVM writer even when sorted. `SparkWrite.writeSchema` retains the fixed width that Spark's
+`BinaryType` cannot enforce. A row with the wrong byte length must still fail in the JVM writer
+before a later assertion or Arrow conversion error replaces it. These two restrictions preserve
+the observable failure behavior of the newly enabled row conversion, including the exception type
+and meaningful message. They do not promise identical errors for every existing native write:
+inputs that already supply Arrow batches remain eligible for fixed fields and can report an Arrow
+cast error instead of iceberg-java's Parquet error.
+
+The conversion requires a Comet producer or an upstream conversion already selected by the
+planner, and the recursive types supported by `RowArrowReader`. The source requirement also
+applies to schemas without strings. For string outputs, including nested strings,
+`isRowConversionSupported` traces inputs through supported Spark operators and projections
+that preserve strings. Each branch of a Spark `UnionExec` or a `CometUnionExec` must pass
+both the source and UTF-8 checks, including when Spark pushes the assertions into the branches.
+An AQE table cache stage qualifies as a source when it directly wraps a
+`CometInMemoryTableScanExec`. That scan supplies no UTF-8 guarantee for its string outputs.
+For an AQE shuffle stage, the check follows its exchange.
+
+A Comet shuffle selected by the planner qualifies as a source under the shuffle
+settings, independently of the conversion settings for its input. A Rust-implemented shuffle
+has already imported its batches. A JVM columnar shuffle still requires proof that its input
+strings are valid UTF-8. Its UnsafeRow encoding can normalize invalid strings. The bridge checks
+the strings without relying on that normalization. The projection check
+supports attributes, struct fields and construction, `If` branches, assertions, and validated
+string literals. It also accepts `MapKeys` over proven map input and `MapFromArrays` when both
+arrays preserve valid strings. Spark uses these to rebuild maps whose struct values need field
+alignment. Unproven row sources or other string-producing expressions, including string-bearing
+collection transforms, keep the JVM writer: importing invalid UTF-8 into Arrow could change the
+stored bytes. The writer's table and schema eligibility checks still apply.
+
+Other inputs must already come from Comet operators. This is why a write fed directly by a
+`LocalTableScanExec` (`INSERT ... VALUES`, a local DataFrame) stays on the JVM writer unless
+`spark.comet.exec.localTableScan.enabled` is also set.
 
 A Comet shuffle directly under the write is the exception to the FFI path. When the child is a
 sink that reads the shuffle directly (see

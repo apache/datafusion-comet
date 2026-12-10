@@ -523,7 +523,7 @@ per-task Parquet write is delegated to [iceberg-rust](https://github.com/apache/
 The native writer must produce the same outcome as iceberg-java — the same Parquet features,
 statistics, and manifest metadata — so a write is only eligible when every table property it
 depends on is one the native writer reproduces exactly, and additionally only when the plan
-feeding the write runs entirely in Comet. For a partitioned table that plan includes the hash
+feeding the write supplies Arrow batches to Comet. For a partitioned table that plan includes the hash
 distribution and local sort Iceberg requests on its partition transforms; those stay in Comet
 because the transforms themselves have native implementations (see
 [Iceberg system functions](#iceberg-system-functions)). Ineligible writes run through
@@ -532,7 +532,40 @@ output. A native write shows `CometIcebergWrite` under `IcebergCommit` in the ph
 plan; an ineligible write keeps `IcebergWrite`.
 
 The native writer reads its input as Arrow batches from a Comet operator, so the write's input
-must itself run in Comet. A write whose input is a local relation, such as `INSERT ... VALUES` or
+must supply Arrow data. When Spark inserts `AssertNotNull` checks for nullable input written to
+required fields, those checks remain in Spark. Eligible output is converted to Arrow at the writer
+boundary, allowing native writes without a shuffle.
+
+For a partitioned clustered writer, this new conversion also requires a Spark sort to fully consume
+each writer partition before writing; only local or global limits may wrap that sort. Unsorted or
+otherwise deferred row input keeps the iceberg-java writer. For example, a row that violates
+partition order must fail before a later row's NOT NULL assertion; filling an Arrow batch first
+could reverse those errors. Unpartitioned and fanout writers do not require this additional
+condition.
+
+Writes with `fixed(N)` fields, including nested fields, keep iceberg-java when this row conversion
+would be needed, even with a sort. A row with the wrong byte length must still report the Java
+writer's validation failure before a later assertion or Arrow conversion error. These restrictions
+preserve the exception type and meaningful message for this newly enabled row conversion. They do
+not guarantee identical errors for every existing native write: writes that already supply Arrow
+batches retain their eligibility and can report an Arrow cast error instead of iceberg-java's
+Parquet error.
+
+This conversion requires input from Comet operators or an upstream conversion selected by the
+planner. Spark row sources still follow their existing conversion settings, even for schemas
+without string fields. A Comet in-memory cache scan qualifies as a source with or without an
+adaptive table cache stage directly around the scan.
+
+The conversion also requires proof that string values, including nested strings, contain valid UTF-8.
+For example, it accepts input from Comet operators through recognized Spark projections that
+preserve those strings or use validated literals. Extracting existing map keys and rebuilding a map
+from arrays whose strings are already proven valid also qualify. Unproven sources or
+string-producing expressions, such as Spark text input, Spark binary-to-string casts, or unproven
+string-bearing collection transforms, keep the iceberg-java writer to preserve the original bytes.
+Every branch of a union must satisfy the source and UTF-8 checks, including when Spark checks
+required fields in each branch before the union. The same table and schema eligibility checks apply.
+
+A write fed directly by a local relation, such as `INSERT ... VALUES` or
 `df.writeTo(...).append()` on a DataFrame built from local data, is fed by Spark's
 `LocalTableScanExec`, which Comet only converts when `spark.comet.exec.localTableScan.enabled=true`
 (off by default). Without that setting such writes keep `IcebergWrite` and run through
@@ -773,6 +806,17 @@ Waiting on work in another project:
 
 Not planned:
 
+- Row input to a partitioned clustered writer without a Spark sort that fully consumes each
+  writer partition. Converting Spark rows to Arrow batches reads ahead and can surface a later
+  expression error before an earlier partition-order error.
+- `fixed(N)` fields when the writer needs to convert Spark rows to Arrow batches. Falling back
+  preserves iceberg-java's fixed-width validation and error ordering. Writes that already get
+  Arrow batches from Comet operators retain their eligibility.
+- Row conversion when Comet cannot prove that the string output contains valid UTF-8, including
+  strings read directly from a Comet in-memory cache scan. Falling back preserves the original
+  string bytes.
+- Spark row input without a qualifying Comet producer or upstream conversion. Falling back
+  respects the existing source conversion settings.
 - Avro and ORC data files. The native writer writes Parquet only, and iceberg-rust has no Avro or
   ORC data file writer.
 - Any other data location scheme, which no iceberg-rust storage backend serves.
