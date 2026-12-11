@@ -536,6 +536,36 @@ class CometIcebergNativeSuite
     }
   }
 
+  // Nothing in the metadata shows the narrower file, so the scan stays native and iceberg-rust
+  // must compare the delete values with the file's INT column, including one INT cannot hold.
+  test("equality deletes keep unmatched rows of a file whose field ids carry a narrower type") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    withNarrowFileCatalog { dir =>
+      val table = "narrow_cat.db.eq_delete_narrow"
+      spark.sql(s"CREATE TABLE $table (id BIGINT, v STRING) USING iceberg")
+      appendParquetFile(
+        table,
+        dir,
+        StructType(
+          Seq(
+            StructField("id", IntegerType, nullable = true, parquetFieldId(1)),
+            StructField("v", StringType, nullable = true, parquetFieldId(2)))),
+        Seq(Row(1, "a"), Row(2, "b"), Row(3, "c")))
+      spark.sql(s"INSERT INTO $table VALUES (4, 'd')")
+      commitEqualityDeletes(
+        "narrow_cat",
+        "db",
+        "eq_delete_narrow",
+        "id",
+        Seq(2L, 3000000000L),
+        dir)
+
+      val query = s"SELECT * FROM $table ORDER BY id"
+      checkIcebergNativeScan(query)
+      checkAnswer(spark.sql(query), Seq(Row(1L, "a"), Row(3L, "c"), Row(4L, "d")))
+    }
+  }
+
   // The shape add_files, migrate and snapshot leave: no field ids, read through the name mapping.
   // The file's column order differs from the table's, so matching by position would be wrong.
   test("residuals keep rows from an imported file read through a name mapping (#7138)") {
