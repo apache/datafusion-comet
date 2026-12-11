@@ -31,7 +31,7 @@ import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeSeq, AttributeSet, CodegenObjectFactoryMode, Expression, ExpressionSet, Generator, LeafExpression, Literal, NamedExpression, SortOrder, XXH64}
+import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeSeq, AttributeSet, Coalesce, CodegenObjectFactoryMode, Expression, ExpressionSet, Generator, LeafExpression, Literal, NamedExpression, SortOrder, XXH64}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateMode, Average, CollectList, CollectSet, Final, ImperativeAggregate, Mode, Partial, PartialMerge, Percentile, Sum}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
@@ -1601,6 +1601,7 @@ object CometSortExec extends CometOperatorSerde[SortExec] {
       val sortBuilder = OperatorOuterClass.Sort
         .newBuilder()
         .addAllSortOrders(sortOrders.map(_.get).asJava)
+        .setCoalesceInput(CometConf.COMET_EXEC_SORT_COALESCE_INPUT_ENABLED.get(op.conf))
       Some(builder.setSort(sortBuilder).build())
     } else {
       withFallbackReason(op, "sort order not supported")
@@ -1651,11 +1652,23 @@ case class CometSortExec(
 
   override def hashCode(): Int = Objects.hashCode(output, sortOrder, child)
 
-  override lazy val metrics: Map[String, SQLMetric] =
-    CometMetricNode.baselineMetrics(sparkContext) ++
+  override lazy val metrics: Map[String, SQLMetric] = {
+    val sortMetrics = CometMetricNode.baselineMetrics(sparkContext) ++
       Map(
         "spill_count" -> SQLMetrics.createMetric(sparkContext, "number of spills"),
         "spilled_bytes" -> SQLMetrics.createSizeMetric(sparkContext, "total spilled bytes"))
+    if (nativeOp.getSort.getCoalesceInput) {
+      sortMetrics ++ Map(
+        "coalesced_input_batches" -> SQLMetrics.createMetric(
+          sparkContext,
+          "number of small input batches combined into larger ones"),
+        "coalesced_output_batches" -> SQLMetrics.createMetric(
+          sparkContext,
+          "number of batches produced by combining small input batches"))
+    } else {
+      sortMetrics
+    }
+  }
 }
 
 object CometLocalLimitExec extends CometOperatorSerde[LocalLimitExec] {
@@ -3692,9 +3705,18 @@ object CometSortMergeJoinExec extends CometOperatorSerde[SortMergeJoinExec] {
   // A sort on one integer column uses DataFusion's primitive merge cursor.
   private def canReduceRightKey(join: SortMergeJoinExec): Boolean =
     (join.right, join.rightKeys) match {
-      case (sort: CometSortExec, Seq(key: Attribute)) =>
-        key.dataType.isInstanceOf[IntegralType] && sort.output.size == 1 &&
-        key.semanticEquals(sort.output.head) && readsCometShuffle(sort.child)
+      case (sort: CometSortExec, Seq(key))
+          if key.dataType.isInstanceOf[IntegralType] && readsCometShuffle(sort.child) =>
+        key match {
+          case a: Attribute => sort.output.size == 1 && a.semanticEquals(sort.output.head)
+          // These operands have the key's type and are safe to evaluate before reduction.
+          case Coalesce(values) =>
+            values.forall {
+              case _: Attribute | _: Literal => true
+              case _ => false
+            }
+          case _ => false
+        }
       case _ => false
     }
 

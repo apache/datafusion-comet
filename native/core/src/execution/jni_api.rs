@@ -154,12 +154,12 @@ use crate::parquet::parquet_support::CometObjectStoreRegistry;
 use datafusion_comet_proto::spark_operator::operator::OpStruct;
 use log::{info, warn};
 use std::sync::OnceLock;
-#[cfg(feature = "jemalloc")]
+#[cfg(all(feature = "jemalloc", not(feature = "mimalloc")))]
 use tikv_jemalloc_ctl::{epoch, stats};
 
 static TOKIO_RUNTIME: Mutex<Option<Runtime>> = Mutex::new(None);
 
-#[cfg(feature = "jemalloc")]
+#[cfg(all(feature = "jemalloc", not(feature = "mimalloc")))]
 fn log_jemalloc_usage() {
     let e = epoch::mib().unwrap();
     let allocated = stats::allocated::mib().unwrap();
@@ -1085,27 +1085,11 @@ fn prepare_datafusion_session_context(
     spark_plan: &Operator,
 ) -> CometResult<SessionContext> {
     let paths = local_dirs.into_iter().map(PathBuf::from).collect();
-    let rt_config = comet_runtime_env(memory_pool)
-        .with_disk_manager_builder(plan_disk_manager(paths, max_temp_directory_size));
-    comet_session_context(rt_config, batch_size, task_cpus, spark_config, spark_plan)
-}
+    let mut rt_config = RuntimeEnvBuilder::new()
+        .with_disk_manager_builder(plan_disk_manager(paths, max_temp_directory_size))
+        .with_object_store_registry(Arc::new(CometObjectStoreRegistry::default()));
+    rt_config = rt_config.with_memory_pool(memory_pool);
 
-/// The runtime of a Comet session that reserves memory from `memory_pool`. It has no disk
-/// manager of its own yet.
-pub(crate) fn comet_runtime_env(memory_pool: Arc<dyn MemoryPool>) -> RuntimeEnvBuilder {
-    RuntimeEnvBuilder::new()
-        .with_object_store_registry(Arc::new(CometObjectStoreRegistry::default()))
-        .with_memory_pool(memory_pool)
-}
-
-/// Configures a DataFusion session for `spark_plan` over the runtime `rt_config` builds.
-pub(crate) fn comet_session_context(
-    rt_config: RuntimeEnvBuilder,
-    batch_size: usize,
-    task_cpus: usize,
-    spark_config: &HashMap<String, String>,
-    spark_plan: &Operator,
-) -> CometResult<SessionContext> {
     let mut session_config = SessionConfig::new()
         .with_target_partitions(task_cpus)
         // This DataFusion context is within the scope of an executing Spark Task. We want to set
@@ -1297,22 +1281,34 @@ unsafe fn export_batch(
     Ok(num_rows as i64)
 }
 
-/// Pull the next input from JVM. Note that we cannot pull input batches in
-/// `ScanStream.poll_next` when the execution stream is polled for output.
-/// Because the input source could be another native execution stream, which
-/// will be executed in another tokio blocking thread. It causes JNI throw
-/// Java exception. So we pull input batches here and insert them into scan
-/// operators before polling the stream,
+/// Pulls the next batch from the JVM into the JVM-fed scans the plan is waiting on: those whose
+/// last poll found no batch. `next_batch` calls it only after a poll of the stream returns
+/// `Pending`. It cannot run inside `ScanStream.poll_next`, because the input source can be
+/// another native execution stream running on another tokio blocking thread, and calling into it
+/// from there makes JNI throw.
+///
+/// With two JVM inputs, a join waiting on its build side does not read the probe side ahead, so
+/// a join that an empty build side completes never reads it at all. When no scan is waiting, the
+/// `Pending` came from elsewhere in the plan, and every empty scan is refilled as before, so a
+/// scan polled later cannot be left waiting on a pull that never comes.
 #[inline]
 fn pull_input_batches(exec_context: &mut ExecutionContext) -> Result<(), CometError> {
-    exec_context.scans.iter_mut().try_for_each(|scan| {
-        scan.get_next_batch()?;
-        Ok::<(), CometError>(())
-    })?;
-    exec_context.shuffle_scans.iter_mut().try_for_each(|scan| {
-        scan.get_next_batch()?;
-        Ok::<(), CometError>(())
-    })
+    let any_waiting = exec_context.scans.iter().any(|scan| scan.wants_input())
+        || exec_context
+            .shuffle_scans
+            .iter()
+            .any(|scan| scan.wants_input());
+    for scan in exec_context.scans.iter_mut() {
+        if !any_waiting || scan.wants_input() {
+            scan.get_next_batch()?;
+        }
+    }
+    for scan in exec_context.shuffle_scans.iter_mut() {
+        if !any_waiting || scan.wants_input() {
+            scan.get_next_batch()?;
+        }
+    }
+    Ok(())
 }
 
 /// Forwards a wake-up to the `block_on` task and records that it happened, so `next_batch` can
@@ -1567,7 +1563,7 @@ pub unsafe extern "system" fn Java_org_apache_comet_Native_executePlan(
         });
 
         if exec_context.tracing_enabled {
-            #[cfg(feature = "jemalloc")]
+            #[cfg(all(feature = "jemalloc", not(feature = "mimalloc")))]
             log_jemalloc_usage();
             log_native_allocated();
             // Both totals come from one read of the registry, so the pair describes a single
@@ -1638,10 +1634,10 @@ fn execute_plan(
             exec_context.stream = Some(stream);
         }
         exec_context.root_op = Some(root_op);
-    } else {
-        // Pull input batches
-        pull_input_batches(exec_context)?;
     }
+    // JVM input is pulled only after a poll returns `Pending`, in `next_batch` below, never before
+    // the first poll. A plan can finish on the batch it already took: a limit that batch meets
+    // ends the stream without the JVM producing another.
 
     // Wait no later than when metrics are due, so a plan that runs long before its first batch,
     // such as a native shuffle write, still publishes on the interval. A publish while waiting
