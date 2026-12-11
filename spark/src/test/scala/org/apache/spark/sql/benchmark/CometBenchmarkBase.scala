@@ -43,6 +43,7 @@ import org.apache.spark.sql.comet.util.Utils
 import org.apache.spark.sql.execution.{ColumnarToRowExec, InputAdapter, LeafExecNode, ProjectExec, QueryExecution, SparkPlan, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.benchmark.SqlBasedBenchmark
+import org.apache.spark.sql.execution.datasources.v2.V2TableWriteExec
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.DecimalType
@@ -190,19 +191,7 @@ trait CometBenchmarkBase
     // Check that the plan is fully Comet native before running the benchmark. Unlike the check
     // above this one does execute the query, because AQE can re-plan a join after the first
     // stage completes and the Comet operators are what we are checking for.
-    withSQLConf(cometConfigs: _*) {
-      val df = spark.sql(query)
-      df.noop()
-      val plan = stripAQEPlan(df.queryExecution.executedPlan)
-      findFirstNonCometOperator(plan).foreach { op =>
-        warn(
-          benchmark,
-          s"""WARNING: the Comet plan is NOT fully Comet native, so the Comet case below is
-             |partly or wholly measuring Spark.
-             |First non-Comet operator: ${op.nodeName}
-             |Comet plan:""".stripMargin + "\n" + plan.treeString)
-      }
-    }
+    checkCometPlan(benchmark, query, cometConfigs)
 
     benchmark.addCase("Spark") { _ =>
       withSQLConf(sparkConfigs: _*) {
@@ -217,6 +206,40 @@ trait CometBenchmarkBase
     }
 
     benchmark.run()
+  }
+
+  private[benchmark] def checkCometPlan(
+      benchmark: Benchmark,
+      query: String,
+      cometConfigs: Seq[(String, String)]): SparkPlan = {
+    var executedPlan: SparkPlan = null
+    withSQLConf(cometConfigs: _*) {
+      // Capture and inspect the query subtree of the same noop() write that the benchmark times.
+      // Calling df.noop() leaves df's own plan unfinalized, and executing df directly can plan
+      // differently from the noop write (e.g. CollectLimit instead of GlobalLimit).
+      val plans = capturePlans {
+        spark.sql(query).noop()
+      }
+      executedPlan = noopQueryPlan(plans)
+      val plan = stripAQEPlan(executedPlan)
+      findFirstNonCometOperator(plan).foreach { op =>
+        warn(
+          benchmark,
+          s"""WARNING: the Comet plan is NOT fully Comet native, so the Comet case below is
+             |partly or wholly measuring Spark.
+             |First non-Comet operator: ${op.nodeName}
+             |Comet plan:""".stripMargin + "\n" + plan.treeString)
+      }
+    }
+    executedPlan
+  }
+
+  private def noopQueryPlan(plans: Seq[SparkPlan]): SparkPlan = {
+    plans.collect { case w: V2TableWriteExec => w.query }.lastOption.getOrElse {
+      throw new IllegalStateException(
+        s"Expected a noop write plan, captured ${plans.size} plan(s):\n" +
+          plans.map(_.treeString).mkString("\n--\n"))
+    }
   }
 
   /**
