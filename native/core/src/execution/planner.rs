@@ -2132,15 +2132,18 @@ impl PhysicalPlanner {
             .map(|x| x.data_type(input_schema.as_ref()))
             .collect::<Result<Vec<_>, _>>()?;
 
-        let (data_type, coerced_input_types) =
+        let (return_field, coerced_input_types) =
             match expr.return_type.as_ref().map(to_arrow_datatype) {
-                Some(t) => (t, input_expr_types.clone()),
+                Some(t) => (
+                    Arc::new(Field::new(fun_name, t, true)),
+                    input_expr_types.clone(),
+                ),
                 None => {
-                    let fun_name = match fun_name.as_ref() {
+                    let udf_name = match fun_name.as_ref() {
                         "read_side_padding" => "rpad", // use the same return type as rpad
                         other => other,
                     };
-                    let func = self.session_ctx.udf(fun_name)?;
+                    let func = self.session_ctx.udf(udf_name)?;
 
                     // Type coercion strategy:
                     //
@@ -2191,13 +2194,20 @@ impl PhysicalPlanner {
                         scalar_arguments: &arguments,
                     };
 
-                    let data_type = Arc::clone(&func.inner().return_field_from_args(args)?)
-                        .data_type()
-                        .clone();
+                    let return_field = Arc::new(
+                        func.inner()
+                            .return_field_from_args(args)?
+                            .as_ref()
+                            .clone()
+                            .with_name(fun_name)
+                            .with_nullable(true),
+                    );
 
-                    (data_type, coerced_types)
+                    (return_field, coerced_types)
                 }
             };
+
+        let data_type = return_field.data_type().clone();
 
         let fun_expr = create_comet_physical_fun(
             fun_name,
@@ -2229,7 +2239,7 @@ impl PhysicalPlanner {
             fun_name,
             fun_expr,
             args.to_vec(),
-            Arc::new(Field::new(fun_name, data_type.clone(), true)),
+            return_field,
             Arc::new(ConfigOptions::default()),
         ));
         let scalar_expr = if expr.null_short_circuit {
@@ -3188,7 +3198,7 @@ mod tests {
     use datafusion::physical_plan::ExecutionPlan;
     use datafusion::prelude::SessionConfig;
     use datafusion::{assert_batches_eq, physical_plan::common::collect, prelude::SessionContext};
-    use datafusion_comet_spark_expr::{CometCollectList, CometCollectSet};
+    use datafusion_comet_spark_expr::{CometCollectList, CometCollectSet, NullShortCircuit};
     use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
     use parquet::variant::VariantType;
     use tempfile::TempDir;
@@ -7646,5 +7656,77 @@ mod tests {
 
         let allowed = library.parent().unwrap().to_str().unwrap().to_string();
         plan_with(NativeUdfPolicy::new(true, &allowed)).expect(BUILD_HINT);
+    }
+
+    #[test]
+    fn map_extract_preserves_field_metadata_through_planner() {
+        let mut session_ctx = SessionContext::new();
+        datafusion_comet_spark_expr::register_all_comet_functions(&mut session_ctx).unwrap();
+        let planner = PhysicalPlanner::new(Arc::new(session_ctx), 0);
+
+        let variant_storage = DataType::Struct(Fields::from(vec![
+            Field::new("value", DataType::Binary, false),
+            Field::new("metadata", DataType::Binary, false),
+        ]));
+        let mut value_field =
+            Field::new("value", variant_storage.clone(), false).with_extension_type(VariantType);
+        value_field
+            .metadata_mut()
+            .insert("custom_key".to_string(), "custom_val".to_string());
+        let expected_metadata = value_field.metadata().clone();
+
+        let entries_field = Arc::new(Field::new(
+            "entries",
+            DataType::Struct(Fields::from(vec![
+                Field::new("key", DataType::Int32, false),
+                value_field,
+            ])),
+            false,
+        ));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("m", DataType::Map(entries_field, false), true),
+            Field::new("k", DataType::Utf8, false),
+        ]));
+
+        let bound = |index: i32| Expr {
+            expr_struct: Some(ExprStruct::Bound(spark_expression::BoundReference {
+                index,
+                datatype: None,
+            })),
+            ..Default::default()
+        };
+        let key = Expr {
+            expr_struct: Some(ExprStruct::Cast(Box::new(spark_expression::Cast {
+                child: Some(Box::new(bound(1))),
+                datatype: Some(spark_expression::DataType {
+                    type_id: spark_expression::data_type::DataTypeId::Int32 as i32,
+                    ..Default::default()
+                }),
+                eval_mode: spark_expression::EvalMode::Ansi as i32,
+                ..Default::default()
+            }))),
+            ..Default::default()
+        };
+
+        for null_short_circuit in [true, false] {
+            let map_extract_expr = Expr {
+                expr_struct: Some(ExprStruct::ScalarFunc(spark_expression::ScalarFunc {
+                    func: "map_extract".to_string(),
+                    args: vec![bound(0), key.clone()],
+                    return_type: None,
+                    fail_on_error: false,
+                    null_short_circuit,
+                })),
+                ..Default::default()
+            };
+            let physical = planner
+                .create_expr(&map_extract_expr, Arc::clone(&schema))
+                .unwrap();
+            assert_eq!(physical.is::<NullShortCircuit>(), null_short_circuit);
+            let return_field = physical.return_field(&schema).unwrap();
+            assert_eq!(return_field.data_type(), &variant_storage);
+            assert!(return_field.is_nullable());
+            assert_eq!(return_field.metadata(), &expected_metadata);
+        }
     }
 }

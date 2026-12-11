@@ -187,10 +187,49 @@ impl Display for GetArrayStructFields {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::Int32Array;
+    use arrow::array::{BinaryArray, Int32Array, ListArray};
     use arrow::buffer::{NullBuffer, OffsetBuffer};
     use arrow::datatypes::Field;
     use datafusion::physical_expr::expressions::Column;
+    use std::collections::HashMap;
+
+    #[test]
+    fn get_array_struct_fields_preserves_field_metadata() -> DataFusionResult<()> {
+        let metadata = HashMap::from([
+            (
+                "ARROW:extension:name".to_string(),
+                "geoarrow.wkb".to_string(),
+            ),
+            ("ARROW:extension:metadata".to_string(), "{}".to_string()),
+        ]);
+        let field = Field::new("geometry", DataType::Binary, false).with_metadata(metadata);
+        let values = StructArray::new(
+            vec![field.clone()].into(),
+            vec![Arc::new(BinaryArray::from_vec(vec![b"wkb"]))],
+            None,
+        );
+        let list = ListArray::new(
+            Arc::new(Field::new("element", values.data_type().clone(), true)),
+            OffsetBuffer::from_lengths([1]),
+            Arc::new(values),
+            None,
+        );
+        let batch =
+            RecordBatch::try_from_iter([("shapes", Arc::new(list) as arrow::array::ArrayRef)])?;
+        let expr = GetArrayStructFields::new(Arc::new(Column::new("shapes", 0)), 0);
+        let expected = DataType::List(Arc::new(field.with_nullable(true)));
+        assert_eq!(
+            expr.return_field(batch.schema_ref())?.data_type(),
+            &expected
+        );
+        assert_eq!(
+            expr.evaluate(&batch)?
+                .into_array(batch.num_rows())?
+                .data_type(),
+            &expected,
+        );
+        Ok(())
+    }
 
     fn check_nullability<O: OffsetSizeTrait>(element_nullable: bool, field_nullable: bool) {
         for list_nullable in [true, false] {
