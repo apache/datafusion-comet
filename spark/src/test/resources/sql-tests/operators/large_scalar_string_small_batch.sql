@@ -15,19 +15,13 @@
 -- specific language governing permissions and limitations
 -- under the License.
 
--- The filter case of large_scalar_string.sql with a session batch size that a 256 KiB scalar
--- fits as is. The projection above the filter still bounds its input, whatever the filter
--- emits.
+-- The window case of large_scalar_string.sql with a session batch size that a 256 KiB scalar
+-- fits as is. The window still emits its whole 8192-row partition, so the projection above it
+-- bounds its input whatever the session batch size.
 -- See https://github.com/apache/datafusion-comet/issues/7247.
 -- Config: spark.sql.adaptive.enabled=false
 -- Config: spark.comet.batchSize=256
 -- ConstantFolding: enabled
 
-statement
-CREATE TABLE test_large_scalar_small_batch(k int) USING parquet
-
-statement
-INSERT INTO test_large_scalar_small_batch SELECT /*+ COALESCE(1) */ CAST(id % 2 AS INT) FROM range(8192)
-
 query
-SELECT sum(length(c)) FROM (SELECT concat(repeat('x', 262144), CAST(k AS STRING)) AS c FROM test_large_scalar_small_batch WHERE k >= 0)
+SELECT sum(length(concat(repeat('x', 262144), CAST(tile AS STRING)))) FROM (SELECT ntile(2) OVER (ORDER BY id) AS tile FROM range(0, 8192, 1, 1))

@@ -65,6 +65,23 @@ SELECT sum(length(concat(repeat('x', 262144), CAST(id AS STRING)))) FROM range(0
 query
 SELECT sum(length(c)) FROM (SELECT concat((SELECT max(s) FROM test_large_scalar_wide), CAST(k AS STRING)) AS c FROM test_large_scalar_ids WHERE k >= 0)
 
+-- the scalar in the filter's own predicate
+query
+SELECT count(*) FROM range(0, 8192, 1, 1)
+WHERE length(concat(repeat('x', 262144), CAST(id AS STRING))) > 262144
+
+-- a compared operand without a column that element_at still expands to the batch length
+query
+SELECT count(*) FROM range(0, 8192, 1, 1)
+WHERE CAST(id AS STRING) =
+  element_at(array(repeat('x', 262144)), (SELECT CAST(min(k) + 1 AS INT) FROM test_large_scalar_ids))
+
+-- IN expands its tested value even when nothing in the predicate is a column
+query
+SELECT count(*) FROM range(0, 8192, 1, 1)
+WHERE (SELECT max(s) FROM test_large_scalar_wide) IN
+  (element_at(array('a'), (SELECT CAST(min(k) + 1 AS INT) FROM test_large_scalar_ids)), 'b')
+
 -- a window under the aggregate emits its whole partition
 query
 SELECT sum(length(concat(repeat('x', 262144), CAST(tile AS STRING)))) FROM (SELECT ntile(2) OVER (ORDER BY id) AS tile FROM range(0, 8192, 1, 1))
