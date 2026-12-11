@@ -76,6 +76,13 @@ impl AggregateUDFImpl for SparkMinMax {
         Ok(arg_types[0].clone())
     }
 
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        Ok(Arc::new(
+            Field::new(self.name(), arg_fields[0].data_type().clone(), true)
+                .with_metadata(arg_fields[0].metadata().clone()),
+        ))
+    }
+
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
         match args.return_field.data_type() {
             DataType::Float32 => Ok(Box::new(MinMaxAccumulator::<Float32Type>::new(self.is_max))),
@@ -467,6 +474,23 @@ mod tests {
     use super::*;
     use crate::float_semantics::{spark_extreme, EDGE_VALUES};
     use arrow::array::{Float32Array, Float64Array};
+    use std::collections::HashMap;
+
+    #[test]
+    fn return_field_keeps_input_metadata() {
+        let tag = HashMap::from([("PARQUET:field_id".to_string(), "3".to_string())]);
+        let input = Arc::new(Field::new("x", DataType::Float64, false).with_metadata(tag.clone()));
+        for (udf, name) in [
+            (SparkMinMax::new(true), "max"),
+            (SparkMinMax::new(false), "min"),
+        ] {
+            let field = udf.return_field(&[Arc::clone(&input)]).unwrap();
+            assert_eq!(field.name(), name);
+            assert_eq!(field.data_type(), &DataType::Float64);
+            assert!(field.is_nullable());
+            assert_eq!(field.metadata(), &tag);
+        }
+    }
 
     /// Pseudo-random sequences of edge values, the same on every run.
     fn sequences() -> Vec<Vec<Option<f64>>> {
