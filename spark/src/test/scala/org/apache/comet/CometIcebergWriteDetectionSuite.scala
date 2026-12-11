@@ -775,6 +775,19 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
     }
   }
 
+  test("fall-back: file data location with an authority") {
+    withDetectionCatalog { _ =>
+      createTable(
+        "file_with_host",
+        partitionSpec = "",
+        properties = Some("'write.data.path'='file://localhost/tmp/iceberg/db/file_with_host'"))
+      assertUnsupportedContains(
+        planInsertWriteExec(s"$catalog.$ns.file_with_host"),
+        "file_with_host",
+        "file data location has an authority")
+    }
+  }
+
   test("storageScheme follows the native scheme_of rule") {
     // Keep in step with `scheme_of_extracts_scheme_from_all_uri_forms` in iceberg_common.rs.
     Seq(
@@ -1922,7 +1935,8 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
     }
   }
 
-  test("Compatible when the data location is an explicit file:// path") {
+  test("Compatible when the data location is an explicit file:/// path") {
+    // dir.getAbsolutePath returns a string with a leading slash hence 'file:///' is compatible b/c it has an empty authority
     withDetectionCatalog { dir =>
       createTable(
         "file_scheme",
