@@ -19,12 +19,13 @@
 
 package org.apache.comet.shims
 
-import org.apache.spark.sql.comet.shims.ShimBlockingShuffleManager
 import org.apache.spark.sql.execution.{SparkPlan, StreamSourceAwareSparkPlan}
+import org.apache.spark.sql.execution.datasources.v2.RealTimeStreamScanExec
 
 object ShimCometStreaming {
   def isStreamingPlan(plan: SparkPlan): Boolean = plan.exists {
     case p: StreamSourceAwareSparkPlan => p.getStream.isDefined
-    case p => ShimBlockingShuffleManager.isRealTimeStreamScan(p)
+    case _: RealTimeStreamScanExec => true
+    case _ => false
   }
 }

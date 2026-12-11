@@ -24,8 +24,6 @@
 -- natively, so a plan without it fails rather than passing on Spark's other pivot plan. The
 -- pivot column types and pivot lists whose matching Comet does not reproduce come last and
 -- must fall back.
--- Skipped on Spark 4.3+: https://github.com/apache/datafusion-comet/issues/7919
--- MaxSparkVersion: 4.2
 
 -- ============================================================
 -- Setup: sales-like table used for most cases

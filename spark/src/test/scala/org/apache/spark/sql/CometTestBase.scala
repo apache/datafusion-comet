@@ -172,6 +172,15 @@ abstract class CometTestBase
     conf.set(
       "spark.sql.resultQueryStage.maxThreadThreshold",
       sys.env.getOrElse("SPARK_TEST_SQL_RESULT_QUERY_STAGE_MAX_THREAD_THRESHOLD", "1024"))
+    if (CometSparkSessionExtensions.isSpark43Plus) {
+      // Spark 4.3 (SPARK-58210) enabled these by default, turning single-stage aggregates into
+      // Complete mode that Comet does not yet support natively (#7919).
+      conf.set("spark.sql.execution.replaceHashWithSortAgg", "false")
+      conf.set("spark.sql.execution.combineAdjacentAggregation", "false")
+      // Spark 4.3.0 (SPARK-37019) reads nullable ColumnarArray elements before checking isNullAt,
+      // hitting uninitialized dictionary IDs in Spark's OffHeapColumnVector (#7920).
+      conf.set("spark.sql.columnVector.offheap.enabled", "false")
+    }
     conf
   }
 

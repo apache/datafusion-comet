@@ -16,8 +16,6 @@
 -- under the License.
 
 -- MinSparkVersion: 4.1
--- Skipped on Spark 4.3+: https://github.com/apache/datafusion-comet/issues/7921
--- MaxSparkVersion: 4.2
 -- Config: spark.sql.timeType.enabled=true
 
 statement
@@ -34,9 +32,6 @@ INSERT INTO test_to_time VALUES
   ('00:00:00.1'),
   ('00:00:00.001'),
   ('00:00:00.000001'),
-  ('00:00:00.1234567'),
-  ('12:30:45.123456789'),
-  ('12:30:45.1234567891'),
   ('23:59:59.999999'),
   ('1:2:3'),
   ('1:2:3.04'),
@@ -129,9 +124,7 @@ SELECT to_time('00:00:00.000001')
 query
 SELECT to_time('23:59:59.999999')
 
--- more than 6 fractional digits (truncated to microseconds)
-query
-SELECT to_time('00:00:00.1234567')
+-- Sub-microsecond (>6 fractional digits) cases live in to_time_submicro_4_2.sql (SPARK-57551, #7921).
 
 -- single digit hour/min/sec
 query

@@ -1394,7 +1394,10 @@ class CometNativeReaderSuite extends CometTestBase with AdaptiveSparkPlanHelper 
     test(
       s"Parquet field claims projection - nested=$nested pruning=$pruning selected=$selected") {
       if (selected == "both" || (nested && !pruning)) {
-        assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7920")
+        assume(
+          !isSpark43Plus,
+          "SPARK-60262: duplicate Parquet field claims fail in Spark 4.3 " +
+            "(https://github.com/apache/datafusion-comet/issues/7920)")
       }
       withFieldClaimFile(nested) { (path, schema) =>
         withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> pruning.toString) {
@@ -1422,7 +1425,10 @@ class CometNativeReaderSuite extends CometTestBase with AdaptiveSparkPlanHelper 
   } {
     test(
       s"Parquet field claims filters - nested=$nested pushdown=$pushdown predicate=$predicate") {
-      assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7920")
+      assume(
+        !isSpark43Plus,
+        "SPARK-60262: duplicate Parquet field claims fail in Spark 4.3 " +
+          "(https://github.com/apache/datafusion-comet/issues/7920)")
       withFieldClaimFile(nested) { (path, schema) =>
         withSQLConf(
           SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "true",
@@ -1469,7 +1475,10 @@ class CometNativeReaderSuite extends CometTestBase with AdaptiveSparkPlanHelper 
     kind <- Seq("struct", "array", "map")
   } {
     test(s"Parquet field claims complex source - nested=$nested reverse=$reverse kind=$kind") {
-      assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7920")
+      assume(
+        !isSpark43Plus,
+        "SPARK-60262: duplicate Parquet field claims fail in Spark 4.3 " +
+          "(https://github.com/apache/datafusion-comet/issues/7920)")
       val (dataType, values): (DataType, Seq[Any]) = kind match {
         case "struct" =>
           (new StructType().add("v", LongType), Seq(Row(11L), Row(null), null))
@@ -1528,7 +1537,10 @@ class CometNativeReaderSuite extends CometTestBase with AdaptiveSparkPlanHelper 
   for (nested <- Seq(false, true)) {
     test(
       s"Parquet field claims - repeated requested ids fall back to parquet-mr - nested=$nested") {
-      assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7920")
+      assume(
+        !isSpark43Plus,
+        "SPARK-60262: duplicate Parquet field claims fail in Spark 4.3 " +
+          "(https://github.com/apache/datafusion-comet/issues/7920)")
       withFieldClaimFile(nested) { (path, _) =>
         val aliases = StructType(Seq(withFieldId("x", 1), withFieldId("y", 1)))
         val schema = if (nested) new StructType().add("s", aliases) else aliases
@@ -1572,7 +1584,10 @@ class CometNativeReaderSuite extends CometTestBase with AdaptiveSparkPlanHelper 
   } {
     test(
       s"Parquet field claims - losing leaf retains deferred rejection - reverse=$reverse empty=$empty") {
-      assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7920")
+      assume(
+        !isSpark43Plus,
+        "SPARK-60262: duplicate Parquet field claims fail in Spark 4.3 " +
+          "(https://github.com/apache/datafusion-comet/issues/7920)")
       withFieldClaimFile(nested = true, empty = empty) { (path, schema) =>
         val fields = Seq(withFieldId("x", 1), StructField("a", IntegerType, nullable = true))
         val readType = StructType(if (reverse) fields.reverse else fields)
@@ -1760,7 +1775,10 @@ class CometNativeReaderSuite extends CometTestBase with AdaptiveSparkPlanHelper 
   } {
     test(
       s"Parquet field claims prefer id over name - $shape $dataType reverse=$reverse file=$fileName") {
-      assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7920")
+      assume(
+        !isSpark43Plus,
+        "SPARK-60262: duplicate Parquet field claims fail in Spark 4.3 " +
+          "(https://github.com/apache/datafusion-comet/issues/7920)")
       def wrapSchema(fields: StructType): StructType = shape match {
         case "root" => fields
         case "struct" => new StructType().add("s", fields)

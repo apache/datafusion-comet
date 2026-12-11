@@ -33,6 +33,7 @@ import org.apache.spark.sql.comet.execution.shuffle.CometShuffleExchangeExec
 import org.apache.spark.sql.execution.{ColumnarToRowExec, LeafExecNode}
 import org.apache.spark.sql.execution.columnar.CometInMemoryRelationHelper
 import org.apache.spark.sql.execution.python.MapInArrowExec
+import org.apache.spark.sql.functions.{broadcast, col}
 import org.apache.spark.sql.types.{ArrayType, LongType, MapType, StringType, StructField, StructType, TimestampLTZNanosType, TimestampNTZNanosType, TimestampNTZType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -97,14 +98,15 @@ class CometTimestampNanosFallbackSuite extends CometTestBase {
   }
 
   test(
-    "Parquet scan, shuffle, casts, and literals with nanosecond timestamps fall back cleanly") {
+    "Parquet scan, write, local scan, broadcast, shuffle, and casts with nanos fall back cleanly") {
     withSQLConf(
       nanosConf -> "true",
       CometConf.COMET_SHUFFLE_ENABLED.key -> "true",
-      CometConf.COMET_SHUFFLE_MODE.key -> "auto") {
+      CometConf.COMET_SHUFFLE_MODE.key -> "auto",
+      CometConf.COMET_EXEC_LOCAL_TABLE_SCAN_ENABLED.key -> "true",
+      CometConf.COMET_NATIVE_PARQUET_WRITE_ENABLED.key -> "true") {
       withTempPath { path =>
-        withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
-          sql("""
+        val writeDf = sql("""
             |SELECT
             |  1 AS id,
             |  CAST('2024-01-01 00:00:00.123456001' AS TIMESTAMP_NTZ(9)) AS ntz9,
@@ -120,31 +122,64 @@ class CometTimestampNanosFallbackSuite extends CometTestBase {
             |  NULL AS ntz7,
             |  NULL AS st,
             |  NULL AS arr
-          """.stripMargin).write.parquet(path.getCanonicalPath)
-        }
+          """.stripMargin)
+        // Native Parquet write must fall back cleanly instead of throwing on nanos columns.
+        writeDf.write.parquet(path.getCanonicalPath)
 
         withParquetTable(path.getCanonicalPath, "nanos_tbl") {
-          // Scan + filter + projection must match sub-microsecond values and fall back cleanly.
-          val (_, scanPlan) =
-            checkSparkAnswer("SELECT id, ntz9, ltz9, ntz7, st, arr FROM nanos_tbl ORDER BY id")
-          assert(collect(scanPlan) { case s: CometNativeScanExec => s }.isEmpty, scanPlan)
-
-          // Repartition (shuffle) must fall back cleanly.
-          val (_, shufflePlan) = checkSparkAnswer(
-            sql("SELECT id, ntz9, ltz9 FROM nanos_tbl")
-              .repartition(2, org.apache.spark.sql.functions.col("id")))
+          // Scan + filter + projection must match sub-microsecond values and record fallback.
+          val scanDf =
+            sql("SELECT id, ntz9, ltz9, ntz7, st, arr FROM nanos_tbl WHERE id > 0 ORDER BY id")
+          checkSparkAnswerAndFallbackReason(scanDf, "TimestampNTZNanosType")
           assert(
-            collect(shufflePlan) { case s: CometShuffleExchangeExec => s }.isEmpty,
-            shufflePlan)
+            collect(scanDf.queryExecution.executedPlan) { case p: CometPlan => p }.isEmpty,
+            scanDf.queryExecution.executedPlan)
 
-          // Casts to/from nanosecond timestamps (both column and literal) must match Spark.
-          checkSparkAnswer(
-            "SELECT CAST(ntz9 AS STRING), CAST(ltz9 AS TIMESTAMP), CAST(id AS INT) FROM nanos_tbl ORDER BY id")
-          checkSparkAnswer(
+          // Repartition (shuffle) must fall back cleanly with an unsupported-type reason.
+          val shuffleDf = sql("SELECT id, ntz9, ltz9 FROM nanos_tbl").repartition(2, col("id"))
+          checkSparkAnswerAndFallbackReason(shuffleDf, "TimestampNTZNanosType")
+          assert(
+            collect(shuffleDf.queryExecution.executedPlan) { case s: CometShuffleExchangeExec =>
+              s
+            }.isEmpty,
+            shuffleDf.queryExecution.executedPlan)
+
+          // Broadcast exchange over a nanos column must fall back cleanly.
+          val broadcastDf = sql("SELECT id, ntz9 FROM nanos_tbl")
+            .as("l")
+            .join(
+              broadcast(sql("SELECT id, ltz9 FROM nanos_tbl")).as("r"),
+              col("l.id") === col("r.id"))
+          checkSparkAnswerAndFallbackReason(broadcastDf, "Timestamp")
+          assert(
+            collect(broadcastDf.queryExecution.executedPlan) {
+              case b: CometBroadcastExchangeExec => b
+            }.isEmpty,
+            broadcastDf.queryExecution.executedPlan)
+
+          // Casts to/from nanosecond timestamps (column and literal) must match Spark.
+          val colCastDf = sql(
+            "SELECT CAST(ntz9 AS STRING), CAST(ltz9 AS TIMESTAMP), CAST(id AS INT) " +
+              "FROM nanos_tbl ORDER BY id")
+          checkSparkAnswerAndFallbackReason(colCastDf, "TimestampNTZNanosType")
+
+          val litCastDf = sql(
             "SELECT CAST('2024-01-01 00:00:00.123456789' AS TIMESTAMP_NTZ(9)), " +
               "CAST('2024-01-01 00:00:00.123456789Z' AS TIMESTAMP_LTZ(9))")
+          checkSparkAnswerAndFallbackReason(litCastDf, "TimestampNTZNanosType")
         }
       }
+
+      // LocalTableScanExec with a nanosecond timestamp must fall back cleanly.
+      val localScanDf = sql(
+        "SELECT * FROM VALUES " +
+          "(1, CAST('2024-01-01 00:00:00.123456789' AS TIMESTAMP_NTZ(9))) AS t(id, ts)")
+      checkSparkAnswerAndFallbackReason(localScanDf, "TimestampNTZNanosType")
+      assert(
+        collect(localScanDf.queryExecution.executedPlan) { case l: CometLocalTableScanExec =>
+          l
+        }.isEmpty,
+        localScanDf.queryExecution.executedPlan)
 
       // CometCast.getSupportLevel must report Unsupported for literal casts producing nanos types.
       val literalCast = Cast(Literal("2024-01-01 00:00:00.123456789"), TimestampNTZNanosType(9))

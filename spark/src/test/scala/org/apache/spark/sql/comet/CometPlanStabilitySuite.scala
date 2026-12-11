@@ -205,9 +205,6 @@ trait CometPlanStabilitySuite extends DisableAdaptiveExecutionSuite with TPCDSBa
       "Location [not included in comparison]/{warehouse_dir}/")
   }
 
-  /** Queries whose Spark 4.3 plans changed under SPARK-58210; goldens deferred to Stage 3. */
-  protected def spark43DeferredQueries: Set[String] = Set.empty
-
   /**
    * Test a TPC-DS query. Depending on the settings this test will either check if the plan
    * matches a golden file or it will create a new golden file.
@@ -234,10 +231,6 @@ trait CometPlanStabilitySuite extends DisableAdaptiveExecutionSuite with TPCDSBa
       val extendedExplain = new ExtendedExplainInfo().generateExtendedInfo(qe.executedPlan)
       val extended = normalizeLocation(normalizeIds(extendedExplain))
       assert(ValidateRequirements.validate(plan))
-
-      if (spark43DeferredQueries.contains(query)) {
-        assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7519")
-      }
 
       val name = query + suffix
       val dir = getDirForTest(name)
@@ -266,6 +259,12 @@ trait CometPlanStabilitySuite extends DisableAdaptiveExecutionSuite with TPCDSBa
     conf.set(CometConf.COMET_EXEC_ENABLED.key, "true")
     conf.set(CometConf.COMET_SHUFFLE_ENABLED.key, "true")
     conf.set(CometConf.COMET_SCALA_UDF_CODEGEN_ENABLED.key, "true")
+    if (isSpark43Plus) {
+      // Spark 4.3 (SPARK-58210) enabled these by default; pin them off until #7919 lands and
+      // Stage 3 regenerates Spark 4.3 golden files (#7519).
+      conf.set("spark.sql.execution.replaceHashWithSortAgg", "false")
+      conf.set("spark.sql.execution.combineAdjacentAggregation", "false")
+    }
 
     new TestSparkSession(new SparkContext("local[1]", this.getClass.getCanonicalName, conf))
   }
@@ -294,8 +293,6 @@ class CometTPCDSV1_4_PlanStabilitySuite extends CometPlanStabilitySuite {
     new File(baseResourcePath, planNames.head).getAbsolutePath
   override protected val fallbackGoldenFilePaths: Seq[String] =
     planNames.tail.map(new File(baseResourcePath, _).getAbsolutePath)
-  override protected val spark43DeferredQueries: Set[String] =
-    Set("q16", "q33", "q49", "q56", "q60", "q66", "q94", "q95")
 
   tpcdsQueries.foreach { q =>
     test(s"check simplified (tpcds-v1.4/$q)") {
@@ -310,8 +307,6 @@ class CometTPCDSV2_7_PlanStabilitySuite extends CometPlanStabilitySuite {
     new File(baseResourcePath, planNames.head).getAbsolutePath
   override protected val fallbackGoldenFilePaths: Seq[String] =
     planNames.tail.map(new File(baseResourcePath, _).getAbsolutePath)
-  override protected val spark43DeferredQueries: Set[String] =
-    Set("q14a", "q22a", "q49", "q51a", "q64")
 
   tpcdsQueriesV2_7_0.foreach { q =>
     test(s"check simplified (tpcds-v2.7.0/$q)") {

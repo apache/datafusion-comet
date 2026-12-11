@@ -19,7 +19,6 @@
 
 package org.apache.comet
 
-import org.apache.comet.CometSparkSessionExtensions.isSpark43Plus
 import org.apache.comet.DataTypeSupport.isComplexType
 
 class CometFuzzAggregateSuite extends CometFuzzTestBase {
@@ -39,7 +38,6 @@ class CometFuzzAggregateSuite extends CometFuzzTestBase {
   // Aggregate by complex columns not yet supported
   // https://github.com/apache/datafusion-comet/issues/2382
   test("count distinct - complex columns") {
-    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7920")
     val df = spark.read.parquet(filename)
     df.createOrReplaceTempView("t1")
     for (col <- df.schema.fields.filter(f => isComplexType(f.dataType)).map(_.name)) {
@@ -50,7 +48,6 @@ class CometFuzzAggregateSuite extends CometFuzzTestBase {
   }
 
   test("count distinct group by multiple column - simple columns ") {
-    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7919")
     val df = spark.read.parquet(filename)
     df.createOrReplaceTempView("t1")
     for (col <- df.schema.fields.filterNot(f => isComplexType(f.dataType)).map(_.name)) {
@@ -65,7 +62,6 @@ class CometFuzzAggregateSuite extends CometFuzzTestBase {
   // Aggregate by complex columns not yet supported
   // https://github.com/apache/datafusion-comet/issues/2382
   test("count distinct group by multiple column - complex columns ") {
-    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7920")
     val df = spark.read.parquet(filename)
     df.createOrReplaceTempView("t1")
     for (col <- df.schema.fields.filter(f => isComplexType(f.dataType)).map(_.name)) {
@@ -78,7 +74,6 @@ class CometFuzzAggregateSuite extends CometFuzzTestBase {
   // COUNT(distinct x, y, z, ...) not yet supported
   // https://github.com/apache/datafusion-comet/issues/2292
   test("count distinct multiple values and group by multiple column") {
-    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7920")
     val df = spark.read.parquet(filename)
     df.createOrReplaceTempView("t1")
     for (col <- df.columns) {
@@ -89,7 +84,6 @@ class CometFuzzAggregateSuite extends CometFuzzTestBase {
   }
 
   test("count(*) group by single column") {
-    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7920")
     val df = spark.read.parquet(filename)
     df.createOrReplaceTempView("t1")
     for (col <- df.columns) {

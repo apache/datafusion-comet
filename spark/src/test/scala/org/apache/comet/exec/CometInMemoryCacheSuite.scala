@@ -102,6 +102,12 @@ class CometInMemoryCacheSuite extends CometTestBase {
     conf.set(
       "spark.sql.cache.serializer",
       "org.apache.spark.sql.comet.execution.arrow.ArrowCachedBatchSerializer")
+    if (isSpark43Plus) {
+      // Spark 4.3 (SPARK-58210) enabled these by default, turning single-stage aggregates into
+      // Complete mode that Comet does not yet support natively (#7919).
+      conf.set("spark.sql.execution.replaceHashWithSortAgg", "false")
+      conf.set("spark.sql.execution.combineAdjacentAggregation", "false")
+    }
     conf
   }
 
@@ -604,7 +610,6 @@ class CometInMemoryCacheSuite extends CometTestBase {
   }
 
   test("Comet in-memory cache disabled keeps SparkToColumnar fallback path") {
-    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7919")
     withConversions(
       SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
       CometConf.COMET_SHUFFLE_MODE.key -> "jvm",
@@ -1033,7 +1038,6 @@ class CometInMemoryCacheSuite extends CometTestBase {
   }
 
   test("sort aggregate over a sorted cache keeps its grouping-key order") {
-    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7919")
     // The cached relation reports its sort order, so Spark plans both sort aggregates and the
     // ORDER BY without a SortExec, and the native aggregates read the cache through a scan that
     // reports no order. NULL and an empty array hash alike, so DataFusion's grouping can emit
@@ -4093,7 +4097,6 @@ class CometInMemoryCacheSuite extends CometTestBase {
   }
 
   test("an aggregate on the key above a hash join over a sorted cache groups each key once") {
-    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7919")
     // The order the join declares on its probe input reaches past the join, so the aggregate
     // above it in the same native plan groups in sorted, streaming mode. That is right while
     // Spark's reported order holds, and a wrong order would split a key across groups, which only

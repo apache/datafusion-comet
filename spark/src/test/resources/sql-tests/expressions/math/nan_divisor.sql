@@ -19,8 +19,6 @@
 -- sign bit set, the NaN that arithmetic produces on x86-64. Spark hashes every NaN alike, and
 -- orders every NaN above every other value. ANSI mode divides through a different native path.
 -- ConfigMatrix: spark.sql.ansi.enabled=false,true
--- Skipped on Spark 4.3+: https://github.com/apache/datafusion-comet/issues/7919
--- MaxSparkVersion: 4.2
 
 statement
 CREATE TABLE nan_divisor(d double, f float) USING parquet

@@ -1130,9 +1130,6 @@ class RevertNativeForTransitionHeavyStagesSuite extends CometTestBase {
   }
 
   test("transition reversion finds an incompatible aggregate below another aggregate") {
-    assume(
-      !org.apache.comet.CometSparkSessionExtensions.isSpark43Plus,
-      "https://github.com/apache/datafusion-comet/issues/7919")
     withSQLConf(
       SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
       SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",

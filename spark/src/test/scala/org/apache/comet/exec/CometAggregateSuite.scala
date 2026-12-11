@@ -201,7 +201,6 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
   }
 
   test("ordered final aggregate that has spilled reads its spill files back (issue #6254)") {
-    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7919")
     withTempPath { dir =>
       val path = dir.getCanonicalPath
       spark
@@ -431,7 +430,6 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
   }
 
   test("collect_list over struct with non-nullable fields") {
-    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7919")
     // Building a struct from non-nullable columns yields non-nullable struct fields. Native
     // collect_list derives its declared output element type from the argument's declared type,
     // but emits arrays of whatever type the accumulator actually received, so the argument is
@@ -880,7 +878,6 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
   }
 
   test("avg decimal") {
-    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7919")
     withTempDir { dir =>
       val path = new Path(dir.toURI.toString, "test.parquet")
       val filename = path.toString
@@ -1491,7 +1488,6 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
   }
 
   test("SUM decimal supports emit.first") {
-    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7919")
     withSQLConf(
       SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> EliminateSorts.ruleName,
       CometConf.COMET_ENABLED.key -> "true",
@@ -1511,7 +1507,6 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
   }
 
   test("AVG decimal supports emit.first") {
-    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7919")
     withSQLConf(
       SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> EliminateSorts.ruleName,
       CometConf.COMET_ENABLED.key -> "true",
@@ -2756,7 +2751,6 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
   }
 
   test("decimal sum distinct recovers without group by and latches with group by") {
-    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7919")
     // Spark's distinct rewrite sums the distinct values in its own stage. Ungrouped, that stage
     // keeps the running sum unbounded in both engines; grouped, both latch once the running sum
     // 1.1 leaves the precision. A single shuffle partition keeps the distinct values in scan
@@ -2944,7 +2938,6 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
   }
 
   test("high-precision global decimal AVG and TRY_AVG fall back to Spark") {
-    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7919")
     withSQLConf(
       SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
       SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
@@ -3665,7 +3658,10 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
   }
 
   test("statistical aggregates use raw moments at extreme magnitudes") {
-    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7919")
+    assume(
+      !isSpark43Plus,
+      "SPARK-58213: corr returns NULL on zero variance " +
+        "(https://github.com/apache/datafusion-comet/issues/7919)")
     withSQLConf(
       SQLConf.ANSI_ENABLED.key -> "false",
       SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
@@ -3918,7 +3914,10 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
   }
 
   test("statistical aggregates corr zero denominator respects ANSI mode") {
-    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7919")
+    assume(
+      !isSpark43Plus,
+      "SPARK-58213: corr returns NULL on zero variance " +
+        "(https://github.com/apache/datafusion-comet/issues/7919)")
     // https://github.com/apache/datafusion-comet/issues/6481
     withSQLConf(
       SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
@@ -4748,7 +4747,6 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
   // the inner HashAgg's resultExpressions actually got pruned, so a future Spark version
   // that breaks the trigger fails the test loudly rather than passing silently.
   test("HashAggregate with catalyst-pruned resultExpressions returns 0-col output") {
-    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7919")
     withTempDir { dir =>
       val deptPath = new Path(dir.toURI.toString, "dept")
       spark

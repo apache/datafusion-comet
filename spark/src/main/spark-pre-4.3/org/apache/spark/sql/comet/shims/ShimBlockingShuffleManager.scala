@@ -21,7 +21,6 @@ package org.apache.spark.sql.comet.shims
 
 import org.apache.spark.{ShuffleDependency, SparkEnv}
 import org.apache.spark.shuffle.{ShuffleBlockResolver, ShuffleManager}
-import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 
 /**
@@ -47,7 +46,4 @@ object ShimBlockingShuffleManager {
 
   /** True when Spark 4.3 marked `exchange` as a Real-Time Mode pipelined shuffle. */
   def isPipelinedShuffle(exchange: ShuffleExchangeExec): Boolean = false
-
-  /** True when `plan` is a Spark 4.3 Real-Time Mode streaming scan leaf. */
-  def isRealTimeStreamScan(plan: SparkPlan): Boolean = false
 }

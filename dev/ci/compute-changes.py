@@ -208,6 +208,7 @@ FILTERS = {
         "common/pom.xml",
         "spark/src/main/**",
         "!spark/src/main/spark-4.0/**",
+        "!spark/src/main/spark-4.0-4.2/**",
         "!spark/src/main/spark-4.1/**",
         "!spark/src/main/spark-4.2/**",
         "!spark/src/main/spark-4.2+/**",
