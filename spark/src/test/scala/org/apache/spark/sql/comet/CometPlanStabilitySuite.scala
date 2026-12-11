@@ -35,7 +35,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.TestSparkSession
 
 import org.apache.comet.{CometConf, ExtendedExplainInfo}
-import org.apache.comet.CometSparkSessionExtensions.{isSpark40Plus, isSpark41Plus, isSpark42Plus}
+import org.apache.comet.CometSparkSessionExtensions.{isSpark40Plus, isSpark41Plus, isSpark42Plus, isSpark43Plus}
 
 /**
  * Similar to [[org.apache.spark.sql.PlanStabilitySuite]], checks that TPC-DS Comet plans don't
@@ -259,6 +259,12 @@ trait CometPlanStabilitySuite extends DisableAdaptiveExecutionSuite with TPCDSBa
     conf.set(CometConf.COMET_EXEC_ENABLED.key, "true")
     conf.set(CometConf.COMET_SHUFFLE_ENABLED.key, "true")
     conf.set(CometConf.COMET_SCALA_UDF_CODEGEN_ENABLED.key, "true")
+    if (isSpark43Plus) {
+      // Spark 4.3 (SPARK-58210) enabled these by default; pin them off until #7919 lands and
+      // Stage 3 regenerates Spark 4.3 golden files (#7519).
+      conf.set("spark.sql.execution.replaceHashWithSortAgg", "false")
+      conf.set("spark.sql.execution.combineAdjacentAggregation", "false")
+    }
 
     new TestSparkSession(new SparkContext("local[1]", this.getClass.getCanonicalName, conf))
   }

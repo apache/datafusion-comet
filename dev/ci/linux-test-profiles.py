@@ -18,11 +18,11 @@
 # The `profile` dimension of the `linux-test` matrix in
 # .github/workflows/pr_build_linux.yml.
 #
-# The five Spark profiles cost about the same each, and together they are
-# three quarters of what the Linux build spends on a pull request. Only one of
+# The six Spark profiles cost about the same each, and together they are
+# most of what the Linux build spends on a pull request. Only one of
 # them is the default build profile, so a pull request and the merge queue run
 # the Comet test suites against that one and the nightly run covers the other
-# four. A job-level `if:` cannot see `matrix`, so the selection has to happen
+# five. A job-level `if:` cannot see `matrix`, so the selection has to happen
 # before the matrix is expanded: the `lint` job runs this script and publishes
 # the result as a job output that `linux-test` reads with `fromJSON`, the same
 # way spark-sql-modules.py picks the Spark SQL shards.
@@ -52,6 +52,7 @@ PROFILES = [
     # The default build profile, and the one a contributor builds locally.
     {"name": "Spark 4.1, JDK 17", "java_version": "17", "maven_opts": "-Pspark-4.1", "tier": "pr"},
     {"name": "Spark 4.2, JDK 17", "java_version": "17", "maven_opts": "-Pspark-4.2", "tier": "nightly"},
+    {"name": "Spark 4.3, JDK 17", "java_version": "17", "maven_opts": "-Pspark-4.3", "tier": "nightly"},
 ]
 
 SELECTORS = ("all", "pr", "nightly")

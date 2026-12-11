@@ -38,6 +38,7 @@ import org.apache.spark.sql.catalyst.plans.logical.Statistics
 import org.apache.spark.sql.catalyst.plans.physical._
 import org.apache.spark.sql.comet.{CapturedSQLConf, CometFilterExec, CometMetricNode, CometNativeExec, CometNativeScanExec, CometPlan, CometProjectExec, CometSinkPlaceHolder, CometSparkToColumnarExec, NativeExecContext}
 import org.apache.spark.sql.comet.execution.arrow.{CometArrowStream, CometNativeArrowSource}
+import org.apache.spark.sql.comet.shims.ShimBlockingShuffleManager
 import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec
 import org.apache.spark.sql.execution.exchange.{ENSURE_REQUIREMENTS, ShuffleExchangeExec, ShuffleExchangeLike, ShuffleOrigin}
@@ -492,6 +493,11 @@ object CometShuffleExchangeExec
     // a possibly-reshaped subtree (e.g. AQE stage-wrapping) can flip the answer and produce
     // inconsistent plans across passes (see #3949).
     if (hasFallbackReason(s)) return None
+
+    if (ShimBlockingShuffleManager.isPipelinedShuffle(s)) {
+      withFallbackReasons(s, Set("Pipelined shuffle is not supported"))
+      return None
+    }
 
     isCometShuffleEnabledReason(s) match {
       case Some(reason) =>
@@ -1085,11 +1091,12 @@ object CometShuffleExchangeExec
     // The remote stage can finish some maps before an oversized row requires a complete local
     // replacement. Keep output statistics separate from the public counters so neither those
     // completed maps nor late remote updates inflate the selected shuffle's AQE statistics.
-    val outputMetrics = thinRDD.context.env.shuffleManager match {
-      case _: CometCelebornShuffleManager if numParts > 0 =>
-        Some(CometShuffleOutputMetrics(thinRDD.context, metrics))
-      case _ => None
-    }
+    val outputMetrics =
+      ShimBlockingShuffleManager.blockingShuffleManager(thinRDD.context.env) match {
+        case _: CometCelebornShuffleManager if numParts > 0 =>
+          Some(CometShuffleOutputMetrics(thinRDD.context, metrics))
+        case _ => None
+      }
     val destinationMetrics = metrics ++ outputMetrics.toSeq.flatMap(_.metrics)
 
     new CometShuffleDependency[Int, ColumnarBatch, ColumnarBatch](
@@ -1119,7 +1126,7 @@ object CometShuffleExchangeExec
     // corner-cases where a partitioner constructed with `numPartitions` partitions may output
     // fewer partitions (like RangePartitioner, for example).
     val conf = SparkEnv.get.conf
-    val shuffleManager = SparkEnv.get.shuffleManager
+    val shuffleManager = ShimBlockingShuffleManager.blockingShuffleManager(SparkEnv.get)
     val sortBasedShuffleOn = shuffleManager.isInstanceOf[CometShuffleManager]
     val bypassMergeThreshold = conf.get(config.SHUFFLE_SORT_BYPASS_MERGE_THRESHOLD)
     val numParts = partitioner.numPartitions

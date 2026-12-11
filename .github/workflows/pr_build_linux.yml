@@ -461,7 +461,7 @@ jobs:
       matrix:
         # The Spark profiles live in dev/ci/linux-test-profiles.py and are
         # selected by the `profiles` input: the default build profile on a
-        # pull request and in the merge queue, the other four in the nightly
+        # pull request and in the merge queue, the other five in the nightly
         # run. The goal of the full list is coverage of every Java, Scala and
         # Spark version without testing every combination.
         profile: ${{ fromJSON(needs.lint.outputs.profile-matrix) }}
@@ -503,6 +503,7 @@ jobs:
             value: |
               org.apache.comet.exec.CometShuffleSuite
               org.apache.comet.exec.CometShuffle4_0Suite
+              org.apache.comet.exec.CometPipelinedShuffle4_3Suite
               org.apache.comet.exec.CometDirectColumnarToRowSuite
               org.apache.comet.exec.CometNativeShuffleSuite
               org.apache.comet.exec.CometShuffleInputConversionSuite
@@ -665,6 +666,7 @@ jobs:
               org.apache.comet.serde.QueryPlanSerdeSuite
               org.apache.comet.serde.SparkFixesSuite
               org.apache.comet.CometFallbackInvarianceSuite
+              org.apache.spark.sql.comet.CometTimestampNanosFallbackSuite
       fail-fast: false
     name: ${{ matrix.profile.name }} [${{ matrix.suite.name }}]
     runs-on: ubuntu-24.04

@@ -44,7 +44,7 @@ import org.apache.spark.sql.types.{ArrayType, DataTypes, StructField, StructType
 
 import org.apache.comet.CometConf
 import org.apache.comet.CometConf.COMET_EXEC_STRICT_FLOATING_POINT
-import org.apache.comet.CometSparkSessionExtensions.{isSpark40Plus, isSpark41Plus, isSpark42Plus}
+import org.apache.comet.CometSparkSessionExtensions.{isSpark40Plus, isSpark41Plus, isSpark42Plus, isSpark43Plus}
 import org.apache.comet.rules.CometExecRule
 import org.apache.comet.serde.{CometCorr, CometRegrR2, ExprOuterClass, SparkFixes}
 import org.apache.comet.testing.{DataGenOptions, FuzzDataGenerator, ParquetGenerator, SchemaGenOptions}
@@ -2636,11 +2636,11 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
         withMaxPrecisionDecimalTable(Seq((1, "0.6")), "dec_lambda_a") {
           withMaxPrecisionDecimalTable(Seq((1, "0.6")), "dec_lambda_b") {
             withMaxPrecisionDecimalTable(Seq((1, "-0.6")), "dec_lambda_c") {
-              // Each partial fits on its own; the lambda in the result expressions turns
-              // codegen off for the final, whose merge latches.
+              // Each partial fits on its own; transform_keys stays CodegenFallback across Spark
+              // versions (including 4.3, where SPARK-37019 added codegen to array filter).
               assertDecimalSumFallsBackLikeSpark(
                 sql(
-                  "SELECT SUM(v), filter(array(MAX(k)), x -> x IS NOT NULL) FROM " +
+                  "SELECT SUM(v), map_keys(transform_keys(map(MAX(k), 1), (mk, mv) -> mk)) FROM " +
                     "(SELECT k, v FROM dec_lambda_a UNION ALL SELECT k, v FROM dec_lambda_b " +
                     "UNION ALL SELECT k, v FROM dec_lambda_c)"),
                 reason,
@@ -2650,11 +2650,11 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
           }
         }
         withMaxPrecisionDecimalTable(intermediateOverflowRows, "dec_lambda") {
-          // The lambda in the FILTER clause turns codegen off for the partial, whose running
+          // transform_keys in the FILTER clause turns codegen off for the partial, whose running
           // sum latches.
           assertDecimalSumFallsBackLikeSpark(
             sql(
-              "SELECT SUM(v) FILTER (WHERE size(filter(array(k), x -> x IS NOT NULL)) = 1) " +
+              "SELECT SUM(v) FILTER (WHERE size(transform_keys(map(k, 1), (mk, mv) -> mk)) = 1) " +
                 "FROM dec_lambda"),
             reason,
             ansiEnabled,
@@ -3327,7 +3327,9 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
           def skipped(aggregate: CometHashAggregateExec): Long =
             aggregate.metrics.get("skipped_aggregation_rows").map(_.value).getOrElse(0L)
 
-          val countQuery = "SELECT sum(n) FROM " +
+          // Adding 1 prevents Spark 4.3's CollapseGroupedSumOfCount (SPARK-57043) from folding
+          // the inner grouped count(*) into an ungrouped count(1).
+          val countQuery = "SELECT sum(n + 1) FROM " +
             "(SELECT k, count(*) n FROM skip_partial_eligibility GROUP BY k)"
           // No ratio override: the eligible plan uses DataFusion's adaptive default.
           assert(aggregates(countQuery).map(skipped).sum > 0L)
@@ -3338,7 +3340,7 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
             assert(aggregates(countQuery).map(skipped).sum == 0L)
           }
           assert(
-            aggregates("SELECT sum(n) FROM " +
+            aggregates("SELECT sum(n + 1) FROM " +
               "(SELECT k % 2, count(*) n FROM skip_partial_eligibility GROUP BY k % 2)")
               .map(skipped)
               .sum == 0L)
@@ -3656,6 +3658,10 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
   }
 
   test("statistical aggregates use raw moments at extreme magnitudes") {
+    assume(
+      !isSpark43Plus,
+      "SPARK-58213: corr returns NULL on zero variance " +
+        "(https://github.com/apache/datafusion-comet/issues/7919)")
     withSQLConf(
       SQLConf.ANSI_ENABLED.key -> "false",
       SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
@@ -3908,6 +3914,10 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
   }
 
   test("statistical aggregates corr zero denominator respects ANSI mode") {
+    assume(
+      !isSpark43Plus,
+      "SPARK-58213: corr returns NULL on zero variance " +
+        "(https://github.com/apache/datafusion-comet/issues/7919)")
     // https://github.com/apache/datafusion-comet/issues/6481
     withSQLConf(
       SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",

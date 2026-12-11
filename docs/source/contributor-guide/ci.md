@@ -44,7 +44,7 @@ flowchart LR
 
   PRTIER["PR tier<br>Linux build, lint, Rust tests<br>TPC-H / TPC-DS<br>Comet suites, Spark 4.1<br>Spark SQL, Spark 4.1 catalyst and sql_core<br>Iceberg 1.11"]
   QUEUE["Queue tier, on top of the PR tier<br>Spark SQL, Spark 4.1 sql_hive<br>macOS build and Comet suites<br>Benchmark check, Delta gate<br>PyArrow UDF, Spark 4.0 / 4.1 / 4.2"]
-  NIGHTLY["Nightly tier<br>Comet suites, Spark 3.5 / 4.0 / 4.2<br>Spark SQL, Spark 3.5 / 4.0 / 4.2<br>Iceberg 1.9 / 1.10<br>Delta contrib, Spark 3.5 / 4.0 / 4.1"]
+  NIGHTLY["Nightly tier<br>Comet suites, Spark 3.5 / 4.0 / 4.2 / 4.3<br>Spark SQL, Spark 3.5 / 4.0 / 4.2<br>Iceberg 1.9 / 1.10<br>Delta contrib, Spark 3.5 / 4.0 / 4.1"]
   CACHE["Cache-refresh-only mode<br>the three cache-writing jobs, plus Lint"]
 ```
 
@@ -61,7 +61,7 @@ Suite by suite:
 | Benchmark compile and lint check                  | with label   | yes         | no      |
 | Delta contrib build gate                          | with label   | yes         | no      |
 | PyArrow UDF tests, Spark 4.0 / 4.1 / 4.2          | with label   | yes         | no      |
-| Comet test suites, Spark 3.5 / 4.0 / 4.2          | with label   | no          | yes     |
+| Comet test suites, Spark 3.5 / 4.0 / 4.2 / 4.3    | with label   | no          | yes     |
 | Spark SQL tests, Spark 3.5 / 4.0 / 4.2            | with label   | no          | yes     |
 | Iceberg Spark SQL tests, Iceberg 1.9 / 1.10       | with label   | no          | yes     |
 | Delta contrib tests, Spark 3.5 / 4.0 / 4.1        | with label   | no          | yes     |
@@ -173,7 +173,7 @@ Some things to know:
   start no job. Miri can still be run on your fork by dispatching it.
 - **Opt-in suites still run here.** A fork cannot see the `run-*` labels on your pull request, so
   those suites, and the `labeled` runs that start when a maintainer applies one, run here. For
-  `run-all-spark-profiles` that is the other four Spark profiles, while your fork runs the default
+  `run-all-spark-profiles` that is the other five Spark profiles, while your fork runs the default
   profile and the lints, so together they cover every profile. See
   [Opting a pull request into a suite the PR tier skips](#opting-a-pull-request-into-a-suite-the-pr-tier-skips).
 - **Not everything moves.** A pull request from a branch of this repository, such as a
@@ -228,19 +228,19 @@ fork as above before your next push.
 
 Each suite outside the PR tier has a label that runs it on a pull request:
 
-| Label                      | Runs                                               |
-| -------------------------- | -------------------------------------------------- |
-| `run-macos-tests`          | macOS build and Comet test suites                  |
-| `run-all-spark-profiles`   | Comet test suites against Spark 3.5 / 4.0 / 4.2    |
-| `run-benchmark-check`      | Benchmark compile and lint check                   |
-| `run-delta-build-gate`     | Delta contrib build gate                           |
-| `run-pyarrow-udf-tests`    | PyArrow UDF tests against Spark 4.0/4.1/4.2        |
-| `run-delta-tests`          | Delta contrib tests against Spark 3.5, 4.0 and 4.1 |
-| `run-spark-4.1-hive-tests` | Spark SQL tests against Spark 4.1, sql_hive only   |
-| `run-spark-3.5-tests`      | Spark SQL tests against Spark 3.5                  |
-| `run-spark-4.0-tests`      | Spark SQL tests against Spark 4.0                  |
-| `run-spark-4.2-tests`      | Spark SQL tests against Spark 4.2                  |
-| `run-iceberg-tests`        | Iceberg Spark SQL tests against 1.9 and 1.10       |
+| Label                      | Runs                                                  |
+| -------------------------- | ----------------------------------------------------- |
+| `run-macos-tests`          | macOS build and Comet test suites                     |
+| `run-all-spark-profiles`   | Comet test suites against Spark 3.5 / 4.0 / 4.2 / 4.3 |
+| `run-benchmark-check`      | Benchmark compile and lint check                      |
+| `run-delta-build-gate`     | Delta contrib build gate                              |
+| `run-pyarrow-udf-tests`    | PyArrow UDF tests against Spark 4.0/4.1/4.2           |
+| `run-delta-tests`          | Delta contrib tests against Spark 3.5, 4.0 and 4.1    |
+| `run-spark-4.1-hive-tests` | Spark SQL tests against Spark 4.1, sql_hive only      |
+| `run-spark-3.5-tests`      | Spark SQL tests against Spark 3.5                     |
+| `run-spark-4.0-tests`      | Spark SQL tests against Spark 4.0                     |
+| `run-spark-4.2-tests`      | Spark SQL tests against Spark 4.2                     |
+| `run-iceberg-tests`        | Iceberg Spark SQL tests against 1.9 and 1.10          |
 
 For a queue-tier suite the label only brings the run forward; the queue would have run it anyway
 before the change landed. For a nightly-tier suite the label is what gets a verdict _before_ the
@@ -280,9 +280,9 @@ does not cover. Some examples:
   `run-spark-4.2-tests` run it against the others
 - code under `spark/src/main/spark-3.5/`, `spark-4.0/` or the shared `spark-3.x/`
   directory, or any change to `CometExprShim` and friends; `run-all-spark-profiles` runs the Comet
-  test suites against every runtime-enabled Spark profile rather than 4.1 alone (the Lint Java
-  matrix already compiles every Spark profile, including lint-only profiles such as Spark 4.3,
-  when the Linux build runs, so this is for runtime differences)
+  test suites against every Spark profile rather than 4.1 alone (the Lint Java
+  matrix already compiles every Spark profile when the Linux build runs, so
+  this is for runtime differences)
 - a change to a Spark SQL diff under `dev/diffs/`
 - anything that touches Hive table support, `InsertIntoHiveTable`, or the `sql/hive` parts of
   the 4.1 diff
