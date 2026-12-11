@@ -31,7 +31,7 @@ import org.apache.spark.sql.types.NullType
 
 import org.apache.comet.{CometConf, ConfigEntry}
 import org.apache.comet.CometSparkSessionExtensions.withFallbackReason
-import org.apache.comet.iceberg.{IcebergReflection, IcebergStorageSchemes, PositionDeltaWrite, ReplaceDataWrite}
+import org.apache.comet.iceberg.{IcebergReflection, IcebergStorageSchemes, PlainIcebergWrite, PositionDeltaWrite, ReplaceDataWrite}
 import org.apache.comet.objectstore.NativeConfig
 import org.apache.comet.serde.{CometOperatorSerde, Compatible, OperatorOuterClass, SupportLevel, Unsupported}
 import org.apache.comet.serde.OperatorOuterClass.Operator
@@ -1329,15 +1329,29 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
    * shuffle directly is a sink whose native operator is a `ShuffleScan` (see
    * `CometExchangeSink`). The write takes that `ShuffleScan` as its own leaf, so the shuffle
    * blocks are decoded inside the write's plan instead of in the JVM, and are not exported and
-   * imported again over FFI. Any other child is read through an FFI `Scan` of its batches.
+   * imported again over FFI. A plain write over a native Iceberg scan, directly or through
+   * projections that only select its columns, takes that native plan as its input in the same
+   * way, so the scan's batches go to the writer inside one native plan (see
+   * `CometIcebergWriteExec.scanReadByWrite`). Any other child is read through an FFI `Scan` of
+   * its batches.
    */
   private def buildInputScan(
       op: IcebergWriteExec,
       childOp: Seq[Operator]): Option[OperatorOuterClass.Operator] =
     childOp match {
       case Seq(child) if child.hasShuffleScan => Some(child)
+      case Seq(child) if readsIcebergScan(op) => Some(child)
       case _ => buildFfiScan(op)
     }
+
+  /**
+   * Whether the write's native plan reads its child's native plan, down to the `IcebergScan`,
+   * itself. `CometIcebergWriteExec` then runs it with the scan's per-partition file tasks. A
+   * `ReplaceData` write is left out because its projection would not line up with the plan's
+   * metrics.
+   */
+  private def readsIcebergScan(op: IcebergWriteExec): Boolean =
+    op.dispatch == PlainIcebergWrite && CometIcebergWriteExec.scanReadByWrite(op.child).isDefined
 
   private def buildFfiScan(op: IcebergWriteExec): Option[OperatorOuterClass.Operator] = {
     val scan = NativeWriteUtils.buildFfiScan(op.child, op.id)

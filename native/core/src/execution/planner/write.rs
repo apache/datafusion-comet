@@ -52,10 +52,13 @@ impl OperatorBuilder for IcebergWriteBuilder {
         assert_eq!(children.len(), 1);
         let (scans, shuffle_scans, child) =
             planner.create_plan(&children[0], inputs, partition_count)?;
-        let exec = Arc::new(IcebergWriteExec::try_new(
-            Arc::clone(&child.native_plan),
-            iceberg_write.clone(),
-        )?);
+        // An input with no JVM-fed leaf, such as a native Iceberg scan, runs ahead of the writer on
+        // a Tokio task of its own.
+        let native_input = scans.is_empty() && shuffle_scans.is_empty();
+        let exec = Arc::new(
+            IcebergWriteExec::try_new(Arc::clone(&child.native_plan), iceberg_write.clone())?
+                .with_native_input(native_input),
+        );
 
         Ok((
             scans,

@@ -47,7 +47,7 @@ use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::{
     Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet, Time,
 };
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::stream::{RecordBatchReceiverStream, RecordBatchStreamAdapter};
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
     PlanProperties, SendableRecordBatchStream,
@@ -741,6 +741,10 @@ pub struct IcebergWriteExec {
     output_schema: SchemaRef,
     plan_properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
+    /// Whether `input` reads nothing from the JVM, such as a native Iceberg scan the write reads
+    /// in its own plan. `execute` then runs the input on a Tokio task of its own (see
+    /// `spawn_input`).
+    native_input: bool,
 }
 
 impl IcebergWriteExec {
@@ -779,7 +783,20 @@ impl IcebergWriteExec {
             output_schema,
             plan_properties,
             metrics: ExecutionPlanMetricsSet::new(),
+            native_input: false,
         })
+    }
+
+    /// Marks `input` as reading nothing from the JVM (see the `native_input` field).
+    pub fn with_native_input(mut self, native_input: bool) -> Self {
+        self.native_input = native_input;
+        self
+    }
+
+    /// Whether `execute` runs the input on a Tokio task of its own, so the write itself stays on
+    /// the Spark task thread (see `execute_plan` in `jni_api.rs`).
+    pub fn spawns_input(&self) -> bool {
+        self.native_input
     }
 
     fn compute_properties(
@@ -842,6 +859,7 @@ impl ExecutionPlan for IcebergWriteExec {
             output_schema: Arc::clone(&self.output_schema),
             plan_properties: Arc::clone(&self.plan_properties),
             metrics: self.metrics.clone(),
+            native_input: self.native_input,
         }))
     }
 
@@ -854,6 +872,7 @@ impl ExecutionPlan for IcebergWriteExec {
         let reservation =
             write_consumer(partition, self.writer_mode).register(context.memory_pool());
         let input_stream = self.input.execute(partition, context)?;
+        let native_input = self.native_input;
         let common = Arc::clone(&self.common);
         let iceberg_schema = Arc::clone(&self.iceberg_schema);
         let partition_spec = Arc::clone(&self.partition_spec);
@@ -864,6 +883,12 @@ impl ExecutionPlan for IcebergWriteExec {
         let output_schema = Arc::clone(&self.output_schema);
 
         let task = async move {
+            // Spawned here rather than in `execute`, which can run outside the Tokio runtime.
+            let input_stream = if native_input {
+                spawn_input(input_stream)
+            } else {
+                input_stream
+            };
             let (data_files, mut abort_guard) = run_write_task(
                 input_stream,
                 Arc::clone(&common),
@@ -957,6 +982,29 @@ impl WriteMetrics {
                 .counter("files_closed_early", partition),
         }
     }
+}
+
+/// Runs `input` on a Tokio task of its own, which hands its batches to the returned stream through
+/// a channel of two. A native input then decodes ahead on a Tokio worker while the writer encodes
+/// on the Spark task thread. That is the overlap the input had when it ran as a plan of its own,
+/// whose `BatchProducer` (see `jni_api.rs`) used the same capacity, and the writer read it over
+/// FFI. The task is aborted when the returned stream is dropped.
+fn spawn_input(input: SendableRecordBatchStream) -> SendableRecordBatchStream {
+    use futures::StreamExt;
+
+    let mut builder = RecordBatchReceiverStream::builder(input.schema(), 2);
+    let tx = builder.tx();
+    builder.spawn(async move {
+        let mut input = input;
+        while let Some(batch) = input.next().await {
+            // A closed channel means the writer stopped reading, so the rest is not needed.
+            if tx.send(batch).await.is_err() {
+                break;
+            }
+        }
+        Ok(())
+    });
+    builder.build()
 }
 
 /// One-shot per-task write coroutine. Builds the iceberg-rust writer stack, decorates each input

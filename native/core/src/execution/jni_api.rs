@@ -129,7 +129,7 @@ pub(crate) use crate::execution::memory_pools::{create_memory_pool, running_nati
 use crate::execution::memory_pools::{
     overcommit, parse_memory_pool_config, MemoryPoolConfig, PlanMemoryPool,
 };
-use crate::execution::operators::{ScanExec, ShuffleScanExec};
+use crate::execution::operators::{IcebergWriteExec, ScanExec, ShuffleScanExec};
 use crate::execution::shuffle::{
     decode_remote_shuffle_batch, read_ipc_compressed, CompressionCodec, ShuffleWriterExec,
 };
@@ -1629,7 +1629,16 @@ fn execute_plan(
         // so we should always execute partition 0.
         let stream = root_op.native_plan.execute(0, task_ctx)?;
 
-        if exec_context.scans.is_empty() && exec_context.shuffle_scans.is_empty() {
+        // A native Iceberg write that runs its native input on a Tokio task of its own stays on
+        // this thread, so the input decodes on a Tokio worker while the write encodes here.
+        let write_spawns_input = root_op
+            .native_plan
+            .downcast_ref::<IcebergWriteExec>()
+            .is_some_and(IcebergWriteExec::spawns_input);
+        if exec_context.scans.is_empty()
+            && exec_context.shuffle_scans.is_empty()
+            && !write_spawns_input
+        {
             // No JVM data sources — spawn onto tokio so the executor
             // thread parks in blocking_recv instead of busy-polling.
             exec_context.batch_producer = Some(BatchProducer::spawn(&get_runtime(), stream));
