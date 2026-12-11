@@ -275,6 +275,11 @@ Casting a `DecimalType` with a negative scale, which Spark only creates when
 or `LongType` is not supported in Rust in any eval mode. The Rust kernels cannot handle a negative
 scale, so Comet runs Spark's own code-generated cast instead.
 
+## TimeType Casts (Spark 4.1+)
+
+The `time` -> `time` cell in the tables below shows `-` for same-precision identity casts. Casts
+between different `TimeType` precisions are `Unsupported` (`U`).
+
 ## Legacy Mode
 
 <!--BEGIN:CAST_LEGACY_TABLE-->

@@ -30,6 +30,7 @@ import org.apache.arrow.vector.{BaseLargeVariableWidthVector, BitVectorHelper, F
 import org.apache.arrow.vector.complex.{ListVector, StructVector}
 import org.apache.arrow.vector.dictionary.{Dictionary, DictionaryProvider}
 import org.apache.arrow.vector.ipc.message.ArrowFieldNode
+import org.apache.arrow.vector.types.TimeUnit
 import org.apache.arrow.vector.types.pojo.{ArrowType, DictionaryEncoding, Field, FieldType}
 import org.apache.spark.SparkException
 import org.apache.spark.sql.CometTestBase
@@ -39,6 +40,7 @@ import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
 import org.apache.spark.util.io.ChunkedByteBuffer
 
 import org.apache.comet.CometArrowAllocator
+import org.apache.comet.CometSparkSessionExtensions.isSpark41Plus
 import org.apache.comet.vector.CometVector
 
 class UtilsSuite extends CometTestBase {
@@ -499,6 +501,18 @@ class UtilsSuite extends CometTestBase {
       Seq(firstProvider, secondProvider).foreach(_.lookup(7L).getVector.close())
     }
     assert(CometArrowAllocator.getAllocatedMemory == before)
+  }
+
+  test("defaultTimeType matches Spark version and fromArrowType") {
+    val arrowTime = new ArrowType.Time(TimeUnit.NANOSECOND, 64)
+    if (isSpark41Plus) {
+      val dt = Utils.defaultTimeType.getOrElse(fail("Expected TimeType on Spark 4.1+"))
+      assert(Utils.isTimeType(dt))
+      assert(Utils.fromArrowType(arrowTime) == dt)
+    } else {
+      assert(Utils.defaultTimeType.isEmpty)
+      intercept[UnsupportedOperationException](Utils.fromArrowType(arrowTime))
+    }
   }
 
   /** A dictionary-encoded index column holding the one entry of a dictionary holding `value`. */
