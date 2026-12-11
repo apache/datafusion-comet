@@ -453,6 +453,19 @@ object CometConf extends ShimCometConf {
         s"over a Comet shuffle. Supports a single column or coalesce expression. $TUNING_GUIDE.")
       .booleanConf
       .createWithDefault(false)
+  val COMET_EXEC_SORT_AGGREGATE_DROP_INPUT_SORT_ENABLED: ConfigEntry[Boolean] =
+    conf("spark.comet.exec.sortAggregate.dropInputSort.enabled")
+      .category(CATEGORY_EXEC)
+      .doc("Whether a partial sort aggregate running in Comet under a shuffle drops the " +
+        "grouping-key sort Spark puts below it. Spark plans a sort aggregate when its " +
+        "cannot hold a value, for example a string `min` or `max`, and needs the sort only for " +
+        "that buffer. The Rust-implemented aggregate hashes its groups, so a partial aggregate " +
+        "under a shuffle runs on its unsorted input. Aggregates whose result depends on input " +
+        "order (`first`, `last`, `collect_list`, `listagg`) keep the sort. Fastest when each " +
+        "task sees many rows per group; with only a few rows per group over millions of groups " +
+        "it can be slower than sorting first, so leave it off for such queries.")
+      .booleanConf
+      .createWithDefault(false)
   val COMET_EXEC_EXISTENCE_JOIN_ENABLED: ConfigEntry[Boolean] =
     conf("spark.comet.exec.existenceJoin.enabled")
       .category(CATEGORY_ENABLE_EXEC)
