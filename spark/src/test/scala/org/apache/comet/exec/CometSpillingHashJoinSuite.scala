@@ -20,10 +20,11 @@
 package org.apache.comet.exec
 
 import org.apache.spark.SparkException
-import org.apache.spark.sql.{CometTestBase, DataFrame}
+import org.apache.spark.sql.{CometTestBase, DataFrame, Encoder, Encoders}
 import org.apache.spark.sql.comet.{CometBroadcastHashJoinExec, CometHashJoinExec}
 import org.apache.spark.sql.execution.{ProjectExec, SparkPlan}
-import org.apache.spark.sql.functions.{first, last, max, min}
+import org.apache.spark.sql.expressions.Aggregator
+import org.apache.spark.sql.functions.{col, first, last, max, min, udaf}
 import org.apache.spark.sql.internal.SQLConf
 
 import org.apache.comet.CometConf
@@ -258,6 +259,14 @@ class CometSpillingHashJoinSuite extends CometTestBase {
                 val row = firstLast.collect().head
                 assert(row.get(0) == row.get(2) && row.get(1) == row.get(3))
                 assert(spillEnabled(firstLast) == Seq(false))
+
+                // A user-defined aggregate is taken to read the order too.
+                val sorted = sql("SELECT /*+ MERGE(a, b), SHUFFLE_HASH(c) */ a._1 FROM a " +
+                  "JOIN b ON a._1 = b._1 JOIN c ON a._1 = c._1")
+                  .sortWithinPartitions("_1")
+                  .agg(udaf(ArrivesSorted, Encoders.scalaInt)(col("_1")))
+                assert(sorted.collect().head.getBoolean(0))
+                assert(spillEnabled(sorted) == Seq(false))
               }
             }
           }
@@ -291,4 +300,16 @@ class CometSpillingHashJoinSuite extends CometTestBase {
       }
     }
   }
+}
+
+/** Whether its input arrives in ascending order, as seen by one partition's aggregate. */
+private object ArrivesSorted extends Aggregator[Int, (Int, Boolean), Boolean] {
+  override def zero: (Int, Boolean) = (Int.MinValue, true)
+  override def reduce(b: (Int, Boolean), k: Int): (Int, Boolean) = (k, b._2 && b._1 <= k)
+  override def merge(a: (Int, Boolean), b: (Int, Boolean)): (Int, Boolean) =
+    (math.max(a._1, b._1), a._2 && b._2)
+  override def finish(b: (Int, Boolean)): Boolean = b._2
+  override def bufferEncoder: Encoder[(Int, Boolean)] =
+    Encoders.tuple(Encoders.scalaInt, Encoders.scalaBoolean)
+  override def outputEncoder: Encoder[Boolean] = Encoders.scalaBoolean
 }

@@ -101,8 +101,9 @@ core DataFusion operators (joins, aggregates, window) made in support of Comet a
 
 ## Spillable Hash Join
 
-Comet's shuffled hash join spills its build side to disk when it does not fit in memory ([#2545]), as described in
-[Spilling Shuffled Hash Join](spilling-hash-join-design.md). The next step is to measure
+With `spark.comet.exec.hashJoin.spill.enabled`, Comet's shuffled hash join spills its build side to disk when it does
+not fit in memory ([#2545]), as described in [Spilling Shuffled Hash Join](spilling-hash-join-design.md). The next step
+is to measure
 `spark.comet.exec.forceShuffledHashJoin` at realistic memory sizes, to decide whether Comet can replace sort-merge
 joins with hash joins by default. A design for spilling in DataFusion's `HashJoinExec` is proposed upstream in
 [datafusion #24768].

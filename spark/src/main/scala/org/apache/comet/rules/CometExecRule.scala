@@ -235,9 +235,31 @@ object CometExecRule {
   val JOIN_ORDER_UNUSED_TAG: org.apache.spark.sql.catalyst.trees.TreeNodeTag[Unit] =
     org.apache.spark.sql.catalyst.trees.TreeNodeTag[Unit]("comet.joinOrderUnused")
 
-  /** Aggregate functions whose result can depend on the order of their input rows. */
-  val ORDER_SENSITIVE_AGGREGATES: Set[String] =
-    Set("First", "Last", "CollectList", "CollectSet", "ListAgg", "MaxBy", "MinBy", "Mode")
+  /**
+   * Aggregate functions whose result does not depend on the order of their input rows. Any other
+   * aggregate, including a new or user-defined one, is taken to read its input in order.
+   */
+  val ORDER_INSENSITIVE_AGGREGATES: Set[String] = Set(
+    "Count",
+    "Sum",
+    "Average",
+    "Min",
+    "Max",
+    "BitAndAgg",
+    "BitOrAgg",
+    "BitXorAgg",
+    "StddevPop",
+    "StddevSamp",
+    "VariancePop",
+    "VarianceSamp",
+    "Corr",
+    "CovPopulation",
+    "CovSample",
+    "Kurtosis",
+    "Skewness",
+    "Percentile",
+    "HyperLogLogPlusPlus",
+    "BloomFilterAggregate")
 }
 
 /**
@@ -1842,12 +1864,13 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
 
   /**
    * Whether an aggregate's result can depend on the order of its input rows, as that of `first`,
-   * `last`, `collect_list` or `max_by` can. Matched by name, because some of these functions
-   * exist only in some Spark versions.
+   * `collect_list`, `max_by` or a user-defined aggregate can. Only the functions in
+   * `ORDER_INSENSITIVE_AGGREGATES` are taken not to, matched by name because some exist only in
+   * some Spark versions.
    */
   private def readsInputOrder(aggregates: Seq[AggregateExpression]): Boolean =
     aggregates.exists(agg =>
-      CometExecRule.ORDER_SENSITIVE_AGGREGATES.contains(
+      !CometExecRule.ORDER_INSENSITIVE_AGGREGATES.contains(
         agg.aggregateFunction.getClass.getSimpleName))
 
   /**

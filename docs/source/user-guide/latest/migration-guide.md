@@ -57,6 +57,29 @@ Treat setting one of these keys as a temporary measure. If you find you cannot s
 legacy behavior, please open an issue describing your use case so it can be considered before the
 key is removed.
 
+## Upgrading to Comet 1.4.0
+
+Comet `1.4.0` makes no behavior changes that need a `spark.comet.legacy.*` key. The changes below
+need none either, but check whether any of them applies to your deployment.
+
+### Shuffled Hash Joins Can Spill
+
+With `spark.comet.exec.hashJoin.spill.enabled=true`, a shuffled hash join that runs in Comet spills
+its build side to disk when it does not fit in memory, instead of failing the task. This applies to
+the shuffled hash joins that Spark plans, and to the ones that
+`spark.comet.exec.forceShuffledHashJoin` makes. The key is off by default, and a join runs as in
+`1.3`. Because a spilling join reserves memory that the join of `1.3` held without reserving, such
+as the concatenated copy of its build side, a build side that only just fitted can spill. A join
+whose output order an operator above may read does not spill, and runs as before. An inner join
+whose probe rows match many build rows each can also switch to a sort-merge join for the rest of
+its input.
+
+With `spark.comet.exec.forceShuffledHashJoin`, a sort-merge join whose sorted output an operator
+above reads now stays a sort-merge join when that operator is not converted itself, instead of
+being converted and having its output sorted again. This does not depend on
+`spark.comet.exec.hashJoin.spill.enabled`. See
+[Spilling Shuffled Hash Joins](tuning/operators.md#spilling-shuffled-hash-joins).
+
 ## Upgrading to Comet 1.3.0
 
 Comet `1.3.0` makes no behavior changes that need a `spark.comet.legacy.*` key. The changes below
@@ -116,24 +139,6 @@ hold the whole of the task's share. To avoid either, give the executors more off
 lower `spark.comet.batchSize`, or leave every limit to Spark by setting
 `spark.comet.exec.memoryPool=greedy_unified`. See
 [Configuring Comet Memory](tuning/memory.md#configuring-comet-memory).
-
-### Shuffled Hash Joins Can Spill
-
-With `spark.comet.exec.hashJoin.spill.enabled=true`, a shuffled hash join that runs in Comet spills
-its build side to disk when it does not fit in memory, instead of failing the task. This applies to
-the shuffled hash joins that Spark plans, and to the ones that
-`spark.comet.exec.forceShuffledHashJoin` makes. The key is off by default, and a join runs as in
-`1.2`. Because a spilling join reserves memory that the join of `1.2` held without reserving, such
-as the concatenated copy of its build side, a build side that only just fitted can spill. A join
-whose output order an operator above may read does not spill, and runs as before. An inner join
-whose probe rows match many build rows each can also switch to a sort-merge join for the rest of
-its input.
-
-With `spark.comet.exec.forceShuffledHashJoin`, a sort-merge join whose sorted output an operator
-above reads now stays a sort-merge join when that operator is not converted itself, instead of
-being converted and having its output sorted again. This does not depend on
-`spark.comet.exec.hashJoin.spill.enabled`. See
-[Spilling Shuffled Hash Joins](tuning/operators.md#spilling-shuffled-hash-joins).
 
 ## Upgrading to Comet 1.2.0
 
