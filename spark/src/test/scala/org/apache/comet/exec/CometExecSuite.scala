@@ -1370,8 +1370,8 @@ class CometExecSuite extends CometTestBase {
 
   // A scan Comet bridges into Arrow sits in CometScanWrapper.originalPlan, not among the
   // children, while the rule converts the operators above it. Its DPP subquery still has to be
-  // rewritten: under AQE, or Spark's PlanAdaptiveDynamicPruningFilters drops the pruning
-  // (#4145); without AQE, or the subquery cannot reuse the join's Comet broadcast.
+  // rewritten: under AQE, or Spark's PlanAdaptiveDynamicPruningFilters drops the pruning;
+  // without AQE, or the subquery cannot reuse the join's Comet broadcast.
   test("DPP: scan bridged by CometSparkToColumnarExec keeps DPP") {
     withTempDir { dir =>
       val path = dir.getAbsolutePath
@@ -1441,7 +1441,7 @@ class CometExecSuite extends CometTestBase {
     }
   }
 
-  // The V2 form of the test above (#4145): a DSv2 scan bridged by CometSparkToColumnarExec keeps
+  // The V2 form of the test above: a DSv2 scan bridged by CometSparkToColumnarExec keeps
   // its DPP subquery in runtimeFilters, which the rule must rewrite inside the bridge too.
   test("DPP: V2 BatchScan bridged by CometSparkToColumnarExec keeps DPP") {
     import testImplicits._
@@ -1506,6 +1506,62 @@ class CometExecSuite extends CometTestBase {
       } finally {
         sql("DROP TABLE IF EXISTS testcat.dpp_bridged_fact_v2")
         sql("DROP TABLE IF EXISTS testcat.dpp_bridged_dim_v2")
+      }
+    }
+  }
+
+  // Without AQE, a bridged scan under a join that stays on Spark keeps Spark's DPP subquery, so
+  // the subquery reuses the join's BroadcastExchangeExec rather than broadcasting the dimension
+  // a second time through Comet.
+  test("DPP: scan bridged under a Spark broadcast join keeps non-AQE broadcast reuse") {
+    withTempDir { dir =>
+      val path = dir.getAbsolutePath
+      withSQLConf(CometConf.COMET_EXEC_ENABLED.key -> "false") {
+        spark
+          .range(100)
+          .selectExpr("cast(id % 10 as int) as store_id", "cast(id as int) as amount")
+          .write
+          .partitionBy("store_id")
+          .parquet(s"$path/fact")
+        spark
+          .range(10)
+          .selectExpr("cast(id as int) as store_id", "cast(id as string) as country")
+          .write
+          .parquet(s"$path/dim")
+      }
+
+      withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        CometConf.COMET_EXEC_BROADCAST_HASH_JOIN_ENABLED.key -> "false",
+        CometConf.COMET_NATIVE_SCAN_ENABLED.key -> "false",
+        CometConf.COMET_CONVERT_FROM_PARQUET_ENABLED.key -> "true") {
+        spark.read.parquet(s"$path/fact").createOrReplaceTempView("dpp_spark_join_fact")
+        spark.read.parquet(s"$path/dim").createOrReplaceTempView("dpp_spark_join_dim")
+
+        val df = spark.sql("""SELECT f.amount, f.store_id
+            |FROM dpp_spark_join_fact f JOIN dpp_spark_join_dim d ON f.store_id = d.store_id
+            |WHERE d.country = '3'""".stripMargin)
+        val (_, cometPlan) = checkSparkAnswer(df)
+
+        assert(
+          collect(cometPlan) { case j: BroadcastHashJoinExec => j }.size == 1,
+          s"expected the join to stay on Spark:\n${cometPlan.treeString}")
+        assert(
+          collectWithSubqueries(cometPlan) { case s: CometSubqueryBroadcastExec => s }.isEmpty,
+          s"expected the DPP subquery to stay on Spark:\n${cometPlan.treeString}")
+        assert(
+          collectWithSubqueries(cometPlan) { case e: ReusedExchangeExec => e }.size == 1,
+          s"expected the join's broadcast to be reused:\n${cometPlan.treeString}")
+        val pruned = collect(cometPlan) {
+          case s: FileSourceScanExec
+              if s.partitionFilters.exists(_.isInstanceOf[DynamicPruningExpression]) =>
+            s
+        }
+        assert(pruned.size == 1, s"expected one DPP scan:\n${cometPlan.treeString}")
+        // The dimension filter keeps store 3 only, so DPP reads 1 of the 10 partitions.
+        assert(
+          pruned.head.metrics("numPartitions").value == 1,
+          s"expected DPP to prune to 1 partition:\n${cometPlan.treeString}")
       }
     }
   }
