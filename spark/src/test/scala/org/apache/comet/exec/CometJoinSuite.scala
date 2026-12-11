@@ -37,7 +37,7 @@ import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
 import org.apache.spark.sql.catalyst.expressions.{And, Ascending, AttributeReference, BoundReference, Cast, Coalesce, Descending, DynamicPruningExpression, Expression, IsNotNull, Literal, SortOrder}
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
 import org.apache.spark.sql.catalyst.plans.{Inner, JoinType, LeftOuter, LeftSemi}
-import org.apache.spark.sql.catalyst.plans.logical.{HintInfo, Join, JoinHint, LogicalPlan, NO_BROADCAST_HASH, PREFER_SHUFFLE_HASH}
+import org.apache.spark.sql.catalyst.plans.logical.{HintInfo, Join, JoinHint, LogicalPlan, NO_BROADCAST_HASH}
 import org.apache.spark.sql.catalyst.plans.physical.SinglePartition
 import org.apache.spark.sql.comet.{CometBroadcastExchangeExec, CometBroadcastHashJoinExec, CometBroadcastNestedLoopJoinExec, CometCartesianProductExec, CometFilterExec, CometHashJoin, CometHashJoinExec, CometNativeScanExec, CometProjectExec, CometRangeExec, CometSampleExec, CometSortExec, CometSortMergeJoinExec, CometSparkToColumnarExec, CometUnionExec, CometWindowExec, CometWindowGroupLimitExec}
 import org.apache.spark.sql.comet.execution.shuffle.CometShuffleExchangeExec
@@ -55,6 +55,7 @@ import org.apache.comet.{CometConf, CometExecIterator, CometExplainInfo, Extende
 import org.apache.comet.CometSparkSessionExtensions.{hasFallbackReason, isSpark40Plus}
 import org.apache.comet.rules.CometShuffledHashJoinStrategy
 import org.apache.comet.serde.OperatorOuterClass
+import org.apache.comet.shims.ShimJoinHints
 
 class CometJoinSuite extends CometTestBase {
 
@@ -1662,6 +1663,9 @@ class CometJoinSuite extends CometTestBase {
   }
 
   test("forceShuffledHashJoin builds on the side AQE's PREFER_SHUFFLE_HASH hint names") {
+    assume(
+      ShimJoinHints.preferShuffleHash.isDefined,
+      "Spark 4.3 removed the PREFER_SHUFFLE_HASH hint")
     // Every shuffle partition of the right side fits a local hash map, so AQE hints that side on
     // re-plan. The skewed left side is smaller in all, so the strategy would build on it otherwise.
     var hints = Seq.empty[JoinHint]
@@ -1675,7 +1679,7 @@ class CometJoinSuite extends CometTestBase {
       }
     }
     def isPreferred(hint: Option[HintInfo]): Boolean =
-      hint.exists(_.strategy.contains(PREFER_SHUFFLE_HASH))
+      hint.exists(h => ShimJoinHints.preferShuffleHash.exists(h.strategy.contains))
     withSQLConf(
       SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
       SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
@@ -1711,11 +1715,8 @@ class CometJoinSuite extends CometTestBase {
 
   test("forceShuffledHashJoin builds on the one buildable side PREFER_SHUFFLE_HASH names") {
     // tbl_b is the smaller table, so with no hint, or both sides hinted, the strategy builds on
-    // it. A LEFT ANTI join cannot build on its left side, so a hint there changes nothing.
-    val prefer = Some(HintInfo(strategy = Some(PREFER_SHUFFLE_HASH)))
-    val left = JoinHint(prefer, None)
-    val right = JoinHint(None, prefer)
-    val both = JoinHint(prefer, prefer)
+    // it. A LEFT ANTI join cannot build on its left side, so a hint there changes nothing. The
+    // hinted rows run only where Spark has the hint.
     withSQLConf(
       CometConf.COMET_FORCE_SHJ.key -> "true",
       CometConf.COMET_FORCE_SHJ_MAX_BUILD_SIZE.key -> "-1",
@@ -1731,14 +1732,21 @@ class CometJoinSuite extends CometTestBase {
         val bigFirst = "SELECT * FROM tbl_a JOIN tbl_b ON tbl_a._2 = tbl_b._1"
         val smallFirst = "SELECT * FROM tbl_b JOIN tbl_a ON tbl_a._2 = tbl_b._1"
         val anti = "SELECT * FROM tbl_a LEFT ANTI JOIN tbl_b ON tbl_a._2 = tbl_b._1"
-        for ((query, hint, expected) <- Seq(
-            (bigFirst, JoinHint.NONE, BuildRight),
+        val hinted = ShimJoinHints.preferShuffleHash.toSeq.flatMap { p =>
+          val prefer = Some(HintInfo(strategy = Some(p)))
+          val left = JoinHint(prefer, None)
+          val right = JoinHint(None, prefer)
+          val both = JoinHint(prefer, prefer)
+          Seq(
             (bigFirst, left, BuildLeft),
             (bigFirst, both, BuildRight),
-            (smallFirst, JoinHint.NONE, BuildLeft),
             (smallFirst, right, BuildRight),
             (smallFirst, both, BuildLeft),
-            (anti, left, BuildRight))) {
+            (anti, left, BuildRight))
+        }
+        for ((query, hint, expected) <- Seq(
+            (bigFirst, JoinHint.NONE, BuildRight),
+            (smallFirst, JoinHint.NONE, BuildLeft)) ++ hinted) {
           assert(buildSide(query, hint) == Seq(expected), s"$query $hint")
         }
       }

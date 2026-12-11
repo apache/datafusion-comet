@@ -24,7 +24,7 @@ import org.apache.spark.sql.catalyst.expressions.RowOrdering
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
 import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, LeftSemi}
-import org.apache.spark.sql.catalyst.plans.logical.{Join, JoinHint, JoinStrategyHint, LogicalPlan}
+import org.apache.spark.sql.catalyst.plans.logical.{HintInfo, Join, JoinHint, JoinStrategyHint, LogicalPlan}
 import org.apache.spark.sql.execution.{SparkPlan, SparkStrategy}
 import org.apache.spark.sql.execution.adaptive.{BroadcastQueryStageExec, LogicalQueryStage}
 import org.apache.spark.sql.execution.joins.{ShuffledHashJoinExec, SortMergeJoinExec}
@@ -32,7 +32,7 @@ import org.apache.spark.sql.internal.SQLConf
 
 import org.apache.comet.CometConf
 import org.apache.comet.CometSparkSessionExtensions.{isCometLoaded, withFallbackReason, withInfo}
-import org.apache.comet.shims.ShimJoinSelection
+import org.apache.comet.shims.{ShimJoinHints, ShimJoinSelection}
 
 /**
  * Plans a ShuffledHashJoinExec in place of a SortMergeJoinExec, before EnsureRequirements and
@@ -100,8 +100,8 @@ case class CometShuffledHashJoinStrategy(session: SparkSession)
     case _ => false
   }
 
-  // AQE's NO_BROADCAST_HASH and PREFER_SHUFFLE_HASH are outside JoinStrategyHint.strategies, so
-  // the join stays with this strategy, which builds on the side PREFER_SHUFFLE_HASH names.
+  // AQE's NO_BROADCAST_HASH and (Spark 4.2 and earlier) PREFER_SHUFFLE_HASH are outside
+  // JoinStrategyHint.strategies, so the join stays here, built on the side the latter names.
   private def hasStrategyHint(hint: JoinHint): Boolean =
     Seq(hint.leftHint, hint.rightHint).exists(
       _.exists(_.strategy.exists(JoinStrategyHint.strategies.contains)))
@@ -121,8 +121,8 @@ case class CometShuffledHashJoinStrategy(session: SparkSession)
   private def buildSide(join: Join): Option[BuildSide] = {
     val leftBuildable = canBuildShuffledHashJoinLeft(join.joinType)
     val rightBuildable = canBuildShuffledHashJoinRight(join.joinType)
-    val leftHinted = leftBuildable && hintToPreferShuffleHashJoinLeft(join.hint)
-    val rightHinted = rightBuildable && hintToPreferShuffleHashJoinRight(join.hint)
+    val leftHinted = leftBuildable && isPreferred(join.hint.leftHint)
+    val rightHinted = rightBuildable && isPreferred(join.hint.rightHint)
     if (leftHinted != rightHinted) {
       Some(if (leftHinted) BuildLeft else BuildRight)
     } else if (leftBuildable && rightBuildable) {
@@ -135,6 +135,9 @@ case class CometShuffledHashJoinStrategy(session: SparkSession)
       None
     }
   }
+
+  private def isPreferred(side: Option[HintInfo]): Boolean =
+    ShimJoinHints.preferShuffleHash.exists(p => side.exists(_.strategy.contains(p)))
 
   private def optimalBuildSide(join: Join): BuildSide = {
     val leftSize = join.left.stats.sizeInBytes
