@@ -28,7 +28,7 @@ import org.apache.spark.sql.execution.metric.SQLLastAttemptMetrics
 
 import org.apache.comet.CometConf
 
-/** Spark 4.2's last-attempt metrics over a relation cached in Comet's format. */
+/** Spark 4.2+ last-attempt metrics over a relation cached in Comet's format. */
 class CometInMemoryCacheLastAttemptMetricSuite extends CometTestBase {
 
   import testImplicits._
