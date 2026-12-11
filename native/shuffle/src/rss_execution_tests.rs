@@ -27,12 +27,13 @@ use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::config::SessionConfig;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::expressions::{lit, Column};
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion::physical_plan::common::collect;
 use datafusion::physical_plan::{ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions};
 use datafusion::prelude::SessionContext;
 use datafusion_comet_jni_bridge::ShufflePartitionPusher;
+use datafusion_comet_spark_expr::murmur3::spark_compatible_murmur3_hash;
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 use std::sync::{Arc, Mutex};
@@ -204,7 +205,7 @@ fn rss_single_partition_preserves_complete_frames_and_codecs() {
 
         assert!(run_execution(&execution).unwrap().is_empty());
         let frames = pusher.frames();
-        assert_eq!(frames.len(), 2);
+        assert_eq!(frames.len(), 1);
         assert!(frames.iter().all(|(partition_id, _)| *partition_id == 0));
         assert_eq!(values_in_frames(&frames), (0..32).collect::<Vec<_>>());
         assert_eq!(metric_value(&execution, "input_batches"), 2);
@@ -312,10 +313,12 @@ fn rss_empty_schema_without_rows_does_not_push_frames() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
-fn rss_spill_pushes_remotely_without_reporting_disk_bytes() {
-    let batches = (0..6)
+fn rss_coalesces_spills_in_partition_order_without_reporting_disk_bytes() {
+    let mut batches = (0..6)
         .map(|index| int_batch(index * 512, 512))
         .collect::<Vec<_>>();
+    // The small tail reaches finish_partition alongside chunks from earlier spills.
+    batches.push(int_batch(3072, 16));
     let schema = batches[0].schema();
     let pusher = Arc::new(RecordingPusher::default());
     let execution = rss_execution(
@@ -325,21 +328,34 @@ fn rss_spill_pushes_remotely_without_reporting_disk_bytes() {
         pusher.clone(),
         CompressionCodec::Lz4Frame,
         1024 * 1024,
-        Some(256),
+        Some(4096),
     );
 
     run_execution(&execution).unwrap();
-    assert!(metric_value(&execution, "spill_count") > 0);
+    assert_eq!(metric_value(&execution, "spill_count"), 6);
     assert!(metric_value(&execution, "memory_spilled_bytes") > 0);
     assert_eq!(metric_value(&execution, "spilled_bytes"), 0);
-    let mut values = values_in_frames(&pusher.frames());
-    values.sort_unstable();
-    assert_eq!(values, (0..3072).collect::<Vec<_>>());
+    let mut by_partition: [Vec<_>; 4] = Default::default();
+    for frame in pusher.frames() {
+        by_partition[frame.0 as usize].push(frame);
+    }
+    for (pid, frames) in by_partition.iter().enumerate() {
+        let expected = (0i32..3088).filter(|row| {
+            let hash = spark_compatible_murmur3_hash(row.to_le_bytes(), 42) as i32;
+            hash.rem_euclid(4) == pid as i32
+        });
+        assert_eq!(
+            values_in_frames(frames),
+            expected.collect::<Vec<_>>(),
+            "partition {pid}"
+        );
+        assert_eq!(frames.len(), 1, "partition {pid}: six spills and a tail");
+    }
 }
 
 #[test]
 fn rss_preserves_typed_callback_failures_while_inserting() {
-    let batch = int_batch(0, 8);
+    let batch = int_batch(0, 8192);
     let execution = rss_execution(
         vec![batch.clone()],
         batch.schema(),
@@ -351,16 +367,17 @@ fn rss_preserves_typed_callback_failures_while_inserting() {
     );
 
     assert_original_callback_failure(run_execution(&execution).unwrap_err());
+    assert_eq!(metric_value(&execution, "input_batches"), 0);
 }
 
 #[test]
 fn rss_preserves_typed_callback_failures_while_finalizing_and_spilling() {
     for max_buffer_bytes in [None, Some(1)] {
-        let batch = int_batch(0, 64);
+        let batch = int_batch(0, 8192);
         let execution = rss_execution(
             vec![batch.clone()],
             batch.schema(),
-            CometPartitioning::Hash(vec![Arc::new(Column::new("value", 0))], 4),
+            CometPartitioning::Hash(vec![lit(1i32)], 4),
             Arc::new(ExternalFailingPusher),
             CompressionCodec::None,
             1024 * 1024,
@@ -368,6 +385,10 @@ fn rss_preserves_typed_callback_failures_while_finalizing_and_spilling() {
         );
 
         assert_original_callback_failure(run_execution(&execution).unwrap_err());
+        assert_eq!(
+            metric_value(&execution, "input_batches"),
+            usize::from(max_buffer_bytes.is_none())
+        );
     }
 }
 
