@@ -62,7 +62,7 @@ import org.apache.spark.sql.types._
 import org.apache.comet.{CometConf, CometExplainInfo, ConfigEntry, ExtendedExplainInfo}
 import org.apache.comet.CometConf.{COMET_SPARK_TO_ARROW_ENABLED, COMET_SPARK_TO_ARROW_SUPPORTED_OPERATOR_LIST}
 import org.apache.comet.CometSparkSessionExtensions._
-import org.apache.comet.rules.CometExecRule.{allExecs, copyLogicalLinks}
+import org.apache.comet.rules.CometExecRule.{allExecs, copyLogicalLinks, LeafConversionConfig}
 import org.apache.comet.serde._
 import org.apache.comet.serde.OperatorOuterClass.Operator
 import org.apache.comet.serde.operator._
@@ -214,6 +214,24 @@ object CometExecRule {
     "Comet converts a Text scan on a broadcast build side to Arrow only when " +
       s"${CometConf.COMET_CONVERT_FROM_TEXT_ENABLED.key}=true, because a Text " +
       "file can hold bytes that are not valid UTF-8"
+
+  /**
+   * The `spark.comet.convert` config of a leaf operator that has one of its own and is not a file
+   * scan. File scans have a config per format, and `CometScanRule` records why it does not scan
+   * them natively.
+   */
+  private[rules] object LeafConversionConfig {
+    def unapply(op: SparkPlan): Option[ConfigEntry[Boolean]] = op match {
+      case _: RangeExec => Some(CometConf.COMET_CONVERT_FROM_RANGE_ENABLED)
+      case _: InMemoryTableScanExec => Some(CometConf.COMET_CONVERT_FROM_IN_MEMORY_CACHE_ENABLED)
+      // Spark plans a OneRowRelation as an RDDScanExec before 4.1, so this precedes that case.
+      case _ if ShimCometOneRowRelation.isOneRowRelation(op) =>
+        Some(CometConf.COMET_CONVERT_FROM_ONE_ROW_RELATION_ENABLED)
+      case _: RDDScanExec => Some(CometConf.COMET_CONVERT_FROM_RDD_ENABLED)
+      case _: RowDataSourceScanExec => Some(CometConf.COMET_CONVERT_FROM_ROW_DATA_SOURCE_ENABLED)
+      case _ => None
+    }
+  }
 
   /**
    * Tag set on a scan leaf that sits on a broadcast join's build side. When
@@ -1709,16 +1727,14 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
             case _: TextScan => shouldConvertTextScan(conf, op)
             case _ => shouldBridgeUnsupportedScan(conf, op)
           }
-        case _: RangeExec =>
-          isConversionEnabled(conf, op, CometConf.COMET_CONVERT_FROM_RANGE_ENABLED)
-        case _: InMemoryTableScanExec =>
-          isConversionEnabled(conf, op, CometConf.COMET_CONVERT_FROM_IN_MEMORY_CACHE_ENABLED)
-        case _ if ShimCometOneRowRelation.isOneRowRelation(op) =>
-          isConversionEnabled(conf, op, CometConf.COMET_CONVERT_FROM_ONE_ROW_RELATION_ENABLED)
-        case _: RDDScanExec =>
-          isConversionEnabled(conf, op, CometConf.COMET_CONVERT_FROM_RDD_ENABLED)
-        case _: RowDataSourceScanExec =>
-          isConversionEnabled(conf, op, CometConf.COMET_CONVERT_FROM_ROW_DATA_SOURCE_ENABLED)
+        case LeafConversionConfig(entry) =>
+          isConversionEnabled(conf, op, entry) || {
+            withFallbackReason(
+              op,
+              s"Conversion of ${op.nodeName} to Arrow is disabled. " +
+                s"Set ${entry.key}=true to enable it.")
+            false
+          }
         // other leaf nodes
         case _: LeafExecNode =>
           isSparkToArrowEnabled(conf, op)
@@ -1727,6 +1743,10 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
           false
       }
     } else {
+      op match {
+        case LeafConversionConfig(_) => withFallbackReasons(op, fallbackReasons.toSet)
+        case _ =>
+      }
       false
     }
   }
