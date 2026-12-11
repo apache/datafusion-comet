@@ -589,7 +589,7 @@ The type-name conversion functions (`bigint`, `binary`, `boolean`, `date`, `deci
 | `levenshtein` | ✅ | Hybrid | Non-UTF8_BINARY collated input routes through the JVM codegen dispatcher; other input runs in Rust |
 | `locate` | ✅ | Codegen dispatch |  |
 | `lower` | ✅ | Hybrid |  |
-| `lpad` | ✅ | Hybrid | String inputs run in Rust with a column string and literal padding; literal strings and column padding use codegen dispatch. Binary inputs use codegen dispatch. |
+| `lpad` | ✅ | Hybrid | String inputs run in Rust with literal padding; column padding uses codegen dispatch. Binary inputs use codegen dispatch. |
 | `ltrim` | ✅ | Hybrid | Non-UTF8_BINARY collated input with a trim string routes through the JVM codegen dispatcher; other input runs in Rust |
 | `luhn_check` | ✅ | — | Runs in Rust via `StaticInvoke` (tests: luhn_check.sql) |
 | `mask` | ✅ | — | Routed through the JVM codegen dispatcher |
@@ -606,7 +606,7 @@ The type-name conversion functions (`bigint`, `binary`, `boolean`, `date`, `deci
 | `repeat` | ✅ | Native |  |
 | `replace` | ✅ | Hybrid | Runs in Rust by default for a direct string column with a non-empty, valid UTF-8 search literal and either a replacement literal (both at most 64 KiB) or a replacement column (search at most 256 bytes and at most 8 MiB when broadcast per batch), under UTF8_BINARY collation; other cases use the JVM codegen dispatcher by default |
 | `right` | ✅ | Native |  |
-| `rpad` | ✅ | Hybrid | String inputs run in Rust with a column string and literal padding; literal strings and column padding use codegen dispatch. Binary inputs use codegen dispatch. |
+| `rpad` | ✅ | Hybrid | String inputs run in Rust with literal padding; column padding uses codegen dispatch. Binary inputs use codegen dispatch. |
 | `rtrim` | ✅ | Hybrid | Non-UTF8_BINARY collated input with a trim string routes through the JVM codegen dispatcher; other input runs in Rust |
 | `soundex` | ✅ | Native |  |
 | `space` | ✅ | Native |  |
