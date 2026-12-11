@@ -52,7 +52,7 @@ use datafusion::physical_plan::{collect, ExecutionPlan};
 use datafusion::prelude::SessionConfig;
 use futures::{StreamExt, TryStreamExt};
 
-use super::fallback::{sort_batch_bytes, JoinProgress, ProbeHandoff};
+use super::fallback::{sort_batch_bytes, JoinProgress, ProbeHandoff, ProbeSort};
 use super::memory::hash_map_bytes;
 use super::source::batches_stream;
 use super::stream::{emits_build_rows_without_probe, emits_probe_rows_without_build};
@@ -1280,19 +1280,40 @@ fn join_progress(probe_rows: usize, matches: usize) -> MetricsSet {
 }
 
 /// An inner join switches only once it has reserved the memory to sort its build side, and to
-/// sort the probe batch it switches before, and reads its probe input on until then.
+/// sort the probe batch it switches before, and reads its probe input on until then. The probe
+/// side's sort then holds what it reserved to start, and the handoff what sorts the build side.
 #[tokio::test]
 async fn sort_merge_fallback_waits_for_memory() -> Result<()> {
     let probe = table(3000, FEW_KEYS, 29);
     let total: usize = probe.iter().map(RecordBatch::num_rows).sum();
     let pool_size = 1024 * 1024;
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(pool_size));
+    let context = Arc::new(
+        TaskContext::default()
+            .with_session_config(
+                SessionConfig::new()
+                    .with_batch_size(1000)
+                    .with_sort_spill_reservation_bytes(0),
+            )
+            .with_runtime(
+                RuntimeEnvBuilder::new()
+                    .with_memory_pool(Arc::clone(&pool))
+                    .build_arc()?,
+            ),
+    );
+    let template = hash_join(&probe, &probe, JoinType::Inner, false, &["k"])?;
     let batch = sort_batch_bytes(&probe[0])?;
     for (needed, switches) in [(pool_size - batch + 1, false), (pool_size - batch, true)] {
         let memory = MemoryConsumer::new("sort").register(&pool);
         let input = batches_stream(schema(), probe.clone());
-        let (handoff, mut join_input) =
-            ProbeHandoff::new(input, SortMergeFallback::always(), memory, needed);
+        let probe_sort = ProbeSort::try_new(&template, Arc::clone(&context))?;
+        let (handoff, mut join_input) = ProbeHandoff::new(
+            input,
+            SortMergeFallback::always(),
+            probe_sort,
+            memory,
+            needed,
+        );
         handoff.watch(JoinProgress::find(&join_progress(1, 1)));
         let mut joined = 0;
         while let Some(batch) = join_input.next().await.transpose()? {
@@ -1301,7 +1322,10 @@ async fn sort_merge_fallback_waits_for_memory() -> Result<()> {
         match handoff.take_switched_input() {
             Some((rest, memory)) => {
                 assert!(switches);
-                assert_eq!(memory.size(), needed + batch);
+                assert_eq!(memory.size(), needed);
+                assert_eq!(pool.reserved(), needed + batch);
+                // The pool is full, so the sort reads the rest of the input in what this releases.
+                drop(memory);
                 let rest: Vec<RecordBatch> = rest.try_collect().await?;
                 assert_eq!(joined, 0);
                 assert_eq!(rest.iter().map(RecordBatch::num_rows).sum::<usize>(), total);
@@ -1313,6 +1337,90 @@ async fn sort_merge_fallback_waits_for_memory() -> Result<()> {
         }
     }
     assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+/// A pool that refuses every request from a sort's consumers, as `fair_unified` can refuse the
+/// share a sort asks for after the join that starts it was granted the same memory.
+#[derive(Debug)]
+struct RefusesSorts(GreedyMemoryPool);
+
+impl std::fmt::Display for RefusesSorts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RefusesSorts")
+    }
+}
+
+impl MemoryPool for RefusesSorts {
+    fn name(&self) -> &str {
+        "RefusesSorts"
+    }
+
+    fn register(&self, consumer: &MemoryConsumer) {
+        self.0.register(consumer)
+    }
+
+    fn unregister(&self, consumer: &MemoryConsumer) {
+        self.0.unregister(consumer)
+    }
+
+    fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+        self.0.grow(reservation, additional)
+    }
+
+    fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+        self.0.shrink(reservation, shrink)
+    }
+
+    fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()> {
+        if reservation.consumer().name().starts_with("ExternalSorter") {
+            return Err(DataFusionError::ResourcesExhausted(
+                "a sort's share".to_string(),
+            ));
+        }
+        self.0.try_grow(reservation, additional)
+    }
+
+    fn reserved(&self) -> usize {
+        self.0.reserved()
+    }
+}
+
+/// A join whose probe side's sort is refused its start, after the join reserved it, carries on as
+/// a hash join, in memory and in its spilled pairs, rather than failing in the sort.
+#[tokio::test]
+async fn sort_merge_fallback_when_the_sort_is_refused() -> Result<()> {
+    let build = table(2000, FEW_KEYS, 21);
+    let probe = table(3000, FEW_KEYS, 22);
+    let plain = Arc::new(hash_join(&build, &probe, JoinType::Inner, false, &["k"])?);
+    let expected = rows(
+        &collect(
+            Arc::clone(&plain) as _,
+            context(None, SpillCompression::Uncompressed),
+        )
+        .await?,
+    );
+    for limit in [None, Some(16 * 1024)] {
+        let pool = Arc::new(RefusesSorts(GreedyMemoryPool::new(usize::MAX)));
+        let context = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_batch_size(1000))
+                .with_runtime(
+                    RuntimeEnvBuilder::new()
+                        .with_memory_pool(Arc::clone(&pool) as _)
+                        .build_arc()?,
+                ),
+        );
+        let spilling =
+            Arc::new(SpillingHashJoinExec::try_new(&plain, always_switch(limit))?.unwrap());
+        let actual = rows(&collect(Arc::clone(&spilling) as _, context).await?);
+        assert_eq!(actual, expected, "limit {limit:?}");
+        assert_eq!(metric(spilling.as_ref(), "sort_merge_joins"), 0);
+        if limit.is_some() {
+            assert!(metric(spilling.as_ref(), "spilled_buckets") > 0);
+        }
+        assert_eq!(pool.reserved(), 0);
+    }
     Ok(())
 }
 

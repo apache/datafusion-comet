@@ -44,7 +44,7 @@ use parking_lot::Mutex;
 /// Whether `error` is a memory pool refusing a request, rather than any other failure. A Spark
 /// acquire that fails, or an interrupted task, surfaces as a different error and must not be
 /// treated as a reason to spill.
-fn is_refusal(error: &DataFusionError) -> bool {
+pub(super) fn is_refusal(error: &DataFusionError) -> bool {
     matches!(error.find_root(), DataFusionError::ResourcesExhausted(_))
 }
 

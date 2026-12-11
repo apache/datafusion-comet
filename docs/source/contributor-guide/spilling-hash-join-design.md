@@ -339,21 +339,28 @@ indices by the join keys instead, and the sort-merge join reads the rows in that
 is what the inner join's hash table, which it drops, had reserved. The `SortExec` of the probe side fails rather
 than spills if it cannot reserve its merge memory (`sort_spill_reservation_bytes`) and its first batch, so before it
 switches the handoff reserves what the index sort needs beyond the table, that merge memory, and what the sort
-reserves for the probe batch it switches before, and releases it as the sort-merge join starts. The sort reserves
-a batch's memory plus its size with each column sliced on its own, which counts a buffer that columns share once
-for each column, and the handoff sizes the batch the same way. Without that memory the join carries on as
-a hash join, and tries again at the next batch. After a switch, a spilled pair that follows is joined the same way,
-with its build side read back as one batch and its indices sorted, when the pool grants its build side, the index
-sort, the start of the probe side's sort and the probe file's read-ahead. A pair it does not is joined as a hash
-join, which can split it or join it in chunks.
+reserves for the probe batch it switches before. The sort reserves a batch's memory plus its size with each column
+sliced on its own, which counts a buffer that columns share once for each column, and the handoff sizes the batch
+the same way. Without that memory the join carries on as a hash join, and tries again at the next batch.
+
+The sort reserves for consumers of its own, so the pool can refuse it what it granted the join. Under
+`fair_unified`, the sort's merge memory cannot spill, and the sort's first batch is limited to a share of what that
+leaves, which it splits with the join's consumer. So the handoff releases the merge memory and the first batch's
+share of what it reserved, and starts the sort on that batch while the inner join still holds its hash table: the
+sort reads the batch, reserves for it, and then waits for the rest of the probe input. Only once the sort holds its
+reservations, after which it spills rather than fails, does the join switch and drop its table. If the pool refuses
+the sort, the handoff drops it, releases the rest of what it reserved, and gives the batch to the inner join, which
+carries on as a hash join and tries again at the next batch.
+
+After a switch, a spilled pair that follows is joined the same way, with its build side read back as one batch and
+its indices sorted, when the pool grants its build side, the index sort, the start of the probe side's sort and the
+probe file's read-ahead, and the probe side's sort then gets its start. A pair it does not is joined as a hash join,
+which can split it or join it in chunks.
 
 A join that has switched takes on limits that its hash join did not have:
 
 - What the handoff reserves covers the probe sort's first batch. A later probe batch much larger than that one can
   fail the sort where the hash join would have completed.
-- Under `fair_unified`, what the handoff reserved goes back to the pool as the sort-merge join starts, and the
-  sort's two consumers then reserve their own. Their shares of the task's share can be smaller than what was
-  admitted, so the sort can still fail after a successful admission.
 - `SortMergeJoinExec` gathers every candidate pair's columns before it evaluates the residual filter, where
   `HashJoinExec` evaluates the filter first. A key with many matches and a wide variable-length or nested column
   can then overflow Arrow's 32-bit offsets, even when the filter rejects every match. Every filtered sort-merge
@@ -566,8 +573,7 @@ can spill to a share of the task's share ([#7096], [#7630]). In summary:
    leaves a sort that has not started its own share, so measure q21 again. The join could also keep resident only
    part of what the pool grants when its probe side has operators in the same native plan that need memory.
 2. **Extend the sort-merge fallback.** Give the fallback's sorts metrics of their own, see [Metrics](#metrics).
-   Hand the memory the handoff admits to the sorts rather than back to the pool, or keep the hash table until they
-   have their reservations, see [Sort-merge fallback](#sort-merge-fallback). Evaluate the residual filter before
+   Evaluate the residual filter before
    gathering payload columns, or leave joins at risk of offset overflow as hash joins: Comet's own sort-merge join
    ([#7895]) is the natural place for the first.
    Switch the other join types at a spilled pair's boundary. The 20 ns threshold was set on a CPU with a large

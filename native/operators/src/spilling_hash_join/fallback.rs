@@ -48,6 +48,14 @@
 //! which fails rather than spills if it cannot reserve its merge memory and its first batch. So the
 //! join switches only once the memory for both sorts is reserved, beyond what the inner join's hash
 //! table, which it drops, had reserved, and a spilled pair after it is sort-merged only then too.
+//!
+//! The sort reserves that memory for consumers of its own, which a pool can refuse what it granted
+//! the join: Comet's `fair_unified` pool limits each consumer that can spill to a share of what the
+//! consumers that cannot spill leave. So the join hands what it reserved for the sort's start to
+//! the pool, and starts the sort on its first probe batch while the rest of the probe input waits
+//! (see [`ProbeSort::try_start`]). Only once the sort holds what it needs, and can spill, does the
+//! join drop its hash table. A join whose sort is refused carries on as a hash join, and a spilled
+//! pair whose sort is refused is joined as one.
 
 use std::fmt::Debug;
 use std::mem::size_of;
@@ -76,7 +84,7 @@ use datafusion::physical_plan::{ExecutionPlan, RecordBatchStream, SendableRecord
 use futures::{Stream, StreamExt};
 use parking_lot::Mutex;
 
-use super::memory::try_reserve;
+use super::memory::{is_refusal, try_reserve};
 use super::source::StreamSourceExec;
 
 /// When an inner join switches to a sort-merge join. See the [module documentation](self).
@@ -166,6 +174,7 @@ impl JoinProgress {
 pub(super) struct ProbeHandoff {
     state: Mutex<HandoffState>,
     fallback: SortMergeFallback,
+    probe_sort: ProbeSort,
 }
 
 struct HandoffState {
@@ -173,23 +182,25 @@ struct HandoffState {
     /// Set once the inner join has started executing.
     progress: Option<JoinProgress>,
     /// What the switch needs beyond what the inner join's hash table has reserved, which the join
-    /// reserves here before it switches: sorting the build side, and the merge memory of the sort
-    /// of the probe side, to which the probe batch it switches before adds twice its size.
+    /// reserves here before it switches: `build_sort_bytes` to sort the build side, and what the
+    /// sort of the probe side reserves to start on the probe batch the join switches before.
     sort_memory: MemoryReservation,
-    sort_memory_needed: usize,
-    switched: bool,
-    /// The probe batch the join switched before, which the sort-merge join reads first.
-    next: Option<RecordBatch>,
+    build_sort_bytes: usize,
+    /// The sort of the probe side, started on the probe batch the join switched before, once the
+    /// join has switched.
+    sort: Option<StartedSort>,
 }
 
 impl ProbeHandoff {
     /// Returns the handoff, and the stream for the inner join to read `input` through. The join
-    /// switches only once `sort_memory` has reserved `sort_memory_needed` bytes.
+    /// switches only once `sort_memory` has reserved `build_sort_bytes` and what `probe_sort`
+    /// needs to start, and `probe_sort` has started.
     pub(super) fn new(
         input: SendableRecordBatchStream,
         fallback: SortMergeFallback,
+        probe_sort: ProbeSort,
         sort_memory: MemoryReservation,
-        sort_memory_needed: usize,
+        build_sort_bytes: usize,
     ) -> (Arc<Self>, SendableRecordBatchStream) {
         let schema = input.schema();
         let handoff = Arc::new(Self {
@@ -197,11 +208,11 @@ impl ProbeHandoff {
                 input: Some(input),
                 progress: None,
                 sort_memory,
-                sort_memory_needed,
-                switched: false,
-                next: None,
+                build_sort_bytes,
+                sort: None,
             }),
             fallback,
+            probe_sort,
         });
         let stream = HandoffStream {
             handoff: Arc::clone(&handoff),
@@ -215,20 +226,15 @@ impl ProbeHandoff {
         self.state.lock().progress = progress;
     }
 
-    /// The probe input that the inner join left unread when it switched, and the memory reserved
-    /// for sorting its build side, or None if it did not switch.
+    /// The probe input that the inner join left unread when it switched, sorted, and the memory
+    /// reserved for sorting its build side, or None if it did not switch.
     pub(super) fn take_switched_input(
         &self,
     ) -> Option<(SendableRecordBatchStream, MemoryReservation)> {
         let mut state = self.state.lock();
-        if !state.switched {
-            return None;
-        }
+        let sort = state.sort.take()?;
         let input = state.input.take()?;
-        let schema = input.schema();
-        let rest = futures::stream::iter(state.next.take().map(Ok)).chain(input);
-        let rest = Box::pin(RecordBatchStreamAdapter::new(schema, rest));
-        Some((rest, state.sort_memory.take()))
+        Some((sort.finish(input), state.sort_memory.take()))
     }
 }
 
@@ -244,7 +250,7 @@ impl Stream for HandoffStream {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let mut state = self.handoff.state.lock();
-        if state.switched {
+        if state.sort.is_some() {
             return Poll::Ready(None);
         }
         let Some(input) = state.input.as_mut() else {
@@ -258,25 +264,37 @@ impl Stream for HandoffStream {
             }
             error => return Poll::Ready(error),
         };
-        // The join switches only with probe input left to give the sort-merge join. Without the
-        // memory to sort the build side, it carries on, and asks again at the next batch.
-        let switch = state
-            .progress
-            .as_ref()
-            .is_some_and(|progress| progress.should_switch(&self.handoff.fallback));
-        if switch
-            && try_reserve(
-                &state.sort_memory,
-                state
-                    .sort_memory_needed
-                    .saturating_add(sort_batch_bytes(&batch)?),
-            )?
-        {
-            state.switched = true;
-            state.next = Some(batch);
-            return Poll::Ready(None);
+        // The join switches only with probe input left to give the sort-merge join, and starts
+        // the probe side's sort on a batch with rows, which is when the sort reserves. Without the
+        // memory for both sorts, it carries on, and asks again at the next batch.
+        let switch = batch.num_rows() > 0
+            && state
+                .progress
+                .as_ref()
+                .is_some_and(|progress| progress.should_switch(&self.handoff.fallback));
+        if !switch {
+            return Poll::Ready(Some(Ok(batch)));
         }
-        Poll::Ready(Some(Ok(batch)))
+        let probe_sort = &self.handoff.probe_sort;
+        let start_bytes = probe_sort.start_bytes(sort_batch_bytes(&batch)?);
+        if !try_reserve(
+            &state.sort_memory,
+            state.build_sort_bytes.saturating_add(start_bytes),
+        )? {
+            return Poll::Ready(Some(Ok(batch)));
+        }
+        // The sort reserves its start itself, while the hash table is still held.
+        state.sort_memory.shrink(start_bytes);
+        match probe_sort.try_start(batch.clone())? {
+            Some(sort) => {
+                state.sort = Some(sort);
+                Poll::Ready(None)
+            }
+            None => {
+                state.sort_memory.free();
+                Poll::Ready(Some(Ok(batch)))
+            }
+        }
     }
 }
 
@@ -311,6 +329,124 @@ pub(super) fn sort_batch_bytes(batch: &RecordBatch) -> Result<usize> {
         sliced += data_buffers.iter().map(|b| b.capacity()).sum::<usize>();
     }
     Ok(get_record_batch_memory_size(batch).saturating_add(sliced))
+}
+
+/// What a `SortExec` reserves for its merge, which DataFusion sorts do only when they can spill.
+pub(super) fn sort_merge_bytes(context: &TaskContext) -> usize {
+    if context.runtime_env().disk_manager.tmp_files_enabled() {
+        context
+            .session_config()
+            .options()
+            .execution
+            .sort_spill_reservation_bytes
+    } else {
+        0
+    }
+}
+
+/// Sorts the probe side of a sort-merge join, by the probe keys of a hash join.
+pub(super) struct ProbeSort {
+    ordering: LexOrdering,
+    context: Arc<TaskContext>,
+}
+
+impl ProbeSort {
+    /// Sorts the probe side of `template` in `context`'s pool.
+    pub(super) fn try_new(template: &HashJoinExec, context: Arc<TaskContext>) -> Result<Self> {
+        Ok(Self {
+            ordering: probe_ordering(template)?,
+            context,
+        })
+    }
+
+    /// What the sort reserves to start on a first batch for which it reserves `batch_bytes`.
+    pub(super) fn start_bytes(&self, batch_bytes: usize) -> usize {
+        sort_merge_bytes(&self.context).saturating_add(batch_bytes)
+    }
+
+    /// Starts sorting on `first`, a batch with rows, and returns None if the pool refuses the sort
+    /// what it reserves to start: its merge memory and `first`. Past that, the sort spills rather
+    /// than fails when the pool refuses it.
+    pub(super) fn try_start(&self, first: RecordBatch) -> Result<Option<StartedSort>> {
+        let schema = first.schema();
+        let gate = Arc::new(Mutex::new(Gate {
+            first: Some(first),
+            rest: None,
+        }));
+        let input = Box::pin(GateStream {
+            gate: Arc::clone(&gate),
+            schema,
+        });
+        let sort = SortExec::new(self.ordering.clone(), StreamSourceExec::new_arc(input));
+        let mut output = sort.execute(0, Arc::clone(&self.context))?;
+        // The sort reserves as it inserts `first`, and then waits on the gate, so one poll either
+        // fails or leaves it waiting with its reservations made. Nothing waits on the gate after
+        // this poll, which is why it needs no waker: the sort-merge join polls the sort again.
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        match output.poll_next_unpin(&mut cx) {
+            Poll::Pending => Ok(Some(StartedSort { output, gate })),
+            Poll::Ready(Some(Err(e))) if is_refusal(&e) => Ok(None),
+            Poll::Ready(Some(Err(e))) => Err(e),
+            Poll::Ready(_) => internal_err!("a sort emitted before the end of its input"),
+        }
+    }
+}
+
+/// A sort of the probe side that has started on its first batch, and waits for the rest.
+pub(super) struct StartedSort {
+    output: SendableRecordBatchStream,
+    gate: Arc<Mutex<Gate>>,
+}
+
+impl StartedSort {
+    /// The sorted probe side, after the sort has read `rest`.
+    pub(super) fn finish(self, rest: SendableRecordBatchStream) -> SendableRecordBatchStream {
+        self.gate.lock().rest = Some(rest);
+        self.output
+    }
+}
+
+/// The input of a [`StartedSort`]: its first batch, and then nothing until the rest arrives.
+struct Gate {
+    first: Option<RecordBatch>,
+    rest: Option<SendableRecordBatchStream>,
+}
+
+struct GateStream {
+    gate: Arc<Mutex<Gate>>,
+    schema: SchemaRef,
+}
+
+impl Stream for GateStream {
+    type Item = Result<RecordBatch>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let mut gate = self.gate.lock();
+        if let Some(first) = gate.first.take() {
+            return Poll::Ready(Some(Ok(first)));
+        }
+        match gate.rest.as_mut() {
+            Some(rest) => rest.poll_next_unpin(cx),
+            None => Poll::Pending,
+        }
+    }
+}
+
+impl RecordBatchStream for GateStream {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+}
+
+/// The order of the probe keys of `template`, in which a sort-merge join reads both sides.
+fn probe_ordering(template: &HashJoinExec) -> Result<LexOrdering> {
+    LexOrdering::new(
+        template
+            .on()
+            .iter()
+            .map(|(_, key)| PhysicalSortExpr::new(Arc::clone(key), SortOptions::default())),
+    )
+    .ok_or_else(|| internal_datafusion_err!("a hash join has join keys"))
 }
 
 /// The memory that sorting the row indices of `rows` build rows by `keys` join keys can take: the
@@ -365,9 +501,8 @@ impl SortedBuild {
     }
 }
 
-/// Joins `build` with `probe` by a sort-merge join, as `template`, an inner join, would join them,
-/// and returns the output, with `template`'s schema. The sort of `probe` reserves its memory from
-/// `context`'s pool, and spills when it runs out.
+/// Joins `build` with `probe`, sorted by a [`ProbeSort`], by a sort-merge join, as `template`, an
+/// inner join, would join them, and returns the output, with `template`'s schema.
 pub(super) fn sort_merge_join(
     template: &HashJoinExec,
     build: SortedBuild,
@@ -375,16 +510,7 @@ pub(super) fn sort_merge_join(
     context: Arc<TaskContext>,
 ) -> Result<SendableRecordBatchStream> {
     let sort_options = vec![SortOptions::default(); template.on().len()];
-    let ordering = LexOrdering::new(
-        template
-            .on()
-            .iter()
-            .zip(&sort_options)
-            .map(|((_, key), options)| PhysicalSortExpr::new(Arc::clone(key), *options)),
-    )
-    .ok_or_else(|| internal_datafusion_err!("a hash join has join keys"))?;
-    let probe: Arc<dyn ExecutionPlan> =
-        Arc::new(SortExec::new(ordering, StreamSourceExec::new_arc(probe)));
+    let probe = StreamSourceExec::new_arc(probe);
     let build = StreamSourceExec::new_arc(build.into_stream(context.session_config().batch_size()));
     let join: Arc<dyn ExecutionPlan> = Arc::new(SortMergeJoinExec::try_new(
         build,
