@@ -35,7 +35,9 @@ use std::sync::Arc;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
 use datafusion::datasource::physical_plan::parquet::{ParquetAccessPlan, RowGroupAccess};
+use datafusion::execution::cache::cache_manager::FileMetadataCache;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion_datasource::FileRange;
 use futures::{StreamExt, TryStreamExt};
@@ -48,6 +50,7 @@ use roaring::{RoaringBitmap, RoaringTreemap};
 use crate::execution::operators::ExecutionError;
 use crate::execution::operators::ExecutionError::GeneralError;
 use crate::execution::planner::redacted_url_display;
+use crate::parquet::metadata_cache::store_metadata_cache;
 use datafusion_comet_proto::spark_operator::DeltaSparkDvDescriptor;
 
 const NATIVE_MAGIC: i32 = 1681511376;
@@ -566,8 +569,8 @@ const DV_FETCH_CONCURRENCY: usize = 8;
 /// through the scan's shared FileMetadataCache, so the scan's subsequent open
 /// of the same file is served from cache. That reuse relies on each input
 /// [`PartitionedFile`] being returned as-is (only `with_extension` applied),
-/// never rebuilt: the cache entry is keyed by this exact `object_meta` and the
-/// scan later looks it up through the same struct.
+/// never rebuilt: the scan later looks the entry up by `data_store_url` and
+/// this exact `object_meta`.
 ///
 /// Deliberately takes no object-store options map and imports no
 /// store-construction helper: every [`DvScanFile`] arrives with its stores
@@ -591,13 +594,19 @@ const DV_FETCH_CONCURRENCY: usize = 8;
 /// returns.
 pub async fn attach_access_plans(
     runtime_env: Arc<RuntimeEnv>,
+    data_store_url: &ObjectStoreUrl,
     files: Vec<DvScanFile>,
 ) -> Result<Vec<PartitionedFile>, ExecutionError> {
+    let metadata_cache = store_metadata_cache(&runtime_env, data_store_url);
     let partition_reservation =
         MemoryConsumer::new("DeltaDeletionVectorAccessPlan").register(&runtime_env.memory_pool);
     futures::stream::iter(files)
         .map(|scan_file| {
-            attach_access_plan(Arc::clone(&runtime_env), &partition_reservation, scan_file)
+            attach_access_plan(
+                Arc::clone(&metadata_cache),
+                &partition_reservation,
+                scan_file,
+            )
         })
         .buffered(DV_FETCH_CONCURRENCY)
         .try_collect()
@@ -609,7 +618,7 @@ pub async fn attach_access_plans(
 /// call's one registered consumer, and a DV'd file takes an empty reservation
 /// from it rather than registering a consumer of its own.
 async fn attach_access_plan(
-    runtime_env: Arc<RuntimeEnv>,
+    metadata_cache: Arc<FileMetadataCache>,
     partition_reservation: &MemoryReservation,
     scan_file: DvScanFile,
 ) -> Result<PartitionedFile, ExecutionError> {
@@ -688,9 +697,9 @@ async fn attach_access_plan(
     // Row-group boundaries come from the data file's footer, fetched through the scan's
     // shared FileMetadataCache with the page index loaded eagerly and the scan's metadata
     // size hint (mirroring EagerPageIndexReaderFactory): the one fetch here also serves the
-    // subsequent data-file open, so DV files pay no extra footer round-trip. Keyed by
-    // `file.object_meta`, the exact ObjectMeta the scan's reader factory will look up.
-    let metadata_cache = runtime_env.cache_manager.get_file_metadata_cache();
+    // subsequent data-file open, so DV files pay no extra footer round-trip. The entry is keyed
+    // by the store URL and the file's location, so it serves the scan only when `data_store_url`
+    // is the URL the scan passes to `init_datasource_exec`.
     let metadata = DFParquetMetadata::new(data_store.as_ref(), &file.object_meta)
         .with_file_metadata_cache(Some(metadata_cache))
         .with_page_index_policy(Some(PageIndexPolicy::Optional))
@@ -802,6 +811,11 @@ mod tests {
     use parquet::arrow::ArrowWriter;
     use parquet::file::metadata::ParquetMetaDataReader;
     use parquet::file::properties::WriterProperties;
+
+    /// The URL the tests' data store is taken to be registered under.
+    fn test_store_url() -> ObjectStoreUrl {
+        ObjectStoreUrl::local_filesystem()
+    }
 
     fn metadata_with_page_offsets(
         row_counts: &[i64],
@@ -1016,7 +1030,7 @@ mod tests {
             })
             .collect();
 
-        let out = attach_access_plans(Arc::clone(&runtime_env), files)
+        let out = attach_access_plans(Arc::clone(&runtime_env), &test_store_url(), files)
             .await
             .unwrap();
 
@@ -1063,7 +1077,7 @@ mod tests {
         // Footer reads must go through the shared FileMetadataCache so the scan's
         // subsequent open of the same file is served from cache instead of paying a
         // second footer round-trip. Files without a DV read no footer at all.
-        let cache = runtime_env.cache_manager.get_file_metadata_cache();
+        let cache = store_metadata_cache(&runtime_env, &test_store_url());
         for (file, name) in out.iter().zip(names) {
             let cached = cache.get(&file.object_meta.location);
             match name {
@@ -1498,7 +1512,7 @@ mod tests {
             start: offset,
             end: offset + 1,
         });
-        let files = attach_access_plans(runtime_env, vec![full, split])
+        let files = attach_access_plans(runtime_env, &test_store_url(), vec![full, split])
             .await
             .unwrap();
         let full_plan = files[0].extensions.get::<ParquetAccessPlan>().unwrap();
@@ -1565,9 +1579,10 @@ mod tests {
                 start: offset,
                 end: offset + 1,
             });
-            let files = attach_access_plans(Arc::clone(&runtime_env), vec![file])
-                .await
-                .unwrap();
+            let files =
+                attach_access_plans(Arc::clone(&runtime_env), &test_store_url(), vec![file])
+                    .await
+                    .unwrap();
             let session = Arc::new(SessionContext::new_with_config_rt(
                 SessionConfig::new(),
                 runtime_env,
@@ -1669,7 +1684,7 @@ mod tests {
         );
         let scan_file = alternating_dv_scan_file(&runtime_env, tmp.path(), 1024);
 
-        let err = attach_access_plans(Arc::clone(&runtime_env), vec![scan_file])
+        let err = attach_access_plans(Arc::clone(&runtime_env), &test_store_url(), vec![scan_file])
             .await
             .unwrap_err();
         let msg = err.to_string();
@@ -1713,7 +1728,7 @@ mod tests {
         // this file's retained selector count regardless of its real page-index bound.
         let expected_bytes = reader_peak_bytes(1024, 1).unwrap();
 
-        let out = attach_access_plans(Arc::clone(&runtime_env), vec![scan_file])
+        let out = attach_access_plans(Arc::clone(&runtime_env), &test_store_url(), vec![scan_file])
             .await
             .unwrap();
         assert_eq!(out.len(), 1);
@@ -1759,9 +1774,13 @@ mod tests {
         let expected_bytes =
             reader_peak_bytes(1024, 1).unwrap() + reader_peak_bytes(512, 1).unwrap();
 
-        let out = attach_access_plans(Arc::clone(&runtime_env), vec![scan_file_a, scan_file_b])
-            .await
-            .unwrap();
+        let out = attach_access_plans(
+            Arc::clone(&runtime_env),
+            &test_store_url(),
+            vec![scan_file_a, scan_file_b],
+        )
+        .await
+        .unwrap();
         assert_eq!(out.len(), 2);
         assert_eq!(
             pool.reserved(),
@@ -1888,6 +1907,7 @@ mod tests {
 
         let mut out = attach_access_plans(
             Arc::clone(&runtime_env),
+            &test_store_url(),
             vec![scan_file_a, scan_file_b, scan_file_c],
         )
         .await
@@ -1965,9 +1985,13 @@ mod tests {
         let scan_file_a = dv_scan_file_for_alternating(&runtime_env, &path_a, size_a, &deleted_a);
         let scan_file_b = alternating_dv_scan_file(&runtime_env, tmp_b.path(), 512);
 
-        let err = attach_access_plans(Arc::clone(&runtime_env), vec![scan_file_a, scan_file_b])
-            .await
-            .unwrap_err();
+        let err = attach_access_plans(
+            Arc::clone(&runtime_env),
+            &test_store_url(),
+            vec![scan_file_a, scan_file_b],
+        )
+        .await
+        .unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("Resources exhausted") || msg.contains("exceeding"),
@@ -2028,7 +2052,7 @@ mod tests {
         );
         let scan_file = dv_scan_file_for_alternating(&runtime_env, &path, size, &deleted);
 
-        let err = attach_access_plans(Arc::clone(&runtime_env), vec![scan_file])
+        let err = attach_access_plans(Arc::clone(&runtime_env), &test_store_url(), vec![scan_file])
             .await
             .unwrap_err();
         let msg = err.to_string();
@@ -2062,7 +2086,7 @@ mod tests {
         let deleted = alternating_deleted(num_rows as u64);
         let scan_file = alternating_dv_scan_file(&runtime_env, tmp.path(), num_rows);
 
-        let out = attach_access_plans(Arc::clone(&runtime_env), vec![scan_file])
+        let out = attach_access_plans(Arc::clone(&runtime_env), &test_store_url(), vec![scan_file])
             .await
             .unwrap();
 
@@ -2143,7 +2167,7 @@ mod tests {
         let (path, size, deleted) = write_alternating_parquet(tmp.path(), 1024);
         let scan_file = dv_scan_file_for_alternating(&runtime_env, &path, size, &deleted);
 
-        let out = attach_access_plans(Arc::clone(&runtime_env), vec![scan_file])
+        let out = attach_access_plans(Arc::clone(&runtime_env), &test_store_url(), vec![scan_file])
             .await
             .unwrap();
         let attached_plan = out[0]
@@ -2210,7 +2234,7 @@ mod tests {
         let size = write_two_row_groups(&path, rows_per_group);
         let scan_file = dv_scan_file_for_alternating(&runtime_env, &path, size, &deleted);
 
-        let out = attach_access_plans(Arc::clone(&runtime_env), vec![scan_file])
+        let out = attach_access_plans(Arc::clone(&runtime_env), &test_store_url(), vec![scan_file])
             .await
             .unwrap();
         let attached_plan = out[0]
@@ -2284,7 +2308,7 @@ mod tests {
         let (path, size, deleted) = write_alternating_parquet(tmp.path(), num_rows);
         let scan_file = dv_scan_file_for_alternating(&runtime_env, &path, size, &deleted);
 
-        let out = attach_access_plans(Arc::clone(&runtime_env), vec![scan_file])
+        let out = attach_access_plans(Arc::clone(&runtime_env), &test_store_url(), vec![scan_file])
             .await
             .unwrap();
         let attached_plan = out[0]
@@ -2776,7 +2800,13 @@ mod tests {
     }
 
     async fn attach_error(file: DvScanFile) -> String {
-        match attach_access_plans(Arc::new(RuntimeEnv::default()), vec![file]).await {
+        match attach_access_plans(
+            Arc::new(RuntimeEnv::default()),
+            &test_store_url(),
+            vec![file],
+        )
+        .await
+        {
             Ok(_) => panic!("the deletion vector must be rejected"),
             Err(e) => e.to_string(),
         }

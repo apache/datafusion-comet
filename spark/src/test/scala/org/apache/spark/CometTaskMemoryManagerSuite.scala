@@ -238,6 +238,49 @@ class CometTaskMemoryManagerSuite extends TaskMemoryTestUtils {
     }
   }
 
+  test("a failed release leaves used memory unchanged") {
+    val memoryManager = new TestMemoryManager(new SparkConf())
+    memoryManager.limit(1024L)
+    val failure = new RuntimeException("release failed")
+    val taskMemoryManager = new TaskMemoryManager(memoryManager, 0L) {
+      private var failedOnce = false
+
+      override def releaseExecutionMemory(size: Long, consumer: MemoryConsumer): Unit = {
+        if (!failedOnce) {
+          failedOnce = true
+          throw failure
+        }
+        super.releaseExecutionMemory(size, consumer)
+      }
+    }
+
+    withTaskContext(taskMemoryManager) { _ =>
+      val manager = new CometTaskMemoryManager(1L, 0L)
+      val consumer = nativeMemoryConsumer(manager)
+
+      assert(manager.acquireMemory(128L) == 128L)
+      assert(manager.getUsed == 128L)
+      assert(consumer.getUsed == 128L)
+      assert(taskMemoryManager.getMemoryConsumptionForThisTask == 128L)
+
+      val thrown = intercept[RuntimeException](manager.releaseMemory(128L))
+      assert(thrown eq failure)
+      assert(manager.getUsed == 128L)
+      assert(consumer.getUsed == 128L)
+      assert(taskMemoryManager.getMemoryConsumptionForThisTask == 128L)
+
+      manager.releaseMemory(64L)
+      assert(manager.getUsed == 64L)
+      assert(consumer.getUsed == 64L)
+      assert(taskMemoryManager.getMemoryConsumptionForThisTask == 64L)
+
+      manager.releaseMemory(64L)
+      assert(manager.getUsed == 0L)
+      assert(consumer.getUsed == 0L)
+      assert(taskMemoryManager.getMemoryConsumptionForThisTask == 0L)
+    }
+  }
+
   private val loggers =
     Seq(classOf[CometTaskMemoryManager].getName, classOf[TaskMemoryManager].getName)
 

@@ -29,8 +29,6 @@ mod shuffle;
 mod window;
 mod write;
 
-pub(crate) use shuffle::align_shuffle_writer_input;
-
 // Glue that wires the optional Delta integration into core's plan-tree builder.
 // Compiled only under `--features contrib-delta`; default builds carry zero Delta
 // surface. The bulk of the Delta logic lives in the `comet-contrib-delta` crate --
@@ -55,11 +53,10 @@ use crate::execution::operators::TopKReaderFilterExec;
 #[cfg(feature = "python-udf")]
 use crate::execution::operators::{ArrowPythonUdfExec, ArrowPythonUdfSpec};
 use crate::execution::{
-    operators::{schema_from_data_types, ExecutionError, ScanExec, ShuffleScanExec},
+    operators::{ExecutionError, ScanExec, ShuffleScanExec},
     planner::expression_registry::ExpressionRegistry,
     planner::operator_registry::OperatorRegistry,
     serde::{to_arrow_datatype, to_arrow_field},
-    shuffle::SchemaAlignExec,
 };
 use crate::jvm_bridge::{jni_call, JVMClasses, OutputStreamSink, ShufflePartitionPusher};
 use arrow::compute::CastOptions;
@@ -84,7 +81,9 @@ use datafusion::{
     },
     prelude::SessionContext,
 };
-use datafusion_comet_operators::{range_exec, range_sort_expr, ExpandExec, SampleExec};
+use datafusion_comet_operators::{
+    range_exec, range_sort_expr, ExpandExec, SampleExec, SortInputCoalesceExec,
+};
 use datafusion_comet_spark_expr::{
     create_comet_physical_fun, create_comet_physical_fun_with_eval_mode, BinaryOutputStyle,
     BloomFilterMightContain, CheckedBinaryExpr, CsvWriteOptions, EvalMode, SparkArraysZipFunc,
@@ -95,7 +94,9 @@ use iceberg::expr::Bind;
 
 use crate::execution::operators::ExecutionError::GeneralError;
 use crate::execution::spark_plan::SparkPlan;
+use crate::parquet::file_error_context::SparkFilePath;
 use crate::parquet::objectstore::s3_blob_fs_support::normalize_object_store_url;
+use crate::parquet::objectstore::url_redaction::display_file_path;
 use crate::parquet::parquet_support::{
     object_store_url_key, prepare_object_store_with_configs, ObjectStoreBackend,
 };
@@ -124,22 +125,19 @@ use datafusion_comet_proto::{
     spark_operator::{self, operator::OpStruct, Operator},
 };
 use datafusion_comet_spark_expr::{
-    coerce_to_common_type, create_case_when, create_if_expr, decimal128_add_sub_width,
-    jvm_udf::JvmScalarUdfExpr, spark_in_list, ArrayInsert, AtLeastNNonNulls, Cast, CheckOverflow,
-    CreateNamedStruct, DecimalRescaleCheckOverflow, FloatOperands, GetArrayStructFields,
-    GetStructField, IfExpr, ListExtract, MakeDateExpr, NormalizeNaNAndZero, NormalizeNestedFloats,
-    NullShortCircuit, SparkCastOptions, ToJson, UnboundColumn, WideDecimalBinaryExpr,
-    WideDecimalOp,
+    coerce_to_common_type, create_case_when, create_if_expr, create_null_if_zero_expr,
+    decimal128_add_sub_width, jvm_udf::JvmScalarUdfExpr, spark_in_list, ArrayInsert,
+    AtLeastNNonNulls, Cast, CheckOverflow, CreateNamedStruct, DecimalRescaleCheckOverflow,
+    FloatOperands, GetArrayStructFields, GetStructField, IfExpr, ListExtract, MakeDateExpr,
+    NormalizeNaNAndZero, NormalizeNestedFloats, NullShortCircuit, SparkCastOptions, ToJson,
+    UnboundColumn, WideDecimalBinaryExpr, WideDecimalOp,
 };
 use itertools::Itertools;
 use jni::objects::{Global, JObject};
 use log::warn;
 use num::{BigInt, ToPrimitive};
 use object_store::path::Path;
-use std::{
-    collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex},
-};
+use std::{collections::HashMap, sync::Arc};
 
 pub type PlanCreationResult =
     Result<(Vec<ScanExec>, Vec<ShuffleScanExec>, Arc<SparkPlan>), ExecutionError>;
@@ -219,18 +217,6 @@ pub struct PhysicalPlanner {
     /// Whether a boundary that would cast a timestamp's timezone label to the declared one fails
     /// instead. Test-only; see `spark.comet.testing.strictTimestampLabels.enabled`.
     strict_timestamp_labels: bool,
-    /// What feeds the block's input leaves (`Scan` and `ShuffleScan`) in place of the JVM. Set
-    /// when Comet runs outside a Spark executor, which also means there is no JVM to call; see
-    /// [`crate::execution::native_executors`].
-    native_inputs: Option<Arc<NativeInputs>>,
-}
-
-/// What feeds a block's input leaves when Comet runs outside a Spark executor.
-enum NativeInputs {
-    /// The plans left to feed the leaves, in the order the planner meets them.
-    Plans(Mutex<VecDeque<Arc<dyn ExecutionPlan>>>),
-    /// Nothing: the block is planned without its data. See [`PhysicalPlanner::without_data`].
-    Empty,
 }
 
 impl Default for PhysicalPlanner {
@@ -253,7 +239,6 @@ impl PhysicalPlanner {
             output_stream: None,
             float_operands: FloatOperands::Normalize,
             strict_timestamp_labels: false,
-            native_inputs: None,
         }
     }
 
@@ -356,51 +341,6 @@ impl PhysicalPlanner {
         self
     }
 
-    /// Feeds the block's input leaves from `inputs` instead of the JVM, one per leaf in the order
-    /// the planner meets them. Each input's output is cast to the types Spark declared for its
-    /// leaf. Expressions that call into the JVM fail to plan, since there is no JVM, and so do
-    /// native UDFs, which load a library from a path in the plan.
-    pub fn with_native_inputs(mut self, inputs: Vec<Arc<dyn ExecutionPlan>>) -> Self {
-        self.native_inputs = Some(Arc::new(NativeInputs::Plans(Mutex::new(inputs.into()))));
-        self
-    }
-
-    /// Like [`Self::with_native_inputs`], but plans a block without its data, to check it and
-    /// learn its schema: each input leaf is empty, and each file scan is planned with its files
-    /// but builds no object store for them, since nothing reads them. Planning then uses no
-    /// storage credentials.
-    pub fn without_data(mut self) -> Self {
-        self.native_inputs = Some(Arc::new(NativeInputs::Empty));
-        self
-    }
-
-    /// Whether the planner plans the block without its data; see [`Self::without_data`].
-    fn plans_without_data(&self) -> bool {
-        matches!(self.native_inputs.as_deref(), Some(NativeInputs::Empty))
-    }
-
-    /// Registers the object store a scan reads `file` through, configured by `options`, and
-    /// returns its URL and backend. When planning without data, the scan gets the local file
-    /// system instead, which is always registered, and no store is built.
-    fn scan_store(
-        &self,
-        file: &str,
-        options: &HashMap<String, String>,
-    ) -> Result<(ObjectStoreUrl, ObjectStoreBackend), ExecutionError> {
-        if self.plans_without_data() {
-            return Ok((
-                ObjectStoreUrl::local_filesystem(),
-                ObjectStoreBackend::Local,
-            ));
-        }
-        let (url, _, backend) = prepare_object_store_with_configs(
-            self.session_ctx.runtime_env(),
-            file.to_string(),
-            options,
-        )?;
-        Ok((url, backend))
-    }
-
     /// The object store and file group one CSV or Text scan task reads: this task's own partition,
     /// with the store taken from its first file, because partitions can differ in store.
     fn scan_task_files(
@@ -420,67 +360,18 @@ impl PhysicalPlanner {
                 ))
             })?;
         let object_store_url = match partition.partitioned_file.first() {
-            Some(file) => self.scan_store(&file.file_path, object_store_options)?.0,
+            Some(file) => {
+                prepare_object_store_with_configs(
+                    self.session_ctx.runtime_env(),
+                    file.file_path.clone(),
+                    object_store_options,
+                )?
+                .0
+            }
             None => ObjectStoreUrl::local_filesystem(),
         };
         let files = self.get_partitioned_files(partition, object_store_options)?;
         Ok((object_store_url, vec![files]))
-    }
-
-    /// Plans `spark_plan` as the next native input when it is an input leaf and the planner has
-    /// native inputs. `None` otherwise.
-    fn native_input_leaf(
-        &self,
-        spark_plan: &Operator,
-    ) -> Result<Option<Arc<SparkPlan>>, ExecutionError> {
-        let Some(native_inputs) = &self.native_inputs else {
-            return Ok(None);
-        };
-        let fields = match spark_plan.op_struct.as_ref() {
-            Some(OpStruct::Scan(scan)) => &scan.fields,
-            Some(OpStruct::ShuffleScan(scan)) => &scan.fields,
-            _ => return Ok(None),
-        };
-        let data_types = fields.iter().map(to_arrow_datatype).collect_vec();
-        let schema = schema_from_data_types(&data_types);
-        let input = match native_inputs.as_ref() {
-            NativeInputs::Plans(plans) => {
-                let input = plans.lock().unwrap().pop_front().ok_or_else(|| {
-                    GeneralError("The plan has more input leaves than native inputs".to_string())
-                })?;
-                SchemaAlignExec::try_new_or_passthrough(input, &schema)?
-            }
-            NativeInputs::Empty => Arc::new(EmptyExec::new(schema)),
-        };
-        Ok(Some(Arc::new(SparkPlan::new(
-            spark_plan.plan_id,
-            input,
-            vec![],
-        ))))
-    }
-
-    /// Fails to plan `what`, which calls into the JVM, when the plan runs without one.
-    fn require_jvm(&self, what: &str) -> Result<(), ExecutionError> {
-        if self.native_inputs.is_some() {
-            return Err(GeneralError(format!(
-                "{what} calls into the JVM, so it cannot run on Comet Native Executors"
-            )));
-        }
-        Ok(())
-    }
-
-    /// Fails to plan `what`, which loads code from a path the plan names, when the plan runs on a
-    /// Comet Native Executor. Those processes are shared by every client, and the policy that
-    /// would restrict the path comes from the client's own configuration, so a plan could load any
-    /// library the process can read.
-    fn refuse_on_native_executor(&self, what: &str) -> Result<(), ExecutionError> {
-        if self.native_inputs.is_some() {
-            return Err(GeneralError(format!(
-                "{what} loads code from a path in the plan, so it cannot run on Comet Native \
-                 Executors"
-            )));
-        }
-        Ok(())
     }
 
     pub(crate) fn strict_timestamp_labels(&self) -> bool {
@@ -669,7 +560,7 @@ impl PhysicalPlanner {
         partition_files: &SparkFilePartition,
     ) -> Result<(ObjectStoreUrl, ObjectStoreBackend, Vec<PartitionedFile>), ExecutionError> {
         let one_file = match partition_files.partitioned_file.first() {
-            Some(f) => f.file_path.as_str(),
+            Some(f) => f.file_path.clone(),
             None => {
                 // Empty partition: no store to resolve; the URL and backend are unused because
                 // the file group is empty and build_parquet_scan_plan returns EmptyExec.
@@ -685,8 +576,11 @@ impl PhysicalPlanner {
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        let (object_store_url, object_store_backend) =
-            self.scan_store(one_file, &object_store_options)?;
+        let (object_store_url, _, object_store_backend) = prepare_object_store_with_configs(
+            self.session_ctx.runtime_env(),
+            one_file,
+            &object_store_options,
+        )?;
         let files = self.get_partitioned_files(partition_files, &object_store_options)?;
         Ok((object_store_url, object_store_backend, files))
     }
@@ -772,11 +666,9 @@ impl PhysicalPlanner {
             let url = normalized.url;
             let path = Path::from_url_path(url.path()).map_err(|e| GeneralError(e.to_string()))?;
             partitioned_file.object_meta.location = path;
-            partitioned_file
-                .extensions
-                .insert(crate::parquet::file_error_context::SparkFilePath(
-                    Arc::from(file.file_path.as_str()),
-                ));
+            partitioned_file.extensions.insert(SparkFilePath(
+                display_file_path(&file.file_path, &url).into(),
+            ));
 
             // Process partition values
             let partition_values: Result<Vec<_>, _> = file
@@ -1019,7 +911,6 @@ impl PhysicalPlanner {
                 Ok(Arc::new(CastExpr::new(child, data_type, None)))
             }
             ExprStruct::Subquery(expr) => {
-                self.require_jvm("A scalar subquery")?;
                 let id = expr.id;
                 let data_type = to_arrow_datatype(expr.datatype.as_ref().unwrap());
                 Ok(Arc::new(Subquery::new(self.exec_context_id, id, data_type)))
@@ -1186,7 +1077,6 @@ impl PhysicalPlanner {
                 )))
             }
             ExprStruct::JvmScalarUdf(udf) => {
-                self.require_jvm(&format!("The JVM UDF {}", udf.class_name))?;
                 let args = udf
                     .args
                     .iter()
@@ -1217,7 +1107,6 @@ impl PhysicalPlanner {
                 )))
             }
             ExprStruct::NativeScalarUdf(call) => {
-                self.refuse_on_native_executor(&format!("The native UDF {}", call.name))?;
                 let arg_exprs: Vec<Arc<dyn PhysicalExpr>> = call
                     .args
                     .iter()
@@ -1494,6 +1383,11 @@ impl PhysicalPlanner {
 
         let left = self.create_expr(left, Arc::clone(&input_schema))?;
         let right = self.create_expr(right, Arc::clone(&input_schema))?;
+        let right = if op == DataFusionOperator::Divide && eval_mode != EvalMode::Ansi {
+            create_null_if_zero_expr(right, &input_schema)?
+        } else {
+            right
+        };
         let required_return_type = || {
             return_type
                 .map(to_arrow_datatype)
@@ -1510,10 +1404,13 @@ impl PhysicalPlanner {
                 DataFusionOperator::Plus | DataFusionOperator::Minus | DataFusionOperator::Multiply,
                 Ok(DataType::Decimal128(p1, s1)),
                 Ok(DataType::Decimal128(p2, s2)),
-            ) if ((op == DataFusionOperator::Plus || op == DataFusionOperator::Minus)
-                && decimal128_add_sub_width(p1, s1, p2, s2) >= DECIMAL128_MAX_PRECISION as i16)
-                || (op == DataFusionOperator::Multiply
-                    && p1 as i16 + p2 as i16 >= DECIMAL128_MAX_PRECISION as i16) =>
+            ) if ((op == DataFusionOperator::Plus || op == DataFusionOperator::Minus) && {
+                let width = decimal128_add_sub_width(p1, s1, p2, s2);
+                // Arrow subtracts scale from precision in i8 before adding the scale back.
+                let integer_digits = width - i16::from(s1.max(s2));
+                width >= i16::from(DECIMAL128_MAX_PRECISION) || integer_digits > i16::from(i8::MAX)
+            }) || (op == DataFusionOperator::Multiply
+                && p1 as i16 + p2 as i16 >= DECIMAL128_MAX_PRECISION as i16) =>
             {
                 let data_type = required_return_type()?;
                 let (p_out, s_out) = match &data_type {
@@ -1737,10 +1634,6 @@ impl PhysicalPlanner {
         inputs: &mut Vec<Arc<Global<JObject<'static>>>>,
         partition_count: usize,
     ) -> PlanCreationResult {
-        if let Some(input) = self.native_input_leaf(spark_plan)? {
-            return Ok((vec![], vec![], input));
-        }
-
         // Try to use the modular registry first - this automatically handles any registered operator types
         if OperatorRegistry::global().can_handle(spark_plan) {
             return OperatorRegistry::global().create_plan(
@@ -1913,12 +1806,34 @@ impl PhysicalPlanner {
                     .collect();
 
                 let fetch = sort.fetch.map(|num| num as usize);
+                let ordering = LexOrdering::new(exprs?).unwrap();
 
-                let sort_plan = SortExec::new(
-                    LexOrdering::new(exprs?).unwrap(),
-                    Arc::clone(&child.native_plan),
-                )
-                .with_fetch(fetch);
+                // Only a full sort over unordered input merges: TopK never does, and a sort passes
+                // ordered input through. The coalescer's reservation cannot spill, so Spark could
+                // spill another consumer in the task to grant it.
+                let (sort_input, coalescer): (Arc<dyn ExecutionPlan>, Vec<_>) =
+                    if sort.coalesce_input
+                        && fetch.is_none()
+                        && !child
+                            .native_plan
+                            .properties()
+                            .equivalence_properties()
+                            .ordering_satisfy(ordering.clone())?
+                        && !join::other_spark_consumer_holds_memory(self)?
+                    {
+                        let config = self.session_ctx.copied_config();
+                        let coalescer: Arc<dyn ExecutionPlan> =
+                            Arc::new(SortInputCoalesceExec::new(
+                                Arc::clone(&child.native_plan),
+                                config.batch_size(),
+                                config.options().execution.sort_in_place_threshold_bytes,
+                            ));
+                        (Arc::clone(&coalescer), vec![coalescer])
+                    } else {
+                        (Arc::clone(&child.native_plan), vec![])
+                    };
+
+                let sort_plan = SortExec::new(ordering, sort_input).with_fetch(fetch);
                 let mut sort_exec: Arc<dyn ExecutionPlan> = if sort.dynamic_filter_enabled {
                     match TopKReaderFilterExec::try_new(
                         &sort_plan,
@@ -1938,10 +1853,11 @@ impl PhysicalPlanner {
                 Ok((
                     scans,
                     shuffle_scans,
-                    Arc::new(SparkPlan::new(
+                    Arc::new(SparkPlan::new_with_additional(
                         spark_plan.plan_id,
                         sort_exec,
                         vec![Arc::clone(&child)],
+                        coalescer,
                     )),
                 ))
             }
@@ -2100,6 +2016,7 @@ impl PhysicalPlanner {
                     catalog_name,
                     tasks,
                     data_file_concurrency_limit,
+                    common.narrow_type_check,
                 )?;
 
                 Ok((
@@ -3237,6 +3154,7 @@ mod tests {
     mod min_max_reader_filter;
     mod multi_store_scan;
     mod semi_join_reduction;
+    mod sort_input_coalesce;
 
     use futures::{poll, StreamExt};
     use std::{
@@ -4204,6 +4122,53 @@ mod tests {
         assert_eq!(2, hash_join_exec.children.len());
         assert_eq!("ScanExec", hash_join_exec.children[0].native_plan.name());
         assert_eq!("ScanExec", hash_join_exec.children[1].native_plan.name());
+    }
+
+    /// With two JVM inputs, only the input the plan waits on asks to be pulled: a join waiting on
+    /// its build side leaves the probe side alone, and an empty build side completes an inner
+    /// join before the probe side is ever wanted.
+    #[test]
+    fn hash_join_wants_only_the_input_it_waits_on() {
+        let op_scan = create_scan();
+        let op_join = Operator {
+            plan_id: 0,
+            sql_text_pool: vec![],
+            children: vec![op_scan.clone(), op_scan.clone()],
+            op_struct: Some(OpStruct::HashJoin(spark_operator::HashJoin {
+                left_join_keys: vec![create_bound_reference(0)],
+                right_join_keys: vec![create_bound_reference(0)],
+                join_type: 0,
+                condition: None,
+                build_side: 0,
+                null_aware_anti_join: false,
+                dynamic_filter_enabled: false,
+                streamed_sort_orders: vec![],
+            })),
+        };
+        let planner = PhysicalPlanner::default();
+        let (mut scans, _shuffle_scans, join) =
+            planner.create_plan(&op_join, &mut vec![], 1).unwrap();
+        assert_eq!(2, scans.len());
+        let mut stream = join
+            .native_plan
+            .execute(0, SessionContext::new().task_ctx())
+            .unwrap();
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async move {
+            assert!(poll!(stream.next()).is_pending());
+            assert!(scans[0].wants_input(), "the build side is waited on");
+            assert!(!scans[1].wants_input(), "the probe side is not");
+
+            // What `pull_input_batches` does for the build side: pull (clearing the request),
+            // here the end of an empty input.
+            scans[0].get_next_batch().unwrap();
+            scans[0].set_input_batch(InputBatch::EOF);
+            assert!(!scans[0].wants_input());
+
+            assert!(matches!(poll!(stream.next()), Poll::Ready(None)));
+            assert!(!scans[1].wants_input(), "the probe side is never wanted");
+        });
     }
 
     /// The hash join in `plan`, under the projection that `swap_inputs` adds when Spark builds
@@ -6698,6 +6663,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn decimal_add_sub_routes_at_arrow_integer_digit_limit() {
+        use super::{DataFusionOperator, WideDecimalBinaryExpr};
+
+        let planner = PhysicalPlanner::default();
+        for (scale, use_wide) in [
+            (-128, true),
+            (-125, true),
+            (-124, false),
+            (-1, false),
+            (0, false),
+        ] {
+            let (schema, left, right) = binary_expr_inputs(
+                DataType::Decimal128(3, scale),
+                decimal_proto_type(3, i32::from(scale)),
+            );
+            for op in [DataFusionOperator::Plus, DataFusionOperator::Minus] {
+                let expr = planner
+                    .create_binary_expr(
+                        &left,
+                        &left,
+                        &right,
+                        Some(&decimal_proto_type(4, i32::from(scale))),
+                        op,
+                        Arc::clone(&schema),
+                        EvalMode::Ansi,
+                    )
+                    .unwrap();
+                assert_eq!(expr.is::<WideDecimalBinaryExpr>(), use_wide);
+                // The outer CheckOverflow restores Spark's precision on array results.
+                // Check the intermediate type here, before that can hide Arrow's overflow.
+                assert_eq!(
+                    expr.data_type(&schema).unwrap(),
+                    DataType::Decimal128(4, scale)
+                );
+            }
+        }
+    }
+
     /// Checked integer arithmetic only covers `+ - * /`. Any other operator in Try or Ansi mode
     /// must return an error instead of panicking.
     #[test]
@@ -7588,35 +7592,6 @@ mod tests {
         let batch = RecordBatch::try_new(schema, vec![ids]).unwrap();
         let out = expr.evaluate(&batch).unwrap().into_array(2).unwrap();
         assert_eq!(out.data_type(), &promised);
-    }
-
-    /// A Comet Native Executor is shared by every client, so it doesn't load a library a plan names.
-    #[test]
-    fn native_scalar_udf_is_refused_on_native_executors() {
-        let call = Expr {
-            expr_struct: Some(NativeScalarUdf(spark_expression::NativeScalarUdf {
-                name: "add_one_c".to_string(),
-                library_path: "/no/such/library.so".to_string(),
-                args: vec![],
-                return_type: Some(spark_expression::DataType {
-                    type_id: 4, // INT64
-                    type_info: None,
-                }),
-                deterministic: true,
-            })),
-            ..Default::default()
-        };
-        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
-        for planner in [
-            PhysicalPlanner::default().without_data(),
-            PhysicalPlanner::default().with_native_inputs(vec![]),
-        ] {
-            let err = planner.create_expr(&call, Arc::clone(&schema)).unwrap_err();
-            assert!(
-                err.to_string().contains("Comet Native Executors"),
-                "unexpected: {err}"
-            );
-        }
     }
 
     /// The executor applies the native UDF policy to the library path in the plan, whatever the

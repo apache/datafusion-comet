@@ -71,6 +71,7 @@ licensed ()
 check_license_versions ()
 {
   local lz4_version zstd_sys_version zstd_version protobuf_version
+  local jemalloc_sys_version jemalloc_version
   if ! lz4_version=$(locked_version lz4_flex) || ! zstd_sys_version=$(locked_version zstd-sys); then
     echo "[ERROR] Expected one lz4_flex and one zstd-sys version in native/Cargo.lock."
     return 1
@@ -82,6 +83,20 @@ check_license_versions ()
   if ! licensed "The native Comet library bundles lz4_flex ${lz4_version} (MIT)." ||
       ! licensed "The native Comet library bundles Zstandard ${zstd_version} (BSD-3-Clause)."; then
     echo "[ERROR] Update LICENSE-binary.txt for locked lz4_flex ${lz4_version} / Zstandard ${zstd_version}."
+    return 1
+  fi
+  if ! jemalloc_sys_version=$(locked_version tikv-jemalloc-sys); then
+    echo "[ERROR] Expected one tikv-jemalloc-sys version in native/Cargo.lock."
+    return 1
+  fi
+  # tikv-jemalloc-sys versions name the jemalloc they vendor after the "+", for example
+  # 0.6.1+5.3.0-1-g<commit> for one commit after jemalloc 5.3.0.
+  case "${jemalloc_sys_version}" in
+    *+[0-9]*) jemalloc_version=${jemalloc_sys_version#*+}; jemalloc_version=${jemalloc_version%%-*} ;;
+    *) echo "[ERROR] Cannot read the vendored jemalloc version from tikv-jemalloc-sys ${jemalloc_sys_version}."; return 1 ;;
+  esac
+  if ! licensed "The native Comet library bundles jemalloc ${jemalloc_version} (BSD-2-Clause)."; then
+    echo "[ERROR] Update LICENSE-binary.txt for locked jemalloc ${jemalloc_version}."
     return 1
   fi
   if ! protobuf_version=$(bundled_protobuf_version); then
