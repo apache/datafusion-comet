@@ -268,6 +268,13 @@ The following scenarios will fall back to the JVM Iceberg reader:
 - Encrypted tables with 192-bit data keys (no AES-192-GCM in the underlying crypto)
 - Delete files in a format other than Parquet or Puffin (Avro or ORC positional/equality deletes)
 - Equality deletes keyed on a field nested in a struct
+- Equality deletes keyed on a column whose data files may store a narrower type than the table,
+  because iceberg-rust compares the delete value with the older type incorrectly. This covers:
+  - a column whose type was promoted, such as `INT` to `BIGINT`
+  - every `BIGINT`, `DOUBLE`, `DECIMAL` and `TIMESTAMP_NTZ` column when expiring snapshots removed
+    older schemas
+  - every `INT`, `BIGINT`, `DOUBLE`, `DECIMAL` and `TIMESTAMP_NTZ` column of a table with a
+    `schema.name-mapping.default` property
 - Tables backed by Avro or ORC data files (only Parquet is accelerated)
 - Queries that use `input_file_name()`, `input_file_block_start()` or `input_file_block_length()`
 - Scans whose data or delete files span more than one S3 bucket (the native reader uses one
@@ -1013,6 +1020,11 @@ Which entries apply depends on which of these features are enabled:
   returns a struct of NULL fields, and an empty list for a list of structs, where the native scan
   returns the list with each element's fields NULL
   ([#6794](https://github.com/apache/datafusion-comet/issues/6794)).
+- **Equality deletes on a column that a data file stores in a narrower type, with nothing in the
+  table's metadata to show it.** An example is a file appended with field ids that carry `INT` for
+  a `BIGINT` column, on a table with one schema and no name mapping. A delete file with a value
+  that does not fit the narrower type can drop rows that no delete value matches
+  ([#7842](https://github.com/apache/datafusion-comet/issues/7842)).
 - **`VERSION AS OF` reads of a column renamed after the snapshot.** The renamed column reads as
   NULL, and two columns that swapped names return each other's values
   ([#6822](https://github.com/apache/datafusion-comet/issues/6822)).
