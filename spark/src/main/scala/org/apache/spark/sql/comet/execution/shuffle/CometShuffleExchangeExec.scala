@@ -67,7 +67,8 @@ case class CometShuffleExchangeExec(
     originalPlan: ShuffleExchangeLike,
     shuffleOrigin: ShuffleOrigin = ENSURE_REQUIREMENTS,
     shuffleType: ShuffleType = CometNativeShuffle,
-    advisoryPartitionSize: Option[Long] = None)
+    advisoryPartitionSize: Option[Long] = None,
+    orderedGroupLimit: Int = 0)
     extends ShuffleExchangeLike
     with CometPlan
     with ShimCometShuffleExchangeExec {
@@ -213,6 +214,12 @@ case class CometShuffleExchangeExec(
       val dep = nativeChildContext match {
         case Some(ctx) =>
           val nativeChild = child.asInstanceOf[CometNativeExec]
+          val op = nativeChild.nativeOp
+          val inputOp = if (orderedGroupLimit > 0 && op.hasHashAgg) {
+            op.toBuilder
+              .setHashAgg(op.getHashAgg.toBuilder.setOrderedGroupLimit(orderedGroupLimit))
+              .build()
+          } else op
           // RangePartitioner needs real rows for sampling. Reuse the precomputed context so we
           // don't re-walk the SparkPlan tree or re-broadcast the encryption Hadoop conf.
           val samplingRows: Option[RDD[InternalRow]] = outputPartitioning match {
@@ -232,7 +239,7 @@ case class CometShuffleExchangeExec(
             serializer,
             metrics,
             NativeShuffleSpec(
-              nativeChild.nativeOp,
+              inputOp,
               nativeChildMetricNode,
               ctx,
               CapturedSQLConf.capture(),
@@ -327,17 +334,26 @@ case class CometShuffleExchangeExec(
         this.outputPartitioning == other.outputPartitioning &&
         this.shuffleOrigin == other.shuffleOrigin && this.child == other.child &&
         this.shuffleType == other.shuffleType &&
-        this.advisoryPartitionSize == other.advisoryPartitionSize
+        this.advisoryPartitionSize == other.advisoryPartitionSize &&
+        this.orderedGroupLimit == other.orderedGroupLimit
       case _ =>
         false
     }
   }
 
   override def hashCode(): Int =
-    Objects.hashCode(outputPartitioning, shuffleOrigin, shuffleType, advisoryPartitionSize, child)
+    Objects.hashCode(
+      outputPartitioning,
+      shuffleOrigin,
+      shuffleType,
+      advisoryPartitionSize,
+      child,
+      Int.box(orderedGroupLimit))
 
   override def stringArgs: Iterator[Any] =
-    Iterator(outputPartitioning, shuffleOrigin, shuffleType, child) ++ Iterator(s"[plan_id=$id]")
+    Iterator(outputPartitioning, shuffleOrigin, shuffleType, child) ++
+      (if (orderedGroupLimit > 0) Iterator(s"orderedGroupLimit=$orderedGroupLimit")
+       else Iterator.empty) ++ Iterator(s"[plan_id=$id]")
 }
 
 object CometShuffleExchangeExec

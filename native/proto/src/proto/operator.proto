@@ -968,6 +968,9 @@ message HashAggregate {
   bool ordered_by_grouping_keys = 9;
   // Attach this partial MIN/MAX execution's live bound to an eligible native reader.
   bool dynamic_filter_enabled = 10;
+  // A private NULLS FIRST consumer can be filled by this many distinct
+  // NULL-leading groups. Zero disables pruning at the partial output.
+  uint32 ordered_group_limit = 14;
 }
 
 message Limit {

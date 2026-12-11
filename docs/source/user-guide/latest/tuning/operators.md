@@ -259,6 +259,39 @@ skipping more likely. These settings only tune eligible plans. They cannot enabl
 while `spark.comet.exec.aggregate.skipPartial.enabled` is `false`, or for unsupported
 accumulators and modes.
 
+## Pruning groups before shuffle for an ordered limit
+
+For a grouped report with many distinct groups under a null leading key, try the
+following experimental option. It is disabled by default.
+
+```sql
+SET spark.comet.exec.aggregate.orderedLimitPruning.enabled=true;
+SELECT region, store_id, COUNT(*) AS orders
+FROM sales
+GROUP BY ROLLUP(region, store_id)
+ORDER BY region NULLS FIRST, store_id, orders
+LIMIT 100;
+```
+
+If one map task finds at least 100 distinct groups with a null region, every
+non-null region sorts outside the result. The task can drop those groups from
+the current and subsequent partial aggregate batches before native shuffle.
+All null-leading groups survive, including the grand total. The check cannot
+recall batches already written or reduce the work of building partial groups.
+
+Look for `orderedGroupLimit=100` on the exchange in the plan. This indicates
+eligibility. Compare shuffle records written with the option off and on to
+measure pruning. The check uses a fixed bitmap, so collisions can delay or
+prevent pruning. With few qualifying groups per task, hashing may cost more
+than the shuffle work saved.
+
+The rule requires a direct leading grouping key with `NULLS FIRST`, a limit
+from 1 to 4096 without an offset, and compatible native partial and final
+aggregates. It supports `COUNT`, `MIN`, `MAX` and legacy decimal `SUM`. A
+partitioned `RANK` filter can also qualify when it partitions by the same
+leading key and retains at least the first limit positions in each partition.
+Other filters above the aggregate disable the optimization.
+
 ## MIN/MAX Reader Filtering
 
 For a Parquet table `events` with a `BIGINT` column `event_id`, enable reader filtering before

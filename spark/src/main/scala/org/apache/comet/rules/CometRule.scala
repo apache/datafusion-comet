@@ -175,7 +175,8 @@ case class CometRule(session: SparkSession, queryStagePrep: Boolean = false)
     }
   }
 
-  private def convert(plan: SparkPlan): SparkPlan = execRule.apply(scanRule.apply(plan))
+  private def convert(plan: SparkPlan): SparkPlan =
+    org.apache.spark.sql.comet.CometOrderedGroupPruning(execRule.apply(scanRule.apply(plan)))
 
   /** Logs the Comet plan for `plan` unless already reported. Never fails the query. */
   private def reportPlanOnlyCoverage(plan: SparkPlan): Unit = {
