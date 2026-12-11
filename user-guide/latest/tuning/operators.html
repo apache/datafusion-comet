@@ -912,9 +912,38 @@ under the License.
 <p>Spark often chooses <code class="docutils literal notranslate"><span class="pre">SortMergeJoin</span></code> over <code class="docutils literal notranslate"><span class="pre">ShuffledHashJoin</span></code> for stability reasons. If the build-side of a
 <code class="docutils literal notranslate"><span class="pre">ShuffledHashJoin</span></code> is very large then it could lead to OOM in Spark.</p>
 <p>Vectorized query engines tend to perform better with <code class="docutils literal notranslate"><span class="pre">ShuffledHashJoin</span></code>, so for best performance it is often preferable
-to configure Comet to convert <code class="docutils literal notranslate"><span class="pre">SortMergeJoin</span></code> to <code class="docutils literal notranslate"><span class="pre">ShuffledHashJoin</span></code>. Comet does not yet provide spill-to-disk for
-<code class="docutils literal notranslate"><span class="pre">ShuffledHashJoin</span></code> so this could result in OOM. Also, <code class="docutils literal notranslate"><span class="pre">SortMergeJoin</span></code> may still be faster in some cases. It is best
-to test with both for your specific workloads.</p>
+to configure Comet to convert <code class="docutils literal notranslate"><span class="pre">SortMergeJoin</span></code> to <code class="docutils literal notranslate"><span class="pre">ShuffledHashJoin</span></code>. <code class="docutils literal notranslate"><span class="pre">SortMergeJoin</span></code> may still be faster in some cases,
+so it is best to test with both for your specific workloads.</p>
+<section id="spilling-shuffled-hash-joins">
+<h3>Spilling Shuffled Hash Joins<a class="headerlink" href="#spilling-shuffled-hash-joins" title="Link to this heading">#</a></h3>
+<p>With <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.hashJoin.spill.enabled=true</span></code>, a <code class="docutils literal notranslate"><span class="pre">ShuffledHashJoin</span></code> that runs in Comet spills its build side
+to disk when it does not fit in memory, instead of failing the task. A join whose build side fits writes nothing to disk. When memory runs out, the join splits
+both sides into buckets by a hash of the join keys, keeps as many buckets in memory as fit, writes the rest to disk,
+and joins those buckets one at a time afterwards. A bucket that still does not fit is split again, and a bucket that
+splitting cannot shrink, because most of its rows share one key or have a null key, is joined in chunks.</p>
+<p>The join reserves all of the memory it holds in Comet’s memory pool, including memory that a join without spilling
+uses without reserving it, so a build side that only just fits without spilling may spill. The <code class="docutils literal notranslate"><span class="pre">spilled_buckets</span></code>,
+<code class="docutils literal notranslate"><span class="pre">split_buckets</span></code> and <code class="docutils literal notranslate"><span class="pre">chunked_buckets</span></code> metrics, and the spill metrics, show whether a join spilled.</p>
+<p>An inner join whose probe rows match many build rows each, such as the join of <code class="docutils literal notranslate"><span class="pre">catalog_sales</span></code> with <code class="docutils literal notranslate"><span class="pre">inventory</span></code> in
+TPC-DS q72, is slower as a hash join than as a sort-merge join, whether or not it spills. Such a join switches to a
+sort-merge join for the rest of its input once its probe rows have matched at least 16 build rows each on average, at
+20 ns or more a match, and its probe has taken at least 4 times as long as its build. It switches only when the memory
+pool can grant what the sorts need, and only for the join key types that Comet’s sort-merge join supports. The
+<code class="docutils literal notranslate"><span class="pre">sort_merge_joins</span></code> metric counts the sort-merge joins that ran: the rest of each join that switched, and each spilled
+bucket joined by one after it. Set
+<code class="docutils literal notranslate"><span class="pre">spark.comet.exec.hashJoin.spill.sortMergeFallback.enabled=false</span></code> to keep every join a hash join.</p>
+<p>Spilling is off by default. Set <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.hashJoin.spill.enabled=true</span></code> to enable it. It does not apply
+to:</p>
+<ul class="simple">
+<li><p>broadcast hash joins, whose build side is bounded by the broadcast threshold;</p></li>
+<li><p>joins that report an output order which an operator above them may read, such as a join probing the sorted
+output of a sort-merge join below it with no exchange or aggregate in between, because rows of spilled buckets are
+emitted after the others;</p></li>
+<li><p>outer joins that probe their outer side when Spark reports that side as sorted, because Comet passes the order on
+to the Rust plan, where an aggregate above the join can group in sorted mode on it;</p></li>
+<li><p>joins that use the runtime filter of <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.join.dynamicFilter.enabled</span></code>.</p></li>
+</ul>
+<p>Those joins still fail if their build side does not fit.</p>
 <p>To configure Comet to convert <code class="docutils literal notranslate"><span class="pre">SortMergeJoin</span></code> to <code class="docutils literal notranslate"><span class="pre">ShuffledHashJoin</span></code>, set <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.forceShuffledHashJoin=true</span></code>.
 The conversion only happens when the build side is under a size limit, and a join whose build side has no statistics
 is left as a <code class="docutils literal notranslate"><span class="pre">SortMergeJoin</span></code>. The size is Spark’s planning estimate of the build side, or under AQE the materialized
@@ -924,6 +953,11 @@ shuffle size of the build side. By default the limit is Spark’s own rule for c
 set, else <code class="docutils literal notranslate"><span class="pre">spark.sql.shuffle.partitions</span></code>). When broadcasts are disabled with a non-positive threshold, Spark’s default
 threshold of 10 MB is used instead. Set <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.forceShuffledHashJoin.maxBuildSize</span></code> to a size in bytes to use a fixed
 limit, or to a non-positive value to convert every eligible join regardless of size.</p>
+<p>A join whose sorted output an operator above it reads is also left as a <code class="docutils literal notranslate"><span class="pre">SortMergeJoin</span></code> when that operator is not
+converted itself, such as a left semi join on the same key that builds its right side. Converting it would mean
+sorting the join’s output, which can cost more than the hash join saves, as when the join emits more rows than it
+reads.</p>
+</section>
 <section id="left-semi-sort-merge-joins">
 <h3>Left-semi sort-merge joins<a class="headerlink" href="#left-semi-sort-merge-joins" title="Link to this heading">#</a></h3>
 <p>A left-semi join returns each left row if any right row matches. For an unfiltered batch join
@@ -1253,6 +1287,7 @@ array with a non-default string collation continues through the JVM codegen disp
   <nav class="bd-toc-nav page-toc" aria-labelledby="pst-page-navigation-heading-2">
     <ul class="visible nav section-nav flex-column">
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#optimizing-joins">Optimizing Joins</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#spilling-shuffled-hash-joins">Spilling Shuffled Hash Joins</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#left-semi-sort-merge-joins">Left-semi sort-merge joins</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#broadcast-joins">Broadcast Joins</a><ul class="nav section-nav flex-column">
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#broadcast-compression">Broadcast compression</a></li>

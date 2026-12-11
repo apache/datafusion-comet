@@ -1117,6 +1117,51 @@ combining’s time is included in the sort’s <code class="docutils literal not
 </section>
 <section id="hash-joins">
 <h3>Hash Joins<a class="headerlink" href="#hash-joins" title="Link to this heading">#</a></h3>
+<p>A Comet shuffled hash join that can spill reports these additional metric keys. See
+<a class="reference internal" href="tuning/operators.html#spilling-shuffled-hash-joins"><span class="std std-ref">Spilling Shuffled Hash Joins</span></a>.</p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>Metric</p></th>
+<th class="head"><p>Description</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">spill_count</span></code></p></td>
+<td><p>Spill files written.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">spilled_bytes</span></code></p></td>
+<td><p>Bytes written to spill files.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">spilled_rows</span></code></p></td>
+<td><p>Rows written to spill files. A row can be written more than once when its bucket is split again.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">spilled_buckets</span></code></p></td>
+<td><p>Build-side buckets written to disk because memory ran out.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">split_buckets</span></code></p></td>
+<td><p>Spilled buckets split again because they did not fit when read back.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">chunked_buckets</span></code></p></td>
+<td><p>Spilled buckets joined in chunks because splitting could not shrink them.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">chunk_replays</span></code></p></td>
+<td><p>Reads of a chunked bucket’s probe rows, one for each chunk of its build rows.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">chunk_replay_bytes</span></code></p></td>
+<td><p>In-memory bytes of the probe rows those reads return.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">bloom_filtered_rows</span></code></p></td>
+<td><p>Probe rows of spilled buckets that the bucket’s key filter showed to match nothing, joined in memory.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">sort_merge_joins</span></code></p></td>
+<td><p>Joins run as sort-merge joins, because an inner join’s probe rows matched many build rows each.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">budget_overflow_bytes</span></code></p></td>
+<td><p>Memory the join reserved beyond its own estimate. It is accounted, but more than zero points at a bug.</p></td>
+</tr>
+</tbody>
+</table>
+</div>
 <p>With <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.join.dynamicFilter.enabled=true</span></code>, Comet’s broadcast and shuffled hash joins
 report these additional metric keys. See <a class="reference internal" href="tuning/operators.html#join-runtime-filters"><span class="std std-ref">Join Runtime Filters</span></a> for
 eligibility and reader restrictions.</p>

@@ -955,7 +955,7 @@ unless the fraction is below one over the number of running tasks, and the <code
 one Rust plan at a time, for example the Rust-implemented operators on either side of a union or a
 coalesce. The shared pool ensures that their combined memory usage stays within the per-task limit.</p>
 <p>The <code class="docutils literal notranslate"><span class="pre">fair_unified</span></code> pool keeps memory for the operators that cannot spill, such as the final merge of a sort or the
-build side of a hash join. Spark limits each task to an even share of <code class="docutils literal notranslate"><span class="pre">spark.memory.offHeap.size</span></code> among the tasks
+build side of a broadcast hash join. Spark limits each task to an even share of <code class="docutils literal notranslate"><span class="pre">spark.memory.offHeap.size</span></code> among the tasks
 using it, and the pool divides <code class="docutils literal notranslate"><span class="pre">spark.memory.offHeap.size</span></code> the same way among the tasks running Rust plans. Within
 a task, it limits each operator that can spill to an even share of what the operators that cannot spill leave of the
 task’s share, counting the operators of all of the task’s Rust plans that are doing work. An operator that has

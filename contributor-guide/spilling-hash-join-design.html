@@ -1,0 +1,1406 @@
+<!--
+Licensed to the Apache Software Foundation (ASF) under one
+or more contributor license agreements.  See the NOTICE file
+distributed with this work for additional information
+regarding copyright ownership.  The ASF licenses this file
+to you under the Apache License, Version 2.0 (the
+"License"); you may not use this file except in compliance
+with the License.  You may obtain a copy of the License at
+
+  http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing,
+software distributed under the License is distributed on an
+"AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+KIND, either express or implied.  See the License for the
+specific language governing permissions and limitations
+under the License.
+-->
+
+
+
+
+<!DOCTYPE html>
+
+
+<html lang="en" data-content_root="../" data-theme="light">
+
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+    <title>Spilling Shuffled Hash Join &#8212; Apache DataFusion Comet  documentation</title>
+  
+  
+  
+  <script data-cfasync="false">
+    document.documentElement.dataset.mode = localStorage.getItem("mode") || "light";
+    document.documentElement.dataset.theme = localStorage.getItem("theme") || "light";
+  </script>
+  <!--
+    this give us a css class that will be invisible only if js is disabled
+  -->
+  <noscript>
+    <style>
+      .pst-js-only { display: none !important; }
+
+    </style>
+  </noscript>
+  
+  <!-- Loaded before other Sphinx assets -->
+  <link href="../_static/styles/theme.css?digest=8878045cc6db502f8baf" rel="stylesheet" />
+<link href="../_static/styles/pydata-sphinx-theme.css?digest=8878045cc6db502f8baf" rel="stylesheet" />
+
+    <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=8f2a1f02" />
+    <link rel="stylesheet" type="text/css" href="../_static/theme_overrides.css?v=bfdde722" />
+  
+  <!-- So that users can add custom icons -->
+  <script src="../_static/scripts/fontawesome.js?digest=8878045cc6db502f8baf"></script>
+  <!-- Pre-loaded scripts that we'll load fully later -->
+  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=8878045cc6db502f8baf" />
+<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=8878045cc6db502f8baf" />
+
+    <script src="../_static/documentation_options.js?v=5929fcd5"></script>
+    <script src="../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
+    <script>DOCUMENTATION_OPTIONS.pagename = 'contributor-guide/spilling-hash-join-design';</script>
+    <script async="true" defer="true" src="https://buttons.github.io/buttons.js"></script>
+    <script src="../_static/comet-ux.js?v=97577a30"></script>
+    <link rel="index" title="Index" href="../genindex.html" />
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="Adding a New Operator" href="adding_a_new_operator.html" />
+    <link rel="prev" title="S3 Credential Provider SPI: Design Notes" href="s3-credential-provider-design.html" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <meta name="docsearch:language" content="en"/>
+  <meta name="docsearch:version" content="" />
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="preload" as="style"
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap">
+<link rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
+      media="print" onload="this.media='all'">
+<noscript>
+  <link rel="stylesheet"
+        href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap">
+</noscript>
+
+  </head>
+  
+  
+  <body data-bs-spy="scroll" data-bs-target=".bd-toc-nav" data-offset="180" data-bs-root-margin="0px 0px -60%" data-default-mode="light">
+
+  
+  
+  <div id="pst-skip-link" class="skip-link d-print-none"><a href="#main-content">Skip to main content</a></div>
+  
+  <div id="pst-scroll-pixel-helper"></div>
+  
+  <button type="button" class="btn rounded-pill" id="pst-back-to-top">
+    <i class="fa-solid fa-arrow-up"></i>Back to top</button>
+
+  
+  <dialog id="pst-search-dialog">
+    
+<form class="bd-search d-flex align-items-center"
+      action="../search.html"
+      method="get">
+  <i class="fa-solid fa-magnifying-glass"></i>
+  <input type="search"
+         class="form-control"
+         name="q"
+         placeholder="Search the docs ..."
+         aria-label="Search the docs ..."
+         autocomplete="off"
+         autocorrect="off"
+         autocapitalize="off"
+         spellcheck="false"/>
+  <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
+</form>
+  </dialog>
+
+  <div class="pst-async-banner-revealer d-none">
+  <aside id="bd-header-version-warning" class="d-none d-print-none" aria-label="Version warning"></aside>
+</div>
+
+  
+    <header class="bd-header navbar navbar-expand-lg bd-navbar d-print-none">
+<div class="bd-header__inner bd-page-width">
+  <button class="pst-navbar-icon sidebar-toggle primary-toggle" aria-label="Site navigation">
+    <span class="fa-solid fa-bars"></span>
+  </button>
+  
+  
+  <div class="col-lg-3 navbar-header-items__start">
+    
+      <div class="navbar-item">
+
+  
+    
+  
+
+<a class="navbar-brand logo" href="../index.html">
+  
+  
+  
+  
+  
+    
+    
+    
+    <img src="../_static/DataFusionComet-Logo-Light.png" class="logo__image only-light" alt="Apache DataFusion Comet  documentation - Home"/>
+    <img src="../_static/DataFusionComet-Logo-Dark.png" class="logo__image only-dark pst-js-only" alt="Apache DataFusion Comet  documentation - Home"/>
+  
+  
+</a></div>
+    
+  </div>
+  
+  <div class="col-lg-9 navbar-header-items">
+    
+    <div class="me-auto navbar-header-items__center">
+      
+        <div class="navbar-item">
+<nav>
+  <ul class="bd-navbar-elements navbar-nav">
+    
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../user-guide/index.html">
+    User Guide
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../download.html">
+    Download
+  </a>
+</li>
+
+
+<li class="nav-item current active">
+  <a class="nav-link nav-internal" href="index.html">
+    Contributor Guide
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../changelog/index.html">
+    Changelog
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../about/index.html">
+    About
+  </a>
+</li>
+
+  </ul>
+</nav></div>
+      
+    </div>
+    
+    
+    <div class="navbar-header-items__end">
+      
+        <div class="navbar-item navbar-persistent--container">
+          
+
+<button class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+ <i class="fa-solid fa-magnifying-glass"></i>
+ <span class="search-button__default-text">Search</span>
+ <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+</button>
+        </div>
+      
+      
+        <div class="navbar-item"><ul class="navbar-icon-links"
+    aria-label="Icon Links">
+        <li class="nav-item">
+          
+          
+          
+          
+          
+          
+          
+          
+          <a href="https://github.com/apache/datafusion-comet" title="GitHub" class="nav-link pst-navbar-icon" rel="noopener" target="_blank" data-bs-toggle="tooltip" data-bs-placement="bottom"><i class="fa-brands fa-github fa-lg" aria-hidden="true"></i>
+            <span class="sr-only">GitHub</span></a>
+        </li>
+</ul></div>
+      
+        <div class="navbar-item">
+
+<button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button pst-js-only" aria-label="Color mode" data-bs-title="Color mode"  data-bs-placement="bottom" data-bs-toggle="tooltip">
+  <i class="theme-switch fa-solid fa-sun                fa-lg" data-mode="light" title="Light"></i>
+  <i class="theme-switch fa-solid fa-moon               fa-lg" data-mode="dark"  title="Dark"></i>
+  <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg" data-mode="auto"  title="System Settings"></i>
+</button></div>
+      
+    </div>
+    
+  </div>
+  
+  
+    <div class="navbar-persistent--mobile">
+
+<button class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+ <i class="fa-solid fa-magnifying-glass"></i>
+ <span class="search-button__default-text">Search</span>
+ <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+</button>
+    </div>
+  
+
+  
+    <button class="pst-navbar-icon sidebar-toggle secondary-toggle" aria-label="On this page">
+      <span class="fa-solid fa-outdent"></span>
+    </button>
+  
+</div>
+
+    </header>
+  
+
+  <div class="bd-container">
+    <div class="bd-container__inner bd-page-width">
+      
+      
+      
+      <dialog id="pst-primary-sidebar-modal"></dialog>
+      <div id="pst-primary-sidebar" class="bd-sidebar-primary bd-sidebar">
+        
+
+  
+  <div class="sidebar-header-items sidebar-primary__section">
+    
+    
+      <div class="sidebar-header-items__center">
+        
+          
+          
+            <div class="navbar-item">
+<nav>
+  <ul class="bd-navbar-elements navbar-nav">
+    
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../user-guide/index.html">
+    User Guide
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../download.html">
+    Download
+  </a>
+</li>
+
+
+<li class="nav-item current active">
+  <a class="nav-link nav-internal" href="index.html">
+    Contributor Guide
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../changelog/index.html">
+    Changelog
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../about/index.html">
+    About
+  </a>
+</li>
+
+  </ul>
+</nav></div>
+          
+        
+      </div>
+    
+    
+    
+      <div class="sidebar-header-items__end">
+        
+          <div class="navbar-item"><ul class="navbar-icon-links"
+    aria-label="Icon Links">
+        <li class="nav-item">
+          
+          
+          
+          
+          
+          
+          
+          
+          <a href="https://github.com/apache/datafusion-comet" title="GitHub" class="nav-link pst-navbar-icon" rel="noopener" target="_blank" data-bs-toggle="tooltip" data-bs-placement="bottom"><i class="fa-brands fa-github fa-lg" aria-hidden="true"></i>
+            <span class="sr-only">GitHub</span></a>
+        </li>
+</ul></div>
+        
+          <div class="navbar-item">
+
+<button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button pst-js-only" aria-label="Color mode" data-bs-title="Color mode"  data-bs-placement="bottom" data-bs-toggle="tooltip">
+  <i class="theme-switch fa-solid fa-sun                fa-lg" data-mode="light" title="Light"></i>
+  <i class="theme-switch fa-solid fa-moon               fa-lg" data-mode="dark"  title="Dark"></i>
+  <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg" data-mode="auto"  title="System Settings"></i>
+</button></div>
+        
+      </div>
+    
+  </div>
+  
+    <div class="sidebar-primary-items__start sidebar-primary__section">
+        <div class="sidebar-primary-item">
+<form class="bd-search d-flex align-items-center"
+      action="../search.html"
+      method="get">
+  <i class="fa-solid fa-magnifying-glass"></i>
+  <input type="search"
+         class="form-control"
+         name="q"
+         placeholder="Search the docs ..."
+         aria-label="Search the docs ..."
+         autocomplete="off"
+         autocorrect="off"
+         autocapitalize="off"
+         spellcheck="false"/>
+  <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
+</form></div>
+        <div class="sidebar-primary-item"><!--
+Licensed to the Apache Software Foundation (ASF) under one
+or more contributor license agreements.  See the NOTICE file
+distributed with this work for additional information
+regarding copyright ownership.  The ASF licenses this file
+to you under the Apache License, Version 2.0 (the
+"License"); you may not use this file except in compliance
+with the License.  You may obtain a copy of the License at
+
+  http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing,
+software distributed under the License is distributed on an
+"AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+KIND, either express or implied.  See the License for the
+specific language governing permissions and limitations
+under the License.
+-->
+
+
+
+
+  
+
+<nav class="bd-links" id="bd-docs-nav" aria-label="Main navigation">
+  <div class="bd-toc-item active">
+    
+      <p aria-level="2" class="caption" role="heading"><span class="caption-text">Getting Started</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="contributing.html">Getting Started</a></li>
+<li class="toctree-l1"><a class="reference internal" href="development.html">Development Guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="ai_assisted_contributions.html">AI-Assisted Contributions</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Project Architecture</span></p>
+<ul class="current nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="plugin_overview.html">Comet Plugin Architecture</a></li>
+
+<li class="toctree-l1"><a class="reference internal" href="local-execution.html">Local Execution</a></li>
+<li class="toctree-l1"><a class="reference internal" href="ffi.html">Arrow FFI</a></li>
+<li class="toctree-l1"><a class="reference internal" href="timezones.html">Timezone Handling</a></li>
+<li class="toctree-l1"><a class="reference internal" href="floating_point.html">Floating-Point Semantics</a></li>
+<li class="toctree-l1"><a class="reference internal" href="jvm_shuffle.html">JVM Shuffle</a></li>
+<li class="toctree-l1"><a class="reference internal" href="native_shuffle.html">Native Shuffle</a></li>
+<li class="toctree-l1"><a class="reference internal" href="memory_management.html">Memory Management</a></li>
+<li class="toctree-l1"><a class="reference internal" href="iceberg-writes.html">Iceberg Writes</a></li>
+<li class="toctree-l1"><a class="reference internal" href="sql_error_propagation.html">ANSI Error Propagation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="s3-credential-provider-design.html">S3 Credential Provider Design</a></li>
+<li class="toctree-l1 current active"><a class="current reference internal" href="#">Spilling Hash Join Design</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Adding Functionality</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="adding_a_new_operator.html">Adding a New Operator</a></li>
+<li class="toctree-l1"><a class="reference internal" href="adding_a_new_expression.html">Adding a New Expression</a></li>
+<li class="toctree-l1"><a class="reference internal" href="adding_a_new_spark_version.html">Adding a New Spark Version</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Testing</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="sql-file-tests.html">Comet SQL Tests</a></li>
+<li class="toctree-l1"><a class="reference internal" href="spark-sql-tests.html">Spark SQL Tests</a></li>
+<li class="toctree-l1"><a class="reference internal" href="iceberg-spark-tests.html">Iceberg Spark Tests</a></li>
+<li class="toctree-l1"><a class="reference internal" href="iceberg-scheduler-failures.html">Iceberg Scheduler Failure Tests</a></li>
+<li class="toctree-l1"><a class="reference internal" href="ci.html">Continuous Integration</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Debugging and Performance</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="debugging.html">Debugging Guide</a></li>
+<li class="toctree-l1 has-children"><a class="reference internal" href="benchmarking.html">Benchmarking Guide</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="benchmark-results/tpc-ds.html">TPC-DS</a></li>
+<li class="toctree-l2"><a class="reference internal" href="benchmarking_macos.html">Comet Benchmarking on macOS</a></li>
+<li class="toctree-l2"><a class="reference internal" href="benchmarking_aws_ec2.html">Comet Benchmarking in EC2</a></li>
+<li class="toctree-l2"><a class="reference internal" href="benchmarking_micro_ec2.html">Micro Benchmarking on AWS EC2</a></li>
+<li class="toctree-l2"><a class="reference internal" href="benchmarking_spark_sql_perf.html">TPC-DS Benchmarking with spark-sql-perf</a></li>
+</ul>
+</details></li>
+<li class="toctree-l1"><a class="reference internal" href="optimizing_expressions.html">Optimizing Scalar Expressions</a></li>
+<li class="toctree-l1"><a class="reference internal" href="profiling.html">Profiling</a></li>
+<li class="toctree-l1"><a class="reference internal" href="tracing.html">Tracing</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Reference</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1 has-children"><a class="reference internal" href="expression-audits/index.html">Expression Audits</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="expression-audits/agg_funcs.html">agg_funcs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="expression-audits/array_funcs.html">array_funcs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="expression-audits/bitwise_funcs.html">bitwise_funcs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="expression-audits/collection_funcs.html">collection_funcs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="expression-audits/conditional_funcs.html">conditional_funcs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="expression-audits/conversion_funcs.html">conversion_funcs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="expression-audits/datetime_funcs.html">datetime_funcs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="expression-audits/generator_funcs.html">generator_funcs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="expression-audits/hash_funcs.html">hash_funcs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="expression-audits/json_funcs.html">json_funcs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="expression-audits/map_funcs.html">map_funcs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="expression-audits/math_funcs.html">math_funcs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="expression-audits/misc_funcs.html">misc_funcs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="expression-audits/predicate_funcs.html">predicate_funcs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="expression-audits/string_funcs.html">string_funcs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="expression-audits/struct_funcs.html">struct_funcs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="expression-audits/url_funcs.html">url_funcs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="expression-audits/window_funcs.html">window_funcs</a></li>
+</ul>
+</details></li>
+<li class="toctree-l1 has-children"><a class="reference internal" href="data-source-audits/index.html">Data Source Audits</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="data-source-audits/parquet.html">Parquet</a></li>
+<li class="toctree-l2"><a class="reference internal" href="data-source-audits/iceberg.html">Iceberg</a></li>
+</ul>
+</details></li>
+<li class="toctree-l1"><a class="reference internal" href="spark_configs_support.html">Supported Spark Configurations</a></li>
+<li class="toctree-l1"><a class="reference internal" href="config_conventions.html">Configuration Conventions</a></li>
+<li class="toctree-l1"><a class="reference internal" href="style_guide.html">Documentation Style Guide</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Project Mechanics</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="bug_triage.html">Bug Triage</a></li>
+<li class="toctree-l1"><a class="reference internal" href="backporting.html">Backporting</a></li>
+<li class="toctree-l1"><a class="reference internal" href="upgrading_datafusion.html">Upgrading DataFusion</a></li>
+<li class="toctree-l1"><a class="reference internal" href="release_process.html">Release Process</a></li>
+<li class="toctree-l1"><a class="reference internal" href="roadmap.html">Roadmap</a></li>
+<li class="toctree-l1"><a class="reference external" href="https://github.com/apache/datafusion-comet">Github and Issue Tracker</a></li>
+</ul>
+
+    
+  </div>
+</nav></div>
+    </div>
+  
+  
+  <div class="sidebar-primary-items__end sidebar-primary__section">
+      <div class="sidebar-primary-item">
+<div id="ethical-ad-placement"
+      class="flat"
+      data-ea-publisher="readthedocs"
+      data-ea-type="readthedocs-sidebar"
+      data-ea-manual="true">
+</div></div>
+  </div>
+
+
+      </div>
+      
+      <main id="main-content" class="bd-main" role="main">
+        
+        
+          <div class="bd-content">
+            <div class="bd-article-container">
+              
+              <div class="bd-header-article d-print-none">
+<div class="header-article-items header-article__inner">
+  
+    <div class="header-article-items__start">
+      
+        <div class="header-article-item">
+
+<nav aria-label="Breadcrumb" class="d-print-none">
+  <ul class="bd-breadcrumbs">
+    
+    <li class="breadcrumb-item breadcrumb-home">
+      <a href="../index.html" class="nav-link" aria-label="Home">
+        <i class="fa-solid fa-home"></i>
+      </a>
+    </li>
+    
+    <li class="breadcrumb-item"><a href="index.html" class="nav-link">Comet Contributor Guide</a></li>
+    
+    <li class="breadcrumb-item active" aria-current="page"><span class="ellipsis">Spilling Shuffled Hash Join</span></li>
+  </ul>
+</nav>
+</div>
+      
+    </div>
+  
+  
+</div>
+</div>
+              
+              
+              
+                
+<div id="searchbox"></div>
+                <article class="bd-article">
+                  
+  <!---
+Licensed to the Apache Software Foundation (ASF) under one
+or more contributor license agreements.  See the NOTICE file
+distributed with this work for additional information
+regarding copyright ownership.  The ASF licenses this file
+to you under the Apache License, Version 2.0 (the
+"License"); you may not use this file except in compliance
+with the License.  You may obtain a copy of the License at
+
+  http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing,
+software distributed under the License is distributed on an
+"AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+KIND, either express or implied.  See the License for the
+specific language governing permissions and limitations
+under the License.
+-->
+<section id="spilling-shuffled-hash-join">
+<h1>Spilling Shuffled Hash Join<a class="headerlink" href="#spilling-shuffled-hash-join" title="Link to this heading">#</a></h1>
+<p>Status: implemented as <code class="docutils literal notranslate"><span class="pre">SpillingHashJoinExec</span></code> in <code class="docutils literal notranslate"><span class="pre">native/operators/src/spilling_hash_join/</span></code>, tracked by <a class="reference external" href="https://github.com/apache/datafusion-comet/issues/2545">#2545</a>.</p>
+<section id="summary">
+<h2>Summary<a class="headerlink" href="#summary" title="Link to this heading">#</a></h2>
+<p>Comet’s native shuffled hash join is DataFusion’s <code class="docutils literal notranslate"><span class="pre">HashJoinExec</span></code>, and its build side must fit in the task’s
+share of the memory pool. When it does not, the task fails. That is why <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.forceShuffledHashJoin</span></code>
+is off by default and has a build-size guard (<a class="reference external" href="https://github.com/apache/datafusion-comet/pull/6384">#6384</a>).</p>
+<p>This document describes a Comet operator, <code class="docutils literal notranslate"><span class="pre">SpillingHashJoinExec</span></code>, that turns the join into a hybrid hash join
+when memory runs out. It splits both inputs by a hash of the join keys into buckets. Buckets that fit in memory
+are joined right away, and the rest are spilled to disk and joined one bucket at a time afterwards. The operator
+never implements join semantics itself. Every bucket is joined by a stock <code class="docutils literal notranslate"><span class="pre">HashJoinExec</span></code>, created from the join
+Comet plans, so all of DataFusion’s join types, residual filters and null handling are reused unchanged.
+While nothing spills, the operator runs a plain <code class="docutils literal notranslate"><span class="pre">HashJoinExec</span></code> on the join’s own inputs.</p>
+<p>The new join is off by default (<code class="docutils literal notranslate"><span class="pre">spark.comet.exec.hashJoin.spill.enabled</span></code>, default <code class="docutils literal notranslate"><span class="pre">false</span></code>), and a plain
+<code class="docutils literal notranslate"><span class="pre">HashJoinExec</span></code> runs. Comet’s own test suites turn it on, so every Comet suite that plans a native shuffled hash join
+runs it. The
+Spark plan node and its name do not change. The join applies to shuffled hash joins only, because broadcast build
+sides are already bounded by the broadcast threshold.</p>
+</section>
+<section id="why-comet-builds-its-own">
+<h2>Why Comet builds its own<a class="headerlink" href="#why-comet-builds-its-own" title="Link to this heading">#</a></h2>
+<p>DataFusion has an open design for this, <a class="reference external" href="https://github.com/apache/datafusion/issues/24768">apache/datafusion#24768</a>, but there is no agreed approach yet:</p>
+<ul class="simple">
+<li><p>The epic proposes a hybrid hash join with 16 buckets, recursive re-splitting and Bloom filters, implemented
+inside <code class="docutils literal notranslate"><span class="pre">HashJoinExec</span></code>.</p></li>
+<li><p>Review asked for a sort-merge fallback first. That fallback is <a class="reference external" href="https://github.com/apache/datafusion/pull/25217">apache/datafusion#25217</a>, open since 2026-09-12
+and waiting on reviewers.</p></li>
+<li><p>There is also a proposal to build spilling as a separate, experimental stream.</p></li>
+</ul>
+<p>Comet’s case is much simpler than the general DataFusion problem:</p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>DataFusion has to handle</p></th>
+<th class="head"><p>Comet</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">CollectLeft</span></code> builds shared by many probe streams</p></td>
+<td><p>Every shuffled hash join is <code class="docutils literal notranslate"><span class="pre">PartitionMode::Partitioned</span></code> (see the hash join planner in <code class="docutils literal notranslate"><span class="pre">planner/join.rs</span></code>), and each Spark task runs its own plan instance on one partition, so nothing is shared</p></td>
+</tr>
+<tr class="row-odd"><td><p>Joins that promise their probe order to <code class="docutils literal notranslate"><span class="pre">EnforceSorting</span></code></p></td>
+<td><p>Comet does not run DataFusion’s physical optimizer. The order contract exists only on the Spark side, where Comet decides eligibility (see <a class="reference internal" href="#ordering">Ordering</a>)</p></td>
+</tr>
+<tr class="row-even"><td><p>Dynamic filters coupled to the build</p></td>
+<td><p>Comet’s join runtime filter is opt-in (<code class="docutils literal notranslate"><span class="pre">spark.comet.exec.join.dynamicFilter.enabled</span></code>, default <code class="docutils literal notranslate"><span class="pre">false</span></code>) and can be left off for spilling joins</p></td>
+</tr>
+<tr class="row-odd"><td><p>Null-aware (<code class="docutils literal notranslate"><span class="pre">NOT</span> <span class="pre">IN</span></code>) anti joins, which need global knowledge of build nulls</p></td>
+<td><p>These are broadcast joins in Spark. Comet plans them as <code class="docutils literal notranslate"><span class="pre">CollectLeft</span></code> broadcast joins, which this design does not touch</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>So this design covers only Comet’s case, and pieces of it can be offered upstream later. One candidate is the
+separate experimental stream proposed on the epic.</p>
+</section>
+<section id="background">
+<h2>Background<a class="headerlink" href="#background" title="Link to this heading">#</a></h2>
+<section id="the-failure-without-spilling">
+<h3>The failure without spilling<a class="headerlink" href="#the-failure-without-spilling" title="Link to this heading">#</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">HashJoinExec::collect_left_input</span></code> (DataFusion 55.2, <code class="docutils literal notranslate"><span class="pre">hash_join/exec.rs:2230</span></code>) reserves each build batch as it
+arrives (<code class="docutils literal notranslate"><span class="pre">try_grow</span></code>, line 2268). After the last batch it reserves its estimate of the hash table (lines
+2321-2338), about 19 bytes per build row with <code class="docutils literal notranslate"><span class="pre">u32</span></code> indices, on top of the batches. It then builds the table and
+concatenates all build batches into one (line 2365). That copy is not reserved, so the process briefly
+holds twice the build batches. Either <code class="docutils literal notranslate"><span class="pre">try_grow</span></code> can be refused. The error reaches the JVM as a
+<code class="docutils literal notranslate"><span class="pre">CometNativeException</span></code> saying <code class="docutils literal notranslate"><span class="pre">Additional</span> <span class="pre">allocation</span> <span class="pre">failed</span> <span class="pre">for</span> <span class="pre">HashJoinInput[0]</span> <span class="pre">...</span></code>, and the task fails.</p>
+<p>Spark’s own <code class="docutils literal notranslate"><span class="pre">ShuffledHashJoinExec</span></code> cannot spill either. <code class="docutils literal notranslate"><span class="pre">HashedRelation</span></code> is built against the task memory manager
+and fails when it is short. Spark avoids this by planning a shuffled hash join only when asked to, by a hint or
+<code class="docutils literal notranslate"><span class="pre">spark.sql.join.preferSortMergeJoin=false</span></code>, and when the build side is small and much smaller than the other
+side (<code class="docutils literal notranslate"><span class="pre">canBuildLocalHashMapBySize</span></code> and <code class="docutils literal notranslate"><span class="pre">muchSmaller</span></code>). Under AQE it also plans one when every partition is under
+<code class="docutils literal notranslate"><span class="pre">spark.sql.adaptive.maxShuffledHashJoinLocalMapThreshold</span></code>. <code class="docutils literal notranslate"><span class="pre">forceShuffledHashJoin</span></code> is what takes Comet past
+those limits.</p>
+</section>
+<section id="comet-facts-the-design-depends-on">
+<h3>Comet facts the design depends on<a class="headerlink" href="#comet-facts-the-design-depends-on" title="Link to this heading">#</a></h3>
+<ul class="simple">
+<li><p><strong>Memory pool.</strong> In off-heap mode the pool is <code class="docutils literal notranslate"><span class="pre">fair_unified</span></code> (default) or <code class="docutils literal notranslate"><span class="pre">greedy_unified</span></code>, and both refuse
+with <code class="docutils literal notranslate"><span class="pre">ResourcesExhausted</span></code>. A refusal has to be matched through <code class="docutils literal notranslate"><span class="pre">find_root()</span></code> and not as “any error”, because
+a failed Spark acquire surfaces as <code class="docutils literal notranslate"><span class="pre">External</span></code>. On-heap mode does no accounting and is for tests only, so a
+spilling join cannot be triggered by the pool there.</p></li>
+<li><p><strong>Fair-pool shares.</strong> <code class="docutils literal notranslate"><span class="pre">CometFairMemoryPool</span></code> limits each consumer that can spill to an even share of what the
+consumers that cannot spill leave of the task’s share, among the active consumers that can spill and the sorts
+that have not started. Consumers that cannot spill take what Spark grants. The operator registers one consumer,
+which can spill, so the pool holds it to that share, and must not register one per bucket or per inner join,
+which would divide the share further.</p></li>
+<li><p><strong>Spill files.</strong> DataFusion’s <code class="docutils literal notranslate"><span class="pre">SpillManager</span></code> writes Arrow IPC files under Spark’s local directories. Files
+are limited by <code class="docutils literal notranslate"><span class="pre">spark.comet.maxTempDirectorySize</span></code> and compressed with
+<code class="docutils literal notranslate"><span class="pre">spark.comet.exec.spill.compression.codec</span></code>. Temp files are deleted when they are dropped, so a cancelled task
+cleans up.</p></li>
+<li><p><strong>Batch ownership.</strong> <code class="docutils literal notranslate"><span class="pre">ScanExec</span></code> imports JVM batches by reference count with no buffer reuse, so holding input
+batches across polls is safe.</p></li>
+<li><p><strong>Plan shape.</strong> DataFusion builds on the left. For <code class="docutils literal notranslate"><span class="pre">BuildRight</span></code>, Comet calls <code class="docutils literal notranslate"><span class="pre">swap_inputs</span></code>
+in the hash join planner, which can add a <code class="docutils literal notranslate"><span class="pre">ProjectionExec</span></code> above the join to restore the column order.</p></li>
+</ul>
+</section>
+</section>
+<section id="design">
+<h2>Design<a class="headerlink" href="#design" title="Link to this heading">#</a></h2>
+<section id="the-property-that-makes-this-simple">
+<h3>The property that makes this simple<a class="headerlink" href="#the-property-that-makes-this-simple" title="Link to this heading">#</a></h3>
+<p>Let the join have keys <code class="docutils literal notranslate"><span class="pre">K</span></code>, join type <code class="docutils literal notranslate"><span class="pre">J</span></code> (inner, left, right or full outer, semi, anti, or existence) and an
+optional residual filter <code class="docutils literal notranslate"><span class="pre">F</span></code>. Split each side by <code class="docutils literal notranslate"><span class="pre">bucket(h(K))</span></code> for a hash function <code class="docutils literal notranslate"><span class="pre">h</span></code>. Then, for every <code class="docutils literal notranslate"><span class="pre">J</span></code>:</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>join_J(build, probe)  =  ⊎ over buckets b of  join_J(build_b, probe_b)      (as multisets)
+</pre></div>
+</div>
+<p>Two rows can match only if their keys are equal, and equal keys have equal hashes, so every matching pair is
+inside one bucket. Whether a row is “matched” (outer, semi, anti and mark joins) depends only on pairs that
+include it, and those are all in its bucket. A row with a null key matches nothing under
+<code class="docutils literal notranslate"><span class="pre">NullEqualsNothing</span></code>, which is what Comet uses. It lands in exactly one bucket and is emitted there as unmatched
+exactly once. The residual filter only narrows the candidate pairs, all of which are in the same bucket. The
+one join this does not hold for is the null-aware anti join, whose result depends on whether any build row
+anywhere is null. It is excluded.</p>
+<p>As a result, <code class="docutils literal notranslate"><span class="pre">SpillingHashJoinExec</span></code> never needs to know what a join type means. It routes rows to buckets and
+schedules stock <code class="docutils literal notranslate"><span class="pre">HashJoinExec</span></code> instances, each created with <code class="docutils literal notranslate"><span class="pre">with_new_children</span></code> from the <code class="docutils literal notranslate"><span class="pre">HashJoinExec</span></code> Comet
+builds, already swapped for <code class="docutils literal notranslate"><span class="pre">BuildRight</span></code>. The probe-side helpers that a hand-written join would need
+(<code class="docutils literal notranslate"><span class="pre">build_batch_from_indices</span></code>, <code class="docutils literal notranslate"><span class="pre">adjust_indices_by_join_type</span></code>, <code class="docutils literal notranslate"><span class="pre">apply_join_filter_to_indices</span></code>) are <code class="docutils literal notranslate"><span class="pre">pub(crate)</span></code>
+in DataFusion 55.2, so the alternative would be copying them into Comet.</p>
+</section>
+<section id="states">
+<h3>States<a class="headerlink" href="#states" title="Link to this heading">#</a></h3>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>             build input
+                 │
+                 ▼
+          ┌─────────────┐  all of build fits, plus table estimate
+          │  Buffering  │─────────────────────────────────────────────┐
+          └─────────────┘                                             ▼
+                 │ first refused reservation               ┌────────────────────┐
+                 ▼                                         │ InMemory: plain    │
+          ┌─────────────┐  bucket by h(K) top bits,        │ HashJoinExec over  │
+          │  Bucketed   │  destage the largest bucket       │ buffered batches + │
+          │  build      │  on every refusal                 │ live probe stream  │
+          └─────────────┘                                  └────────────────────┘
+                 │ end of build
+                 ▼
+          ┌─────────────┐  resident rows → HashJoinExec(resident buckets)
+          │  Resident   │  spilled-bucket rows → probe spill file of their bucket
+          │  probe      │  then drain whatever probe input the inner join did not read
+          └─────────────┘
+                 │
+                 ▼
+          ┌─────────────┐  per spilled bucket: fits → HashJoinExec(build.Bi, probe.Bi)
+          │  Spilled    │                     too big → re-split both files on the next bits
+          │  pairs      │                     cannot shrink → see Skew
+          └─────────────┘
+</pre></div>
+</div>
+</section>
+<section id="fast-path-nothing-spills">
+<h3>Fast path: nothing spills<a class="headerlink" href="#fast-path-nothing-spills" title="Link to this heading">#</a></h3>
+<p>The operator pulls the build stream and reserves each batch, as <code class="docutils literal notranslate"><span class="pre">collect_left_input</span></code> does. At end of input it
+reserves everything the inner join will allocate (see <a class="reference internal" href="#memory-accounting">Memory accounting</a>). If that succeeds,
+it creates the inner <code class="docutils literal notranslate"><span class="pre">HashJoinExec</span></code> over the buffered batches and the real probe stream, passed through
+unchanged. Output, order and work are the same as a plain <code class="docutils literal notranslate"><span class="pre">HashJoinExec</span></code>’s.</p>
+<p>The inner join runs with a private <code class="docutils literal notranslate"><span class="pre">TaskContext</span></code>. Its memory pool is a fixed-size sub-pool funded by the
+operator’s own reservation, so:</p>
+<ul class="simple">
+<li><p>the real pool sees one consumer, the operator’s;</p></li>
+<li><p>the inner join cannot be refused because another task took memory between the check and its <code class="docutils literal notranslate"><span class="pre">try_grow</span></code>;</p></li>
+<li><p>if the estimate is too low, the sub-pool takes the excess from the task’s pool and counts it in
+<code class="docutils literal notranslate"><span class="pre">budget_overflow_bytes</span></code>, and a refusal of the excess fails the query, so the estimate is meant to be exact: the
+tests assert that the excess stays zero.</p></li>
+</ul>
+<p>The real build and probe children are executed with the real <code class="docutils literal notranslate"><span class="pre">TaskContext</span></code>, so operators below the join (scans,
+another join, an aggregate) keep using the real pool. Only the inner <code class="docutils literal notranslate"><span class="pre">HashJoinExec</span></code> sees the sub-pool.</p>
+</section>
+<section id="bucketed-build">
+<h3>Bucketed build<a class="headerlink" href="#bucketed-build" title="Link to this heading">#</a></h3>
+<p>On the first refused reservation:</p>
+<ol class="arabic simple">
+<li><p>Hash the key columns of the buffered batches with <code class="docutils literal notranslate"><span class="pre">create_hashes</span></code> and a dedicated seed. The seed is
+independent of the inner join’s table seed and of Spark’s Murmur3 shuffle partitioning, which already
+grouped this task’s keys.</p></li>
+<li><p>Route rows by the top 4 bits into 16 buckets, with one <code class="docutils literal notranslate"><span class="pre">take</span></code> per bucket. A resident bucket keeps the parts as
+they are, about 512 rows of every 8192-row input batch, because its inner join concatenates its build batches
+anyway.</p></li>
+<li><p>Destage the largest buckets to per-bucket spill files until the reservation fits again. Choosing the largest
+bucket also means a hot key’s bucket goes first. A destaged bucket also gets a filter of its build keys, see
+<a class="reference internal" href="#probe-filters">Probe filters</a>.</p></li>
+<li><p>Route every later build batch the same way: resident rows are reserved, and rows of spilled buckets are
+appended to their files. Each further refusal destages the largest resident bucket.</p></li>
+</ol>
+<p>Partitioning a batch needs a batch’s worth of memory before the original can be dropped. The operator keeps a
+small headroom reservation for this from the first batch onwards, sized from the largest batch seen. This is
+the lesson of DataFusion’s <code class="docutils literal notranslate"><span class="pre">sort_spill_reservation_bytes</span></code>: memory needed to react to pressure has to be held
+before the pressure arrives.</p>
+<p>At end of build, the operator reserves the table estimate for the resident buckets, destaging more buckets if
+needed, and starts the inner join over the resident buckets.</p>
+</section>
+<section id="resident-probe">
+<h3>Resident probe<a class="headerlink" href="#resident-probe" title="Link to this heading">#</a></h3>
+<p>Each probe batch is hashed the same way:</p>
+<ul class="simple">
+<li><p>Rows of resident buckets go to the inner join, and so do rows with a null key and rows that the filter of their
+spilled bucket rejects. Each of those matches nothing, and the inner join emits it as the join type requires.</p></li>
+<li><p>The other rows of spilled buckets are appended to <code class="docutils literal notranslate"><span class="pre">probe.Bi</span></code>. A spill file’s writer holds what it is given until
+it makes a full batch (see <a class="reference internal" href="#spill-files">Spill files</a>), and writes it at once when memory is short, so the probe
+phase cannot fail for lack of memory beyond its headroom.</p></li>
+</ul>
+<p><strong>Trap:</strong> <code class="docutils literal notranslate"><span class="pre">HashJoinStream</span></code> stops reading the probe side when the build side is empty and the join type cannot
+produce rows from probe rows alone (<code class="docutils literal notranslate"><span class="pre">hash_join/stream.rs:526-536</span></code>). If every bucket spilled, the resident join
+has an empty build and would leave the probe input unread, losing the probe rows of every spilled bucket. So
+once the inner join ends, the operator drains the rest of the probe input itself, writing spilled-bucket rows
+and dropping resident ones. Dropping them is correct, because the inner join only stops early when those rows
+can produce no output.</p>
+</section>
+<section id="spilled-pairs">
+<h3>Spilled pairs<a class="headerlink" href="#spilled-pairs" title="Link to this heading">#</a></h3>
+<p>Spilled buckets are joined one at a time, after the resident join has released its memory. For bucket <code class="docutils literal notranslate"><span class="pre">i</span></code>, the
+operator knows the rows of <code class="docutils literal notranslate"><span class="pre">build.Bi</span></code> and the memory they hold once read back. It reserves that memory plus the
+table estimate, and on success runs a new inner join over the bucket’s build rows and a stream of its probe file
+(<code class="docutils literal notranslate"><span class="pre">read_spill_as_stream</span></code>). If the reservation is refused, both files are split into 16 children on the next 4 bits
+of the same hash. The hash is recomputed from the key columns, which costs less than storing 8 bytes per spilled
+row. The children are processed depth first, so a parent’s files are deleted before the children’s are created.
+Four levels cover 16^4 times the per-task share.</p>
+<p><code class="docutils literal notranslate"><span class="pre">HashJoinExec</span></code> concatenates its build batches into one copy, and holds the batches and the copy at once while it
+builds its table. Given a single batch it keeps the batch as it is, because arrow’s <code class="docutils literal notranslate"><span class="pre">concat</span></code> returns a lone array
+unchanged. So when every build column is flat, fixed-width, boolean, string or binary, the build file is read back
+one batch at a time into buffers allocated once at their final size, from the value bytes its writer recorded for
+each column, and the inner join gets that one batch. The bucket then needs about its own size in memory, not twice
+that. A build side with nested, dictionary or view columns is read back compacted, batch by batch, and its copy is
+reserved.</p>
+<p>If a re-split leaves the largest child at about the size of its parent, the bucket is one key’s rows, and no
+amount of re-splitting will separate them. See <a class="reference internal" href="#skew">Skew</a>.</p>
+<p>Spilled pairs are a natural recovery point: the inputs are files that can be read again, and a hash join emits
+nothing until its build completes. So when the pool refuses what a pair needs before its join starts, the pair is
+split or joined in chunks instead.</p>
+</section>
+<section id="probe-filters">
+<h3>Probe filters<a class="headerlink" href="#probe-filters" title="Link to this heading">#</a></h3>
+<p>A probe row of a spilled bucket is written to disk and read back, only to find no match, whenever no build row of
+the bucket has its key. Such a row matches nothing anywhere, so the resident join, where no build row has its key
+either, can take it instead and emit it exactly as the bucket’s join would, for every join type. In the benchmark,
+half of the probe rows are like that.</p>
+<p>When a bucket is destaged, the operator hashes its build rows into a Bloom filter, and adds every later build row
+of the bucket. During the resident probe, a probe row that its bucket’s filter rejects goes to the inner join.</p>
+<ul class="simple">
+<li><p>The lookup has to cost far less than writing and reading a row. A key sets four bits in one 64-bit word, taken
+from bits of the routing hash that routing at the first level leaves unused, so a lookup is one load and one
+comparison. Parquet’s split block Bloom filter costs about 9 ns a lookup, as much as it
+saves.</p></li>
+<li><p>A bucket’s final size is not known when it is destaged, so its filter grows as a scalable Bloom filter does: a
+filter sized for twice the rows so far, at 10 bits a key, and another of twice the size whenever the newest is
+full. A key is looked up in all of them. The false positive rate is about 2% for each.</p></li>
+<li><p>The filters’ memory is reserved. A filter the pool refuses to grow is dropped, because a filter missing a key
+would send that key’s probe rows to the wrong join. A filter that rejects fewer than one in eight of its first
+64K lookups is dropped too, because then its lookups cost more than they save.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">bloom_filtered_rows</span></code> counts the probe rows the filters kept off disk.</p></li>
+</ul>
+</section>
+<section id="null-keys">
+<h3>Null keys<a class="headerlink" href="#null-keys" title="Link to this heading">#</a></h3>
+<p>All null-key rows hash alike, so they land in one bucket that re-splitting cannot shrink. They are still joined
+correctly: the <a class="reference internal" href="#skew">chunked fallback</a> handles that bucket like any other that cannot shrink. A null key
+matches nothing, so a later optimization can skip the probe replays for these rows:</p>
+<ul class="simple">
+<li><p>Null-key probe rows can be forwarded to the resident join, which emits them as unmatched where the join type
+requires that.</p></li>
+<li><p>Null-key build rows matter only for join types that emit unmatched build rows (full outer, and left or right
+outer when the build side is the outer side). They can be joined in fixed-size chunks against an empty probe
+stream, each chunk emitting its own unmatched rows.</p></li>
+</ul>
+<p>This matters because many null keys on the outer side of an outer join is the most common way a real query
+fills one bucket with “one key”.</p>
+</section>
+<section id="skew">
+<h3>Skew<a class="headerlink" href="#skew" title="Link to this heading">#</a></h3>
+<p>One non-null key whose build rows exceed the budget cannot be split by hashing either. Such a pair is joined in
+chunks. The build file is read in pieces that fit, and each piece is joined with a full replay of the pair’s
+probe file, again by a stock <code class="docutils literal notranslate"><span class="pre">HashJoinExec</span></code>. Memory stays bounded. The cost is one read of the probe file per
+chunk, which is small next to the output that such a key produces.</p>
+<p>Chunking is exact for every join type, once probe rows that can match in more than one chunk are tracked. With
+DataFusion’s join types after Comet’s swap, where the build side is the left input:</p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>Join type</p></th>
+<th class="head"><p>Each chunk runs</p></th>
+<th class="head"><p>After the last chunk</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">Inner</span></code>, <code class="docutils literal notranslate"><span class="pre">Left</span></code>, <code class="docutils literal notranslate"><span class="pre">LeftSemi</span></code>, <code class="docutils literal notranslate"><span class="pre">LeftAnti</span></code>, <code class="docutils literal notranslate"><span class="pre">LeftMark</span></code></p></td>
+<td><p>the join itself, because each build row is in one chunk and meets every probe row there</p></td>
+<td><p>nothing</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">Right</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">Inner</span></code>, recording which probe rows matched</p></td>
+<td><p>emit the probe rows that never matched, with null build columns</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">Full</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">Left</span></code>, recording which probe rows matched</p></td>
+<td><p>as for <code class="docutils literal notranslate"><span class="pre">Right</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">RightSemi</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">RightSemi</span></code>, emitting only rows not emitted before</p></td>
+<td><p>nothing</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">RightAnti</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">RightSemi</span></code>, recording which probe rows matched</p></td>
+<td><p>replay the probe file and emit the rows that never matched</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">RightMark</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">RightSemi</span></code>, recording which probe rows matched</p></td>
+<td><p>replay the probe file and emit every row with its mark</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>A probe row is identified by its position in the replay, which is the same for every chunk. The replayed
+batches carry it as an appended row-number column, which is dropped from the output. The matched set is a
+bitmap with one bit per probe row of the pair, reserved like everything else. A residual filter needs nothing
+extra, since only pairs that pass it count as matches.</p>
+<p>Two other fallbacks were considered. Role reversal builds on the probe file when that is the small side, but
+then the replays that chunking costs are cheap anyway. A sort-merge join for the pair would bring in the
+sort-merge join costs listed under <a class="reference internal" href="#alternatives-considered">Alternatives considered</a>.</p>
+</section>
+<section id="sort-merge-fallback">
+<h3>Sort-merge fallback<a class="headerlink" href="#sort-merge-fallback" title="Link to this heading">#</a></h3>
+<p>A hash join pays for every match: a step along the chain of build rows with the probe row’s key, and gathers
+from wherever those rows are in the build batch. Once the build side outgrows the CPU cache, most of them miss. A
+sort-merge join pays once to sort both sides, and then reads each key’s matches in order. So where probe rows
+match many build rows each, a hash join loses to a sort-merge join whether or not it spills. In TPC-DS q72 at
+scale factor 100, the join of <code class="docutils literal notranslate"><span class="pre">catalog_sales</span></code> and <code class="docutils literal notranslate"><span class="pre">inventory</span></code>, on the item alone with a residual filter, matches
+each probe row with hundreds of build rows: its tasks take 179 s on average as a sort-merge join, 678 s as a
+spilling hash join and over 1,000 s as a hash join without spilling. DataFusion tracks the hash join’s cost in
+<a class="reference external" href="https://github.com/apache/datafusion/issues/17494">apache/datafusion#17494</a>. A DataFusion reproduction with q72’s shape, 16 partitions of about 4M build rows with
+100 rows a key, takes about 60 s with the hash join and 12 s with the sort-merge join on DataFusion 55.2 and on
+main, and 17.5 s with the hash join of <a class="reference external" href="https://github.com/apache/datafusion/pull/26447">apache/datafusion#26447</a>, which stores each key’s build rows together.</p>
+<p>Spark’s statistics cannot show this at planning time: without column statistics there are no distinct key
+counts, and even those would not show how many probe rows match. The run does, through metrics that the inner
+<code class="docutils literal notranslate"><span class="pre">HashJoinExec</span></code> keeps anyway: <code class="docutils literal notranslate"><span class="pre">avg_fanout</span></code>, whose numerator counts matches before the residual filter,
+<code class="docutils literal notranslate"><span class="pre">input_rows</span></code>, <code class="docutils literal notranslate"><span class="pre">join_time</span></code> and <code class="docutils literal notranslate"><span class="pre">build_time</span></code>. An inner join switches at the first probe batch boundary where</p>
+<ul class="simple">
+<li><p>its probe rows have matched at least 16 build rows each on average,</p></li>
+<li><p>its probe has spent at least 20 ns on each match, which shows that the build side does not fit in the cache.
+In q72, a build side that fits takes about 10 ns a match, and one that does not 28 ns or more,</p></li>
+<li><p>and its probe has taken at least 4 times as long as its build. Sorting the build side costs about as much as
+building its hash table, so by then the hash join has spent more than switching costs, however much probe
+input is left. This is a rent-or-buy rule, which needs no estimate of the probe side’s size.</p></li>
+</ul>
+<p>The inner join reads its probe input through a handoff that checks the rule whenever the join asks for a batch.
+When the rule holds, the handoff ends the input, the inner join finishes the batch it has, and a DataFusion
+<code class="docutils literal notranslate"><span class="pre">SortMergeJoinExec</span></code> joins the build side with the rest of the probe input, which a <code class="docutils literal notranslate"><span class="pre">SortExec</span></code> sorts, reserving
+from the task’s pool and spilling. An inner join that may switch gets its build side as one batch, which is the
+copy it would otherwise make itself, so that the sort-merge join can read the same batch. A <code class="docutils literal notranslate"><span class="pre">SortExec</span></code> could sort
+that batch only by reserving twice its size at once, and could not spill it, so the operator sorts the batch’s row
+indices by the join keys instead, and the sort-merge join reads the rows in that order. The memory for that sort
+is what the inner join’s hash table, which it drops, had reserved. The <code class="docutils literal notranslate"><span class="pre">SortExec</span></code> of the probe side fails rather
+than spills if it cannot reserve its merge memory (<code class="docutils literal notranslate"><span class="pre">sort_spill_reservation_bytes</span></code>) and its first batch, so before it
+switches the handoff reserves what the index sort needs beyond the table, that merge memory, and what the sort
+reserves for the probe batch it switches before, and releases it as the sort-merge join starts. The sort reserves
+a batch’s memory plus its size with each column sliced on its own, which counts a buffer that columns share once
+for each column, and the handoff sizes the batch the same way. Without that memory the join carries on as
+a hash join, and tries again at the next batch. After a switch, a spilled pair that follows is joined the same way,
+with its build side read back as one batch and its indices sorted, when the pool grants its build side, the index
+sort, the start of the probe side’s sort and the probe file’s read-ahead. A pair it does not is joined as a hash
+join, which can split it or join it in chunks.</p>
+<p>A join that has switched takes on limits that its hash join did not have:</p>
+<ul class="simple">
+<li><p>What the handoff reserves covers the probe sort’s first batch. A later probe batch much larger than that one can
+fail the sort where the hash join would have completed.</p></li>
+<li><p>Under <code class="docutils literal notranslate"><span class="pre">fair_unified</span></code>, what the handoff reserved goes back to the pool as the sort-merge join starts, and the
+sort’s two consumers then reserve their own. Their shares of the task’s share can be smaller than what was
+admitted, so the sort can still fail after a successful admission.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">SortMergeJoinExec</span></code> gathers every candidate pair’s columns before it evaluates the residual filter, where
+<code class="docutils literal notranslate"><span class="pre">HashJoinExec</span></code> evaluates the filter first. A key with many matches and a wide variable-length or nested column
+can then overflow Arrow’s 32-bit offsets, even when the filter rejects every match. Every filtered sort-merge
+join that Comet runs has the same limit.</p></li>
+</ul>
+<p>The sort-merge join takes the inner join’s residual filter with its columns reordered. In DataFusion 55,
+<code class="docutils literal notranslate"><span class="pre">SortMergeJoinExec</span></code> passes a filter the left side’s columns and then the right side’s, whatever order the filter
+lists them in, and the filter of a <code class="docutils literal notranslate"><span class="pre">BuildRight</span></code> join, swapped along with its inputs, lists the right side’s first.
+The fallback lists the left side’s first until Comet moves to a DataFusion release with <a class="reference external" href="https://github.com/apache/datafusion/pull/25489">apache/datafusion#25489</a>.</p>
+<p>Only inner joins switch. Each probe row is joined by the hash join or by the sort-merge join, and an inner join
+emits the same rows either way. The other join types keep a record of which rows matched, which a sort-merge join
+could not take over in the middle of the probe input; they could switch at a spilled pair’s boundary, before the
+pair is probed, but do not yet.</p>
+</section>
+<section id="ordering">
+<h3>Ordering<a class="headerlink" href="#ordering" title="Link to this heading">#</a></h3>
+<p>Spark’s <code class="docutils literal notranslate"><span class="pre">ShuffledHashJoinExec</span></code> reports its streamed side’s ordering for most join types (Spark 4.1.3
+<code class="docutils literal notranslate"><span class="pre">ShuffledHashJoinExec.scala:58</span></code>, <code class="docutils literal notranslate"><span class="pre">HashJoin.scala:90</span></code>). The exceptions are full outer joins and outer joins whose
+outer side is the build side. <code class="docutils literal notranslate"><span class="pre">CometHashJoinExec.outputOrdering</span></code> copies that ordering, and
+<code class="docutils literal notranslate"><span class="pre">EnsureRequirements</span></code> and <code class="docutils literal notranslate"><span class="pre">RemoveRedundantSorts</span></code> may already have relied on it. Rows from spilled buckets are
+emitted after the resident pass, so a spilling join does not keep its probe order.</p>
+<p>So a join is eligible only when nothing above it relies on its output order. Spark reports no order for most
+shuffled joins, because a shuffled join’s streamed child is normally an exchange. When the streamed side is already
+sorted below the join with no exchange in between, for example the output of another sort-merge join on the same
+keys or a sorted bucketed scan, Spark reports that order, but it matters only if an operator above uses it.
+<code class="docutils literal notranslate"><span class="pre">CometExecRule</span></code> walks up from each shuffled hash join, after the forced hash join rewrite:</p>
+<ul class="simple">
+<li><p>An operator that requires a child ordering relies on the order, because <code class="docutils literal notranslate"><span class="pre">EnsureRequirements</span></code> may have left it
+without a sort.</p></li>
+<li><p>The root of the plan relies on it, because <code class="docutils literal notranslate"><span class="pre">RemoveRedundantSorts</span></code> may have dropped a sort that the order
+satisfied.</p></li>
+<li><p>Only an operator that keeps its input’s order without reading it asks its parent: a project, a filter, an
+expand, a union, a row or columnar transition, and a hash join for its streamed side.</p></li>
+<li><p>Only an operator that cannot see its input’s order ends it: an exchange, an operator that sorts its input itself,
+the build side of a hash join, and a hash aggregate whose functions do not depend on the order of their input.
+<code class="docutils literal notranslate"><span class="pre">first</span></code>, <code class="docutils literal notranslate"><span class="pre">last</span></code>, <code class="docutils literal notranslate"><span class="pre">collect_list</span></code>, <code class="docutils literal notranslate"><span class="pre">collect_set</span></code>, <code class="docutils literal notranslate"><span class="pre">max_by</span></code>, <code class="docutils literal notranslate"><span class="pre">min_by</span></code>, <code class="docutils literal notranslate"><span class="pre">mode</span></code> and <code class="docutils literal notranslate"><span class="pre">listagg</span></code> do.</p></li>
+<li><p>Any other operator relies on the order, also one that reports no order, such as <code class="docutils literal notranslate"><span class="pre">mapPartitions</span></code>, a limit or a
+write, because it can still read its input in the order of a sort that <code class="docutils literal notranslate"><span class="pre">RemoveRedundantSorts</span></code> dropped. That holds
+whatever is above it: an exchange above <code class="docutils literal notranslate"><span class="pre">mapPartitions</span></code> discards the order only after the function has read it.</p></li>
+</ul>
+<p>A join whose order nothing relies on is tagged, and its serde runs it with spilling. A spilling join reports no
+output order. In TPC-H q21, the anti join of <code class="docutils literal notranslate"><span class="pre">NOT</span> <span class="pre">EXISTS</span></code> probes the output of the sort-merge join of <code class="docutils literal notranslate"><span class="pre">EXISTS</span></code> and
+feeds a shuffle, so Spark reports an order for it that nothing uses, and it can spill. On the DataFusion side the operator reports <code class="docutils literal notranslate"><span class="pre">maintains_input_order</span> <span class="pre">=</span> <span class="pre">[false,</span> <span class="pre">false]</span></code>.</p>
+<p>An outer join whose outer side is probed and sorted passes that order to the Rust plan as <code class="docutils literal notranslate"><span class="pre">streamed_sort_orders</span></code>,
+so that the join keeps its probe rows in place. A Rust-implemented operator above the join in the same plan, such
+as an aggregate that groups in sorted mode, may then use the order where no Spark operator does, which the walk
+above cannot see. A spilling join declares no order, so the aggregate would group in hash mode instead, and an outer
+join whose probe input declares no order moves its unmatched rows. Such a join does not spill.</p>
+</section>
+<section id="runtime-filters">
+<h3>Runtime filters<a class="headerlink" href="#runtime-filters" title="Link to this heading">#</a></h3>
+<p>An inner join’s dynamic filter would describe only the buckets it holds. Pushing it into the probe scan would
+drop the rows of every spilled bucket. Inner joins are therefore always created without dynamic filters, and a
+join with <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.join.dynamicFilter.enabled</span></code> set uses either the filter or spilling, not both. A
+filter built from every build row, resident or spilled, can come later. Min/max bounds and key domains can be
+accumulated during routing.</p>
+</section>
+<section id="memory-accounting">
+<h3>Memory accounting<a class="headerlink" href="#memory-accounting" title="Link to this heading">#</a></h3>
+<p>The rule is to reserve, as far as it can be known, every byte the join holds, including bytes that a plain
+<code class="docutils literal notranslate"><span class="pre">HashJoinExec</span></code> holds without reserving them:</p>
+<ul class="simple">
+<li><p>One consumer, registered as spillable. Every inner join runs in a sub-pool funded by that consumer’s
+reservation, as described above.</p></li>
+<li><p>For each inner join, the operator reserves the inner join’s own reservations: its build batches, the hash
+table estimate from the same <code class="docutils literal notranslate"><span class="pre">estimate_memory_size</span></code> call, and the visited bitmap for join types that need one.</p></li>
+<li><p>It also reserves the copy that <code class="docutils literal notranslate"><span class="pre">collect_left_input</span></code> makes when it concatenates the build batches, which
+DataFusion does not reserve. The copy is reserved for the duration of the inner build and released
+when the inner join first reads its probe input, by which point <code class="docutils literal notranslate"><span class="pre">collect_left_input</span></code> has dropped the
+originals.</p></li>
+<li><p>It reserves the hash of each row of the build batch that <code class="docutils literal notranslate"><span class="pre">collect_left_input</span></code> hashes at once, which it does not
+reserve either. When the build side is one batch, that is a hash for every build row. It is released with the
+copy.</p></li>
+<li><p>Also reserved: the parts that spill files’ writers hold, the probe filters, two batches of read-ahead for each
+open spill stream, the per-batch hash and routing scratch, and the chunked fallback’s matched bitmap. The bitmap
+is reserved before it is allocated, and the join fails if the pool refuses it, since neither splitting nor
+chunking can shrink it.</p></li>
+<li><p>A bucket being destaged stays reserved batch by batch until each batch is written. Its probe filter is reserved
+while the bucket is still held. If the pool refuses a filter for the whole bucket, the operator starts one sized
+for the first batch, which grows as the written batches release their memory. The
+scratch, the headroom, is three times the largest input batch: one copy while its rows are routed, and when a
+writer writes the parts it holds, one while they are concatenated and one while the result is encoded.</p></li>
+<li><p>A batch read back from a spill file can hold up to twice the memory it held when written, as <code class="docutils literal notranslate"><span class="pre">HashJoinExec</span></code>
+counts it. DataFusion 55.2 reads spill files in chunks of 128 KiB, and arrow’s <code class="docutils literal notranslate"><span class="pre">StreamDecoder</span></code> assembles a
+message that spans chunks in a buffer that grows by doubling, then slices the batch’s buffers from it. A small
+batch inside one chunk keeps the whole chunk.
+<a class="reference external" href="https://github.com/apache/datafusion/pull/24592">apache/datafusion#24592</a> fixed both by reading each message into an allocation of its own size. It is in
+DataFusion 55.3.0, and Comet is on 55.2. A batch read
+from a compressed file also keeps that buffer when any of its buffers was stored uncompressed. So the build
+side of a spilled bucket, which the inner join holds whole, is read back into one batch (see
+<a class="reference internal" href="#spilled-pairs">Spilled pairs</a>), or for nested, dictionary or view columns with every batch copied into buffers
+of its own size, dictionary values and view data included. Either way it is reserved at what it held when
+written, with 64 bytes a buffer for rounding. Each batch of read-ahead is reserved at twice the written size of
+the file’s largest batch.</p></li>
+<li><p>An inner join that reserves more than its budget still gets the memory from the task’s pool, under the
+operator’s consumer, and the excess shows in the <code class="docutils literal notranslate"><span class="pre">budget_overflow_bytes</span></code> metric. The tests assert that it stays
+zero.</p></li>
+</ul>
+<p>A consequence is that a build side which a plain <code class="docutils literal notranslate"><span class="pre">HashJoinExec</span></code> only just fits in memory spills. That is intended:
+the memory was in use either way, and only the accounting changes.</p>
+</section>
+<section id="metrics">
+<h3>Metrics<a class="headerlink" href="#metrics" title="Link to this heading">#</a></h3>
+<p>The operator reports <code class="docutils literal notranslate"><span class="pre">HashJoinExec</span></code>’s metric names, so <code class="docutils literal notranslate"><span class="pre">CometMetricNode.joinMetrics</span></code> works unchanged. Time
+(<code class="docutils literal notranslate"><span class="pre">build_time</span></code>, <code class="docutils literal notranslate"><span class="pre">join_time</span></code>, <code class="docutils literal notranslate"><span class="pre">elapsed_compute</span></code>) and the <code class="docutils literal notranslate"><span class="pre">probe_hit_rate</span></code> and <code class="docutils literal notranslate"><span class="pre">avg_fanout</span></code> ratios add up across the
+inner joins and are theirs. Rows, batches and memory are the operator’s own, because the inner joins see only
+some rows, the chunked fallback replays probe rows, and its final pass emits rows no inner join emits:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">build_input_rows</span></code>, <code class="docutils literal notranslate"><span class="pre">build_input_batches</span></code>, <code class="docutils literal notranslate"><span class="pre">input_rows</span></code> and <code class="docutils literal notranslate"><span class="pre">input_batches</span></code> count what the operator reads. A
+plain <code class="docutils literal notranslate"><span class="pre">HashJoinExec</span></code> also counts its final pass over the build rows as probe input; the operator does not.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">output_rows</span></code> and <code class="docutils literal notranslate"><span class="pre">output_batches</span></code> count what it emits.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">build_mem_used</span></code> is the most memory it has reserved at once.</p></li>
+</ul>
+<p>It adds DataFusion’s spill metrics (<code class="docutils literal notranslate"><span class="pre">spill_count</span></code>, <code class="docutils literal notranslate"><span class="pre">spilled_bytes</span></code>, <code class="docutils literal notranslate"><span class="pre">spilled_rows</span></code>), which Comet already feeds
+into the task’s spill totals, and <code class="docutils literal notranslate"><span class="pre">spilled_buckets</span></code>, <code class="docutils literal notranslate"><span class="pre">split_buckets</span></code>, <code class="docutils literal notranslate"><span class="pre">chunked_buckets</span></code>, <code class="docutils literal notranslate"><span class="pre">chunk_replays</span></code>,
+<code class="docutils literal notranslate"><span class="pre">chunk_replay_bytes</span></code>, <code class="docutils literal notranslate"><span class="pre">sort_merge_joins</span></code> and <code class="docutils literal notranslate"><span class="pre">budget_overflow_bytes</span></code>. The sorts of a sort-merge fallback report no metrics of their own yet.</p>
+</section>
+<section id="spill-files">
+<h3>Spill files<a class="headerlink" href="#spill-files" title="Link to this heading">#</a></h3>
+<p>DataFusion’s writer for an open spill file, <code class="docutils literal notranslate"><span class="pre">InProgressSpillFile</span></code>, cannot be named outside DataFusion, and the
+operator keeps one open file per spilled bucket. It writes Arrow IPC streams itself through the public
+<code class="docutils literal notranslate"><span class="pre">SpillFile::open_writer</span></code>, with DataFusion’s alignment and compression and with view arrays compacted first, and
+reads them back with <code class="docutils literal notranslate"><span class="pre">SpillManager::read_spill_as_stream</span></code>. The writer counts toward
+<code class="docutils literal notranslate"><span class="pre">spark.comet.maxTempDirectorySize</span></code>.</p>
+<p>Routing hands a bucket’s writer a part of about 512 rows of every input batch, and a split bucket’s parts are
+smaller again. Written as they come, every part costs an IPC message, an lz4 frame for each of its buffers, and
+on reading back a decode and a probe batch of the inner join. So a writer holds its parts, reserved, until they
+make a batch of the session’s batch size or 256 KiB, and writes them as one batch. When the pool refuses the
+memory for a part, the writer writes what it holds at once. With 16 writers on a side, the parts hold at most
+4 MiB.</p>
+</section>
+<section id="naming">
+<h3>Naming<a class="headerlink" href="#naming" title="Link to this heading">#</a></h3>
+<p>The Spark plan keeps <code class="docutils literal notranslate"><span class="pre">CometHashJoinExec</span></code>, which explain output shows as <code class="docutils literal notranslate"><span class="pre">CometHashJoin</span></code>, so explain output and
+the plan-stability golden files do not change. The native operator also displays as the <code class="docutils literal notranslate"><span class="pre">HashJoinExec</span></code> it runs,
+so native explain output does not change either. Whether a join spilled shows in its metrics.</p>
+</section>
+<section id="configuration">
+<h3>Configuration<a class="headerlink" href="#configuration" title="Link to this heading">#</a></h3>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>Key</p></th>
+<th class="head"><p>Default</p></th>
+<th class="head"><p>Purpose</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">spark.comet.exec.hashJoin.spill.enabled</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Run eligible shuffled hash joins with the spilling join. <code class="docutils literal notranslate"><span class="pre">false</span></code> runs a plain <code class="docutils literal notranslate"><span class="pre">HashJoinExec</span></code>. Comet’s test suites set it to <code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">spark.comet.exec.hashJoin.spill.maxBuildBufferBytes</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">0</span></code></p></td>
+<td><p>Spill once the build side buffers this many bytes, even if the pool would grant more. <code class="docutils literal notranslate"><span class="pre">0</span></code> means spill only when the pool refuses. Tests set it low to force every join to spill</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">spark.comet.exec.hashJoin.spill.sortMergeFallback.enabled</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Let an inner join switch to a sort-merge join, see <a class="reference internal" href="#sort-merge-fallback">Sort-merge fallback</a>. A testing key, <code class="docutils literal notranslate"><span class="pre">...sortMergeFallback.always</span></code>, switches every inner join after its first matching probe batch</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>The second key follows <code class="docutils literal notranslate"><span class="pre">spark.comet.shuffle.native.maxBufferBytes</span></code>. It is also how the test suites run every
+join through the spilling path, a lesson from DuckDB’s <code class="docutils literal notranslate"><span class="pre">force_external</span></code> mode.</p>
+</section>
+</section>
+<section id="alternatives-considered">
+<h2>Alternatives considered<a class="headerlink" href="#alternatives-considered" title="Link to this heading">#</a></h2>
+<ul class="simple">
+<li><p><strong>Wait for DataFusion.</strong> No agreed design yet, and Comet would also have to wait for a DataFusion release.</p></li>
+<li><p><strong>Sort-merge fallback for the whole join</strong> (<a class="reference external" href="https://github.com/apache/datafusion/pull/25217">apache/datafusion#25217</a>’s approach). This is simpler, but a
+build side 5% over budget pays for two full external sorts. DataFusion’s sort-merge join also has known costs
+in Comet: high fan-out output (<a class="reference external" href="https://github.com/apache/datafusion/pull/26277">apache/datafusion#26277</a>), and mark joins that buffer the whole outer side. It
+remains a candidate fallback for one skewed bucket.</p></li>
+<li><p><strong>Plan-time choice only.</strong> <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/6384">#6384</a> already keeps the sort-merge join for build sides over a size limit. It
+cannot see the task’s memory share at run time, and an estimate can be wrong, so it complements spilling
+rather than replacing it.</p></li>
+<li><p><strong>Fork <code class="docutils literal notranslate"><span class="pre">HashJoinStream</span></code> into Comet.</strong> This gives full control, but means owning around 3,000 lines of join
+semantics and keeping them in step with DataFusion.</p></li>
+</ul>
+</section>
+<section id="testing">
+<h2>Testing<a class="headerlink" href="#testing" title="Link to this heading">#</a></h2>
+<ul class="simple">
+<li><p><strong>Rust, differential.</strong> Run <code class="docutils literal notranslate"><span class="pre">SpillingHashJoinExec</span></code> and plain <code class="docutils literal notranslate"><span class="pre">HashJoinExec</span></code> on the same inputs and compare the
+outputs as multisets. Cover every join type, with and without a residual filter, null keys on either side,
+empty sides, duplicate-heavy keys, and forced spilling at levels 0, 1 and 2. Small <code class="docutils literal notranslate"><span class="pre">maxBuildBufferBytes</span></code> values
+make the recursion reachable with small data. Cover keys of decimal, date, timestamp, string view, binary and
+dictionary type, payloads of list, struct, large string, string view, dictionary, wide decimal, fixed-size
+binary and boolean type, and rows wide enough that spilled batches span DataFusion’s read chunks.</p></li>
+<li><p><strong>Rust, failure paths.</strong> Check that refusals are matched as <code class="docutils literal notranslate"><span class="pre">ResourcesExhausted</span></code>, that a Spark acquire error
+(<code class="docutils literal notranslate"><span class="pre">External</span></code>) is returned and not treated as a refusal, and that temp files are deleted on cancellation and on
+error.</p></li>
+<li><p><strong>Scala.</strong> Run <code class="docutils literal notranslate"><span class="pre">CometJoinSuite</span></code> a second time with spilling forced for every eligible join. Add eligibility
+tests: no spilling when Spark reports an ordering, when the runtime filter is on, or for broadcast joins.</p></li>
+<li><p><strong>Queries.</strong> Run TPC-H and TPC-DS correctness with spilling forced. Benchmark under stepped memory budgets
+against the sort-merge join: the failure without spilling, the cost of spilling, and no change when nothing spills.</p></li>
+</ul>
+</section>
+<section id="performance">
+<h2>Performance<a class="headerlink" href="#performance" title="Link to this heading">#</a></h2>
+<p>The measurements are in <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7057">#7057</a>. The runs at scale factor 100 predate <code class="docutils literal notranslate"><span class="pre">fair_unified</span></code>’s limit on each consumer that
+can spill to a share of the task’s share (<a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7096">#7096</a>, <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7630">#7630</a>). In summary:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">CometHashJoinMemoryBenchmark</span></code> joins 4M build rows with 20M probe rows, with a native pool per task from 1024 MiB
+down to 64 MiB. The join completes for every join shape at every budget, including those where the join without
+spilling fails. While the build side fits, it costs the same as the join without spilling. When it spills, it is
+faster than Comet’s sort-merge join in wall time and CPU time for every join shape: at 64 MiB the inner join takes
+787 ms and 3.2 CPU seconds, against 1152 ms and 5.2 CPU seconds.</p></li>
+<li><p>Reserving the concatenated copy (see <a class="reference internal" href="#memory-accounting">Memory accounting</a>) moves the spill point. At 192 MiB
+the join without spilling fits and this one spills.</p></li>
+<li><p>TPC-H at scale factor 100, with the forced shuffled hash join and 2 GiB of off-heap memory per executor, completes
+every query in 242.2 s, against 268.0 s with the sort-merge join. Without spilling, q21 fails. With 1 GiB, q21
+fails with spilling too, see <a class="reference internal" href="#future-work">Future work</a>.</p></li>
+<li><p>TPC-DS at scale factor 100 with 2 GiB takes 945.7 s with the forced spilling hash join, against 975.1 s with the
+sort-merge join. q72 takes 384.6 s, against 377.1 s with the sort-merge join and 1,610 s without the
+<a class="reference internal" href="#sort-merge-fallback">sort-merge fallback</a>, which switches q72’s joins and no others.</p></li>
+<li><p>TPC-DS at scale factor 1000, with enough memory that nothing spills, is 8% faster in total with the forced
+spilling hash join than with the sort-merge join.</p></li>
+<li><p>Every query returned the same rows as with the sort-merge join, but for floating point noise in TPC-DS q39.</p></li>
+</ul>
+</section>
+<section id="future-work">
+<h2>Future work<a class="headerlink" href="#future-work" title="Link to this heading">#</a></h2>
+<ol class="arabic simple">
+<li><p><strong>Leave memory for the operators that run after the build.</strong> With a 1 GiB pool, TPC-H q21 failed with
+spilling when <code class="docutils literal notranslate"><span class="pre">fair_unified</span></code> limited each consumer to a share of the executor’s whole pool: its anti join took
+most of the task’s share for its build side, and a sort below its probe side then could not get the memory it
+needs to merge. <code class="docutils literal notranslate"><span class="pre">fair_unified</span></code> now holds each consumer that can spill to a share of the task’s share, which
+leaves a sort that has not started its own share, so measure q21 again. The join could also keep resident only
+part of what the pool grants when its probe side has operators in the same native plan that need memory.</p></li>
+<li><p><strong>Extend the sort-merge fallback.</strong> Give the fallback’s sorts metrics of their own, see <a class="reference internal" href="#metrics">Metrics</a>.
+Hand the memory the handoff admits to the sorts rather than back to the pool, or keep the hash table until they
+have their reservations, see <a class="reference internal" href="#sort-merge-fallback">Sort-merge fallback</a>. Evaluate the residual filter before
+gathering payload columns, or leave joins at risk of offset overflow as hash joins: Comet’s own sort-merge join
+(<a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7895">#7895</a>) is the natural place for the first.
+Switch the other join types at a spilled pair’s boundary. The 20 ns threshold was set on a CPU with a large
+cache, so check it on one with a smaller cache, or derive it from the sizes of the build side and the cache.</p></li>
+<li><p><strong>Make spilling cheaper.</strong> In the native benchmark at 64 MiB, compressing spill files takes about 12% of the
+time, reading them back 6%, copying 10%, the inner joins’ hash tables 15%, <code class="docutils literal notranslate"><span class="pre">take</span></code> 15% and routing probe rows 9%.
+Build a spilled bucket with nested, dictionary or view columns as one batch too, read the next spilled pair’s
+files ahead while the current pair is joined, and revisit the fan-out of 16 buckets per level. Compaction
+handles view and dictionary columns at the top level only. One nested in a struct or a list is written and read
+back uncompacted, so it can spill far more than its data, and split and chunk buckets that would otherwise fit.
+Comet does not produce such columns today, but compaction should recurse into children the way the shuffle
+writer’s <code class="docutils literal notranslate"><span class="pre">contains_view_type</span></code> does.
+Grow a chunk when the pool grants more than <code class="docutils literal notranslate"><span class="pre">chunk_bound</span></code> assumed, since each chunk replays every probe row of
+the bucket (<code class="docutils literal notranslate"><span class="pre">chunk_replays</span></code>, <code class="docutils literal notranslate"><span class="pre">chunk_replay_bytes</span></code>), and join a pair with the sides swapped when its probe side
+is the smaller.
+Track a chunked bucket’s matched probe rows on disk when the pool refuses the bitmap, merging each chunk’s
+matches into the previous ones in fixed-size blocks, as the probe rows replay in the same order every time.</p></li>
+<li><p><strong>Decide how to account for the concatenated copy.</strong> Measure RSS against reserved bytes under memory pressure,
+to see what the copy really costs. Then keep the reservation, or fix the copy upstream: <code class="docutils literal notranslate"><span class="pre">collect_left_input</span></code>
+could reserve it, which is the F1 item of <a class="reference external" href="https://github.com/apache/datafusion/issues/24768">apache/datafusion#24768</a>, or build it without holding all of its
+inputs at once.</p></li>
+<li><p><strong>Widen eligibility and settle the defaults.</strong></p>
+<ul class="simple">
+<li><p>Once joins can spill, <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.forceShuffledHashJoin.maxBuildSize</span></code> decides only when a join spills,
+so its default limit could be lifted.</p></li>
+<li><p>Joins whose output order an operator above may read are not eligible, and can still fail. Count them in the
+TPC-DS plans. Where an operator does read the order, keeping the sort-merge join may be better.</p></li>
+<li><p>Joins that use <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.join.dynamicFilter.enabled</span></code> are not eligible. The runtime filter could be
+built over every build row, resident or spilled, since bounds and key domains can be accumulated while
+routing.</p></li>
+<li><p>Decide whether <code class="docutils literal notranslate"><span class="pre">forceShuffledHashJoin</span></code> can be on by default. Measure it at more memory sizes and on machines
+with smaller caches first. The sort-merge fallback is the run-time guard on fan-out that forcing the hash join
+by default needs, as in TPC-DS q72.</p></li>
+</ul>
+</li>
+<li><p><strong>Take what was learned upstream.</strong> Search for existing issues before filing any.</p>
+<ul class="simple">
+<li><p>Report to <a class="reference external" href="https://github.com/apache/datafusion/issues/24768">apache/datafusion#24768</a>: joining each bucket with a stock <code class="docutils literal notranslate"><span class="pre">HashJoinExec</span></code>, the chunked fallback for
+each join type, and the Bloom filters that keep unmatched probe rows off disk.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">InProgressSpillFile</span></code> cannot be named outside DataFusion, because its module is <code class="docutils literal notranslate"><span class="pre">pub(crate)</span></code>. Ask for it to
+be exported.</p></li>
+<li><p>Once Comet is on DataFusion 55.3 or later, which has <a class="reference external" href="https://github.com/apache/datafusion/pull/24592">apache/datafusion#24592</a>, read-back batches hold close
+to what they held when written, and the compacted read-back can be reconsidered.</p></li>
+<li><p>arrow-rs compresses each IPC buffer with a new lz4 frame encoder, which allocates and zeroes its tables every
+time. Reusing the encoder was tried in <a class="reference external" href="https://github.com/apache/arrow-rs/issues/8423">apache/arrow-rs#8423</a> and showed no gain on large buffers, but every
+buffer of a small batch pays for it.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">HashJoinExec</span></code> counts its final pass over the build rows as probe input in <code class="docutils literal notranslate"><span class="pre">input_rows</span></code>.</p></li>
+<li><p>Drop <code class="docutils literal notranslate"><span class="pre">left_columns_first</span></code> once Comet is on a DataFusion with <a class="reference external" href="https://github.com/apache/datafusion/pull/25489">apache/datafusion#25489</a>, see
+<a class="reference internal" href="#sort-merge-fallback">Sort-merge fallback</a>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">collect_left_input</span></code> allocates the concatenated copy and the hash map’s chain of row indices without
+reserving them.</p></li>
+</ul>
+</li>
+</ol>
+</section>
+<section id="working-on-it">
+<h2>Working on it<a class="headerlink" href="#working-on-it" title="Link to this heading">#</a></h2>
+<p>The native code is in <code class="docutils literal notranslate"><span class="pre">native/operators/src/spilling_hash_join/</span></code>, and <code class="docutils literal notranslate"><span class="pre">mod.rs</span></code> there gives an overview.</p>
+<ul class="simple">
+<li><p>Native tests, from <code class="docutils literal notranslate"><span class="pre">native/</span></code>: <code class="docutils literal notranslate"><span class="pre">cargo</span> <span class="pre">test</span> <span class="pre">-p</span> <span class="pre">datafusion-comet-operators</span> <span class="pre">--lib</span> <span class="pre">spilling_hash_join</span></code>. The planner
+test, <code class="docutils literal notranslate"><span class="pre">cargo</span> <span class="pre">test</span> <span class="pre">-p</span> <span class="pre">datafusion-comet</span> <span class="pre">--lib</span> <span class="pre">--</span> <span class="pre">hash_join</span></code>, links against the JVM, so on macOS it needs
+<code class="docutils literal notranslate"><span class="pre">DYLD_LIBRARY_PATH</span></code> set to the JDK’s <code class="docutils literal notranslate"><span class="pre">lib/server</span></code> directory.</p></li>
+<li><p>Spark tests, after <code class="docutils literal notranslate"><span class="pre">make</span></code>: <code class="docutils literal notranslate"><span class="pre">./mvnw</span> <span class="pre">test</span> <span class="pre">-Dtest=none</span> <span class="pre">-Dsuites=&quot;org.apache.comet.exec.CometSpillingHashJoinSuite,org.apache.comet.exec.CometSpillingHashJoinGreedyPoolSuite,org.apache.comet.exec.CometJoinSpillingSuite,org.apache.comet.exec.CometJoinSortMergeFallbackSuite,org.apache.comet.exec.CometJoinSuite&quot;</span></code>.
+The five suites are listed in the Linux and macOS PR workflows. <code class="docutils literal notranslate"><span class="pre">CometJoinSortMergeFallbackSuite</span></code> runs all of
+<code class="docutils literal notranslate"><span class="pre">CometJoinSuite</span></code> with every inner join that can spill switching to a sort-merge join after its first probe batch.</p></li>
+<li><p>The native benchmark, from <code class="docutils literal notranslate"><span class="pre">native/</span></code>: <code class="docutils literal notranslate"><span class="pre">cargo</span> <span class="pre">bench</span> <span class="pre">-p</span> <span class="pre">datafusion-comet-operators</span> <span class="pre">--bench</span> <span class="pre">spilling_hash_join</span></code>.
+Each case prints what it spilled before it is timed. To profile one case, pass <code class="docutils literal notranslate"><span class="pre">--profile-time</span> <span class="pre">20</span> <span class="pre">20MiB_lz4_frame</span></code>
+after <code class="docutils literal notranslate"><span class="pre">--</span></code>. On a machine with two kinds of cores, pin it with <code class="docutils literal notranslate"><span class="pre">taskset</span></code>, or the in-memory
+cases alternate between two speeds.</p></li>
+<li><p>The JVM benchmark:
+<code class="docutils literal notranslate"><span class="pre">make</span> <span class="pre">benchmark-org.apache.spark.sql.benchmark.CometHashJoinMemoryBenchmark</span></code>. <code class="docutils literal notranslate"><span class="pre">PROFILES</span></code> passes system
+properties through to narrow it, for example
+<code class="docutils literal notranslate"><span class="pre">PROFILES=&quot;-Dcomet.bench.joins=inner</span> <span class="pre">-Dcomet.bench.budgetsMiB=1024,128&quot;</span></code>. The properties are listed in the
+benchmark’s scaladoc. A full run takes several minutes and needs a quiet machine.</p></li>
+<li><p>The scale factor 100 runs use <code class="docutils literal notranslate"><span class="pre">benchmarks/tpc/run.py</span></code>, one <code class="docutils literal notranslate"><span class="pre">spark-submit</span></code> per query, with an engine config per
+arm. The hash join arms set <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.forceShuffledHashJoin=true</span></code> and
+<code class="docutils literal notranslate"><span class="pre">spark.comet.exec.forceShuffledHashJoin.maxBuildSize=-1</span></code>, every arm sets <code class="docutils literal notranslate"><span class="pre">spark.memory.offHeap.size</span></code> and
+<code class="docutils literal notranslate"><span class="pre">spark.sql.shuffle.partitions</span></code>, and the fallback arms set
+<code class="docutils literal notranslate"><span class="pre">spark.comet.exec.hashJoin.spill.sortMergeFallback.enabled</span></code>. With event logs on and
+<code class="docutils literal notranslate"><span class="pre">spark.eventLog.logStageExecutorMetrics=true</span></code>, the logs give each query’s join metrics, <code class="docutils literal notranslate"><span class="pre">sort_merge_joins</span></code>
+among them. Compare the rows of each query by count and a hash of its sorted rows.</p></li>
+</ul>
+</section>
+</section>
+
+
+                </article>
+              
+              
+              
+              
+              
+                <footer class="prev-next-footer d-print-none">
+                  
+<div class="prev-next-area">
+    <a class="left-prev"
+       href="s3-credential-provider-design.html"
+       title="previous page">
+      <i class="fa-solid fa-angle-left"></i>
+      <div class="prev-next-info">
+        <p class="prev-next-subtitle">previous</p>
+        <p class="prev-next-title">S3 Credential Provider SPI: Design Notes</p>
+      </div>
+    </a>
+    <a class="right-next"
+       href="adding_a_new_operator.html"
+       title="next page">
+      <div class="prev-next-info">
+        <p class="prev-next-subtitle">next</p>
+        <p class="prev-next-title">Adding a New Operator</p>
+      </div>
+      <i class="fa-solid fa-angle-right"></i>
+    </a>
+</div>
+                </footer>
+              
+            </div>
+            
+            
+              
+                <dialog id="pst-secondary-sidebar-modal"></dialog>
+                <div id="pst-secondary-sidebar" class="bd-sidebar-secondary bd-toc"><div class="sidebar-secondary-items sidebar-secondary__inner">
+
+
+  <div class="sidebar-secondary-item">
+<div
+    id="pst-page-navigation-heading-2"
+    class="page-toc tocsection onthispage">
+    <i class="fa-solid fa-list"></i> On this page
+  </div>
+  <nav class="bd-toc-nav page-toc" aria-labelledby="pst-page-navigation-heading-2">
+    <ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#summary">Summary</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#why-comet-builds-its-own">Why Comet builds its own</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#background">Background</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#the-failure-without-spilling">The failure without spilling</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#comet-facts-the-design-depends-on">Comet facts the design depends on</a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#design">Design</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#the-property-that-makes-this-simple">The property that makes this simple</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#states">States</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#fast-path-nothing-spills">Fast path: nothing spills</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#bucketed-build">Bucketed build</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#resident-probe">Resident probe</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#spilled-pairs">Spilled pairs</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#probe-filters">Probe filters</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#null-keys">Null keys</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#skew">Skew</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#sort-merge-fallback">Sort-merge fallback</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#ordering">Ordering</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#runtime-filters">Runtime filters</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#memory-accounting">Memory accounting</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#metrics">Metrics</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#spill-files">Spill files</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#naming">Naming</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#configuration">Configuration</a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#alternatives-considered">Alternatives considered</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#testing">Testing</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#performance">Performance</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#future-work">Future work</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#working-on-it">Working on it</a></li>
+</ul>
+  </nav></div>
+
+</div></div>
+              
+            
+          </div>
+          <footer class="bd-footer-content">
+            
+          </footer>
+        
+      </main>
+    </div>
+  </div>
+  
+  <!-- Scripts loaded after <body> so the DOM is not blocked -->
+  <script defer src="../_static/scripts/bootstrap.js?digest=8878045cc6db502f8baf"></script>
+<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=8878045cc6db502f8baf"></script>
+
+<footer class="comet-footer" role="contentinfo">
+  <div class="comet-footer__inner">
+
+    <!-- Brand: logo only — no duplicated tagline -->
+    <a class="comet-footer__brand" href="../index.html" aria-label="Apache DataFusion Comet — home">
+      <img src="../_static/images/DataFusionComet-Logo-Light.png"
+           class="comet-footer__logo only-light"
+           width="3256" height="836"
+           loading="lazy" decoding="async"
+           alt="" />
+      <img src="../_static/images/DataFusionComet-Logo-Dark.png"
+           class="comet-footer__logo only-dark pst-js-only"
+           width="3256" height="836"
+           loading="lazy" decoding="async"
+           alt="" />
+    </a>
+
+    <!-- Two compact link columns: documentation + community -->
+    <nav class="comet-footer__links" aria-label="Footer navigation">
+      <div class="comet-footer__col">
+        <div class="comet-footer__col-title">Documentation</div>
+        <a href="../user-guide/index.html">User Guide</a>
+        <a href="index.html">Contributor Guide</a>
+        <a href="../changelog/index.html">Changelog</a>
+      </div>
+
+      <div class="comet-footer__col">
+        <div class="comet-footer__col-title">Community</div>
+        <a href="https://github.com/apache/datafusion-comet" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://datafusion.apache.org/contributor-guide/communication.html" target="_blank" rel="noopener">Slack &amp; Discord</a>
+        <a href="https://apache.org" target="_blank" rel="noopener">Apache Software Foundation</a>
+      </div>
+    </nav>
+  </div>
+
+  <!-- Legal: license, copyright, trademark — single quiet line -->
+  <div class="comet-footer__legal">
+    <p>
+      &copy; 2023&ndash;2026 Apache Software Foundation &nbsp;·&nbsp;
+      Licensed under the <a href="https://www.apache.org/licenses/LICENSE-2.0" target="_blank" rel="noopener">Apache License 2.0</a>
+    </p>
+    <p class="comet-footer__trademark">
+      Apache DataFusion, Apache DataFusion Comet, the Apache feather logo, and the Apache DataFusion project logo are trademarks of The Apache Software Foundation.
+    </p>
+  </div>
+</footer>
+
+  </body>
+</html>

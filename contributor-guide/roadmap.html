@@ -424,6 +424,7 @@ under the License.
 <li class="toctree-l1"><a class="reference internal" href="iceberg-writes.html">Iceberg Writes</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sql_error_propagation.html">ANSI Error Propagation</a></li>
 <li class="toctree-l1"><a class="reference internal" href="s3-credential-provider-design.html">S3 Credential Provider Design</a></li>
+<li class="toctree-l1"><a class="reference internal" href="spilling-hash-join-design.html">Spilling Hash Join Design</a></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Adding Functionality</span></p>
 <ul class="nav bd-sidenav">
@@ -638,10 +639,11 @@ core DataFusion operators (joins, aggregates, window) made in support of Comet a
 </section>
 <section id="spillable-hash-join">
 <h2>Spillable Hash Join<a class="headerlink" href="#spillable-hash-join" title="Link to this heading">#</a></h2>
-<p>Comet’s Rust-implemented hash join currently requires the build side to fit entirely in memory. Adding spill-to-disk
-support (<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/2545">#2545</a>) will allow Comet to handle larger joins without falling back to Spark, improving both reliability
-and performance for memory-intensive workloads. Comet’s hash join uses DataFusion’s <code class="docutils literal notranslate"><span class="pre">HashJoinExec</span></code>, and a
-design for spilling in that operator, behind a flag that is off by default, is proposed upstream in
+<p>With <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.hashJoin.spill.enabled</span></code>, Comet’s shuffled hash join spills its build side to disk when it does
+not fit in memory (<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/2545">#2545</a>), as described in <a class="reference internal" href="spilling-hash-join-design.html"><span class="std std-doc">Spilling Shuffled Hash Join</span></a>. The next step
+is to measure
+<code class="docutils literal notranslate"><span class="pre">spark.comet.exec.forceShuffledHashJoin</span></code> at realistic memory sizes, to decide whether Comet can replace sort-merge
+joins with hash joins by default. A design for spilling in DataFusion’s <code class="docutils literal notranslate"><span class="pre">HashJoinExec</span></code> is proposed upstream in
 <a class="reference external" href="https://github.com/apache/datafusion/issues/24768">datafusion #24768</a>.</p>
 </section>
 <section id="java-scala-udf-support">

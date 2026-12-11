@@ -940,6 +940,28 @@ which point the newer behavior becomes unconditional.</p>
 legacy behavior, please open an issue describing your use case so it can be considered before the
 key is removed.</p>
 </section>
+<section id="upgrading-to-comet-1-4-0">
+<h2>Upgrading to Comet 1.4.0<a class="headerlink" href="#upgrading-to-comet-1-4-0" title="Link to this heading">#</a></h2>
+<p>Comet <code class="docutils literal notranslate"><span class="pre">1.4.0</span></code> makes no behavior changes that need a <code class="docutils literal notranslate"><span class="pre">spark.comet.legacy.*</span></code> key. The changes below
+need none either, but check whether any of them applies to your deployment.</p>
+<section id="shuffled-hash-joins-can-spill">
+<h3>Shuffled Hash Joins Can Spill<a class="headerlink" href="#shuffled-hash-joins-can-spill" title="Link to this heading">#</a></h3>
+<p>With <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.hashJoin.spill.enabled=true</span></code>, a shuffled hash join that runs in Comet spills
+its build side to disk when it does not fit in memory, instead of failing the task. This applies to
+the shuffled hash joins that Spark plans, and to the ones that
+<code class="docutils literal notranslate"><span class="pre">spark.comet.exec.forceShuffledHashJoin</span></code> makes. The key is off by default, and a join runs as in
+<code class="docutils literal notranslate"><span class="pre">1.3</span></code>. Because a spilling join reserves memory that the join of <code class="docutils literal notranslate"><span class="pre">1.3</span></code> held without reserving, such
+as the concatenated copy of its build side, a build side that only just fitted can spill. A join
+whose output order an operator above may read does not spill, and runs as before. An inner join
+whose probe rows match many build rows each can also switch to a sort-merge join for the rest of
+its input.</p>
+<p>With <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.forceShuffledHashJoin</span></code>, a sort-merge join whose sorted output an operator
+above reads now stays a sort-merge join when that operator is not converted itself, instead of
+being converted and having its output sorted again. This does not depend on
+<code class="docutils literal notranslate"><span class="pre">spark.comet.exec.hashJoin.spill.enabled</span></code>. See
+<a class="reference internal" href="tuning/operators.html#spilling-shuffled-hash-joins"><span class="std std-ref">Spilling Shuffled Hash Joins</span></a>.</p>
+</section>
+</section>
 <section id="upgrading-to-comet-1-3-0">
 <h2>Upgrading to Comet 1.3.0<a class="headerlink" href="#upgrading-to-comet-1-3-0" title="Link to this heading">#</a></h2>
 <p>Comet <code class="docutils literal notranslate"><span class="pre">1.3.0</span></code> makes no behavior changes that need a <code class="docutils literal notranslate"><span class="pre">spark.comet.legacy.*</span></code> key. The changes below
@@ -990,7 +1012,7 @@ write more files.</p>
 where it used to run. A sort fails with “Not enough memory to continue external sort” instead of
 spilling when a single batch is larger than its share, which wide rows, many cores per executor, a
 small <code class="docutils literal notranslate"><span class="pre">spark.memory.offHeap.size</span></code> and several operators that can spill in one task make likelier.
-It can also fail when operators that cannot spill, such as the build side of a shuffled hash join,
+It can also fail when operators that cannot spill, such as the build side of a broadcast hash join,
 hold the whole of the task’s share. To avoid either, give the executors more off-heap memory,
 lower <code class="docutils literal notranslate"><span class="pre">spark.comet.batchSize</span></code>, or leave every limit to Spark by setting
 <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.memoryPool=greedy_unified</span></code>. See
@@ -1263,6 +1285,10 @@ release, review the release notes for the versions in between.</p>
   <nav class="bd-toc-nav page-toc" aria-labelledby="pst-page-navigation-heading-2">
     <ul class="visible nav section-nav flex-column">
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#legacy-configuration-keys">Legacy Configuration Keys</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#upgrading-to-comet-1-4-0">Upgrading to Comet 1.4.0</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#shuffled-hash-joins-can-spill">Shuffled Hash Joins Can Spill</a></li>
+</ul>
+</li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#upgrading-to-comet-1-3-0">Upgrading to Comet 1.3.0</a><ul class="nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#shuffle-manager-set-by-the-plugin-on-spark-4-0-and-later">Shuffle Manager Set by the Plugin on Spark 4.0 and Later</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#deprecated-and-removed-settings">Deprecated and Removed Settings</a></li>
