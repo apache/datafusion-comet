@@ -21,6 +21,7 @@ mod aggregate;
 mod explode;
 pub mod expression_registry;
 mod join;
+mod limit;
 mod literal;
 pub mod macros;
 mod merge_rows;
@@ -74,9 +75,7 @@ use datafusion::{
         },
         HigherOrderFunctionExpr, PhysicalExpr, PhysicalSortExpr, ScalarFunctionExpr,
     },
-    physical_plan::{
-        empty::EmptyExec, limit::LocalLimitExec, sorts::sort::SortExec, ExecutionPlan,
-    },
+    physical_plan::{empty::EmptyExec, sorts::sort::SortExec, ExecutionPlan},
     prelude::SessionContext,
 };
 use datafusion_comet_operators::{
@@ -1715,40 +1714,6 @@ impl PhysicalPlanner {
                     scans,
                     shuffle_scans,
                     Arc::new(SparkPlan::new(spark_plan.plan_id, filter, vec![child])),
-                ))
-            }
-            OpStruct::Limit(limit) => {
-                assert_eq!(children.len(), 1);
-                let num = limit.limit;
-                let offset: i32 = limit.offset;
-                if num != -1 && offset > num {
-                    return Err(GeneralError(format!(
-                        "Invalid limit/offset combination: [{num}. {offset}]"
-                    )));
-                }
-                let (scans, shuffle_scans, child) =
-                    self.create_plan(&children[0], inputs, partition_count)?;
-                let limit: Arc<dyn ExecutionPlan> = if offset == 0 {
-                    Arc::new(LocalLimitExec::new(
-                        Arc::clone(&child.native_plan),
-                        num as usize,
-                    ))
-                } else {
-                    let fetch = if num == -1 {
-                        None
-                    } else {
-                        Some((num - offset) as usize)
-                    };
-                    Arc::new(GlobalLimitExec::new(
-                        Arc::clone(&child.native_plan),
-                        offset as usize,
-                        fetch,
-                    ))
-                };
-                Ok((
-                    scans,
-                    shuffle_scans,
-                    Arc::new(SparkPlan::new(spark_plan.plan_id, limit, vec![child])),
                 ))
             }
             OpStruct::RangeScan(range) => {
