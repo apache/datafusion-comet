@@ -187,8 +187,7 @@ struct HandoffState {
     /// sort of the probe side reserves to start on the probe batch the join switches before.
     sort_memory: MemoryReservation,
     build_sort_bytes: usize,
-    /// The sort of the probe side, started on the probe batch the join switched before, once the
-    /// join has switched.
+    /// Set once the join has switched.
     sort: Option<StartedSort>,
     /// Set once the pool has refused the sort of the probe side its start.
     refused: bool,
@@ -268,10 +267,7 @@ impl Stream for HandoffStream {
             }
             error => return Poll::Ready(error),
         };
-        // The join switches only with probe input left to give the sort-merge join, and starts
-        // the probe side's sort on a batch with rows, which is when the sort reserves. Without the
-        // memory for both sorts, it carries on, and asks again at the next batch. Once the sort
-        // itself is refused, it stops asking.
+        // A batch without rows reserves nothing in the sort, so it cannot test the sort's start.
         let switch = batch.num_rows() > 0
             && !state.refused
             && state
@@ -352,7 +348,6 @@ pub(super) struct ProbeSort {
 }
 
 impl ProbeSort {
-    /// Sorts the probe side of `template` in `context`'s pool.
     pub(super) fn try_new(template: &HashJoinExec, context: Arc<TaskContext>) -> Result<Self> {
         Ok(Self {
             ordering: probe_ordering(template)?,
@@ -403,7 +398,6 @@ pub(super) struct StartedSort {
 }
 
 impl StartedSort {
-    /// The sorted probe side, after the sort has read `rest`.
     pub(super) fn finish(self, rest: SendableRecordBatchStream) -> SendableRecordBatchStream {
         self.gate.lock().rest = Some(rest);
         self.output

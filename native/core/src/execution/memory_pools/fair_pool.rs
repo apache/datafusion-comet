@@ -1266,11 +1266,8 @@ mod tests {
         }
     }
 
-    /// An inner join that switches to a sort-merge join under `fair_unified`. The pool admits the
-    /// switch to the join's consumer, which holds the hash table, but limits the probe side's sort,
-    /// another consumer that can spill, to a share of what the sort's merge reservation leaves. So
-    /// over a range of pool sizes the sort is refused its first batch after the join was admitted
-    /// the memory for it, and the join must carry on as a hash join instead of failing.
+    /// The pool can grant a switching join the probe sort's start and then refuse it to the sort,
+    /// whose share is split with the join's consumer. The join must stay a hash join, not fail.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_hash_join_that_switches_to_a_sort_merge_join_completes() {
         use datafusion::common::{JoinType, NullEquality};
@@ -1284,8 +1281,7 @@ mod tests {
             Field::new("k", DataType::Int64, false),
             Field::new("d", DataType::Utf8, false),
         ]));
-        // A small build side of 16 keys, and probe batches of 4096 rows with a 64-byte `d`, a
-        // quarter of which match 16 build rows each.
+        // Probe batches much larger than the build side, so that the sort's share is too small.
         let table = |rows: std::ops::Range<i64>, keys: i64| {
             RecordBatch::try_new(
                 Arc::clone(&schema),
