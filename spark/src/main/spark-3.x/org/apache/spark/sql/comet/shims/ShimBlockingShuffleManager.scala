@@ -17,12 +17,19 @@
  * under the License.
  */
 
-package org.apache.comet.iceberg
+package org.apache.spark.sql.comet.shims
 
-import org.apache.spark.sql.comet.{IcebergCommitExec, IcebergTransactionalCommitExec}
-import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.shuffle.{ShuffleBlockResolver, ShuffleManager}
 
-/** Spark 4.2 injects catalog transactions only into physical TransactionalExec nodes. */
-private[iceberg] object IcebergCommitPlanShim {
-  def wrap(commit: IcebergCommitExec): SparkPlan = IcebergTransactionalCommitExec(commit)
+/**
+ * Base type for Comet's shuffle managers. Before Spark 4.3 every [[ShuffleManager]] provides a
+ * [[ShuffleBlockResolver]], so this is the plain trait.
+ */
+private[spark] trait ShimBlockingShuffleManager extends ShuffleManager
+
+object ShimBlockingShuffleManager {
+
+  /** The resolver of a shuffle manager, which Spark 4.3 only defines on blocking managers. */
+  def blockResolver(manager: ShuffleManager): ShuffleBlockResolver =
+    manager.shuffleBlockResolver
 }
