@@ -43,6 +43,7 @@ import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AQEShuffleReadExec, BroadcastQueryStageExec, LogicalQueryStage}
 import org.apache.spark.sql.execution.columnar.{CometInMemoryRelationHelper, InMemoryTableScanExec}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
+import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, BroadcastExchangeLike, ReusedExchangeExec, ShuffleExchangeExec, ShuffleExchangeLike}
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNestedLoopJoinExec, CartesianProductExec, SortMergeJoinExec}
 import org.apache.spark.sql.execution.reuse.ReuseExchangeAndSubquery
@@ -1367,6 +1368,204 @@ class CometExecSuite extends CometTestBase {
     }
   }
 
+  // A scan Comet bridges into Arrow sits in CometScanWrapper.originalPlan, not among the
+  // children, while the rule converts the operators above it. Its DPP subquery still has to be
+  // rewritten: under AQE, or Spark's PlanAdaptiveDynamicPruningFilters drops the pruning;
+  // without AQE, or the subquery cannot reuse the join's Comet broadcast.
+  test("DPP: scan bridged by CometSparkToColumnarExec keeps DPP") {
+    withTempDir { dir =>
+      val path = dir.getAbsolutePath
+      withSQLConf(CometConf.COMET_EXEC_ENABLED.key -> "false") {
+        spark
+          .range(100)
+          .selectExpr("cast(id % 10 as int) as store_id", "cast(id as int) as amount")
+          .write
+          .partitionBy("store_id")
+          .parquet(s"$path/fact")
+        spark
+          .range(10)
+          .selectExpr("cast(id as int) as store_id", "cast(id as string) as country")
+          .write
+          .parquet(s"$path/dim")
+      }
+
+      for (aqe <- Seq(true, false)) {
+        withSQLConf(
+          SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+          CometConf.COMET_NATIVE_SCAN_ENABLED.key -> "false",
+          CometConf.COMET_CONVERT_FROM_PARQUET_ENABLED.key -> "true") {
+          spark.read.parquet(s"$path/fact").createOrReplaceTempView("dpp_bridged_fact")
+          spark.read.parquet(s"$path/dim").createOrReplaceTempView("dpp_bridged_dim")
+
+          val df = spark.sql("""SELECT f.amount, f.store_id
+              |FROM dpp_bridged_fact f JOIN dpp_bridged_dim d ON f.store_id = d.store_id
+              |WHERE d.country = '3'""".stripMargin)
+          val (_, cometPlan) = checkSparkAnswer(df)
+
+          val bridged = collect(cometPlan) { case c: CometSparkToColumnarExec =>
+            c.child
+          }.collect {
+            case s: FileSourceScanExec
+                if s.partitionFilters.exists(_.isInstanceOf[DynamicPruningExpression]) =>
+              s
+          }
+          assert(
+            bridged.size == 1,
+            s"aqe=$aqe: expected one bridged DPP scan:\n${cometPlan.treeString}")
+          assert(
+            collect(cometPlan) { case j: CometBroadcastHashJoinExec => j }.nonEmpty,
+            s"aqe=$aqe: expected a Comet broadcast hash join:\n${cometPlan.treeString}")
+          if (aqe) {
+            assertAqeDppShape(cometPlan, expectedCometSubqueryBroadcasts = Some(1))
+          } else {
+            // Without the rewrite, the subquery keeps Spark's SubqueryBroadcastExec, which still
+            // prunes but cannot reuse the join's CometBroadcastExchangeExec.
+            val subqueries = collectWithSubqueries(cometPlan) {
+              case s: CometSubqueryBroadcastExec => s
+            }
+            assert(
+              subqueries.size == 1,
+              s"aqe=$aqe: expected one CometSubqueryBroadcastExec:\n${cometPlan.treeString}")
+            val reused = collectWithSubqueries(cometPlan) { case e: ReusedExchangeExec => e }
+            assert(
+              reused.size == 1,
+              s"aqe=$aqe: expected the join's broadcast to be reused:\n${cometPlan.treeString}")
+          }
+          // The dimension filter keeps store 3 only, so DPP reads 1 of the 10 partitions.
+          assert(
+            bridged.head.metrics("numPartitions").value == 1,
+            s"aqe=$aqe: expected DPP to prune to 1 partition:\n${cometPlan.treeString}")
+        }
+      }
+    }
+  }
+
+  // The V2 form of the test above: a DSv2 scan bridged by CometSparkToColumnarExec keeps
+  // its DPP subquery in runtimeFilters, which the rule must rewrite inside the bridge too.
+  test("DPP: V2 BatchScan bridged by CometSparkToColumnarExec keeps DPP") {
+    import testImplicits._
+    withSQLConf(
+      "spark.sql.catalog.testcat" -> classOf[InMemoryTableCatalog].getName,
+      "spark.sql.defaultCatalog" -> "testcat",
+      SQLConf.DYNAMIC_PARTITION_PRUNING_REUSE_BROADCAST_ONLY.key -> "true",
+      CometConf.COMET_SPARK_TO_ARROW_ENABLED.key -> "true",
+      CometConf.COMET_SPARK_TO_ARROW_SUPPORTED_OPERATOR_LIST.key -> "BatchScan") {
+      (0 until 100)
+        .map(i => (i % 10, i))
+        .toDF("store_id", "amount")
+        .write
+        .partitionBy("store_id")
+        .saveAsTable("dpp_bridged_fact_v2")
+      (0 until 10)
+        .map(i => (i, i.toString))
+        .toDF("store_id", "country")
+        .write
+        .saveAsTable("dpp_bridged_dim_v2")
+      try {
+        for (aqe <- Seq(true, false)) {
+          withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
+            val df = sql("""SELECT f.amount, f.store_id
+                |FROM dpp_bridged_fact_v2 f JOIN dpp_bridged_dim_v2 d ON f.store_id = d.store_id
+                |WHERE d.country = '3'""".stripMargin)
+            val (_, cometPlan) = checkSparkAnswer(df)
+
+            val bridged = collect(cometPlan) { case c: CometSparkToColumnarExec =>
+              c.child
+            }.collect {
+              case s: BatchScanExec
+                  if s.runtimeFilters.exists(_.isInstanceOf[DynamicPruningExpression]) =>
+                s
+            }
+            assert(
+              bridged.size == 1,
+              s"aqe=$aqe: expected one bridged DPP scan:\n${cometPlan.treeString}")
+            assert(
+              collect(cometPlan) { case j: CometBroadcastHashJoinExec => j }.nonEmpty,
+              s"aqe=$aqe: expected a Comet broadcast hash join:\n${cometPlan.treeString}")
+            if (aqe) {
+              assertAqeDppShape(cometPlan, expectedCometSubqueryBroadcasts = Some(1))
+            } else {
+              val subqueries = collectWithSubqueries(cometPlan) {
+                case s: CometSubqueryBroadcastExec => s
+              }
+              assert(
+                subqueries.size == 1,
+                s"aqe=$aqe: expected one CometSubqueryBroadcastExec:\n${cometPlan.treeString}")
+              val reused = collectWithSubqueries(cometPlan) { case e: ReusedExchangeExec => e }
+              assert(
+                reused.size == 1,
+                s"aqe=$aqe: expected the join's broadcast to be reused:\n${cometPlan.treeString}")
+            }
+            // The dimension filter keeps store 3 only, so DPP reads 10 of the 100 fact rows.
+            assert(
+              bridged.head.metrics("numOutputRows").value == 10,
+              s"aqe=$aqe: expected DPP to prune to 10 rows:\n${cometPlan.treeString}")
+          }
+        }
+      } finally {
+        sql("DROP TABLE IF EXISTS testcat.dpp_bridged_fact_v2")
+        sql("DROP TABLE IF EXISTS testcat.dpp_bridged_dim_v2")
+      }
+    }
+  }
+
+  // Without AQE, a bridged scan under a join that stays on Spark keeps Spark's DPP subquery, so
+  // the subquery reuses the join's BroadcastExchangeExec rather than broadcasting the dimension
+  // a second time through Comet.
+  test("DPP: scan bridged under a Spark broadcast join keeps non-AQE broadcast reuse") {
+    withTempDir { dir =>
+      val path = dir.getAbsolutePath
+      withSQLConf(CometConf.COMET_EXEC_ENABLED.key -> "false") {
+        spark
+          .range(100)
+          .selectExpr("cast(id % 10 as int) as store_id", "cast(id as int) as amount")
+          .write
+          .partitionBy("store_id")
+          .parquet(s"$path/fact")
+        spark
+          .range(10)
+          .selectExpr("cast(id as int) as store_id", "cast(id as string) as country")
+          .write
+          .parquet(s"$path/dim")
+      }
+
+      withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        CometConf.COMET_EXEC_BROADCAST_HASH_JOIN_ENABLED.key -> "false",
+        CometConf.COMET_NATIVE_SCAN_ENABLED.key -> "false",
+        CometConf.COMET_CONVERT_FROM_PARQUET_ENABLED.key -> "true") {
+        spark.read.parquet(s"$path/fact").createOrReplaceTempView("dpp_spark_join_fact")
+        spark.read.parquet(s"$path/dim").createOrReplaceTempView("dpp_spark_join_dim")
+
+        val df = spark.sql("""SELECT f.amount, f.store_id
+            |FROM dpp_spark_join_fact f JOIN dpp_spark_join_dim d ON f.store_id = d.store_id
+            |WHERE d.country = '3'""".stripMargin)
+        val (_, cometPlan) = checkSparkAnswer(df)
+
+        assert(
+          collect(cometPlan) { case j: BroadcastHashJoinExec => j }.size == 1,
+          s"expected the join to stay on Spark:\n${cometPlan.treeString}")
+        assert(
+          collectWithSubqueries(cometPlan) { case s: CometSubqueryBroadcastExec => s }.isEmpty,
+          s"expected the DPP subquery to stay on Spark:\n${cometPlan.treeString}")
+        assert(
+          collectWithSubqueries(cometPlan) { case e: ReusedExchangeExec => e }.size == 1,
+          s"expected the join's broadcast to be reused:\n${cometPlan.treeString}")
+        val pruned = collect(cometPlan) {
+          case s: FileSourceScanExec
+              if s.partitionFilters.exists(_.isInstanceOf[DynamicPruningExpression]) =>
+            s
+        }
+        assert(pruned.size == 1, s"expected one DPP scan:\n${cometPlan.treeString}")
+        // The dimension filter keeps store 3 only, so DPP reads 1 of the 10 partitions.
+        assert(
+          pruned.head.metrics("numPartitions").value == 1,
+          s"expected DPP to prune to 1 partition:\n${cometPlan.treeString}")
+      }
+    }
+  }
+
   // A bucketed scan reports its bucket layout, which DPP does not change. The sort-merge join on
   // the bucket column keeps relying on it, so neither join side is shuffled, while DPP from the
   // broadcast dimension join still prunes the fact table's partitions.
@@ -1911,16 +2110,8 @@ class CometExecSuite extends CometTestBase {
     // Comet BHJ, CometPlanAdaptiveDynamicPruningFilters falls into its Spark-native
     // branch and produces SubqueryBroadcastExec instead of CometSubqueryBroadcastExec.
     // DPP is still correct and broadcast reuse still fires, so we branch the
-    // assertion by version rather than skipping the whole test.
-    //
-    // Enabling CometSparkToColumnar (COMET_SPARK_TO_ARROW_ENABLED + adding "BatchScan" to
-    // COMET_SPARK_TO_ARROW_SUPPORTED_OPERATOR_LIST) would give Comet a scan-level entry
-    // point, but it also exposes a separate bug in CometExecRule.transform
-    // (https://github.com/apache/datafusion-comet/issues/4145): SAB/SubqueryBroadcastExec
-    // wrapping runs only on the post-convertNode tree, so when convertNode wraps a scan in
-    // CometSparkToColumnarExec the wrapped scan's runtimeFilters/partitionFilters are
-    // hidden from the SAB-wrapping pass. Any V2 scan routed through CometSparkToColumnarExec
-    // with DPP filters skips SAB wrapping. That bug is independent of this test.
+    // assertion by version rather than skipping the whole test. "DPP: V2 BatchScan bridged by
+    // CometSparkToColumnarExec keeps DPP" covers the V2 scan bridged to Arrow.
     val factData = Seq(
       (1000, 1, 1, 10),
       (1010, 2, 1, 10),
