@@ -49,3 +49,14 @@ INSERT INTO try_mod_long VALUES (10L, 3L), (10L, 0L), (0L, 0L), (NULL, 1L), (10L
 
 query
 SELECT try_mod(a, b) FROM try_mod_long
+
+statement
+CREATE TABLE try_mod_stateful(id BIGINT, d BIGINT) USING parquet
+
+statement
+INSERT INTO try_mod_stateful
+SELECT id, CASE WHEN id IN (0, 4) THEN NULL WHEN id = 1 THEN 0 ELSE 3 END
+FROM range(0, 6, 1, 1)
+
+query expect_native(remainder)
+SELECT id, try_mod(monotonically_increasing_id(), d) FROM try_mod_stateful

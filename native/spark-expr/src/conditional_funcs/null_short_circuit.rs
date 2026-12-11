@@ -28,7 +28,7 @@ use datafusion::physical_expr::PhysicalExpr;
 use std::collections::HashSet;
 use std::fmt::{Display, Formatter};
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Evaluates a function's arguments the way Spark evaluates those of a null-intolerant
 /// `BinaryExpression` or `TernaryExpression`: the first for every row, and each later one only for
@@ -42,9 +42,10 @@ use std::sync::Arc;
 /// them.
 ///
 /// The function still sees every row, with NULL for each argument skipped there, so it has to
-/// return NULL wherever an argument other than the last is NULL. Its arguments have to be its
-/// children, in the order Spark evaluates them, and it has to compute its result from them alone.
-/// `ArrayInsert` evaluates its own arguments the same way.
+/// return NULL wherever an argument other than the last in evaluation order is NULL. Its
+/// arguments have to be its children, evaluated in `order` (defaulting to child order), and it
+/// has to compute its result from them alone. `ArrayInsert` evaluates its own arguments the same
+/// way.
 #[derive(Debug)]
 pub struct NullShortCircuit {
     /// The function over its arguments
@@ -52,7 +53,10 @@ pub struct NullShortCircuit {
     /// The function over the evaluated arguments, reading each one that is not a literal from a
     /// column of the batch that holds them
     body: Arc<dyn PhysicalExpr>,
+    /// Arguments in `inner.children()` order
     args: Vec<Arg>,
+    /// Permutation of `0..args.len()` giving the order in which Spark evaluates the arguments
+    order: Vec<usize>,
 }
 
 impl NullShortCircuit {
@@ -62,17 +66,29 @@ impl NullShortCircuit {
         inner: Arc<dyn PhysicalExpr>,
         input_schema: &Schema,
     ) -> Result<Arc<dyn PhysicalExpr>> {
-        let masked = inner
-            .children()
-            .iter()
-            .enumerate()
-            .map(|(i, arg)| i > 0 && !cannot_fail(arg, input_schema))
-            .collect::<Vec<_>>();
+        let order: Vec<usize> = (0..inner.children().len()).collect();
+        Self::wrap_in_order(inner, &order, input_schema)
+    }
+
+    /// Like [`Self::wrap`], but evaluates `inner`'s children in the permutation `order` (for
+    /// example `&[1, 0]` for division and remainder, where Spark evaluates the divisor first).
+    pub fn wrap_in_order(
+        inner: Arc<dyn PhysicalExpr>,
+        order: &[usize],
+        input_schema: &Schema,
+    ) -> Result<Arc<dyn PhysicalExpr>> {
+        let children = inner.children();
+        Self::validate_order(order, children.len())?;
+        let mut masked = vec![false; children.len()];
+        for (pos, &child_idx) in order.iter().enumerate() {
+            if pos > 0 && !cannot_fail(children[child_idx], input_schema) {
+                masked[child_idx] = true;
+            }
+        }
         if !masked.contains(&true) {
             return Ok(inner);
         }
-        let plans = inner
-            .children()
+        let plans = children
             .into_iter()
             .zip(masked)
             .map(|(arg, masked)| {
@@ -87,12 +103,38 @@ impl NullShortCircuit {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(Arc::new(Self::try_new(inner, plans)?))
+        Ok(Arc::new(Self::try_new(inner, order.to_vec(), plans)?))
     }
 
-    /// `plans` holds each argument's [`Arg::field`] and whether it is masked.
-    fn try_new(inner: Arc<dyn PhysicalExpr>, plans: Vec<(Option<FieldRef>, bool)>) -> Result<Self> {
+    fn validate_order(order: &[usize], num_children: usize) -> Result<()> {
+        if order.len() != num_children {
+            return internal_err!(
+                "NullShortCircuit order has {} entries for {} arguments",
+                order.len(),
+                num_children
+            );
+        }
+        let mut seen = vec![false; num_children];
+        for &idx in order {
+            if idx >= num_children || seen[idx] {
+                return internal_err!(
+                    "NullShortCircuit order {order:?} is not a permutation of 0..{num_children}"
+                );
+            }
+            seen[idx] = true;
+        }
+        Ok(())
+    }
+
+    /// `plans` holds each argument's [`Arg::field`] and whether it is masked, in
+    /// `inner.children()` order.
+    fn try_new(
+        inner: Arc<dyn PhysicalExpr>,
+        order: Vec<usize>,
+        plans: Vec<(Option<FieldRef>, bool)>,
+    ) -> Result<Self> {
         let children = inner.children();
+        Self::validate_order(&order, children.len())?;
         if children.len() != plans.len() {
             return internal_err!(
                 "NullShortCircuit has {} plans for {} arguments",
@@ -105,30 +147,43 @@ impl NullShortCircuit {
             .zip(plans)
             .map(|(expr, (field, masked))| Arg::try_new(expr, field, masked))
             .collect::<Result<Vec<_>>>()?;
-        let mut body_children = Vec::with_capacity(args.len());
+        let mut body_children: Vec<Option<Arc<dyn PhysicalExpr>>> = vec![None; args.len()];
         let mut column = 0;
-        for arg in &args {
+        for &child_idx in &order {
+            let arg = &args[child_idx];
             if let Some(field) = &arg.field {
-                body_children.push(Arc::new(Column::new(field.name(), column)) as _);
+                body_children[child_idx] = Some(Arc::new(Column::new(field.name(), column)));
                 column += 1;
             } else {
-                body_children.push(Arc::clone(&arg.expr));
+                body_children[child_idx] = Some(Arc::clone(&arg.expr));
             }
         }
+        let body_children = body_children
+            .into_iter()
+            .map(|c| {
+                c.ok_or_else(|| internal_datafusion_err!("validated permutation missing child"))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let body = Arc::clone(&inner).with_new_children(body_children)?;
-        Ok(Self { inner, body, args })
+        Ok(Self {
+            inner,
+            body,
+            args,
+            order,
+        })
     }
 }
 
 impl Hash for NullShortCircuit {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.inner.hash(state);
+        self.order.hash(state);
     }
 }
 
 impl PartialEq for NullShortCircuit {
     fn eq(&self, other: &Self) -> bool {
-        self.inner.eq(&other.inner)
+        self.inner.eq(&other.inner) && self.order == other.order
     }
 }
 
@@ -159,8 +214,9 @@ impl PhysicalExpr for NullShortCircuit {
         let mut nulls: Option<NullBuffer> = None;
         let mut fields = vec![];
         let mut columns = vec![];
-        let last = self.args.len() - 1;
-        for (i, arg) in self.args.iter().enumerate() {
+        let last = self.order.len() - 1;
+        for (i, &child_idx) in self.order.iter().enumerate() {
+            let arg = &self.args[child_idx];
             let value = arg.evaluate(batch, nulls.as_ref())?;
             if i < last {
                 let value_nulls = match &value {
@@ -216,13 +272,20 @@ impl PhysicalExpr for NullShortCircuit {
         self: Arc<Self>,
         children: Vec<Arc<dyn PhysicalExpr>>,
     ) -> Result<Arc<dyn PhysicalExpr>> {
+        if children.len() != self.args.len() {
+            return internal_err!(
+                "NullShortCircuit expects {} children, got {}",
+                self.args.len(),
+                children.len()
+            );
+        }
         let inner = Arc::clone(&self.inner).with_new_children(children)?;
         let plans = self
             .args
             .iter()
             .map(|arg| (arg.field.clone(), arg.masked.is_some()))
             .collect();
-        Ok(Arc::new(Self::try_new(inner, plans)?))
+        Ok(Arc::new(Self::try_new(inner, self.order.clone(), plans)?))
     }
 
     fn fmt_sql(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
@@ -234,6 +297,8 @@ impl PhysicalExpr for NullShortCircuit {
     }
 }
 
+type ProjectedArg = (Vec<usize>, Arc<dyn PhysicalExpr>);
+
 /// An argument, and how it is evaluated.
 #[derive(Debug)]
 struct Arg {
@@ -243,10 +308,11 @@ struct Arg {
     field: Option<FieldRef>,
     /// For an argument evaluated for only the rows where no earlier argument is NULL, the input
     /// columns it reads, and the argument reading them from a batch of just those columns, so
-    /// that skipping rows filters no other column. It is evaluated in place of `expr` for every
+    /// that skipping rows filters no other column. Built lazily on the first `evaluate` so that
+    /// planning nested wrappers stays linear. It is evaluated in place of `expr` for every
     /// batch, even one with no NULL, because rebuilding the argument gave it its own copy of any
     /// state kept across batches, such as the random generator of `shuffle`
-    masked: Option<(Vec<usize>, Arc<dyn PhysicalExpr>)>,
+    masked: Option<OnceLock<std::result::Result<ProjectedArg, String>>>,
 }
 
 impl Arg {
@@ -255,20 +321,23 @@ impl Arg {
         field: Option<FieldRef>,
         masked: bool,
     ) -> Result<Self> {
-        let masked = masked.then(|| project(expr)).transpose()?;
         Ok(Self {
             expr: Arc::clone(expr),
             field,
-            masked,
+            masked: masked.then(OnceLock::new),
         })
     }
 
     /// Evaluates the argument, for just the rows outside `nulls` if it is masked, returning a
     /// value for every row of the batch.
     fn evaluate(&self, batch: &RecordBatch, nulls: Option<&NullBuffer>) -> Result<ColumnarValue> {
-        let Some((projection, projected)) = &self.masked else {
+        let Some(cell) = &self.masked else {
             return self.expr.evaluate(batch);
         };
+        let (projection, projected) = cell
+            .get_or_init(|| project(&self.expr).map_err(|e| e.to_string()))
+            .as_ref()
+            .map_err(|msg| internal_datafusion_err!("{msg}"))?;
         let rows = nulls.map(|nulls| BooleanArray::new(nulls.inner().clone(), None));
         evaluate_projected(projection, projected, batch, rows.as_ref())
     }
@@ -785,5 +854,187 @@ mod tests {
         fn fmt_sql(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
             self.child.fmt_sql(f)
         }
+    }
+
+    #[test]
+    fn wrap_in_order_skips_stateful_dividend_on_null_divisor() {
+        use crate::create_null_if_zero_expr;
+        use crate::monotonically_increasing_id::MonotonicallyIncreasingId;
+        use arrow::array::Float64Array;
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::expressions::BinaryExpr;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("d", DataType::Float64, true)]));
+        let dividend: Arc<dyn PhysicalExpr> = Arc::new(Cast::new(
+            Arc::new(MonotonicallyIncreasingId::from_offset(0)),
+            DataType::Float64,
+            SparkCastOptions::new_without_timezone(EvalMode::Legacy),
+            None,
+            None,
+        ));
+        let divisor = create_null_if_zero_expr(col("d", &schema).unwrap(), &schema).unwrap();
+        let inner: Arc<dyn PhysicalExpr> =
+            Arc::new(BinaryExpr::new(dividend, Operator::Divide, divisor));
+        let guarded = NullShortCircuit::wrap_in_order(inner, &[1, 0], &schema).unwrap();
+        assert!(guarded.is::<NullShortCircuit>());
+
+        let batch = |vals: Vec<Option<f64>>| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Float64Array::from(vals))],
+            )
+            .unwrap()
+        };
+
+        // Empty batch must not advance state or fail
+        let empty = evaluate(&guarded, &batch(vec![])).unwrap();
+        assert_eq!(empty.len(), 0);
+
+        // Batch 1: all skipped (NULL and -0.0); counter must remain at 0
+        let out1 = evaluate(&guarded, &batch(vec![None, Some(-0.0)])).unwrap();
+        let expected1: ArrayRef = Arc::new(Float64Array::from(vec![None, None]));
+        assert_eq!(out1.as_ref(), expected1.as_ref());
+
+        // Batch 2: all live; counter produces 0.0 and 1.0
+        let out2 = evaluate(&guarded, &batch(vec![Some(2.0), Some(2.0)])).unwrap();
+        let expected2: ArrayRef = Arc::new(Float64Array::from(vec![Some(0.0), Some(0.5)]));
+        assert_eq!(out2.as_ref(), expected2.as_ref());
+
+        // Batch 3: mixed (NULL, 0.0, live); counter advances once and produces 2.0
+        let out3 = evaluate(&guarded, &batch(vec![None, Some(0.0), Some(2.0)])).unwrap();
+        let expected3: ArrayRef = Arc::new(Float64Array::from(vec![None, None, Some(1.0)]));
+        assert_eq!(out3.as_ref(), expected3.as_ref());
+    }
+
+    #[test]
+    fn wrap_in_order_validates_permutation() {
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::expressions::BinaryExpr;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Float64, true),
+            Field::new("b", DataType::Float64, true),
+        ]));
+        let inner: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            col("a", &schema).unwrap(),
+            Operator::Divide,
+            col("b", &schema).unwrap(),
+        ));
+        assert!(NullShortCircuit::wrap_in_order(Arc::clone(&inner), &[0], &schema).is_err());
+        assert!(NullShortCircuit::wrap_in_order(Arc::clone(&inner), &[0, 0], &schema).is_err());
+        assert!(NullShortCircuit::wrap_in_order(Arc::clone(&inner), &[1, 2], &schema).is_err());
+    }
+
+    #[test]
+    fn wrap_in_order_preserves_order_through_with_new_children() {
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::expressions::BinaryExpr;
+
+        // Row 1 has a != NULL, len = NULL, and s = "bad": CASE admits row 1, so only
+        // divisor-first short-circuiting after `with_new_children` avoids CAST_INVALID_INPUT.
+        // The leading `unused` column forces CaseExpr to project and reindex columns via
+        // `with_new_children`.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("unused", DataType::Int32, true),
+            Field::new("a", DataType::Int32, true),
+            Field::new("s", DataType::Utf8, false),
+            Field::new("len", DataType::Int64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![Some(0), Some(0), Some(0), Some(0)])),
+                Arc::new(Int32Array::from(vec![None, Some(1), Some(2), Some(3)])),
+                Arc::new(StringArray::from(vec!["bad", "bad", "6", "5"])),
+                Arc::new(Int64Array::from(vec![Some(1), None, Some(2), Some(2)])),
+            ],
+        )
+        .unwrap();
+
+        let dividend = ansi_cast(col("s", &schema).unwrap(), DataType::Int32);
+        let divisor = col("len", &schema).unwrap();
+        let dividend_i64 = Arc::new(Cast::new(
+            dividend,
+            DataType::Int64,
+            SparkCastOptions::new_without_timezone(EvalMode::Legacy),
+            None,
+            None,
+        ));
+        let inner: Arc<dyn PhysicalExpr> =
+            Arc::new(BinaryExpr::new(dividend_i64, Operator::Divide, divisor));
+        let guarded = NullShortCircuit::wrap_in_order(inner, &[1, 0], &schema).unwrap();
+        assert!(guarded.is::<NullShortCircuit>());
+
+        let when = Arc::new(IsNotNullExpr::new(col("a", &schema).unwrap()));
+        let case: Arc<dyn PhysicalExpr> =
+            Arc::new(CaseExpr::try_new(None, vec![(when, guarded)], None).unwrap());
+        let actual = evaluate(&case, &batch).unwrap();
+        let expected: ArrayRef = Arc::new(Int64Array::from(vec![None, None, Some(3), Some(2)]));
+        assert_eq!(actual.as_ref(), expected.as_ref());
+    }
+
+    #[test]
+    fn deeply_nested_wrap_in_order_avoids_exponential_planning() {
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::expressions::BinaryExpr;
+
+        let depth = 64usize;
+        let mut fields: Vec<Field> = (0..depth)
+            .map(|i| Field::new(format!("d{i}"), DataType::Int64, true))
+            .collect();
+        fields.push(Field::new("txt", DataType::Utf8, false));
+        let schema = Arc::new(Schema::new(fields));
+
+        let mut expr: Arc<dyn PhysicalExpr> =
+            ansi_cast(col("txt", &schema).unwrap(), DataType::Int64);
+        for i in (0..depth).rev() {
+            let divisor = col(&format!("d{i}"), &schema).unwrap();
+            let div: Arc<dyn PhysicalExpr> =
+                Arc::new(BinaryExpr::new(expr, Operator::Divide, divisor));
+            expr = NullShortCircuit::wrap_in_order(div, &[1, 0], &schema).unwrap();
+        }
+        assert!(expr.is::<NullShortCircuit>());
+    }
+
+    #[test]
+    fn wrap_in_order_fast_path_and_stateful_wrapping() {
+        use crate::monotonically_increasing_id::MonotonicallyIncreasingId;
+        use crate::RandExpr;
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::expressions::BinaryExpr;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Int64, true),
+        ]));
+
+        // Plain column dividend stays unwrapped
+        let plain: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            col("a", &schema).unwrap(),
+            Operator::Divide,
+            col("b", &schema).unwrap(),
+        ));
+        assert!(!NullShortCircuit::wrap_in_order(plain, &[1, 0], &schema)
+            .unwrap()
+            .is::<NullShortCircuit>());
+
+        // Stateful dividends MUST be wrapped
+        let with_rand: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(RandExpr::new(42)),
+            Operator::Divide,
+            col("b", &schema).unwrap(),
+        ));
+        assert!(NullShortCircuit::wrap_in_order(with_rand, &[1, 0], &schema)
+            .unwrap()
+            .is::<NullShortCircuit>());
+
+        let with_id: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(MonotonicallyIncreasingId::from_offset(0)),
+            Operator::Divide,
+            col("b", &schema).unwrap(),
+        ));
+        assert!(NullShortCircuit::wrap_in_order(with_id, &[1, 0], &schema)
+            .unwrap()
+            .is::<NullShortCircuit>());
     }
 }

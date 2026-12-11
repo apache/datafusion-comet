@@ -80,8 +80,35 @@ define_basic_arithmetic_builders![
     (AddBuilder, Add, DataFusionOperator::Plus),
     (SubtractBuilder, Subtract, DataFusionOperator::Minus),
     (MultiplyBuilder, Multiply, DataFusionOperator::Multiply),
-    (DivideBuilder, Divide, DataFusionOperator::Divide),
 ];
+
+/// Builder for Divide expressions
+pub struct DivideBuilder;
+
+impl ExpressionBuilder for DivideBuilder {
+    fn build(
+        &self,
+        spark_expr: &Expr,
+        input_schema: SchemaRef,
+        planner: &PhysicalPlanner,
+    ) -> Result<Arc<dyn PhysicalExpr>, ExecutionError> {
+        let expr = extract_expr!(spark_expr, Divide);
+        let eval_mode = from_protobuf_eval_mode(expr.eval_mode)?;
+        planner.create_binary_expr_with_options(
+            spark_expr,
+            expr.left.as_ref().unwrap(),
+            expr.right.as_ref().unwrap(),
+            expr.return_type.as_ref(),
+            DataFusionOperator::Divide,
+            input_schema,
+            BinaryExprOptions {
+                null_short_circuit: expr.null_short_circuit,
+                ..Default::default()
+            },
+            eval_mode,
+        )
+    }
+}
 
 /// Builder for IntegralDivide expressions (requires special options)
 pub struct IntegralDivideBuilder;
@@ -105,6 +132,7 @@ impl ExpressionBuilder for IntegralDivideBuilder {
             BinaryExprOptions {
                 is_integral_div: true,
                 check_divide_overflow: expr.check_divide_overflow,
+                null_short_circuit: expr.null_short_circuit,
             },
             eval_mode,
         )
@@ -135,6 +163,7 @@ impl ExpressionBuilder for RemainderBuilder {
                 .unwrap(),
             input_schema,
             eval_mode == EvalMode::Ansi,
+            expr.null_short_circuit,
             &planner.session_ctx().state(),
         );
         result.map_err(|e| ExecutionError::GeneralError(e.to_string()))
