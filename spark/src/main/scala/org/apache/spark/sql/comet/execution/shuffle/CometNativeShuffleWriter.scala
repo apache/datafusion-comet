@@ -115,7 +115,7 @@ class CometNativeShuffleWriter[K, V](
   private def writeInternal(inputs: Iterator[Product2[K, V]]): Unit = {
     val localOutput = if (remoteDestination.isEmpty) {
       val resolver = ShimBlockingShuffleManager
-        .blockResolver(SparkEnv.get.shuffleManager)
+        .blockResolver(ShimBlockingShuffleManager.blockingShuffleManager(SparkEnv.get))
         .asInstanceOf[IndexShuffleBlockResolver]
       val dataFile = resolver.getDataFile(shuffleId, mapId)
       Some(

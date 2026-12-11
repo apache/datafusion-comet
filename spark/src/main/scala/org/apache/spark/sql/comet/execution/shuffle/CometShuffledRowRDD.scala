@@ -23,6 +23,7 @@ import org.apache.spark._
 import org.apache.spark.rdd.RDD
 import org.apache.spark.shuffle.sort.SortShuffleManager
 import org.apache.spark.sql.comet.CapturedSQLConf
+import org.apache.spark.sql.comet.shims.ShimBlockingShuffleManager
 import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLShuffleReadMetricsReporter}
 import org.apache.spark.sql.internal.SQLConf
@@ -124,9 +125,10 @@ class CometShuffledBatchRDD(
     // `SQLShuffleReadMetricsReporter` will update its own metrics for SQL exchange operator,
     // as well as the `tempMetrics` for basic shuffle metrics.
     val sqlMetricsReporter = new SQLShuffleReadMetricsReporter(tempMetrics, metrics)
+    val shuffleManager = ShimBlockingShuffleManager.shuffleManagerFor(SparkEnv.get, dependency)
     val reader = split.asInstanceOf[ShuffledRowRDDPartition].spec match {
       case CoalescedPartitionSpec(startReducerIndex, endReducerIndex, _) =>
-        SparkEnv.get.shuffleManager
+        shuffleManager
           .getReader(
             dependency.shuffleHandle,
             startReducerIndex,
@@ -136,7 +138,7 @@ class CometShuffledBatchRDD(
           .asInstanceOf[CometShuffleReader[_, _]]
 
       case PartialReducerPartitionSpec(reducerIndex, startMapIndex, endMapIndex, _) =>
-        SparkEnv.get.shuffleManager
+        shuffleManager
           .getReader(
             dependency.shuffleHandle,
             startMapIndex,
@@ -148,7 +150,7 @@ class CometShuffledBatchRDD(
           .asInstanceOf[CometShuffleReader[_, _]]
 
       case PartialMapperPartitionSpec(mapIndex, startReducerIndex, endReducerIndex) =>
-        SparkEnv.get.shuffleManager
+        shuffleManager
           .getReader(
             dependency.shuffleHandle,
             mapIndex,
@@ -160,7 +162,7 @@ class CometShuffledBatchRDD(
           .asInstanceOf[CometShuffleReader[_, _]]
 
       case CoalescedMapperPartitionSpec(startMapIndex, endMapIndex, numReducers) =>
-        SparkEnv.get.shuffleManager
+        shuffleManager
           .getReader(
             dependency.shuffleHandle,
             startMapIndex,

@@ -19,7 +19,10 @@
 
 package org.apache.spark.sql.comet.shims
 
+import org.apache.spark.{ShuffleDependency, SparkEnv}
 import org.apache.spark.shuffle.{ShuffleBlockResolver, ShuffleManager}
+import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 
 /**
  * Base type for Comet's shuffle managers. Before Spark 4.3 every [[ShuffleManager]] provides a
@@ -32,4 +35,19 @@ object ShimBlockingShuffleManager {
   /** The resolver of a shuffle manager, which Spark 4.3 only defines on blocking managers. */
   def blockResolver(manager: ShuffleManager): ShuffleBlockResolver =
     manager.shuffleBlockResolver
+
+  /**
+   * The configured blocking shuffle manager, avoiding the deprecated `SparkEnv.shuffleManager`.
+   */
+  def blockingShuffleManager(env: SparkEnv): ShuffleManager = env.shuffleManager
+
+  /** Routes shuffle I/O to the manager serving `dependency` (blocking or pipelined in 4.3+). */
+  def shuffleManagerFor(env: SparkEnv, dependency: ShuffleDependency[_, _, _]): ShuffleManager =
+    env.shuffleManager
+
+  /** True when Spark 4.3 marked `exchange` as a Real-Time Mode pipelined shuffle. */
+  def isPipelinedShuffle(exchange: ShuffleExchangeExec): Boolean = false
+
+  /** True when `plan` is a Spark 4.3 Real-Time Mode streaming scan leaf. */
+  def isRealTimeStreamScan(plan: SparkPlan): Boolean = false
 }

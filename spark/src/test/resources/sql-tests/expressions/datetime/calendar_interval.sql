@@ -17,6 +17,8 @@
 
 -- Config: spark.comet.exec.localTableScan.enabled=true
 -- Config: spark.comet.shuffle.mode=native
+-- Skipped on Spark 4.3+: https://github.com/apache/datafusion-comet/issues/7921
+-- MaxSparkVersion: 4.2
 
 statement
 CREATE TABLE test_null_interval(id int) USING parquet

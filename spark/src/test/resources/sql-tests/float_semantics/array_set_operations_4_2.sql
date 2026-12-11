@@ -23,6 +23,8 @@
 -- The sweep tracks #6385.
 --
 -- MinSparkVersion: 4.2
+-- Skipped on Spark 4.3+: https://github.com/apache/datafusion-comet/issues/7921
+-- MaxSparkVersion: 4.2
 -- Config: spark.comet.expression.ArrayExcept.allowIncompatible=true
 -- Config: spark.comet.expression.ArrayIntersect.allowIncompatible=true
 

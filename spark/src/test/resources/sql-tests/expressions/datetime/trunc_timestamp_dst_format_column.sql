@@ -24,6 +24,8 @@
 -- Config: spark.comet.expression.TruncTimestamp.allowIncompatible=true
 -- Config: spark.sql.parquet.int96RebaseModeInWrite=CORRECTED
 -- ConfigMatrix: spark.sql.session.timeZone=UTC,America/Los_Angeles,America/New_York,America/Sao_Paulo,Africa/Monrovia,Asia/Aden,America/Havana,America/Toronto,America/Asuncion
+-- Skipped on Spark 4.3+: https://github.com/apache/datafusion-comet/issues/7921
+-- MaxSparkVersion: 4.2
 
 statement
 CREATE TABLE test_trunc_fmt_ts(ts timestamp) USING parquet

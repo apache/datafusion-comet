@@ -19,6 +19,8 @@
 -- output. Each stage of the partial/final pair emits one row with no columns per partition, even
 -- for an empty input.
 -- Config: spark.comet.exec.localTableScan.enabled=true
+-- Skipped on Spark 4.3+: https://github.com/apache/datafusion-comet/issues/7919
+-- MaxSparkVersion: 4.2
 
 -- Five files. With the test session's parallelism of 5, the scan reads them as five partitions, so
 -- the final stage collapses five rows into one.

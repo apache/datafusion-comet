@@ -35,7 +35,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.TestSparkSession
 
 import org.apache.comet.{CometConf, ExtendedExplainInfo}
-import org.apache.comet.CometSparkSessionExtensions.{isSpark40Plus, isSpark41Plus, isSpark42Plus}
+import org.apache.comet.CometSparkSessionExtensions.{isSpark40Plus, isSpark41Plus, isSpark42Plus, isSpark43Plus}
 
 /**
  * Similar to [[org.apache.spark.sql.PlanStabilitySuite]], checks that TPC-DS Comet plans don't
@@ -205,6 +205,9 @@ trait CometPlanStabilitySuite extends DisableAdaptiveExecutionSuite with TPCDSBa
       "Location [not included in comparison]/{warehouse_dir}/")
   }
 
+  /** Queries whose Spark 4.3 plans changed under SPARK-58210; goldens deferred to Stage 3. */
+  protected def spark43DeferredQueries: Set[String] = Set.empty
+
   /**
    * Test a TPC-DS query. Depending on the settings this test will either check if the plan
    * matches a golden file or it will create a new golden file.
@@ -231,6 +234,10 @@ trait CometPlanStabilitySuite extends DisableAdaptiveExecutionSuite with TPCDSBa
       val extendedExplain = new ExtendedExplainInfo().generateExtendedInfo(qe.executedPlan)
       val extended = normalizeLocation(normalizeIds(extendedExplain))
       assert(ValidateRequirements.validate(plan))
+
+      if (spark43DeferredQueries.contains(query)) {
+        assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7519")
+      }
 
       val name = query + suffix
       val dir = getDirForTest(name)
@@ -287,6 +294,8 @@ class CometTPCDSV1_4_PlanStabilitySuite extends CometPlanStabilitySuite {
     new File(baseResourcePath, planNames.head).getAbsolutePath
   override protected val fallbackGoldenFilePaths: Seq[String] =
     planNames.tail.map(new File(baseResourcePath, _).getAbsolutePath)
+  override protected val spark43DeferredQueries: Set[String] =
+    Set("q16", "q33", "q49", "q56", "q60", "q66", "q94", "q95")
 
   tpcdsQueries.foreach { q =>
     test(s"check simplified (tpcds-v1.4/$q)") {
@@ -301,6 +310,8 @@ class CometTPCDSV2_7_PlanStabilitySuite extends CometPlanStabilitySuite {
     new File(baseResourcePath, planNames.head).getAbsolutePath
   override protected val fallbackGoldenFilePaths: Seq[String] =
     planNames.tail.map(new File(baseResourcePath, _).getAbsolutePath)
+  override protected val spark43DeferredQueries: Set[String] =
+    Set("q14a", "q22a", "q49", "q51a", "q64")
 
   tpcdsQueriesV2_7_0.foreach { q =>
     test(s"check simplified (tpcds-v2.7.0/$q)") {

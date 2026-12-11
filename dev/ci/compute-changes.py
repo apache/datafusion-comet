@@ -490,11 +490,11 @@ POLICY = {
     # jobs that write an actions/cache entry. See issue #5929.
     "build_linux_full": ["pr", "queue"],
     # The linux-test matrix's Spark profiles other than the default one. The
-    # five profiles cost about the same each, roughly 2,300 runner-minutes a
+    # six profiles cost about the same each, roughly 2,300 runner-minutes a
     # day apiece on pull requests in mid-September 2026, and together they
     # were three quarters of the Linux build. A pull request and the queue run
     # the Comet test suites against Spark 4.1 only; the nightly run covers the
-    # other four. The lint-java matrix still compiles every Spark profile on
+    # other five. The lint-java matrix still compiles every Spark profile on
     # every pull request, so what waits for the nightly is runtime behaviour,
     # not a shim that fails to build. ci.yml turns this output into the
     # workflow's `profiles` input.

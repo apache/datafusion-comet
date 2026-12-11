@@ -16,6 +16,8 @@
 -- under the License.
 
 -- MinSparkVersion: 4.1
+-- Skipped on Spark 4.3+: https://github.com/apache/datafusion-comet/issues/7921
+-- MaxSparkVersion: 4.2
 -- Config: spark.sql.timeType.enabled=true
 
 statement

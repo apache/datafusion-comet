@@ -28,7 +28,7 @@ ruleset in `.asf.yaml`. That splits CI into three tiers:
   Iceberg versions as the PR tier and no others.
 - **Nightly tier** (`nightly`): the regression sweep of everything else, once
   a day against `main` as it stands. The Comet test suites against the other
-  three Spark profiles, Spark SQL on Spark 3.5, 4.0 and 4.2, Iceberg
+  five Spark profiles, Spark SQL on Spark 3.5, 4.0 and 4.2, Iceberg
   1.9/1.10, and the Delta contrib suites on Spark 3.5, 4.0 and 4.1. See
   [Nightly tier](#nightly-tier) below for how a failure surfaces.
 
@@ -77,7 +77,7 @@ The profile rows of the `linux-test` matrix live in
 job-level `if:` cannot see `matrix`: the `lint` job runs the script with the
 `profiles` input and publishes the rows as a job output that the matrix reads
 with `fromJSON`. Each row carries a tier, `pr` for the default build profile
-and `nightly` for the other four, and `check-ci-config.py` asserts that the two
+and `nightly` for the other five, and `check-ci-config.py` asserts that the two
 tiers partition the list and that the `pr` tier is exactly the default profile.
 
 ```

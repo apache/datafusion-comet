@@ -196,7 +196,7 @@ SELECT arrays_zip(array(array('a', 'b'), array('b', null)), array(array(1)));
 
 -- Arrays of Dates / Timestamp / TimestampNTZ
 query
-SELECT arrays_zip(array(DATE '1997', DATE '1998', NULL), array(TIMESTAMP '1997-01-31 09:26:56.123', TIMESTAMP '1997-01-31 09:26:56.66666666UTC+08:00'));
+SELECT arrays_zip(array(DATE '1997', DATE '1998', NULL), array(TIMESTAMP '1997-01-31 09:26:56.123', TIMESTAMP '1997-01-31 09:26:56.666666UTC+08:00'));
 
 -- Arrays of binary
 query

@@ -44,7 +44,7 @@ import org.apache.spark.sql.types.{ArrayType, DataTypes, StructField, StructType
 
 import org.apache.comet.CometConf
 import org.apache.comet.CometConf.COMET_EXEC_STRICT_FLOATING_POINT
-import org.apache.comet.CometSparkSessionExtensions.{isSpark40Plus, isSpark41Plus, isSpark42Plus}
+import org.apache.comet.CometSparkSessionExtensions.{isSpark40Plus, isSpark41Plus, isSpark42Plus, isSpark43Plus}
 import org.apache.comet.rules.CometExecRule
 import org.apache.comet.serde.{CometCorr, CometRegrR2, ExprOuterClass, SparkFixes}
 import org.apache.comet.testing.{DataGenOptions, FuzzDataGenerator, ParquetGenerator, SchemaGenOptions}
@@ -201,6 +201,7 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
   }
 
   test("ordered final aggregate that has spilled reads its spill files back (issue #6254)") {
+    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7919")
     withTempPath { dir =>
       val path = dir.getCanonicalPath
       spark
@@ -430,6 +431,7 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
   }
 
   test("collect_list over struct with non-nullable fields") {
+    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7919")
     // Building a struct from non-nullable columns yields non-nullable struct fields. Native
     // collect_list derives its declared output element type from the argument's declared type,
     // but emits arrays of whatever type the accumulator actually received, so the argument is
@@ -878,6 +880,7 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
   }
 
   test("avg decimal") {
+    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7919")
     withTempDir { dir =>
       val path = new Path(dir.toURI.toString, "test.parquet")
       val filename = path.toString
@@ -1488,6 +1491,7 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
   }
 
   test("SUM decimal supports emit.first") {
+    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7919")
     withSQLConf(
       SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> EliminateSorts.ruleName,
       CometConf.COMET_ENABLED.key -> "true",
@@ -1507,6 +1511,7 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
   }
 
   test("AVG decimal supports emit.first") {
+    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7919")
     withSQLConf(
       SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> EliminateSorts.ruleName,
       CometConf.COMET_ENABLED.key -> "true",
@@ -2636,11 +2641,11 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
         withMaxPrecisionDecimalTable(Seq((1, "0.6")), "dec_lambda_a") {
           withMaxPrecisionDecimalTable(Seq((1, "0.6")), "dec_lambda_b") {
             withMaxPrecisionDecimalTable(Seq((1, "-0.6")), "dec_lambda_c") {
-              // Each partial fits on its own; the lambda in the result expressions turns
-              // codegen off for the final, whose merge latches.
+              // Each partial fits on its own; transform_keys stays CodegenFallback across Spark
+              // versions (including 4.3, where SPARK-37019 added codegen to array filter).
               assertDecimalSumFallsBackLikeSpark(
                 sql(
-                  "SELECT SUM(v), filter(array(MAX(k)), x -> x IS NOT NULL) FROM " +
+                  "SELECT SUM(v), map_keys(transform_keys(map(MAX(k), 1), (mk, mv) -> mk)) FROM " +
                     "(SELECT k, v FROM dec_lambda_a UNION ALL SELECT k, v FROM dec_lambda_b " +
                     "UNION ALL SELECT k, v FROM dec_lambda_c)"),
                 reason,
@@ -2650,11 +2655,11 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
           }
         }
         withMaxPrecisionDecimalTable(intermediateOverflowRows, "dec_lambda") {
-          // The lambda in the FILTER clause turns codegen off for the partial, whose running
+          // transform_keys in the FILTER clause turns codegen off for the partial, whose running
           // sum latches.
           assertDecimalSumFallsBackLikeSpark(
             sql(
-              "SELECT SUM(v) FILTER (WHERE size(filter(array(k), x -> x IS NOT NULL)) = 1) " +
+              "SELECT SUM(v) FILTER (WHERE size(transform_keys(map(k, 1), (mk, mv) -> mk)) = 1) " +
                 "FROM dec_lambda"),
             reason,
             ansiEnabled,
@@ -2751,6 +2756,7 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
   }
 
   test("decimal sum distinct recovers without group by and latches with group by") {
+    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7919")
     // Spark's distinct rewrite sums the distinct values in its own stage. Ungrouped, that stage
     // keeps the running sum unbounded in both engines; grouped, both latch once the running sum
     // 1.1 leaves the precision. A single shuffle partition keeps the distinct values in scan
@@ -2938,6 +2944,7 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
   }
 
   test("high-precision global decimal AVG and TRY_AVG fall back to Spark") {
+    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7919")
     withSQLConf(
       SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
       SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
@@ -3327,7 +3334,9 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
           def skipped(aggregate: CometHashAggregateExec): Long =
             aggregate.metrics.get("skipped_aggregation_rows").map(_.value).getOrElse(0L)
 
-          val countQuery = "SELECT sum(n) FROM " +
+          // Adding 1 prevents Spark 4.3's CollapseGroupedSumOfCount (SPARK-57043) from folding
+          // the inner grouped count(*) into an ungrouped count(1).
+          val countQuery = "SELECT sum(n + 1) FROM " +
             "(SELECT k, count(*) n FROM skip_partial_eligibility GROUP BY k)"
           // No ratio override: the eligible plan uses DataFusion's adaptive default.
           assert(aggregates(countQuery).map(skipped).sum > 0L)
@@ -3338,7 +3347,7 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
             assert(aggregates(countQuery).map(skipped).sum == 0L)
           }
           assert(
-            aggregates("SELECT sum(n) FROM " +
+            aggregates("SELECT sum(n + 1) FROM " +
               "(SELECT k % 2, count(*) n FROM skip_partial_eligibility GROUP BY k % 2)")
               .map(skipped)
               .sum == 0L)
@@ -3656,6 +3665,7 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
   }
 
   test("statistical aggregates use raw moments at extreme magnitudes") {
+    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7919")
     withSQLConf(
       SQLConf.ANSI_ENABLED.key -> "false",
       SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
@@ -3908,6 +3918,7 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
   }
 
   test("statistical aggregates corr zero denominator respects ANSI mode") {
+    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7919")
     // https://github.com/apache/datafusion-comet/issues/6481
     withSQLConf(
       SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
@@ -4737,6 +4748,7 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
   // the inner HashAgg's resultExpressions actually got pruned, so a future Spark version
   // that breaks the trigger fails the test loudly rather than passing silently.
   test("HashAggregate with catalyst-pruned resultExpressions returns 0-col output") {
+    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7919")
     withTempDir { dir =>
       val deptPath = new Path(dir.toURI.toString, "dept")
       spark

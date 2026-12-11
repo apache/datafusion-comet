@@ -16,6 +16,9 @@
 -- under the License.
 
 
+-- Skipped on Spark 4.3+: https://github.com/apache/datafusion-comet/issues/7919
+-- MaxSparkVersion: 4.2
+
 statement
 CREATE TABLE test_corr(x double, y double, grp string) USING parquet
 

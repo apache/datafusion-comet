@@ -1,0 +1,225 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+package org.apache.spark.sql.comet
+
+import scala.collection.mutable.ListBuffer
+
+import org.apache.spark.SparkConf
+import org.apache.spark.api.python.{PythonAccumulatorV2, PythonBroadcast, PythonEvalType, PythonFunction}
+import org.apache.spark.broadcast.Broadcast
+import org.apache.spark.rdd.RDD
+import org.apache.spark.sql.CometTestBase
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Cast, ExprId, Literal, PythonUDF}
+import org.apache.spark.sql.comet.execution.arrow.ArrowCachedBatchSerializer
+import org.apache.spark.sql.comet.execution.shuffle.CometShuffleExchangeExec
+import org.apache.spark.sql.execution.{ColumnarToRowExec, LeafExecNode}
+import org.apache.spark.sql.execution.columnar.CometInMemoryRelationHelper
+import org.apache.spark.sql.execution.python.MapInArrowExec
+import org.apache.spark.sql.types.{ArrayType, LongType, MapType, StringType, StructField, StructType, TimestampLTZNanosType, TimestampNTZNanosType, TimestampNTZType}
+import org.apache.spark.sql.vectorized.ColumnarBatch
+
+import org.apache.comet.{CometConf, ExtendedExplainInfo}
+import org.apache.comet.expressions.CometCast
+import org.apache.comet.rules.EliminateRedundantTransitions
+import org.apache.comet.serde.Unsupported
+
+private case class StubCometNanosLeaf(override val output: Seq[Attribute])
+    extends LeafExecNode
+    with CometPlan {
+  override def supportsColumnar: Boolean = true
+  override protected def doExecute(): RDD[InternalRow] =
+    throw new UnsupportedOperationException
+  override protected def doExecuteColumnar(): RDD[ColumnarBatch] =
+    throw new UnsupportedOperationException
+}
+
+/** Verifies clean Spark fallback for Spark 4.3 nanosecond timestamp types across Comet paths. */
+class CometTimestampNanosFallbackSuite extends CometTestBase {
+
+  private val nanosConf = "spark.sql.timestampNanosTypes.enabled"
+
+  override protected def beforeAll(): Unit = {
+    CometInMemoryRelationHelper.clearSerializer()
+    super.beforeAll()
+  }
+
+  override protected def afterAll(): Unit = {
+    try {
+      super.afterAll()
+    } finally {
+      CometInMemoryRelationHelper.clearSerializer()
+    }
+  }
+
+  override protected def sparkConf: SparkConf = super.sparkConf
+    .set("spark.sql.cache.serializer", classOf[ArrowCachedBatchSerializer].getName)
+
+  private def stubPythonUDF(
+      input: Seq[AttributeReference],
+      output: Seq[AttributeReference]): PythonUDF = {
+    val pyFunc = new PythonFunction {
+      override val command: Seq[Byte] = Seq.empty[Byte]
+      override val envVars: java.util.Map[String, String] =
+        new java.util.HashMap[String, String]()
+      override val pythonIncludes: java.util.List[String] =
+        java.util.Collections.emptyList[String]()
+      override val pythonExec: String = "python3"
+      override val pythonVer: String = "3"
+      override val broadcastVars: java.util.List[Broadcast[PythonBroadcast]] =
+        java.util.Collections.emptyList[Broadcast[PythonBroadcast]]()
+      override val accumulator: PythonAccumulatorV2 = null
+    }
+    PythonUDF(
+      name = "test_nanos_udf",
+      func = pyFunc,
+      dataType = StructType(output.map(attr => StructField(attr.name, attr.dataType))),
+      children = input,
+      evalType = PythonEvalType.SQL_MAP_ARROW_ITER_UDF,
+      udfDeterministic = true)
+  }
+
+  test(
+    "Parquet scan, shuffle, casts, and literals with nanosecond timestamps fall back cleanly") {
+    withSQLConf(
+      nanosConf -> "true",
+      CometConf.COMET_SHUFFLE_ENABLED.key -> "true",
+      CometConf.COMET_SHUFFLE_MODE.key -> "auto") {
+      withTempPath { path =>
+        withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+          sql("""
+            |SELECT
+            |  1 AS id,
+            |  CAST('2024-01-01 00:00:00.123456001' AS TIMESTAMP_NTZ(9)) AS ntz9,
+            |  CAST('2024-01-01 00:00:00.123456001Z' AS TIMESTAMP_LTZ(9)) AS ltz9,
+            |  CAST('2024-01-01 00:00:00.1234561' AS TIMESTAMP_NTZ(7)) AS ntz7,
+            |  struct(CAST('2024-01-01 00:00:00.123456001' AS TIMESTAMP_NTZ(9)) AS nested) AS st,
+            |  array(CAST('2024-01-01 00:00:00.123456001Z' AS TIMESTAMP_LTZ(9))) AS arr
+            |UNION ALL
+            |SELECT
+            |  2 AS id,
+            |  CAST('2024-01-01 00:00:00.123456999' AS TIMESTAMP_NTZ(9)) AS ntz9,
+            |  CAST('2024-01-01 00:00:00.123456999Z' AS TIMESTAMP_LTZ(9)) AS ltz9,
+            |  NULL AS ntz7,
+            |  NULL AS st,
+            |  NULL AS arr
+          """.stripMargin).write.parquet(path.getCanonicalPath)
+        }
+
+        withParquetTable(path.getCanonicalPath, "nanos_tbl") {
+          // Scan + filter + projection must match sub-microsecond values and fall back cleanly.
+          val (_, scanPlan) =
+            checkSparkAnswer("SELECT id, ntz9, ltz9, ntz7, st, arr FROM nanos_tbl ORDER BY id")
+          assert(collect(scanPlan) { case s: CometNativeScanExec => s }.isEmpty, scanPlan)
+
+          // Repartition (shuffle) must fall back cleanly.
+          val (_, shufflePlan) = checkSparkAnswer(
+            sql("SELECT id, ntz9, ltz9 FROM nanos_tbl")
+              .repartition(2, org.apache.spark.sql.functions.col("id")))
+          assert(
+            collect(shufflePlan) { case s: CometShuffleExchangeExec => s }.isEmpty,
+            shufflePlan)
+
+          // Casts to/from nanosecond timestamps (both column and literal) must match Spark.
+          checkSparkAnswer(
+            "SELECT CAST(ntz9 AS STRING), CAST(ltz9 AS TIMESTAMP), CAST(id AS INT) FROM nanos_tbl ORDER BY id")
+          checkSparkAnswer(
+            "SELECT CAST('2024-01-01 00:00:00.123456789' AS TIMESTAMP_NTZ(9)), " +
+              "CAST('2024-01-01 00:00:00.123456789Z' AS TIMESTAMP_LTZ(9))")
+        }
+      }
+
+      // CometCast.getSupportLevel must report Unsupported for literal casts producing nanos types.
+      val literalCast = Cast(Literal("2024-01-01 00:00:00.123456789"), TimestampNTZNanosType(9))
+      assert(CometCast.getSupportLevel(literalCast).isInstanceOf[Unsupported])
+
+      // CometSparkToColumnarExec must reject top-level and nested nanos schemas.
+      for (dt <- Seq(
+          TimestampNTZNanosType(9),
+          TimestampLTZNanosType(9),
+          TimestampNTZNanosType(7),
+          StructType(Seq(StructField("f", TimestampNTZNanosType(9)))),
+          ArrayType(TimestampLTZNanosType(9)),
+          MapType(StringType, TimestampNTZNanosType(9)))) {
+        assert(
+          !CometSparkToColumnarExec
+            .isSchemaSupported(StructType(Seq(StructField("c", dt))), new ListBuffer[String]()))
+      }
+    }
+  }
+
+  test("ArrowCachedBatchSerializer delegates tables containing nanosecond timestamps cleanly") {
+    withSQLConf(nanosConf -> "true", CometConf.COMET_EXEC_IN_MEMORY_CACHE_ENABLED.key -> "true") {
+      val df = sql("""
+          |SELECT
+          |  1 AS id,
+          |  CAST('2024-01-01 00:00:00.123456789' AS TIMESTAMP_NTZ(9)) AS ntz9
+        """.stripMargin).cache()
+      try {
+        checkSparkAnswer(df)
+        checkSparkAnswer(df.select("id"))
+      } finally {
+        df.unpersist(blocking = true)
+      }
+    }
+  }
+
+  test("EliminateRedundantTransitions rejects MapInArrowExec with nanosecond timestamp schemas") {
+    val plain = Seq(AttributeReference("id", LongType)(ExprId(1L)))
+    val ntzMicro = Seq(AttributeReference("ts", TimestampNTZType)(ExprId(2L)))
+    val ntzNanos = Seq(AttributeReference("ts", TimestampNTZNanosType(9))(ExprId(3L)))
+    val nestedLtzNanos =
+      Seq(AttributeReference("arr", ArrayType(TimestampLTZNanosType(9)))(ExprId(4L)))
+
+    withSQLConf(CometConf.COMET_PYARROW_UDF_ENABLED.key -> "true") {
+      for ((input, output) <- Seq(
+          plain -> ntzNanos,
+          plain -> nestedLtzNanos,
+          ntzNanos -> plain)) {
+        val plan = MapInArrowExec(
+          stubPythonUDF(input, output),
+          output,
+          ColumnarToRowExec(StubCometNanosLeaf(input)),
+          isBarrier = false,
+          profile = None)
+        val rewritten = EliminateRedundantTransitions(spark).apply(plan)
+        assert(
+          !rewritten.exists(_.isInstanceOf[CometMapInBatchExec]),
+          s"unexpected CometMapInBatchExec for nanos schema:\n$rewritten")
+        val reasons = new ExtendedExplainInfo().getFallbackReasons(rewritten)
+        assert(
+          reasons.exists(_.contains("nanosecond timestamp")),
+          s"expected nanosecond timestamp fallback reason, got: $reasons")
+      }
+
+      // Control: ordinary microsecond TimestampNTZType still converts to CometMapInBatchExec.
+      val control = MapInArrowExec(
+        stubPythonUDF(plain, ntzMicro),
+        ntzMicro,
+        ColumnarToRowExec(StubCometNanosLeaf(plain)),
+        isBarrier = false,
+        profile = None)
+      val rewrittenControl = EliminateRedundantTransitions(spark).apply(control)
+      assert(
+        rewrittenControl.exists(_.isInstanceOf[CometMapInBatchExec]),
+        s"expected CometMapInBatchExec for microsecond TimestampNTZType:\n$rewrittenControl")
+    }
+  }
+}

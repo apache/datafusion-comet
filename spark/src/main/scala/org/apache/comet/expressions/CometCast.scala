@@ -127,7 +127,8 @@ object CometCast
       // definition. `CometLiteral` then validates the resulting literal's data type, except
       // for `VariantType` which must be rejected here: the fold produces a `Literal[VariantType]`
       // that no downstream Comet serde can serialize.
-      if (isVariantType(cast.child.dataType) || isVariantType(cast.dataType)) {
+      if (isVariantType(cast.child.dataType) || isVariantType(cast.dataType) ||
+        isTimestampNanosType(cast.dataType)) {
         return unsupported(cast.child.dataType, cast.dataType)
       }
       if (Try(cast.eval()).isFailure) {

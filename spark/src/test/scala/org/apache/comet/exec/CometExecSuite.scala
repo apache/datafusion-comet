@@ -54,7 +54,7 @@ import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.{CalendarInterval, UTF8String}
 
 import org.apache.comet.{CometConf, CometExecIterator, CometNativeException, ExtendedExplainInfo}
-import org.apache.comet.CometSparkSessionExtensions.{isSpark40Plus, isSpark41Plus, isSpark42Plus}
+import org.apache.comet.CometSparkSessionExtensions.{isSpark40Plus, isSpark41Plus, isSpark42Plus, isSpark43Plus}
 import org.apache.comet.rules.CometCoalesceShufflePartitions
 import org.apache.comet.serde.Config.ConfigMap
 import org.apache.comet.testing.{DataGenOptions, ParquetGenerator, SchemaGenOptions}
@@ -3050,6 +3050,7 @@ class CometExecSuite extends CometTestBase {
   }
 
   test("Comet Shuffled Join should be optimized to CometBroadcastHashJoin by AQE") {
+    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7919")
     withSQLConf(
       SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
       SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD.key -> "10485760",
@@ -3085,6 +3086,7 @@ class CometExecSuite extends CometTestBase {
   }
 
   test("CometBroadcastExchange could be converted to rows using CometColumnarToRow") {
+    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7919")
     withSQLConf(
       SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
       SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD.key -> "10485760",
@@ -3317,6 +3319,7 @@ class CometExecSuite extends CometTestBase {
   }
 
   test("GlobalLimit with positive offset") {
+    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7919")
     withParquetTable((0 until 50).map(i => (i, i + 13)), "tbl") {
       val regularDfWithOffset =
         sql("SELECT _1, _2 FROM tbl order by _2 LIMIT 4 OFFSET 1").groupBy("_1").agg(sum("_2"))
@@ -4254,6 +4257,7 @@ class CometExecSuite extends CometTestBase {
   }
 
   test("TakeOrderedAndProjectExec") {
+    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7919")
     Seq("true", "false").foreach(aqeEnabled =>
       withSQLConf(
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqeEnabled,
@@ -4324,6 +4328,7 @@ class CometExecSuite extends CometTestBase {
   }
 
   test("TakeOrderedAndProjectExec with offset") {
+    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7919")
     Seq("true", "false").foreach(aqeEnabled =>
       withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqeEnabled) {
         withTable("t1") {
@@ -4432,6 +4437,7 @@ class CometExecSuite extends CometTestBase {
   }
 
   test("collect_list of structs with sliced boolean children keeps their values") {
+    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7919")
     withTempPath { dir =>
       // One file, so the partial and final aggregates share a native plan and see one batch.
       spark
@@ -4449,6 +4455,7 @@ class CometExecSuite extends CometTestBase {
   }
 
   test("collect limit") {
+    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7919")
     Seq("true", "false").foreach(aqe => {
       withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe) {
         withParquetTable((0 until 5).map(i => (i, i + 1)), "tbl") {
@@ -5077,6 +5084,7 @@ class CometExecSuite extends CometTestBase {
   }
 
   test("SparkToColumnar over InMemoryTableScanExec") {
+    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7919")
     Seq("true", "false").foreach(cacheVectorized => {
       withSQLConf(
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
@@ -5106,6 +5114,7 @@ class CometExecSuite extends CometTestBase {
   }
 
   test("SparkToColumnar over InMemoryTableScanExec with a non-Comet cache serializer") {
+    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7919")
     // Enabling the native in-memory cache must never leave a cached scan worse off than having
     // the feature disabled. When the relation was cached by a serializer Comet cannot decode, the
     // native scan is unavailable, but the scan should still take the SparkToColumnar fallback

@@ -587,6 +587,7 @@ classpath, so each Spark profile checks one version:
 | `-Pspark-4.0` | 3.4.1        |
 | `-Pspark-4.1` | 3.4.2        |
 | `-Pspark-4.2` | 3.5.0        |
+| `-Pspark-4.3` | 3.5.0        |
 
 A new case or a hadoop-azure bump requires re-recording all four files. Run the suite once per
 profile with `-Dcomet.abfs.parity.record=<dir>` and copy the written files into the resources

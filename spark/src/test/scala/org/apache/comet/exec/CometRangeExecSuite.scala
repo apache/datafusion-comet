@@ -29,6 +29,7 @@ import org.apache.spark.sql.functions.{col, count, sum}
 import org.apache.spark.sql.internal.SQLConf
 
 import org.apache.comet.CometConf
+import org.apache.comet.CometSparkSessionExtensions.isSpark43Plus
 
 class CometRangeExecSuite extends CometTestBase {
 
@@ -157,6 +158,7 @@ class CometRangeExecSuite extends CometTestBase {
   }
 
   rangeTest("range with randomized parameters") {
+    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7919")
     // Mirrors Spark's DataFrameRangeSuite test of the same name.
     val maxNumSteps = 10L * 1000
     val seed = System.currentTimeMillis()

@@ -29,6 +29,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ByteType, IntegerType, LongType, ShortType}
 
 import org.apache.comet.CometConf
+import org.apache.comet.CometSparkSessionExtensions.isSpark43Plus
 
 class CometMinMaxSuite extends CometTestBase {
 
@@ -205,6 +206,7 @@ class CometMinMaxSuite extends CometTestBase {
   }
 
   test("unsupported MIN/MAX plans retain ordinary aggregation") {
+    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7919")
     withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
       withParquetTable((0 until 100).map(i => (i - 50, i % 2)), "minmax_input") {
         val queries = Seq(

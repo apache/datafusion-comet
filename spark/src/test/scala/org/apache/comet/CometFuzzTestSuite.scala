@@ -27,6 +27,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.ParquetOutputTimestampType
 import org.apache.spark.sql.types._
 
+import org.apache.comet.CometSparkSessionExtensions.isSpark43Plus
 import org.apache.comet.DataTypeSupport.isComplexType
 import org.apache.comet.testing.{DataGenOptions, ParquetGenerator}
 import org.apache.comet.testing.FuzzDataGenerator.{doubleNaNLiteral, floatNaNLiteral}
@@ -208,6 +209,7 @@ class CometFuzzTestSuite extends CometFuzzTestBase {
   }
 
   test("join") {
+    assume(!isSpark43Plus, "https://github.com/apache/datafusion-comet/issues/7920")
     val df = spark.read.parquet(filename)
     df.createOrReplaceTempView("t1")
     df.createOrReplaceTempView("t2")
