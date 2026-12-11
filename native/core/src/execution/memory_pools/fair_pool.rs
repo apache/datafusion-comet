@@ -1265,4 +1265,103 @@ mod tests {
             }
         }
     }
+
+    /// The pool can grant a switching join the probe sort's start and then refuse it to the sort,
+    /// whose share is split with the join's consumer. The join must stay a hash join, not fail.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hash_join_that_switches_to_a_sort_merge_join_completes() {
+        use datafusion::common::{JoinType, NullEquality};
+        use datafusion::physical_expr::expressions::Column;
+        use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+        use datafusion_comet_operators::{
+            SortMergeFallback, SpillingHashJoinConfig, SpillingHashJoinExec,
+        };
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("d", DataType::Utf8, false),
+        ]));
+        // Probe batches much larger than the build side, so that the sort's share is too small.
+        let table = |rows: std::ops::Range<i64>, keys: i64| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    int64s(rows.clone().map(|i| i % keys)),
+                    Arc::new(StringArray::from_iter_values(
+                        rows.map(|i| format!("{i:0>64}")),
+                    )),
+                ],
+            )
+            .unwrap()
+        };
+        let build = vec![table(0..256, 16)];
+        let probe: Vec<RecordBatch> = (0..8)
+            .map(|batch| table(batch * 4096..(batch + 1) * 4096, 64))
+            .collect();
+        let join = |spilling: bool| {
+            let source = |batches: &[RecordBatch]| {
+                MemorySourceConfig::try_new_exec(&[batches.to_vec()], Arc::clone(&schema), None)
+                    .unwrap()
+            };
+            let on = vec![(
+                Arc::new(Column::new("k", 0)) as _,
+                Arc::new(Column::new("k", 0)) as _,
+            )];
+            let join = HashJoinExec::try_new(
+                source(&build),
+                source(&probe),
+                on,
+                None,
+                &JoinType::Inner,
+                None,
+                PartitionMode::Partitioned,
+                NullEquality::NullEqualsNothing,
+                false,
+            )
+            .unwrap();
+            if !spilling {
+                return Arc::new(join) as Arc<dyn ExecutionPlan>;
+            }
+            let config = SpillingHashJoinConfig {
+                max_build_buffer_bytes: None,
+                sort_merge_fallback: Some(SortMergeFallback::always()),
+            };
+            Arc::new(
+                SpillingHashJoinExec::try_new(&join, config)
+                    .unwrap()
+                    .unwrap(),
+            )
+        };
+        let config = || {
+            SessionConfig::new()
+                .with_batch_size(4096)
+                .with_sort_spill_reservation_bytes(256 * 1024)
+        };
+        let unbounded = Arc::new(PeakMemoryPool::new(usize::MAX));
+        let expected: usize = collect_with(join(false), unbounded as _, config())
+            .await
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+
+        let mut switched = 0;
+        for kib in (768..=4096).step_by(128) {
+            let fake = FakeSpark::with(usize::MAX);
+            let plan = join(true);
+            let output = try_collect_with(Arc::clone(&plan), pool(&fake, kib * 1024), config())
+                .await
+                .unwrap_or_else(|e| panic!("{kib} KiB: {e}"));
+            let rows: usize = output.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(rows, expected, "{kib} KiB");
+            let metrics = plan.metrics().unwrap().aggregate_by_name();
+            if metrics
+                .sum_by_name("sort_merge_joins")
+                .is_some_and(|joins| joins.as_usize() > 0)
+            {
+                switched += 1;
+            }
+        }
+        // Guards against a vacuous pass: some of the joins switched.
+        assert!(switched > 0, "no join switched");
+    }
 }
