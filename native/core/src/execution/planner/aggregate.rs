@@ -290,7 +290,18 @@ impl OperatorBuilder for HashAggBuilder {
             Arc::clone(&child.native_plan),
             Arc::clone(&schema),
         )?;
-        let aggregate: Arc<dyn ExecutionPlan> = if agg.dynamic_filter_enabled {
+        let rollup = if agg.rollup_sum_safe
+            && !agg.ordered_by_grouping_keys
+            && !has_partial_merge
+            && mode == DFAggregateMode::Partial
+        {
+            super::rollup::RollupExec::try_new(&aggregate)
+        } else {
+            None
+        };
+        let aggregate: Arc<dyn ExecutionPlan> = if let Some(plan) = rollup {
+            Arc::new(plan)
+        } else if agg.dynamic_filter_enabled {
             match MinMaxReaderFilterExec::try_new(
                 &aggregate,
                 planner.session_ctx.copied_config().options(),
