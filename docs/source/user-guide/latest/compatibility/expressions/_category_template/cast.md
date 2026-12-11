@@ -123,22 +123,26 @@ Supported input formats match Spark exactly:
 
 ## Date to Timestamp
 
-Comet's native implementation of `CAST(date AS TIMESTAMP)` interprets each date as midnight in the
-session timezone and converts it to a UTC epoch value. At an ambiguous midnight, Comet picks the
-earlier occurrence, as Spark's `LocalDate.atStartOfDay(zoneId)` does. When a spring-forward gap
-starts before midnight and ends after it, Comet can return a later instant than Spark
-([#7821](https://github.com/apache/datafusion-comet/issues/7821)). The
-UTC offset can differ from Spark's when the timezone databases disagree, including for dates beyond
-chrono-tz's last DST transition (see "Date and Time Functions" on the
-[datetime page](datetime.md)). Outside chrono's date range, the cast can fail in Rust even when
-Spark returns a value ([#7471](https://github.com/apache/datafusion-comet/issues/7471)).
+`CAST(date AS TIMESTAMP)` converts the start of the date in the session timezone to microseconds
+since the Unix epoch. For a region such as `America/Los_Angeles`, Comet uses the JVM's timezone
+rules to compute the start of the date in Rust, including daylight saving time after 2099.
+This also applies when Spark inserts the cast to compare a date with a timestamp.
 
 ## Date to TimestampNTZ
 
-Comet's native implementation of `CAST(date AS TIMESTAMP_NTZ)` is compatible with Spark. The
-cast is timezone-independent: each date is converted to midnight as pure arithmetic
-(`days * 86,400,000,000` microseconds) with no session timezone offset applied. The result
-is the same regardless of the session timezone setting.
+`CAST(date AS TIMESTAMP_NTZ)` multiplies the epoch day by 86,400,000,000 to get microseconds at
+midnight, independently of the session timezone.
+
+For either timestamp type, `CAST` raises `ArithmeticException("long overflow")` if the result
+exceeds the range of a signed 64-bit integer, even with ANSI mode disabled. `TRY_CAST` returns
+`NULL` for the overflowing timestamp. When Spark declares that timestamp non-nullable, Comet
+falls back to Spark because the declared Arrow field cannot represent the null.
+
+As with [other casts evaluated in batches](../../index.md#ansi-errors-from-rows-skipped-by-limit),
+Comet can reach an overflowing row that Spark skips under a `LIMIT`. With the optional
+`spark.comet.parquet.rowFilterPushdown.enabled` setting, overflow while evaluating the
+pushed predicate can surface as a generic query error because the reader converts predicate
+errors to strings ([DataFusion #24638](https://github.com/apache/datafusion/pull/24638)).
 
 ## Date to Numeric Types
 

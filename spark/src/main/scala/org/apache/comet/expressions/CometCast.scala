@@ -121,7 +121,9 @@ object CometCast
   // would only duplicate the matrix and risk drifting from it.
 
   override def getSupportLevel(cast: Cast): SupportLevel = {
-    if (cast.child.isInstanceOf[Literal]) {
+    if (mayNullRequiredTimestamp(cast)) {
+      Unsupported(Some(requiredTimestampReason))
+    } else if (cast.child.isInstanceOf[Literal]) {
       // A cast whose child is a literal is folded by Spark at planning time via `cast.eval()`
       // (see `convert`), so the cast never executes natively and the result matches Spark by
       // definition. `CometLiteral` then validates the resulting literal's data type, except
@@ -202,6 +204,12 @@ object CometCast
         castBuilder.setDatatype(dataType)
         castBuilder.setEvalMode(evalModeToProto(evalMode))
         castBuilder.setTimezone(timeZone)
+        expr match {
+          case cast: Cast
+              if hasDateToTimestampCast(cast)((target, _) => target == TimestampType) =>
+            CometTimeZone.dateOffsets(timeZone).foreach(castBuilder.setDateOffsets)
+          case _ =>
+        }
         castBuilder.setIsSpark4Plus(isSpark40Plus)
         castBuilder.setDecimalZeroAnyExponent(
           SparkFixes.castsZeroWithAnyExponentToDecimal(SPARK_VERSION))
@@ -570,6 +578,33 @@ object CometCast
       case _ => Unsupported(Some(s"Cast from DateType to $toType is not supported"))
     }
 
+  private[comet] val requiredTimestampReason: String =
+    "TRY_CAST from date can overflow and produce a null in a non-nullable timestamp"
+
+  // Spark counts date to timestamp as an upcast even though daysToMicros can overflow. Under
+  // TRY the result can then be null where Spark's nullability metadata says it cannot be.
+  private[comet] def mayNullRequiredTimestamp(expr: Expression): Boolean = expr match {
+    case cast: Cast if evalMode(cast) == CometEvalMode.TRY =>
+      hasDateToTimestampCast(cast)((_, nullable) => !nullable)
+    case _ => false
+  }
+
+  private def hasDateToTimestampCast(cast: Cast)(
+      accept: (DataType, Boolean) => Boolean): Boolean = {
+    def visit(fromType: DataType, toType: DataType, nullable: Boolean): Boolean =
+      (fromType, toType) match {
+        case (DataTypes.DateType, TimestampType | TimestampNTZType) => accept(toType, nullable)
+        case (ArrayType(from, _), ArrayType(to, containsNull)) =>
+          visit(from, to, containsNull)
+        case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, valueContainsNull)) =>
+          visit(fromKey, toKey, nullable = false) || visit(fromValue, toValue, valueContainsNull)
+        case (StructType(from), StructType(to)) =>
+          from.zip(to).exists { case (a, b) => visit(a.dataType, b.dataType, b.nullable) }
+        case _ => false
+      }
+    visit(cast.child.dataType, cast.dataType, cast.nullable)
+  }
+
   /**
    * Whether evaluating `cast` can produce a map with a null key. Under TRY a key cast that throws
    * becomes a null key, and Spark's `Cast.castMap` builds the result without rejecting it, so any
@@ -583,11 +618,11 @@ object CometCast
    * Whether `cast` cannot raise an error for any value. A TRY cast returns NULL for a value it
    * cannot convert, and so does a LEGACY cast between the atomic types listed here. An ANSI cast
    * cannot fail only where the conversion is always exact, such as a widening one or a string to
-   * its bytes. A cast to or from a timestamp is excluded in every mode: the Rust kernels go
-   * through chrono, which rejects years Spark accepts, and raise even for TRY. So is a cast from
-   * a date to a string, whose Rust formatting raises in every mode for such a year. Both are
-   * checked at any depth, since a nested cast applies the same kernels to each element, field,
-   * key and value (https://github.com/apache/datafusion-comet/issues/7471).
+   * its bytes. Treat timestamp casts conservatively at any nesting depth. Some still use chrono
+   * and can raise even in TRY mode for years Spark accepts. Date-to-timestamp casts use checked
+   * arithmetic and return NULL on TRY overflow. Date-to-string formatting can also raise in
+   * every mode for dates outside chrono's range
+   * (https://github.com/apache/datafusion-comet/issues/7471).
    */
   private[comet] def cannotFail(cast: Cast): Boolean = {
     val from = cast.child.dataType
@@ -601,8 +636,8 @@ object CometCast
   }
 
   /**
-   * Whether `cast` can raise whatever its eval mode: a cast to or from a timestamp, or from a
-   * date to a string, at any depth, as `cannotFail` describes.
+   * Whether to treat `cast` as potentially fallible in every mode. Check timestamp types and
+   * date-to-string casts at any depth, as `cannotFail` describes.
    */
   private def failsInAnyMode(cast: Cast): Boolean = {
     val from = cast.child.dataType

@@ -124,7 +124,7 @@ pub(crate) fn init_datasource_exec(
         &session_config.options().execution.parquet,
     );
     spark_parquet_options.use_field_id = use_field_id;
-    // Spark can discard filtered-out values before timestamp conversion using statistics,
+    // Spark can discard filtered-out values before TIMESTAMP_MILLIS conversion using statistics,
     // dictionary, and row-level filters. Comet cannot mirror every pruning path, so applying
     // checked conversion in a filtered scan can fail on values Spark never reads. Preserve the
     // existing safe cast for filtered scans and use checked conversion only when every value is
@@ -313,8 +313,12 @@ pub(crate) fn init_datasource_exec(
         _ => Arc::new(parquet_source),
     };
 
-    // Every native Parquet scan names the failing file in its per-file errors.
+    // Attach the file path to read failures, including overflow during DATE promotion.
     let file_source = ParquetErrorContext::wrap(file_source);
+    // Row filters need the checked cast when promotion is supported. On Spark 3.5
+    // the footer check above rejects promotion at the first data-page read.
+    spark_parquet_options.prune_date_nulls =
+        !allow_type_promotion || !session_config.options().execution.parquet.pushdown_filters;
     let expr_adapter_factory: Arc<dyn PhysicalExprAdapterFactory> = Arc::new(
         SparkPhysicalExprAdapterFactory::new(spark_parquet_options, default_values),
     );
