@@ -628,35 +628,41 @@ runtime.</p></li>
 Scala patch version, so check that <code class="docutils literal notranslate"><span class="pre">org.scalameta:semanticdb-scalac_&lt;scala.version&gt;</span></code>
 exists at this version. Without it, <code class="docutils literal notranslate"><span class="pre">make</span> <span class="pre">format</span></code> and the Lint Java CI job
 cannot run scalafix on the new profile.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">shims.majorVerSrc</span></code> and <code class="docutils literal notranslate"><span class="pre">shims.minorVerSrc</span></code>: the directory names the
-build helper plugin will add to the source path. By convention the
-major-version directory groups shims that are identical across the family
-(for example <code class="docutils literal notranslate"><span class="pre">spark-4.x</span></code>), and the minor-version directory holds
-per-release overrides (for example <code class="docutils literal notranslate"><span class="pre">spark-4.2</span></code>).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">shims.majorVerSrc</span></code>, <code class="docutils literal notranslate"><span class="pre">shims.minorPlusVerSrc</span></code>, <code class="docutils literal notranslate"><span class="pre">shims.spark42PlusVerSrc</span></code>, and
+<code class="docutils literal notranslate"><span class="pre">shims.minorVerSrc</span></code>: the directory names the build helper plugin adds to the
+source path. By convention the major-version directory groups shims shared
+across the family (for example <code class="docutils literal notranslate"><span class="pre">spark-4.x</span></code>), the <code class="docutils literal notranslate"><span class="pre">spark-X.Y+</span></code> directories
+hold shims shared from a minor version onward (set to the empty placeholder
+<code class="docutils literal notranslate"><span class="pre">spark-none</span></code> on older profiles), and the minor-version directory holds
+per-release shims (for example <code class="docutils literal notranslate"><span class="pre">spark-4.2</span></code>).</p></li>
 </ul>
 </section>
 <section id="lay-out-the-shim-directories">
 <h3>Lay Out the Shim Directories<a class="headerlink" href="#lay-out-the-shim-directories" title="Link to this heading">#</a></h3>
-<p>The build helper plugin in <code class="docutils literal notranslate"><span class="pre">spark/pom.xml</span></code> adds <code class="docutils literal notranslate"><span class="pre">src/main/${shims.majorVerSrc}</span></code>
-and <code class="docutils literal notranslate"><span class="pre">src/main/${shims.minorVerSrc}</span></code> to the compile source roots. Files in the
-minor directory shadow files in the major directory, so the typical pattern
-is:</p>
+<p>The build helper plugin in <code class="docutils literal notranslate"><span class="pre">spark/pom.xml</span></code> adds <code class="docutils literal notranslate"><span class="pre">src/main/${shims.majorVerSrc}</span></code>,
+<code class="docutils literal notranslate"><span class="pre">src/main/${shims.minorPlusVerSrc}</span></code>, <code class="docutils literal notranslate"><span class="pre">src/main/${shims.spark42PlusVerSrc}</span></code>, and
+<code class="docutils literal notranslate"><span class="pre">src/main/${shims.minorVerSrc}</span></code> to the compile source roots. Maven compiles all
+of a profile’s active source roots together, so the roots must be disjoint (a
+class cannot be defined in more than one active root for the same profile). The
+typical pattern is:</p>
 <ul class="simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">spark/src/main/spark-4.x/org/apache/comet/shims/</span></code> for shims that work for
 the whole 4.x family.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">spark/src/main/spark-4.1+/</span></code> and <code class="docutils literal notranslate"><span class="pre">spark/src/main/spark-4.2+/</span></code> for shims
+shared from that minor release onward.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">spark/src/main/spark-X.Y/org/apache/comet/shims/</span></code> for files that have to
 diverge for one specific release.</p></li>
 </ul>
 <p>When Spark X.Y is brand new and you do not yet know which shims will need to
-diverge, start by setting <code class="docutils literal notranslate"><span class="pre">shims.majorVerSrc</span></code> to an existing major directory
-(for example <code class="docutils literal notranslate"><span class="pre">spark-4.x</span></code>) and <code class="docutils literal notranslate"><span class="pre">shims.minorVerSrc</span></code> to a new empty
+diverge, start by setting <code class="docutils literal notranslate"><span class="pre">shims.majorVerSrc</span></code> and any applicable <code class="docutils literal notranslate"><span class="pre">spark-X.Y+</span></code>
+properties to the shared directories and <code class="docutils literal notranslate"><span class="pre">shims.minorVerSrc</span></code> to a new
 <code class="docutils literal notranslate"><span class="pre">spark-X.Y</span></code> directory. Compile the project; the compiler will tell you which
-shims need a per-version override. Add only those, and leave the rest in the
-shared major directory. Commit <code class="docutils literal notranslate"><span class="pre">13e5f8cf5</span></code> (“refactor: consolidate identical
-spark-4.0 and spark-4.1 shims into spark-4.x”) shows the cleanup that
-follows when shims that previously diverged turn out to be identical.</p>
+shims need a per-version file. Add only those, and leave the rest in the shared
+directories. Commit <code class="docutils literal notranslate"><span class="pre">13e5f8cf5</span></code> (“refactor: consolidate identical spark-4.0 and
+spark-4.1 shims into spark-4.x”) shows the cleanup that follows when shims that
+previously diverged turn out to be identical.</p>
 <p>The same layering applies to <code class="docutils literal notranslate"><span class="pre">spark/src/test/spark-X.Y/</span></code> and
-<code class="docutils literal notranslate"><span class="pre">common/src/main/spark-X.Y/</span></code>.</p>
+<code class="docutils literal notranslate"><span class="pre">spark/src/test/spark-X.Y+/</span></code>.</p>
 </section>
 <section id="add-a-version-detection-helper">
 <h3>Add a Version-Detection Helper<a class="headerlink" href="#add-a-version-detection-helper" title="Link to this heading">#</a></h3>

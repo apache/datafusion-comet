@@ -708,7 +708,7 @@ to protobuf and implements the partitioning logic in Rust.</p>
 <tbody>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">CometShuffleManager</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">.../shuffle/CometShuffleManager.scala</span></code></p></td>
-<td><p>Entry point. Extends Spark’s <code class="docutils literal notranslate"><span class="pre">ShuffleManager</span></code>. Selects writer/reader based on handle type. Delegates non-Comet shuffles to <code class="docutils literal notranslate"><span class="pre">SortShuffleManager</span></code>.</p></td>
+<td><p>Entry point. Extends <code class="docutils literal notranslate"><span class="pre">ShimBlockingShuffleManager</span></code> (Spark’s <code class="docutils literal notranslate"><span class="pre">ShuffleManager</span></code>, or <code class="docutils literal notranslate"><span class="pre">BlockingShuffleManager</span></code> on Spark 4.3+). Selects writer/reader based on handle type. Delegates non-Comet shuffles to <code class="docutils literal notranslate"><span class="pre">SortShuffleManager</span></code>.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">CometShuffleDependency</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">.../shuffle/CometShuffleDependency.scala</span></code></p></td>

@@ -905,8 +905,9 @@ runs it against the default profile, and <code class="docutils literal notransla
 <code class="docutils literal notranslate"><span class="pre">run-spark-4.2-tests</span></code> run it against the others</p></li>
 <li><p>code under <code class="docutils literal notranslate"><span class="pre">spark/src/main/spark-3.5/</span></code>, <code class="docutils literal notranslate"><span class="pre">spark-4.0/</span></code> or the shared <code class="docutils literal notranslate"><span class="pre">spark-3.x/</span></code>
 directory, or any change to <code class="docutils literal notranslate"><span class="pre">CometExprShim</span></code> and friends; <code class="docutils literal notranslate"><span class="pre">run-all-spark-profiles</span></code> runs the Comet
-test suites against every Spark version rather than 4.1 alone (the Lint Java matrix already
-compiles every Spark profile on every pull request, so this is for runtime differences)</p></li>
+test suites against every runtime-enabled Spark profile rather than 4.1 alone (the Lint Java
+matrix already compiles every Spark profile, including lint-only profiles such as Spark 4.3,
+when the Linux build runs, so this is for runtime differences)</p></li>
 <li><p>a change to a Spark SQL diff under <code class="docutils literal notranslate"><span class="pre">dev/diffs/</span></code></p></li>
 <li><p>anything that touches Hive table support, <code class="docutils literal notranslate"><span class="pre">InsertIntoHiveTable</span></code>, or the <code class="docutils literal notranslate"><span class="pre">sql/hive</span></code> parts of
 the 4.1 diff</p></li>
