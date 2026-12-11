@@ -17,25 +17,27 @@
  * under the License.
  */
 
-package org.apache.comet.iceberg
+package org.apache.comet.shims
 
 import org.apache.spark.SparkContext
 import org.apache.spark.sql.execution.metric.{SQLLastAttemptMetric, SQLLastAttemptMetrics, SQLMetric}
 
-/** Spark 4.2 uses last-attempt accumulators for row-level write summaries. */
-object IcebergSemanticMetricsShim {
-  def deltaMetrics(sc: SparkContext, command: Option[DeltaCommand]): Map[String, SQLMetric] =
-    command match {
-      case Some(DeltaUpdate) =>
-        Map(
-          "numUpdatedRows" -> SQLLastAttemptMetrics.createMetric(sc, "number of updated rows"),
-          "numCopiedRows" -> SQLLastAttemptMetrics.createMetric(sc, "number of copied rows"))
-      case Some(DeltaDelete) =>
-        Map(
-          "numDeletedRows" -> SQLLastAttemptMetrics.createMetric(sc, "number of deleted rows"),
-          "numCopiedRows" -> SQLLastAttemptMetrics.createMetric(sc, "number of copied rows"))
-      case _ => Map.empty
-    }
+/** Spark 4.2 and later use last-attempt accumulators for semantic MERGE summaries. */
+object MergeRowsMetricsShim {
+  private val metricNames = Seq(
+    "numTargetRowsCopied" -> "number of target rows copied",
+    "numTargetRowsDeleted" -> "number of target rows deleted",
+    "numTargetRowsUpdated" -> "number of target rows updated",
+    "numTargetRowsInserted" -> "number of target rows inserted",
+    "numTargetRowsMatchedUpdated" -> "number of matched target rows updated",
+    "numTargetRowsMatchedDeleted" -> "number of matched target rows deleted",
+    "numTargetRowsNotMatchedBySourceUpdated" -> "number of not matched by source target rows updated",
+    "numTargetRowsNotMatchedBySourceDeleted" -> "number of not matched by source target rows deleted")
+
+  def metrics(sc: SparkContext): Map[String, SQLMetric] =
+    metricNames.map { case (key, name) =>
+      key -> SQLLastAttemptMetrics.createMetric(sc, name)
+    }.toMap
 
   def value(metric: SQLMetric): Long = metric match {
     case lastAttempt: SQLLastAttemptMetric =>

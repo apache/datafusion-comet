@@ -28,9 +28,9 @@ import org.apache.spark.sql.types.{DataType, StructType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 /**
- * Comet's Arrow Python runner for Spark 4.2. The Arrow IPC exchange lives in
- * [[CometArrowPythonRunnerBase]]; this subclass only supplies the Spark 4.2 constructor shape and
- * UDF command serialization (`PythonUDFRunner.writeUDFs` drops the `profiler` argument).
+ * Comet's Arrow Python runner for Spark 4.2 and later. The Arrow IPC exchange lives in
+ * [[CometArrowPythonRunnerBase]]; this subclass only supplies the Spark 4.2+ constructor shape
+ * and UDF command serialization (`PythonUDFRunner.writeUDFs` drops the `profiler` argument).
  */
 class CometArrowPythonRunner(
     funcs: Seq[(ChainedPythonFunctions, Long)],
@@ -54,9 +54,9 @@ class CometArrowPythonRunner(
 
   override protected def workerConf: Map[String, String] = pythonRunnerConf
 
-  // Spark 4.2 writes runnerConf and evalConf before writeCommand. Pass Comet's settings through the
-  // native slot and do not emit the legacy map inside the command, which the worker would interpret
-  // as the number of UDFs.
+  // Spark 4.2 and later write runnerConf and evalConf before writeCommand. Pass Comet's settings
+  // through the native slot and do not emit the legacy map inside the command, which the worker
+  // would interpret as the number of UDFs.
   override protected def runnerConf: Map[String, String] = super.runnerConf ++ workerConf
 
   override protected def writeWorkerConf(dataOut: DataOutputStream): Unit = ()
