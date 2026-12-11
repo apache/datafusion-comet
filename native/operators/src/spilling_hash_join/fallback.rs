@@ -54,8 +54,9 @@
 //! consumers that cannot spill leave. So the join hands what it reserved for the sort's start to
 //! the pool, and starts the sort on its first probe batch while the rest of the probe input waits
 //! (see [`ProbeSort::try_start`]). Only once the sort holds what it needs, and can spill, does the
-//! join drop its hash table. A join whose sort is refused carries on as a hash join, and a spilled
-//! pair whose sort is refused is joined as one.
+//! join drop its hash table. A join whose sort is refused carries on as a hash join without trying
+//! again, since the pool would likely refuse the sort for as long as the hash table is held, and a
+//! spilled pair whose sort is refused is joined as a hash join.
 
 use std::fmt::Debug;
 use std::mem::size_of;
@@ -189,6 +190,8 @@ struct HandoffState {
     /// The sort of the probe side, started on the probe batch the join switched before, once the
     /// join has switched.
     sort: Option<StartedSort>,
+    /// Set once the pool has refused the sort of the probe side its start.
+    refused: bool,
 }
 
 impl ProbeHandoff {
@@ -210,6 +213,7 @@ impl ProbeHandoff {
                 sort_memory,
                 build_sort_bytes,
                 sort: None,
+                refused: false,
             }),
             fallback,
             probe_sort,
@@ -266,8 +270,10 @@ impl Stream for HandoffStream {
         };
         // The join switches only with probe input left to give the sort-merge join, and starts
         // the probe side's sort on a batch with rows, which is when the sort reserves. Without the
-        // memory for both sorts, it carries on, and asks again at the next batch.
+        // memory for both sorts, it carries on, and asks again at the next batch. Once the sort
+        // itself is refused, it stops asking.
         let switch = batch.num_rows() > 0
+            && !state.refused
             && state
                 .progress
                 .as_ref()
@@ -292,6 +298,7 @@ impl Stream for HandoffStream {
             }
             None => {
                 state.sort_memory.free();
+                state.refused = true;
                 Poll::Ready(Some(Ok(batch)))
             }
         }
@@ -302,13 +309,6 @@ impl RecordBatchStream for HandoffStream {
     fn schema(&self) -> SchemaRef {
         Arc::clone(&self.schema)
     }
-}
-
-/// What a `SortExec` reserves before it can spill: `merge_bytes` for its merge, and twice its first
-/// batch of `batch_bytes`, which [`sort_batch_bytes`] comes to for a batch read back from a spill
-/// file, whose columns share no buffers. Without it, the sort fails on its first batch.
-pub(super) fn sort_input_memory(merge_bytes: usize, batch_bytes: usize) -> usize {
-    merge_bytes.saturating_add(batch_bytes.saturating_mul(2))
 }
 
 /// What a `SortExec` reserves for `batch`: its memory, and its size when each column is sliced,
@@ -332,7 +332,7 @@ pub(super) fn sort_batch_bytes(batch: &RecordBatch) -> Result<usize> {
 }
 
 /// What a `SortExec` reserves for its merge, which DataFusion sorts do only when they can spill.
-pub(super) fn sort_merge_bytes(context: &TaskContext) -> usize {
+fn sort_merge_bytes(context: &TaskContext) -> usize {
     if context.runtime_env().disk_manager.tmp_files_enabled() {
         context
             .session_config()
@@ -345,6 +345,7 @@ pub(super) fn sort_merge_bytes(context: &TaskContext) -> usize {
 }
 
 /// Sorts the probe side of a sort-merge join, by the probe keys of a hash join.
+#[derive(Clone)]
 pub(super) struct ProbeSort {
     ordering: LexOrdering,
     context: Arc<TaskContext>,
@@ -359,7 +360,9 @@ impl ProbeSort {
         })
     }
 
-    /// What the sort reserves to start on a first batch for which it reserves `batch_bytes`.
+    /// What the sort reserves before it can spill: its merge memory, and `batch_bytes` for its first
+    /// batch, which [`sort_batch_bytes`] gives. For a batch read back from a spill file, whose
+    /// columns share no buffers, that is twice the batch's memory.
     pub(super) fn start_bytes(&self, batch_bytes: usize) -> usize {
         sort_merge_bytes(&self.context).saturating_add(batch_bytes)
     }
@@ -373,10 +376,10 @@ impl ProbeSort {
             first: Some(first),
             rest: None,
         }));
-        let input = Box::pin(GateStream {
-            gate: Arc::clone(&gate),
+        let input = Box::pin(RecordBatchStreamAdapter::new(
             schema,
-        });
+            GateStream(Arc::clone(&gate)),
+        ));
         let sort = SortExec::new(self.ordering.clone(), StreamSourceExec::new_arc(input));
         let mut output = sort.execute(0, Arc::clone(&self.context))?;
         // The sort reserves as it inserts `first`, and then waits on the gate, so one poll either
@@ -384,7 +387,8 @@ impl ProbeSort {
         // this poll, which is why it needs no waker: the sort-merge join polls the sort again.
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         match output.poll_next_unpin(&mut cx) {
-            Poll::Pending => Ok(Some(StartedSort { output, gate })),
+            Poll::Pending if gate.lock().first.is_none() => Ok(Some(StartedSort { output, gate })),
+            Poll::Pending => internal_err!("a sort waited before reading its first batch"),
             Poll::Ready(Some(Err(e))) if is_refusal(&e) => Ok(None),
             Poll::Ready(Some(Err(e))) => Err(e),
             Poll::Ready(_) => internal_err!("a sort emitted before the end of its input"),
@@ -412,16 +416,13 @@ struct Gate {
     rest: Option<SendableRecordBatchStream>,
 }
 
-struct GateStream {
-    gate: Arc<Mutex<Gate>>,
-    schema: SchemaRef,
-}
+struct GateStream(Arc<Mutex<Gate>>);
 
 impl Stream for GateStream {
     type Item = Result<RecordBatch>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let mut gate = self.gate.lock();
+        let mut gate = self.0.lock();
         if let Some(first) = gate.first.take() {
             return Poll::Ready(Some(Ok(first)));
         }
@@ -432,19 +433,13 @@ impl Stream for GateStream {
     }
 }
 
-impl RecordBatchStream for GateStream {
-    fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.schema)
-    }
-}
-
 /// The order of the probe keys of `template`, in which a sort-merge join reads both sides.
 fn probe_ordering(template: &HashJoinExec) -> Result<LexOrdering> {
     LexOrdering::new(
         template
             .on()
             .iter()
-            .map(|(_, key)| PhysicalSortExpr::new(Arc::clone(key), SortOptions::default())),
+            .map(|(_, key)| PhysicalSortExpr::new_default(Arc::clone(key))),
     )
     .ok_or_else(|| internal_datafusion_err!("a hash join has join keys"))
 }

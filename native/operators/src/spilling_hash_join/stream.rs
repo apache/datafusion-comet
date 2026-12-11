@@ -41,8 +41,8 @@ use parking_lot::Mutex;
 use super::bloom::KeyFilter;
 use super::chunked::ChunkedPair;
 use super::fallback::{
-    sort_input_memory, sort_memory, sort_merge_bytes, sort_merge_join, JoinProgress, ProbeHandoff,
-    ProbeSort, SortMergeFallback, SortedBuild,
+    sort_memory, sort_merge_join, JoinProgress, ProbeHandoff, ProbeSort, SortMergeFallback,
+    SortedBuild,
 };
 use super::memory::{
     hash_buffer_bytes, try_reserve, BudgetPool, BuildMemory, BuildMemoryEstimator,
@@ -319,6 +319,7 @@ pub(super) struct Driver {
     context: Arc<TaskContext>,
     /// When an inner join switches to a sort-merge join, or None if this join never does.
     fallback: Option<SortMergeFallback>,
+    probe_sort: ProbeSort,
     /// The probe input and the build side of the running inner join, if it may switch.
     watched: Option<(Arc<ProbeHandoff>, RecordBatch)>,
     /// Set once an inner join has switched, after which spilled pairs whose build side fits in
@@ -429,6 +430,7 @@ impl Driver {
                 .counter("bloom_filtered_rows", partition),
             sort_merge_joins: MetricBuilder::new(&plan_metrics)
                 .counter("sort_merge_joins", partition),
+            probe_sort: ProbeSort::try_new(&spec.template, Arc::clone(&context))?,
             context,
             fallback,
             watched: None,
@@ -968,11 +970,10 @@ impl Driver {
         // the memory reserved for the table and what the handoff reserves beyond it.
         let build_sort_bytes = sort_memory(build.num_rows(), self.spec.template.on().len())
             .saturating_sub(self.inner.size());
-        let probe_sort = ProbeSort::try_new(&self.spec.template, Arc::clone(&self.context))?;
         let (handoff, probe) = ProbeHandoff::new(
             probe,
             fallback,
-            probe_sort,
+            self.probe_sort.clone(),
             self.held.new_empty(),
             build_sort_bytes,
         );
@@ -1039,8 +1040,9 @@ impl Driver {
         }
         // A batch read back from a spill file can hold up to twice what it held when written.
         let first_probe_batch = probe.max_batch_bytes.saturating_mul(2);
-        let probe_sort_start =
-            sort_input_memory(sort_merge_bytes(&self.context), first_probe_batch);
+        let probe_sort_start = self
+            .probe_sort
+            .start_bytes(first_probe_batch.saturating_mul(2));
         let read_ahead = probe.read_ahead_bytes();
         let needed = sort_memory(build.rows, self.spec.template.on().len())
             .saturating_add(probe_sort_start)
@@ -1061,12 +1063,10 @@ impl Driver {
         // The probe side's sort reserves its start itself.
         sort.shrink(probe_sort_start);
         let started = match first {
-            Some(first) => ProbeSort::try_new(&self.spec.template, Arc::clone(&self.context))?
-                .try_start(first)?,
+            Some(first) => self.probe_sort.try_start(first)?,
             None => None,
         };
         let Some(started) = started else {
-            drop(sort);
             self.held.free();
             return Ok(false);
         };

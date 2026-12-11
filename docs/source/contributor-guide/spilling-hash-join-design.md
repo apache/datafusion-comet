@@ -350,7 +350,8 @@ share of what it reserved, and starts the sort on that batch while the inner joi
 sort reads the batch, reserves for it, and then waits for the rest of the probe input. Only once the sort holds its
 reservations, after which it spills rather than fails, does the join switch and drop its table. If the pool refuses
 the sort, the handoff drops it, releases the rest of what it reserved, and gives the batch to the inner join, which
-carries on as a hash join and tries again at the next batch.
+carries on as a hash join without trying again: the pool would likely refuse the sort for as long as the table is
+held, and each try asks Spark for memory and gives it back.
 
 After a switch, a spilled pair that follows is joined the same way, with its build side read back as one batch and
 its indices sorted, when the pool grants its build side, the index sort, the start of the probe side's sort and the
