@@ -25,6 +25,8 @@ mod literal;
 pub mod macros;
 mod merge_rows;
 pub mod operator_registry;
+mod rollup;
+mod rollup_match;
 mod shuffle;
 mod window;
 mod write;
@@ -4748,6 +4750,7 @@ mod tests {
                 initial_input_buffer_offset: 0,
                 ordered_by_grouping_keys: false,
                 dynamic_filter_enabled: false,
+                ..Default::default()
             })),
         };
         let projection = Operator {

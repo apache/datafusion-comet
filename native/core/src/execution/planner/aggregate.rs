@@ -93,7 +93,7 @@ impl OperatorBuilder for HashAggBuilder {
         let children = &spark_plan.children;
 
         assert_eq!(children.len(), 1);
-        let (scans, shuffle_scans, child) =
+        let (scans, shuffle_scans, mut child) =
             planner.create_plan(&children[0], inputs, partition_count)?;
 
         // For `df.agg(sum($"a")).count()`, Spark plans a global aggregate with neither
@@ -290,7 +290,19 @@ impl OperatorBuilder for HashAggBuilder {
             Arc::clone(&child.native_plan),
             Arc::clone(&schema),
         )?;
-        let aggregate: Arc<dyn ExecutionPlan> = if agg.dynamic_filter_enabled {
+        let rollup = if agg.rollup_sum_safe
+            && !agg.ordered_by_grouping_keys
+            && !has_partial_merge
+            && mode == DFAggregateMode::Partial
+        {
+            super::rollup::RollupExec::try_new(&aggregate, agg.rollup_prune_limit as usize)
+                .map(|rollup| rollup.with_deferred_strings(agg.rollup_defer_strings, &mut child))
+        } else {
+            None
+        };
+        let aggregate: Arc<dyn ExecutionPlan> = if let Some(plan) = rollup {
+            Arc::new(plan)
+        } else if agg.dynamic_filter_enabled {
             match MinMaxReaderFilterExec::try_new(
                 &aggregate,
                 planner.session_ctx.copied_config().options(),
