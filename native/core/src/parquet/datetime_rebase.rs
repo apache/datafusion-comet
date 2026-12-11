@@ -74,11 +74,10 @@
 //! `IntegerWithRebaseUpdater` from the requested `DateType` alone, so the wrapper rebases the
 //! stored days beneath the schema adapter's `Int32 -> Date32` cast.
 //!
-//! Currently only enabled by the Delta scan arms via
+//! Enabled by NativeScan and the Delta scan arms via
 //! `SparkParquetOptions::rebase_from_file_metadata`, which also carries the session read modes
 //! ([`SessionRebaseModes`], forwarded from the JVM) that decide the policy for files without
-//! Spark writer metadata; the plain NativeScan keeps its documented no-rebase behavior (see
-//! the compatibility guide and issue #5010).
+//! Spark writer metadata.
 
 use std::collections::HashMap;
 use std::fmt::{self, Display};
@@ -932,8 +931,9 @@ impl SparkDatetimeRebaseExpr {
             "Native scan cannot rebase ancient values in column '{}': the file was written \
              with the legacy (hybrid Julian/Gregorian) calendar, or does not declare which \
              calendar it used, and {detail}. Reading it natively would return silently \
-             shifted values; disable the native Delta scan \
-             (spark.comet.scan.delta.enabled=false) to let Spark read this table",
+             shifted values; disable the native scan for this read \
+             (spark.comet.scan.enabled=false, or spark.comet.scan.delta.enabled=false for a \
+             Delta table) to let Spark read it",
             self.field.name(),
         ))
     }
@@ -997,6 +997,12 @@ impl SparkDatetimeRebaseExpr {
         }
     }
 
+    /// Whether `v` overflows once converted to microseconds. Spark converts a millisecond
+    /// timestamp before it rebases, so such a value is left for the cast above to reject.
+    fn overflows_micros(v: i64, units_per_second: i64) -> bool {
+        units_per_second < 1_000_000 && v.checked_mul(1_000_000 / units_per_second).is_none()
+    }
+
     fn rebase_timestamp_array<T: ArrowTimestampType>(
         &self,
         array: &PrimitiveArray<T>,
@@ -1013,10 +1019,16 @@ impl SparkDatetimeRebaseExpr {
         let rebased: PrimitiveArray<T> = match policy {
             RebasePolicy::Corrected => unreachable!("handled above"),
             RebasePolicy::Legacy(WriterTimeZone::Utc) => arrow::compute::try_unary(array, |v| {
+                if Self::overflows_micros(v, units_per_second) {
+                    return Ok(v);
+                }
                 self.rebase_timestamp_utc(v, units_per_second * 86_400)
             })?,
             RebasePolicy::Legacy(WriterTimeZone::OtherOrUnknown) => {
                 arrow::compute::try_unary(array, |v| {
+                    if Self::overflows_micros(v, units_per_second) {
+                        return Ok(v);
+                    }
                     self.check_ancient_timestamp(
                         v,
                         units_per_second,
@@ -1026,6 +1038,9 @@ impl SparkDatetimeRebaseExpr {
                 })?
             }
             RebasePolicy::CheckAncient => arrow::compute::try_unary(array, |v| {
+                if Self::overflows_micros(v, units_per_second) {
+                    return Ok(v);
+                }
                 self.check_ancient_timestamp(
                     v,
                     units_per_second,

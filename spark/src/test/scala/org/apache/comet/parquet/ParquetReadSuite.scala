@@ -3377,17 +3377,13 @@ class ParquetReadV1Suite extends ParquetReadSuite with AdaptiveSparkPlanHelper {
   }
 
   test("reading ancient dates before 1582") {
-    // Verify that legacy dates (before 1582-10-15) are read without error.
-    // Comet does not support datetime rebasing, so these dates are read as if they were
-    // written using the Proleptic Gregorian calendar (no rebase, no exception).
+    // The file's metadata says its dates are in the legacy hybrid calendar, so the native scan
+    // rebases them as Spark's reader does.
     val file =
       getResourceParquetFilePath("test-data/before_1582_date_v3_2_0.snappy.parquet")
 
     val df = spark.read.parquet(file)
-
-    // Verify Comet scan is in the plan
-    val plan = df.queryExecution.executedPlan
-    checkCometOperators(plan)
+    checkSparkAnswerAndOperator(df)
 
     // Verify all 8 rows are read and contain dates before 1582
     val rows = df.collect()
@@ -3395,6 +3391,26 @@ class ParquetReadV1Suite extends ParquetReadSuite with AdaptiveSparkPlanHelper {
     rows.foreach { row =>
       val date = row.getDate(0)
       assert(date.toLocalDate.getYear < 1582, s"Expected date before 1582, got $date")
+    }
+  }
+
+  test("dates and timestamps written with the legacy calendar are rebased") {
+    withTempPath { dir =>
+      withSQLConf(
+        CometConf.COMET_ENABLED.key -> "false",
+        SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key -> "LEGACY",
+        SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key -> "TIMESTAMP_MICROS",
+        SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+        spark
+          .sql("""SELECT cast(s AS date) d, cast(s AS timestamp) ts
+              |FROM VALUES ('1000-01-01 12:34:56'), ('1990-01-01 12:34:56') AS v(s)""".stripMargin)
+          .write
+          .parquet(dir.getCanonicalPath)
+      }
+      val df = spark.read.parquet(dir.getCanonicalPath)
+      checkSparkAnswerAndOperator(df)
+      checkSparkAnswerAndOperator(df.where("d = date'1000-01-01'"))
+      checkSparkAnswerAndOperator(df.selectExpr("min(d)", "min(ts)"))
     }
   }
 

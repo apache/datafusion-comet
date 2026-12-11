@@ -118,7 +118,9 @@ fn plan_schema(common: &NativeScanCommon, empty: bool) -> SchemaRef {
 fn assert_schema_matches_nonempty(common: NativeScanCommon, expected: Vec<Field>) {
     let nonempty_schema = plan_schema(&common, false);
     let empty_schema = plan_schema(&common, true);
-    assert_eq!(nonempty_schema.as_ref(), &Schema::new(expected));
+    // NativeScan resolves datetime rebase per file, which marks the scan's schema.
+    let expected = crate::parquet::parquet_exec::with_rebase_marker(&Schema::new(expected));
+    assert_eq!(nonempty_schema, expected);
     assert_eq!(empty_schema, nonempty_schema);
 }
 

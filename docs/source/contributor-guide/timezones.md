@@ -202,9 +202,9 @@ Comet's native Parquet scan does not handle two Spark settings:
 
 - Comet disables itself for a session with `spark.sql.parquet.int96TimestampConversion=true`,
   which shifts `INT96` values written by Impala.
-- Comet does not rebase dates and timestamps that were written with the legacy hybrid calendar.
-  See [#5010](https://github.com/apache/datafusion-comet/issues/5010). Spark's rebase of legacy
-  timestamps is itself timezone-dependent.
+- Comet rebases dates written with the legacy hybrid calendar, and timestamps when the file
+  records UTC as the writer's time zone. Spark's rebase of legacy timestamps is itself
+  timezone-dependent, so for any other zone the scan raises an error on a timestamp before 1900.
 
 For Iceberg, iceberg-rust labels `timestamptz` columns `Timestamp(Microsecond, "+00:00")`. The
 Iceberg scan adapts its batches to the Spark schema, which relabels them `"UTC"`. Iceberg's

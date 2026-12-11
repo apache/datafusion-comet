@@ -181,15 +181,7 @@ pub(crate) fn init_datasource_exec(
     // scan's full `Schema` (metadata included) against an independently built one must expect
     // the key.
     let base_schema = if rebase_from_file_metadata {
-        let mut metadata = base_schema.metadata().clone();
-        metadata.insert(
-            "comet.rebase_from_file_metadata".to_string(),
-            "true".to_string(),
-        );
-        Arc::new(Schema::new_with_metadata(
-            base_schema.fields().clone(),
-            metadata,
-        ))
+        with_rebase_marker(&base_schema)
     } else {
         base_schema
     };
@@ -450,6 +442,16 @@ fn get_options(
     }
 
     (table_parquet_options, spark_parquet_options)
+}
+
+/// Schema-level metadata key a rebase-enabled scan's schema carries.
+pub(crate) const REBASE_MARKER_KEY: &str = "comet.rebase_from_file_metadata";
+
+/// `schema` with the rebase marker in its metadata, as a rebase-enabled scan exposes it.
+pub(crate) fn with_rebase_marker(schema: &Schema) -> SchemaRef {
+    let mut metadata = schema.metadata().clone();
+    metadata.insert(REBASE_MARKER_KEY.to_string(), "true".to_string());
+    Arc::new(Schema::new_with_metadata(schema.fields().clone(), metadata))
 }
 
 #[cfg(test)]
@@ -744,7 +746,7 @@ mod tests {
 
     #[tokio::test]
     async fn keeps_no_rebase_behavior_when_not_opted_in() {
-        // NativeScan's documented behavior (#5010): the legacy flag is ignored and the raw
+        // Without the opt-in the legacy flag is ignored and the raw
         // day count comes back unchanged.
         assert_eq!(scan_legacy_date_file(false).await, vec![-171655, 0]);
     }
