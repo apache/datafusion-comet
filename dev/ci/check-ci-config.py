@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-# Guards nine CI invariants that are silent when broken:
+# Guards ten CI invariants that are silent when broken:
 #
 #   1. Change-filter routing. dev/ci/compute-changes.py decides which heavy
 #      jobs run. A file that a job depends on but that no filter lists makes
@@ -80,6 +80,11 @@
 #
 #   9. Scheduled workflows. A fork that enables scheduled workflows runs them on
 #      its owner's minutes, so each one needs a guard on the repository.
+#
+#  10. Concurrency groups. `github.head_ref` is the source branch name without
+#      the fork repository or pull request number, so two open pull requests
+#      from different forks sharing a branch name land in one group and cancel
+#      each other's runs. Key on `github.event.pull_request.number` instead.
 #
 # Run from the repository root: python3 dev/ci/check-ci-config.py
 
@@ -197,6 +202,84 @@ ROUTING_CASES = [
             "build_macos",
             "build_macos_full",
             "pyarrow_udf",
+        },
+    ),
+    # A spark-4.2+ shim must reach spark_4_2 without triggering pre-4.2 Spark SQL jobs.
+    (
+        ["spark/src/main/spark-4.2+/org/apache/comet/shims/CometSampleShim.scala"],
+        {
+            "build_linux",
+            "build_linux_full",
+            "build_linux_all_profiles",
+            "build_macos",
+            "build_macos_full",
+            "delta_3_5",
+            "delta_4_0",
+            "delta_4_1",
+            "delta_gate",
+            "docs",
+            "iceberg_1_9",
+            "iceberg_1_10",
+            "iceberg_1_11",
+            "spark_4_2",
+        },
+    ),
+    # Moved 4.2+ PyArrow runner shims must still trigger pyarrow_udf.
+    (
+        ["spark/src/main/spark-4.2+/org/apache/spark/sql/execution/python/CometArrowPythonRunner.scala"],
+        {
+            "build_linux",
+            "build_linux_full",
+            "build_linux_all_profiles",
+            "build_macos",
+            "build_macos_full",
+            "delta_3_5",
+            "delta_4_0",
+            "delta_4_1",
+            "delta_gate",
+            "docs",
+            "iceberg_1_9",
+            "iceberg_1_10",
+            "iceberg_1_11",
+            "pyarrow_udf",
+            "spark_4_2",
+        },
+    ),
+    # A spark-4.3 shim must not trigger older Spark SQL jobs or pre-4.3 PyArrow runs.
+    (
+        ["spark/src/main/spark-4.3/org/apache/comet/shims/CometInternalRowShim.scala"],
+        {
+            "build_linux",
+            "build_linux_full",
+            "build_linux_all_profiles",
+            "build_macos",
+            "build_macos_full",
+            "delta_3_5",
+            "delta_4_0",
+            "delta_4_1",
+            "delta_gate",
+            "docs",
+            "iceberg_1_9",
+            "iceberg_1_10",
+            "iceberg_1_11",
+        },
+    ),
+    (
+        ["spark/src/main/spark-4.3/org/apache/spark/sql/comet/shims/CometPythonWorkerShim.scala"],
+        {
+            "build_linux",
+            "build_linux_full",
+            "build_linux_all_profiles",
+            "build_macos",
+            "build_macos_full",
+            "delta_3_5",
+            "delta_4_0",
+            "delta_4_1",
+            "delta_gate",
+            "docs",
+            "iceberg_1_9",
+            "iceberg_1_10",
+            "iceberg_1_11",
         },
     ),
 ]
@@ -507,10 +590,10 @@ POLICY_CASES = [
     (fork_pr(head=UPSTREAM), PR_TIER),
     (fork_pr(base="branch-1.1"), QUEUE_TIER | NIGHTLY_TIER),
     # A push to a fork's branch is the contributor's pull request tier and
-    # nothing more: not main's cache refresh or site deploy (`docs` publishes to
-    # asf-site), and not the queue's or the nightly's suites. That holds for the
-    # fork's default branch too; a push that adds nothing to upstream selects no
-    # file (see dev/ci/fork-push-changed-files.sh).
+    # nothing more: not the site deploy (`docs` publishes to asf-site), and not
+    # the queue's or the nightly's suites. That holds for the fork's default
+    # branch too, except that a sync of it, which adds no file to upstream, runs
+    # the Linux build's cache refresh (see COMPUTE_CASES below).
     ({"name": "push", "repository": FORK}, PR_TIER),
     # A pull request opened inside a fork leaves the PR tier to the branch push
     # that already ran it, so the same commit is not tested twice, but a label
@@ -519,6 +602,32 @@ POLICY_CASES = [
     (fork_pr(repository=FORK, head=FORK, labels=["run-iceberg-tests"]), ICEBERG_OPT_IN),
     # Upstream, push stays the cache refresh and the site deploy.
     ({"name": "push", "repository": UPSTREAM}, {"docs", "build_linux", "build_macos"}),
+]
+
+# compute() cases: (event, changed files, the outputs that must be true). These
+# cover what POLICY_CASES cannot, a push whose file list is empty.
+FORK_MAIN_PUSH = {"name": "push", "repository": FORK, "ref": "refs/heads/main"}
+FORK_BRANCH_PUSH = {"name": "push", "repository": FORK, "ref": "refs/heads/feature"}
+UPSTREAM_MAIN_PUSH = {"name": "push", "repository": UPSTREAM, "ref": "refs/heads/main"}
+NATIVE_SOURCE = ["native/core/src/lib.rs"]
+COMPUTE_CASES = [
+    # A sync of a fork's main adds nothing to upstream, and runs the Linux build
+    # in cache-refresh-only mode (`build_linux` without `build_linux_full`) so
+    # the fork's branches can restore its Maven and cargo caches.
+    (FORK_MAIN_PUSH, [], {"build_linux"}),
+    # A fork's main that does add something runs the PR tier, as a branch does.
+    (FORK_MAIN_PUSH, NATIVE_SOURCE, PR_TIER),
+    (FORK_BRANCH_PUSH, NATIVE_SOURCE, PR_TIER),
+    (FORK_BRANCH_PUSH, [], set()),
+    (UPSTREAM_MAIN_PUSH, NATIVE_SOURCE, {"build_linux", "build_macos"}),
+    (UPSTREAM_MAIN_PUSH, [], set()),
+    # Only a push refreshes, and only to main itself.
+    ({"name": "schedule", "repository": FORK, "ref": "refs/heads/main"}, [], set()),
+    ({"name": "push", "repository": FORK, "ref": "refs/heads/fix/main"}, [], set()),
+    # A push with a missing or empty ref never refreshes. event_from_env gives
+    # an empty one when REF is unset.
+    ({"name": "push", "repository": FORK}, [], set()),
+    ({"name": "push", "repository": FORK, "ref": ""}, [], set()),
 ]
 
 
@@ -838,6 +947,23 @@ def check_event_policy():
     return not failures
 
 
+def check_compute():
+    module = load_filters()
+    failures = []
+    for event, files, expected in COMPUTE_CASES:
+        actual = {job for job, flag in module.compute(files, event).items() if flag}
+        if actual != expected:
+            failures.append(
+                f"{event['name']} to {event.get('ref')} in {event['repository']} with files {files}: "
+                f"unexpectedly selected {sorted(actual - expected) or 'nothing'}, "
+                f"unexpectedly skipped {sorted(expected - actual) or 'nothing'} "
+                f"(see compute in dev/ci/compute-changes.py)"
+            )
+    for failure in failures:
+        print(f"compute: {failure}")
+    return not failures
+
+
 # The environment variables `event_from_env` in compute-changes.py reads, and
 # the `github` context expression ci.yml's `Compute outputs` step must set each
 # one from. A typo in an expression is as silent as a missing variable: both
@@ -850,6 +976,7 @@ EVENT_ENV_SOURCES = {
     "PR_BASE_REF": "github.event.pull_request.base.ref",
     "PR_HEAD_REPO": "github.event.pull_request.head.repo.full_name",
     "REPOSITORY": "github.repository",
+    "REF": "github.ref",
 }
 ENV_READ = re.compile(r'os\.environ\.get\("([A-Z_]+)"')
 ENV_SET = re.compile(r"^\s+([A-Z_]+):\s+\$\{\{\s*(.+?)\s*\}\}\s*$")
@@ -1869,6 +1996,50 @@ def check_scheduled_workflows_stay_upstream():
     return not failures
 
 
+# Concurrency groups. `github.head_ref` is the source branch name without the
+# fork repository or pull request number, so two pull requests from different
+# forks sharing a branch name collide in one group and cancel each other's
+# runs. Key pull request concurrency groups on `github.event.pull_request.number`
+# instead.
+def check_concurrency_groups():
+    failures = []
+    for path in sorted(WORKFLOWS.glob("*.y*ml")):
+        concurrency_indent = group_indent = None
+        for line in path.read_text(encoding="utf-8").splitlines():
+            stripped = line.lstrip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(line) - len(stripped)
+            if concurrency_indent is not None and indent <= concurrency_indent:
+                concurrency_indent = group_indent = None
+            elif group_indent is not None and indent <= group_indent:
+                group_indent = None
+            text = re.sub(r"\s+#.*$", "", stripped)
+            value = ""
+            if concurrency_indent is None:
+                match = indent in (0, 4) and re.match(r"^concurrency:\s*(.*)$", text)
+                if not match:
+                    continue
+                value = match.group(1)
+                if not value:
+                    concurrency_indent = indent
+            elif group_indent is not None:
+                value = text
+            else:
+                match = re.match(r"^group:\s*(.*)$", text)
+                if match:
+                    group_indent = indent
+                    value = match.group(1)
+            if re.search(r"\bgithub\.head_ref\b", value):
+                failures.append(
+                    f"{path} keys its concurrency group on `github.head_ref`; "
+                    f"key on `github.event.pull_request.number` instead"
+                )
+    for failure in failures:
+        print(f"concurrency: {failure}")
+    return not failures
+
+
 def check_docs_permission_boundary():
     """Keep dependency builds away from the site publishing token."""
     path = WORKFLOWS / "docs.yaml"
@@ -1947,6 +2118,7 @@ def check_docs_permission_boundary():
 if __name__ == "__main__":
     ok = check_change_filters()
     ok = check_event_policy() and ok
+    ok = check_compute() and ok
     ok = check_event_env() and ok
     ok = check_docs_deploy_guard() and ok
     ok = check_docs_permission_boundary() and ok
@@ -1958,6 +2130,7 @@ if __name__ == "__main__":
     ok = check_label_runs_separate() and ok
     ok = check_fork_runs() and ok
     ok = check_scheduled_workflows_stay_upstream() and ok
+    ok = check_concurrency_groups() and ok
     ok = check_cache_refresh_scope() and ok
     ok = check_nightly_scope() and ok
     ok = check_nightly_base_fallback() and ok
