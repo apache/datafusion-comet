@@ -25,7 +25,7 @@ import org.apache.spark.sql.connector.catalog.transactions.Transaction
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.datasources.v2.TransactionalExec
 
-/** Spark 4.2 transaction-aware view of Comet's driver-side Iceberg commit node. */
+/** Spark 4.2+ transaction-aware view of Comet's driver-side Iceberg commit node. */
 private[org] final class IcebergTransactionalCommitExec private (
     delegate: IcebergCommitExec,
     override val transaction: Option[Transaction])
