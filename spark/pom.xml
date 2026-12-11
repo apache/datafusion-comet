@@ -351,6 +351,7 @@ under the License.
         Delta line that targets Spark 3.5). Delta 4.x requires Spark 4.x.
       -->
       <properties>
+        <iceberg.version>1.8.1</iceberg.version>
         <delta.version>3.3.2</delta.version>
       </properties>
       <dependencies>
@@ -389,8 +390,24 @@ under the License.
         <dependency>
           <groupId>org.apache.iceberg</groupId>
           <artifactId>iceberg-spark-runtime-${spark.version.short}_${scala.binary.version}</artifactId>
-          <version>1.8.1</version>
+          <version>${iceberg.version}</version>
           <scope>test</scope>
+        </dependency>
+        <!-- Iceberg's test RESTCatalogAdapter, served by the REST catalog test helper. The runtime
+             jar above already carries iceberg-core, so take only this jar and none of its
+             dependencies. -->
+        <dependency>
+          <groupId>org.apache.iceberg</groupId>
+          <artifactId>iceberg-core</artifactId>
+          <version>${iceberg.version}</version>
+          <classifier>tests</classifier>
+          <scope>test</scope>
+          <exclusions>
+            <exclusion>
+              <groupId>*</groupId>
+              <artifactId>*</artifactId>
+            </exclusion>
+          </exclusions>
         </dependency>
         <!-- Jetty 9.4.x for Spark 3.5 (javax.* packages) -->
         <dependency>
@@ -411,6 +428,7 @@ under the License.
     <profile>
       <id>spark-4.0</id>
       <properties>
+        <iceberg.version>1.10.0</iceberg.version>
         <!--
           Delta dep version (only used when `-Pcontrib-delta` is also active).
           Delta 4.1 requires Spark 4.1 internals (NoSuchMethodError on
@@ -430,8 +448,24 @@ under the License.
         <dependency>
           <groupId>org.apache.iceberg</groupId>
           <artifactId>iceberg-spark-runtime-${spark.version.short}_${scala.binary.version}</artifactId>
-          <version>1.10.0</version>
+          <version>${iceberg.version}</version>
           <scope>test</scope>
+        </dependency>
+        <!-- Iceberg's test RESTCatalogAdapter, served by the REST catalog test helper. The runtime
+             jar above already carries iceberg-core, so take only this jar and none of its
+             dependencies. -->
+        <dependency>
+          <groupId>org.apache.iceberg</groupId>
+          <artifactId>iceberg-core</artifactId>
+          <version>${iceberg.version}</version>
+          <classifier>tests</classifier>
+          <scope>test</scope>
+          <exclusions>
+            <exclusion>
+              <groupId>*</groupId>
+              <artifactId>*</artifactId>
+            </exclusion>
+          </exclusions>
         </dependency>
         <!-- Jetty 11.x for Spark 4.0 (jakarta.servlet) -->
         <dependency>
@@ -464,6 +498,7 @@ under the License.
         <activeByDefault>true</activeByDefault>
       </activation>
       <properties>
+        <iceberg.version>1.11.0</iceberg.version>
         <!-- Delta dep version (only used when `-Pcontrib-delta` is also active). -->
         <delta.version>4.1.0</delta.version>
       </properties>
@@ -478,8 +513,24 @@ under the License.
         <dependency>
           <groupId>org.apache.iceberg</groupId>
           <artifactId>iceberg-spark-runtime-${spark.version.short}_${scala.binary.version}</artifactId>
-          <version>1.11.0</version>
+          <version>${iceberg.version}</version>
           <scope>test</scope>
+        </dependency>
+        <!-- Iceberg's test RESTCatalogAdapter, served by the REST catalog test helper. The runtime
+             jar above already carries iceberg-core, so take only this jar and none of its
+             dependencies. -->
+        <dependency>
+          <groupId>org.apache.iceberg</groupId>
+          <artifactId>iceberg-core</artifactId>
+          <version>${iceberg.version}</version>
+          <classifier>tests</classifier>
+          <scope>test</scope>
+          <exclusions>
+            <exclusion>
+              <groupId>*</groupId>
+              <artifactId>*</artifactId>
+            </exclusion>
+          </exclusions>
         </dependency>
         <!-- Jetty 11.x for Spark 4.1 (jakarta.servlet); matches Spark 4.1.3's jetty.version -->
         <dependency>
@@ -498,6 +549,9 @@ under the License.
     </profile>
     <profile>
       <id>spark-4.2</id>
+      <properties>
+        <iceberg.version>1.10.0</iceberg.version>
+      </properties>
       <dependencies>
         <!-- AWS SDK v2 for the built-in S3 credential adapters (spark-4.x source set). -->
         <dependency>
@@ -510,8 +564,24 @@ under the License.
         <dependency>
           <groupId>org.apache.iceberg</groupId>
           <artifactId>iceberg-spark-runtime-4.0_${scala.binary.version}</artifactId>
-          <version>1.10.0</version>
+          <version>${iceberg.version}</version>
           <scope>test</scope>
+        </dependency>
+        <!-- Iceberg's test RESTCatalogAdapter, served by the REST catalog test helper. The runtime
+             jar above already carries iceberg-core, so take only this jar and none of its
+             dependencies. -->
+        <dependency>
+          <groupId>org.apache.iceberg</groupId>
+          <artifactId>iceberg-core</artifactId>
+          <version>${iceberg.version}</version>
+          <classifier>tests</classifier>
+          <scope>test</scope>
+          <exclusions>
+            <exclusion>
+              <groupId>*</groupId>
+              <artifactId>*</artifactId>
+            </exclusion>
+          </exclusions>
         </dependency>
         <!-- Jetty 11.x for Spark 4.2 (jakarta.servlet). Spark 4.2.0 itself ships Jetty 12, but
              the Iceberg REST catalog test helper needs jetty-servlet, which Jetty 12 replaced
@@ -532,6 +602,9 @@ under the License.
     </profile>
     <profile>
       <id>spark-4.3</id>
+      <properties>
+        <iceberg.version>1.10.0</iceberg.version>
+      </properties>
       <dependencies>
         <!-- AWS SDK v2 for the built-in S3 credential adapters (spark-4.x source set). -->
         <dependency>
@@ -544,8 +617,24 @@ under the License.
         <dependency>
           <groupId>org.apache.iceberg</groupId>
           <artifactId>iceberg-spark-runtime-4.0_${scala.binary.version}</artifactId>
-          <version>1.10.0</version>
+          <version>${iceberg.version}</version>
           <scope>test</scope>
+        </dependency>
+        <!-- Iceberg's test RESTCatalogAdapter, served by the REST catalog test helper. The runtime
+             jar above already carries iceberg-core, so take only this jar and none of its
+             dependencies. -->
+        <dependency>
+          <groupId>org.apache.iceberg</groupId>
+          <artifactId>iceberg-core</artifactId>
+          <version>${iceberg.version}</version>
+          <classifier>tests</classifier>
+          <scope>test</scope>
+          <exclusions>
+            <exclusion>
+              <groupId>*</groupId>
+              <artifactId>*</artifactId>
+            </exclusion>
+          </exclusions>
         </dependency>
         <!-- Jetty 11.x for Spark 4.3 (jakarta.servlet). Spark 4.3.0 itself ships Jetty 12, but
              the Iceberg REST catalog test helper needs jetty-servlet, which Jetty 12 replaced

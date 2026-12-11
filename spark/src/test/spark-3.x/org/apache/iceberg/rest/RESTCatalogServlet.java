@@ -23,6 +23,7 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.Reader;
 import java.io.UncheckedIOException;
+import java.net.URI;
 import java.util.Collections;
 import java.util.Map;
 import java.util.Optional;
@@ -39,7 +40,7 @@ import org.slf4j.LoggerFactory;
 import org.apache.iceberg.exceptions.RESTException;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
 import org.apache.iceberg.relocated.com.google.common.io.CharStreams;
-import org.apache.iceberg.rest.RESTCatalogAdapter.HTTPMethod;
+import org.apache.iceberg.rest.HTTPRequest.HTTPMethod;
 import org.apache.iceberg.rest.RESTCatalogAdapter.Route;
 import org.apache.iceberg.rest.responses.ErrorResponse;
 import org.apache.iceberg.util.Pair;
@@ -47,12 +48,14 @@ import org.apache.iceberg.util.Pair;
 import static java.lang.String.format;
 
 /**
- * The RESTCatalogServlet provides a servlet implementation used in combination with a
- * RESTCatalogAdaptor to proxy the REST Spec to any Catalog implementation. Modified version of
- * Iceberg's org/apache/iceberg/rest/RESTCatalogServlet.java
+ * Serves Iceberg's test {@link RESTCatalogAdapter} over HTTP. Modified version of Iceberg's
+ * org/apache/iceberg/rest/RESTCatalogServlet.java, which cannot be used here: it is built on
+ * jakarta.servlet while Spark 3.x ships Jetty 9 (javax.servlet), and it links against the unshaded
+ * Jackson and HttpClient that iceberg-spark-runtime relocates.
  */
 public class RESTCatalogServlet extends HttpServlet {
   private static final Logger LOG = LoggerFactory.getLogger(RESTCatalogServlet.class);
+  private static final URI BASE_URI = URI.create("http://localhost");
 
   private final RESTCatalogAdapter restCatalogAdapter;
   private final Map<String, String> responseHeaders =
@@ -98,15 +101,18 @@ public class RESTCatalogServlet extends HttpServlet {
     }
 
     try {
+      HTTPRequest request =
+          ImmutableHTTPRequest.builder()
+              .baseUri(BASE_URI)
+              .method(context.method())
+              .path(context.path())
+              .queryParameters(context.queryParams())
+              .headers(HTTPHeaders.of(context.headers()))
+              .body(context.body())
+              .build();
       Object responseBody =
           restCatalogAdapter.execute(
-              context.method(),
-              context.path(),
-              context.queryParams(),
-              context.body(),
-              context.route().responseClass(),
-              context.headers(),
-              handle(response));
+              request, context.route().responseClass(), handle(response), h -> {});
 
       if (responseBody != null) {
         RESTObjectMapper.mapper().writeValue(response.getWriter(), responseBody);
