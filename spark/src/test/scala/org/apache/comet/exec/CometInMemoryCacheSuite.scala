@@ -39,7 +39,7 @@ import org.apache.spark.sql.catalyst.expressions.{And, Ascending, Attribute, Att
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
 import org.apache.spark.sql.catalyst.plans.{LeftOuter, RightOuter}
 import org.apache.spark.sql.columnar.{CachedBatch, SimpleMetricsCachedBatch}
-import org.apache.spark.sql.comet.{CometBroadcastHashJoinExec, CometBroadcastNestedLoopJoinExec, CometHashAggregateExec, CometHashJoin, CometHashJoinExec, CometInMemoryTableScanExec, CometNativeScanExec, CometSortAggregateExec, CometSortExec, CometSortMergeJoinExec, CometSparkToColumnarExec, CometWindowExec}
+import org.apache.spark.sql.comet.{CometBroadcastHashJoinExec, CometHashAggregateExec, CometHashJoin, CometHashJoinExec, CometInMemoryTableScanExec, CometNativeScanExec, CometSortAggregateExec, CometSortExec, CometSortMergeJoinExec, CometSparkToColumnarExec, CometWindowExec}
 import org.apache.spark.sql.comet.execution.arrow.{ArrowCachedBatchSerializer, CometCachedBatchHelper}
 import org.apache.spark.sql.comet.execution.shuffle.CometCelebornShuffleManager
 import org.apache.spark.sql.comet.util.Utils
@@ -1701,7 +1701,6 @@ class CometInMemoryCacheSuite extends CometTestBase {
   }
 
   test("Comet's cache format is opt-in") {
-    // Native joins can lose the order a sorted cached relation reports (#6787, #6898, #6922).
     assert(!CometConf.COMET_EXEC_IN_MEMORY_CACHE_ENABLED.defaultValue.get)
   }
 
@@ -3954,63 +3953,60 @@ class CometInMemoryCacheSuite extends CometTestBase {
     }
   }
 
-  test("a window that stays in Spark over a nested loop join sorts the join's rows again") {
-    // A native nested loop join emits its rows build row by build row, out of the streamed side's
-    // order that it reports (#6898), and Spark plans no sort above it. A window that runs in Spark
-    // there, one without partition keys or one with a collated key, gets its input sorted again.
-    // One partition, so no exchange comes between the join and the window, with or without AQE.
+  test("a window that stays in Spark over a checkpointed input sorts the input's rows again") {
+    // A checkpointed RDD reports an order that Comet cannot check, and Spark plans no sort above
+    // it. A window that runs in Spark there, one without partition keys or one with a collated
+    // key, gets its input sorted again.
+    // One partition, so no exchange comes between the input and the window, with or without AQE.
     // With AQE, the stage's own pass can make the added sort native and then the window above it.
     Seq(false, true).foreach { aqe =>
       withConversions(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
-        try {
-          val pairs = spark.range(2).toDF("z").hint("broadcast")
-          val sorted = (columns: Seq[String], keys: Seq[String]) =>
-            spark
+        val sorted = (columns: Seq[String], keys: Seq[String]) => {
+          var checkpointed: DataFrame = null
+          withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+            checkpointed = spark
               .range(0, 12, 1, 1)
               .selectExpr(columns: _*)
               .sortWithinPartitions(keys.map(col): _*)
-              .cache()
-              .join(pairs, col("v") % 2 <= col("z"))
-          val queries = Seq(
-            sorted(Seq("id AS v"), Seq("v"))
-              .selectExpr("v", "dense_rank() OVER (ORDER BY v) AS r")) ++
-            (if (isSpark40Plus) {
-               val collated = Seq(
-                 "id % 3 AS k",
-                 "id AS v",
-                 "CASE id % 4 WHEN 0 THEN 'A' WHEN 1 THEN 'a' WHEN 2 THEN 'B' ELSE 'b' END " +
-                   "COLLATE UTF8_LCASE AS s")
-               Seq(
-                 // lower(s) leaves the case-insensitive peers equal in the output, whose order
-                 // among themselves the comparison would otherwise see.
-                 sorted(collated, Seq("s"))
-                   .selectExpr("lower(s) AS s", "dense_rank() OVER (ORDER BY s) AS r"),
-                 sorted(collated, Seq("k", "s")).selectExpr(
-                   "k",
-                   "count(*) OVER (PARTITION BY k ORDER BY s " +
-                     "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS c"))
-             } else {
-               Nil
-             })
-          queries.foreach { df =>
-            val (_, plan) = checkSparkAnswer(df)
-            withClue(s"$plan\n") {
-              assert(plan.isInstanceOf[AdaptiveSparkPlanExec] == aqe)
-              val finalPlan = stripAQEPlan(plan)
-              val joins = collect(finalPlan) { case j: CometBroadcastNestedLoopJoinExec => j }
-              assert(joins.nonEmpty)
-              val windowInputs = collect(finalPlan) {
-                case w: WindowExec => w.child
-                case w: CometWindowExec => w.child
-              }
-              assert(windowInputs.nonEmpty && windowInputs.forall {
-                case _: SortExec | _: CometSortExec | WholeStageCodegenExec(_: SortExec) => true
-                case _ => false
-              })
-            }
+              .localCheckpoint(eager = true)
           }
-        } finally {
-          spark.catalog.clearCache()
+          checkpointed
+        }
+        val queries = Seq(
+          sorted(Seq("id AS v"), Seq("v"))
+            .selectExpr("v", "dense_rank() OVER (ORDER BY v) AS r")) ++
+          (if (isSpark40Plus) {
+             val collated = Seq(
+               "id % 3 AS k",
+               "id AS v",
+               "CASE id % 4 WHEN 0 THEN 'A' WHEN 1 THEN 'a' WHEN 2 THEN 'B' ELSE 'b' END " +
+                 "COLLATE UTF8_LCASE AS s")
+             Seq(
+               // lower(s) leaves the case-insensitive peers equal in the output, whose order
+               // among themselves the comparison would otherwise see.
+               sorted(collated, Seq("s"))
+                 .selectExpr("lower(s) AS s", "dense_rank() OVER (ORDER BY s) AS r"),
+               sorted(collated, Seq("k", "s")).selectExpr(
+                 "k",
+                 "count(*) OVER (PARTITION BY k ORDER BY s " +
+                   "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS c"))
+           } else {
+             Nil
+           })
+        queries.foreach { df =>
+          val (_, plan) = checkSparkAnswer(df)
+          withClue(s"$plan\n") {
+            assert(plan.isInstanceOf[AdaptiveSparkPlanExec] == aqe)
+            val finalPlan = stripAQEPlan(plan)
+            val windowInputs = collect(finalPlan) {
+              case w: WindowExec => w.child
+              case w: CometWindowExec => w.child
+            }
+            assert(windowInputs.nonEmpty && windowInputs.forall {
+              case _: SortExec | _: CometSortExec | WholeStageCodegenExec(_: SortExec) => true
+              case _ => false
+            })
+          }
         }
       }
     }
@@ -4019,37 +4015,28 @@ class CometInMemoryCacheSuite extends CometTestBase {
   // The lower window has no PARTITION BY, so it stays in Spark, and needs only v's order. Its
   // input reports (v, w), so Spark plans no sort of its own for the window ordered by (v, w)
   // above, or for a sortWithinPartitions by (v, w).
-  private def checkOrderAboveSparkWindow(rowCount: Long, buildRows: Long): Unit = {
-    withConversions(
-      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
-      SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
-      try {
-        val pairs = spark.range(buildRows).toDF("z").hint("broadcast")
-        val lower = spark
-          .range(0, rowCount, 1, 1)
-          .selectExpr("id % 4 AS v", "id AS w")
-          .sortWithinPartitions("v", "w")
-          .cache()
-          .join(pairs, col("w") % 2 <= col("z"))
-          .selectExpr("v", "w", "sum(w) OVER (ORDER BY v) AS s")
-        val upper = lower.selectExpr("*", "row_number() OVER (ORDER BY v, w) AS r")
-        val upperPlan = upper.queryExecution.executedPlan
-        assert(collect(upperPlan) { case w: WindowExec => w }.size == 2, upperPlan)
-        assertOnlySortUnderLowerWindow(upperPlan)
-        checkSparkAnswer(upper)
-        val sorted = lower.sortWithinPartitions("v", "w")
-        val plan = sorted.queryExecution.executedPlan
-        assert(collect(plan) { case w: WindowExec => w }.size == 1, plan)
-        assertOnlySortUnderLowerWindow(plan)
-        assert(collect(plan) { case j: CometBroadcastNestedLoopJoinExec => j }.size == 1, plan)
-        val rows = sorted.collect().map(r => (r.getLong(0), r.getLong(1)))
-        val outOfOrder = rows.sliding(2).collectFirst {
-          case Array(a, b) if Ordering[(Long, Long)].gt(a, b) => s"$a comes before $b"
-        }
-        assert(outOfOrder.isEmpty, outOfOrder)
-      } finally {
-        spark.catalog.clearCache()
+  private def checkOrderAboveSparkWindow(rowCount: Long): Unit = {
+    withConversions(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      val lower = spark
+        .range(0, rowCount, 1, 1)
+        .selectExpr("id % 4 AS v", "id AS w")
+        .sortWithinPartitions("v", "w")
+        .localCheckpoint(eager = true)
+        .selectExpr("v", "w", "sum(w) OVER (ORDER BY v) AS s")
+      val upper = lower.selectExpr("*", "row_number() OVER (ORDER BY v, w) AS r")
+      val upperPlan = upper.queryExecution.executedPlan
+      assert(collect(upperPlan) { case w: WindowExec => w }.size == 2, upperPlan)
+      assertOnlySortUnderLowerWindow(upperPlan)
+      checkSparkAnswer(upper)
+      val sorted = lower.sortWithinPartitions("v", "w")
+      val plan = sorted.queryExecution.executedPlan
+      assert(collect(plan) { case w: WindowExec => w }.size == 1, plan)
+      assertOnlySortUnderLowerWindow(plan)
+      val rows = sorted.collect().map(r => (r.getLong(0), r.getLong(1)))
+      val outOfOrder = rows.sliding(2).collectFirst {
+        case Array(a, b) if Ordering[(Long, Long)].gt(a, b) => s"$a comes before $b"
       }
+      assert(outOfOrder.isEmpty, outOfOrder)
     }
   }
 
@@ -4073,20 +4060,14 @@ class CometInMemoryCacheSuite extends CometTestBase {
     assert(keys.map { case a: Attribute => a.name; case e => e.toString } == Seq("v", "w"), plan)
   }
 
-  test("a window that stays in Spark over a nested loop join keeps the order its input reports") {
-    // Over two build rows the native join emits its rows build row by build row, out of (v, w)
-    // order. A sort by v alone under the lower window would leave w out of order.
-    checkOrderAboveSparkWindow(4000, 2)
-  }
-
   test("a spilling sort under a window that stays in Spark keeps the order its input reports") {
-    // Over one build row the join keeps (v, w) order. A sort by v alone under the lower window
-    // may reorder the rows that tie on v when it merges its spill files.
+    // A sort by v alone under the lower window may reorder the rows that tie on v when it merges
+    // its spill files.
     val key = "spark.shuffle.spill.numElementsForceSpillThreshold"
     val conf = SparkEnv.get.conf
     val previous = conf.getOption(key)
     conf.set(key, "10000")
-    try checkOrderAboveSparkWindow(200000, 1)
+    try checkOrderAboveSparkWindow(200000)
     finally previous.fold(conf.remove(key))(conf.set(key, _))
   }
 

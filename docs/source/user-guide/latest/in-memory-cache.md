@@ -263,12 +263,8 @@ Spark's cached batch too.
 
 A relation cached after a sort, such as `sortWithinPartitions`, reports that order to the queries
 that read it, and Spark removes the sorts it makes redundant. Some Comet joins over such a
-relation do not keep the order, so partitions above them can come back unsorted, and an operator
-that relies on the order, such as a sort-merge join, can return wrong rows. These cases are tracked
-in [#6787](https://github.com/apache/datafusion-comet/issues/6787),
-[#6898](https://github.com/apache/datafusion-comet/issues/6898) and
-[#6922](https://github.com/apache/datafusion-comet/issues/6922), and are why the feature is
-disabled by default.
+relation fall back to Spark so that the reported order is preserved (see
+[Compatibility](compatibility/operators.md)). The feature remains disabled by default.
 
 Reads that feed **Spark** operators rather than Comet ones can be slower than Spark's own cache
 format, because every cached batch is decoded from Arrow before Spark reads it. How a Spark

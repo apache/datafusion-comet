@@ -103,7 +103,6 @@ class CometPlanEqualitySuite extends AnyFunSuite {
     classOf[CometSortExec] -> Set("outputOrdering"),
     classOf[CometHashJoinExec] -> Set("outputOrdering"),
     classOf[CometBroadcastHashJoinExec] -> Set("outputOrdering"),
-    classOf[CometBroadcastNestedLoopJoinExec] -> Set("outputOrdering"),
     classOf[CometSortMergeJoinExec] -> Set("outputOrdering"),
     // Scan identity is delegated to originalPlan, with filters compared separately. scan and
     // sourceKey are execution plumbing cleared by doCanonicalize. Keep this list explicit so
