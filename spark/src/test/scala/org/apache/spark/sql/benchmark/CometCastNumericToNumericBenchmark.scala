@@ -175,15 +175,7 @@ object CometCastNumericToNumericBenchmark extends CometBenchmarkBase {
               " (ANSI, allowIncompatible)",
               allowIncompatibleCast,
               ansiEnabled = true)).foreach { config =>
-            if (config.ansiEnabled) {
-              withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
-                runExpressionBenchmark(
-                  config.name,
-                  v.toLong,
-                  config.query,
-                  config.extraCometConfigs)
-              }
-            } else {
+            withSQLConf(SQLConf.ANSI_ENABLED.key -> config.ansiEnabled.toString) {
               runExpressionBenchmark(
                 config.name,
                 v.toLong,

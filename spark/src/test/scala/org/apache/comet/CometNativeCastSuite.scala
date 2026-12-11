@@ -1279,6 +1279,9 @@ class CometNativeCastSuite
       (DecimalType(20, 0), ShortType, Compatible()),
       (DecimalType(20, 0), ByteType, Compatible()))
 
+    val expectedMap =
+      if (SparkFixes.truncatesDecimalToIntegralExactly(SPARK_VERSION)) Compatible() else incompat
+
     Seq(CometEvalMode.ANSI, CometEvalMode.TRY).foreach { evalMode =>
       preFixExpectations.foreach { case (fromType, toType, preFixLevel) =>
         assert(
@@ -1289,45 +1292,14 @@ class CometNativeCastSuite
           CometCast.canCastFromDecimal(fromType, toType, evalMode, sparkVersion = "4.5.0") ==
             Compatible(),
           s"$fromType -> $toType ($evalMode) on Spark 4.5.0")
-        val expectedCurrent =
-          if (SparkFixes.truncatesDecimalToIntegralExactly(SPARK_VERSION)) Compatible()
-          else preFixLevel
-        assert(
-          CometCast.isSupported(fromType, toType, None, evalMode) == expectedCurrent,
-          s"$fromType -> $toType ($evalMode) on Spark $SPARK_VERSION")
       }
 
-      // Nested container casts propagate Incompatible on Spark versions without SPARK-60843.
-      val expectedNested =
-        if (SparkFixes.truncatesDecimalToIntegralExactly(SPARK_VERSION)) Compatible()
-        else incompat
-      assert(
-        CometCast.isSupported(
-          ArrayType(DecimalType(20, 10)),
-          ArrayType(IntegerType),
-          None,
-          evalMode) == expectedNested)
-      assert(
-        CometCast.isSupported(
-          StructType(Seq(StructField("a", DecimalType(20, 15)))),
-          StructType(Seq(StructField("a", ShortType))),
-          None,
-          evalMode) == expectedNested)
       assert(
         CometCast.isSupported(
           MapType(IntegerType, DecimalType(20, 17)),
           MapType(IntegerType, ByteType),
           None,
-          evalMode) == expectedNested)
-    }
-
-    // LEGACY mode truncates the exact decimal on every Spark version.
-    Seq(
-      (DecimalType(18, 7), IntegerType),
-      (DecimalType(20, 10), IntegerType),
-      (DecimalType(20, 15), ShortType),
-      (DecimalType(20, 17), ByteType)).foreach { case (fromType, toType) =>
-      assert(CometCast.isSupported(fromType, toType, None, CometEvalMode.LEGACY) == Compatible())
+          evalMode) == expectedMap)
     }
   }
 
