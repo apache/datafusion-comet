@@ -21,7 +21,6 @@ package org.apache.spark
 
 import java.io.ByteArrayInputStream
 import java.lang.ref.WeakReference
-import java.util.Properties
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 
@@ -32,7 +31,6 @@ import org.apache.arrow.memory.RootAllocator
 import org.apache.arrow.vector.{BigIntVector, VarCharVector}
 import org.apache.arrow.vector.ipc.ArrowReader
 import org.apache.arrow.vector.types.pojo.{ArrowType, Field, Schema}
-import org.apache.spark.executor.TaskMetrics
 import org.apache.spark.memory.{TaskMemoryManager, TestMemoryManager}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.CometTestBase
@@ -59,19 +57,7 @@ class CometExecIteratorLifecycleSuite extends CometTestBase {
   private def withTaskContext[T](taskAttemptId: Long)(f: => T): T = {
     val memoryManager = new TestMemoryManager(new SparkConf())
     val taskMemoryManager = new TaskMemoryManager(memoryManager, taskAttemptId)
-    val taskContext = new TaskContextImpl(
-      stageId = 0,
-      stageAttemptNumber = 0,
-      partitionId = 0,
-      numPartitions = 1,
-      taskAttemptId = taskAttemptId,
-      attemptNumber = 0,
-      taskMemoryManager = taskMemoryManager,
-      localProperties = new Properties,
-      metricsSystem = null,
-      taskMetrics = TaskMetrics.empty,
-      cpus = 1,
-      resources = Map.empty)
+    val taskContext = TaskMemoryTestUtils.newTaskContext(taskAttemptId, taskMemoryManager)
     TaskContext.setTaskContext(taskContext)
     try {
       f

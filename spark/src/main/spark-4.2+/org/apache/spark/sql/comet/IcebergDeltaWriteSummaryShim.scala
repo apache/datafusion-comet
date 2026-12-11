@@ -26,7 +26,7 @@ import org.apache.spark.sql.execution.metric.SQLMetric
 
 import org.apache.comet.iceberg.{DeltaCommand, DeltaDelete, DeltaUpdate, IcebergSemanticMetricsShim}
 
-/** Spark 4.2 DELETE/UPDATE summary handling for the JVM PositionDelta writer. */
+/** Spark 4.2+ DELETE/UPDATE summary handling for the JVM PositionDelta writer. */
 private[comet] object IcebergDeltaWriteSummaryShim extends AdaptiveSparkPlanHelper {
   def commit(
       batchWrite: BatchWrite,
