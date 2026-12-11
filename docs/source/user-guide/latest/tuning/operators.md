@@ -39,6 +39,15 @@ set, else `spark.sql.shuffle.partitions`). When broadcasts are disabled with a n
 threshold of 10 MB is used instead. Set `spark.comet.exec.forceShuffledHashJoin.maxBuildSize` to a size in bytes to use a fixed
 limit, or to a non-positive value to convert every eligible join regardless of size.
 
+A join whose sorted output an operator above it reads is also left as a `SortMergeJoin` when that operator is not
+converted to a `ShuffledHashJoin` itself and needs no more order than the join's keys. Examples are a window
+partitioned by the join key and a left semi join on the same key that builds its right side. Converting the join
+would mean sorting its output, which costs more than sorting its inputs when the join emits more rows than it reads.
+A selective join emits fewer rows than it reads, so keeping it as a `SortMergeJoin` sorts more rows than converting
+it would. Extended explain output shows `an operator above reads its order` for a join kept this way.
+The join is still converted, with a sort above it, when its `SortMergeJoin` would fall back to Spark, for example
+on struct keys.
+
 ### Left-semi sort-merge joins
 
 A left-semi join returns each left row if any right row matches. For an unfiltered batch join
