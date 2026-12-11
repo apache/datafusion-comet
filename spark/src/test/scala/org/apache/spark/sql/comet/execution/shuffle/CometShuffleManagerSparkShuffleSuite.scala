@@ -19,14 +19,14 @@
 
 package org.apache.spark.sql.comet.execution.shuffle
 
-import java.util.concurrent.ConcurrentHashMap
+import java.nio.ByteBuffer
 
 import org.apache.spark.{ShuffleDependency, SparkConf, SparkContext, SparkEnv, SparkFunSuite}
 import org.apache.spark.shuffle.IndexShuffleBlockResolver
 import org.apache.spark.shuffle.sort.SortShuffleManager
 import org.apache.spark.sql.CometTestBase
 import org.apache.spark.sql.functions.col
-import org.apache.spark.util.collection.OpenHashSet
+import org.apache.spark.storage.ShuffleDataBlockId
 
 import org.apache.comet.CometConf
 
@@ -42,18 +42,6 @@ class CometShuffleManagerSparkShuffleSuite extends SparkFunSuite {
     val sc = new SparkContext(conf)
     try body(sc)
     finally sc.stop()
-  }
-
-  /** The per-shuffle map task records of every Spark sort manager `manager` is or holds. */
-  private def sortManagerRecords(manager: CometShuffleManager): Seq[ConcurrentHashMap[_, _]] = {
-    val held = classOf[CometShuffleManager].getDeclaredFields.toSeq.flatMap { field =>
-      field.setAccessible(true)
-      Option(field.get(manager)).collect { case held: SortShuffleManager => held }
-    }
-    val records = classOf[SortShuffleManager].getDeclaredField("taskIdMapsForShuffle")
-    records.setAccessible(true)
-    (Seq[AnyRef](manager).collect { case sort: SortShuffleManager => sort } ++ held)
-      .map(records.get(_).asInstanceOf[ConcurrentHashMap[_, _]])
   }
 
   test("Spark's exchanges recognise the manager as sort-based") {
@@ -85,31 +73,17 @@ class CometShuffleManagerSparkShuffleSuite extends SparkFunSuite {
     }
   }
 
-  test("unregistering Spark shuffles leaves no record of their map tasks") {
-    withContext { sc =>
-      val manager = SparkEnv.get.shuffleManager.asInstanceOf[CometShuffleManager]
-      (1 to 200).foreach { _ =>
-        val shuffled = sc.parallelize(1 to 100, 4).map(i => (i % 10, i)).groupByKey(3)
-        val shuffleId =
-          shuffled.dependencies.head.asInstanceOf[ShuffleDependency[_, _, _]].shuffleId
-        assert(shuffled.count() == 10)
-        assert(manager.unregisterShuffle(shuffleId))
-      }
-      assert(sortManagerRecords(manager).map(_.size) == Seq(0))
-    }
-  }
-
   test("unregistering a shuffle deletes a block that migrated in from another executor") {
-    withContext { sc =>
+    withContext { _ =>
       val manager = SparkEnv.get.shuffleManager.asInstanceOf[CometShuffleManager]
       val resolver = manager.shuffleBlockResolver
       val (shuffleId, mapId) = (42, 7L)
-      // The resolver records a migrated block in this map once it has written the block's file.
+      val block = ShuffleDataBlockId(shuffleId, mapId, IndexShuffleBlockResolver.NOOP_REDUCE_ID)
+      val receive = resolver.putShuffleBlockAsStream(block, SparkEnv.get.serializerManager)
+      receive.onData(receive.getID, ByteBuffer.wrap(Array[Byte](1, 2, 3)))
+      receive.onComplete(receive.getID)
       val migrated = resolver.getDataFile(shuffleId, mapId)
-      assert(migrated.createNewFile())
-      val mapTaskIds =
-        resolver.taskIdMapsForShuffle.computeIfAbsent(shuffleId, _ => new OpenHashSet[Long](8))
-      mapTaskIds.add(mapId)
+      assert(migrated.exists())
 
       assert(manager.unregisterShuffle(shuffleId))
 

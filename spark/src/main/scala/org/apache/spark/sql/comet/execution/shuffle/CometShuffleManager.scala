@@ -31,7 +31,6 @@ import org.apache.spark.shuffle._
 import org.apache.spark.shuffle.api.ShuffleExecutorComponents
 import org.apache.spark.shuffle.sort.{SortShuffleManager, SortShuffleWriter}
 import org.apache.spark.sql.comet.{CapturedSQLConf, PlanDataInjector}
-import org.apache.spark.sql.comet.shims.ShimBlockingShuffleManager
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.util.collection.OpenHashSet
 
@@ -44,9 +43,7 @@ import org.apache.comet.CometConf
  * read and removed by Spark's own code, and so that Spark's exchanges recognise the manager and
  * do not copy every row before such a shuffle. Comet's shuffles use the same block resolver.
  */
-class CometShuffleManager(conf: SparkConf)
-    extends SortShuffleManager(conf)
-    with ShimBlockingShuffleManager {
+class CometShuffleManager(conf: SparkConf) extends SortShuffleManager(conf) {
 
   import CometShuffleManager._
   import SortShuffleManager._
