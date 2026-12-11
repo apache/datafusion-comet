@@ -1593,7 +1593,9 @@ mod tests {
                 crate::parquet::parquet_support::ObjectStoreBackend::Local,
                 vec![files],
                 None,
-                prune.then_some(vec![filter]),
+                prune.then(|| {
+                    crate::parquet::parquet_exec::ParquetScanFilters::pushed(vec![filter])
+                }),
                 None,
                 "UTC",
                 true,

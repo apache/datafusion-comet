@@ -50,6 +50,10 @@ operators it converts, so this page does not list them, and seeing one in a plan
 that part of the query fell back to Spark. The coverage summary described in
 [Understanding Comet Plans](understanding-comet-plans.md) does not count them.
 
+The coverage summary also excludes `CometParquetResult`. Comet adds this wrapper to eligible
+[filtered Parquet scans](parquet.md#reads-that-differ-from-spark) to check for timestamp overflow
+during `collect()`.
+
 ## Not currently planned
 
 The following operator families fall back to Spark and are not on the current roadmap. They are
