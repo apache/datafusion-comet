@@ -259,6 +259,57 @@ skipping more likely. These settings only tune eligible plans. They cannot enabl
 while `spark.comet.exec.aggregate.skipPartial.enabled` is `false`, or for unsupported
 accumulators and modes.
 
+## Hierarchical Rollup
+
+Set `spark.comet.exec.aggregate.hierarchicalRollup.enabled=true` to let Comet compute
+subtotals from finer groups in a partial decimal `SUM` feeding a Comet native shuffle.
+This experimental option is disabled by default.
+
+For example, `GROUP BY ROLLUP(region, store)` normally expands each sale into three rows.
+With hierarchical rollup, Comet groups sales by region and store once, merges the store
+states into region totals, then merges the region states into a grand total. It keeps the
+grouping ID and the flag for an empty sum, so a missing store is distinct from a region
+subtotal and an all-null group still returns null. The final aggregate is unchanged.
+
+Comet requires strictly nested grouping sets with distinct grouping IDs and deterministic,
+unfiltered, non-distinct decimal sums whose inputs are identical across sets. The driver
+must prove that every possible partial sum fits the decimal result type across all tasks.
+It can bound a range directly. For Spark and Comet V1 Parquet scans, the driver reads
+the row counts from file footers, with up to eight concurrent reads and a limit of 4,096
+file entries. A split file counts once, while duplicate entries count separately.
+The Delta Lake contrib can also use physical row counts from the prepared snapshot for
+either reader, even when `spark.comet.scan.delta.enabled=false`. It checks that the
+prepared files match the scan listing and includes deleted rows in the upper bound.
+If no complete count is available, the same Parquet footer limit applies. Driver-side
+metadata reads can increase planning time. For supported inner broadcast joins, the
+driver also inspects completed broadcast keys to bound the number of matches.
+An unavailable bound, an oversized broadcast or an unsupported plan keeps ordinary aggregation.
+
+The largest savings come when many rows share each detailed key. A large number of distinct
+keys can increase memory pressure. Check the SQL metrics for hierarchical rollup executions,
+rows entering the rollup and rollups resuming ordered aggregation. Under pressure, a task can
+resume ordinary aggregation from its accumulated states and unread input.
+
+### Ordered Limits on Rollups
+
+Also set `spark.comet.exec.aggregate.hierarchicalRollup.orderedLimit.enabled=true` to
+let a task stop building groups that cannot appear in an ordered result. This setting
+is disabled by default. It requires a complete rollup with one decimal `SUM`, native
+shuffle and a limit of at most 4,096 rows with no offset. The order must start with
+the first grouping column, with nulls first. A `RANK` filter can intervene if its
+partition is that same column and its cutoff is at least the limit.
+
+For example, consider `ROLLUP(region, store) ORDER BY region NULLS FIRST, store LIMIT 10`.
+Once a task has ten different stores with a missing region, the final result can be
+filled entirely by rows with a null region. Sales with a known region still count
+toward the grand total. Comet accumulates their sum separately and sends one extra
+grand-total state to the final aggregate. Other tasks can keep all their groups.
+
+Check the SQL metrics for tasks proving the ordered limit and input rows used only for
+the grand total. The latter counts rows skipped during ingestion. It excludes groups
+discarded when the task finishes. If no task finds enough groups, the query still pays
+for tracking distinct groups and saves no aggregation work.
+
 ## MIN/MAX Reader Filtering
 
 For a Parquet table `events` with a `BIGINT` column `event_id`, enable reader filtering before

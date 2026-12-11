@@ -75,6 +75,11 @@ case class CometNativeScanExec(
     with ShimStreamSourceAwareSparkPlan
     with CometScanWithPlanData {
 
+  @transient override lazy val rowUpperBound: Option[BigInt] =
+    ScanRowUpperBound(
+      relation,
+      scan.selectedPartitions.iterator.flatMap(_.files).map(_.getPath).toVector)
+
   override def sparkFallback(newChildren: Seq[SparkPlan]): SparkPlan = {
     // AQE rewrites DPP placeholders in the live scan before transition reversion.
     // The frozen originalPlan can still contain unexecutable SubqueryAdaptiveBroadcastExecs.
