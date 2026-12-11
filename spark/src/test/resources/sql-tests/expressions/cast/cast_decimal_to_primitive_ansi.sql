@@ -148,3 +148,18 @@ FROM test_cast_decimal_rounding
 
 query expect_dispatch(try_cast)
 SELECT try_cast(cast(s as decimal(18,7)) as int) FROM test_cast_decimal_rounding
+
+-- Cross-operator p <= 18 BigDecimal-backed decimal (avg produces DECIMAL(18,8) = 1000000000.99999999):
+-- Spark keeps it expanded inside the fused stage and rounds to 1000000001; Comet passes it through
+-- Arrow as a compact unscaled long and truncates to 1000000000.
+statement
+CREATE TABLE test_avg_decimal_rounding(d decimal(14,4)) USING parquet
+
+statement
+INSERT INTO test_avg_decimal_rounding
+SELECT CASE WHEN id = 0 THEN CAST(1000000000.9999 AS DECIMAL(14,4))
+            ELSE CAST(1000000001.0000 AS DECIMAL(14,4)) END
+FROM range(10000)
+
+query ignore(https://github.com/apache/datafusion-comet/issues/7930)
+SELECT cast(avg(d) as int) FROM test_avg_decimal_rounding

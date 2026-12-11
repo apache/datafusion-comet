@@ -51,10 +51,10 @@ Rust cast truncates the exact decimal. The generated tables below sample `DECIMA
 do not show this exception. By default, Comet routes these casts through Spark's own code-generated
 cast inside the Comet pipeline; when a decimal crosses an operator boundary in Arrow, Comet
 reconstructs `p <= 18` decimals as unscaled longs and `p > 18` decimals as `BigDecimal`, which can
-still differ from Spark if two uncollapsed projections stay fused in a single Spark whole-stage
-codegen stage. Legacy casts, `BIGINT` casts, and lower-precision or lower-scale non-negative-scale
-decimals run in Rust. Comet chooses the behavior by the Spark version number, switching to the Rust
-cast on releases that include SPARK-60843.
+still differ from Spark when the decimal comes from another operator, such as `avg` in an aggregate
+([#7930](https://github.com/apache/datafusion-comet/issues/7930)). Legacy casts, `BIGINT` casts, and
+lower-precision or lower-scale non-negative-scale decimals run in Rust. Comet chooses the behavior
+by the Spark version number, switching to the Rust cast on releases that include SPARK-60843.
 
 ## Whitespace Trimming in Casts from String
 
