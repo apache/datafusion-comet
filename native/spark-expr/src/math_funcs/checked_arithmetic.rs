@@ -21,7 +21,7 @@ use arrow::array::{ArrayRef, AsArray};
 use crate::{divide_by_zero_error, EvalMode, SparkError};
 use array::{Datum, Scalar};
 use arrow::array;
-use arrow::buffer::NullBuffer;
+use arrow::buffer::{BooleanBuffer, NullBuffer};
 use arrow::compute::kernels::{arity, numeric};
 use arrow::datatypes::{
     ArrowPrimitiveType, DataType, Float16Type, Float32Type, Float64Type, Int16Type, Int32Type,
@@ -31,6 +31,7 @@ use arrow::error::ArrowError;
 use datafusion::common::DataFusionError;
 use datafusion::common::ScalarValue;
 use datafusion::physical_plan::ColumnarValue;
+use std::collections::TryReserveError;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,20 +95,218 @@ where
     None
 }
 
-fn try_arithmetic_kernel<T>(
+fn try_div_kernel<T>(
     left: &PrimitiveArray<T>,
     right: &PrimitiveArray<T>,
-    op: MathOp,
 ) -> Result<ArrayRef, DataFusionError>
 where
     T: ArrowPrimitiveType,
 {
-    match op {
-        MathOp::Add => checked_binary(left, right, |l, r| l.add_checked(r)),
-        MathOp::Sub => checked_binary(left, right, |l, r| l.sub_checked(r)),
-        MathOp::Mul => checked_binary(left, right, |l, r| l.mul_checked(r)),
-        MathOp::Div => checked_binary(left, right, |l, r| l.div_checked(r)),
+    checked_binary(left, right, |l, r| l.div_checked(r))
+}
+
+/// Wrapping `+`, `-` and `*` that also report whether they overflowed, written
+/// so that LLVM vectorizes a loop over them. This mirrors the private
+/// `OverflowingOp` that apache/arrow-rs#12058 adds to arrow-arith.
+///
+/// The signed `overflowing_add` and `overflowing_sub` lower to
+/// `llvm.sadd.with.overflow` and `llvm.ssub.with.overflow`, which LLVM doesn't
+/// vectorize, so the impls test the sign bits instead.
+trait OverflowingOp: Sized {
+    fn add_overflowing(self, rhs: Self) -> (Self, bool);
+    fn sub_overflowing(self, rhs: Self) -> (Self, bool);
+    fn mul_overflowing(self, rhs: Self) -> (Self, bool);
+}
+
+macro_rules! signed_overflowing_op {
+    ($($t:ty $(=> $wide:ty)?),*) => {$(
+        impl OverflowingOp for $t {
+            #[inline]
+            fn add_overflowing(self, rhs: Self) -> (Self, bool) {
+                let sum = self.wrapping_add(rhs);
+                // Overflow iff both operands have the same sign and `sum` has the other.
+                (sum, (self ^ sum) & (rhs ^ sum) < 0)
+            }
+
+            #[inline]
+            fn sub_overflowing(self, rhs: Self) -> (Self, bool) {
+                let difference = self.wrapping_sub(rhs);
+                // Overflow iff the operands have different signs and `difference`
+                // doesn't have the sign of `self`.
+                (difference, (self ^ rhs) & (self ^ difference) < 0)
+            }
+
+            #[inline]
+            fn mul_overflowing(self, rhs: Self) -> (Self, bool) {
+                signed_mul_overflowing!(self, rhs, $t $(, $wide)?)
+            }
+        }
+    )*};
+}
+
+/// The wrapping product of two signed integers and whether it overflowed.
+macro_rules! signed_mul_overflowing {
+    // The truncating cast is the wrapping product. It overflowed iff widening
+    // it back doesn't give the full product.
+    ($l:expr, $r:expr, $t:ty, $wide:ty) => {{
+        let product = <$wide>::from($l) * <$wide>::from($r);
+        (product as $t, <$wide>::from(product as $t) != product)
+    }};
+    // Widened to `i128`, an `i64` multiply stays a scalar `imul` on x86-64, and
+    // LLVM packs each row's overflow flag into vector registers around it,
+    // which measured 0.65x of arrow-rs's checked kernel with
+    // `-C target-cpu=x86-64-v3` (apache/arrow-rs#12058).
+    ($l:expr, $r:expr, $t:ty) => {
+        $l.overflowing_mul($r)
+    };
+}
+
+signed_overflowing_op!(i8 => i16, i16 => i32, i32 => i64, i64);
+
+fn try_integer_arithmetic<T>(
+    left: &ColumnarValue,
+    right: &ColumnarValue,
+    op: MathOp,
+) -> Result<ColumnarValue, DataFusionError>
+where
+    T: ArrowPrimitiveType,
+    T::Native: OverflowingOp,
+{
+    let datum = |value: &ColumnarValue| match value {
+        ColumnarValue::Array(array) => Ok((Arc::clone(array), false)),
+        ColumnarValue::Scalar(scalar) => Ok::<_, DataFusionError>((scalar.to_array()?, true)),
+    };
+    fn primitive<T: ArrowPrimitiveType>(
+        array: &ArrayRef,
+    ) -> Result<&PrimitiveArray<T>, DataFusionError> {
+        array.as_primitive_opt::<T>().ok_or_else(|| {
+            DataFusionError::Internal(format!(
+                "try arithmetic expected {} but got {}",
+                T::DATA_TYPE,
+                array.data_type()
+            ))
+        })
     }
+    let ((l, l_s), (r, r_s)) = (datum(left)?, datum(right)?);
+    let (l, r) = (primitive::<T>(&l)?, primitive::<T>(&r)?);
+    let array = match op {
+        MathOp::Add => overflowing_op(l, l_s, r, r_s, T::Native::add_overflowing)?,
+        MathOp::Sub => overflowing_op(l, l_s, r, r_s, T::Native::sub_overflowing)?,
+        MathOp::Mul => overflowing_op(l, l_s, r, r_s, T::Native::mul_overflowing)?,
+        MathOp::Div => {
+            return Err(DataFusionError::Internal(
+                "try_integer_arithmetic doesn't divide".to_string(),
+            ))
+        }
+    };
+    if l_s && r_s {
+        Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
+            &array, 0,
+        )?))
+    } else {
+        Ok(ColumnarValue::Array(Arc::new(array)))
+    }
+}
+
+/// Applies `op` to every slot of `l` and `r`, including null slots, without
+/// branching on overflow, and makes every row that overflowed null.
+///
+/// `l_s` and `r_s` say whether each side is a scalar, held as a one-row array.
+fn overflowing_op<T, F>(
+    l: &PrimitiveArray<T>,
+    l_s: bool,
+    r: &PrimitiveArray<T>,
+    r_s: bool,
+    op: F,
+) -> Result<PrimitiveArray<T>, DataFusionError>
+where
+    T: ArrowPrimitiveType,
+    T::Native: OverflowingOp,
+    F: Fn(T::Native, T::Native) -> (T::Native, bool),
+{
+    match (l_s, r_s) {
+        (true, true) | (false, false) => {
+            if l.len() != r.len() {
+                return Err(DataFusionError::Internal(format!(
+                    "try arithmetic on arrays of length {} and {}",
+                    l.len(),
+                    r.len()
+                )));
+            }
+            let pairs = l.values().iter().zip(r.values());
+            let values = collect_overflowing(pairs.map(|(&l, &r)| op(l, r)))?;
+            let nulls = NullBuffer::union(l.nulls(), r.nulls());
+            let (l, r) = (l.values(), r.values());
+            Ok(null_overflows(values, nulls, |i| op(l[i], r[i]).1))
+        }
+        (true, false) => match (l.null_count() == 0).then(|| l.value(0)) {
+            None => Ok(PrimitiveArray::new_null(r.len())),
+            Some(l) => {
+                let values = collect_overflowing(r.values().iter().map(|&r| op(l, r)))?;
+                let (nulls, r) = (r.nulls().cloned(), r.values());
+                Ok(null_overflows(values, nulls, |i| op(l, r[i]).1))
+            }
+        },
+        (false, true) => match (r.null_count() == 0).then(|| r.value(0)) {
+            None => Ok(PrimitiveArray::new_null(l.len())),
+            Some(r) => {
+                let values = collect_overflowing(l.values().iter().map(|&l| op(l, r)))?;
+                let (nulls, l) = (l.nulls().cloned(), l.values());
+                Ok(null_overflows(values, nulls, |i| op(l[i], r).1))
+            }
+        },
+    }
+}
+
+/// Builds the array from the output of [`collect_overflowing`], with every row
+/// that overflowed set to null.
+///
+/// Only a batch where a slot overflowed recomputes the overflow of every row.
+fn null_overflows<T: ArrowPrimitiveType>(
+    (values, overflow): (Vec<T::Native>, bool),
+    nulls: Option<NullBuffer>,
+    overflowed: impl Fn(usize) -> bool,
+) -> PrimitiveArray<T> {
+    let nulls = if overflow {
+        let valid = BooleanBuffer::collect_bool(values.len(), |i| !overflowed(i));
+        NullBuffer::union(nulls.as_ref(), Some(&NullBuffer::new(valid)))
+    } else {
+        nulls
+    };
+    PrimitiveArray::new(values.into(), nulls)
+}
+
+/// Converts an allocation failure in [`collect_overflowing`].
+///
+/// One shared, out-of-line copy keeps the formatting code out of every
+/// instance of [`collect_overflowing`].
+#[cold]
+#[inline(never)]
+fn memory_error(e: TryReserveError) -> DataFusionError {
+    DataFusionError::ResourcesExhausted(e.to_string())
+}
+
+/// Collects the values of `iter`, and whether any was flagged as overflowed.
+///
+/// This intentional `inline(never)` keeps `overflow` in a register. Inlined
+/// into a large caller under thin LTO, LLVM can keep the flag in memory and
+/// load and store it on every row, which serializes the loop and keeps it
+/// from vectorizing (apache/arrow-rs#12058). Unlike arrow-rs, this collects
+/// with `extend` instead of an `unsafe` loop over the spare capacity, because
+/// every instance here keeps the flag in a register with `extend` in release
+/// builds for `neoverse-n1` and `x86-64-v3`. All but `i64` `mul` vectorize.
+#[inline(never)]
+fn collect_overflowing<N>(
+    iter: impl ExactSizeIterator<Item = (N, bool)>,
+) -> Result<(Vec<N>, bool), DataFusionError> {
+    let mut values = Vec::new();
+    values.try_reserve_exact(iter.len()).map_err(memory_error)?;
+    let mut overflow = false;
+    values.extend(iter.map(|(value, overflowed)| {
+        overflow |= overflowed;
+        value
+    }));
+    Ok((values, overflow))
 }
 
 fn integer_type_name(data_type: &DataType) -> Result<&'static str, DataFusionError> {
@@ -344,30 +543,36 @@ fn checked_arithmetic_internal(
         return ansi_arithmetic_kernel(left, right, op, data_type);
     }
 
-    // Materialize operands for Try-mode and float division
+    if op != MathOp::Div {
+        match data_type {
+            DataType::Int8 => return try_integer_arithmetic::<Int8Type>(left, right, op),
+            DataType::Int16 => return try_integer_arithmetic::<Int16Type>(left, right, op),
+            DataType::Int32 => return try_integer_arithmetic::<Int32Type>(left, right, op),
+            DataType::Int64 => return try_integer_arithmetic::<Int64Type>(left, right, op),
+            _ => {}
+        }
+    }
+
+    // Materialize operands for division
     let arrays = ColumnarValue::values_to_arrays(args)?;
     let (left_arr, right_arr) = (&arrays[0], &arrays[1]);
 
     let result_array = match data_type {
-        DataType::Int8 => try_arithmetic_kernel(
+        DataType::Int8 => try_div_kernel(
             left_arr.as_primitive::<Int8Type>(),
             right_arr.as_primitive::<Int8Type>(),
-            op,
         ),
-        DataType::Int16 => try_arithmetic_kernel(
+        DataType::Int16 => try_div_kernel(
             left_arr.as_primitive::<Int16Type>(),
             right_arr.as_primitive::<Int16Type>(),
-            op,
         ),
-        DataType::Int32 => try_arithmetic_kernel(
+        DataType::Int32 => try_div_kernel(
             left_arr.as_primitive::<Int32Type>(),
             right_arr.as_primitive::<Int32Type>(),
-            op,
         ),
-        DataType::Int64 => try_arithmetic_kernel(
+        DataType::Int64 => try_div_kernel(
             left_arr.as_primitive::<Int64Type>(),
             right_arr.as_primitive::<Int64Type>(),
-            op,
         ),
         DataType::Float16 if op == MathOp::Div => {
             if is_ansi_mode {
@@ -376,10 +581,9 @@ fn checked_arithmetic_internal(
                     right_arr.as_primitive::<Float16Type>(),
                 )
             } else {
-                try_arithmetic_kernel(
+                try_div_kernel(
                     left_arr.as_primitive::<Float16Type>(),
                     right_arr.as_primitive::<Float16Type>(),
-                    op,
                 )
             }
         }
@@ -390,10 +594,9 @@ fn checked_arithmetic_internal(
                     right_arr.as_primitive::<Float32Type>(),
                 )
             } else {
-                try_arithmetic_kernel(
+                try_div_kernel(
                     left_arr.as_primitive::<Float32Type>(),
                     right_arr.as_primitive::<Float32Type>(),
-                    op,
                 )
             }
         }
@@ -404,10 +607,9 @@ fn checked_arithmetic_internal(
                     right_arr.as_primitive::<Float64Type>(),
                 )
             } else {
-                try_arithmetic_kernel(
+                try_div_kernel(
                     left_arr.as_primitive::<Float64Type>(),
                     right_arr.as_primitive::<Float64Type>(),
-                    op,
                 )
             }
         }
@@ -424,6 +626,8 @@ fn checked_arithmetic_internal(
 mod tests {
     use super::*;
     use arrow::array::{Float64Array, Int32Array};
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
 
     fn int32_args(left: Vec<Option<i32>>, right: Vec<Option<i32>>) -> Vec<ColumnarValue> {
         vec![
@@ -700,6 +904,192 @@ mod tests {
         }
         check!(Int8Type, i8);
         check!(Int16Type, i16);
+    }
+
+    /// Checks every row of a try-mode result against exact `i128` arithmetic: the row is null
+    /// when either operand is null or the exact result doesn't fit `T`.
+    fn check_try_against_i128<T>(left: ColumnarValue, right: ColumnarValue, op: MathOp, len: usize)
+    where
+        T: ArrowPrimitiveType,
+        T::Native: Into<i128> + TryFrom<i128>,
+    {
+        let args = [left, right];
+        let result = checked_arithmetic_internal(&args, &T::DATA_TYPE, op, EvalMode::Try)
+            .unwrap()
+            .into_array(len)
+            .unwrap();
+        let result = result.as_primitive::<T>();
+        assert_eq!(result.len(), len);
+        let [l, r] = args.map(|a| a.into_array(len).unwrap());
+        let (l, r) = (l.as_primitive::<T>(), r.as_primitive::<T>());
+        for i in 0..len {
+            let expected = l
+                .is_valid(i)
+                .then(|| l.value(i).into())
+                .and_then(|a: i128| {
+                    let b: i128 = r.is_valid(i).then(|| r.value(i).into())?;
+                    let exact = match op {
+                        MathOp::Add => a + b,
+                        MathOp::Sub => a - b,
+                        MathOp::Mul => a * b,
+                        MathOp::Div => unreachable!(),
+                    };
+                    T::Native::try_from(exact).ok()
+                });
+            let actual = result.is_valid(i).then(|| result.value(i));
+            assert_eq!(
+                actual.map(Into::into),
+                expected.map(Into::into),
+                "{:?} {op:?} row {i}: {:?} and {:?}",
+                T::DATA_TYPE,
+                l.is_valid(i).then(|| l.value(i).into()),
+                r.is_valid(i).then(|| r.value(i).into()),
+            );
+        }
+    }
+
+    fn native<T: ArrowPrimitiveType>(v: i128) -> T::Native
+    where
+        T::Native: TryFrom<i128>,
+    {
+        T::Native::try_from(v).ok().unwrap()
+    }
+
+    fn type_bounds<T: ArrowPrimitiveType>() -> (i128, i128) {
+        let bits = 8 * std::mem::size_of::<T::Native>() as u32;
+        (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
+    }
+
+    fn try_overflow_cases<T>(rng: &mut StdRng)
+    where
+        T: ArrowPrimitiveType,
+        T::Native: Into<i128> + TryFrom<i128>,
+    {
+        let (min, max) = type_bounds::<T>();
+        let scalar = |v: Option<i128>| {
+            ColumnarValue::Scalar(
+                ScalarValue::new_primitive::<T>(v.map(native::<T>), &T::DATA_TYPE).unwrap(),
+            )
+        };
+        let array = |v: &[Option<i128>]| {
+            ColumnarValue::Array(Arc::new(PrimitiveArray::<T>::from_iter(
+                v.iter().map(|v| v.map(native::<T>)),
+            )) as ArrayRef)
+        };
+
+        // Every pair of edge values, with no null mask, in each layout.
+        let mut pool = vec![min, min + 1, -2, -1, 0, 1, 2, max - 1, max];
+        pool.extend((0..7).map(|_| rng.random_range(min..=max)));
+        let (ls, rs): (Vec<_>, Vec<_>) = pool
+            .iter()
+            .flat_map(|&a| pool.iter().map(move |&b| (Some(a), Some(b))))
+            .unzip();
+        let (ls, rs) = (array(&ls), array(&rs));
+        let pool_array = array(&pool.iter().copied().map(Some).collect::<Vec<_>>());
+        let n = pool.len();
+        for op in [MathOp::Add, MathOp::Sub, MathOp::Mul] {
+            check_try_against_i128::<T>(ls.clone(), rs.clone(), op, n * n);
+            for &v in &pool {
+                check_try_against_i128::<T>(scalar(Some(v)), pool_array.clone(), op, n);
+                check_try_against_i128::<T>(pool_array.clone(), scalar(Some(v)), op, n);
+                for &w in &pool {
+                    check_try_against_i128::<T>(scalar(Some(v)), scalar(Some(w)), op, 1);
+                }
+            }
+            // A null scalar makes every row null.
+            check_try_against_i128::<T>(scalar(None), pool_array.clone(), op, n);
+            check_try_against_i128::<T>(pool_array.clone(), scalar(None), op, n);
+            check_try_against_i128::<T>(scalar(None), scalar(Some(1)), op, 1);
+            let empty = array(&[]);
+            check_try_against_i128::<T>(empty.clone(), empty.clone(), op, 0);
+            check_try_against_i128::<T>(empty.clone(), scalar(Some(1)), op, 0);
+            check_try_against_i128::<T>(scalar(Some(1)), empty.clone(), op, 0);
+            check_try_against_i128::<T>(empty, scalar(None), op, 0);
+        }
+
+        // One overflowing row moved through a sliced batch of 300 rows, valid and null, in each
+        // layout. The arrays hold small random values elsewhere. In the null case, the other null
+        // slots hold a value that overflows too, so some batches overflow only under nulls.
+        const LEN: usize = 300;
+        const OFFSET: usize = 5;
+        for op in [MathOp::Add, MathOp::Sub, MathOp::Mul] {
+            // (left, right) pairs that overflow. The filler, in [-10, 10], doesn't overflow with
+            // the scalar side of either pair.
+            let (array_left, scalar_left) = match op {
+                MathOp::Add => ((max, 1), (1, max)),
+                MathOp::Sub => ((min, 1), (-2, max)),
+                MathOp::Mul => ((max, 2), (2, max)),
+                MathOp::Div => unreachable!(),
+            };
+            for k in 0..LEN {
+                for null_row in [false, true] {
+                    let side = |overflow: i128, rng: &mut StdRng| {
+                        let mut values = Vec::with_capacity(LEN + OFFSET + 1);
+                        let mut valid = Vec::with_capacity(LEN + OFFSET + 1);
+                        for i in 0..LEN + OFFSET + 1 {
+                            let null = null_row && (i == k + OFFSET || rng.random_bool(0.1));
+                            values.push(if i == k + OFFSET || null {
+                                overflow
+                            } else {
+                                rng.random_range(-10..=10)
+                            });
+                            valid.push(!null);
+                        }
+                        let array = PrimitiveArray::<T>::new(
+                            values.into_iter().map(native::<T>).collect(),
+                            Some(NullBuffer::from(valid)),
+                        )
+                        .slice(OFFSET, LEN);
+                        ColumnarValue::Array(Arc::new(array) as ArrayRef)
+                    };
+                    let (a, b) = array_left;
+                    let (l, r) = (side(a, rng), side(b, rng));
+                    check_try_against_i128::<T>(l.clone(), r, op, LEN);
+                    check_try_against_i128::<T>(l, scalar(Some(b)), op, LEN);
+                    let (a, b) = scalar_left;
+                    let r = side(b, rng);
+                    check_try_against_i128::<T>(scalar(Some(a)), r, op, LEN);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_try_invalid_operands_error() {
+        let int32 = |v: Vec<i32>| ColumnarValue::Array(Arc::new(Int32Array::from(v)) as ArrayRef);
+        for op in [MathOp::Add, MathOp::Sub, MathOp::Mul] {
+            let lengths = [int32(vec![1, 2]), int32(vec![1])];
+            assert!(
+                checked_arithmetic_internal(&lengths, &DataType::Int32, op, EvalMode::Try).is_err()
+            );
+            let types = [int32(vec![1]), int32(vec![2])];
+            assert!(
+                checked_arithmetic_internal(&types, &DataType::Int64, op, EvalMode::Try).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn test_try_scalar_operands_return_scalar() {
+        for (l, expected) in [(1, Some(3)), (i32::MAX, None)] {
+            let args = [
+                ColumnarValue::Scalar(ScalarValue::Int32(Some(l))),
+                ColumnarValue::Scalar(ScalarValue::Int32(Some(2))),
+            ];
+            match checked_add(&args, &DataType::Int32, EvalMode::Try).unwrap() {
+                ColumnarValue::Scalar(ScalarValue::Int32(v)) => assert_eq!(v, expected),
+                other => panic!("expected an Int32 scalar, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_try_integer_arithmetic_matches_i128() {
+        let mut rng = StdRng::seed_from_u64(42);
+        try_overflow_cases::<Int8Type>(&mut rng);
+        try_overflow_cases::<Int16Type>(&mut rng);
+        try_overflow_cases::<Int32Type>(&mut rng);
+        try_overflow_cases::<Int64Type>(&mut rng);
     }
 
     #[test]
