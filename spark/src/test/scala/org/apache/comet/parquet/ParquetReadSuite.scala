@@ -3394,4 +3394,24 @@ class ParquetReadV1Suite extends ParquetReadSuite with AdaptiveSparkPlanHelper {
     }
   }
 
+  test("dates and timestamps written with the legacy calendar are rebased") {
+    withTempPath { dir =>
+      withSQLConf(
+        CometConf.COMET_ENABLED.key -> "false",
+        SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key -> "LEGACY",
+        SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key -> "TIMESTAMP_MICROS",
+        SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+        spark
+          .sql("""SELECT cast(s AS date) d, cast(s AS timestamp) ts
+              |FROM VALUES ('1000-01-01 12:34:56'), ('1990-01-01 12:34:56') AS v(s)""".stripMargin)
+          .write
+          .parquet(dir.getCanonicalPath)
+      }
+      val df = spark.read.parquet(dir.getCanonicalPath)
+      checkSparkAnswerAndOperator(df)
+      checkSparkAnswerAndOperator(df.where("d = date'1000-01-01'"))
+      checkSparkAnswerAndOperator(df.selectExpr("min(d)", "min(ts)"))
+    }
+  }
+
 }

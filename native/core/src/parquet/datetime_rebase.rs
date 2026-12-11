@@ -997,6 +997,12 @@ impl SparkDatetimeRebaseExpr {
         }
     }
 
+    /// Whether `v` overflows once converted to microseconds. Spark converts a millisecond
+    /// timestamp before it rebases, so such a value is left for the cast above to reject.
+    fn overflows_micros(v: i64, units_per_second: i64) -> bool {
+        units_per_second < 1_000_000 && v.checked_mul(1_000_000 / units_per_second).is_none()
+    }
+
     fn rebase_timestamp_array<T: ArrowTimestampType>(
         &self,
         array: &PrimitiveArray<T>,
@@ -1013,10 +1019,16 @@ impl SparkDatetimeRebaseExpr {
         let rebased: PrimitiveArray<T> = match policy {
             RebasePolicy::Corrected => unreachable!("handled above"),
             RebasePolicy::Legacy(WriterTimeZone::Utc) => arrow::compute::try_unary(array, |v| {
+                if Self::overflows_micros(v, units_per_second) {
+                    return Ok(v);
+                }
                 self.rebase_timestamp_utc(v, units_per_second * 86_400)
             })?,
             RebasePolicy::Legacy(WriterTimeZone::OtherOrUnknown) => {
                 arrow::compute::try_unary(array, |v| {
+                    if Self::overflows_micros(v, units_per_second) {
+                        return Ok(v);
+                    }
                     self.check_ancient_timestamp(
                         v,
                         units_per_second,
@@ -1026,6 +1038,9 @@ impl SparkDatetimeRebaseExpr {
                 })?
             }
             RebasePolicy::CheckAncient => arrow::compute::try_unary(array, |v| {
+                if Self::overflows_micros(v, units_per_second) {
+                    return Ok(v);
+                }
                 self.check_ancient_timestamp(
                     v,
                     units_per_second,
