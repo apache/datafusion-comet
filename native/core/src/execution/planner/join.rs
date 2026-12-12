@@ -47,11 +47,12 @@ use datafusion::{
     },
 };
 use datafusion_comet_operators::{
-    CometFilterExec, CometProjectionExec, MembershipKeyReductionExec,
+    CometFilterExec, CometProjectionExec, MembershipKeyReductionExec, SortInputCoalesceExec,
+    SortMergeFallback, SpillingHashJoinConfig, SpillingHashJoinExec,
 };
 use datafusion_comet_proto::{
     spark_expression::Expr,
-    spark_operator::{operator::OpStruct, BuildSide, JoinType, Operator},
+    spark_operator::{operator::OpStruct, BuildSide, HashJoin, JoinType, Operator},
 };
 use datafusion_datasource::{file_scan_config::FileScanConfig, source::DataSourceExec};
 use itertools::Itertools;
@@ -168,6 +169,7 @@ impl OperatorBuilder for HashJoinBuilder {
                 join.dynamic_filter_enabled && !join.null_aware_anti_join,
                 planner.session_ctx.copied_config().options(),
             )?;
+            let hash_join = PhysicalPlanner::apply_spilling_hash_join(hash_join, join)?;
             Ok((
                 scans,
                 shuffle_scans,
@@ -184,6 +186,8 @@ impl OperatorBuilder for HashJoinBuilder {
                 join.dynamic_filter_enabled,
                 planner.session_ctx.copied_config().options(),
             )?;
+            let swapped_hash_join =
+                PhysicalPlanner::apply_spilling_hash_join(swapped_hash_join, join)?;
 
             let mut additional_native_plans = vec![];
             if swapped_hash_join.is::<ProjectionExec>() {
@@ -208,6 +212,30 @@ impl OperatorBuilder for HashJoinBuilder {
 /// Builder for `SortMergeJoin`.
 pub struct SortMergeJoinBuilder;
 
+/// Whether another Spark consumer in this task holds execution memory, so that a native request
+/// Comet's fair share does not stop would make Spark spill it. A best-effort check that runs once
+/// at first execution, after input iterator construction; it cannot see consumers that allocate
+/// later. False outside a Spark task.
+pub(super) fn other_spark_consumer_holds_memory(
+    planner: &PhysicalPlanner,
+) -> Result<bool, CometError> {
+    let Some(context) = &planner.task_context else {
+        return Ok(false);
+    };
+    JVMClasses::with_env(|env| -> Result<bool, CometError> {
+        let result = env.call_static_method(
+            jni::jni_str!("org/apache/comet/CometExecIterator"),
+            jni::jni_str!("hasOtherExecutionMemory"),
+            jni::jni_sig!("(Lorg/apache/spark/TaskContext;)Z"),
+            &[JValue::Object(context.as_obj())],
+        );
+        if let Some(error) = check_exception(env)? {
+            return Err(error);
+        }
+        Ok(result?.z()?)
+    })
+}
+
 /// Spark identifies the shuffle input. Check the actual sort and its key before replacing its child.
 fn reduce_before_sort(
     planner: &PhysicalPlanner,
@@ -225,7 +253,13 @@ fn reduce_before_sort(
     if sort.fetch().is_some() {
         return Ok(None);
     }
-    let input = sort.input();
+    // A coalescer stays above the reducer, which forwards short blocks it cannot reduce
+    // unchanged.
+    let coalescer = sort
+        .input()
+        .is::<SortInputCoalesceExec>()
+        .then(|| Arc::clone(sort.input()));
+    let input = SortInputCoalesceExec::unwrap_input(sort.input());
     let ([(_, key)], [options]) = (params.join_on.as_mut_slice(), sort_options) else {
         return Ok(None);
     };
@@ -242,29 +276,14 @@ fn reduce_before_sort(
     }
     // A smaller sort reservation can pass Comet's fair-share limit and reach Spark's
     // acquireExecutionMemory, spilling a resident JVM consumer where the unreduced sort
-    // would have spilled natively. This best-effort check runs once at first execution,
-    // after input iterator construction; it cannot cover consumers that allocate later.
-    if let Some(context) = &planner.task_context {
-        let occupied = JVMClasses::with_env(|env| -> Result<bool, CometError> {
-            let result = env.call_static_method(
-                jni::jni_str!("org/apache/comet/CometExecIterator"),
-                jni::jni_str!("hasOtherExecutionMemory"),
-                jni::jni_sig!("(Lorg/apache/spark/TaskContext;)Z"),
-                &[JValue::Object(context.as_obj())],
-            );
-            if let Some(error) = check_exception(env)? {
-                return Err(error);
-            }
-            Ok(result?.z()?)
-        })?;
-        if occupied {
-            log::debug!(
-                "Skipping semi-join right-key reduction before sort {}: another Spark \
-                 consumer holds execution memory in this task",
-                right.plan_id
-            );
-            return Ok(None);
-        }
+    // would have spilled natively.
+    if other_spark_consumer_holds_memory(planner)? {
+        log::debug!(
+            "Skipping semi-join right-key reduction before sort {}: another Spark \
+             consumer holds execution memory in this task",
+            right.plan_id
+        );
+        return Ok(None);
     }
     // A projected FFI column can keep the entire imported batch alive while the
     // sort only accounts for that column. Successful reductions already copy via take.
@@ -287,8 +306,16 @@ fn reduce_before_sort(
     };
     let reducer: Arc<dyn ExecutionPlan> =
         Arc::new(MembershipKeyReductionExec::new(input).with_bypass_copy(copy_bypassed_keys));
+    // The rebuilt coalescer shares the metrics the sort already reports.
+    let sort_input = match coalescer {
+        Some(coalescer) => coalescer.replace_children(
+            vec![Arc::clone(&reducer)],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )?,
+        None => Arc::clone(&reducer),
+    };
     let sort = Arc::new(
-        SortExec::new(ordering, Arc::clone(&reducer))
+        SortExec::new(ordering, sort_input)
             .with_preserve_partitioning(sort.preserve_partitioning()),
     );
     right.native_plan = sort;
@@ -633,6 +660,45 @@ impl PhysicalPlanner {
             (Some(child), None) => Self::keeps_source_order(child),
             _ => false,
         }
+    }
+
+    /// Runs a shuffled hash join with `SpillingHashJoinExec` when the serde asked for it, after
+    /// the build side is final. A projection that `swap_inputs` emitted stays above it. A join
+    /// with a runtime filter keeps the filter instead, because an inner join's filter would cover
+    /// only the buckets it holds.
+    fn apply_spilling_hash_join(
+        plan: Arc<dyn ExecutionPlan>,
+        join: &HashJoin,
+    ) -> Result<Arc<dyn ExecutionPlan>, ExecutionError> {
+        if !join.spill_enabled || join.null_aware_anti_join || join.dynamic_filter_enabled {
+            return Ok(plan);
+        }
+        if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
+            let child = Self::apply_spilling_hash_join(Arc::clone(projection.input()), join)?;
+            return Ok(plan.replace_children(
+                vec![child],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )?);
+        }
+        let Some(hash_join) = plan.downcast_ref::<HashJoinExec>() else {
+            return Ok(plan);
+        };
+        let config = SpillingHashJoinConfig {
+            max_build_buffer_bytes: usize::try_from(join.spill_max_build_buffer_bytes)
+                .ok()
+                .filter(|bytes| *bytes > 0),
+            sort_merge_fallback: join.spill_sort_merge_fallback.then(|| {
+                if join.spill_sort_merge_fallback_always {
+                    SortMergeFallback::always()
+                } else {
+                    SortMergeFallback::default()
+                }
+            }),
+        };
+        Ok(match SpillingHashJoinExec::try_new(hash_join, config)? {
+            Some(spilling) => Arc::new(spilling),
+            None => plan,
+        })
     }
 
     /// Attach after choosing the final build side, including the projection emitted
