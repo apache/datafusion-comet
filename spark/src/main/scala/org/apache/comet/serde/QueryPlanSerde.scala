@@ -1583,13 +1583,16 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
    * (https://github.com/apache/datafusion-comet/issues/7246). Under ANSI any key that
    * `cannotFail` does not accept counts. Otherwise a key counts when `raisesInAnyMode` flags it,
    * or when it holds a node still in ANSI mode that `cannotFail` does not accept, such as `b + 1`
-   * in the ordering of a view created with ANSI on.
+   * in the ordering of a view created with ANSI on. A key for which `evaluatedOnEveryRow` holds
+   * does not count, because Spark has already evaluated it for every row before sorting.
    */
-  def laterSortKeyThatCanFail(sortOrder: Seq[SortOrder]): Option[SortOrder] = {
+  def laterSortKeyThatCanFail(
+      sortOrder: Seq[SortOrder],
+      evaluatedOnEveryRow: Expression => Boolean = _ => false): Option[SortOrder] = {
     val canFail: Expression => Boolean =
       if (SQLConf.get.ansiEnabled) e => !cannotFail(e)
       else e => raisesInAnyMode(e) || e.exists(n => hasAnsiEvalMode(n) && !cannotFail(n))
-    sortOrder.drop(1).find(s => canFail(s.child))
+    sortOrder.drop(1).find(s => canFail(s.child) && !evaluatedOnEveryRow(s.child))
   }
 
   /**

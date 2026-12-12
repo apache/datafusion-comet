@@ -110,9 +110,13 @@ ordering of a view created with ANSI on. In either mode,
 `spark.comet.operator.TakeOrderedAndProjectExec.allowIncompatible=true` runs such a TopK in
 Comet. With ANSI off, a later key that casts to or from a timestamp runs in Comet, and like any
 other expression it can raise for a year beyond what Comet's timestamp casts support
-([#7471](https://github.com/apache/datafusion-comet/issues/7471)). A sort without a `LIMIT` that
-has no exchange beneath it, such as `SORT BY`, still runs in Comet and can raise such an error
-([#7470](https://github.com/apache/datafusion-comet/issues/7470)).
+([#7471](https://github.com/apache/datafusion-comet/issues/7471)). A sort without a `LIMIT`
+follows the same rules, since Spark's sorter also evaluates a later key only when the earlier keys
+tie ([#7470](https://github.com/apache/datafusion-comet/issues/7470)). The exception is a later key
+that the exchange beneath the sort already computes for every row, such as a key of the range
+exchange beneath a global `ORDER BY` over several partitions: Spark evaluates it for every row too,
+so the sort stays in Comet. `spark.comet.operator.SortExec.allowIncompatible=true` runs such a sort
+in Comet.
 
 ## Hash Aggregation
 
