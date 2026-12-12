@@ -67,8 +67,8 @@
 //! tells INT96 timestamp columns from INT64 ones after both were coerced to the same arrow type.
 //! The rebuild happens once per file per cache lifetime (later opens find the stamp already
 //! present); encrypted opens are left untouched because the parquet API cannot carry a file
-//! decryptor across the rebuild. `FileMetadataCache` is keyed by object path and shared by every
-//! scan of one `RuntimeEnv`, so a plain (non-stamping) scan of the same file in the same plan sees
+//! decryptor across the rebuild. `FileMetadataCache` is keyed by store and object path and shared by
+//! every scan of one `RuntimeEnv`, so a plain (non-stamping) scan of the same file in the same plan sees
 //! the stamped copy too; nothing outside the rebase path reads the key, and the copy is otherwise
 //! identical.
 //!
