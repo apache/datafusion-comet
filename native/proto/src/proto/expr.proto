@@ -217,6 +217,8 @@ message Avg {
   DataType datatype = 2;
   DataType sum_datatype = 3;
   EvalMode eval_mode = 4;
+  // Nonzero only for a grouped partial over this many disjoint integral ranges.
+  uint32 range_count = 5;
 }
 
 message First {

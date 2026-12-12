@@ -757,7 +757,15 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
             .map(_.asInstanceOf[CometOperatorSerde[SparkPlan]])
           handler match {
             case Some(handler) =>
-              return convertToComet(op, handler).getOrElse(op)
+              val converted = convertToComet(op, handler).getOrElse(op)
+              (op, converted) match {
+                case (agg: HashAggregateExec, _: CometHashAggregateExec)
+                    if CometConf.COMET_EXEC_AGGREGATE_DISJOINT_RANGES_ENABLED.get(conf) =>
+                  return DisjointRangeAggregate
+                    .rewrite(agg, queryStagePrep, p => convertToComet(p, allExecs(p.getClass)))
+                    .getOrElse(converted)
+                case _ => return converted
+              }
             case _ =>
           }
         }

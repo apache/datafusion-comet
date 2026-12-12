@@ -259,6 +259,42 @@ skipping more likely. These settings only tune eligible plans. They cannot enabl
 while `spark.comet.exec.aggregate.skipPartial.enabled` is `false`, or for unsupported
 accumulators and modes.
 
+## Counting and Averaging Across Disjoint Ranges
+
+When a query computes the same aggregates for several disjoint integer ranges,
+Comet can classify each row once and update only the matching range. Enable
+`spark.comet.exec.aggregate.disjointRanges.enabled` to try this optimization.
+It is disabled by default.
+
+For example, suppose `readings` has two `INT` columns, `temperature` and `power`.
+This query counts readings and averages power in two temperature ranges.
+
+```sql
+SELECT count(*) FILTER (WHERE cold), avg(power) FILTER (WHERE cold),
+       count(*) FILTER (WHERE warm), avg(power) FILTER (WHERE warm)
+FROM (
+  SELECT power,
+         (temperature BETWEEN 0 AND 9) <=> true AS cold,
+         (temperature BETWEEN 10 AND 19) <=> true AS warm
+  FROM readings
+  WHERE ((temperature BETWEEN 0 AND 9) <=> true)
+     OR ((temperature BETWEEN 10 AND 19) <=> true)
+);
+```
+
+In the physical plan, look for a partial aggregate grouped by `rangeBucket`
+and a local `PartialMerge`. Each task restores the original buffer order before
+the shuffle. An empty range still produces a count of zero and a null average.
+The local merge can cost more than it saves on small inputs.
+
+The plan must project the range tests as columns and filter the input to exactly
+their union. Gaps are allowed. Overlaps, additional predicates and distinct aggregates
+keep the original plan. Supported averages take a `TINYINT`, `SMALLINT` or `INT`
+column, or an unscaled decimal of precision at most nine. For averages, Comet keeps
+one running sum per range until the task finishes. This preserves the order in which
+the original Comet aggregate adds batch subtotals. If a batch has more than 4,194,304
+rows, Comet filters and sums each range separately to preserve rounding within that batch.
+
 ## MIN/MAX Reader Filtering
 
 For a Parquet table `events` with a `BIGINT` column `event_id`, enable reader filtering before
