@@ -78,23 +78,13 @@ case class CometLanceNativeScanExec(
       reportScanInputMetrics = true)
   }
 
-  override def convertBlock(): CometLanceNativeScanExec = {
-    val newSerializedPlan = if (serializedPlanOpt.isEmpty) {
-      SerializedPlan(Some(CometExec.serializeNativePlan(nativeOp)))
-    } else {
-      serializedPlanOpt
-    }
-
-    CometLanceNativeScanExec(nativeOp, output, originalPlan, newSerializedPlan, lanceDescriptor)
-  }
-
   override protected def doCanonicalize(): CometLanceNativeScanExec = {
     CometLanceNativeScanExec(
       nativeOp,
       output.map(QueryPlan.normalizeExpressions(_, output)),
       null,
       SerializedPlan(None),
-      lanceDescriptor)
+      lanceDescriptor.copy(common = lanceDescriptor.common.toBuilder.clearScanId().build()))
   }
 
   override def stringArgs: Iterator[Any] =
@@ -102,12 +92,12 @@ case class CometLanceNativeScanExec(
 
   override def equals(obj: Any): Boolean = obj match {
     case other: CometLanceNativeScanExec =>
-      this.sourceKey == other.sourceKey &&
+      this.lanceDescriptor == other.lanceDescriptor &&
       this.output == other.output &&
       this.serializedPlanOpt == other.serializedPlanOpt
     case _ => false
   }
 
   override def hashCode(): Int =
-    Objects.hash(sourceKey, output.asJava, serializedPlanOpt)
+    Objects.hash(lanceDescriptor, output.asJava, serializedPlanOpt)
 }

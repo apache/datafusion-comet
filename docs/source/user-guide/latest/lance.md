@@ -19,10 +19,17 @@ under the License.
 
 # Lance scans
 
-The optional Lance driver accepts partitions planned by the Lance Spark 0.9.0 connector.
-Set `spark.comet.scan.lanceNative.enabled` to `true` to use a Rust reader for supported
-scans. The setting defaults to `false`. When the loaded Comet native library does not
-provide the Lance reader, the scan falls back to Spark and uses the connector's reader.
+The optional Lance driver uses the input partitions planned by Lance Spark 0.9.0.
+Follow the [driver build instructions](https://github.com/apache/datafusion-comet/blob/main/contrib/lance/README.md)
+and add the driver JAR alongside Comet and the Lance Spark connector. If the loaded
+`libcomet` lacks the `lance-reader` capability, Spark keeps the connector's scan
+even when the setting below is enabled.
 
-<!--BEGIN:CONFIG_TABLE[lance]-->
-<!--END:CONFIG_TABLE-->
+## Configuration
+
+<!-- The docs build runs without the Lance module. LanceScanSuite checks this table. -->
+<!-- prettier-ignore-start -->
+| Config | Description | Default Value |
+|--------|-------------|---------------|
+| `spark.comet.scan.lanceNative.enabled` | Use the native Lance reader for supported scans when the loaded libcomet provides it. | false |
+<!-- prettier-ignore-end -->

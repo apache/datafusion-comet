@@ -30,10 +30,3 @@ The resulting `comet-contrib-lance-spark4.1_2.13-1.4.0-SNAPSHOT.jar` contains th
 driver classes and service registrations. Spark supplies Comet and Lance Spark on
 the classpath. CI builds and tests this module against Comet main. Loading the JAR
 alongside standard Comet also lets us verify fallback to the Lance Spark reader.
-
-The [reader bundle build](https://github.com/wirybeaver/datafusion-comet/pull/1)
-compiles this driver module against its pinned Comet 1.2.0 release. Maven merges the
-classes and service registrations from that 1.2.0 driver JAR into the bundle along
-with Comet and the reader-enabled `libcomet`. To run it, supply the bundle JAR and
-the Lance Spark connector JAR. Building the bundle requires no separate build of
-the main-branch driver JAR.
