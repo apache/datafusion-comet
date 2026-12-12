@@ -603,7 +603,12 @@ impl<T: PartitionWriter> MultiPartitionShuffleRepartitioner<T> {
         let buffered_batches = std::mem::take(&mut self.buffered_batches);
         let empty = self.partition_indices.empty_like();
         let indices = std::mem::replace(&mut self.partition_indices, empty);
-        PartitionedBatchesProducer::new(buffered_batches, indices, self.batch_size)
+        let mut producer =
+            PartitionedBatchesProducer::new(buffered_batches, indices, self.batch_size);
+        let mut timer = self.metrics.interleave_time.timer();
+        producer.reserve_utf8(&self.reservation);
+        timer.stop();
+        producer
     }
 
     pub(crate) fn spill(&mut self, unreserved_bytes: usize) -> datafusion::common::Result<()> {
@@ -623,7 +628,9 @@ impl<T: PartitionWriter> MultiPartitionShuffleRepartitioner<T> {
             let write_result = {
                 let partitioned_batches = self.partitioned_batches();
                 // Build the batch-ref slice once and share it across all partitions.
+                let mut timer = self.metrics.interleave_time.timer();
                 let batch_refs = partitioned_batches.batch_refs();
+                timer.stop();
                 (0..num_output_partitions).try_for_each(|partition_id| {
                     self.partition_writer.write(
                         partition_id,
@@ -691,7 +698,9 @@ impl<T: PartitionWriter> ShufflePartitioner for MultiPartitionShuffleRepartition
             let num_output_partitions = self.partition_indices.num_partitions();
 
             // Build the batch-ref slice once and share it across all partitions.
+            let mut timer = self.metrics.interleave_time.timer();
             let batch_refs = partitioned_batches.batch_refs();
+            timer.stop();
             #[allow(clippy::needless_range_loop)]
             for i in 0..num_output_partitions {
                 self.partition_writer.finish_partition(
