@@ -29,7 +29,7 @@ import org.apache.logging.log4j.{Level, LogManager}
 import org.apache.logging.log4j.core.LoggerContext
 import org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.parquet.hadoop.util.HadoopInputFile
-import org.apache.spark.{SparkException, TaskContext}
+import org.apache.spark.{SparkConf, SparkException, TaskContext}
 import org.apache.spark.memory.{MemoryConsumer, MemoryMode}
 import org.apache.spark.sql.{Column, CometTestBase, DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
@@ -53,7 +53,7 @@ import org.apache.spark.sql.types.{ArrayType, DoubleType, IntegerType, LongType,
 
 import org.apache.comet.{CometConf, CometExecIterator, CometExplainInfo, ExtendedExplainInfo}
 import org.apache.comet.CometSparkSessionExtensions.{hasFallbackReason, isSpark40Plus}
-import org.apache.comet.rules.CometShuffledHashJoinStrategy
+import org.apache.comet.rules.{CometExecRule, CometShuffledHashJoinStrategy}
 import org.apache.comet.serde.OperatorOuterClass
 import org.apache.comet.shims.ShimJoinHints
 
@@ -3480,6 +3480,128 @@ class CometJoinSuite extends CometTestBase {
     }
   }
 
+  test("a native sort over an inner hash join with a sorted build side still sorts") {
+    // The build side is sorted by (id, y) for the native window, and the probe reads a cache
+    // sorted by k. Spark's join reports only k, so Spark keeps the sort by (k, y) above it. Each
+    // probe row of a key repeats the build rows of that key, so the join's output is not in
+    // (k, y) order, and the native sort must not take it to be.
+    withSQLConf(
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+      SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+      CometConf.COMET_EXEC_RANGE_ENABLED.key -> "true",
+      CometConf.COMET_EXEC_IN_MEMORY_CACHE_ENABLED.key -> "false",
+      CometConf.COMET_CONVERT_FROM_IN_MEMORY_CACHE_ENABLED.key -> "true",
+      CometConf.COMET_FORCE_SHJ_MAX_BUILD_SIZE.key -> "-1") {
+      val cached = spark
+        .range(2000)
+        .selectExpr("id % 20 AS k", "id AS v")
+        .repartition(2, $"k")
+        .sortWithinPartitions("k")
+        .cache()
+      try {
+        cached.count()
+        def df: DataFrame = {
+          val build = spark
+            .range(200)
+            .selectExpr("id % 20 AS id", "id AS y")
+            .selectExpr("id", "y", "row_number() OVER (PARTITION BY id ORDER BY y) AS rn")
+          cached
+            .join(build.hint("shuffle_hash"), $"k" === $"id")
+            .select("k", "y", "rn")
+            .sortWithinPartitions("k", "y")
+        }
+        def partitions(): Seq[Seq[(Long, Long, Int)]] =
+          df.queryExecution.toRdd
+            .map(row => (row.getLong(0), row.getLong(1), row.getInt(2)))
+            .glom()
+            .collect()
+            .map(_.toSeq)
+            .toSeq
+        for {
+          force <- Seq(true, false)
+          spill <- Seq(false, true)
+        } {
+          withSQLConf(
+            CometConf.COMET_FORCE_SHJ.key -> force.toString,
+            CometConf.COMET_EXEC_HASH_JOIN_SPILL_ENABLED.key -> spill.toString) {
+            val context = s"forceShuffledHashJoin=$force, spill=$spill"
+            val plan = df.queryExecution.executedPlan
+            val joins = collect(plan) { case j: CometHashJoinExec => j }
+            assert(joins.size == 1, s"$context\n$plan")
+            assert(collect(plan) { case w: CometWindowExec => w }.size == 1, s"$context\n$plan")
+            val sortsOverJoin = collect(plan) {
+              case s: CometSortExec if reachesHashJoinInStage(s.child) => s
+            }
+            assert(sortsOverJoin.size == 1, s"$context\n$plan")
+            if (!spill) {
+              assert(
+                joins.head.nativeOp.getHashJoin.getStreamedSortOrdersCount > 0,
+                s"$context\n$plan")
+            }
+            var sparkPartitions = Seq.empty[Seq[(Long, Long, Int)]]
+            withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+              sparkPartitions = partitions()
+            }
+            val cometPartitions = partitions()
+            assert(cometPartitions.size == sparkPartitions.size, s"$context\n$plan")
+            cometPartitions.zip(sparkPartitions).zipWithIndex.foreach {
+              case ((comet, expected), i) =>
+                assert(comet == expected, s"partition $i differs, $context\n$plan")
+            }
+          }
+        }
+      } finally {
+        cached.unpersist()
+      }
+    }
+  }
+
+  test("a forced hash join whose order nothing uses spills over a sorted streamed side") {
+    // The streamed side reads a cache sorted by k, so Spark reports that order for the join, but
+    // the sort above it does not use it. The join is tagged as such and spills, and a spilling
+    // join keeps no order, so it declares none to the native plan.
+    withSQLConf(
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+      SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+      CometConf.COMET_EXEC_RANGE_ENABLED.key -> "true",
+      CometConf.COMET_EXEC_IN_MEMORY_CACHE_ENABLED.key -> "false",
+      CometConf.COMET_CONVERT_FROM_IN_MEMORY_CACHE_ENABLED.key -> "true",
+      CometConf.COMET_FORCE_SHJ.key -> "true",
+      CometConf.COMET_FORCE_SHJ_MAX_BUILD_SIZE.key -> "-1",
+      CometConf.COMET_EXEC_HASH_JOIN_SPILL_ENABLED.key -> "true",
+      CometConf.COMET_EXEC_JOIN_DYNAMIC_FILTER_ENABLED.key -> "false") {
+      val cached = spark
+        .range(2000)
+        .selectExpr("id % 20 AS k", "id AS v")
+        .repartition(2, $"k")
+        .sortWithinPartitions("k")
+        .cache()
+      try {
+        cached.count()
+        def df: DataFrame = {
+          val build = spark.range(200).selectExpr("id % 20 AS id", "id AS y")
+          cached
+            .join(build, $"k" === $"id")
+            .select("k", "v", "y")
+            .sortWithinPartitions("v", "y")
+        }
+        val (_, plan) = checkSparkAnswer(df)
+        val joins = collect(plan) { case j: CometHashJoinExec => j }
+        assert(joins.size == 1, plan)
+        val join = joins.head
+        assert(join.originalPlan.isInstanceOf[ShuffledHashJoinExec], plan)
+        assert(join.originalPlan.outputOrdering.nonEmpty, plan)
+        assert(join.originalPlan.getTagValue(CometExecRule.JOIN_ORDER_UNUSED_TAG).isDefined, plan)
+        assert(join.nativeOp.getHashJoin.getSpillEnabled, plan)
+        assert(join.nativeOp.getHashJoin.getStreamedSortOrdersCount == 0, plan)
+      } finally {
+        cached.unpersist()
+      }
+    }
+  }
+
   test("an inner hash join declares the part of the streamed order Comet can express") {
     // An inner join keeps its probe rows in place without a declared order, so one whose first
     // key Comet cannot express declares nothing and still runs natively. With Add disabled, Comet
@@ -4394,4 +4516,25 @@ class CometJoinSuite extends CometTestBase {
       }
     }
   }
+}
+
+/**
+ * [[CometJoinSuite]] with every native shuffled hash join spilling all of its build side, so that
+ * each join that suite runs as a shuffled hash join also runs through the spilling join's paths
+ * for a build side that does not fit.
+ */
+class CometJoinSpillingSuite extends CometJoinSuite {
+  override protected def sparkConf: SparkConf =
+    super.sparkConf.set(CometConf.COMET_EXEC_HASH_JOIN_SPILL_MAX_BUILD_BUFFER_BYTES.key, "1")
+}
+
+/**
+ * [[CometJoinSuite]] with every native shuffled inner hash join that can spill switching to a
+ * sort-merge join after its first probe batch, so that each inner join that suite runs as a
+ * shuffled hash join also runs through the sort-merge fallback.
+ */
+class CometJoinSortMergeFallbackSuite extends CometJoinSuite {
+  override protected def sparkConf: SparkConf =
+    super.sparkConf
+      .set(CometConf.COMET_EXEC_HASH_JOIN_SPILL_SORT_MERGE_FALLBACK_ALWAYS.key, "true")
 }

@@ -3016,10 +3016,11 @@ trait CometHashJoin {
     // of the order that Comet can express is enough. A key that exprToProto takes counts as
     // expressible, unless it holds a collated string, at the top level or nested, which Spark
     // orders by its collation but the native side would declare in raw byte order. That is the
-    // check `supportedSortType` makes for a sort. Nothing here can tell whether an operator above
-    // relies on the order, so an outer join of the two shapes whose first key Comet cannot express
-    // stays in Spark. Any other join keeps its probe rows in place regardless, so it stays native
-    // and declares what it can.
+    // check `supportedSortType` makes for a sort. `CometExecRule.JOIN_ORDER_UNUSED_TAG` marks a
+    // join whose order nothing above relies on, and a tagged join that can spill declares none.
+    // Otherwise an outer join of the two shapes whose first key Comet cannot express stays in
+    // Spark. Any other join keeps its probe rows in place regardless, so it stays native and
+    // declares what it can.
     val (streamed, _) = streamedSide(join.buildSide, join.left, join.right)
     val keepsStreamedOrder =
       runsAsRightOuterJoin(join.joinType, join.buildSide) && join.outputOrdering.nonEmpty
@@ -3027,8 +3028,24 @@ trait CometHashJoin {
       withFallbackReason(join, CometHashJoin.uncheckedStreamedOrderReason)
       return None
     }
+
+    // The spilling join emits the rows of spilled buckets after the others, so it is used only
+    // where Spark relies on no output order from the join: either Spark reports none, or nothing
+    // above uses the order it reports (see `CometExecRule.tagJoinsWhoseOrderIsUnused`). A join
+    // that spills keeps no order, so it declares none to the native plan below. A broadcast build
+    // side is bounded by the broadcast threshold, and a runtime filter would describe only part
+    // of a spilled build.
+    val dynamicFilterEnabled = CometConf.COMET_EXEC_JOIN_DYNAMIC_FILTER_ENABLED.get(join.conf)
+    val spillEnabled = join.isInstanceOf[ShuffledHashJoinExec] &&
+      CometConf.COMET_EXEC_HASH_JOIN_SPILL_ENABLED.get(join.conf) &&
+      !isNullAwareAntiJoin &&
+      !dynamicFilterEnabled &&
+      (join.outputOrdering.isEmpty ||
+        join.getTagValue(CometExecRule.JOIN_ORDER_UNUSED_TAG).isDefined)
+
     val streamedSortOrders =
-      if (join.outputOrdering.nonEmpty && !mayReportFalseOrder(streamed, countInPlan = true)) {
+      if (!spillEnabled && join.outputOrdering.nonEmpty &&
+        !mayReportFalseOrder(streamed, countInPlan = true)) {
         val orders = join.outputOrdering.iterator
           .takeWhile(order => !hasNonDefaultStringCollation(order.dataType))
           .map(exprToProto(_, streamed.output))
@@ -3046,6 +3063,13 @@ trait CometHashJoin {
       } else {
         Nil
       }
+    // An inner join that spills may switch to a DataFusion sort-merge join, which takes the key
+    // types that `CometSortMergeJoinExec` does.
+    val sortMergeFallback =
+      CometConf.COMET_EXEC_HASH_JOIN_SPILL_SORT_MERGE_FALLBACK_ENABLED.get(join.conf) &&
+        join.joinType == Inner &&
+        (join.leftKeys ++ join.rightKeys).forall(key =>
+          CometSortMergeJoinExec.supportedSortMergeJoinEqualType(key.dataType))
 
     if (leftKeys.forall(_.isDefined) &&
       rightKeys.forall(_.isDefined) &&
@@ -3058,8 +3082,14 @@ trait CometHashJoin {
         .setBuildSide(if (join.buildSide == BuildLeft) OperatorOuterClass.BuildSide.BuildLeft
         else OperatorOuterClass.BuildSide.BuildRight)
         .setNullAwareAntiJoin(isNullAwareAntiJoin)
-        .setDynamicFilterEnabled(CometConf.COMET_EXEC_JOIN_DYNAMIC_FILTER_ENABLED.get(join.conf))
+        .setDynamicFilterEnabled(dynamicFilterEnabled)
         .addAllStreamedSortOrders(streamedSortOrders.asJava)
+        .setSpillEnabled(spillEnabled)
+        .setSpillMaxBuildBufferBytes(CometConf.COMET_EXEC_HASH_JOIN_SPILL_MAX_BUILD_BUFFER_BYTES
+          .get(join.conf))
+        .setSpillSortMergeFallback(sortMergeFallback)
+        .setSpillSortMergeFallbackAlways(
+          CometConf.COMET_EXEC_HASH_JOIN_SPILL_SORT_MERGE_FALLBACK_ALWAYS.get(join.conf))
       condition.foreach(joinBuilder.setCondition)
       Some(builder.setHashJoin(joinBuilder).build())
     } else {
@@ -3450,11 +3480,13 @@ object CometHashJoinExec extends CometOperatorSerde[HashJoin] with CometHashJoin
     doConvert(join, builder, childOp: _*)
 
   override def createExec(nativeOp: Operator, op: HashJoin): CometNativeExec = {
+    // A spilling join keeps no input order.
+    val outputOrdering = if (nativeOp.getHashJoin.getSpillEnabled) Nil else op.outputOrdering
     CometHashJoinExec(
       nativeOp,
       op,
       op.output,
-      op.outputOrdering,
+      outputOrdering,
       op.leftKeys,
       op.rightKeys,
       op.joinType,
@@ -3515,6 +3547,8 @@ case class CometHashJoinExec(
         this.buildSide == other.buildSide &&
         this.left == other.left &&
         this.right == other.right &&
+        this.spillEnabled == other.spillEnabled &&
+        this.outputOrdering == other.outputOrdering &&
         this.serializedPlanOpt == other.serializedPlanOpt
       case _ =>
         false
@@ -3522,15 +3556,33 @@ case class CometHashJoinExec(
   }
 
   override def hashCode(): Int =
-    Objects.hashCode(output, leftKeys, rightKeys, joinType, condition, buildSide, left, right)
+    Objects.hashCode(
+      output,
+      leftKeys,
+      rightKeys,
+      joinType,
+      condition,
+      buildSide,
+      left,
+      right,
+      Boolean.box(spillEnabled))
+
+  private def spillEnabled: Boolean = nativeOp.getHashJoin.getSpillEnabled
 
   override lazy val metrics: Map[String, SQLMetric] = {
+    val hashJoin = nativeOp.getHashJoin
     val joinMetrics = CometMetricNode.joinMetrics(sparkContext)
-    if (nativeOp.getHashJoin.getDynamicFilterEnabled) {
-      joinMetrics ++ CometMetricNode.joinDynamicFilterMetrics(sparkContext)
+    val filterMetrics = if (hashJoin.getDynamicFilterEnabled) {
+      CometMetricNode.joinDynamicFilterMetrics(sparkContext)
     } else {
-      joinMetrics
+      Map.empty[String, SQLMetric]
     }
+    val spillMetrics = if (hashJoin.getSpillEnabled) {
+      CometMetricNode.hashJoinSpillMetrics(sparkContext)
+    } else {
+      Map.empty[String, SQLMetric]
+    }
+    joinMetrics ++ filterMetrics ++ spillMetrics
   }
 }
 
@@ -3854,15 +3906,16 @@ object CometSortMergeJoinExec extends CometOperatorSerde[SortMergeJoinExec] {
   /**
    * Returns true if given datatype is supported as a key in DataFusion sort merge join.
    */
-  private def supportedSortMergeJoinEqualType(dataType: DataType): Boolean = dataType match {
-    case st: StringType if isStringCollationType(st) => false
-    case _: ByteType | _: ShortType | _: IntegerType | _: LongType | _: FloatType |
-        _: DoubleType | _: StringType | _: BinaryType | _: DateType | _: DecimalType |
-        _: BooleanType =>
-      true
-    case TimestampNTZType | _: TimestampType => true
-    case _ => false
-  }
+  private[comet] def supportedSortMergeJoinEqualType(dataType: DataType): Boolean =
+    dataType match {
+      case st: StringType if isStringCollationType(st) => false
+      case _: ByteType | _: ShortType | _: IntegerType | _: LongType | _: FloatType |
+          _: DoubleType | _: StringType | _: BinaryType | _: DateType | _: DecimalType |
+          _: BooleanType =>
+        true
+      case TimestampNTZType | _: TimestampType => true
+      case _ => false
+    }
 
 }
 

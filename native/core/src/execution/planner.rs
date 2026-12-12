@@ -4094,6 +4094,57 @@ mod tests {
     }
 
     #[test]
+    fn spilling_hash_join_wraps_the_join_comet_plans() {
+        use datafusion::physical_plan::joins::HashJoinExec;
+        use datafusion::physical_plan::projection::ProjectionExec;
+        use datafusion_comet_operators::SpillingHashJoinExec;
+        use spark_operator::BuildSide;
+
+        let plan = |build_side: BuildSide, spill_enabled: bool, dynamic_filter_enabled: bool| {
+            let op_join = Operator {
+                children: vec![create_scan(), create_scan()],
+                op_struct: Some(OpStruct::HashJoin(spark_operator::HashJoin {
+                    left_join_keys: vec![create_bound_reference(0)],
+                    right_join_keys: vec![create_bound_reference(0)],
+                    join_type: spark_operator::JoinType::Inner as i32,
+                    build_side: build_side as i32,
+                    dynamic_filter_enabled,
+                    spill_enabled,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            let (_, _, plan) = PhysicalPlanner::default()
+                .create_plan(&op_join, &mut vec![], 1)
+                .unwrap();
+            Arc::clone(&plan.native_plan)
+        };
+
+        let build_left = plan(BuildSide::BuildLeft, true, false);
+        assert!(build_left.downcast_ref::<SpillingHashJoinExec>().is_some());
+        // It keeps the name of the join it runs.
+        assert_eq!("HashJoinExec", build_left.name());
+
+        // The projection that `swap_inputs` adds stays above the spilling join.
+        let build_right = plan(BuildSide::BuildRight, true, false);
+        let projection = build_right
+            .downcast_ref::<ProjectionExec>()
+            .expect("swap_inputs adds a projection for an inner join");
+        assert!(projection
+            .input()
+            .downcast_ref::<SpillingHashJoinExec>()
+            .is_some());
+
+        // Not asked to spill, or asked for a runtime filter: the plain join.
+        assert!(plan(BuildSide::BuildLeft, false, false)
+            .downcast_ref::<HashJoinExec>()
+            .is_some());
+        assert!(plan(BuildSide::BuildLeft, true, true)
+            .downcast_ref::<SpillingHashJoinExec>()
+            .is_none());
+    }
+
+    #[test]
     fn spark_plan_metrics_hash_join() {
         let op_scan = create_scan();
         let op_join = Operator {
@@ -4109,6 +4160,10 @@ mod tests {
                 null_aware_anti_join: false,
                 dynamic_filter_enabled: false,
                 streamed_sort_orders: vec![],
+                spill_enabled: false,
+                spill_max_build_buffer_bytes: 0,
+                spill_sort_merge_fallback: false,
+                spill_sort_merge_fallback_always: false,
             })),
         };
 
@@ -4125,9 +4180,17 @@ mod tests {
 
     /// With two JVM inputs, only the input the plan waits on asks to be pulled: a join waiting on
     /// its build side leaves the probe side alone, and an empty build side completes an inner
-    /// join before the probe side is ever wanted.
+    /// join before the probe side is ever wanted. The spilling join must keep both properties.
     #[test]
     fn hash_join_wants_only_the_input_it_waits_on() {
+        // Without spilling, with spilling, and with spilling and the sort-merge fallback, which
+        // the serde turns on for an inner join on a key type the sort-merge join supports.
+        for (spill_enabled, fallback) in [(false, false), (true, false), (true, true)] {
+            hash_join_wants_only_the_input_it_waits_on_with(spill_enabled, fallback);
+        }
+    }
+
+    fn hash_join_wants_only_the_input_it_waits_on_with(spill_enabled: bool, fallback: bool) {
         let op_scan = create_scan();
         let op_join = Operator {
             plan_id: 0,
@@ -4142,6 +4205,10 @@ mod tests {
                 null_aware_anti_join: false,
                 dynamic_filter_enabled: false,
                 streamed_sort_orders: vec![],
+                spill_enabled,
+                spill_max_build_buffer_bytes: 0,
+                spill_sort_merge_fallback: fallback,
+                spill_sort_merge_fallback_always: false,
             })),
         };
         let planner = PhysicalPlanner::default();
@@ -4157,7 +4224,10 @@ mod tests {
         runtime.block_on(async move {
             assert!(poll!(stream.next()).is_pending());
             assert!(scans[0].wants_input(), "the build side is waited on");
-            assert!(!scans[1].wants_input(), "the probe side is not");
+            assert!(
+                !scans[1].wants_input(),
+                "the probe side is not, spill_enabled={spill_enabled}, fallback={fallback}"
+            );
 
             // What `pull_input_batches` does for the build side: pull (clearing the request),
             // here the end of an empty input.
@@ -4166,7 +4236,10 @@ mod tests {
             assert!(!scans[0].wants_input());
 
             assert!(matches!(poll!(stream.next()), Poll::Ready(None)));
-            assert!(!scans[1].wants_input(), "the probe side is never wanted");
+            assert!(
+                !scans[1].wants_input(),
+                "the probe side is never wanted, spill_enabled={spill_enabled}, fallback={fallback}"
+            );
         });
     }
 
@@ -4271,6 +4344,80 @@ mod tests {
                 planned.native_plan.properties().output_ordering().is_some(),
                 "{build_side:?}"
             );
+        }
+    }
+
+    #[test]
+    fn hash_join_reports_no_order_of_its_build_side() {
+        // Probe rows that tie on the probe order each repeat the build rows of their key, so the
+        // build side's order does not hold within them, even when the build input is sorted.
+        use arrow::compute::SortOptions;
+        use spark_operator::BuildSide::{BuildLeft, BuildRight};
+        use spark_operator::JoinType::{Inner, LeftOuter, RightOuter};
+        let two_columns = || Operator {
+            op_struct: Some(OpStruct::Scan(spark_operator::Scan {
+                fields: vec![create_proto_datatype(); 2],
+                source: "".to_string(),
+            })),
+            ..Default::default()
+        };
+        let sorted_build = || Operator {
+            children: vec![two_columns()],
+            op_struct: Some(OpStruct::Sort(spark_operator::Sort {
+                sort_orders: vec![create_sort_order(1, 3, false, true)],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        // The output columns of the probe key and of the build side's sorted column, which
+        // follow Spark's order of the join's inputs.
+        for (join_type, build_side, probe_key, build_sorted) in [
+            (Inner, BuildLeft, 2, 1),
+            (Inner, BuildRight, 0, 3),
+            (RightOuter, BuildLeft, 2, 1),
+            (LeftOuter, BuildRight, 0, 3),
+        ] {
+            let children = if build_side == BuildLeft {
+                vec![sorted_build(), two_columns()]
+            } else {
+                vec![two_columns(), sorted_build()]
+            };
+            let operator = sorted_hash_join(join_type, build_side, children);
+            let (_, _, planned) = PhysicalPlanner::default()
+                .create_plan(&operator, &mut vec![], 1)
+                .unwrap();
+            let plan = &planned.native_plan;
+            let schema = plan.schema();
+            let ascending = |index: usize| {
+                PhysicalSortExpr::new(
+                    Arc::new(Column::new(schema.field(index).name(), index)),
+                    SortOptions {
+                        descending: false,
+                        nulls_first: true,
+                    },
+                )
+            };
+            let properties = plan.properties().equivalence_properties();
+            assert!(
+                properties.ordering_satisfy([ascending(probe_key)]).unwrap(),
+                "the probe order holds, {join_type:?} {build_side:?}"
+            );
+            assert!(
+                !properties
+                    .ordering_satisfy([ascending(probe_key), ascending(build_sorted)])
+                    .unwrap(),
+                "{join_type:?} {build_side:?}"
+            );
+            let orders_build_column = properties
+                .oeq_class()
+                .iter()
+                .flat_map(|ordering| ordering.iter())
+                .any(|sort| {
+                    sort.expr
+                        .downcast_ref::<Column>()
+                        .is_some_and(|column| column.index() == build_sorted)
+                });
+            assert!(!orders_build_column, "{join_type:?} {build_side:?}");
         }
     }
 
@@ -4544,6 +4691,91 @@ mod tests {
                         .contains_key("dynamic_filter_join_rows_pruned"));
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn dynamic_filter_join_runs_over_a_build_side_whose_order_is_hidden() {
+        use crate::execution::metrics::utils::to_native_metric_node;
+
+        for build_side in [
+            spark_operator::BuildSide::BuildLeft,
+            spark_operator::BuildSide::BuildRight,
+        ] {
+            let session = Arc::new(SessionContext::new());
+            let planner = PhysicalPlanner::new(Arc::clone(&session), 0);
+            let sorted_build = Operator {
+                children: vec![create_scan()],
+                op_struct: Some(OpStruct::Sort(spark_operator::Sort {
+                    sort_orders: vec![create_sort_order(0, 3, false, true)],
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            let children = if build_side == spark_operator::BuildSide::BuildLeft {
+                vec![sorted_build, create_scan()]
+            } else {
+                vec![create_scan(), sorted_build]
+            };
+            let operator = Operator {
+                children,
+                op_struct: Some(OpStruct::HashJoin(spark_operator::HashJoin {
+                    left_join_keys: vec![create_bound_reference(0)],
+                    right_join_keys: vec![create_bound_reference(0)],
+                    join_type: spark_operator::JoinType::Inner as i32,
+                    build_side: build_side as i32,
+                    dynamic_filter_enabled: true,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            let (mut scans, _, planned) = planner.create_plan(&operator, &mut vec![], 1).unwrap();
+
+            let join = if planned
+                .native_plan
+                .is::<datafusion::physical_plan::projection::ProjectionExec>()
+            {
+                planned.native_plan.children()[0]
+            } else {
+                &planned.native_plan
+            };
+            assert_eq!("CometDynamicFilterJoinExec", join.name(), "{build_side:?}");
+            let build = join.children()[0];
+            assert_eq!("UnorderedInputExec", build.name(), "{build_side:?}");
+            assert_eq!("SortExec", build.children()[0].name(), "{build_side:?}");
+
+            let build = vec![90, 20, 10, 20];
+            let probe = (0..100).collect::<Vec<_>>();
+            let inputs = if build_side == spark_operator::BuildSide::BuildLeft {
+                [build, probe]
+            } else {
+                [probe, build]
+            };
+            let mut inputs = inputs.map(|values| {
+                values
+                    .chunks(2)
+                    .map(|chunk| {
+                        InputBatch::Batch(
+                            vec![Arc::new(Int32Array::from(chunk.to_vec())) as ArrayRef],
+                            chunk.len(),
+                        )
+                    })
+                    .chain(std::iter::once(InputBatch::EOF))
+                    .collect::<Vec<_>>()
+                    .into_iter()
+            });
+            let stream = planned.native_plan.execute(0, session.task_ctx()).unwrap();
+            let batches = collect_with_inputs(stream, &mut scans, &mut inputs).await;
+            assert_eq!(
+                batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+                4,
+                "{build_side:?}"
+            );
+            let metrics = to_native_metric_node(&planned).unwrap();
+            assert_eq!(
+                metrics.metrics["dynamic_filter_join_rows_pruned"], 97,
+                "{build_side:?}"
+            );
         }
     }
 

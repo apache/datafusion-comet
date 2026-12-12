@@ -48,10 +48,11 @@ use datafusion::{
 };
 use datafusion_comet_operators::{
     CometFilterExec, CometProjectionExec, MembershipKeyReductionExec, SortInputCoalesceExec,
+    SortMergeFallback, SpillingHashJoinConfig, SpillingHashJoinExec,
 };
 use datafusion_comet_proto::{
     spark_expression::Expr,
-    spark_operator::{operator::OpStruct, BuildSide, JoinType, Operator},
+    spark_operator::{operator::OpStruct, BuildSide, HashJoin, JoinType, Operator},
 };
 use datafusion_datasource::{file_scan_config::FileScanConfig, source::DataSourceExec};
 use itertools::Itertools;
@@ -63,6 +64,7 @@ use crate::{
     execution::{
         operators::{
             DynamicFilterJoinExec, ExecutionError, ScanExec, ShuffleScanExec, SortedInputExec,
+            UnorderedInputExec,
         },
         spark_plan::SparkPlan,
     },
@@ -133,6 +135,26 @@ impl OperatorBuilder for HashJoinBuilder {
             *probe = planner.with_declared_order(Arc::clone(probe), &join.streamed_sort_orders)?;
         }
 
+        // DataFusion reports an inner or right join as ordered by the probe order followed by
+        // the build order, which ties on the probe order break; see `UnorderedInputExec`. The
+        // join is swapped below when Spark builds on the right, unless it is null-aware.
+        let swapped = join.build_side != BuildSide::BuildLeft as i32 && !join.null_aware_anti_join;
+        let planned_type = if swapped {
+            join_params.join_type.swap()
+        } else {
+            join_params.join_type
+        };
+        if matches!(planned_type, DFJoinType::Inner | DFJoinType::Right) {
+            let build = if join.build_side == BuildSide::BuildLeft as i32 {
+                &mut left
+            } else {
+                &mut right
+            };
+            if build.output_ordering().is_some() {
+                *build = Arc::new(UnorderedInputExec::new(Arc::clone(build)));
+            }
+        }
+
         // Null-aware anti-join must run in CollectLeft mode. In Partitioned mode
         // each partition only sees per-partition null/emptiness state, which can
         // produce wrong NOT IN results across partitions. DataFusion's JoinSelection
@@ -168,6 +190,7 @@ impl OperatorBuilder for HashJoinBuilder {
                 join.dynamic_filter_enabled && !join.null_aware_anti_join,
                 planner.session_ctx.copied_config().options(),
             )?;
+            let hash_join = PhysicalPlanner::apply_spilling_hash_join(hash_join, join)?;
             Ok((
                 scans,
                 shuffle_scans,
@@ -184,6 +207,8 @@ impl OperatorBuilder for HashJoinBuilder {
                 join.dynamic_filter_enabled,
                 planner.session_ctx.copied_config().options(),
             )?;
+            let swapped_hash_join =
+                PhysicalPlanner::apply_spilling_hash_join(swapped_hash_join, join)?;
 
             let mut additional_native_plans = vec![];
             if swapped_hash_join.is::<ProjectionExec>() {
@@ -657,6 +682,45 @@ impl PhysicalPlanner {
             (Some(child), None) => Self::keeps_source_order(child),
             _ => false,
         }
+    }
+
+    /// Runs a shuffled hash join with `SpillingHashJoinExec` when the serde asked for it, after
+    /// the build side is final. A projection that `swap_inputs` emitted stays above it. A join
+    /// with a runtime filter keeps the filter instead, because an inner join's filter would cover
+    /// only the buckets it holds.
+    fn apply_spilling_hash_join(
+        plan: Arc<dyn ExecutionPlan>,
+        join: &HashJoin,
+    ) -> Result<Arc<dyn ExecutionPlan>, ExecutionError> {
+        if !join.spill_enabled || join.null_aware_anti_join || join.dynamic_filter_enabled {
+            return Ok(plan);
+        }
+        if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
+            let child = Self::apply_spilling_hash_join(Arc::clone(projection.input()), join)?;
+            return Ok(plan.replace_children(
+                vec![child],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )?);
+        }
+        let Some(hash_join) = plan.downcast_ref::<HashJoinExec>() else {
+            return Ok(plan);
+        };
+        let config = SpillingHashJoinConfig {
+            max_build_buffer_bytes: usize::try_from(join.spill_max_build_buffer_bytes)
+                .ok()
+                .filter(|bytes| *bytes > 0),
+            sort_merge_fallback: join.spill_sort_merge_fallback.then(|| {
+                if join.spill_sort_merge_fallback_always {
+                    SortMergeFallback::always()
+                } else {
+                    SortMergeFallback::default()
+                }
+            }),
+        };
+        Ok(match SpillingHashJoinExec::try_new(hash_join, config)? {
+            Some(spilling) => Arc::new(spilling),
+            None => plan,
+        })
     }
 
     /// Attach after choosing the final build side, including the projection emitted
