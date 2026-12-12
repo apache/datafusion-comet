@@ -56,6 +56,9 @@ to:
 - joins that report an output order which an operator above them may read, such as a join probing the sorted
   output of a sort-merge join below it with no exchange or aggregate in between, because rows of spilled buckets are
   emitted after the others;
+- outer joins that probe their outer side when Spark reports that side as sorted and Comet can check that order,
+  because Comet passes the order on to the Rust plan, where an aggregate above the join can group in sorted mode on
+  it;
 - joins that use the runtime filter of `spark.comet.exec.join.dynamicFilter.enabled`.
 
 Those joins still fail if their build side does not fit.
@@ -75,10 +78,9 @@ set, else `spark.sql.shuffle.partitions`). When broadcasts are disabled with a n
 threshold of 10 MB is used instead. Set `spark.comet.exec.forceShuffledHashJoin.maxBuildSize` to a size in bytes to use a fixed
 limit, or to a non-positive value to convert every eligible join regardless of size.
 
-A join whose sorted output an operator above it reads is also left as a `SortMergeJoin` when that operator is not
-converted itself, such as a left semi join on the same key that builds its right side. Converting it would mean
-sorting the join's output, which can cost more than the hash join saves, as when the join emits more rows than it
-reads.
+A join whose sorted output an operator above it reads is converted even when that operator is not converted itself,
+such as a left semi join on the same key that builds its right side. Spark then sorts the join's output for that
+operator, which can cost more than the hash join saves, as when the join emits more rows than it reads.
 
 ### Left-semi sort-merge joins
 

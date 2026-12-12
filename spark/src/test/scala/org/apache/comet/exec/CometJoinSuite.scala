@@ -3557,6 +3557,109 @@ class CometJoinSuite extends CometTestBase {
     }
   }
 
+  private val spillingForcedShjConf = Seq(
+    SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+    SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+    SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+    CometConf.COMET_FORCE_SHJ.key -> "true",
+    CometConf.COMET_FORCE_SHJ_MAX_BUILD_SIZE.key -> "-1",
+    CometConf.COMET_EXEC_HASH_JOIN_SPILL_ENABLED.key -> "true",
+    CometConf.COMET_EXEC_JOIN_DYNAMIC_FILTER_ENABLED.key -> "false")
+
+  // The probe side is sorted by (k, v), as the window leaves it, and the build side holds the
+  // even keys, so unmatched probe rows sit between matched ones.
+  private def withSortedProbeAndEvenBuild(f: (() => DataFrame, () => DataFrame) => Unit): Unit =
+    withParquetTable((0 until 4000).map(i => (i % 50, i)), "probe") {
+      withParquetTable((0 until 50 by 2).map(i => (i, i * 1000)), "build") {
+        f(
+          () =>
+            spark
+              .table("probe")
+              .toDF("k", "v")
+              .selectExpr("k", "v", "row_number() OVER (PARTITION BY k ORDER BY v) AS w"),
+          () => spark.table("build").toDF("k", "rv"))
+      }
+    }
+
+  // Each partition's rows, sorted within the partition unless `ordered`.
+  private def partitionRows(df: DataFrame, ordered: Boolean): Seq[Seq[String]] =
+    df.rdd.glom().collect().toSeq.map { rows =>
+      val strings = rows.toSeq.map(_.toString)
+      if (ordered) strings else strings.sorted
+    }
+
+  test("an outer hash join that keeps its sorted streamed order does not spill") {
+    // An operator above that reads rows in the order they arrive, such as
+    // monotonically_increasing_id or rand, sees the unmatched rows a spilling join moves, even
+    // when nothing above relies on the order Spark reports.
+    withSQLConf(spillingForcedShjConf: _*) {
+      withSortedProbeAndEvenBuild { (probe, build) =>
+        val joins: Seq[(String, () => DataFrame)] = Seq(
+          "left_outer" -> (() => probe().join(build(), Seq("k"), "left_outer")),
+          "right_outer" -> (() => build().join(probe(), Seq("k"), "right_outer")))
+        val shapes: Seq[(String, DataFrame => DataFrame, Boolean)] = Seq(
+          (
+            "ids sorted",
+            _.selectExpr("k", "v", "rv", "w", "monotonically_increasing_id() AS id")
+              .sortWithinPartitions("id"),
+            true),
+          (
+            "least id of each key",
+            _.selectExpr("k", "w", "monotonically_increasing_id() AS id")
+              .groupBy("k")
+              .agg("id" -> "min", "w" -> "max"),
+            false),
+          (
+            "sum over a random filter",
+            _.where("rand(7) < 0.5").agg("v" -> "sum", "w" -> "max"),
+            false))
+        for {
+          (joinName, join) <- joins
+          (shapeName, shape, ordered) <- shapes
+        } {
+          def df: DataFrame = shape(join())
+          val plan = df.queryExecution.executedPlan
+          val context = s"$joinName, $shapeName\n$plan"
+          val hashJoins = collect(plan) { case j: CometHashJoinExec => j }
+          assert(hashJoins.size == 1, context)
+          assert(!hashJoins.head.nativeOp.getHashJoin.getSpillEnabled, context)
+          assert(hashJoins.head.nativeOp.getHashJoin.getStreamedSortOrdersCount > 0, context)
+          var expected = Seq.empty[Seq[String]]
+          withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+            expected = partitionRows(df, ordered)
+          }
+          assert(partitionRows(df, ordered) == expected, context)
+        }
+      }
+    }
+  }
+
+  test("an outer hash join over another whose order Comet cannot check spills") {
+    // The upper join's streamed side is the lower join in the same native plan, whose probe input
+    // is a window rather than a scan, so Comet cannot check that the lower join keeps its order
+    // and declares none for the upper join. Nothing above relies on the order, so the upper join
+    // spills. The lower join keeps its sorted streamed order and does not spill.
+    withSQLConf(spillingForcedShjConf: _*) {
+      withSortedProbeAndEvenBuild { (probe, build) =>
+        val df = probe()
+          .join(build(), Seq("k"), "left_outer")
+          .join(build().toDF("k", "rv2"), Seq("k"), "left_outer")
+          .groupBy("k")
+          .agg("v" -> "count", "w" -> "max", "rv" -> "sum", "rv2" -> "sum")
+        val (_, plan) = checkSparkAnswer(df)
+        val joins = collect(plan) { case j: CometHashJoinExec => j }
+        assert(joins.size == 2, plan)
+        val (lower, upper) =
+          joins.partition(_.left.find(_.isInstanceOf[CometHashJoinExec]).isEmpty)
+        assert(lower.size == 1 && upper.size == 1, plan)
+        assert(!lower.head.nativeOp.getHashJoin.getSpillEnabled, plan)
+        assert(lower.head.nativeOp.getHashJoin.getStreamedSortOrdersCount > 0, plan)
+        assert(upper.head.nativeOp.getHashJoin.getSpillEnabled, plan)
+        assert(upper.head.nativeOp.getHashJoin.getStreamedSortOrdersCount == 0, plan)
+      }
+    }
+  }
+
   test("a forced hash join whose order nothing uses spills over a sorted streamed side") {
     // The streamed side reads a cache sorted by k, so Spark reports that order for the join, but
     // the sort above it does not use it. The join is tagged as such and spills, and a spilling
