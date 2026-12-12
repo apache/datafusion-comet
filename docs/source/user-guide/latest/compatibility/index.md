@@ -170,6 +170,23 @@ the first remain affected. These limitations and the investigation of already-or
 `TakeOrderedAndProject` inputs are tracked in
 [#7147](https://github.com/apache/datafusion-comet/issues/7147).
 
+The cap can also skip an error that Spark raises, because Spark's whole-stage code generation
+sometimes evaluates rows past the limit. For example, with a Parquet table `t` that holds one row
+where `a = array('1', '2', 'bad')`:
+
+```sql
+SELECT CAST(x AS INT) FROM t LATERAL VIEW explode(a) e AS x LIMIT 1
+```
+
+Spark's generated code casts every element of the array before it returns a row, so it reaches
+`'bad'` and raises `CAST_INVALID_INPUT`. Comet returns `1`, as Spark does with
+`spark.sql.codegen.wholeStage=false`. The same can happen when a join in the projection's codegen
+stage returns several matches for one row, and when a projection that repeats an expression is
+under a `LIMIT` that shares a codegen stage with an aggregate or sort. A broadcast hash join can
+also return a row's matches in a different order in Comet than in Spark, so with a `LIMIT` one can
+raise where the other returns a row. See
+[#7818](https://github.com/apache/datafusion-comet/issues/7818).
+
 An error on a row absent from the final result is not always a mismatch: Spark can also need to
 evaluate that row, for example to sort the input or process an `OFFSET` prefix. The projection
 input cap includes that prefix. When `GlobalLimit` and the projection share a whole-stage codegen
