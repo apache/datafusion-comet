@@ -4691,6 +4691,145 @@ mod tests {
         );
     }
 
+    /// `count(col_1) OVER (ORDER BY col_0 RANGE BETWEEN INTERVAL '1' DAY PRECEDING AND CURRENT
+    /// ROW)` and `... BETWEEN CURRENT ROW AND INTERVAL '1' DAY FOLLOWING` over a TIMESTAMP or
+    /// TIMESTAMP_NTZ `col_0`. Spark sends the interval as microseconds, which the frame adds to
+    /// the timestamp as an exact duration; DESC flips the direction.
+    #[tokio::test]
+    async fn window_range_frame_with_day_time_interval_offset_over_timestamp() {
+        use spark_operator::{
+            lower_window_frame_bound::LowerFrameBoundStruct,
+            upper_window_frame_bound::UpperFrameBoundStruct, CurrentRow, Following,
+            LowerWindowFrameBound, Preceding, UpperWindowFrameBound, WindowExpr, WindowFrame,
+            WindowFrameType, WindowSpecDefinition,
+        };
+
+        let day = 86_400_000_000_i64;
+        let hour = 3_600_000_000_i64;
+        let timestamp = spark_expression::DataType {
+            type_id: 9,
+            type_info: None,
+        };
+        let timestamp_ntz = spark_expression::DataType {
+            type_id: 11,
+            type_info: None,
+        };
+        let day_time_interval = spark_expression::DataType {
+            type_id: 19,
+            type_info: None,
+        };
+        let day_offset = spark_expression::Literal {
+            value: Some(literal::Value::LongVal(day)),
+            datatype: Some(day_time_interval),
+            is_null: false,
+        };
+        let cases = [(timestamp, Some("UTC")), (timestamp_ntz, None)]
+            .into_iter()
+            .flat_map(|order| [false, true].map(|following| (order.clone(), following)))
+            .flat_map(|case| [false, true].map(|descending| (case.clone(), descending)));
+        for (((order_type, tz), following), descending) in cases {
+            let (lower, upper) = if following {
+                (
+                    LowerFrameBoundStruct::CurrentRow(CurrentRow {}),
+                    UpperFrameBoundStruct::Following(Following {
+                        offset: 0,
+                        range_offset: Some(day_offset.clone()),
+                    }),
+                )
+            } else {
+                (
+                    LowerFrameBoundStruct::Preceding(Preceding {
+                        offset: 0,
+                        range_offset: Some(day_offset.clone()),
+                    }),
+                    UpperFrameBoundStruct::CurrentRow(CurrentRow {}),
+                )
+            };
+            let count = WindowExpr {
+                agg_func: Some(spark_expression::AggExpr {
+                    expr_struct: Some(spark_expression::agg_expr::ExprStruct::Count(
+                        spark_expression::Count {
+                            children: vec![Expr {
+                                expr_struct: Some(Bound(spark_expression::BoundReference {
+                                    index: 1,
+                                    datatype: Some(create_int64_datatype()),
+                                })),
+                                ..Default::default()
+                            }],
+                        },
+                    )),
+                    ..Default::default()
+                }),
+                spec: Some(WindowSpecDefinition {
+                    frame_specification: Some(WindowFrame {
+                        frame_type: WindowFrameType::Range as i32,
+                        lower_bound: Some(LowerWindowFrameBound {
+                            lower_frame_bound_struct: Some(lower),
+                        }),
+                        upper_bound: Some(UpperWindowFrameBound {
+                            upper_frame_bound_struct: Some(upper),
+                        }),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let operator = Operator {
+                children: vec![Operator {
+                    op_struct: Some(OpStruct::Scan(spark_operator::Scan {
+                        fields: vec![order_type.clone(), create_int64_datatype()],
+                        source: "".to_string(),
+                    })),
+                    ..Default::default()
+                }],
+                op_struct: Some(OpStruct::Window(Box::new(spark_operator::Window {
+                    window_expr: vec![count],
+                    order_by_list: vec![create_sort_order(0, order_type.type_id, descending, true)],
+                    ..Default::default()
+                }))),
+                ..Default::default()
+            };
+            let session = Arc::new(SessionContext::new());
+            let planner = PhysicalPlanner::new(Arc::clone(&session), 0);
+            let (mut scans, _, planned) = planner.create_plan(&operator, &mut vec![], 1).unwrap();
+
+            // Sorted the way the window expects, with a pair of rows a microsecond apart on
+            // either side of a day.
+            let mut micros = vec![0, hour, day, day + 1, 3 * day];
+            let expected = match (following, descending) {
+                (false, false) => vec![1_i64, 2, 3, 3, 1],
+                (false, true) => vec![1, 1, 2, 3, 3],
+                (true, false) => vec![3, 3, 2, 1, 1],
+                (true, true) => vec![1, 3, 3, 2, 1],
+            };
+            if descending {
+                micros.reverse();
+            }
+            let rows = micros.len();
+            let ts = arrow::array::TimestampMicrosecondArray::from(micros).with_timezone_opt(tz);
+            let values = arrow::array::Int64Array::from((0..rows as i64).collect::<Vec<_>>());
+            let mut inputs = [vec![
+                InputBatch::Batch(vec![Arc::new(ts) as ArrayRef, Arc::new(values)], rows),
+                InputBatch::EOF,
+            ]
+            .into_iter()];
+            let stream = planned.native_plan.execute(0, session.task_ctx()).unwrap();
+            let batches = collect_with_inputs(stream, &mut scans, &mut inputs).await;
+            let batch = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
+            let counts = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<arrow::array::Int64Array>()
+                .unwrap()
+                .values()
+                .to_vec();
+            assert_eq!(
+                counts, expected,
+                "{order_type:?} following={following} descending={descending}"
+            );
+        }
+    }
+
     #[test]
     fn window_declares_input_order_on_a_scan() {
         // Both window operators need their partition keys' order, which a `ScanExec` declares

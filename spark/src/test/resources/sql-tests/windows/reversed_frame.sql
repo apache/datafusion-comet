@@ -106,9 +106,21 @@ query expect_fallback(Unsupported RANGE frame lower offset)
 SELECT id, COUNT(*) OVER (ORDER BY d RANGE BETWEEN 1 FOLLOWING AND CURRENT ROW) AS c
 FROM reversed_frame
 
-query expect_fallback(RANGE frame with non-numeric offset is not supported)
+query expect_fallback(Unsupported RANGE frame lower offset)
 SELECT id,
   COUNT(*) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '1' DAY FOLLOWING AND CURRENT ROW) AS c
+FROM reversed_frame
+
+query expect_fallback(Unsupported RANGE frame upper offset)
+SELECT id,
+  COUNT(*) OVER (ORDER BY ts DESC RANGE BETWEEN CURRENT ROW AND INTERVAL '36' HOUR PRECEDING) AS c
+FROM reversed_frame
+
+-- an interval offset of 0 is the current row's peers, native
+query
+SELECT id,
+  COUNT(*) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '0' DAY PRECEDING AND CURRENT ROW) AS c,
+  COUNT(*) OVER (ORDER BY ts DESC RANGE BETWEEN CURRENT ROW AND INTERVAL '0' HOUR FOLLOWING) AS c2
 FROM reversed_frame
 
 query

@@ -20,7 +20,7 @@
 
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, IntervalDayTime, SchemaRef};
+use arrow::datatypes::{DataType, IntervalDayTime, SchemaRef, TimeUnit};
 use datafusion::{
     arrow::compute::SortOptions,
     common::ScalarValue,
@@ -434,7 +434,7 @@ impl PhysicalPlanner {
                         }
                         WindowFrameUnits::Range => {
                             let raw = match offset.range_offset.as_ref() {
-                                Some(lit) => numeric_literal_to_scalar(lit)?,
+                                Some(lit) => range_offset_literal_to_scalar(lit)?,
                                 None => ScalarValue::Int64(Some(offset.offset.abs())),
                             };
                             let scalar = coerce_range_offset_for_order_by(
@@ -497,7 +497,7 @@ impl PhysicalPlanner {
                     }
                     WindowFrameUnits::Range => {
                         let raw = match offset.range_offset.as_ref() {
-                            Some(lit) => numeric_literal_to_scalar(lit)?,
+                            Some(lit) => range_offset_literal_to_scalar(lit)?,
                             None => ScalarValue::Int64(Some(offset.offset)),
                         };
                         let scalar =
@@ -691,12 +691,13 @@ impl PhysicalPlanner {
     }
 }
 
-/// Convert a Spark numeric Literal proto into a `ScalarValue` whose data type
-/// matches the literal's declared type. Used for RANGE window frame offsets,
-/// where the offset's type must match the ORDER BY column's type. Only numeric
-/// types are supported; the Scala side rejects non-numeric RANGE offsets before
+/// Convert a RANGE frame offset Literal proto into a `ScalarValue` whose data
+/// type matches the literal's declared type, so that it is arithmetic-compatible
+/// with the ORDER BY column. Spark sends a numeric offset for a numeric ORDER BY
+/// and a day-time interval offset, carried as microseconds, for a TIMESTAMP or
+/// TIMESTAMP_NTZ ORDER BY. The Scala side rejects any other offset type before
 /// reaching here.
-fn numeric_literal_to_scalar(
+fn range_offset_literal_to_scalar(
     lit: &spark_expression::Literal,
 ) -> Result<ScalarValue, ExecutionError> {
     let data_type = to_arrow_datatype(lit.datatype.as_ref().ok_or_else(|| {
@@ -718,7 +719,15 @@ fn numeric_literal_to_scalar(
         Value::ByteVal(v) => ScalarValue::Int8(Some(*v as i8)),
         Value::ShortVal(v) => ScalarValue::Int16(Some(*v as i16)),
         Value::IntVal(v) => ScalarValue::Int32(Some(*v)),
-        Value::LongVal(v) => ScalarValue::Int64(Some(*v)),
+        Value::LongVal(v) => match data_type {
+            DataType::Int64 => ScalarValue::Int64(Some(*v)),
+            DataType::Duration(TimeUnit::Microsecond) => ScalarValue::DurationMicrosecond(Some(*v)),
+            ref dt => {
+                return Err(GeneralError(format!(
+                    "Long RANGE frame offset has unsupported datatype: {dt:?}"
+                )))
+            }
+        },
         Value::FloatVal(v) => ScalarValue::Float32(Some(*v)),
         Value::DoubleVal(v) => ScalarValue::Float64(Some(*v)),
         Value::DecimalVal(bytes) => {
@@ -753,6 +762,10 @@ fn numeric_literal_to_scalar(
 /// "Invalid date arithmetic operation: Date32 + Int32". Wrap integer offsets
 /// as IntervalDayTime (days component) so the frame comparator can compute
 /// `current_date +/- offset` natively.
+///
+/// A day-time interval offset over a TIMESTAMP or TIMESTAMP_NTZ ORDER BY needs
+/// no coercion: it arrives as `DurationMicrosecond`, which arrow-arith adds to a
+/// microsecond timestamp as an exact duration, whatever the column's time zone.
 fn coerce_range_offset_for_order_by(
     scalar: ScalarValue,
     order_by_type: Option<&DataType>,
@@ -775,5 +788,71 @@ fn coerce_range_offset_for_order_by(
             ))))
         }
         _ => Ok(scalar),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion_comet_proto::spark_expression::{
+        data_type::DataTypeId, DataType as ProtoDataType,
+    };
+
+    fn offset_literal(value: Value, type_id: DataTypeId) -> spark_expression::Literal {
+        spark_expression::Literal {
+            value: Some(value),
+            datatype: Some(ProtoDataType {
+                type_id: type_id as i32,
+                type_info: None,
+            }),
+            is_null: false,
+        }
+    }
+
+    #[test]
+    fn range_offset_literal_keeps_the_declared_type_of_a_long() {
+        assert_eq!(
+            range_offset_literal_to_scalar(&offset_literal(Value::LongVal(7), DataTypeId::Int64))
+                .unwrap(),
+            ScalarValue::Int64(Some(7))
+        );
+        // Spark sends a day-time interval as its microseconds.
+        assert_eq!(
+            range_offset_literal_to_scalar(&offset_literal(
+                Value::LongVal(86_400_000_000),
+                DataTypeId::DayTimeInterval
+            ))
+            .unwrap(),
+            ScalarValue::DurationMicrosecond(Some(86_400_000_000))
+        );
+        let err = range_offset_literal_to_scalar(&offset_literal(
+            Value::LongVal(1),
+            DataTypeId::Timestamp,
+        ))
+        .unwrap_err();
+        assert!(err.to_string().contains("unsupported datatype"), "{err}");
+    }
+
+    #[test]
+    fn timestamp_order_by_takes_the_duration_offset_as_is() {
+        let offset = ScalarValue::DurationMicrosecond(Some(3_600_000_000));
+        for tz in [None, Some("UTC")] {
+            let order_by = DataType::Timestamp(TimeUnit::Microsecond, tz.map(Into::into));
+            assert_eq!(
+                coerce_range_offset_for_order_by(offset.clone(), Some(&order_by)).unwrap(),
+                offset
+            );
+        }
+        // The frame bound arithmetic DataFusion runs on that pair: exact microseconds, and the
+        // column's time zone is kept so the bound compares with the column.
+        let ts = ScalarValue::TimestampMicrosecond(Some(10_000_000_000), Some("UTC".into()));
+        assert_eq!(
+            ts.sub_checked(&offset).unwrap(),
+            ScalarValue::TimestampMicrosecond(Some(6_400_000_000), Some("UTC".into()))
+        );
+        assert_eq!(
+            ts.add_checked(&offset).unwrap(),
+            ScalarValue::TimestampMicrosecond(Some(13_600_000_000), Some("UTC".into()))
+        );
     }
 }
