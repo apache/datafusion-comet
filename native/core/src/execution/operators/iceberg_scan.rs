@@ -17,7 +17,7 @@
 
 //! Native Iceberg table scan operator using iceberg-rust
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -51,6 +51,7 @@ use crate::execution::operators::iceberg_narrow_types::{
     stores_narrow_filter_column, FileSchemas, SharedFooters,
 };
 use crate::execution::operators::ExecutionError;
+use crate::parquet::objectstore::url_redaction::redacted_url_display;
 use crate::parquet::parquet_exec::METADATA_SIZE_HINT;
 use crate::parquet::parquet_support::SparkParquetOptions;
 use crate::parquet::schema_adapter::SparkPhysicalExprAdapterFactory;
@@ -204,6 +205,7 @@ impl IcebergScanExec {
 
         let metrics = IcebergScanMetrics::new(&self.metrics);
         metrics.num_splits.add(tasks.len());
+        let partition_files = PartitionFiles::new(&self.metadata_location, &tasks);
 
         // Fill delete-file sizes as the first step of the task stream so the stats run on the
         // iceberg runtime alongside the reads, not on the calling executor thread (see
@@ -272,8 +274,7 @@ impl IcebergScanExec {
         let scan_metrics = scan_result.metrics().clone();
         let stream = scan_result.stream();
 
-        let spark_options = SparkParquetOptions::new(EvalMode::Legacy, "UTC");
-        let adapter_factory = SparkPhysicalExprAdapterFactory::new(spark_options, None);
+        let adapter_factory = SparkPhysicalExprAdapterFactory::new(iceberg_parquet_options(), None);
 
         let adapted_stream =
             stream.map_err(|e| DataFusionError::Execution(format!("Iceberg scan error: {}", e)));
@@ -287,6 +288,7 @@ impl IcebergScanExec {
             scan_metrics,
             bytes_scanned: metrics.bytes_scanned,
             last_reported_bytes: 0,
+            partition_files,
         };
 
         Ok(Box::pin(wrapped_stream))
@@ -344,7 +346,10 @@ impl IcebergScanExec {
                     .map_err(|e| {
                         Error::new(
                             ErrorKind::Unexpected,
-                            format!("Failed to stat delete file '{path}'"),
+                            format!(
+                                "Failed to stat delete file '{}'",
+                                redacted_url_display(&path)
+                            ),
                         )
                         .with_source(e)
                     })?
@@ -353,10 +358,11 @@ impl IcebergScanExec {
                     return Err(Error::new(
                         ErrorKind::Unexpected,
                         format!(
-                            "Delete file '{path}' statted to {size} bytes, below the \
+                            "Delete file '{}' statted to {size} bytes, below the \
                              {MIN_PARQUET_FILE_SIZE}-byte Parquet minimum. The object is empty or \
                              truncated, or the stat returned no Content-Length (check the object \
-                             store endpoint, TLS, and path-style config)."
+                             store endpoint, TLS, and path-style config).",
+                            redacted_url_display(&path)
                         ),
                     ));
                 }
@@ -489,6 +495,63 @@ struct IcebergStreamWrapper<S> {
     bytes_scanned: Count,
     /// Last reported bytes_read value for delta computation
     last_reported_bytes: u64,
+    partition_files: PartitionFiles,
+}
+
+const MAX_DATA_FILES_IN_ERROR: usize = 3;
+
+/// The files one partition reads, kept for error messages. Batches cannot name their data file
+/// because iceberg-rust merges every task of the partition into one stream.
+struct PartitionFiles {
+    metadata_location: String,
+    first_data_files: Vec<String>,
+    num_data_files: usize,
+}
+
+impl PartitionFiles {
+    fn new(metadata_location: &str, tasks: &[FileScanTask]) -> Self {
+        let mut seen = HashSet::new();
+        let mut first_data_files = Vec::new();
+        for path in tasks.iter().map(FileScanTask::data_file_path) {
+            if seen.insert(path) && first_data_files.len() < MAX_DATA_FILES_IN_ERROR {
+                first_data_files.push(path.to_string());
+            }
+        }
+        Self {
+            metadata_location: metadata_location.to_string(),
+            first_data_files,
+            num_data_files: seen.len(),
+        }
+    }
+}
+
+impl fmt::Display for PartitionFiles {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let noun = if self.num_data_files == 1 {
+            "data file"
+        } else {
+            "data files"
+        };
+        write!(
+            f,
+            "the partition reads {} {noun} of table {}: ",
+            self.num_data_files,
+            redacted_url_display(&self.metadata_location)
+        )?;
+        for (i, path) in self.first_data_files.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            f.write_str(&redacted_url_display(path))?;
+        }
+        let hidden = self
+            .num_data_files
+            .saturating_sub(self.first_data_files.len());
+        if hidden > 0 {
+            write!(f, " and {hidden} more")?;
+        }
+        Ok(())
+    }
 }
 
 /// Cached projection state: file schema, adapter, and pre-built projection expressions.
@@ -529,12 +592,13 @@ where
                             .adapter_factory
                             .create(Arc::clone(&self.schema), Arc::clone(&file_schema))?;
                         let exprs =
-                            build_projection_expressions(&self.schema, &adapter).map_err(|e| {
-                                DataFusionError::Execution(format!(
-                                    "Failed to build projection expressions: {}",
-                                    e
-                                ))
-                            })?;
+                            build_projection_expressions(&self.schema, &file_schema, &adapter)
+                                .map_err(|e| {
+                                    DataFusionError::Execution(format!(
+                                        "Failed to build projection expressions: {} ({})",
+                                        e, self.partition_files
+                                    ))
+                                })?;
                         self.cached = Some(CachedProjection {
                             file_schema,
                             projection_exprs: exprs,
@@ -579,7 +643,7 @@ impl DisplayAs for IcebergScanExec {
         write!(
             f,
             "IcebergScanExec: metadata_location={}, num_tasks={}",
-            self.metadata_location,
+            redacted_url_display(&self.metadata_location),
             self.tasks.len()
         )
     }
@@ -588,7 +652,10 @@ impl DisplayAs for IcebergScanExec {
 impl fmt::Debug for IcebergScanExec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IcebergScanExec")
-            .field("metadata_location", &self.metadata_location)
+            .field(
+                "metadata_location",
+                &redacted_url_display(&self.metadata_location),
+            )
             .field("catalog_name", &self.catalog_name)
             .field(
                 "catalog_properties",
@@ -604,21 +671,36 @@ impl fmt::Debug for IcebergScanExec {
     }
 }
 
+/// Exact name matching: iceberg-rust batches and Spark's attributes carry the table's own names.
+fn iceberg_parquet_options() -> SparkParquetOptions {
+    let mut options = SparkParquetOptions::new(EvalMode::Legacy, "UTC");
+    options.case_sensitive = true;
+    options
+}
+
 /// Build projection expressions that adapt batches from a file schema to the target schema.
 ///
 /// The returned expressions can be cached and reused across multiple batches
 /// that share the same file schema, avoiding repeated expression construction.
+///
+/// A top-level column absent from `file_schema` is a bug: iceberg-rust emits every one it projects.
 fn build_projection_expressions(
     target_schema: &SchemaRef,
+    file_schema: &SchemaRef,
     adapter: &Arc<dyn PhysicalExprAdapter>,
 ) -> DFResult<Vec<Arc<dyn PhysicalExpr>>> {
     target_schema
         .fields()
         .iter()
-        .enumerate()
-        .map(|(i, _field)| {
+        .map(|field| {
+            if file_schema.fields().find(field.name()).is_none() {
+                return Err(DataFusionError::Execution(format!(
+                    "Iceberg scan column '{}' is missing from the batch read by iceberg-rust",
+                    field.name()
+                )));
+            }
             let col_expr: Arc<dyn PhysicalExpr> = Arc::new(Column::new_with_schema(
-                target_schema.field(i).name(),
+                field.name(),
                 target_schema.as_ref(),
             )?);
             adapter.rewrite(col_expr)
@@ -670,6 +752,7 @@ mod tests {
     use iceberg_storage_opendal::OpenDalStorageFactory;
 
     use super::IcebergScanExec;
+    use crate::parquet::objectstore::url_redaction::tests::assert_no_url_marker;
 
     fn fs_file_io() -> FileIO {
         FileIOBuilder::new(Arc::new(OpenDalStorageFactory::Fs)).build()
@@ -686,9 +769,8 @@ mod tests {
             Field::new("a", DataType::Int64, false),
             Field::new("b", DataType::Int64, false),
         ]));
-        let mut options = super::SparkParquetOptions::new(super::EvalMode::Legacy, "UTC");
-        options.case_sensitive = true;
-        let factory = super::SparkPhysicalExprAdapterFactory::new(options, None);
+        let factory =
+            super::SparkPhysicalExprAdapterFactory::new(super::iceberg_parquet_options(), None);
         for name in ["a", "b"] {
             let target = Arc::new(ArrowSchema::new(vec![Field::new(
                 name,
@@ -698,7 +780,7 @@ mod tests {
             let adapter = factory
                 .create(Arc::clone(&target), Arc::clone(&physical))
                 .unwrap();
-            let result = super::build_projection_expressions(&target, &adapter);
+            let result = super::build_projection_expressions(&target, &physical, &adapter);
             if name == "a" {
                 let error = result
                     .expect_err("selected root must be ambiguous")
@@ -730,17 +812,208 @@ mod tests {
         }
     }
 
+    #[test]
+    fn projection_distinguishes_case_variant_roots() {
+        use arrow::array::Int64Array;
+        use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+        use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
+
+        let physical = Arc::new(ArrowSchema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("A", DataType::Int64, false),
+        ]));
+        let batch = super::RecordBatch::try_new(
+            Arc::clone(&physical),
+            vec![
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(Int64Array::from(vec![2])),
+            ],
+        )
+        .unwrap();
+        let factory =
+            super::SparkPhysicalExprAdapterFactory::new(super::iceberg_parquet_options(), None);
+        for (names, expected) in [
+            (vec!["a", "A"], vec![1, 2]),
+            (vec!["A"], vec![2]),
+            (vec!["a"], vec![1]),
+        ] {
+            let target = Arc::new(ArrowSchema::new(
+                names
+                    .iter()
+                    .map(|name| Field::new(*name, DataType::Int64, false))
+                    .collect::<Vec<_>>(),
+            ));
+            let adapter = factory
+                .create(Arc::clone(&target), Arc::clone(&physical))
+                .unwrap();
+            let exprs = super::build_projection_expressions(&target, &physical, &adapter)
+                .unwrap_or_else(|e| panic!("{names:?}: {e}"));
+            let output =
+                super::adapt_batch_with_expressions(batch.clone(), &target, &exprs).unwrap();
+            let values: Vec<i64> = output
+                .columns()
+                .iter()
+                .map(|c| c.as_any().downcast_ref::<Int64Array>().unwrap().value(0))
+                .collect();
+            assert_eq!(values, expected, "{names:?}");
+        }
+    }
+
+    #[test]
+    fn projection_rejects_missing_top_level_column() {
+        use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+        use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
+
+        let physical = Arc::new(ArrowSchema::new(vec![Field::new(
+            "a",
+            DataType::Int64,
+            true,
+        )]));
+        let target = Arc::new(ArrowSchema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Int64, true),
+        ]));
+        let factory =
+            super::SparkPhysicalExprAdapterFactory::new(super::iceberg_parquet_options(), None);
+        let adapter = factory
+            .create(Arc::clone(&target), Arc::clone(&physical))
+            .unwrap();
+        let error = super::build_projection_expressions(&target, &physical, &adapter)
+            .expect_err("a missing top-level column must not read as null")
+            .to_string();
+        assert!(error.contains("'b' is missing"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn missing_column_error_names_partition_files_redacted() {
+        use arrow::array::Int64Array;
+        use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+        use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+        use futures::StreamExt;
+
+        let physical = Arc::new(ArrowSchema::new(vec![Field::new(
+            "a",
+            DataType::Int64,
+            true,
+        )]));
+        let target = Arc::new(ArrowSchema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Int64, true),
+        ]));
+        let batch = super::RecordBatch::try_new(
+            Arc::clone(&physical),
+            vec![Arc::new(Int64Array::from(vec![1]))],
+        )
+        .unwrap();
+        let tasks = vec![
+            task_at(
+                "s3://alice:SECRET@bucket/data/f1.parquet?X-Amz-Signature=SAS-MARKER",
+                vec![],
+            ),
+            task_at(
+                "s3://alice:SECRET@bucket/data/f2.parquet?sig=SAS-MARKER#FRAG-MARKER",
+                vec![],
+            ),
+        ];
+        let scan_metrics = iceberg::arrow::ArrowReaderBuilder::new(
+            fs_file_io(),
+            iceberg::Runtime::try_current().unwrap(),
+        )
+        .build()
+        .read(futures::stream::empty().boxed())
+        .unwrap()
+        .metrics()
+        .clone();
+        let metrics = super::IcebergScanMetrics::new(&ExecutionPlanMetricsSet::new());
+        let mut wrapper = super::IcebergStreamWrapper {
+            inner: futures::stream::iter(vec![Ok::<_, super::DataFusionError>(batch)]),
+            schema: target,
+            adapter_factory: super::SparkPhysicalExprAdapterFactory::new(
+                super::iceberg_parquet_options(),
+                None,
+            ),
+            cached: None,
+            baseline_metrics: metrics.baseline,
+            scan_metrics,
+            bytes_scanned: metrics.bytes_scanned,
+            last_reported_bytes: 0,
+            partition_files: super::PartitionFiles::new(
+                "s3://alice:SECRET@bucket/metadata/v1.metadata.json?sig=SAS-MARKER",
+                &tasks,
+            ),
+        };
+
+        let error = wrapper
+            .next()
+            .await
+            .expect("the wrapper yields the failed batch")
+            .expect_err("a missing top-level column must fail")
+            .to_string();
+
+        assert!(error.contains("'b' is missing"), "{error}");
+        assert!(
+            error.ends_with(
+                "(the partition reads 2 data files of table \
+                 s3://***@bucket/metadata/v1.metadata.json: \
+                 s3://***@bucket/data/f1.parquet, s3://***@bucket/data/f2.parquet)"
+            ),
+            "{error}"
+        );
+        assert_no_url_marker(&error);
+    }
+
+    #[test]
+    fn partition_files_lists_at_most_the_cap() {
+        let metadata = "s3://bucket/metadata/v1.metadata.json";
+        for (files, expected) in [
+            (
+                vec![1],
+                "the partition reads 1 data file of table \
+                 s3://bucket/metadata/v1.metadata.json: s3://bucket/data/f1.parquet",
+            ),
+            (
+                (1..=super::MAX_DATA_FILES_IN_ERROR).collect(),
+                "the partition reads 3 data files of table \
+                 s3://bucket/metadata/v1.metadata.json: s3://bucket/data/f1.parquet, \
+                 s3://bucket/data/f2.parquet, s3://bucket/data/f3.parquet",
+            ),
+            (
+                (1..=super::MAX_DATA_FILES_IN_ERROR + 2).collect(),
+                "the partition reads 5 data files of table \
+                 s3://bucket/metadata/v1.metadata.json: s3://bucket/data/f1.parquet, \
+                 s3://bucket/data/f2.parquet, s3://bucket/data/f3.parquet and 2 more",
+            ),
+            (
+                vec![1, 1, 2, 1, 3, 4],
+                "the partition reads 4 data files of table \
+                 s3://bucket/metadata/v1.metadata.json: s3://bucket/data/f1.parquet, \
+                 s3://bucket/data/f2.parquet, s3://bucket/data/f3.parquet and 1 more",
+            ),
+        ] {
+            let tasks: Vec<FileScanTask> = files
+                .iter()
+                .map(|i| task_at(&format!("s3://bucket/data/f{i}.parquet"), vec![]))
+                .collect();
+            let shown = super::PartitionFiles::new(metadata, &tasks).to_string();
+            assert_eq!(shown, expected);
+        }
+    }
+
     fn task_with_deletes(deletes: Vec<FileScanTaskDeleteFile>) -> FileScanTask {
+        task_at("data.parquet", deletes)
+    }
+
+    fn task_at(data_file_path: &str, deletes: Vec<FileScanTaskDeleteFile>) -> FileScanTask {
         FileScanTask::builder()
             .with_file_size_in_bytes(0)
             .with_start(0)
             .with_length(0)
-            .with_data_file_path("data.parquet".to_string())
+            .with_data_file_path(data_file_path.to_string())
             .with_data_file_format(DataFileFormat::Parquet)
             .with_schema(Arc::new(Schema::builder().build().unwrap()))
             .with_project_field_ids(vec![])
             .with_deletes(deletes)
-            .with_case_sensitive(false)
+            .with_case_sensitive(true)
             .build()
             .unwrap()
     }
@@ -840,6 +1113,77 @@ mod tests {
             "expected an error when a delete file is below the Parquet footer minimum"
         );
         assert_eq!(tasks[0].deletes()[0].file_size_in_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn fill_delete_file_sizes_subfooter_error_does_not_echo_a_signed_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty-delete.parquet?sig=SAS-MARKER");
+        std::fs::File::create(&empty).unwrap();
+        let mut tasks = vec![task_with_deletes(vec![delete_file(
+            empty.to_str().unwrap(),
+        )])];
+
+        let err = IcebergScanExec::fill_delete_file_sizes(&mut tasks, &fs_file_io(), 4)
+            .await
+            .expect_err("an empty delete file must fail the scan")
+            .to_string();
+
+        assert_no_url_marker(&err);
+        assert!(
+            err.contains("Delete file '<unparseable>' statted to 0 bytes"),
+            "{err}"
+        );
+    }
+
+    // The source error, kept for its cause, comes from the storage and is not checked here.
+    #[tokio::test]
+    async fn fill_delete_file_sizes_stat_error_does_not_echo_a_signed_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing-delete.parquet?sig=SAS-MARKER");
+        let mut tasks = vec![task_with_deletes(vec![delete_file(
+            missing.to_str().unwrap(),
+        )])];
+
+        let err = IcebergScanExec::fill_delete_file_sizes(&mut tasks, &fs_file_io(), 4)
+            .await
+            .expect_err("a missing delete file must fail the scan");
+
+        assert_no_url_marker(err.message());
+        assert_eq!(err.message(), "Failed to stat delete file '<unparseable>'");
+    }
+
+    #[test]
+    fn plan_display_does_not_echo_credentials() {
+        let exec = IcebergScanExec::new(
+            "s3://alice:SECRET@bucket/t/metadata/v1.json?sig=SAS-MARKER#FRAG-MARKER".to_string(),
+            Arc::new(arrow::datatypes::Schema::empty()),
+            std::collections::HashMap::new(),
+            String::new(),
+            vec![],
+            4,
+            false,
+        )
+        .unwrap();
+
+        let shown = datafusion::physical_plan::displayable(&exec)
+            .one_line()
+            .to_string();
+        let debug = format!("{exec:?}");
+
+        for (text, expected) in [
+            (
+                shown,
+                "IcebergScanExec: metadata_location=s3://***@bucket/t/metadata/v1.json,",
+            ),
+            (
+                debug,
+                "metadata_location: \"s3://***@bucket/t/metadata/v1.json\"",
+            ),
+        ] {
+            assert_no_url_marker(&text);
+            assert!(text.contains(expected), "expected '{expected}' in: {text}");
+        }
     }
 
     // No deletes means no stats and no error.
