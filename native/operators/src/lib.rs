@@ -43,7 +43,7 @@ pub use filter::CometFilterExec;
 pub use membership_key_reduction::MembershipKeyReductionExec;
 pub use projection::CometProjectionExec;
 pub use range::{range_exec, range_sort_expr};
-pub use rank_limit::{PartitionedRankLimitExec, WindowFnKind};
+pub use rank_limit::{PartitionedRankLimitExec, RankCandidatesExec, WindowFnKind};
 pub use sample::SampleExec;
 pub use sort_input_coalesce::SortInputCoalesceExec;
 pub use spilling_hash_join::{SortMergeFallback, SpillingHashJoinConfig, SpillingHashJoinExec};
