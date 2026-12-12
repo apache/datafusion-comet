@@ -166,6 +166,7 @@
 - Spark 3.5.8 (audited 2026-05-27): baseline. `ElementAt(left, right, defaultValueOutOfBound, failOnError)`; group label `map_funcs`. Comet supports `ArrayType` input through native `ListExtract` and `MapType` input through native `map_extract`.
 - Spark 4.0.1 (audited 2026-05-27): `NullIntolerant` -> `nullIntolerant` field refactor; group label changes to `collection_funcs`; ANSI default flips to `true` so out-of-bound throws by default. Comet wires `failOnError` through to native `ListExtract`.
 - Spark 4.1.1 (audited 2026-05-27): identical to 4.0.1.
+- Dispatcher follow-up (audited 2026-09-11 on Spark 3.4.3, 3.5.8, 4.0.1 and 4.1.1): under ANSI, `CometElementAt` sends the whole expression through Spark's generated code when the nullable array or map operand is nondeterministic. The operand is evaluated once, and a NULL result skips the index or key. A non-NULL array still raises for an invalid index. The SQL fixtures `element_at_ansi.sql` and `element_at_map_ansi.sql` cover the NULL cases, and `CometArrayExpressionSuite` checks the error and execution route on the throwing query. See the [map lookup audit](map_funcs.md#element_at) for the Spark 4.2 foldable-map strategy and the dispatch safety checks.
 
 ## flatten
 

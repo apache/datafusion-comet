@@ -403,7 +403,7 @@ The type-name conversion functions (`bigint`, `binary`, `boolean`, `date`, `deci
 
 | Function | Status | Implementation | Notes |
 | --- | --- | --- | --- |
-| `element_at` | ✅ | Hybrid | `FLOAT`, `DOUBLE`, array, map, and struct keys, keys with a non-default string collation, and a nondeterministic nullable map under ANSI mode, route through the JVM codegen dispatcher. `map[key]` does the same for those key types. |
+| `element_at` | ✅ | Hybrid | Floating-point keys, keys with a non-default string collation, supported array or struct keys, and a nondeterministic nullable map under ANSI mode are eligible for the JVM codegen dispatcher. The same key types are eligible for `map[key]`. |
 | `map` | ✅ | Codegen dispatch | Routed through the JVM codegen dispatcher |
 | `map_concat` | ✅ | Codegen dispatch |  |
 | `map_contains_key` | ✅ | — |  |
@@ -414,6 +414,17 @@ The type-name conversion functions (`bigint`, `binary`, `boolean`, `date`, `deci
 | `map_values` | ✅ | Native |  |
 | `str_to_map` | ✅ | Hybrid |  |
 | `try_element_at` | ✅ | — | Lowers to `element_at` |
+
+Lookups using `map[key]` or `element_at(map, key)` with floating-point keys, keys with a non-default
+collation, or supported complex keys stay in Comet when the JVM codegen dispatcher is enabled and
+the lookup passes its safety checks. A lookup falls back to Spark if its result contains a calendar
+interval or if the dispatcher could evaluate a shared subexpression on different rows than Spark.
+On Spark 4.2, forcing interpreted evaluation can change the answer for signed-zero lookups in
+[folded maps that use the hash index](../../contributor-guide/expression-audits/map_funcs.md#spark-42-folded-map-signed-zero).
+
+A projection that does little besides the lookup can take longer than the Spark fallback used by
+Comet 1.1. Set `spark.comet.exec.scalaUDF.codegen.enabled=false` to restore that fallback for these
+lookups. This setting disables the JVM codegen dispatcher for every expression.
 
 ---
 
