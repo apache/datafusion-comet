@@ -40,8 +40,6 @@ mod delta_scan;
 // JVM-planned Delta sibling of the kernel handler above; see delta_spark_scan.rs.
 #[cfg(feature = "delta")]
 mod delta_spark_scan;
-#[cfg(feature = "contrib-lance")]
-mod lance_scan;
 
 use crate::execution::operators::init_csv_datasource_exec;
 use crate::execution::operators::init_text_datasource_exec;
@@ -2044,10 +2042,6 @@ impl PhysicalPlanner {
                 if let Some(result) =
                     delta_spark_scan::try_plan_contrib_scan(self, spark_plan, contrib)
                 {
-                    return result;
-                }
-                #[cfg(feature = "contrib-lance")]
-                if let Some(result) = lance_scan::try_plan_contrib_scan(self, spark_plan, contrib) {
                     return result;
                 }
                 Err(GeneralError(format!(

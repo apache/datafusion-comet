@@ -50,6 +50,7 @@ the navigation menu to read more.
    Parquet <parquet>
    Apache Iceberg <iceberg>
    Delta Lake (experimental) <delta>
+   Lance scans <lance>
    S3 Credential Providers <s3-credential-providers>
 
 .. toctree::

@@ -714,6 +714,13 @@ jobs:
           upload-test-reports: true
           skip-native-build: true
 
+      - name: Build and test the Lance driver
+        if: matrix.profile.name == 'Spark 4.1, JDK 17' && matrix.suite.name == 'scans'
+        run: |
+          dev/ci/mvn-retry.sh ./mvnw -B -Prelease -Pspark-4.1,lance package \
+            -DwildcardSuites=org.apache.spark.sql.comet.LancePlanDataInjectorSuite \
+            -Dtest=LancePlanDataInjectorSuite -Dsurefire.failIfNoSpecifiedTests=false
+
   # TPC-H correctness test - verifies benchmark queries produce correct results.
   # Runs in cache-refresh-only mode for its two cache entries: the SF=1 dataset,
   # which is expensive to regenerate, and main's shared `java-maven` entry. Only
