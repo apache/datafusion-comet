@@ -32,7 +32,7 @@ import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
 
 import org.apache.comet.CometSparkSessionExtensions.{isSpark40Plus, isSpark41Plus}
-import org.apache.comet.serde.QueryPlanSerde.{canShortCircuitNulls, canSkipEvaluation, skipsSharedSubexpression, supportedDataType, withSharedSubexpressions}
+import org.apache.comet.serde.QueryPlanSerde.{canShortCircuitNulls, canSkipEvaluation, scalarFunctionExprToProto, skipsSharedSubexpression, skipsUncertainSharedSubexpression, supportedDataType, withNullShortCircuit, withSharedSubexpressions}
 
 class QueryPlanSerdeSuite extends AnyFunSuite {
 
@@ -223,6 +223,52 @@ class QueryPlanSerdeSuite extends AnyFunSuite {
     withSharedSubexpressions(Seq(contains, position), certain = true) {
       assert(!canShortCircuitNulls(contains))
       assert(!canShortCircuitNulls(position))
+    }
+  }
+
+  test("an uncertain scope sends a function that skips a shared subexpression to Spark") {
+    val array = AttributeReference("ai", ArrayType(IntegerType))()
+    val cast = Cast(AttributeReference("s", StringType)(), IntegerType, None, ansiEnabled = true)
+    val contains = ArrayContains(array, cast)
+    val position = ArrayPosition(array, cast)
+    def uncertain: Boolean = skipsUncertainSharedSubexpression(canShortCircuitNulls(contains))
+    val proto =
+      scalarFunctionExprToProto("array_contains", Some(ExprOuterClass.Expr.newBuilder().build()))
+    def shortCircuit: Option[Boolean] =
+      withNullShortCircuit(contains, proto).map(_.getScalarFunc.getNullShortCircuit)
+
+    withSharedSubexpressions(Seq(contains, position), certain = false) {
+      assert(uncertain)
+      assert(shortCircuit.isEmpty)
+    }
+    // Nothing shared, so the call still skips the cast
+    withSharedSubexpressions(Seq(contains), certain = false) {
+      assert(!uncertain)
+      assert(shortCircuit.contains(true))
+    }
+    // Where Spark shares the cast for every row, so does native execution
+    withSharedSubexpressions(Seq(contains, position), certain = true) {
+      assert(!uncertain)
+      assert(shortCircuit.contains(false))
+    }
+    assert(!uncertain)
+    assert(shortCircuit.contains(false))
+  }
+
+  test("an uncertain scope still skips a shared subexpression that cannot raise") {
+    val array = AttributeReference("ai", ArrayType(IntegerType))()
+    val length = Length(AttributeReference("s", StringType)())
+    val contains = ArrayContains(array, length)
+    val position = ArrayPosition(array, length)
+    val proto =
+      scalarFunctionExprToProto("array_contains", Some(ExprOuterClass.Expr.newBuilder().build()))
+    def shortCircuit: Option[Boolean] =
+      withNullShortCircuit(contains, proto).map(_.getScalarFunc.getNullShortCircuit)
+
+    withSharedSubexpressions(Seq(contains, position), certain = false) {
+      assert(canShortCircuitNulls(contains))
+      assert(!skipsUncertainSharedSubexpression(canShortCircuitNulls(contains)))
+      assert(shortCircuit.contains(true))
     }
   }
 
