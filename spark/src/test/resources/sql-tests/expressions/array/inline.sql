@@ -136,6 +136,9 @@ SELECT id, inline(arr) FROM test_inline_decimal
 -- dates and timestamps before 1970 and at the end of the supported range, with and without a
 -- time zone
 statement
+SET spark.sql.session.timeZone=UTC
+
+statement
 CREATE TABLE test_inline_time(id int, arr array<struct<dt: date, ts: timestamp, ntz: timestamp_ntz>>) USING parquet
 
 statement
