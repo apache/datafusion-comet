@@ -19,10 +19,8 @@
 
 use std::sync::Arc;
 
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
-use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion_comet_operators::CometSortMergeJoinExec;
@@ -87,18 +85,8 @@ impl OperatorBuilder for ProjectionBuilder {
             let indices = exprs.column_indices();
             if join.projection().is_none() && indices.len() < child.schema().fields().len() {
                 // The join then materializes and holds only the columns the projection reads.
-                exprs = exprs.try_map_exprs(|expr| {
-                    expr.transform_up(|e| match e.downcast_ref::<Column>() {
-                        Some(c) => {
-                            let index = indices.binary_search(&c.index()).expect("read column");
-                            Ok(Transformed::yes(
-                                Arc::new(Column::new(c.name(), index)) as Arc<dyn PhysicalExpr>
-                            ))
-                        }
-                        None => Ok(Transformed::no(e)),
-                    })
-                    .data()
-                })?;
+                let mapping = ProjectionExprs::from_indices(&indices, &child.schema());
+                exprs = exprs.try_map_exprs(|expr| mapping.project_expr(&expr))?;
                 let join = join.projected(indices)?;
                 Arc::make_mut(&mut child).native_plan = Arc::new(join);
             }

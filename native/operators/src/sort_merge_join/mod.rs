@@ -49,7 +49,7 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 
 use arrow::compute::SortOptions;
-use arrow::datatypes::{DataType, SchemaRef};
+use arrow::datatypes::SchemaRef;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{plan_err, DataFusionError, JoinSide, JoinType, Result};
 use datafusion::execution::memory_pool::MemoryConsumer;
@@ -65,7 +65,8 @@ use datafusion::physical_plan::{
     PlanProperties, SendableRecordBatchStream,
 };
 
-pub use stream::is_supported_join_type;
+use keys::KeyEncoder;
+use stream::is_supported_join_type;
 
 /// Sort-merge join on equal keys, without a join filter. See the module documentation.
 #[derive(Debug)]
@@ -108,6 +109,7 @@ impl CometSortMergeJoinExec {
         let left_schema = left.schema();
         let right_schema = right.schema();
         check_join_is_valid(&left_schema, &right_schema, &on)?;
+        let mut key_types = Vec::with_capacity(on.len());
         for (l, r) in &on {
             let (lt, rt) = (l.data_type(&left_schema)?, r.data_type(&right_schema)?);
             if lt != rt {
@@ -115,7 +117,9 @@ impl CometSortMergeJoinExec {
                     "CometSortMergeJoinExec requires join keys of the same type, got {lt} and {rt}"
                 );
             }
+            key_types.push(lt);
         }
+        KeyEncoder::try_new(key_types, &sort_options)?;
         let join_schema = Arc::new(build_join_schema(&left_schema, &right_schema, &join_type).0);
         let cache = Arc::new(Self::compute_properties(
             &left,
@@ -195,11 +199,6 @@ impl CometSortMergeJoinExec {
                 (Some(left), Some(right))
             }
         }
-    }
-
-    /// Returns true if every key type can be compared by this join.
-    pub fn supports_key_type(data_type: &DataType) -> bool {
-        arrow::row::RowConverter::supports_fields(&[arrow::row::SortField::new(data_type.clone())])
     }
 
     fn streamed_side(join_type: JoinType) -> JoinSide {
@@ -342,6 +341,7 @@ impl ExecutionPlan for CometSortMergeJoinExec {
         let left = self.left.execute(partition, Arc::clone(&context))?;
         let right = self.right.execute(partition, Arc::clone(&context))?;
         let reservation = MemoryConsumer::new(format!("CometSortMergeJoin[{partition}]"))
+            .with_can_spill(true)
             .register(context.memory_pool());
         stream::create_stream(stream::StreamArgs {
             schema: Arc::clone(&self.schema),

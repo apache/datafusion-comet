@@ -24,7 +24,9 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::util::display::array_value_to_string;
 use datafusion::common::{JoinType, NullEquality, Result};
 use datafusion::datasource::memory::MemorySourceConfig;
-use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, MemoryReservation};
+use datafusion::execution::memory_pool::{
+    FairSpillPool, GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReservation,
+};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::PhysicalExprRef;
@@ -333,6 +335,188 @@ async fn large_key_group_spills() -> Result<()> {
             continue;
         }
         assert!(spills > 0, "{join_type}: expected the key group to spill");
+    }
+    Ok(())
+}
+
+/// Random inputs with a large side and few keys, under pools small enough that key groups
+/// spill: groups followed by other keys, outer joins with unmatched rows on both sides of a
+/// spilled group, and right joins, whose buffered side is the left.
+#[tokio::test]
+async fn matches_datafusion_under_small_pools() -> Result<()> {
+    let mut spilled = std::collections::HashSet::new();
+    for seed in 0..12 {
+        let mut rng = Rng(seed * 7919 + 1);
+        let distinct = 2 + rng.below(4);
+        let null_pct = rng.below(15);
+        let large = 2000 + rng.below(2000) as usize;
+        let small = 20 + rng.below(60) as usize;
+        let (left_rows, right_rows) = if seed % 2 == 0 {
+            (small, large)
+        } else {
+            (large, small)
+        };
+        let case = Case {
+            left: side(&mut rng, "l", left_rows, distinct, null_pct, 200),
+            right: side(&mut rng, "r", right_rows, distinct, null_pct, 200),
+            num_keys: 1,
+            key_cols: None,
+        };
+        for join_type in JOIN_TYPES {
+            let expected = sorted_rows(&run_datafusion(&case, join_type).await?);
+            for batch_size in [64, 1024] {
+                let pools: [Arc<dyn MemoryPool>; 2] = [
+                    Arc::new(FairSpillPool::new(64 * 1024)),
+                    Arc::new(GreedyMemoryPool::new(64 * 1024)),
+                ];
+                for pool in pools {
+                    let ctx = context(batch_size, Some(Arc::clone(&pool)));
+                    let (actual, join) = run_comet(&case, join_type, ctx).await?;
+                    assert_eq!(
+                        sorted_rows(&actual),
+                        expected,
+                        "seed {seed} {join_type} batch_size {batch_size} {}",
+                        pool.name()
+                    );
+                    drop(actual);
+                    assert_eq!(pool.reserved(), 0, "seed {seed} {join_type}");
+                    if join.metrics().unwrap().spill_count().unwrap_or(0) > 0 {
+                        spilled.insert(join_type);
+                    }
+                }
+            }
+        }
+    }
+    for join_type in [
+        JoinType::Inner,
+        JoinType::Left,
+        JoinType::Right,
+        JoinType::Full,
+    ] {
+        assert!(spilled.contains(&join_type), "no {join_type} join spilled");
+    }
+    Ok(())
+}
+
+/// The join's consumer can spill, so a fair pool limits it to its share rather than to the
+/// whole pool. With another spillable consumer registered, a group that fits in the pool but not
+/// in half of it must spill.
+#[tokio::test]
+async fn spills_at_its_share_of_a_fair_pool() -> Result<()> {
+    let mut rng = Rng(42);
+    let case = Case {
+        left: side(&mut rng, "l", 40, 1, 0, 7),
+        right: side(&mut rng, "r", 20000, 1, 0, 100),
+        num_keys: 1,
+        key_cols: None,
+    };
+    let (_, join) = run_comet(&case, JoinType::Inner, context(1024, None)).await?;
+    let peak = join
+        .metrics()
+        .unwrap()
+        .sum_by_name("peak_mem_used")
+        .unwrap()
+        .as_usize();
+    let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(peak * 3 / 2));
+    let _other = MemoryConsumer::new("other")
+        .with_can_spill(true)
+        .register(&pool);
+    let (actual, join) = run_comet(
+        &case,
+        JoinType::Inner,
+        context(1024, Some(Arc::clone(&pool))),
+    )
+    .await?;
+    let expected = run_datafusion(&case, JoinType::Inner).await?;
+    assert_eq!(sorted_rows(&actual), sorted_rows(&expected));
+    drop(actual);
+    assert_eq!(pool.reserved(), 0);
+    assert!(join.metrics().unwrap().spill_count().unwrap_or(0) > 0);
+    Ok(())
+}
+
+/// Refuses the first `try_grow` of at least `threshold` bytes.
+#[derive(Debug)]
+struct RefuseOnce {
+    inner: GreedyMemoryPool,
+    threshold: usize,
+    refused: std::sync::atomic::AtomicBool,
+}
+
+impl std::fmt::Display for RefuseOnce {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RefuseOnce")
+    }
+}
+
+impl MemoryPool for RefuseOnce {
+    fn name(&self) -> &str {
+        "RefuseOnce"
+    }
+
+    fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+        self.inner.grow(reservation, additional)
+    }
+
+    fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+        self.inner.shrink(reservation, shrink)
+    }
+
+    fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()> {
+        if additional >= self.threshold && !self.refused.swap(true, AtomicOrdering::Relaxed) {
+            return datafusion::common::resources_err!("refused {additional} bytes");
+        }
+        self.inner.try_grow(reservation, additional)
+    }
+
+    fn reserved(&self) -> usize {
+        self.inner.reserved()
+    }
+}
+
+fn batch_of_keys(prefix: &str, keys: &[i32]) -> RecordBatch {
+    RecordBatch::try_new(
+        schema(prefix),
+        vec![
+            Arc::new(keys.iter().map(|&k| Some(k)).collect::<Int32Array>()),
+            Arc::new(keys.iter().map(|_| Some("s0")).collect::<StringArray>()),
+            Arc::new((0..keys.len() as i64).collect::<Int64Array>()),
+        ],
+    )
+    .unwrap()
+}
+
+/// A key group collected in memory spills when the next streamed batch of its key is refused,
+/// and is then read back from that spill.
+#[tokio::test]
+async fn spills_a_collected_group_when_a_streamed_batch_is_refused() -> Result<()> {
+    let mut right: Vec<RecordBatch> = (0..30).map(|_| batch_of_keys("r", &[0; 10])).collect();
+    right.push(batch_of_keys("r", &[1]));
+    let mut big = vec![0; 20];
+    big.resize(5000, 2);
+    let case = Case {
+        left: vec![batch_of_keys("l", &[0]), batch_of_keys("l", &big)],
+        right,
+        num_keys: 1,
+        key_cols: None,
+    };
+    for join_type in [JoinType::Inner, JoinType::Left, JoinType::Full] {
+        let pool = Arc::new(RefuseOnce {
+            inner: GreedyMemoryPool::new(64 * 1024 * 1024),
+            threshold: 32 * 1024,
+            refused: Default::default(),
+        });
+        let ctx = context(8192, Some(Arc::clone(&pool) as Arc<dyn MemoryPool>));
+        let (actual, join) = run_comet(&case, join_type, ctx).await?;
+        assert!(pool.refused.load(AtomicOrdering::Relaxed), "{join_type}");
+        assert!(
+            join.metrics().unwrap().spill_count().unwrap_or(0) > 0,
+            "{join_type}"
+        );
+        let expected = run_datafusion(&case, join_type).await?;
+        assert_eq!(sorted_rows(&actual), sorted_rows(&expected), "{join_type}");
+        drop(actual);
+        assert_eq!(pool.reserved(), 0, "{join_type}");
     }
     Ok(())
 }

@@ -49,7 +49,5 @@ pub use range::{range_exec, range_sort_expr};
 pub use rank_limit::{PartitionedRankLimitExec, WindowFnKind};
 pub use sample::SampleExec;
 pub use sort_input_coalesce::SortInputCoalesceExec;
-pub use sort_merge_join::{
-    is_supported_join_type as sort_merge_join_supports, CometSortMergeJoinExec,
-};
+pub use sort_merge_join::CometSortMergeJoinExec;
 pub use spilling_hash_join::{SortMergeFallback, SpillingHashJoinConfig, SpillingHashJoinExec};
