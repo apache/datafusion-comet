@@ -34,7 +34,10 @@ use std::io::Cursor;
 use crate::execution::operators::RedactedValues;
 use crate::jvm_bridge::OutputStreamSink;
 use crate::parquet::datetime_rebase::SPARK_VERSION_METADATA_KEY;
-use crate::parquet::objectstore::url_redaction::{without_credentials, without_secrets};
+use crate::parquet::objectstore::s3_blob_fs_support::scheme_of_unparsed;
+use crate::parquet::objectstore::url_redaction::{
+    display_file_path, without_credentials, without_secrets,
+};
 use crate::parquet::parquet_support::is_hdfs_scheme;
 #[cfg(feature = "hdfs-opendal")]
 use crate::parquet::parquet_support::{create_hdfs_operator, prepare_object_store_with_configs};
@@ -102,6 +105,7 @@ enum ParquetWriter {
         arrow_writer: Box<ArrowWriter<Cursor<Vec<u8>>>>,
         hdfs_writer: Option<opendal::Writer>,
         op: Box<Operator>,
+        /// The path inside the store, without the URL's scheme, host, userinfo or query.
         output_path: String,
     },
     /// Writer for a file the JVM created through Hadoop's FileSystem API (`HadoopFileOutput`),
@@ -255,6 +259,20 @@ impl ParquetWriter {
                 Ok(Some(writer.bytes_written() as u64))
             }
         }
+    }
+}
+
+/// `output_path` for a message, the plan or the log, as [`display_file_path`] shows it. A string
+/// that does not parse is shown as given when it has no `://`, a local path with no userinfo, and
+/// as its scheme otherwise.
+fn display_output_path(output_path: &str) -> String {
+    match Url::parse(output_path) {
+        Ok(url) => display_file_path(output_path, &url).into_owned(),
+        Err(_) if !output_path.contains("://") => output_path.to_string(),
+        Err(_) => match scheme_of_unparsed(output_path) {
+            Some(scheme) => format!("{scheme}://<unparseable>"),
+            None => "<unparseable>".to_string(),
+        },
     }
 }
 
@@ -471,7 +489,11 @@ impl ParquetWriterExec {
 
         // Parse URL and match on storage scheme directly
         let url = Url::parse(output_file_path).map_err(|e| {
-            DataFusionError::Execution(format!("Failed to parse URL '{}': {}", output_file_path, e))
+            DataFusionError::Execution(format!(
+                "Failed to parse URL '{}': {}",
+                display_output_path(output_file_path),
+                e
+            ))
         })?;
 
         if is_hdfs_scheme(&url, object_store_options) {
@@ -486,7 +508,8 @@ impl ParquetWriterExec {
                 .map_err(|e| {
                     DataFusionError::Execution(format!(
                         "Failed to prepare object store for '{}': {}",
-                        output_file_path, e
+                        display_output_path(output_file_path),
+                        e
                     ))
                 })?;
 
@@ -502,7 +525,8 @@ impl ParquetWriterExec {
                 let op = create_hdfs_operator(&url).map_err(|e| {
                     DataFusionError::Execution(format!(
                         "Failed to create HDFS operator for '{}': {}",
-                        output_file_path, e
+                        display_output_path(output_file_path),
+                        e
                     ))
                 })?;
 
@@ -567,7 +591,7 @@ impl ParquetWriterExec {
             // Unsupported storage scheme
             Err(DataFusionError::Execution(format!(
                 "Unsupported storage scheme in path: {}",
-                output_file_path
+                display_output_path(output_file_path)
             )))
         }
     }
@@ -622,7 +646,8 @@ impl DisplayAs for ParquetWriterExec {
                 write!(
                     f,
                     "ParquetWriterExec: path={}, compression={:?}",
-                    self.output_path, self.compression
+                    display_output_path(&self.output_path),
+                    self.compression
                 )
             }
             DisplayFormatType::TreeRender => unimplemented!(),
@@ -815,7 +840,7 @@ impl ExecutionPlan for ParquetWriterExec {
 
             log::debug!(
                 "Wrote Parquet file: path={}, size={}, rows={}",
-                part_file,
+                display_output_path(&part_file),
                 file_size,
                 total_rows
             );
@@ -1506,6 +1531,65 @@ mod tests {
             }
         }
 
+        Ok(())
+    }
+
+    /// Userinfo, query and fragment markers the test paths carry, none of which may be shown.
+    const MARKERS: [&str; 4] = ["alice", "SECRET", "SAS-MARKER", "FRAG-MARKER"];
+
+    fn assert_no_marker(shown: &str) {
+        for marker in MARKERS {
+            assert!(!shown.contains(marker), "{marker} echoed: {shown}");
+        }
+    }
+
+    #[test]
+    fn create_arrow_writer_errors_do_not_echo_credentials() -> Result<()> {
+        let cases = [
+            (
+                "s3a://alice:SECRET@bucket/t/part-0.parquet?sig=SAS-MARKER#FRAG-MARKER",
+                "Unsupported storage scheme in path: s3a://bucket/t/part-0.parquet",
+            ),
+            // `Url::parse` fails before the scheme is looked at, so no HDFS is needed.
+            (
+                "hdfs://alice:SECRET@nn:notaport/t/part-0.parquet?sig=SAS-MARKER",
+                "Failed to parse URL 'hdfs://<unparseable>': invalid port number",
+            ),
+        ];
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
+        for (output_path, expected) in cases {
+            let error = match ParquetWriterExec::create_arrow_writer(
+                output_path,
+                Arc::clone(&schema),
+                WriterProperties::default(),
+                RuntimeEnvBuilder::new().build_arc()?,
+                &HashMap::new(),
+                None,
+            ) {
+                Ok(_) => panic!("no writer expected for {output_path}"),
+                Err(e) => e.to_string(),
+            };
+            assert_no_marker(&error);
+            assert!(error.contains(expected), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn plan_display_does_not_echo_credentials() -> Result<()> {
+        let writer = writer_of(
+            vec![create_test_record_batch(1)?],
+            "hdfs://alice:SECRET@nn:8020/t/p.parquet?sig=SAS-MARKER#FRAG-MARKER".to_string(),
+            ParquetCompression::Snappy,
+        )?;
+        let shown = datafusion::physical_plan::displayable(&writer)
+            .one_line()
+            .to_string();
+        assert_no_marker(&shown);
+        assert!(
+            shown.contains("ParquetWriterExec: path=hdfs://nn:8020/t/p.parquet,"),
+            "{shown}"
+        );
         Ok(())
     }
 
