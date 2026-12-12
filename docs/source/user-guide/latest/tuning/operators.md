@@ -221,6 +221,32 @@ such errors on eliminated rows is acceptable. Parquet row filtering during decod
 also requires `spark.comet.parquet.rowFilterPushdown.enabled`; row-group statistics
 pruning does not require that setting.
 
+## Sharing Inputs Across Grouping Sets
+
+By default, Comet can evaluate aggregate arguments once per batch and reuse them across
+grouping sets. For example, in this query Comet computes `price * quantity` once per row.
+It still updates three sums and uses the grouping ID to distinguish stored nulls from subtotals.
+
+```sql
+SELECT region, category, grouping_id(), sum(price * quantity)
+FROM sales
+GROUP BY GROUPING SETS ((region, category), (region), (category));
+```
+
+Comet can share deterministic arguments of unfiltered partial aggregates when
+the result is numeric or Boolean and every grouping set uses the same input columns.
+For example, `SUM(CASE WHEN status = 'A' THEN amount END)` can share a numeric result
+even when `status` is a string. If a calculation depends on a key that one set replaces
+with null, Comet keeps the original plan.
+
+Direct column references and literals need no extra projection. A SQL column can still
+require a calculation. For example, Comet can share the cast to `DOUBLE` that it inserts
+for `AVG` of an integer column.
+
+Comet keeps each computed array in memory until the last grouping set uses it. If this
+increases memory pressure, set `spark.comet.exec.aggregate.groupingSets.shareInputs.enabled=false`
+to evaluate the arguments separately for each set. Grouping sets still run in Comet.
+
 ## Adaptive Partial Aggregation
 
 Set `spark.comet.exec.aggregate.skipPartial.enabled=true` to let Comet bypass partial hash

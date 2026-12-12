@@ -968,6 +968,8 @@ message HashAggregate {
   bool ordered_by_grouping_keys = 9;
   // Attach this partial MIN/MAX execution's live bound to an eligible native reader.
   bool dynamic_filter_enabled = 10;
+  // Allow the partial aggregate to share its input across compatible Expand projections.
+  bool grouping_sets_share_inputs_enabled = 11;
 }
 
 message Limit {
