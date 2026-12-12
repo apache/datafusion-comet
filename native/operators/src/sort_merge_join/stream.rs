@@ -38,9 +38,9 @@ use futures::{stream, StreamExt};
 
 use super::keys::{BatchKeys, KeyEncoder};
 use super::output::OutputBuilder;
-use super::spill::{GroupSpill, SpillReader};
+use super::spill::{GroupSpill, SpillArgs, SpillReader};
 
-pub fn is_supported_join_type(join_type: JoinType) -> bool {
+pub(super) fn is_supported_join_type(join_type: JoinType) -> bool {
     matches!(
         join_type,
         JoinType::Inner
@@ -216,7 +216,7 @@ struct KeyGroup {
     /// In-memory rows, after those in `spill`.
     chunks: Vec<(Arc<HeldBatch>, Range<usize>)>,
     chunk_rows: usize,
-    spill: Option<GroupSpill>,
+    spill: GroupSpill,
 }
 
 impl KeyGroup {
@@ -224,11 +224,11 @@ impl KeyGroup {
         self.key = None;
         self.chunks.clear();
         self.chunk_rows = 0;
-        self.spill = None;
+        self.spill = GroupSpill::default();
     }
 
     fn is_single_chunk(&self) -> bool {
-        self.spill.is_none() && self.chunks.len() == 1
+        self.spill.is_empty() && self.chunks.len() == 1
     }
 }
 
@@ -238,7 +238,7 @@ struct CrossJoin {
     streamed_rows: Range<usize>,
     /// Whether the spilled rows have been joined, then the next in-memory chunk to join.
     spill_done: bool,
-    spill_reader: Option<SpillReader>,
+    spill_reader: SpillReader,
     next_chunk: usize,
     current: Option<Chunk>,
 }
@@ -634,11 +634,7 @@ impl JoinState {
             keys: Arc::clone(&batch.keys),
             row: start,
         });
-        self.read_group_rows(batch, start).await?;
-        if let Some(spill) = &mut self.group.spill {
-            spill.finish(&self.spill_metrics)?;
-        }
-        Ok(())
+        self.read_group_rows(batch, start).await
     }
 
     async fn read_group_rows(&mut self, batch: Arc<KeyedBatch>, start: usize) -> Result<()> {
@@ -651,7 +647,7 @@ impl JoinState {
             if keep_rows {
                 self.group.chunks.push((Arc::clone(&b.held), k..end));
                 self.group.chunk_rows += end - k;
-                if self.group.spill.is_some() && self.group.chunk_rows >= self.batch_size {
+                if !self.group.spill.is_empty() && self.group.chunk_rows >= self.batch_size {
                     self.output.flush()?;
                     self.spill_group()?;
                 }
@@ -687,7 +683,7 @@ impl JoinState {
             streamed: Arc::clone(streamed),
             streamed_rows: rows,
             spill_done: false,
-            spill_reader: None,
+            spill_reader: SpillReader::default(),
             next_chunk: 0,
             current: None,
         });
@@ -740,31 +736,32 @@ impl JoinState {
         cross: &mut CrossJoin,
     ) -> Result<Option<(Arc<HeldBatch>, Range<usize>)>> {
         if !cross.spill_done {
-            if let Some(spill) = &self.group.spill {
-                if cross.spill_reader.is_none() {
-                    cross.spill_reader = Some(spill.reader()?);
-                }
-                let reader = cross.spill_reader.as_mut().expect("spill reader");
-                match reader.next() {
-                    Some(batch) => {
-                        let batch = batch?;
-                        let tracked = self
-                            .tracker
-                            .try_track(get_record_batch_memory_size(&batch))
-                            .map_err(|e| {
-                                e.context("reading back a spilled sort-merge join key group")
-                            })?;
-                        let rows = 0..batch.num_rows();
-                        return Ok(Some((
-                            Arc::new(HeldBatch {
-                                batch,
-                                _tracked: tracked,
-                            }),
-                            rows,
-                        )));
+            // Rows may have been spilled since the group was collected, by a reservation the
+            // pool refused, so end the open file before reading.
+            self.group.spill.finish(&self.spill_metrics)?;
+            if let Some(batch) = cross.spill_reader.next(&self.group.spill)? {
+                let bytes = get_record_batch_memory_size(&batch);
+                let tracked = match self.tracker.try_track(bytes) {
+                    Ok(t) => Ok(t),
+                    // Spilling the group's in-memory rows appends them to the files being read,
+                    // and they are read back after these.
+                    Err(_) if !self.group.chunks.is_empty() => {
+                        self.output.flush()?;
+                        self.spill_group()?;
+                        self.group.spill.finish(&self.spill_metrics)?;
+                        self.tracker.try_track(bytes)
                     }
-                    None => cross.spill_reader = None,
+                    Err(e) => Err(e),
                 }
+                .map_err(|e| e.context("reading back a spilled sort-merge join key group"))?;
+                let rows = 0..batch.num_rows();
+                return Ok(Some((
+                    Arc::new(HeldBatch {
+                        batch,
+                        _tracked: tracked,
+                    }),
+                    rows,
+                )));
             }
             cross.spill_done = true;
         }
@@ -782,15 +779,12 @@ impl JoinState {
         if self.group.chunks.is_empty() {
             return Ok(false);
         }
-        if self.group.spill.is_none() {
-            self.group.spill = Some(GroupSpill::try_new(
-                &self.disk_manager,
-                &self.buffered_schema,
-                self.spill_compression,
-                &self.spill_metrics,
-            )?);
-        }
-        let spill = self.group.spill.as_mut().expect("group spill");
+        let args = SpillArgs {
+            disk_manager: &self.disk_manager,
+            schema: &self.buffered_schema,
+            compression: self.spill_compression,
+            metrics: &self.spill_metrics,
+        };
         // Small batches cost a message each, so coalesce to `batch_size` rows. Each batch is
         // copied and written before the next, so the spill needs only one batch more memory.
         let chunks = std::mem::take(&mut self.group.chunks);
@@ -802,7 +796,7 @@ impl JoinState {
             pending_rows += r.len();
             if pending_rows >= self.batch_size || i + 1 == chunks.len() {
                 let batch = concat_batches(&self.buffered_schema, &pending)?;
-                spill.append(&batch, &self.spill_metrics)?;
+                self.group.spill.append(&batch, &args)?;
                 pending.clear();
                 pending_rows = 0;
             }

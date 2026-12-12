@@ -47,8 +47,7 @@ use datafusion::{
     },
 };
 use datafusion_comet_operators::{
-    sort_merge_join_supports as is_supported_join_type, CometFilterExec, CometProjectionExec,
-    CometSortMergeJoinExec, MembershipKeyReductionExec,
+    CometFilterExec, CometProjectionExec, CometSortMergeJoinExec, MembershipKeyReductionExec,
 };
 use datafusion_comet_proto::{
     spark_expression::Expr,
@@ -355,29 +354,18 @@ impl OperatorBuilder for SortMergeJoinBuilder {
             })
             .collect::<Result<Vec<_>, ExecutionError>>()?;
 
-        let comet_join = (join.comet_impl
-            && join_params.join_filter.is_none()
-            && is_supported_join_type(join_params.join_type))
-        .then(|| {
-            CometSortMergeJoinExec::try_new(
+        // The serde asks for Comet's operator only for joins it supports, so a join it cannot
+        // build fails here rather than running DataFusion's operator unnoticed.
+        let join: Arc<dyn ExecutionPlan> = if join.comet_impl && join_params.join_filter.is_none() {
+            Arc::new(CometSortMergeJoinExec::try_new(
                 Arc::clone(&left),
                 Arc::clone(&right),
-                join_on.clone(),
+                join_on,
                 join_params.join_type,
-                sort_options.clone(),
-            )
-            .inspect_err(|e| {
-                log::debug!(
-                    "Using DataFusion's sort-merge join for {}: {e}",
-                    spark_plan.plan_id
-                )
-            })
-            .ok()
-        })
-        .flatten();
-        let join: Arc<dyn ExecutionPlan> = match comet_join {
-            Some(join) => Arc::new(join),
-            None => Arc::new(SortMergeJoinExec::try_new(
+                sort_options,
+            )?)
+        } else {
+            Arc::new(SortMergeJoinExec::try_new(
                 Arc::clone(&left),
                 Arc::clone(&right),
                 join_on,
@@ -387,7 +375,7 @@ impl OperatorBuilder for SortMergeJoinBuilder {
                 // null doesn't equal to null in Spark join key. If the join key is
                 // `EqualNullSafe`, Spark will rewrite it during planning.
                 NullEquality::NullEqualsNothing,
-            )?),
+            )?)
         };
 
         Ok((

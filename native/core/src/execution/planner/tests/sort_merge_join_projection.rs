@@ -17,6 +17,7 @@
 
 use super::{create_bound_reference, create_proto_datatype, create_sort_order, PhysicalPlanner};
 use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_plan::joins::SortMergeJoinExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_comet_operators::CometSortMergeJoinExec;
@@ -40,14 +41,14 @@ fn sorted_scan() -> Operator {
     }
 }
 
-fn project_join(comet_impl: bool, project_list: Vec<i32>) -> std::sync::Arc<dyn ExecutionPlan> {
-    let join = Operator {
+fn sort_merge_join(join_type: JoinType, comet_impl: bool) -> Operator {
+    Operator {
         plan_id: 1,
         children: vec![sorted_scan(), sorted_scan()],
         op_struct: Some(OpStruct::SortMergeJoin(op::SortMergeJoin {
             left_join_keys: vec![create_bound_reference(0)],
             right_join_keys: vec![create_bound_reference(0)],
-            join_type: JoinType::Inner as i32,
+            join_type: join_type as i32,
             sort_options: vec![create_sort_order(
                 0,
                 create_proto_datatype().type_id,
@@ -58,7 +59,18 @@ fn project_join(comet_impl: bool, project_list: Vec<i32>) -> std::sync::Arc<dyn 
             ..Default::default()
         })),
         ..Default::default()
-    };
+    }
+}
+
+fn plan(op: &Operator) -> std::sync::Arc<dyn ExecutionPlan> {
+    let (_, _, plan) = PhysicalPlanner::default()
+        .create_plan(op, &mut vec![], 1)
+        .unwrap();
+    std::sync::Arc::clone(&plan.native_plan)
+}
+
+fn project_join(comet_impl: bool, project_list: Vec<i32>) -> std::sync::Arc<dyn ExecutionPlan> {
+    let join = sort_merge_join(JoinType::Inner, comet_impl);
     let project = Operator {
         plan_id: 2,
         children: vec![join],
@@ -70,10 +82,24 @@ fn project_join(comet_impl: bool, project_list: Vec<i32>) -> std::sync::Arc<dyn 
         })),
         ..Default::default()
     };
-    let (_, _, plan) = PhysicalPlanner::default()
-        .create_plan(&project, &mut vec![], 1)
-        .unwrap();
-    std::sync::Arc::clone(&plan.native_plan)
+    plan(&project)
+}
+
+#[test]
+fn comet_impl_selects_the_operator_for_every_join_type() {
+    for join_type in [
+        JoinType::Inner,
+        JoinType::LeftOuter,
+        JoinType::RightOuter,
+        JoinType::FullOuter,
+        JoinType::LeftSemi,
+        JoinType::LeftAnti,
+    ] {
+        let comet = plan(&sort_merge_join(join_type, true));
+        assert!(comet.is::<CometSortMergeJoinExec>(), "{join_type:?}");
+        let datafusion = plan(&sort_merge_join(join_type, false));
+        assert!(datafusion.is::<SortMergeJoinExec>(), "{join_type:?}");
+    }
 }
 
 #[test]

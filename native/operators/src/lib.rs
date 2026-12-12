@@ -44,6 +44,4 @@ pub use projection::CometProjectionExec;
 pub use range::{range_exec, range_sort_expr};
 pub use rank_limit::{PartitionedRankLimitExec, WindowFnKind};
 pub use sample::SampleExec;
-pub use sort_merge_join::{
-    is_supported_join_type as sort_merge_join_supports, CometSortMergeJoinExec,
-};
+pub use sort_merge_join::CometSortMergeJoinExec;

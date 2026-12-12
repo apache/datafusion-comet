@@ -285,6 +285,15 @@ class CometJoinSuite extends CometTestBase {
   }
 
   test("Comet sort-merge join operator matches Spark for every join type") {
+    // The native planner fails a join it is asked to run with Comet's operator but cannot,
+    // so a plan that asks for it everywhere ran it everywhere.
+    def checkCometImpl(query: String): Unit = {
+      val (_, plan) =
+        checkSparkAnswerAndOperator(sql(query), Seq(classOf[CometSortMergeJoinExec]))
+      val joins = collect(plan) { case join: CometSortMergeJoinExec => join }
+      assert(joins.nonEmpty, query)
+      joins.foreach(join => assert(join.nativeOp.getSortMergeJoin.getCometImpl, query))
+    }
     withSQLConf(
       CometConf.COMET_EXEC_SORT_MERGE_JOIN_COMET_IMPL_ENABLED.key -> "true",
       SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
@@ -301,26 +310,16 @@ class CometJoinSuite extends CometTestBase {
           val joinTypes =
             Seq("INNER", "LEFT OUTER", "RIGHT OUTER", "FULL OUTER", "LEFT SEMI", "LEFT ANTI")
           for (joinType <- joinTypes; on <- Seq("l._1 = r._1", "l._1 = r._1 AND l._2 = r._2")) {
-            checkSparkAnswerAndOperator(
-              sql(s"SELECT * FROM l $joinType JOIN r ON $on"),
-              Seq(classOf[CometSortMergeJoinExec]))
+            checkCometImpl(s"SELECT * FROM l $joinType JOIN r ON $on")
           }
           // A projection above the join limits the columns the join keeps.
           for (joinType <- joinTypes.take(4)) {
-            checkSparkAnswerAndOperator(
-              sql(s"SELECT r._3, l._3 + 1, r._3 FROM l $joinType JOIN r ON l._1 = r._1"),
-              Seq(classOf[CometSortMergeJoinExec]))
-            checkSparkAnswerAndOperator(
-              sql(s"SELECT count(*) FROM l $joinType JOIN r ON l._1 = r._1"),
-              Seq(classOf[CometSortMergeJoinExec]))
+            checkCometImpl(s"SELECT r._3, l._3 + 1, r._3 FROM l $joinType JOIN r ON l._1 = r._1")
+            checkCometImpl(s"SELECT count(*) FROM l $joinType JOIN r ON l._1 = r._1")
           }
-          checkSparkAnswerAndOperator(
-            sql("SELECT l._3 FROM l LEFT SEMI JOIN r ON l._1 = r._1"),
-            Seq(classOf[CometSortMergeJoinExec]))
+          checkCometImpl("SELECT l._3 FROM l LEFT SEMI JOIN r ON l._1 = r._1")
           // String keys alone take a different comparison path.
-          checkSparkAnswerAndOperator(
-            sql("SELECT * FROM l FULL OUTER JOIN r ON l._2 = r._2"),
-            Seq(classOf[CometSortMergeJoinExec]))
+          checkCometImpl("SELECT * FROM l FULL OUTER JOIN r ON l._2 = r._2")
         }
       }
     }
