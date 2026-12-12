@@ -272,7 +272,8 @@ impl IcebergScanExec {
         let scan_metrics = scan_result.metrics().clone();
         let stream = scan_result.stream();
 
-        let spark_options = SparkParquetOptions::new(EvalMode::Legacy, "UTC");
+        let mut spark_options = SparkParquetOptions::new(EvalMode::Legacy, "UTC");
+        spark_options.render_fixed_binary_as_uuid = true;
         let adapter_factory = SparkPhysicalExprAdapterFactory::new(spark_options, None);
 
         let adapted_stream =
