@@ -1396,13 +1396,22 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
       // skip a function's arguments (see `QueryPlanSerde.canShortCircuitNulls`). Spark's
       // generated code for an aggregate shares them whatever
       // spark.sql.subexpressionElimination.enabled says, and other operators only when it is on.
-      // Only a project shares however Spark runs it, unless the factory mode is NO_CODEGEN. A
-      // filter in whole-stage code does not through Spark 4.1, and an aggregate's expressions
-      // mix its functions' inputs, which share, with its results.
+      // A projection shares in generated code, and a filter in whole-stage code does not through
+      // Spark 4.1. The prefix Spark computes for a sort's first key is one projection, so it
+      // shares within that key as a project does, and later keys are compared one by one and
+      // never share. Spark moves complex grouping keys into a project below an aggregate, so a
+      // key has nothing to skip, and the aggregate's serde opens nested scopes for its functions'
+      // inputs and its results that supersede this one. Nothing is certain when the factory mode
+      // is NO_CODEGEN, see `withSharedSubexpressions`.
+      val (scope, certain) = op match {
+        case s: SortExec => (s.sortOrder.take(1).map(_.child), true)
+        case _: ProjectExec | _: BaseAggregateExec => (op.expressions, true)
+        case _ => (op.expressions, false)
+      }
       val nativeOp = QueryPlanSerde.withSharedSubexpressions(
-        op.expressions,
+        scope,
         alwaysShared = op.isInstanceOf[BaseAggregateExec],
-        certain = op.isInstanceOf[ProjectExec]) {
+        certain = certain) {
         if (op.children.nonEmpty && op.children.forall(_.isInstanceOf[CometNativeExec])) {
           val childOp = op.children.map(_.asInstanceOf[CometNativeExec].nativeOp)
           childOp.foreach(builder.addChildren)
