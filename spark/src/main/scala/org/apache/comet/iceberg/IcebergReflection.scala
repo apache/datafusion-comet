@@ -1406,7 +1406,7 @@ object IcebergReflection extends Logging {
    * it, every column of a type a promotion can produce counts as well: after expired schemas (a
    * gap in the schema ids), and when `filesMayBeNarrower` because a name mapping, which
    * `add_files`, `migrate` and `snapshot` set, means imported files, which can hold `int` as Hive
-   * TINYINT or SMALLINT.
+   * TINYINT or SMALLINT, and `timestamptz` as Parquet `TIMESTAMP(MILLIS)`.
    *
    * Throws on reflection failure.
    */
@@ -1420,7 +1420,8 @@ object IcebergReflection extends Logging {
     val assumeNarrower = filesMayBeNarrower || schemaIds != (0 until schemaIds.size).toSet
     val promotable = Set("long", "double", "timestamp", "timestamp_ns")
     def mayBeNarrower(tpe: String): Boolean =
-      tpe.startsWith("decimal(") || promotable(tpe) || (filesMayBeNarrower && tpe == "int")
+      tpe.startsWith("decimal(") || promotable(tpe) ||
+        (filesMayBeNarrower && (tpe == "int" || tpe == "timestamptz"))
 
     schemasById.values.toSeq
       .flatMap { schema =>

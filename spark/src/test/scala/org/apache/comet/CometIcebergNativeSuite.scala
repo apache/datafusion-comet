@@ -1782,42 +1782,60 @@ class CometIcebergNativeSuite
 
   // Expiring the snapshots that used the pre-promotion schema removes that schema, so the table
   // shows no type change, only a gap in its schema ids.
-  test("equality delete keyed on a column promoted before expired schemas falls back to Spark") {
-    assume(icebergAvailable, "Iceberg not available in classpath")
-    assume(icebergVersionAtLeast(1, 9), "Removing expired schemas requires Iceberg 1.9+")
-    withNarrowFileCatalog { dir =>
-      val table = "narrow_cat.db.expired_eq_delete_key"
-      spark.sql(
-        s"CREATE TABLE $table (id INT, v STRING) USING iceberg " +
-          "TBLPROPERTIES ('format-version' = '2')")
-      withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
-        spark.sql(s"INSERT INTO $table VALUES (1, 'a'), (2, 'b'), (3, 'c')")
-        spark.sql(s"ALTER TABLE $table ALTER COLUMN id TYPE BIGINT")
-        spark.sql(s"INSERT INTO $table VALUES (4, 'd'), (3000000000, 'e')")
-      }
-      Spark3Util
-        .loadIcebergTable(spark, table)
-        .expireSnapshots()
-        .expireOlderThan(System.currentTimeMillis() + 60000)
-        .retainLast(1)
-        .cleanExpiredMetadata(true)
-        .commit()
-      val icebergTable = Spark3Util.loadIcebergTable(spark, table)
-      assert(icebergTable.schemas().size() == 1)
-      assert(icebergTable.schema().schemaId() != 0)
+  Seq(
+    (
+      "INT",
+      "BIGINT",
+      "(1, 'a'), (2, 'b'), (3, 'c')",
+      "(4, 'd'), (3000000000, 'e')",
+      Seq[Any](2L, 3000000000L)),
+    (
+      "FLOAT",
+      "DOUBLE",
+      "(CAST(0.1 AS FLOAT), 'a'), (CAST(1.5 AS FLOAT), 'b')",
+      "(2.0, 'c')",
+      Seq[Any](0.1d, 1.5d)),
+    (
+      "DECIMAL(9,2)",
+      "DECIMAL(18,2)",
+      "(1.00, 'a'), (2.00, 'b'), (3.00, 'c')",
+      "(4.00, 'd'), (12345678901.23, 'e')",
+      Seq[Any](new java.math.BigDecimal("2.00"), new java.math.BigDecimal("12345678901.23"))))
+    .foreach { case (fromType, toType, before, after, deleteValues) =>
+      test(
+        s"equality delete keyed on a column promoted from $fromType to $toType before expired " +
+          "schemas falls back to Spark") {
+        assume(icebergAvailable, "Iceberg not available in classpath")
+        assume(icebergVersionAtLeast(1, 9), "Removing expired schemas requires Iceberg 1.9+")
+        withNarrowFileCatalog { dir =>
+          val name = s"expired_${fromType.takeWhile(_.isLetter).toLowerCase}_eq_delete_key"
+          val table = s"narrow_cat.db.$name"
+          spark.sql(
+            s"CREATE TABLE $table (id $fromType, v STRING) USING iceberg " +
+              "TBLPROPERTIES ('format-version' = '2')")
+          withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+            spark.sql(s"INSERT INTO $table VALUES $before")
+            spark.sql(s"ALTER TABLE $table ALTER COLUMN id TYPE $toType")
+            spark.sql(s"INSERT INTO $table VALUES $after")
+          }
+          Spark3Util
+            .loadIcebergTable(spark, table)
+            .expireSnapshots()
+            .expireOlderThan(System.currentTimeMillis() + 60000)
+            .retainLast(1)
+            .cleanExpiredMetadata(true)
+            .commit()
+          val icebergTable = Spark3Util.loadIcebergTable(spark, table)
+          assert(icebergTable.schemas().size() == 1)
+          assert(icebergTable.schema().schemaId() != 0)
 
-      commitEqualityDeletes(
-        "narrow_cat",
-        "db",
-        "expired_eq_delete_key",
-        "id",
-        Seq(2L, 3000000000L),
-        dir)
-      checkSparkAnswerAndFallbackReason(
-        s"SELECT * FROM $table ORDER BY id",
-        promotedKeyFallbackReason)
+          commitEqualityDeletes("narrow_cat", "db", name, "id", deleteValues, dir)
+          checkSparkAnswerAndFallbackReason(
+            s"SELECT * FROM $table ORDER BY id",
+            promotedKeyFallbackReason)
+        }
+      }
     }
-  }
 
   // The shape add_files, migrate and snapshot leave: a name mapping, and files that store the
   // column in a narrower type than the table's, such as Hive TINYINT or SMALLINT for an INT.
@@ -1855,6 +1873,60 @@ class CometIcebergNativeSuite
             promotedKeyFallbackReason)
         }
       }
+  }
+
+  // An imported file can store a TIMESTAMP as TIMESTAMP(MILLIS), and the pinned iceberg-rust
+  // truncates the delete value to milliseconds. The query does not read the key: reading a
+  // millisecond timestamp column natively fails first (#7892), which would hide the row loss.
+  test("equality delete keyed on a name-mapped TIMESTAMP column falls back to Spark") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    withNarrowFileCatalog { dir =>
+      val name = "mapped_timestamp_millis_eq_delete_key"
+      val table = s"narrow_cat.db.$name"
+      withSQLConf("spark.sql.session.timeZone" -> "UTC") {
+        spark.sql(
+          s"CREATE TABLE $table (id TIMESTAMP, v STRING) USING iceberg " +
+            "TBLPROPERTIES ('format-version' = '2')")
+        spark.sql(s"INSERT INTO $table VALUES (TIMESTAMP'2024-01-02 00:00:00', 'd')")
+        val icebergTable = Spark3Util.loadIcebergTable(spark, table)
+        icebergTable
+          .updateProperties()
+          .set(
+            "schema.name-mapping.default",
+            org.apache.iceberg.mapping.NameMappingParser
+              .toJson(org.apache.iceberg.mapping.MappingUtil.create(icebergTable.schema())))
+          .commit()
+        def ts(s: String) = java.sql.Timestamp.from(java.time.Instant.parse(s))
+        val fileSchema =
+          withSQLConf("spark.sql.parquet.outputTimestampType" -> "TIMESTAMP_MILLIS") {
+            appendParquetFile(
+              table,
+              dir,
+              StructType(Seq(StructField("id", TimestampType), StructField("v", StringType))),
+              Seq(Row(ts("2024-01-01T12:00:00Z"), "a"), Row(ts("2024-01-01T12:00:01Z"), "b")))
+          }
+        assert(fileSchema.getFields.asScala.forall(_.getId == null), fileSchema)
+        assert(
+          fileSchema
+            .getType(fileSchema.getFieldIndex("id"))
+            .asPrimitiveType()
+            .getLogicalTypeAnnotation
+            .toString
+            .contains("MILLIS"),
+          fileSchema)
+
+        commitEqualityDeletes(
+          "narrow_cat",
+          "db",
+          name,
+          "id",
+          Seq(java.time.OffsetDateTime.parse("2024-01-01T12:00:00.000500Z")),
+          dir)
+        checkSparkAnswerAndFallbackReason(
+          s"SELECT v FROM $table ORDER BY v",
+          promotedKeyFallbackReason)
+      }
+    }
   }
 
   test("equality delete keyed on a column that was never promoted stays native") {

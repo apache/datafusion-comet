@@ -272,8 +272,8 @@ The following scenarios will fall back to the JVM Iceberg reader:
   - a column whose type was promoted, such as `INT` to `BIGINT`
   - every `BIGINT`, `DOUBLE`, `DECIMAL` and `TIMESTAMP_NTZ` column when expiring snapshots removed
     older schemas
-  - every `INT`, `BIGINT`, `DOUBLE`, `DECIMAL` and `TIMESTAMP_NTZ` column of a table with a
-    `schema.name-mapping.default` property
+  - every `INT`, `BIGINT`, `DOUBLE`, `DECIMAL`, `TIMESTAMP` and `TIMESTAMP_NTZ` column of a table
+    with a `schema.name-mapping.default` property
 - Tables backed by Avro or ORC data files (only Parquet is accelerated)
 - Queries that use `input_file_name()`, `input_file_block_start()` or `input_file_block_length()`
 - Scans whose data or delete files span more than one S3 bucket (the native reader uses one
@@ -1022,7 +1022,8 @@ Which entries apply depends on which native paths are enabled:
 - **Equality deletes on a column that a data file stores in a narrower type, with nothing in the
   table's metadata to show it.** An example is a file appended with field ids that carry `INT` for
   a `BIGINT` column, on a table with one schema and no name mapping. A delete file with a value
-  that does not fit the narrower type can drop rows that no delete value matches
+  that the narrower type cannot hold exactly, such as `3000000000` for `INT` or `0.1` for
+  `FLOAT`, can drop rows that no delete value matches
   ([#7842](https://github.com/apache/datafusion-comet/issues/7842)).
 - **`VERSION AS OF` reads of a column renamed after the snapshot.** The renamed column reads as
   NULL, and two columns that swapped names return each other's values
