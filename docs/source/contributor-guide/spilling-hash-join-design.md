@@ -400,11 +400,11 @@ A join whose order nothing relies on is tagged, and its serde runs it with spill
 output order. In TPC-H q21, the anti join of `NOT EXISTS` probes the output of the sort-merge join of `EXISTS` and
 feeds a shuffle, so Spark reports an order for it that nothing uses, and it can spill. On the DataFusion side the operator reports `maintains_input_order = [false, false]`.
 
-An outer join whose outer side is probed and sorted passes that order to the Rust plan as `streamed_sort_orders`,
-so that the join keeps its probe rows in place. A Rust-implemented operator above the join in the same plan, such
-as an aggregate that groups in sorted mode, may then use the order where no Spark operator does, which the walk
-above cannot see. A spilling join declares no order, so the aggregate would group in hash mode instead, and an outer
-join whose probe input declares no order moves its unmatched rows. Such a join does not spill.
+A join that does not spill passes the order Spark reports for its probed side to the Rust plan as
+`streamed_sort_orders` when Comet can check that order and express it natively, so that an outer join keeps its
+probe rows in place and a Rust-implemented operator above the join, such as a window or an aggregate that groups
+in sorted mode, sees the order. A tagged join spills and passes no order, since nothing above relies on it: an
+aggregate above it groups in hash mode, and an outer join may move its unmatched rows.
 
 ### Runtime filters
 

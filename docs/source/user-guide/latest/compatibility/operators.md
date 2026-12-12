@@ -167,8 +167,8 @@ above the join that this order satisfies. Comet's hash joins keep that order whe
 show that it holds. That includes a left or right outer join over a streamed side that was sorted
 outside the Rust plan, such as a sorted relation read from the [in-memory cache](#in-memory-cache).
 A shuffled hash join that can spill does not keep the order, so Comet lets a shuffled hash join
-spill only when no operator above it may read its order and Comet does not pass the order on to the
-Rust plan, and reports no order for a join that can spill.
+spill only when no operator above it may read its order, and reports no order for a join that can
+spill and passes none on to the Rust plan.
 
 Comet passes the order to its Rust join as sort keys, and an outer join needs at least the first
 key to be one that Comet can express. Declaring any leading part of the order keeps the
@@ -178,16 +178,24 @@ express falls back to Spark and records a fallback reason (see
 an operator above the join relies on the order.
 
 An outer join falls back to Spark when Comet cannot check the order Spark reports and that order
-reaches the join through an input from the JVM or through a nested loop join. Spark keeps the rows
-in the order they arrive. One such input is a checkpointed RDD whose rows Comet converts to Arrow.
-Another is a cache written by an outer hash join whose own probe input was not a scan
-([#6922](https://github.com/apache/datafusion-comet/issues/6922)). The output of a nested loop
-join can already be out of order when it reaches the join
+reaches the join through an input from the JVM. Spark keeps the rows in the order they arrive. One
+such input is a checkpointed RDD whose rows Comet converts to Arrow. Another is a cache written by
+an outer hash join whose own probe input was not a scan
+([#6922](https://github.com/apache/datafusion-comet/issues/6922)).
+
+A nested loop join falls back to Spark when Spark reports an output order for it, since Comet's
+join emits its rows build row by build row
 ([#6898](https://github.com/apache/datafusion-comet/issues/6898)).
 
 When the order Comet cannot check comes only from another Comet hash join in the same plan, the
 join does not fall back. It runs in Comet and declares no order, since DataFusion keeps the order
 it can see there.
+
+Hash joins of the other types that report an order, such as inner joins, keep their streamed rows in
+place either way. They declare the order when Comet can check and express it, so a Comet operator
+above them, a window for instance, sees it. Otherwise they declare nothing and still run in Comet.
+A hash join declares no order from its build side, even a sorted one, since each streamed row of a
+key repeats the build rows of that key.
 
 ## Window Functions
 
@@ -255,6 +263,13 @@ A `RANGE` frame with an explicit offset on a `DATE` `ORDER BY` runs in Comet, bu
 supported range of 0001-01-01 to 9999-12-31, such as one produced by `date_add` with a very large day count, the
 Comet frame can treat the bound as the edge of the partition where Spark compares against it
 ([#5022](https://github.com/apache/datafusion-comet/issues/5022)).
+
+Spark drops the sort below a window when it believes the window's input is already ordered. For a window with
+`PARTITION BY` keys, when Comet cannot verify that order, as with rows read from a checkpoint, Comet's window sorts
+its input by the whole order the input reports, since Spark also relies on that order above the window. The results
+match Spark, at the cost of a sort. When that order has a key Comet cannot serialize, or one with a non-default string
+collation, the window falls back to Spark with the reason "the order of the window's input, which Spark relies on,
+cannot be fully expressed natively".
 
 `WindowGroupLimitExec` (window-based limit pushdown for `ROW_NUMBER`, `RANK`, and `DENSE_RANK`)
 runs in Rust; it is controlled by `spark.comet.exec.windowGroupLimit.enabled` (default: true).
