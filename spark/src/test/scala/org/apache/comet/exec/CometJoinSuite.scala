@@ -27,7 +27,7 @@ import org.scalatest.Tag
 import org.apache.hadoop.fs.Path
 import org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.parquet.hadoop.util.HadoopInputFile
-import org.apache.spark.{SparkException, TaskContext}
+import org.apache.spark.{SparkConf, SparkException, TaskContext}
 import org.apache.spark.memory.{MemoryConsumer, MemoryMode}
 import org.apache.spark.sql.{Column, CometTestBase, DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
@@ -3834,4 +3834,25 @@ class CometJoinSuite extends CometTestBase {
       }
     }
   }
+}
+
+/**
+ * [[CometJoinSuite]] with every native shuffled hash join spilling all of its build side, so that
+ * each join that suite runs as a shuffled hash join also runs through the spilling join's paths
+ * for a build side that does not fit.
+ */
+class CometJoinSpillingSuite extends CometJoinSuite {
+  override protected def sparkConf: SparkConf =
+    super.sparkConf.set(CometConf.COMET_EXEC_HASH_JOIN_SPILL_MAX_BUILD_BUFFER_BYTES.key, "1")
+}
+
+/**
+ * [[CometJoinSuite]] with every native shuffled inner hash join that can spill switching to a
+ * sort-merge join after its first probe batch, so that each inner join that suite runs as a
+ * shuffled hash join also runs through the sort-merge fallback.
+ */
+class CometJoinSortMergeFallbackSuite extends CometJoinSuite {
+  override protected def sparkConf: SparkConf =
+    super.sparkConf
+      .set(CometConf.COMET_EXEC_HASH_JOIN_SPILL_SORT_MERGE_FALLBACK_ALWAYS.key, "true")
 }
