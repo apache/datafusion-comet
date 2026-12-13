@@ -348,10 +348,15 @@ The sort reserves for consumers of its own, so the pool can refuse it what it gr
 leaves, which it splits with the join's consumer. So the handoff releases the merge memory and the first batch's
 share of what it reserved, and starts the sort on that batch while the inner join still holds its hash table: the
 sort reads the batch, reserves for it, and then waits for the rest of the probe input. Only once the sort holds its
-reservations, after which it spills rather than fails, does the join switch and drop its table. If the pool refuses
-the sort, the handoff drops it, releases the rest of what it reserved, and gives the batch to the inner join, which
-carries on as a hash join without trying again: the pool would likely refuse the sort for as long as the table is
-held, and each try asks Spark for memory and gives it back.
+reservations, after which it can spill, does the join switch and drop its table. If the pool refuses the sort, the
+handoff drops it, releases the rest of what it reserved, and gives the batch to the inner join, which carries on as a
+hash join without trying again. The handoff reserved the sort's start itself before handing it over, so a refusal
+of the task's total stops there, and the join tries again at its next batch. A refusal that reaches the sort comes
+from its share: under `fair_unified`, what the consumers that cannot spill leave, divided among the consumers that
+can, which include the join's own consumer for as long as the join runs. The sort gets about half of that, the
+share does not grow while the join carries on, and each try asks Spark for memory and gives it back. So under
+`fair_unified` a join whose first probe batch needs more than the sort's share stays a hash join, where it would
+otherwise switch and then fail in the sort.
 
 After a switch, a spilled pair that follows is joined the same way, with its build side read back as one batch and
 its indices sorted, when the pool grants its build side, the index sort, the start of the probe side's sort and the
@@ -360,8 +365,11 @@ which can split it or join it in chunks.
 
 A join that has switched takes on limits that its hash join did not have:
 
-- What the handoff reserves covers the probe sort's first batch. A later probe batch much larger than that one can
-  fail the sort where the hash join would have completed.
+- What the handoff reserves covers the probe sort's first batch. When the pool refuses a later probe batch, the sort
+  spills what it holds and asks for that batch alone, and reserves its merge memory again after the spill. It fails
+  if either is refused, where the hash join would have completed. That happens for a batch much larger than the
+  first, and also for one no larger when the sort's share shrinks after it starts, for example when another
+  consumer that can spill becomes active.
 - `SortMergeJoinExec` gathers every candidate pair's columns before it evaluates the residual filter, where
   `HashJoinExec` evaluates the filter first. A key with many matches and a wide variable-length or nested column
   can then overflow Arrow's 32-bit offsets, even when the filter rejects every match. Every filtered sort-merge

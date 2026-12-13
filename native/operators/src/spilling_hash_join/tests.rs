@@ -18,8 +18,9 @@
 //! Compares [`SpillingHashJoinExec`] with the `HashJoinExec` it wraps, row for row, for every join
 //! type, with each of its paths forced.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use arrow::array::{
     ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, DictionaryArray,
@@ -1341,12 +1342,28 @@ async fn sort_merge_fallback_waits_for_memory() -> Result<()> {
     Ok(())
 }
 
-/// A pool that refuses every request from a sort's consumers, as `fair_unified` can refuse the
-/// share a sort asks for after the join that starts it was granted the same memory.
+/// A pool that refuses every request from the consumers of each sort after the first
+/// `allowed_sorts`, as `fair_unified` can refuse the share a sort asks for after the join that
+/// starts it was granted the same memory.
 #[derive(Debug)]
 struct RefusesSorts {
     pool: GreedyMemoryPool,
+    allowed_sorts: usize,
+    sorts: AtomicUsize,
+    allowed: Mutex<HashSet<usize>>,
     refusals: AtomicUsize,
+}
+
+impl RefusesSorts {
+    fn new(allowed_sorts: usize) -> Self {
+        Self {
+            pool: GreedyMemoryPool::new(usize::MAX),
+            allowed_sorts,
+            sorts: AtomicUsize::new(0),
+            allowed: Mutex::new(HashSet::new()),
+            refusals: AtomicUsize::new(0),
+        }
+    }
 }
 
 impl std::fmt::Display for RefusesSorts {
@@ -1361,6 +1378,17 @@ impl MemoryPool for RefusesSorts {
     }
 
     fn register(&self, consumer: &MemoryConsumer) {
+        // A sort registers `ExternalSorter[..]` and then `ExternalSorterMerge[..]`.
+        let sort = if consumer.name().starts_with("ExternalSorter[") {
+            Some(self.sorts.fetch_add(1, AtomicOrdering::SeqCst))
+        } else if consumer.name().starts_with("ExternalSorterMerge[") {
+            Some(self.sorts.load(AtomicOrdering::SeqCst).saturating_sub(1))
+        } else {
+            None
+        };
+        if sort.is_some_and(|sort| sort < self.allowed_sorts) {
+            self.allowed.lock().unwrap().insert(consumer.id());
+        }
         self.pool.register(consumer)
     }
 
@@ -1377,7 +1405,10 @@ impl MemoryPool for RefusesSorts {
     }
 
     fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()> {
-        if reservation.consumer().name().starts_with("ExternalSorter") {
+        let consumer = reservation.consumer();
+        if consumer.name().starts_with("ExternalSorter")
+            && !self.allowed.lock().unwrap().contains(&consumer.id())
+        {
             self.refusals.fetch_add(1, AtomicOrdering::SeqCst);
             return Err(DataFusionError::ResourcesExhausted(
                 "a sort's share".to_string(),
@@ -1392,7 +1423,8 @@ impl MemoryPool for RefusesSorts {
 }
 
 /// A join whose probe side's sort is refused its start, after the join reserved it, carries on as
-/// a hash join, in memory and in its spilled pairs, rather than failing in the sort.
+/// a hash join rather than failing in the sort: in memory, in its spilled pairs, and in the spilled
+/// pairs after a switch, which then are not sort-merged.
 #[tokio::test]
 async fn sort_merge_fallback_when_the_sort_is_refused() -> Result<()> {
     let build = table(2000, FEW_KEYS, 21);
@@ -1405,11 +1437,9 @@ async fn sort_merge_fallback_when_the_sort_is_refused() -> Result<()> {
         )
         .await?,
     );
-    for limit in [None, Some(16 * 1024)] {
-        let pool = Arc::new(RefusesSorts {
-            pool: GreedyMemoryPool::new(usize::MAX),
-            refusals: AtomicUsize::new(0),
-        });
+    for (limit, allowed_sorts) in [(None, 0), (Some(16 * 1024), 0), (Some(16 * 1024), 1)] {
+        let case = format!("limit {limit:?}, {allowed_sorts} sorts allowed");
+        let pool = Arc::new(RefusesSorts::new(allowed_sorts));
         let context = Arc::new(
             TaskContext::default()
                 .with_session_config(SessionConfig::new().with_batch_size(1000))
@@ -1422,14 +1452,19 @@ async fn sort_merge_fallback_when_the_sort_is_refused() -> Result<()> {
         let spilling =
             Arc::new(SpillingHashJoinExec::try_new(&plain, always_switch(limit))?.unwrap());
         let actual = rows(&collect(Arc::clone(&spilling) as _, context).await?);
-        assert_eq!(actual, expected, "limit {limit:?}");
-        assert_eq!(metric(spilling.as_ref(), "sort_merge_joins"), 0);
-        // A join refused once does not try again.
+        assert_eq!(actual, expected, "{case}");
+        assert_eq!(
+            metric(spilling.as_ref(), "sort_merge_joins"),
+            allowed_sorts,
+            "{case}"
+        );
+        assert!(pool.refusals.load(AtomicOrdering::SeqCst) > 0, "{case}");
         match limit {
+            // A join refused once does not try again.
             None => assert_eq!(pool.refusals.load(AtomicOrdering::SeqCst), 1),
-            Some(_) => assert!(metric(spilling.as_ref(), "spilled_buckets") > 0),
+            Some(_) => assert!(metric(spilling.as_ref(), "spilled_buckets") > 0, "{case}"),
         }
-        assert_eq!(pool.reserved(), 0);
+        assert_eq!(pool.reserved(), 0, "{case}");
     }
     Ok(())
 }

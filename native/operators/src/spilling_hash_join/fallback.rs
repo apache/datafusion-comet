@@ -54,9 +54,12 @@
 //! consumers that cannot spill leave. So the join hands what it reserved for the sort's start to
 //! the pool, and starts the sort on its first probe batch while the rest of the probe input waits
 //! (see [`ProbeSort::try_start`]). Only once the sort holds what it needs, and can spill, does the
-//! join drop its hash table. A join whose sort is refused carries on as a hash join without trying
-//! again, since the pool would likely refuse the sort for as long as the hash table is held, and a
-//! spilled pair whose sort is refused is joined as a hash join.
+//! join drop its hash table. The join reserves the sort's start before handing it over, so that a
+//! refusal of the task's total leaves the join free to try again at its next batch. A refusal that
+//! reaches the sort then comes from its share, which under `fair_unified` the sort splits with the
+//! join's own consumer for as long as the join runs. So a join whose sort is refused carries on as
+//! a hash join without trying again, and a spilled pair whose sort is refused is joined as a hash
+//! join.
 
 use std::fmt::Debug;
 use std::mem::size_of;
@@ -363,8 +366,9 @@ impl ProbeSort {
     }
 
     /// Starts sorting on `first`, a batch with rows, and returns None if the pool refuses the sort
-    /// what it reserves to start: its merge memory and `first`. Past that, the sort spills rather
-    /// than fails when the pool refuses it.
+    /// what it reserves to start: its merge memory and `first`. Past that, when the pool refuses a
+    /// batch, the sort spills what it holds and asks for that batch alone, and fails only if the
+    /// pool refuses it again or refuses its merge memory after the spill.
     pub(super) fn try_start(&self, first: RecordBatch) -> Result<Option<StartedSort>> {
         let schema = first.schema();
         let gate = Arc::new(Mutex::new(Gate {
