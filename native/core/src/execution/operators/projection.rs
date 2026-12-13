@@ -22,6 +22,7 @@ use std::sync::Arc;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
 use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder};
+use datafusion::physical_plan::joins::SortMergeJoinExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion_comet_proto::spark_operator::Operator;
 use jni::objects::{Global, JObject};
@@ -77,6 +78,18 @@ impl OperatorBuilder for ProjectionBuilder {
                         .apply_projection(Some(indices))?
                         .build()?;
                     Arc::make_mut(&mut child).native_plan = Arc::new(filter);
+                }
+            }
+        } else if let Some(join) = child.native_plan.downcast_ref::<SortMergeJoinExec>() {
+            // The join then materializes only the required columns of each pair. Its projection
+            // indices address its own output, which an existing projection would change.
+            if join.projection.is_none() && exprs.iter().all(|expr| expr.expr.is::<Column>()) {
+                let indices = exprs.column_indices();
+                if indices.len() < child.schema().fields().len() {
+                    let mapping = ProjectionExprs::from_indices(&indices, &child.schema());
+                    exprs = exprs.try_map_exprs(|expr| mapping.project_expr(&expr))?;
+                    let join = join.with_projection(Some(indices))?;
+                    Arc::make_mut(&mut child).native_plan = Arc::new(join);
                 }
             }
         }
