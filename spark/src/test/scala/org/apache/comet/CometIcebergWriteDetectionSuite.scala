@@ -1819,6 +1819,27 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
     }
   }
 
+  test("a failed data location lookup is logged without the location's secrets") {
+    val appender = new LogAppender("failed data location lookup")
+    var location: Option[String] = Some("unset")
+    withLogAppender(appender, Seq("org.apache.comet"), Some(Level.ERROR)) {
+      location = IcebergReflection.getDataLocation(new UnplaceableTable)
+    }
+    assert(location.isEmpty, location)
+    val events = appender.loggingEvents.toSeq
+    val logged = events.map(_.getMessage.getFormattedMessage)
+    val failure = "Iceberg reflection failure: Failed to get data location: " +
+      "cannot place a file under s3://***@b/t"
+    assert(logged.contains(failure), logged)
+    val thrown = events.flatMap { event =>
+      Iterator.iterate(event.getThrown)(_.getCause).takeWhile(_ != null).map(_.toString)
+    }
+    assert(thrown.exists(_.contains("cannot place a file under s3://***@b/t")), thrown)
+    for (text <- logged ++ thrown; marker <- Seq("alice", "SECRET", "TOKEN")) {
+      assert(!text.contains(marker), text)
+    }
+  }
+
   test("CometIcebergWrite's plan string hides data location secrets") {
     val common = IcebergWriteCommon
       .newBuilder()
@@ -2645,4 +2666,14 @@ private class LocatedTable(fileIO: AnyRef, dataLocation: String) {
 
 private class LocatedTableProvider(dataLocation: String) {
   def newDataLocation(filename: String): String = s"$dataLocation/$filename"
+}
+
+/** A table whose LocationProvider fails with a location in the message. */
+private class UnplaceableTable {
+  def locationProvider(): UnplaceableTableProvider = new UnplaceableTableProvider
+}
+
+private class UnplaceableTableProvider {
+  def newDataLocation(filename: String): String =
+    throw new IllegalStateException("cannot place a file under s3://alice:SECRET@b/t?sig=TOKEN")
 }

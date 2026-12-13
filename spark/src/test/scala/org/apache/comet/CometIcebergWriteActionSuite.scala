@@ -4296,7 +4296,7 @@ class CometIcebergWriteActionSuite
     }
   }
 
-  test("deleteFilesQuietly's warning message names a failed delete without its secrets") {
+  test("deleteFilesQuietly logs a failed delete without the location's secrets") {
     val appender = new LogAppender("failed delete warning")
     var deleted = -1
     withLogAppender(appender, Seq("org.apache.comet"), Some(Level.WARN)) {
@@ -4306,13 +4306,43 @@ class CometIcebergWriteActionSuite
         "test")
     }
     assert(deleted == 0)
-    val warnings = appender.loggingEvents.map(_.getMessage.getFormattedMessage).toSeq
+    val events = appender.loggingEvents.toSeq
+    val warnings = events.map(_.getMessage.getFormattedMessage)
     assert(
       warnings.contains("Failed to delete data file s3://***@bucket/data/f.parquet (test)"),
       warnings)
     assert(warnings.contains("Failed to delete data file null (test)"), warnings)
-    for (warning <- warnings; marker <- Seq("alice", "SECRET", "TOKEN")) {
-      assert(!warning.contains(marker), warning)
+    // The logged exception chain quotes the location too.
+    val thrown = events.flatMap { event =>
+      Iterator.iterate(event.getThrown)(_.getCause).takeWhile(_ != null).map(_.toString)
+    }
+    assert(thrown.exists(_.contains("delete refused for s3://***@bucket/data/f.parquet")), thrown)
+    for (text <- warnings ++ thrown; marker <- Seq("alice", "SECRET", "TOKEN")) {
+      assert(!text.contains(marker), text)
+    }
+  }
+
+  test("deleteFilesQuietly logs a failed bulk delete without the location's secrets") {
+    val appender = new LogAppender("failed bulk delete warning")
+    var deleted = -1
+    withLogAppender(appender, Seq("org.apache.comet"), Some(Level.WARN)) {
+      deleted = IcebergReflection.deleteFilesQuietly(
+        new FailingBulkDeleteFileIO,
+        Seq("s3://alice:SECRET@bucket/data/f.parquet?sig=TOKEN"),
+        "test")
+    }
+    assert(deleted == 0)
+    val events = appender.loggingEvents.toSeq
+    val warnings = events.map(_.getMessage.getFormattedMessage)
+    assert(warnings.contains("Bulk delete of 1 data file(s) failed (test)"), warnings)
+    val thrown = events.flatMap { event =>
+      Iterator.iterate(event.getThrown)(_.getCause).takeWhile(_ != null).map(_.toString)
+    }
+    assert(
+      thrown.exists(_.contains("bulk delete refused for s3://***@bucket/data/f.parquet")),
+      thrown)
+    for (text <- thrown; marker <- Seq("alice", "SECRET", "TOKEN")) {
+      assert(!text.contains(marker), text)
     }
   }
 
@@ -5823,4 +5853,10 @@ private[comet] object ShuffleReadProbe extends IcebergSchedulerTestProbe {
 private class FailingDeleteFileIO {
   def deleteFile(location: String): Unit =
     throw new IllegalStateException(s"delete refused for $location")
+}
+
+/** A FileIO, as reflection sees one, whose bulk delete fails with the first location quoted. */
+private class FailingBulkDeleteFileIO {
+  def deleteFiles(locations: java.lang.Iterable[String]): Unit =
+    throw new IllegalStateException(s"bulk delete refused for ${locations.iterator().next()}")
 }

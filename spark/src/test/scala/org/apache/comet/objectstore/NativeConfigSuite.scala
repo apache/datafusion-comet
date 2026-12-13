@@ -925,6 +925,41 @@ class NativeConfigSuite extends AnyFunSuite with Matchers {
     }
   }
 
+  test("redactedThrowable - keeps each class name and stack trace and redacts each message") {
+    val root = new IllegalArgumentException("bad s3://alice:SECRET@b/k?sig=TOKEN")
+    val top = new IllegalStateException("cannot open gs://alice:SECRET@b/t", root)
+    val copy = NativeConfig.redactedThrowable(top)
+    copy.getMessage shouldBe "java.lang.IllegalStateException: cannot open gs://***@b/t"
+    copy.getStackTrace shouldBe top.getStackTrace
+    copy.getCause.getMessage shouldBe "java.lang.IllegalArgumentException: bad s3://***@b/k"
+    copy.getCause.getStackTrace shouldBe root.getStackTrace
+    copy.getCause.getCause shouldBe null
+
+    NativeConfig.redactedThrowable(new IllegalStateException()).getMessage shouldBe
+      "java.lang.IllegalStateException"
+  }
+
+  test("redactedThrowable - a long cause chain is copied 16 deep") {
+    val chain = (1 to 20).foldLeft(null: Throwable)((cause, level) =>
+      new IllegalStateException(s"level $level", cause))
+    val copies = Iterator
+      .iterate(NativeConfig.redactedThrowable(chain))(_.getCause)
+      .takeWhile(_ != null)
+      .toList
+    copies.size shouldBe 16
+    copies.head.getMessage shouldBe "java.lang.IllegalStateException: level 20"
+    copies.last.getMessage shouldBe "java.lang.IllegalStateException: level 5"
+  }
+
+  test("redactedThrowable - a cyclic cause chain ends at the first repeat") {
+    val first = new IllegalStateException("first")
+    val second = new IllegalStateException("second", first)
+    first.initCause(second)
+    val copy = NativeConfig.redactedThrowable(first)
+    copy.getCause.getMessage shouldBe "java.lang.IllegalStateException: second"
+    copy.getCause.getCause shouldBe null
+  }
+
   test("extractScanObjectStoreOptions - files in one container keep the first file's options") {
     val hadoopConf = new Configuration()
     hadoopConf.set("fs.azure.account.key.accta.dfs.core.windows.net", "a2V5LWE=")

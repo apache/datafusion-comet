@@ -802,7 +802,7 @@ case class CometScanRule(session: SparkSession)
               logError(
                 "Failed to extract catalog properties from Iceberg scan: " +
                   NativeConfig.redactLocations(e.getMessage),
-                e)
+                NativeConfig.redactedThrowable(e))
               None
           }
         }

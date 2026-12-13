@@ -250,6 +250,32 @@ object NativeConfig {
     }
   }
 
+  private val MaxRedactedCauses = 16
+
+  /**
+   * A copy of `e` for a log or a rethrow. Each exception down the cause chain keeps its class
+   * name and stack trace and shows its message through [[redactLocations]]. The chain stops at a
+   * cause already copied, or after `MaxRedactedCauses` exceptions. Suppressed exceptions are not
+   * copied, since their messages could quote a location.
+   */
+  private[apache] def redactedThrowable(e: Throwable): Throwable = {
+    val seen = java.util.Collections.newSetFromMap(
+      new java.util.IdentityHashMap[Throwable, java.lang.Boolean]())
+    def copy(t: Throwable, depth: Int): Throwable = {
+      seen.add(t)
+      val name = t.getClass.getName
+      val message = Option(t.getMessage).fold(name)(m => s"$name: ${redactLocations(m)}")
+      val cause = Option(t.getCause)
+        .filter(c => depth < MaxRedactedCauses && !seen.contains(c))
+        .map(copy(_, depth + 1))
+        .orNull
+      val redacted = new RuntimeException(message, cause)
+      redacted.setStackTrace(t.getStackTrace)
+      redacted
+    }
+    copy(e, 1)
+  }
+
   /**
    * The schemes native reads through libhdfs: the `fs.comet.libhdfs.schemes` list, or only `hdfs`
    * when it is unset or blank, as native `is_hdfs_scheme` decides.

@@ -326,7 +326,7 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
           "Iceberg reflection failure: Failed to extract deletes from FileScanTask: " +
             NativeConfig.redactLocations(e.getMessage)
         logError(msg)
-        throw new RuntimeException(msg, e)
+        throw new RuntimeException(msg, NativeConfig.redactedThrowable(e))
     }
   }
 
@@ -603,8 +603,9 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
         val msg =
           "Iceberg reflection failure: Failed to extract partition data from FileScanTask: " +
             NativeConfig.redactLocations(e.getMessage)
-        logError(msg, e)
-        throw new RuntimeException(msg, e)
+        val redacted = NativeConfig.redactedThrowable(e)
+        logError(msg, redacted)
+        throw new RuntimeException(msg, redacted)
     }
   }
 
@@ -874,7 +875,7 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
           case NonFatal(e) =>
             logWarning(
               s"Could not tell whether HDFS directories under ${shown(parent)} are encrypted",
-              e)
+              NativeConfig.redactedThrowable(e))
             val cause = NativeConfig.redactLocations(e.getMessage)
             Some(
               s"Iceberg scan reads HDFS directories under '${shown(parent)}', whose status " +
@@ -1025,7 +1026,7 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
         val msg = "Iceberg reflection failure: Failed to convert residual expression " +
           s"'$residual' from FileScanTask: ${NativeConfig.redactLocations(e.getMessage)}"
         logError(msg)
-        throw new RuntimeException(msg, e)
+        throw new RuntimeException(msg, NativeConfig.redactedThrowable(e))
     }
 
   private def unaryPredicate(

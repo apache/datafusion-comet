@@ -108,18 +108,26 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
   test("a residual whose reflection fails is fatal, not a silent drop") {
     val thrown = intercept[RuntimeException](serialize(new ThrowingUnboundPredicate))
     thrown.getMessage should include("Iceberg reflection failure")
-    causes(thrown).exists(_.getMessage == "residual op() blew up") shouldBe true
+    // The cause chain is a redacted copy, which names each exception's class in its message.
+    causes(thrown).exists(
+      _.getMessage == "java.lang.IllegalStateException: residual op() blew up") shouldBe true
   }
 
   test("a residual whose accessor is missing is fatal, not a silent drop") {
     val thrown = intercept[RuntimeException](serialize(new AccessorlessUnboundPredicate))
-    causes(thrown).exists(_.isInstanceOf[NoSuchMethodException]) shouldBe true
+    causes(thrown).exists(t =>
+      String.valueOf(t.getMessage).startsWith("java.lang.NoSuchMethodException")) shouldBe true
   }
 
-  test("a residual failure that quotes a location is raised with a message without its secrets") {
+  test("a residual failure that quotes a location is raised without its secrets") {
     val thrown = intercept[RuntimeException](serialize(new LocationReadingUnboundPredicate))
     thrown.getMessage should include("cannot read s3://***@bucket/t")
     Seq("alice", "SECRET", "TOKEN").foreach(marker => thrown.getMessage should not include marker)
+    val messages = causes(thrown).map(t => String.valueOf(t.getMessage)).toList
+    assert(messages.drop(1).exists(_.contains("cannot read s3://***@bucket/t")), messages)
+    for (message <- messages; marker <- Seq("alice", "SECRET", "TOKEN")) {
+      message should not include marker
+    }
   }
 
   test("residuals the converter declines are still dropped rather than raised") {
@@ -470,7 +478,10 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
     }
   }
 
-  /** The WARN messages CometIcebergNativeScan logs while `f` runs. */
+  /**
+   * The WARN messages CometIcebergNativeScan logs while `f` runs, each followed by the exceptions
+   * of the throwable it logs, one per line.
+   */
   private def capturedWarnings(f: => Unit): Seq[String] = {
     val logger = LogManager
       .getLogger(CometIcebergNativeScan.getClass.getName.stripSuffix("$"))
@@ -479,7 +490,10 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
     val appender =
       new AbstractAppender("CometIcebergNativeScan", null, null, false, Property.EMPTY_ARRAY) {
         override def append(event: LogEvent): Unit = messages.synchronized {
-          if (event.getLevel == Level.WARN) messages += event.getMessage.getFormattedMessage
+          if (event.getLevel == Level.WARN) {
+            messages += (event.getMessage.getFormattedMessage +:
+              causes(event.getThrown).map(_.toString).toList).mkString("\n")
+          }
         }
       }
     appender.start()
@@ -495,7 +509,7 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
     messages.synchronized(messages.toList)
   }
 
-  test("encryption-zone reason and warning messages name HDFS directories without secrets") {
+  test("encryption-zone reasons and warnings name HDFS directories without their secrets") {
     val parent = "hdfs://alice:SECRET@nn/warehouse/t/data"
     val shown = "hdfs://***@nn/warehouse/t/data"
     // `p=a b` is the encrypted one, so the reason names a directory with a space.
