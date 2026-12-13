@@ -237,7 +237,7 @@ object NativeConfig {
           separator = text.indexOf("://", separator + 1)
         } else {
           var end = separator + 3
-          while (end < text.length && locationEnds.indexOf(text.charAt(end)) < 0) end += 1
+          while (end < text.length && locationEnds.indexOf(text.charAt(end).toInt) < 0) end += 1
           // A bare `scheme://` names no location, so it stays as written.
           if (end > separator + 3) {
             shown.append(text, copied, start).append(displayLocation(text.substring(start, end)))
