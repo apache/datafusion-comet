@@ -177,9 +177,6 @@ abstract class CometTestBase
       // Complete mode that Comet does not yet support natively (#7919).
       conf.set("spark.sql.execution.replaceHashWithSortAgg", "false")
       conf.set("spark.sql.execution.combineAdjacentAggregation", "false")
-      // Spark 4.3.0 (SPARK-37019) reads nullable ColumnarArray elements before checking isNullAt,
-      // hitting uninitialized dictionary IDs in Spark's OffHeapColumnVector (#7920).
-      conf.set("spark.sql.columnVector.offheap.enabled", "false")
     }
     conf
   }

@@ -19,9 +19,11 @@
 
 package org.apache.spark.sql.comet
 
+import java.util.concurrent.atomic.AtomicReference
+
 import scala.collection.mutable.ListBuffer
 
-import org.apache.spark.SparkConf
+import org.apache.spark.{CometListenerBusUtils, SparkConf}
 import org.apache.spark.api.python.{PythonAccumulatorV2, PythonBroadcast, PythonEvalType, PythonFunction}
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.rdd.RDD
@@ -30,17 +32,19 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Cast, ExprId, Literal, PythonUDF}
 import org.apache.spark.sql.comet.execution.arrow.ArrowCachedBatchSerializer
 import org.apache.spark.sql.comet.execution.shuffle.CometShuffleExchangeExec
-import org.apache.spark.sql.execution.{ColumnarToRowExec, LeafExecNode}
+import org.apache.spark.sql.execution.{ColumnarToRowExec, LeafExecNode, QueryExecution, SparkPlan}
 import org.apache.spark.sql.execution.columnar.CometInMemoryRelationHelper
 import org.apache.spark.sql.execution.python.MapInArrowExec
 import org.apache.spark.sql.functions.{broadcast, col}
 import org.apache.spark.sql.types.{ArrayType, LongType, MapType, StringType, StructField, StructType, TimestampLTZNanosType, TimestampNTZNanosType, TimestampNTZType}
+import org.apache.spark.sql.util.QueryExecutionListener
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 import org.apache.comet.{CometConf, ExtendedExplainInfo}
 import org.apache.comet.expressions.CometCast
 import org.apache.comet.rules.EliminateRedundantTransitions
 import org.apache.comet.serde.Unsupported
+import org.apache.comet.serde.operator.NativeWriteUtils
 
 private case class StubCometNanosLeaf(override val output: Seq[Attribute])
     extends LeafExecNode
@@ -97,6 +101,32 @@ class CometTimestampNanosFallbackSuite extends CometTestBase {
       udfDeterministic = true)
   }
 
+  private def captureWritePlan(writeOp: => Unit): SparkPlan = {
+    val captured = new AtomicReference[QueryExecution]()
+    val listener = new QueryExecutionListener {
+      override def onSuccess(funcName: String, qe: QueryExecution, durationNs: Long): Unit = {
+        if (funcName == "save" || funcName.contains("command")) {
+          captured.set(qe)
+        }
+      }
+      override def onFailure(
+          funcName: String,
+          qe: QueryExecution,
+          exception: Exception): Unit = {}
+    }
+    CometListenerBusUtils.waitUntilEmpty(spark.sparkContext)
+    spark.listenerManager.register(listener)
+    try {
+      writeOp
+      CometListenerBusUtils.waitUntilEmpty(spark.sparkContext)
+      Option(captured.get())
+        .map(qe => stripAQEPlan(qe.executedPlan))
+        .getOrElse(fail("Expected QueryExecutionListener to capture the write plan"))
+    } finally {
+      spark.listenerManager.unregister(listener)
+    }
+  }
+
   test(
     "Parquet scan, write, local scan, broadcast, shuffle, and casts with nanos fall back cleanly") {
     withSQLConf(
@@ -104,7 +134,8 @@ class CometTimestampNanosFallbackSuite extends CometTestBase {
       CometConf.COMET_SHUFFLE_ENABLED.key -> "true",
       CometConf.COMET_SHUFFLE_MODE.key -> "auto",
       CometConf.COMET_EXEC_LOCAL_TABLE_SCAN_ENABLED.key -> "true",
-      CometConf.COMET_NATIVE_PARQUET_WRITE_ENABLED.key -> "true") {
+      CometConf.COMET_NATIVE_PARQUET_WRITE_ENABLED.key -> "true",
+      CometConf.COMET_OPERATOR_WRITE_FILES_ALLOW_INCOMPAT.key -> "true") {
       withTempPath { path =>
         val writeDf = sql("""
             |SELECT
@@ -123,8 +154,30 @@ class CometTimestampNanosFallbackSuite extends CometTestBase {
             |  NULL AS st,
             |  NULL AS arr
           """.stripMargin)
-        // Native Parquet write must fall back cleanly instead of throwing on nanos columns.
-        writeDf.write.parquet(path.getCanonicalPath)
+        // Native Parquet write (with allowIncompatible enabled) must fall back due to nanos types
+        // rather than operator enablement or throwing at execution time.
+        val writePlan = captureWritePlan(writeDf.write.parquet(path.getCanonicalPath))
+        assert(
+          collect(writePlan) {
+            case w: CometWriteFilesExec => w
+            case w: CometNativeWriteExec => w
+          }.isEmpty,
+          writePlan)
+        val writeReasons = new ExtendedExplainInfo().getFallbackReasons(writePlan)
+        assert(
+          writeReasons.exists(_.contains("TimestampNTZNanosType")),
+          s"expected TimestampNTZNanosType fallback reason on write, got: $writeReasons")
+        assert(
+          !writeReasons.exists(_.contains("allowIncompatible")),
+          s"write fell back due to allowIncompatible rather than nanos: $writeReasons")
+        // Also verify NativeWriteUtils.buildFfiScan rejects nanos directly even on a native child.
+        assert(
+          NativeWriteUtils
+            .buildFfiScan(
+              StubCometNanosLeaf(
+                Seq(AttributeReference("ts", TimestampNTZNanosType(9))(ExprId(1L)))),
+              0)
+            .isEmpty)
 
         withParquetTable(path.getCanonicalPath, "nanos_tbl") {
           // Scan + filter + projection must match sub-microsecond values and record fallback.

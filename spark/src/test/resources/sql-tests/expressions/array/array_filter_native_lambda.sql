@@ -20,6 +20,8 @@
 -- empty arrays, NULL elements and lambdas that capture a column.
 
 -- Config: spark.sql.ansi.enabled=false
+-- Workaround for Spark 4.3.0 SPARK-37019 OffHeapColumnVector AIOOBE on nullable array<string> (#7920).
+-- Config: spark.sql.columnVector.offheap.enabled=false
 
 statement
 CREATE TABLE test_filter_lambda(
