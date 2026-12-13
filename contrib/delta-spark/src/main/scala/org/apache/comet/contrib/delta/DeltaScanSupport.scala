@@ -363,6 +363,14 @@ object DeltaScanSupport {
       return multiStore
     }
 
+    // ABFS is exempt from the userinfo gate above (its store key keeps the container), but one
+    // scan still maps to ONE container's options, so a deletion vector in another container (a
+    // shallow clone, then DELETE) must decline just like data files spanning containers do.
+    val azureStore = multiStoreReason((dataFileUris ++ dvUris).filter(isAzureAbfs))
+    if (azureStore.isDefined) {
+      return azureStore
+    }
+
     // GCS's zero-I/O, conf-only credential-forwarding gate; ordered alongside the S3 credential
     // gates below since all presume a single, well-formed store identity per URI.
     val gcsAuthReason = gcsHadoopOnlyAuthReason(hadoopConf, dataFileUris ++ dvUris)
@@ -651,22 +659,34 @@ object DeltaScanSupport {
     s"$scheme://***@$hostPort"
   }
 
+  /** True for `abfs://` / `abfss://` URIs, whose userinfo is the container, not a credential. */
+  private[delta] def isAzureAbfs(uri: URI): Boolean =
+    Option(uri.getScheme).map(_.toLowerCase(Locale.ROOT)).exists(s => s == "abfs" || s == "abfss")
+
   /**
-   * Decline reason when any of `uris` carries userinfo in its authority (e.g. the container in an
-   * abfss:// path), or `None` when none do. The native store cache, `ObjectStoreUrl`, and
-   * DataFusion registry all key on scheme/host/port only, dropping userinfo, so two authorities
-   * differing only in userinfo collide onto the same store handle.
+   * Decline reason when any of `uris` carries userinfo in its authority, or `None` when none do.
+   * The generic native store cache, `ObjectStoreUrl`, and DataFusion registry key on
+   * scheme/host/port only, dropping userinfo, so two authorities differing only in userinfo would
+   * collide onto the same store handle.
+   *
+   * ABFS is exempt: its userinfo is the container, and the native `CometObjectStoreRegistry` /
+   * `object_store_authority` keep it in the store key, so containers on one storage account get
+   * distinct stores. Several containers in one scan are still declined by [[multiStoreReason]].
    */
   private[delta] def userInfoBearingAuthorityReason(uris: Seq[URI]): Option[String] = {
-    val offending = uris.filter(uri => uriUserInfo(uri).nonEmpty).map(redactedAuthority).distinct
+    val offending = uris
+      .filter(uri => !isAzureAbfs(uri) && uriUserInfo(uri).nonEmpty)
+      .map(redactedAuthority)
+      .distinct
     if (offending.isEmpty) {
       None
     } else {
-      Some("Native Delta scan does not support object-store paths whose authority carries " +
-        "userinfo (e.g. the container in an abfss:// path): the native object-store cache, " +
-        "ObjectStoreUrl and DataFusion registry all key on scheme, host and port only, so two " +
-        "containers on one storage account share a single store handle " +
-        s"(found: ${offending.sorted.mkString(", ")})")
+      Some(
+        "Native Delta scan does not support object-store paths whose authority carries " +
+          "userinfo: the native object-store cache, ObjectStoreUrl and DataFusion registry all " +
+          "key on scheme, host and port only, so authorities differing only in userinfo share " +
+          "a single store handle " +
+          s"(found: ${offending.sorted.mkString(", ")})")
     }
   }
 

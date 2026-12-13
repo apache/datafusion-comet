@@ -236,8 +236,8 @@ object CometDeltaNativeScan
    * re-extracting the same scheme from two URIs is idempotent. Azure options are not scoped to an
    * account and overlap (WASB copies `fs.azure.*`; ABFS forwards `comet.azure.*` markers plus
    * global `fs.azure.*` keys), but only the table root can bring an Azure authority here:
-   * `DeltaScanSupport.declineReason` declines Azure data files and deletion vectors, whose
-   * container is userinfo.
+   * `DeltaScanSupport.declineReason` declines scans whose Azure data files and deletion vectors
+   * span more than one container (the container is the authority's userinfo).
    */
   private[delta] def mergedObjectStoreOptions(
       hadoopConf: org.apache.hadoop.conf.Configuration,
