@@ -191,19 +191,7 @@ trait TaskMemoryTestUtils extends SparkFunSuite {
   /** Runs `f` as task 0 with `taskMemoryManager`, then frees whatever the task still holds. */
   protected def withTaskContext(taskMemoryManager: TaskMemoryManager)(
       f: TaskMemoryManager => Unit): Unit = {
-    val taskContext = new TaskContextImpl(
-      stageId = 0,
-      stageAttemptNumber = 0,
-      partitionId = 0,
-      numPartitions = 1,
-      taskAttemptId = 0L,
-      attemptNumber = 0,
-      taskMemoryManager = taskMemoryManager,
-      localProperties = new Properties,
-      metricsSystem = null,
-      taskMetrics = TaskMetrics.empty,
-      cpus = 1,
-      resources = Map.empty)
+    val taskContext = TaskMemoryTestUtils.newTaskContext(0L, taskMemoryManager)
 
     TaskContext.setTaskContext(taskContext)
     try {
@@ -216,4 +204,32 @@ trait TaskMemoryTestUtils extends SparkFunSuite {
       }
     }
   }
+}
+
+private[spark] object TaskMemoryTestUtils {
+
+  /**
+   * Builds a stage-0, attempt-0 `TaskContextImpl` with one CPU and no resources. The CPU count is
+   * `cpus: Int` before Spark 4.3 and `cpuAmount: BigDecimal` from 4.3, so it is passed
+   * positionally (with the preceding named arguments in declaration order so both compile).
+   */
+  def newTaskContext(
+      taskAttemptId: Long,
+      taskMemoryManager: TaskMemoryManager,
+      partitionId: Int = 0,
+      numPartitions: Int = 1,
+      localProperties: Properties = new Properties): TaskContextImpl =
+    new TaskContextImpl(
+      stageId = 0,
+      stageAttemptNumber = 0,
+      partitionId = partitionId,
+      taskAttemptId = taskAttemptId,
+      attemptNumber = 0,
+      numPartitions = numPartitions,
+      taskMemoryManager = taskMemoryManager,
+      localProperties = localProperties,
+      metricsSystem = null,
+      taskMetrics = TaskMetrics.empty,
+      1,
+      resources = Map.empty)
 }
