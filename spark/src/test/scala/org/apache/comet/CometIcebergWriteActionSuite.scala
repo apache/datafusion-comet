@@ -37,6 +37,7 @@ import org.json4s.{DefaultFormats, Formats}
 import org.json4s.jackson.JsonMethods.parse
 
 import org.apache.hadoop.fs.{Path => HadoopPath}
+import org.apache.logging.log4j.Level
 import org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.parquet.hadoop.metadata.ParquetMetadata
 import org.apache.parquet.hadoop.util.HadoopInputFile
@@ -4295,6 +4296,26 @@ class CometIcebergWriteActionSuite
     }
   }
 
+  test("deleteFilesQuietly's warning message names a failed delete without its secrets") {
+    val appender = new LogAppender("failed delete warning")
+    var deleted = -1
+    withLogAppender(appender, Seq("org.apache.comet"), Some(Level.WARN)) {
+      deleted = IcebergReflection.deleteFilesQuietly(
+        new FailingDeleteFileIO,
+        Seq("s3://alice:SECRET@bucket/data/f.parquet?sig=TOKEN", null),
+        "test")
+    }
+    assert(deleted == 0)
+    val warnings = appender.loggingEvents.map(_.getMessage.getFormattedMessage).toSeq
+    assert(
+      warnings.contains("Failed to delete data file s3://***@bucket/data/f.parquet (test)"),
+      warnings)
+    assert(warnings.contains("Failed to delete data file null (test)"), warnings)
+    for (warning <- warnings; marker <- Seq("alice", "SECRET", "TOKEN")) {
+      assert(!warning.contains(marker), warning)
+    }
+  }
+
   // The gap this closes: the locations the cleanup listener works from come off the native
   // payload's own locations column, not out of the manifest, so a failure decoding that manifest
   // -- the step the locations would otherwise have to be recovered from -- is still covered.
@@ -5796,4 +5817,10 @@ private[comet] object ShuffleReadProbe extends IcebergSchedulerTestProbe {
   override def afterHandoff(locations: Seq[String]): Unit = {}
   override def accepted(partition: Int, locations: Seq[String]): Unit = {}
   override def committed(): Unit = {}
+}
+
+/** A FileIO, as reflection sees one, whose every delete fails with the location quoted. */
+private class FailingDeleteFileIO {
+  def deleteFile(location: String): Unit =
+    throw new IllegalStateException(s"delete refused for $location")
 }

@@ -203,6 +203,53 @@ object NativeConfig {
       }
     }
 
+  private def isSchemeChar(c: Char): Boolean =
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+      c == '+' || c == '.' || c == '-'
+
+  // The characters that end a location in free text: whitespace as `\s` matches it, and quotes.
+  private val locationEnds = " \t\n\u000B\f\r\"'`"
+
+  /**
+   * `text` with each `scheme://` location in it shown by [[displayLocation]], for an exception
+   * message that may quote one. A location runs to the next whitespace or quote, so a `)`, `,` or
+   * `:` after it stays in its path, and one in its user info does not end it early. Null gives
+   * null.
+   *
+   * A location holding unencoded whitespace or a quote is cut there, and the rest of it is not
+   * redacted. Text without `scheme://`, such as Hadoop's `Relative path in absolute URI: ...`,
+   * passes through, and credentials in `;` parameters are not recognized.
+   */
+  private[apache] def redactLocations(text: String): String = {
+    var separator = if (text == null) -1 else text.indexOf("://")
+    if (separator < 0) {
+      text
+    } else {
+      // Linear: `:` and `/` are not scheme characters, so a scan back stops at the `://` before
+      // it, and never goes back past a location already shown.
+      val shown = new java.lang.StringBuilder()
+      var copied = 0
+      while (separator >= 0) {
+        var start = separator
+        while (start > copied && isSchemeChar(text.charAt(start - 1))) start -= 1
+        while (start < separator && !text.charAt(start).isLetter) start += 1
+        if (start == separator) {
+          separator = text.indexOf("://", separator + 1)
+        } else {
+          var end = separator + 3
+          while (end < text.length && locationEnds.indexOf(text.charAt(end)) < 0) end += 1
+          // A bare `scheme://` names no location, so it stays as written.
+          if (end > separator + 3) {
+            shown.append(text, copied, start).append(displayLocation(text.substring(start, end)))
+            copied = end
+          }
+          separator = text.indexOf("://", end)
+        }
+      }
+      shown.append(text, copied, text.length).toString
+    }
+  }
+
   /**
    * The schemes native reads through libhdfs: the `fs.comet.libhdfs.schemes` list, or only `hdfs`
    * when it is unset or blank, as native `is_hdfs_scheme` decides.

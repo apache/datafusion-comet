@@ -21,8 +21,10 @@ package org.apache.comet.objectstore
 
 import java.net.URI
 
+import org.scalatest.concurrent.TimeLimits.failAfter
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
+import org.scalatest.time.{Seconds, Span}
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
@@ -871,6 +873,56 @@ class NativeConfigSuite extends AnyFunSuite with Matchers {
       "file:/tmp/warehouse/db/t",
       "/tmp/warehouse/db/t").foreach(location =>
       NativeConfig.displayLocation(location) shouldBe location)
+  }
+
+  test("redactLocations - shows each location in free text as displayLocation does") {
+    NativeConfig.redactLocations(null) shouldBe null
+    val plain = Seq("", "no location here", "at 10:30, ratio 3:1", "a :// b", "open s3:// failed")
+    plain.foreach(text => NativeConfig.redactLocations(text) shouldBe text)
+
+    val cases = Seq(
+      "open s3a://alice:SECRET@bucket/t/f.parquet?sig=TOKEN failed" ->
+        "open s3a://***@bucket/t/f.parquet failed",
+      "copy s3://alice:SECRET@a/k to gs://bob:SECRET@b/k#TOKEN" ->
+        "copy s3://***@a/k to gs://***@b/k",
+      "https://host/p?sig=TOKEN" -> "https://host/p",
+      "S3A://alice:SECRET@bucket/k" -> "S3A://***@bucket/k",
+      // The token runs to whitespace or a quote, so punctuation after it stays in the path.
+      "(s3://alice:SECRET@bucket/k), next" -> "(s3://***@bucket/k), next",
+      "s3a://alice:SECRET@bucket/k: No such file" -> "s3a://***@bucket/k: No such file",
+      "cannot read s3a://alice:SECRET@bucket/k." -> "cannot read s3a://***@bucket/k.",
+      "path 's3://alice:SECRET@bucket/k' and \"gs://alice:SECRET@b/k?sig=TOKEN\"" ->
+        "path 's3://***@bucket/k' and \"gs://***@b/k\"",
+      // A `)` or `,` is legal in user info, so it does not end the token.
+      "at s3://alice:SE)C,RET@bucket/k" -> "at s3://***@bucket/k",
+      "bad s3://alice:SECRET@bucket/a|b{c} here" -> "bad s3://<unparseable> here",
+      "s3a://alice:/SECRET@bucket/p?sig=TOKEN" -> "s3a://<unparseable>")
+    for ((text, shown) <- cases) {
+      val redacted = NativeConfig.redactLocations(text)
+      withClue(s"$text: ") {
+        Seq("alice", "bob", "SECRET", "C,RET", "TOKEN").foreach(marker =>
+          redacted should not include marker)
+        redacted shouldBe shown
+        NativeConfig.redactLocations(redacted) shouldBe redacted
+      }
+    }
+
+    // A location is cut at unencoded whitespace, and the rest of it passes through.
+    NativeConfig.redactLocations("s3://alice:SECRET@bucket/my file?sig=TOKEN") shouldBe
+      "s3://***@bucket/my file?sig=TOKEN"
+  }
+
+  test("redactLocations - a long run of scheme characters takes linear time") {
+    val letters = "a" * 200000
+    val digits = "1" * 200000
+    failAfter(Span(30, Seconds)) {
+      NativeConfig.redactLocations(s"$letters s3://alice:SECRET@b/k") shouldBe
+        s"$letters s3://***@b/k"
+      // No letter starts the run, so this `://` is not a location.
+      NativeConfig.redactLocations(s"$digits://x s3://alice:SECRET@b/k") shouldBe
+        s"$digits://x s3://***@b/k"
+      NativeConfig.redactLocations(s"$letters://alice:SECRET@b/k") shouldBe s"$letters://***@b/k"
+    }
   }
 
   test("extractScanObjectStoreOptions - files in one container keep the first file's options") {

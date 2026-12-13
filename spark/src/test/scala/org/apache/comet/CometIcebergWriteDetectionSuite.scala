@@ -30,8 +30,9 @@ import org.apache.iceberg.aws.s3.S3FileIO
 import org.apache.iceberg.catalog.TableIdentifier
 import org.apache.iceberg.encryption.EncryptionManager
 import org.apache.iceberg.hadoop.{HadoopCatalog, HadoopConfigurable, HadoopFileIO}
-import org.apache.iceberg.io.{FileIO, InputFile, LocationProvider, OutputFile, ResolvingFileIO}
+import org.apache.iceberg.io.{FileIO, InputFile, LocationProvider, OutputFile, ResolvingFileIO, ThrowingResolvingFileIO}
 import org.apache.iceberg.util.SerializableSupplier
+import org.apache.logging.log4j.Level
 import org.apache.spark.SparkConf
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.CometTestBase
@@ -825,6 +826,32 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
             assert(reason == s"$scheme data location is not a valid URI", reason)
             Seq("alice", "SECRET", "SAS-MARKER").foreach(marker =>
               assert(!reason.contains(marker), reason))
+          case other => fail(s"expected Unsupported for $tableName, got $other")
+        }
+      }
+    }
+  }
+
+  test("fall-back: an unsupported scheme is named only when the location starts with it") {
+    withDetectionCatalog { _ =>
+      val unnamed = "data location has an unsupported storage scheme"
+      val cases = Seq(
+        // The text before the first `:` is a user name, not a scheme.
+        ("user_info_location", "alice:SECRET@nonexistent-bucket/iceberg/db/t", unnamed),
+        ("spaced_location", "alice SECRET:nonexistent-bucket/iceberg/db/t", unnamed),
+        ("slashed_user_info_location", "alice:/SECRET@nonexistent-bucket/iceberg/db/t", unnamed),
+        (
+          "upper_case_location",
+          "S3://nonexistent-bucket/iceberg/db/t",
+          "unsupported storage scheme: S3"))
+      for ((tableName, location, expected) <- cases) {
+        createTable(
+          tableName,
+          partitionSpec = "",
+          properties = Some(s"'write.data.path'='$location'"))
+        val writeExec = planInsertWriteExec(s"$catalog.$ns.$tableName")
+        CometIcebergNativeWrite.getSupportLevel(writeExec) match {
+          case Unsupported(Some(reason)) => assert(reason == expected, reason)
           case other => fail(s"expected Unsupported for $tableName, got $other")
         }
       }
@@ -1773,6 +1800,25 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
     }
   }
 
+  test("an unresolvable FileIO delegate is reported without the data location's secrets") {
+    val table =
+      new LocatedTable(new ThrowingResolvingFileIO(), "s3://alice:SECRET@bucket/t?sig=TOKEN")
+    val appender = new LogAppender("unresolvable FileIO delegate")
+    var error: IllegalStateException = null
+    withLogAppender(appender, Seq("org.apache.comet"), Some(Level.ERROR)) {
+      error = intercept[IllegalStateException](IcebergReflection.getFileIOHadoopConf(table))
+    }
+    val logged = appender.loggingEvents.map(_.getMessage.getFormattedMessage).toSeq
+    assert(error.getMessage == "could not resolve the FileIO for s3://***@bucket/t", error)
+    val failure =
+      "Iceberg reflection failure: Failed to resolve the FileIO delegate for " +
+        "s3://***@bucket/t: java.lang.IllegalStateException: cannot open s3://***@bucket/t"
+    assert(logged.contains(failure), logged)
+    for (text <- error.getMessage +: logged; marker <- Seq("alice", "SECRET", "TOKEN")) {
+      assert(!text.contains(marker), text)
+    }
+  }
+
   test("CometIcebergWrite's plan string hides data location secrets") {
     val common = IcebergWriteCommon
       .newBuilder()
@@ -2589,4 +2635,14 @@ class DetectionS3FileIOTableOperations(delegate: TableOperations)
   override def locationProvider(): LocationProvider = delegate.locationProvider()
   override def temp(uncommittedMetadata: TableMetadata): TableOperations =
     new DetectionS3FileIOTableOperations(delegate.temp(uncommittedMetadata))
+}
+
+/** A table as reflection reads one: its FileIO and its data location. */
+private class LocatedTable(fileIO: AnyRef, dataLocation: String) {
+  def io(): AnyRef = fileIO
+  def locationProvider(): LocatedTableProvider = new LocatedTableProvider(dataLocation)
+}
+
+private class LocatedTableProvider(dataLocation: String) {
+  def newDataLocation(filename: String): String = s"$dataLocation/$filename"
 }

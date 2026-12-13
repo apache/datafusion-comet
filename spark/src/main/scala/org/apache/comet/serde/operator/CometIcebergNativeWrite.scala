@@ -430,7 +430,8 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
       }
     } catch {
       case NonFatal(e) =>
-        Unsupported(Some(s"Iceberg native write detection failed: ${e.getMessage}"))
+        val cause = NativeConfig.redactLocations(e.getMessage)
+        Unsupported(Some(s"Iceberg native write detection failed: $cause"))
     }
 
   private def checkTriggers(op: IcebergWriteExec): Option[String] = {
@@ -716,7 +717,8 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
           check(spec)
         } catch {
           case e: Exception =>
-            Some(s"could not inspect the output partition spec: ${e.getMessage}")
+            val cause = NativeConfig.redactLocations(e.getMessage)
+            Some(s"could not inspect the output partition spec: $cause")
         }
     }
 
@@ -850,13 +852,26 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
     rest.startsWith("//") && rest.length > 2 && rest.charAt(2) != '/'
   }
 
+  // A reason names the scheme only where the text before the first `:` cannot be the user of a
+  // location that lost its scheme: before `://`, or before `:/` in a location with no `@`.
+  private val schemeBeforeAuthority = "[A-Za-z][A-Za-z0-9+.-]*://".r
+  private val schemeBeforePath = "[A-Za-z][A-Za-z0-9+.-]*:/".r
+
+  private def namesScheme(location: String): Boolean =
+    schemeBeforeAuthority.findPrefixOf(location).isDefined ||
+      (schemeBeforePath.findPrefixOf(location).isDefined && !location.contains('@'))
+
   private val requireSupportedStorageScheme: TriggerRule = ctx =>
     IcebergReflection.getDataLocation(ctx.table) match {
       case None => Some("could not resolve the table data location")
       case Some(location) =>
         val scheme = storageScheme(location)
         if (!SupportedStorageSchemes.contains(scheme)) {
-          Some(s"unsupported storage scheme: $scheme")
+          if (namesScheme(location)) {
+            Some(s"unsupported storage scheme: $scheme")
+          } else {
+            Some("data location has an unsupported storage scheme")
+          }
         } else if (!LocalStorageSchemes.contains(scheme) && !hasBucketAuthority(location)) {
           Some(
             s"$scheme data location has no bucket in its authority: " +
@@ -1254,7 +1269,8 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
         .build()
     } catch {
       case e: Exception =>
-        withFallbackReason(op, s"Failed to convert Iceberg native write: ${e.getMessage}")
+        val cause = NativeConfig.redactLocations(e.getMessage)
+        withFallbackReason(op, s"Failed to convert Iceberg native write: $cause")
         None
     }
   }
