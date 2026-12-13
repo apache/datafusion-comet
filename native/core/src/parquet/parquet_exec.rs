@@ -18,6 +18,8 @@
 use crate::execution::operators::ExecutionError;
 use crate::parquet::eager_page_index_reader_factory::{EagerPageIndexReaderFactory, ScanIoSource};
 use crate::parquet::encryption_support::{CometEncryptionConfig, ENCRYPTION_FACTORY_ID};
+use crate::parquet::file_error_context::ParquetErrorContext;
+use crate::parquet::metadata_cache::store_metadata_cache;
 use crate::parquet::name_fold::fold_schema_names;
 use crate::parquet::parquet_support::{
     object_store_authority, ObjectStoreBackend, SparkParquetOptions,
@@ -51,6 +53,17 @@ mod variant_tests;
 /// with the Delta DV path so its cache-populating footer fetch issues the identical read the
 /// scan would.
 pub(crate) const METADATA_SIZE_HINT: usize = 512 * 1024;
+
+/// Native Parquet scan options that are not DataFusion options.
+/// `prepare_datafusion_session_context` attaches them to each plan's `SessionConfig` from the
+/// plan's Comet configs, and every scan the plan builds reads them there. A session without them
+/// scans with every option off.
+#[derive(Debug)]
+pub(crate) struct CometParquetScanOptions {
+    /// Load the next file's footer and page index while the current file is read
+    /// (`spark.comet.parquet.prefetchNextFileMetadata.enabled`).
+    pub prefetch_next_file_metadata: bool,
+}
 
 /// Initializes a DataSourceExec plan with a ParquetSource for Comet's native Parquet scan.
 ///
@@ -229,12 +242,26 @@ pub(crate) fn init_datasource_exec(
     // scan_efficiency_ratio, which continue to derive from bytes_scanned.
     let runtime_env = session_ctx.runtime_env();
     let store = runtime_env.object_store(&object_store_url)?;
-    let metadata_cache = runtime_env.cache_manager.get_file_metadata_cache();
+    // One runtime serves every scan of a native plan, so the cache is keyed by store too.
+    let metadata_cache = store_metadata_cache(&runtime_env, &object_store_url);
     //
     // A rebase-enabled scan also has the factory stamp each file's INT96 leaf ordinals into
     // its footer metadata (see `datetime_rebase.rs`), which is how the expression adapter
     // attributes timestamp columns to Spark's INT64 vs INT96 rebase specs.
     let scan_io_source = scan_io_source(object_store_backend);
+    // Comet's scans read one file group, the only shape the prefetch handles. An encrypted scan
+    // never prefetches, since a prefetch carries no decryption properties.
+    let prefetch_files = match file_groups.as_slice() {
+        [files]
+            if !encryption_enabled
+                && session_config
+                    .get_extension::<CometParquetScanOptions>()
+                    .is_some_and(|options| options.prefetch_next_file_metadata) =>
+        {
+            Some(files.as_slice())
+        }
+        _ => None,
+    };
     let reader_factory = Arc::new(
         EagerPageIndexReaderFactory::new(
             store,
@@ -253,7 +280,8 @@ pub(crate) fn init_datasource_exec(
                 && data_filters
                     .as_ref()
                     .is_some_and(|filters| !filters.is_empty()),
-        ),
+        )
+        .with_next_file_metadata_prefetch(prefetch_files),
     );
     parquet_source = parquet_source.with_parquet_file_reader_factory(reader_factory);
 
@@ -288,6 +316,8 @@ pub(crate) fn init_datasource_exec(
         _ => Arc::new(parquet_source),
     };
 
+    // Every native Parquet scan names the failing file in its per-file errors.
+    let file_source = ParquetErrorContext::wrap(file_source);
     let expr_adapter_factory: Arc<dyn PhysicalExprAdapterFactory> = Arc::new(
         SparkPhysicalExprAdapterFactory::new(spark_parquet_options, default_values)
             .with_required_schema(Arc::clone(&required_schema)),
@@ -429,6 +459,10 @@ fn get_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parquet::parquet_support::{
+        hash_object_store_configs, object_store_cache, prepare_object_store_with_configs,
+        CometObjectStoreRegistry,
+    };
     use arrow::array::{Date32Array, Int32Array};
     use arrow::datatypes::{DataType, Field, Schema};
     use arrow::record_batch::RecordBatch;
@@ -438,10 +472,12 @@ mod tests {
     };
     use datafusion::datasource::physical_plan::parquet::ParquetFileReaderFactory;
     use datafusion::execution::cache::cache_manager::CachedFileMetadataEntry;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::logical_expr::Operator;
     use datafusion::physical_expr::expressions::{BinaryExpr, Literal};
     use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
     use datafusion::physical_plan::ExecutionPlan;
+    use datafusion::prelude::SessionConfig;
     use datafusion_comet_spark_expr::test_common::file_util::get_temp_filename;
     use futures::StreamExt;
     use object_store::memory::InMemory;
@@ -808,6 +844,92 @@ mod tests {
         // An empty mode (older proto producer) keeps the conservative EXCEPTION posture.
         let err = scan_no_metadata_date_file("").await.unwrap_err();
         assert!(err.contains("rebase"), "unexpected error: {err}");
+    }
+
+    /// The reader keeps the nested types of a file's ARROW:schema, so an Arrow writer's
+    /// `LargeBinary`, `BinaryView` or dictionary-encoded list elements reach the conversion to
+    /// Spark's string type as those types, not as `Binary`. A malformed value must still decode
+    /// to U+FFFD.
+    #[tokio::test]
+    async fn nested_arrow_binary_types_read_as_string_decode_invalid_utf8() {
+        use arrow::array::{Array, AsArray, BinaryArray, ListArray};
+        use arrow::buffer::OffsetBuffer;
+
+        for binary_type in [
+            DataType::LargeBinary,
+            DataType::BinaryView,
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Binary)),
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::LargeBinary)),
+        ] {
+            let element = Arc::new(Field::new("element", binary_type.clone(), true));
+            let values = arrow::compute::cast(
+                &BinaryArray::from(vec![b"one".as_slice(), &[0xff]]),
+                &binary_type,
+            )
+            .unwrap();
+            let list = ListArray::new(element, OffsetBuffer::new(vec![0, 2].into()), values, None);
+            let file_schema = Arc::new(Schema::new(vec![Field::new(
+                "s",
+                list.data_type().clone(),
+                true,
+            )]));
+            let batch =
+                RecordBatch::try_new(Arc::clone(&file_schema), vec![Arc::new(list)]).unwrap();
+
+            let filename = get_temp_filename()
+                .as_path()
+                .as_os_str()
+                .to_str()
+                .unwrap()
+                .to_string();
+            let file = File::create(&filename).unwrap();
+            let mut writer = ArrowWriter::try_new(file, file_schema, None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+
+            let string_list = DataType::List(Arc::new(Field::new("element", DataType::Utf8, true)));
+            let required_schema = Arc::new(Schema::new(vec![Field::new("s", string_list, true)]));
+            let session_ctx = Arc::new(SessionContext::new());
+            let scan = init_datasource_exec(
+                required_schema,
+                None,
+                None,
+                ObjectStoreUrl::local_filesystem(),
+                ObjectStoreBackend::Local,
+                vec![vec![PartitionedFile::from_path(filename).unwrap()]],
+                None,
+                None,
+                None,
+                "UTC",
+                true,
+                false,
+                false,
+                false,
+                &session_ctx,
+                false,
+                false,
+                false,
+                true,
+                "CORRECTED",
+                "CORRECTED",
+                false,
+            )
+            .unwrap();
+
+            let mut strings = Vec::new();
+            let mut stream = scan.execute(0, session_ctx.task_ctx()).unwrap();
+            while let Some(batch) = stream.next().await {
+                let batch = batch.unwrap();
+                let values = batch.column(0).as_list::<i32>().values();
+                let values = values.as_string::<i32>();
+                strings.extend(values.iter().map(|v| v.map(str::to_string)));
+            }
+            assert_eq!(
+                strings,
+                vec![Some("one".to_string()), Some("\u{fffd}".to_string())],
+                "{binary_type}"
+            );
+        }
     }
 
     /// Writes a metadata-free parquet file with one INT64 `TIMESTAMP_MICROS` column (`ts`) and
@@ -1317,10 +1439,10 @@ mod tests {
 
         // The per-task RuntimeEnv metadata cache holds this file's metadata with the page index
         // (column + offset index) loaded, even though this scan pushed no pruning predicate.
-        let cache = session_ctx
-            .runtime_env()
-            .cache_manager
-            .get_file_metadata_cache();
+        let cache = store_metadata_cache(
+            &session_ctx.runtime_env(),
+            &ObjectStoreUrl::local_filesystem(),
+        );
         let entry = cache
             .get(&location)
             .expect("file metadata should be cached");
@@ -1501,7 +1623,7 @@ mod tests {
             .iter()
             .filter(|metric| metric.value().name().starts_with("scan_io_"))
             .collect::<Vec<_>>();
-        assert_eq!(scan_io_metrics.len(), 9);
+        assert_eq!(scan_io_metrics.len(), 12);
         for metric in scan_io_metrics {
             assert!(metric.labels().is_empty());
             assert_eq!(metric.partition(), None);
@@ -1548,6 +1670,9 @@ mod tests {
         assert_eq!(reader_metric(&metrics, "scan_io_data_bytes"), 128);
         assert_eq!(reader_metric(&metrics, "scan_io_metadata_bytes"), 0);
         assert_eq!(reader_metric(&metrics, "scan_io_object_store_get_calls"), 1);
+        // Logical GETs do not imply coverage by the S3 HTTP connector.
+        assert_eq!(reader_metric(&metrics, "scan_io_http_observed_gets"), 0);
+        assert_eq!(reader_metric(&metrics, "scan_io_http_retries"), 0);
         assert_eq!(
             reader_metric(&metrics, "scan_io_object_store_get_requested_bytes"),
             file_size
@@ -2117,5 +2242,188 @@ mod tests {
                 0
             );
         }
+    }
+
+    /// Stores `url_a` and `url_b` of one `RuntimeEnv` each get a different file at the same path
+    /// with the same byte length. `FileMetadataCache` is keyed by the path alone and an entry is
+    /// valid when size and `last_modified` match, and every scan file carries the epoch as
+    /// `last_modified`, so store B's scan must not be answered from store A's footer. A second
+    /// scan of store A must still be answered from the footer its first scan cached.
+    async fn assert_stores_do_not_share_cached_metadata(
+        session_ctx: Arc<SessionContext>,
+        url_a: ObjectStoreUrl,
+        url_b: ObjectStoreUrl,
+    ) {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        // Two row groups of 500 fixed-width values, no dictionary and no compression, so the two
+        // files differ only in the values and in the statistics the footer records for them.
+        let write = |first: i32| -> Vec<u8> {
+            let props = WriterProperties::builder()
+                .set_dictionary_enabled(false)
+                .set_statistics_enabled(EnabledStatistics::Page)
+                .set_max_row_group_row_count(Some(500))
+                .build();
+            let mut bytes = Vec::new();
+            let mut writer =
+                ArrowWriter::try_new(&mut bytes, Arc::clone(&schema), Some(props)).unwrap();
+            for start in [first, first + 1_000] {
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(Int32Array::from(
+                        (start..start + 500).collect::<Vec<i32>>(),
+                    ))],
+                )
+                .unwrap();
+                writer.write(&batch).unwrap();
+            }
+            writer.close().unwrap();
+            bytes
+        };
+        // Store A holds 0..500 and 1000..1500, store B holds 5000..5500 and 6000..6500.
+        let bytes_a = write(0);
+        let bytes_b = write(5_000);
+        assert_eq!(
+            bytes_a.len(),
+            bytes_b.len(),
+            "the files must be the same size"
+        );
+        assert_ne!(bytes_a, bytes_b);
+        let size = bytes_a.len() as u64;
+
+        let location = "data/part-0.parquet";
+        for (url, bytes) in [(&url_a, bytes_a), (&url_b, bytes_b)] {
+            session_ctx
+                .runtime_env()
+                .object_store(url)
+                .unwrap()
+                .put(
+                    &object_store::path::Path::from(location),
+                    Bytes::from(bytes).into(),
+                )
+                .await
+                .unwrap();
+        }
+
+        // (rows, metadata cache hits, footer reads) of a scan of `a >= 5000` over `url`.
+        let scan = |url: ObjectStoreUrl| {
+            let schema = Arc::clone(&schema);
+            let session_ctx = Arc::clone(&session_ctx);
+            // The file the planner's `get_partitioned_files` builds: the epoch as `last_modified`.
+            let file = PartitionedFile::new_with_range(location.to_string(), size, 0, size as i64);
+            let filter: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("a", 0)),
+                Operator::GtEq,
+                Arc::new(Literal::new(ScalarValue::Int32(Some(5_000)))),
+            ));
+            async move {
+                let scan = init_datasource_exec(
+                    Arc::clone(&schema),
+                    Some(schema),
+                    None,
+                    url,
+                    ObjectStoreBackend::Remote,
+                    vec![vec![file]],
+                    None,
+                    Some(vec![filter]),
+                    None,
+                    "UTC",
+                    true,
+                    false,
+                    false,
+                    false,
+                    &session_ctx,
+                    false,
+                    false,
+                    false,
+                    false,
+                    "",
+                    "",
+                    false,
+                )
+                .unwrap();
+                let mut rows = 0;
+                let mut stream = scan.execute(0, session_ctx.task_ctx()).unwrap();
+                while let Some(batch) = stream.next().await {
+                    rows += batch.unwrap().num_rows();
+                }
+                (
+                    rows,
+                    scan_metric(&scan, "scan_io_metadata_cache_hits"),
+                    scan_metric(&scan, "scan_io_footer_reads"),
+                )
+            }
+        };
+
+        assert_eq!(scan(url_a.clone()).await, (0, 0, 1), "store A");
+        assert_eq!(
+            scan(url_b).await,
+            (1_000, 0, 1),
+            "store B's scan was answered from store A's footer"
+        );
+        assert_eq!(
+            scan(url_a).await,
+            (0, 1, 0),
+            "store A's second scan did not reuse the footer its first scan cached"
+        );
+    }
+
+    #[tokio::test]
+    async fn same_path_and_size_in_two_stores_do_not_share_cached_metadata() {
+        let session_ctx = Arc::new(SessionContext::new());
+        let url_a = ObjectStoreUrl::parse("s3://bucket-a").unwrap();
+        let url_b = ObjectStoreUrl::parse("s3://bucket-b").unwrap();
+        for url in [&url_a, &url_b] {
+            session_ctx
+                .runtime_env()
+                .register_object_store(url.as_ref(), Arc::new(InMemory::new()));
+        }
+        assert_stores_do_not_share_cached_metadata(session_ctx, url_a, url_b).await;
+    }
+
+    /// Two ABFS containers of one account differ only in the userinfo of the store URL, which
+    /// `CometObjectStoreRegistry` keeps and DataFusion's `ObjectStoreUrl` handling may drop.
+    /// Seeds and removes two in-memory object store cache entries; no remote requests are made.
+    #[tokio::test]
+    async fn same_path_and_size_in_two_abfs_containers_do_not_share_cached_metadata() {
+        let options = HashMap::from([
+            ("comet.azure.resolution".to_string(), "resolved".to_string()),
+            ("comet.azure.auth.type".to_string(), "SharedKey".to_string()),
+            ("fs.azure.account.key".to_string(), "c2VjcmV0".to_string()),
+        ]);
+        let runtime = RuntimeEnvBuilder::new()
+            .with_object_store_registry(Arc::new(CometObjectStoreRegistry::default()))
+            .build_arc()
+            .unwrap();
+        let account = "metadatacache.dfs.core.windows.net";
+        let register = |container: &str| {
+            let key = (
+                format!("abfss://{container}@{account}"),
+                hash_object_store_configs(&options),
+                false,
+            );
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            object_store_cache()
+                .write()
+                .unwrap()
+                .insert(key.clone(), Arc::clone(&store));
+            let (url, _, backend) = prepare_object_store_with_configs(
+                Arc::clone(&runtime),
+                format!("abfss://{container}@{account}/file.parquet"),
+                &options,
+            )
+            .unwrap();
+            object_store_cache().write().unwrap().remove(&key);
+            assert_eq!(backend, ObjectStoreBackend::Remote);
+            assert!(Arc::ptr_eq(&runtime.object_store(&url).unwrap(), &store));
+            url
+        };
+        let url_a = register("container-a");
+        let url_b = register("container-b");
+
+        let session_ctx = Arc::new(SessionContext::new_with_config_rt(
+            SessionConfig::new(),
+            runtime,
+        ));
+        assert_stores_do_not_share_cached_metadata(session_ctx, url_a, url_b).await;
     }
 }

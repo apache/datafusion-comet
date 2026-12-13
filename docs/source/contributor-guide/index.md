@@ -37,6 +37,7 @@ menu to read more.
 
 Getting Started <contributing>
 Development Guide <development>
+AI-Assisted Contributions <ai_assisted_contributions>
 ```
 
 ```{toctree}
@@ -45,6 +46,7 @@ Development Guide <development>
 :hidden:
 
 Comet Plugin Overview <plugin_overview>
+Local Execution <local-execution>
 Arrow FFI <ffi>
 Timezone Handling <timezones>
 Floating-Point Semantics <floating_point>
@@ -54,6 +56,7 @@ Memory Management <memory_management>
 Iceberg Writes <iceberg-writes>
 ANSI Error Propagation <sql_error_propagation>
 S3 Credential Provider Design <s3-credential-provider-design>
+Spilling Hash Join Design <spilling-hash-join-design>
 ```
 
 ```{toctree}
@@ -74,6 +77,7 @@ Adding a New Spark Version <adding_a_new_spark_version>
 Comet SQL Tests <sql-file-tests.md>
 Spark SQL Tests <spark-sql-tests.md>
 Iceberg Spark Tests <iceberg-spark-tests.md>
+Iceberg Scheduler Failure Tests <iceberg-scheduler-failures.md>
 Continuous Integration <ci>
 ```
 
@@ -95,8 +99,10 @@ Tracing <tracing>
 :hidden:
 
 Expression Audits <expression-audits/index>
+Data Source Audits <data-source-audits/index>
 Supported Spark Configurations <spark_configs_support>
 Configuration Conventions <config_conventions>
+Documentation Style Guide <style_guide>
 ```
 
 ```{toctree}
@@ -106,6 +112,7 @@ Configuration Conventions <config_conventions>
 
 Bug Triage <bug_triage>
 Backporting <backporting>
+Upgrading DataFusion <upgrading_datafusion>
 Release Process <release_process>
 Roadmap <roadmap.md>
 Github and Issue Tracker <https://github.com/apache/datafusion-comet>

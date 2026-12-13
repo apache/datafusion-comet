@@ -28,12 +28,13 @@ verification has been performed, and any known gaps.
 The status column uses these values:
 
 - **Supported** -- Comet honors every value of the config within the Comet pipeline and
-  produces results matching Spark. The execution path may be native or use the JVM codegen
-  dispatcher, as noted for each config.
-- **Partial** -- Comet runs natively for some values of the config but falls back to
-  Spark for others, or runs natively but with documented incompatibilities.
-- **Falls back** -- Comet does not run the affected expressions natively under this
-  config and always defers to Spark.
+  produces results matching Spark. The execution path may be Rust-implemented or use the JVM
+  codegen dispatcher, as noted for each config.
+- **Partial** -- Comet keeps the affected expressions in the Comet pipeline for some values
+  of the config but falls back to Spark for others, or keeps them in the Comet pipeline but
+  with documented incompatibilities.
+- **Falls back** -- Comet does not run the affected expressions in the Comet pipeline under
+  this config and always defers to Spark.
 - **Unaudited** -- the config's interaction with Comet has not yet been verified.
 
 ## Audited Configurations
@@ -62,11 +63,13 @@ least one result is `null`, `exists` returns `null` when the config is `true` an
 is `false`. A matching element still returns `true`, while a null input array still returns
 `null`, under either value.
 
-**Comet status.** `CometArrayExists` routes Spark's `ArrayExists` expression through the JVM
-codegen dispatcher. The dispatcher evaluates the Spark expression carrying the captured
-`followThreeValuedLogic` value inside the Comet pipeline, so both config values preserve Spark's
-semantics. If the dispatcher is disabled, the affected Comet operator falls back to Spark rather
-than executing with different semantics.
+**Comet status.** With the setting `true` (the default), `CometArrayExists` runs an eligible lambda in Rust
+as DataFusion's `array_any_match`, which has the same three-valued result: NULL when no
+element matches but the predicate was NULL for some. With the setting `false`, and for every other lambda,
+`CometArrayExists` routes Spark's `ArrayExists` expression through the JVM codegen dispatcher. The dispatcher
+evaluates the Spark expression carrying the captured `followThreeValuedLogic` value inside the Comet pipeline, so
+both config values preserve Spark's semantics. If the dispatcher is disabled, the affected Comet operator falls
+back to Spark rather than executing with different semantics.
 
 **Test coverage.** `spark/src/test/resources/sql-tests/expressions/array/exists.sql` uses a
 `ConfigMatrix` to run both values and covers null arrays, empty arrays, matching predicates,
@@ -112,9 +115,9 @@ policy-independent cases and routes policy-sensitive expressions through Spark's
 expression code via the Arrow-direct codegen dispatcher. In particular,
 `to_timestamp`, `to_timestamp_ntz`, `to_date`, `try_to_date`, and
 `try_to_timestamp` are rewritten by Spark to `Cast` or `GetTimestamp` before Comet
-sees the plan. Supported casts run natively, while `GetTimestamp` runs through the
+sees the plan. Supported casts run in Rust, while `GetTimestamp` runs through the
 codegen dispatcher and therefore preserves Spark's selected parser policy inside the
-Comet pipeline. Other affected expressions use a mixture of native, codegen-dispatch,
+Comet pipeline. Other affected expressions use a mixture of Rust-implemented, codegen-dispatch,
 and fallback paths:
 
 - `date_format` is `Compatible` only for a small whitelist of formats under UTC; the
@@ -128,14 +131,14 @@ and fallback paths:
   selected parser policy.
 - `to_unix_timestamp` routes through the codegen dispatcher.
 
-If a Comet contributor adds native string-format parsing or extends the date_format
+If a Comet contributor adds Rust string-format parsing or extends the date_format
 whitelist, this audit should be revisited and the policy must be honored explicitly.
 
 **Test coverage.** `spark/src/test/resources/sql-tests/expressions/datetime/`:
 
 - One ConfigMatrix file per originally audited expression covering convergent
   inputs under `LEGACY,CORRECTED,EXCEPTION` (`*_time_parser_policy.sql`).
-  `try_to_date`, added in Spark 4.1, has native-coverage tests in
+  `try_to_date`, added in Spark 4.1, is tested in
   `try_datetime.sql` but has not yet been added to the parser-policy matrix.
 - Per-policy files locking in divergent behavior:
   - `_legacy.sql` -- lenient inputs (single-digit fields, out-of-range values,

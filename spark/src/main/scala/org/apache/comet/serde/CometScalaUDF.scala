@@ -22,13 +22,13 @@ package org.apache.comet.serde
 import scala.util.control.NonFatal
 
 import org.apache.spark.SparkEnv
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSeq, BindReferences, Expression, ExpressionSet, If, IsNull, KnownNotNull, Literal, Or, RuntimeReplaceable, ScalaUDF}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSeq, BindReferences, Expression, ExpressionSet, If, IsNull, KnownNotNull, LambdaFunction, Literal, NamedLambdaVariable, Or, RuntimeReplaceable, ScalaUDF}
 import org.apache.spark.sql.types.BinaryType
 
 import org.apache.comet.CometConf
 import org.apache.comet.CometExplainInfo
 import org.apache.comet.CometSparkSessionExtensions.{withCodegenDispatchExpr, withFallbackReason}
-import org.apache.comet.codegen.CometBatchKernelCodegen
+import org.apache.comet.codegen.{CometBatchKernelCodegen, DispatchOccurrence}
 import org.apache.comet.serde.ExprOuterClass.Expr
 import org.apache.comet.serde.QueryPlanSerde.{exprToProtoInternal, serializeDataType}
 import org.apache.comet.udf.codegen.CometScalaUDFCodegen
@@ -173,6 +173,20 @@ object CometScalaUDF extends CometExpressionSerde[ScalaUDF] {
       case None =>
     }
 
+    // The kernel is fed only column references, so a lambda parameter bound by a lambda outside
+    // `target` would never be supplied and would read as NULL.
+    val boundByTarget = target.collect { case l: LambdaFunction =>
+      l.arguments.map(_.exprId)
+    }.flatten
+    target.collectFirst {
+      case v: NamedLambdaVariable if !boundByTarget.contains(v.exprId) => v
+    } match {
+      case Some(v) =>
+        return Left(
+          s"$exprName: codegen dispatch: lambda variable ${v.name} is bound outside the expression")
+      case None =>
+    }
+
     // Bind against only the AttributeReferences the tree actually reads, so ordinals align with
     // the data args we ship.
     val attrs = target.collect { case a: AttributeReference => a }.distinct
@@ -196,10 +210,14 @@ object CometScalaUDF extends CometExpressionSerde[ScalaUDF] {
     // fails planning, which is a much worse outcome than falling the operator back to Spark.
     // `CometStaticInvoke` / `CometInvoke` route unrecognized nodes here as a catch-all, so the
     // trees reaching this point are arbitrary.
+    //
+    // A tree with a `Nondeterministic` node is tagged with a unique occurrence id first, so two
+    // identical occurrences in one plan get distinct bytes and digests, and therefore distinct
+    // kernels and state on the executor (see `DispatchOccurrence`).
     val bytes =
       try {
         val serializer = SparkEnv.get.closureSerializer.newInstance()
-        val buffer = serializer.serialize(boundExpr)
+        val buffer = serializer.serialize(DispatchOccurrence.tag(boundExpr))
         val serialized = new Array[Byte](buffer.remaining())
         buffer.get(serialized)
         serialized

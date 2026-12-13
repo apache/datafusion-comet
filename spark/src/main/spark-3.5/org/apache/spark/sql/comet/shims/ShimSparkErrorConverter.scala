@@ -220,6 +220,14 @@ trait ShimSparkErrorConverter {
           QueryExecutionErrors
             .invalidInputInCastToNumberError(targetType, str, sqlCtx(context)))
 
+      case "InvalidInputInCastToDatetime" if params("fromType").toString == "DOUBLE" =>
+        val targetType = getDataType(params("toType").toString)
+        Some(
+          QueryExecutionErrors.invalidInputInCastToDatetimeError(
+            parseDoubleLiteral(params("value").toString),
+            targetType,
+            sqlCtx(context)))
+
       case "InvalidInputInCastToDatetime" =>
         val expression =
           s"'${params("value").toString.replace("\\", "\\\\").replace("'", "\\'")}'"
@@ -380,6 +388,17 @@ trait ShimSparkErrorConverter {
           QueryExecutionErrors.readCurrentFileNotFoundError(
             new FileNotFoundException(s"File $path does not exist")))
 
+      case "ParquetTimestampOverflow" =>
+        // Spark 3.5's FileScanRDD wraps a reader error in cannotReadFilesError only while
+        // nextIterator reads the first batch of a file split; an overflow in a later batch
+        // reaches the user as the bare ArithmeticException. Comet wraps the overflow from every
+        // batch, as Spark 4.x does, instead of mirroring those batch boundaries. The difference
+        // is declared in the Parquet compatibility guide (compatibility/scans.md).
+        val filePath = params.get("filePath").map(_.toString).getOrElse("")
+        Some(
+          QueryExecutionErrors
+            .cannotReadFilesError(new ArithmeticException("long overflow"), filePath))
+
       case "ReadAncientDatetime" =>
         // Spark raises this unwrapped, not as FAILED_READ_FILE. The helper picks the rebase
         // config for the format and throws on a format it does not know.
@@ -389,8 +408,7 @@ trait ShimSparkErrorConverter {
         // A per-file read failure (corrupt/truncated/deleted parquet, object_store, IO) classified
         // by typed DataFusionError variant on the native side. Wrap in the FAILED_READ_FILE
         // SparkException Spark itself produces when its own parquet reader fails. `filePath` is
-        // supplied by the native object_store NotFound error or, when empty, filled by
-        // SparkErrorConverter from the per-task file list.
+        // supplied by the native Parquet scan or, for a single-file task, by SparkErrorConverter.
         val message = params.get("message").map(_.toString).getOrElse("")
         val filePath = params.get("filePath").map(_.toString).getOrElse("")
         Some(QueryExecutionErrors.cannotReadFilesError(new SparkException(message), filePath))

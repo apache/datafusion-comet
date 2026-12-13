@@ -22,9 +22,9 @@ under the License.
 This HOWTO describes how to debug JVM code and Native code concurrently. The guide assumes you have:
 
 1. IntelliJ as the Java IDE
-2. CLion as the Native IDE. For Rust code, the CLion Rust language plugin is required. Note that the
+2. CLion as the Rust IDE. For Rust code, the CLion Rust language plugin is required. Note that the
    IntelliJ Rust plugin is not sufficient.
-3. CLion/LLDB as the native debugger. CLion ships with a bundled LLDB and the Rust community has
+3. CLion/LLDB as the Rust debugger. CLion ships with a bundled LLDB and the Rust community has
    its own packaging of LLDB (`lldb-rust`). Both provide a better display of Rust symbols than plain
    LLDB or the LLDB that is bundled with XCode. We will use the LLDB packaged with CLion for this guide.
 4. We will use a Comet _unit_ test as the canonical use case.
@@ -106,9 +106,9 @@ Detecting the debugger
 
 ## Verbose debug
 
-### Enabling Native Backtraces
+### Enabling Rust Backtraces
 
-By default, Comet does not show native backtraces when exceptions happen in native code:
+By default, Comet does not show Rust backtraces when exceptions happen in native code:
 
 ```scala
 scala> spark.sql("my_failing_query").show(false)
@@ -123,7 +123,7 @@ This was likely caused by a bug in DataFusion's code and we would welcome that y
 
 ```
 
-Comet can be built with DataFusion's [backtrace] feature enabled, which will include native back traces in `CometNativeException`.
+Comet can be built with DataFusion's [backtrace] feature enabled, which will include Rust backtraces in `CometNativeException`.
 
 [backtrace]: https://arrow.apache.org/datafusion/user-guide/example-usage.html#enable-backtraces
 
@@ -169,13 +169,18 @@ Note:
 - The backtrace coverage in DataFusion is still improving. So there is a chance the error still not covered, if so feel free to file a [ticket](https://github.com/apache/arrow-datafusion/issues)
 - The backtrace evaluation comes with performance cost and intended mostly for debugging purposes
 
-### Native log configuration
+A panic in native code is different: it is always logged, with its location and backtrace, to the
+stderr of the executor where it happened, on a line starting with `Comet native panic:`. The
+`CometNativeException` it surfaces as carries the panic message only, because a panic can reach the
+JVM on a different thread than the one that raised it.
+
+### Native-side log configuration
 
 By default, Comet emits native-side logs at the `INFO` level to `stderr`.
 
 You can use the `COMET_LOG_LEVEL` environment variable to specify the log level. Supported values are: `OFF`, `ERROR`, `WARN`, `INFO`, `DEBUG`, `TRACE`.
 
-For example, to configure native logs at the `DEBUG` level on spark executor:
+For example, to configure native-side logs at the `DEBUG` level on spark executor:
 
 ```
 spark.executorEnv.COMET_LOG_LEVEL=DEBUG
@@ -254,36 +259,46 @@ so `spark.comet.debug.enabled` and `COMET_LOG_LEVEL` do not affect it.
 
 #### Example: dumping window operator output
 
-In `PhysicalPlanner::create_plan` in `native/core/src/execution/planner.rs`,
-the `OpStruct::Window` arm builds a `BoundedWindowAggExec` and hands it to
-`SparkPlan::new`. Wrap the node between those two steps:
+In `WindowBuilder::build` in `native/core/src/execution/planner/window.rs`,
+the window operator builds `window_agg` over `input`, the child plan with
+Spark's input order declared, either a `BoundedWindowAggExec` or a
+`WindowAggExec` depending on whether every window expression runs with bounded
+memory. It then optionally wraps `window_agg` in a casting `ProjectionExec` and
+builds the `SparkPlan` from either the projection or `window_agg`. To see the raw
+window output, wrap `window_agg` right after it is built, before the cast
+projection:
 
 ```rust
-let window_agg = Arc::new(BoundedWindowAggExec::try_new(
-    window_expr?,
-    Arc::clone(&child.native_plan),
-    InputOrderMode::Sorted,
-    !partition_exprs.is_empty(),
-)?);
+let window_agg: Arc<dyn ExecutionPlan> = if all_bounded {
+    Arc::new(BoundedWindowAggExec::try_new(
+        window_expr,
+        input,
+        InputOrderMode::Sorted,
+        !partition_exprs.is_empty(),
+    )?)
+} else {
+    Arc::new(WindowAggExec::try_new(
+        window_expr,
+        input,
+        !partition_exprs.is_empty(),
+    )?)
+};
 
 #[cfg(debug_assertions)]
-let window_agg: Arc<dyn datafusion::physical_plan::ExecutionPlan> = {
+let window_agg: Arc<dyn ExecutionPlan> = {
     use crate::debug::DebugExecutionDataStream;
     Arc::new(DebugExecutionDataStream::new("window-output", window_agg))
 };
 
-Ok((
-    scans,
-    shuffle_scans,
-    Arc::new(SparkPlan::new(spark_plan.plan_id, window_agg, vec![child])),
-))
+// ... the casting `ProjectionExec` is built from `window_agg`, and
+// `SparkPlan::new_with_additional(spark_plan.plan_id, projection, vec![child],
+// vec![window_agg])` wraps it. Without a cast, `SparkPlan::new` wraps `window_agg`.
 ```
 
-The `let` rebinding keeps the original `window_agg` typed concretely on release
-builds (where the `cfg` block is compiled out) and re-binds it to
-`Arc<dyn ExecutionPlan>` when the debug module is active. No annotation is
-needed on the first `let` because release builds use the original binding
-directly.
+Wrapping `window_agg` leaves the rest of the builder unchanged. To see the
+output after the cast, wrap `projection` the same way just before the
+`SparkPlan::new_with_additional` call. The `let` rebinding is only compiled in
+when `debug_assertions` is on, so release builds use the original binding.
 
 Rebuild with `make core` and run a window test, for example:
 

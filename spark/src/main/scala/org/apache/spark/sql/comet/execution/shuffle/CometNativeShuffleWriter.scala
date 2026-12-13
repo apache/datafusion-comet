@@ -34,6 +34,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, Literal}
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning, RangePartitioning, RoundRobinPartitioning, SinglePartition}
 import org.apache.spark.sql.comet.{CometExec, CometMetricNode, CometScalarSubquery, PlanDataInjector}
+import org.apache.spark.sql.comet.shims.ShimBlockingShuffleManager
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.types.StructField
 import org.apache.spark.util.{ThreadUtils, Utils}
@@ -95,7 +96,7 @@ class CometNativeShuffleWriter[K, V](
 
   override def write(inputs: Iterator[Product2[K, V]]): Unit = {
     try {
-      writeInternal(inputs)
+      spec.sqlConf.withConf(writeInternal(inputs))
     } catch {
       case failure: Throwable =>
         remoteDestination.foreach { destination =>
@@ -113,8 +114,9 @@ class CometNativeShuffleWriter[K, V](
 
   private def writeInternal(inputs: Iterator[Product2[K, V]]): Unit = {
     val localOutput = if (remoteDestination.isEmpty) {
-      val resolver =
-        SparkEnv.get.shuffleManager.shuffleBlockResolver.asInstanceOf[IndexShuffleBlockResolver]
+      val resolver = ShimBlockingShuffleManager
+        .blockResolver(SparkEnv.get.shuffleManager)
+        .asInstanceOf[IndexShuffleBlockResolver]
       val dataFile = resolver.getDataFile(shuffleId, mapId)
       Some(
         CometNativeShuffleWriter
@@ -156,7 +158,7 @@ class CometNativeShuffleWriter[K, V](
         shuffleId,
         unifiedPlan,
         ctx.commonByKey,
-        shuffleInputIter.planDataByKey)
+        shuffleInputIter.planDataByKey.map { case (key, data) => key -> data.bytes })
     } else {
       unifiedPlan
     }
@@ -184,9 +186,14 @@ class CometNativeShuffleWriter[K, V](
 
     // The leaf scans execute inside this writer's single plan rather than a separate native
     // stage RDD, so the usual CometExecRDD.compute() bridge (operators.scala) never runs for
-    // them. Report their bytes/rows to the task's input metrics here instead.
+    // them. Report their bytes/rows to the task's input metrics here instead. A plan without a
+    // JVM input reads all of the task's input, so it also reports while it runs.
     if (ctx.hasScanInput) {
-      Option(context).foreach(nativeMetrics.reportScanInputMetrics)
+      if (inputObjects.isEmpty) {
+        Option(context).foreach(nativeMetrics.reportScanInputMetricsWhileRunning)
+      } else {
+        Option(context).foreach(nativeMetrics.reportScanInputMetrics)
+      }
     }
 
     val cometIter = new CometExecIterator(
@@ -348,7 +355,7 @@ class CometNativeShuffleWriter[K, V](
         // Spark evaluates the keys in one projection, whose subexpression elimination sees what
         // they share (see QueryPlanSerde.canShortCircuitNulls)
         val partitionExprs =
-          QueryPlanSerde.withSharedSubexpressions(hashPartitioning.expressions) {
+          QueryPlanSerde.withSharedSubexpressions(hashPartitioning.expressions, certain = true) {
             hashPartitioning.expressions
               .flatMap(e => QueryPlanSerde.exprToProto(e, outputAttributes))
           }
@@ -386,7 +393,9 @@ class CometNativeShuffleWriter[K, V](
         {
           // As for hash partitioning, Spark evaluates the keys in one projection
           val orderingExprs =
-            QueryPlanSerde.withSharedSubexpressions(rangePartitioning.ordering.map(_.child)) {
+            QueryPlanSerde.withSharedSubexpressions(
+              rangePartitioning.ordering.map(_.child),
+              certain = true) {
               rangePartitioning.ordering
                 .flatMap(e => QueryPlanSerde.exprToProto(e, outputAttributes))
             }

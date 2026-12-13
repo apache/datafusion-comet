@@ -93,6 +93,17 @@ object DataTypeSupport {
   def hasDuplicateFieldNames(fields: Array[StructField]): Boolean =
     fields.map(_.name).distinct.length != fields.length
 
+  /** True when any struct nested in `dt` has byte-identical sibling field names. */
+  def containsDuplicateFieldNames(dt: DataType): Boolean = dt match {
+    case StructType(fields) =>
+      hasDuplicateFieldNames(fields) || fields.exists(f =>
+        containsDuplicateFieldNames(f.dataType))
+    case ArrayType(elementType, _) => containsDuplicateFieldNames(elementType)
+    case MapType(keyType, valueType, _) =>
+      containsDuplicateFieldNames(keyType) || containsDuplicateFieldNames(valueType)
+    case _ => false
+  }
+
   /**
    * True when two sibling struct fields anywhere in `dt` fold to one name under
    * `toLowerCase(Locale.ROOT)`, the fold Spark's Parquet reader matches requested fields with
@@ -130,6 +141,21 @@ object DataTypeSupport {
   def hasDuplicateFieldIds(fields: Array[StructField]): Boolean = {
     val ids = fields.flatMap(fieldId)
     ids.distinct.length != ids.length
+  }
+
+  /**
+   * True when a field named in `requiredFieldNames` shares its id with another field in `fields`.
+   * Names are matched exactly, as in the native scan's projection into its serialized schema.
+   * Like the sibling-only check above, this is only meaningful when field-id matching is enabled.
+   */
+  def hasDuplicateFieldIds(
+      fields: Array[StructField],
+      requiredFieldNames: Set[String]): Boolean = {
+    val fieldsById = fields.flatMap(field => fieldId(field).map(_ -> field.name)).groupBy(_._1)
+    fieldsById.values.exists(matches =>
+      matches.length > 1 && matches.exists { case (_, name) =>
+        requiredFieldNames.contains(name)
+      })
   }
 
   private def fieldId(field: StructField): Option[Int] = {

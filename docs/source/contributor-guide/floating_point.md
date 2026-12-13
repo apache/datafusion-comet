@@ -44,8 +44,8 @@ include a NaN with the sign bit set.
 | Scala `==`, for boxed values (`BoxesRunTime.equals`)        | Equal                     | A NaN equals nothing, not even another NaN                 | Scala sets and maps of `Any`, such as `collect_set`'s buffer before Spark 4.2                                                                                                                             |
 | `java.lang.Double.compare`                                  | `-0.0` sorts before `0.0` | As in SQL ordering                                         | An ascending `sort_array` of elements that cannot be null, in Spark's generated code                                                                                                                      |
 
-Some functions changed rules in a Spark release, so a native path has to follow the Spark version
-it runs against:
+Some functions changed rules in a Spark release, so a native implementation has to follow the
+Spark version it runs against:
 
 - `collect_set` keys its buffer with Scala's `==` before Spark 4.2, so `-0.0` and `0.0` are one
   value and every NaN is a value of its own. Spark 4.2 normalizes NaN and `-0.0` first and keys the
@@ -62,10 +62,16 @@ it runs against:
   (before 3.5.2, unless probing merges them). Spark 4.2.0 normalizes their arguments in the plan
   (SPARK-54918). From 4.0.5, 4.1.4 and 4.2.1 they normalize while they evaluate instead
   (SPARK-59602).
-- Map construction (`ArrayBasedMapBuilder`) finds duplicate keys by `Double.equals` in Spark 3.4
-  and 3.5. From Spark 4.0 it normalizes each key first, unless
-  `spark.sql.legacy.disableMapKeyNormalization` is set
-  ([#6549](https://github.com/apache/datafusion-comet/issues/6549)).
+- `arrays_overlap` looks up the elements of a flat array in a `java.util.HashSet` of boxed values,
+  so it follows `Double.equals` and keeps signed zeros apart up to Spark 4.0.4 and 4.1.3. The same
+  two changes make the zeros one value: Spark 4.2.0 normalizes its arguments in the plan
+  (SPARK-54918), and 4.0.5, 4.1.4 and 4.2.1 normalize each flat `FLOAT` or `DOUBLE` element before
+  the lookup (SPARK-59602). Nested elements compare in the SQL ordering on every version.
+- Map construction (`ArrayBasedMapBuilder`) finds a duplicate `FLOAT` or `DOUBLE` key in a
+  `HashMap` of boxed values, which follows `Double.equals`, and a duplicate struct or array key in a
+  `TreeMap` in the SQL ordering. From Spark 4.0 it normalizes a `FLOAT` or `DOUBLE` key before the
+  lookup, unless `spark.sql.legacy.disableMapKeyNormalization` is set, and `map_from_entries`
+  stores the normalized key ([#6549](https://github.com/apache/datafusion-comet/issues/6549)).
 
 ## How Arrow and DataFusion differ
 
@@ -78,9 +84,9 @@ normalize the values, or compare them with the helpers below.
 NaNs with the sign bit set are the normal case on x86-64, not a corner case. Every NaN that
 arithmetic produces at run time, such as `sqrt(-1)` or `Infinity - Infinity`, is
 `0xfff8000000000000` in both Rust and the JVM on x86-64, while aarch64 produces
-`0x7ff8000000000000`. Spark hides the difference through `doubleToLongBits`. A native path that
-compares raw values puts those NaNs below every other value, so a query that passes on an Apple
-Silicon laptop can fail on a Linux x86 cluster.
+`0x7ff8000000000000`. Spark hides the difference through `doubleToLongBits`. A native
+implementation that compares raw values puts those NaNs below every other value, so a query that
+passes on an Apple Silicon laptop can fail on a Linux x86 cluster.
 
 ## Where Comet applies the rules
 
@@ -135,10 +141,11 @@ normalized and the output keeps the original values.
 
 ### Spark version differences
 
-Rules that depend on the Spark version are decided in Scala. The serde either chooses the native
-path or passes a flag to native code, as `Mode`'s `normalize_neg_zero` does. Where a patch release
-changed the rule, check the runtime version down to the patch with
-`Utils.majorMinorPatchVersion(SPARK_VERSION)`, as `ArraySetSupport` in `arrays.scala` does.
+Rules that depend on the Spark version are decided in Scala. The serde either decides whether to use
+the native implementation or passes a flag to native code, as `Mode`'s `normalize_neg_zero` does.
+Where a patch release changed the rule, add a predicate to `SparkFixes` that checks the version down
+to the patch with `Utils.majorMinorPatchVersion`, as `SparkFixes.arraySetFunctionsNormalizeFloats`
+does.
 
 Until an expression has a native implementation that follows its rule, report it `Incompatible`
 for floating-point input so that Spark evaluates it.
@@ -195,16 +202,21 @@ and only for a type that contains a `FLOAT` or `DOUBLE`.
 - Nest the values in arrays and structs, two levels deep, and make the nested NaN a sign-bit one.
 - When arithmetic produces the NaN, run with ANSI mode both on and off
   (`-- ConfigMatrix: spark.sql.ansi.enabled=false,true`), because division and remainder take
-  different native paths.
+  different code paths in Rust.
 - Where the rule changed in a Spark release, gate the fixtures with `MinSparkVersion` or
   `MaxSparkVersion`, and add the `run-all-spark-profiles` label to the pull request. CI pins one
   patch release per Spark line, so when a patch release changed the rule, also test the routing in
   Scala.
-- Add the expression to `CometFloatSemanticsSuite`, which crosses the edge values with operator
-  contexts and with every expression and aggregate that accepts floating-point input. New
-  expressions go in its `expressions` or `aggregates` list. If one does not match Spark yet, add a
-  `KnownGap` that links the issue. Known gaps are strict: a case that starts matching Spark fails,
-  so the fix also removes the entry.
+- Add the expression to the sweep in `float_semantics/`, which crosses the edge values with
+  operator contexts and with every expression and aggregate that accepts floating-point input.
+  A new expression goes in `expressions.sql`, or in `aggregates.sql` for an aggregate, with one
+  query for `DOUBLE` and one for `FLOAT`. An expression that falls back in the default config,
+  such as `mode` or the array set operations, goes in a file that turns on its
+  `allowIncompatible` config and sets `MinSparkVersion` to the first release where it runs
+  in Rust (`aggregates_mode.sql`, `array_set_operations_4_2.sql`), so that a plain `query` checks
+  that it stays in the Comet pipeline. If one does not match Spark yet, add a strict test in
+  `CometFloatSemanticsSuite` that links the issue and fails once the answers match, like its
+  `collect_set` test before Spark 4.2. A SQL file test cannot expect a difference.
 
 Fixtures to start from include `expressions/conditional/float_comparisons.sql`,
 `expressions/math/nan_divisor.sql`, `expressions/math/greatest_least_floating_point.sql`,

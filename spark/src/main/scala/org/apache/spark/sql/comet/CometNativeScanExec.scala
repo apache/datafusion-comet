@@ -79,7 +79,7 @@ case class CometNativeScanExec(
     // AQE rewrites DPP placeholders in the live scan before transition reversion.
     // The frozen originalPlan can still contain unexecutable SubqueryAdaptiveBroadcastExecs.
     val restoredScan =
-      originalPlan.copy(partitionFilters = partitionFilters, dataFilters = dataFilters)
+      CometScanUtils.copyScanWithFilters(originalPlan, partitionFilters, dataFilters)
     originalPlan.logicalLink.foreach(restoredScan.setLogicalLink)
     restoredScan
   }
@@ -230,9 +230,9 @@ case class CometNativeScanExec(
       partitionNativeScan.toByteArray
     }.toArray
 
-    // File paths per partition -- threaded through CometExecRDD to CometExecIterator so a native
-    // CannotReadFile error that lacks a path (corrupt/truncated parquet) can be surfaced as
-    // FAILED_READ_FILE naming the actual file (see SparkErrorConverter.convertToSparkException).
+    // File paths per partition -- threaded through CometExecRDD to CometExecIterator. The native
+    // scan names a failing file itself; a CannotReadFile raised without a path names the task's
+    // file only when the task reads one (see SparkErrorConverter.convertToSparkException).
     val perPartitionPaths = filePartitions.map(_.files.map(_.filePath.toString).toSeq).toArray
 
     (commonBytes, perPartitionBytes, perPartitionPaths)
@@ -264,7 +264,7 @@ case class CometNativeScanExec(
       sparkContext,
       Seq.empty,
       Map(sourceKey -> commonData),
-      Map(sourceKey -> perPartitionData),
+      Map(sourceKey -> PartitionPlanData.wrap(perPartitionData)),
       serializedPlan,
       PlanDataInjector.planFingerprint(serializedPlan),
       perPartitionData.length,
@@ -285,18 +285,6 @@ case class CometNativeScanExec(
   }
 
   override def doCanonicalize(): CometNativeScanExec = {
-    // Canonicalize originalPlan but strip its DPP partition filters.
-    // originalPlan carries column selection and schema info needed for
-    // equals/hashCode. But its partitionFilters may have stale DPP
-    // expressions (e.g., SABs not yet converted to TrueLiteral) that
-    // would prevent exchange reuse between otherwise-identical scans.
-    val canonOriginal = if (originalPlan != null) {
-      val stripped = originalPlan.copy(partitionFilters =
-        CometScanUtils.filterUnusedDynamicPruningExpressions(originalPlan.partitionFilters))
-      stripped.doCanonicalize()
-    } else {
-      null
-    }
     CometNativeScanExec(
       nativeOp,
       relation,
@@ -310,7 +298,7 @@ case class CometNativeScanExec(
       QueryPlan.normalizePredicates(dataFilters, output),
       None,
       disableBucketedScan,
-      canonOriginal,
+      CometScanUtils.canonicalizeOriginalPlan(originalPlan),
       SerializedPlan(None),
       null, // Transient scan not needed for canonicalization
       ""

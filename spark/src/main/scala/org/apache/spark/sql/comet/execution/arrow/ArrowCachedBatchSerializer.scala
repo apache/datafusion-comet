@@ -26,7 +26,7 @@ import scala.collection.JavaConverters._
 import org.apache.spark.TaskContext
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, GenericInternalRow, IsNotNull, IsNull, StartsWith}
+import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeReference, Expression, GenericInternalRow, GreaterThanOrEqual, IsNotNull, IsNull, LessThan, Literal, StartsWith}
 import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.columnar.{CachedBatch, SimpleMetricsCachedBatch, SimpleMetricsCachedBatchSerializer}
 import org.apache.spark.sql.comet.util.Utils
@@ -39,7 +39,7 @@ import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.io.ChunkedByteBuffer
 
 import org.apache.comet.{CometArrowAllocator, CometConf, DataTypeSupport}
-import org.apache.comet.vector.NativeUtil
+import org.apache.comet.vector.{CometDecodedVector, NativeUtil}
 
 /**
  * Cached batch format used when Comet writes Spark in-memory cache data.
@@ -114,9 +114,9 @@ class ArrowCachedBatchSerializer extends SimpleMetricsCachedBatchSerializer {
       if (tracksBounds(attr.dataType)) TypeUtils.getInterpretedOrdering(attr.dataType) else null
     }.toArray
 
-  // Bounds and null counts per column, gathered before the batch is serialized: serializing
-  // clears the batch's vectors, and the per-column byte sizes that complete the statistics row
-  // are only known afterwards. See statsRow.
+  // Bounds and null counts per column of the Arrow batch encodeBatches writes, gathered before
+  // it is serialized: serializing clears the batch's vectors, and the per-column byte sizes that
+  // complete the statistics row are only known afterwards. See statsRow.
   private[sql] def gatherColumnStats(
       batch: ColumnarBatch,
       attrs: Seq[Attribute],
@@ -130,7 +130,10 @@ class ArrowCachedBatchSerializer extends SimpleMetricsCachedBatchSerializer {
     var c = 0
     while (c < numCols) {
       val col = batch.column(c)
+      val knownNulls = arrowNullCount(col)
       val (min, max, nullCount) = attrs(c).dataType match {
+        // Every row is null, so there are no bounds and nothing to read.
+        case _ if knownNulls == numRows => (null, null, numRows)
         case BooleanType => gatherBooleanStats(col, numRows)
         case ByteType => gatherByteStats(col, numRows)
         case ShortType => gatherShortStats(col, numRows)
@@ -144,13 +147,7 @@ class ArrowCachedBatchSerializer extends SimpleMetricsCachedBatchSerializer {
         case _: StringType => gatherStringStats(col, numRows, orderings(c))
         case other =>
           assert(!tracksBounds(other), s"Missing cache bounds implementation for $other")
-          var nullCount = 0
-          var r = 0
-          while (r < numRows) {
-            if (col.isNullAt(r)) nullCount += 1
-            r += 1
-          }
-          (null, null, nullCount)
+          (null, null, knownNulls)
       }
       if (nullCount < numRows) {
         lower(c) = min
@@ -161,6 +158,15 @@ class ArrowCachedBatchSerializer extends SimpleMetricsCachedBatchSerializer {
     }
 
     (lower, upper, nulls)
+  }
+
+  // Every column of a batch encodeBatches writes is a CometDecodedVector, which takes its null
+  // count from Arrow once, when it is built, and answers isNullAt from the same validity bitmap.
+  private def arrowNullCount(col: ColumnVector): Int = col match {
+    case v: CometDecodedVector => v.numNulls()
+    case other =>
+      throw new IllegalStateException(
+        s"Cache statistics read from ${other.getClass.getName}, not a Comet Arrow vector")
   }
 
   // Keep each loop specialized and box only its final bounds. r == nullCount identifies
@@ -405,9 +411,6 @@ class ArrowCachedBatchSerializer extends SimpleMetricsCachedBatchSerializer {
     val orderings = boundsOrderings(attrs)
 
     batches.map { batch =>
-      // Bounds and null counts are read from the input batch before it is serialized, and the row
-      // is only assembled once serialize has measured the per-column sizes.
-      val (lower, upper, nulls) = gatherColumnStats(batch, attrs, orderings)
       val numRows = batch.numRows()
 
       // Written as it stands only if its vectors are ones the writer accepts and are already laid
@@ -416,20 +419,31 @@ class ArrowCachedBatchSerializer extends SimpleMetricsCachedBatchSerializer {
       // rather than merely usual.
       val writeDirectly =
         Utils.isArrowBacked(batch) && CachedBatchIpc.matchesReaderLayout(batch, readerFields)
-
-      val (bytes, columnSizes) = if (writeDirectly) {
-        CachedBatchIpc.serialize(batch, codec, CometArrowAllocator, settings.chunkSize)
-      } else {
-        val arrowBatch =
+      val arrowBatch =
+        if (writeDirectly) {
+          batch
+        } else {
           CometArrowConverters.columnarBatchToArrowBatch(batch, arrowSchema, CometArrowAllocator)
-        try CachedBatchIpc.serialize(arrowBatch, codec, CometArrowAllocator, settings.chunkSize)
-        finally arrowBatch.close()
-      }
+        }
 
-      CometCachedBatch(
-        numRows = numRows,
-        stats = statsRow(lower, upper, nulls, numRows, columnSizes),
-        bytes = bytes)
+      try {
+        // Bounds and null counts are read from the batch that is written, so every null count is
+        // the one Arrow holds. Spark's own numNulls can be wrong: its vectorized Parquet reader
+        // marks a column missing from a file all-null without counting any nulls. The row is
+        // only assembled once serialize has measured the per-column sizes.
+        val (lower, upper, nulls) = gatherColumnStats(arrowBatch, attrs, orderings)
+        val (bytes, columnSizes) =
+          CachedBatchIpc.serialize(arrowBatch, codec, CometArrowAllocator, settings.chunkSize)
+
+        CometCachedBatch(
+          numRows = numRows,
+          stats = statsRow(lower, upper, nulls, numRows, columnSizes),
+          bytes = bytes)
+      } finally {
+        if (!writeDirectly) {
+          arrowBatch.close()
+        }
+      }
     }
   }
 
@@ -460,8 +474,9 @@ class ArrowCachedBatchSerializer extends SimpleMetricsCachedBatchSerializer {
   // makes a comparison against them evaluate to null and therefore prune the batch. That would
   // silently drop rows, so predicates over columns without bounds are not pushed down at all.
   // Null counts and row counts are recorded for every column, so IsNull and IsNotNull stay safe.
-  // A column that does have bounds can still be unsafe to prune on through StartsWith; see
-  // prunesOnCollatedPrefix.
+  // Spark prunes StartsWith by character count. We skip predicates with StartsWith under a
+  // non-default collation (prunesOnCollatedPrefix). Under the default binary collation,
+  // bytePrefixRange rewrites StartsWith with a malformed UTF-8 literal as byte comparisons.
   override def buildFilter(
       predicates: Seq[Expression],
       cachedAttributes: Seq[Attribute]): (Int, Iterator[CachedBatch]) => Iterator[CachedBatch] = {
@@ -475,12 +490,33 @@ class ArrowCachedBatchSerializer extends SimpleMetricsCachedBatchSerializer {
         p.references.forall(a => prunable.contains(a.exprId)) && !prunesOnCollatedPrefix(p)
     }
 
-    super.buildFilter(prunablePredicates, cachedAttributes)
+    // C3 matches the first byte of U+00E9 (C3 A9), but Spark cuts bounds by character and rejects
+    // a lower bound of U+00E9. The byte range [C3, C4) expresses the match under binary ordering.
+    val filters = prunablePredicates.map(_.transform {
+      case StartsWith(a: AttributeReference, Literal(prefix: UTF8String, _))
+          if a.dataType == StringType && !Utils.isValidUtf8(prefix) =>
+        bytePrefixRange(a, prefix)
+    })
+    super.buildFilter(filters, cachedAttributes)
+  }
+
+  private def bytePrefixRange(a: Attribute, prefix: UTF8String): Expression = {
+    val lower = GreaterThanOrEqual(a, Literal(prefix, StringType))
+    val bytes = prefix.getBytes
+    // The exclusive end for C3 FF is C4. An all-FF prefix has no upper bound.
+    val last = bytes.lastIndexWhere(_ != 0xff.toByte)
+    if (last < 0) {
+      lower
+    } else {
+      val end = java.util.Arrays.copyOf(bytes, last + 1)
+      end(last) = (end(last) + 1).toByte
+      And(lower, LessThan(a, Literal(UTF8String.fromBytes(end), StringType)))
+    }
   }
 
   // Spark prunes StartsWith by cutting each bound to the prefix's length in characters, which
-  // assumes a matching value begins with as many characters as the prefix has. That holds under
-  // binary comparison but not under every collation: under UTF8_LCASE, U+0130 is one character
+  // assumes a matching value begins with as many characters as the prefix has. That holds for
+  // valid UTF-8 under binary comparison. Under UTF8_LCASE, U+0130 is one character
   // that lowercases to two, so a batch of values beginning with it is pruned against a
   // two-character prefix they all match. Spark's own cache prunes the same way. A predicate that
   // holds such a StartsWith anywhere is left out whole, since leaving out a conjunct only prunes
@@ -769,7 +805,7 @@ object ArrowCachedBatchSerializer {
     classOf[java.math.BigInteger],
     // A relation whose schema this serializer cannot store is delegated to Spark's
     // DefaultCachedBatchSerializer, so its payload has to survive Kryo too. Spark registers
-    // DefaultCachedBatch itself only from 4.1 onwards, so on 3.4, 3.5 and 4.0 the delegated path
+    // DefaultCachedBatch itself only from 4.1 onwards, so on 3.5 and 4.0 the delegated path
     // fails without this. Registering it twice on 4.1 is a no-op.
     classOf[DefaultCachedBatch])
 }

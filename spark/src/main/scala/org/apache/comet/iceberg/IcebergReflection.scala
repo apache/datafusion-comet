@@ -28,6 +28,7 @@ import org.apache.hadoop.conf.Configuration
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
 
+import org.apache.comet.CometConf
 import org.apache.comet.util.ClassLoaders
 
 /**
@@ -73,9 +74,6 @@ object IcebergReflection extends Logging {
     val MANIFEST_FILE = "org.apache.iceberg.ManifestFile"
     val MANIFEST_FILES = "org.apache.iceberg.ManifestFiles"
     val DATA_FILE = "org.apache.iceberg.DataFile"
-
-    // Iceberg 1.5.2 uses its own `ReplaceIcebergData` due to lack of `ReplaceData` in Spark 3.4.
-    val REPLACE_ICEBERG_DATA = "org.apache.spark.sql.catalyst.plans.logical.ReplaceIcebergData"
   }
 
   /**
@@ -237,9 +235,6 @@ object IcebergReflection extends Logging {
     }
   }
 
-  def isReplaceIcebergData(plan: Any): Boolean =
-    plan != null && plan.getClass.getName == ClassNames.REPLACE_ICEBERG_DATA
-
   private def reflectField(plan: Any, fieldName: String): Option[AnyRef] =
     try {
       val field = plan.getClass.getDeclaredField(fieldName)
@@ -251,19 +246,6 @@ object IcebergReflection extends Logging {
           s"Iceberg reflection failure: $fieldName on ${plan.getClass.getName}: ${e.getMessage}")
         None
     }
-
-  def extractReplaceIcebergDataFields(plan: Any): Option[(AnyRef, AnyRef, AnyRef, AnyRef)] = {
-    if (!isReplaceIcebergData(plan)) return None
-    for {
-      table <- reflectField(plan, "table")
-      query <- reflectField(plan, "query")
-      originalTable <- reflectField(plan, "originalTable")
-      write <- reflectField(
-        plan,
-        "write"
-      ) // Option[Write]; field can be Some(null) so kept AnyRef
-    } yield (table, query, originalTable, write)
-  }
 
   /**
    * Loads a class using the thread context classloader first, then falls back to the system
@@ -707,89 +689,163 @@ object IcebergReflection extends Logging {
     }
   }
 
-  /** Returns the `Types.NestedField` for `fieldId` in `schema`, or None. */
-  def findFieldObject(schema: Any, fieldId: Int): Option[Any] = {
-    try {
-      val findFieldMethod = getMethod(schema.getClass, "findField", classOf[Int])
-      Option(findFieldMethod.invoke(schema, fieldId.asInstanceOf[AnyRef]))
-    } catch {
-      case _: Exception => None
+  /**
+   * Returns the `Types.NestedField` for `fieldId` at any depth of `schema`, or None when `schema`
+   * has no such field. A reflection failure propagates rather than reading as a missing field.
+   */
+  def findFieldObject(schema: Any, fieldId: Int): Option[Any] =
+    Option(
+      getMethod(schema.getClass, "findField", classOf[Int])
+        .invoke(schema, fieldId.asInstanceOf[AnyRef]))
+
+  /**
+   * The task schemas of a native Iceberg scan, built once for all of its tasks during planning:
+   * the pruned scan schema, and the full schema read when pruning is off or cannot apply. Both
+   * hold the partition sources and equality-delete keys (`requiredFieldIds`) the tasks need
+   * beyond the projection: iceberg-rust resolves a task's partition spec against its schema, and
+   * reads the keys to apply equality deletes. The pruned one is None when a required column is
+   * nested inside a struct the query pruned away, as appending it at the top level would put it
+   * outside its struct. The full one is None, so that the scan falls back, when no name fits.
+   *
+   * Every task reads with the same schema because iceberg-rust builds an equality-delete
+   * predicate once per delete file, with the column names of the task that loads it first, and
+   * binds it by name in every other task of the reader. The full schema is the newest schema,
+   * current first, that has every field the scan reads, at any depth, with the same name and
+   * type, as the batch adaptation after iceberg-rust cannot narrow a promoted type back. That is
+   * the current schema unless a VERSION AS OF snapshot named or typed a field differently. A key
+   * that schema lacks, dropped before it, takes the newest name that no other column has.
+   */
+  def nativeTaskSchemas(
+      table: Any,
+      tableSchema: Any,
+      scanSchema: Any,
+      requiredFieldIds: Set[Int]): (Option[Any], Option[Any]) = {
+    val prunedScanSchema = withoutMetadataColumns(scanSchema)
+    val scanFields = fieldsAtAnyDepth(prunedScanSchema)
+    val schemas = tableSchema +: getAllSchemas(table).reverse
+    val full = schemas.find { schema =>
+      scanFields.forall { case (id, name, leafType) =>
+        findFieldObject(schema, id).exists { field =>
+          fieldName(field) == name && leafType.forall(_ == fieldTypeOf(field))
+        }
+      }
+    }
+    full match {
+      case None => (None, None)
+      case Some(fullSchema) =>
+        val fullColumns = columnNamesById(fullSchema)
+        val fullNames = fullColumns.values.toSet
+        val ids = requiredFieldIds.toSeq.sorted
+        val inFull = ids.flatMap(id => findFieldObject(fullSchema, id).map(id -> _)).toMap
+        // Keys dropped before `fullSchema`, each under a name that no other column has.
+        val dropped =
+          ids.filterNot(inFull.contains).foldLeft(Option(Map.empty[Int, Any])) { (resolved, id) =>
+            resolved.flatMap { fields =>
+              val taken = fullNames ++ fields.values.map(fieldName)
+              schemas.iterator
+                .flatMap(findFieldObject(_, id))
+                .find(field => !taken.contains(fieldName(field)))
+                .map(field => fields + (id -> field))
+            }
+          }
+        dropped match {
+          case None => (None, None)
+          case Some(droppedFields) =>
+            val missing = ids.filter(findFieldObject(prunedScanSchema, _).isEmpty)
+            val prunedTaskSchema =
+              if (missing.forall(id => fullColumns.contains(id) || !inFull.contains(id))) {
+                val fields = missing.map(id => inFull.getOrElse(id, droppedFields(id)))
+                Some(withColumns(prunedScanSchema, fields))
+              } else {
+                None
+              }
+            val fullFields = droppedFields.toSeq.sortBy(_._1).map(_._2)
+            (prunedTaskSchema, Some(withColumns(fullSchema, fullFields)))
+        }
     }
   }
 
+  /** The top-level columns of `schema`, as field id to name. */
+  private def columnNamesById(schema: Any): Map[Int, String] = {
+    import scala.jdk.CollectionConverters._
+    getMethod(schema.getClass, "columns")
+      .invoke(schema)
+      .asInstanceOf[java.util.List[_]]
+      .asScala
+      .map(column => fieldIdOf(column) -> fieldName(column))
+      .toMap
+  }
+
   /**
-   * Returns a schema equal to `baseSchema` but guaranteed to contain `requiredFieldIds`. Any id
-   * not already present is resolved from the table's schema history (`table.schemas()`) and
-   * appended.
-   *
-   * Two callers need this: an equality delete may be keyed on a column since dropped from the
-   * current schema (mirroring Iceberg-Java's `DeleteFilter.fileProjection`), and a partition
-   * spec's source columns must be present for iceberg-rust to resolve `partition_type` when the
-   * query projects them out. Called at serialization time, so it throws on failure (a required id
-   * that cannot be resolved, or any reflection error) rather than silently degrading.
-   * CometScanRule is responsible for falling back before we get here.
+   * The fields of `schema` at any depth, as id, name, and the type of a field with no children.
    */
-  def schemaWithRequiredFields(baseSchema: Any, table: Any, requiredFieldIds: Seq[Int]): Any = {
-    // `findFieldObject` searches recursively, so a source column already present as a nested field
-    // (e.g. `s.region`) is not re-appended at the top level, which would create a duplicate field
-    // id. Empty `requiredFieldIds` (the common non-partitioned, no-delete task) does no lookups.
-    val missingIds =
-      requiredFieldIds.distinct.filter(id => findFieldObject(baseSchema, id).isEmpty)
-    if (missingIds.isEmpty) {
-      baseSchema
+  private def fieldsAtAnyDepth(schema: Any): Seq[(Int, String, Option[Any])] = {
+    import scala.jdk.CollectionConverters._
+    def walk(field: Any): Seq[(Int, String, Option[Any])] = {
+      val children = childFields(field)
+      val leafType = if (children.isEmpty) Some(fieldTypeOf(field)) else None
+      (fieldIdOf(field), fieldName(field), leafType) +: children.flatMap(walk)
+    }
+    getMethod(schema.getClass, "columns")
+      .invoke(schema)
+      .asInstanceOf[java.util.List[_]]
+      .asScala
+      .toSeq
+      .flatMap(walk)
+  }
+
+  /** `schema` with `fields` appended at its top level, or `schema` itself when there are none. */
+  private def withColumns(schema: Any, fields: Seq[Any]): Any =
+    if (fields.isEmpty) {
+      schema
     } else {
-      logDebug(
-        s"Native Iceberg scan schema is missing field id(s) ${missingIds.mkString(",")}; " +
-          "resolving them from table schema history")
-      val history = getAllSchemas(table)
-      val resolvedFields = missingIds.map { id =>
-        history.iterator
-          .flatMap(s => findFieldObject(s, id))
-          .toSeq
-          .headOption
-          .getOrElse(throw new IllegalStateException(
-            s"Cannot resolve field id $id in table schema history"))
-      }
-      val existing =
-        getMethod(baseSchema.getClass, "columns")
-          .invoke(baseSchema)
-          .asInstanceOf[java.util.List[_]]
-      val newColumns = new java.util.ArrayList[Any](existing)
-      resolvedFields.foreach(newColumns.add)
-      baseSchema.getClass
+      val columns =
+        getMethod(schema.getClass, "columns").invoke(schema).asInstanceOf[java.util.List[_]]
+      val newColumns = new java.util.ArrayList[Any](columns.size + fields.length)
+      newColumns.addAll(columns)
+      fields.foreach(newColumns.add)
+      schema.getClass
         .getConstructor(classOf[java.util.List[_]])
         .newInstance(newColumns)
+        .asInstanceOf[AnyRef]
+    }
+
+  /** The spec reserves field ids above `Integer.MAX_VALUE - 200` for metadata columns. */
+  val MaxDataFieldId: Int = Int.MaxValue - 200
+
+  /**
+   * Returns `schema` without its top-level metadata columns (`_file`, `_pos`, `_partition` and
+   * the other reserved ids), or `schema` itself when it has none. A scan's expected schema
+   * includes the metadata columns the query selects, which a table schema never has.
+   */
+  def withoutMetadataColumns(schema: Any): Any = {
+    import scala.jdk.CollectionConverters._
+    val columns =
+      getMethod(schema.getClass, "columns").invoke(schema).asInstanceOf[java.util.List[_]]
+    val dataColumns = new java.util.ArrayList[Any](columns.size)
+    columns.asScala.iterator
+      .filter(fieldIdOf(_) <= MaxDataFieldId)
+      .foreach(column => dataColumns.add(column))
+    if (dataColumns.size == columns.size) {
+      schema
+    } else {
+      schema.getClass
+        .getConstructor(classOf[java.util.List[_]])
+        .newInstance(dataColumns)
         .asInstanceOf[AnyRef]
     }
   }
 
   /**
-   * The source column field ids referenced by a task's partition spec.
+   * The `sourceId`s of a partition spec's fields, in spec order. Empty for an unpartitioned spec.
    *
    * iceberg-rust validates a `FileScanTask` by resolving its partition spec against the task
-   * schema (`partition_type(schema)`), so a task carrying a partition spec needs those source
-   * columns present in the schema even when the query projects them out (for example selecting
-   * only `_spec_id` or `_partition`). These ids are unioned into the native task schema via
-   * [[schemaWithRequiredFields]]. project_field_ids still drives the read, so the columns are not
-   * materialized into the scan output. All ids resolve from the table's schema history, including
-   * a source column later dropped by partition evolution.
-   *
-   * Returns an empty sequence when the task has no partition spec.
+   * schema (`partition_type(schema)`), so the source columns must be in the task schema even when
+   * the query projects them out (for example selecting only `_spec_id` or `_partition`). See
+   * [[nativeTaskSchemas]]. project_field_ids still drives the read, so the columns are not
+   * materialized into the scan output.
    */
-  def partitionSourceFieldIds(task: Any, fileScanTaskClass: Class[_]): Seq[Int] = {
-    val spec =
-      try {
-        getMethod(fileScanTaskClass, "spec").invoke(task)
-      } catch {
-        case _: Exception => null
-      }
-    if (spec == null) Seq.empty else partitionFieldSourceIds(spec)
-  }
-
-  /**
-   * The `sourceId`s of a partition spec's fields, in spec order. Empty for an unpartitioned spec.
-   */
-  private def partitionFieldSourceIds(spec: Any): Seq[Int] = {
+  def partitionFieldSourceIds(spec: Any): Seq[Int] = {
     import scala.jdk.CollectionConverters._
     // Exclude fields whose source column was dropped (unknown result type): their source is absent
     // from the current schema and the serialized spec/values omit them too (see
@@ -808,46 +864,6 @@ object IcebergReflection extends Logging {
         val sourceId =
           getMethod(partitionField.getClass, "sourceId").invoke(partitionField).asInstanceOf[Int]
         if (fieldType == TypeNames.UNKNOWN) None else Some(sourceId)
-      }
-      .toSeq
-  }
-
-  /**
-   * The partition fields of `spec` whose source column is a `float` or `double`, as (partition
-   * field name, Iceberg type name). Only the identity transform applies to those types, so such a
-   * field holds the column's own values. A `void` field is skipped: it only ever holds null, and
-   * its source column may no longer exist. Each field is resolved through its own `sourceId`
-   * rather than by position in `partitionType()`. Throws on reflection failure, or when a field
-   * that is not `void` has no source column, so the caller can fail closed.
-   */
-  def floatingPointPartitionFields(spec: Any): Seq[(String, String)] = {
-    import scala.jdk.CollectionConverters._
-    val schema = getMethod(spec.getClass, "schema").invoke(spec)
-    val findField = getMethod(schema.getClass, "findField", classOf[Int])
-    getMethod(spec.getClass, "fields")
-      .invoke(spec)
-      .asInstanceOf[java.util.List[_]]
-      .asScala
-      .flatMap { partitionField =>
-        val transform =
-          getMethod(partitionField.getClass, "transform").invoke(partitionField).toString
-        if (transform == "void") {
-          None
-        } else {
-          val name =
-            getMethod(partitionField.getClass, "name").invoke(partitionField).asInstanceOf[String]
-          val sourceId =
-            getMethod(partitionField.getClass, "sourceId")
-              .invoke(partitionField)
-              .asInstanceOf[Int]
-          val source = findField.invoke(schema, sourceId.asInstanceOf[Object])
-          if (source == null) {
-            throw new IllegalStateException(
-              s"partition field $name has no source column with id $sourceId")
-          }
-          val sourceType = getMethod(source.getClass, "type").invoke(source).toString
-          if (sourceType == "float" || sourceType == "double") Some(name -> sourceType) else None
-        }
       }
       .toSeq
   }
@@ -881,6 +897,26 @@ object IcebergReflection extends Logging {
         }
         .map(field => getMethod(field.getClass, "name").invoke(field).asInstanceOf[String])
     }
+  }
+
+  /** Names of the partition fields of `spec` sourced from a top-level `unknown` column. */
+  def partitionFieldsWithUnknownSource(spec: Any): Seq[String] = {
+    import scala.jdk.CollectionConverters._
+    val schema = getMethod(spec.getClass, "schema").invoke(spec)
+    val unknownIds = getMethod(schema.getClass, "columns")
+      .invoke(schema)
+      .asInstanceOf[java.util.List[_]]
+      .asScala
+      .filter(c => fieldTypeOf(c).toString == TypeNames.UNKNOWN)
+      .map(fieldIdOf)
+      .toSet
+    getMethod(spec.getClass, "fields")
+      .invoke(spec)
+      .asInstanceOf[java.util.List[_]]
+      .asScala
+      .toSeq
+      .filter(f => unknownIds(getMethod(f.getClass, "sourceId").invoke(f).asInstanceOf[Int]))
+      .map(f => getMethod(f.getClass, "name").invoke(f).asInstanceOf[String])
   }
 
   /**
@@ -954,6 +990,19 @@ object IcebergReflection extends Logging {
         logError(s"Iceberg reflection failure: Failed to get table metadata: ${e.getMessage}")
         None
     }
+  }
+
+  /**
+   * The table's UUID, from `Table.uuid()` or its current metadata. A table dropped and created
+   * again at the same location gets a new one.
+   */
+  def getTableUuid(table: Any): Option[String] = {
+    def uuidOf(target: Any): Option[String] =
+      findMethodInHierarchy(target.getClass, "uuid").flatMap { method =>
+        try Option(method.invoke(target)).map(_.toString)
+        catch { case NonFatal(_) => None }
+      }
+    uuidOf(table).orElse(getTableMetadata(table).flatMap(uuidOf))
   }
 
   /**
@@ -1248,6 +1297,24 @@ object IcebergReflection extends Logging {
     columns.asScala.flatMap(walkFieldForDefault).toList
   }
 
+  /**
+   * [[columnsWithInitialDefault]] for only the top-level columns of `schema` whose ids are in
+   * `columnIds`. A scan reads every nested field of such a column that its schema holds, so this
+   * is for the schema the scan reads when that is wider than the query's, as the table's is while
+   * nested schema pruning is off.
+   */
+  def columnsWithInitialDefault(schema: Any, columnIds: Set[Int]): List[String] = {
+    import scala.jdk.CollectionConverters._
+    val columns =
+      getMethod(schema.getClass, "columns").invoke(schema).asInstanceOf[java.util.List[_]]
+    columns.asScala
+      .filter(column => columnIds.contains(fieldIdOf(column)))
+      .flatMap {
+        walkFieldForDefault
+      }
+      .toList
+  }
+
   private def walkFieldForDefault(field: Any): List[String] = {
     import scala.jdk.CollectionConverters._
     val name = getMethod(field.getClass, "name").invoke(field).asInstanceOf[String]
@@ -1269,15 +1336,15 @@ object IcebergReflection extends Logging {
   }
 
   /**
-   * Returns the nested fields of the `fieldIds` columns of `schema` that some schema in the
-   * table's history (`table.schemas()`) lacks or names differently. Each is a dotted path with
-   * the change, for example `items.element.z (renamed from a)`. A data file written under that
-   * older schema lacks the field, or has it under the old name. Fields are matched by id at every
-   * level (struct fields, list elements, map keys and values), so a reorder or a type promotion
-   * is not a change, and an older schema that lacks the column itself is skipped. Throws on
+   * Returns the structs under the `fieldIds` columns of `schema`, at any depth and including the
+   * columns themselves, that share none of their fields with the same struct in some schema in
+   * the table's history (`table.schemas()`). Each is a dotted path, for example
+   * `items.element.s`. A data file written under that older schema has none of the struct's
+   * current fields. Structs are matched by field id at every level (struct fields, list elements,
+   * map keys and values), so an older schema that lacks the column itself is skipped. Throws on
    * reflection failure so the caller can fall back.
    */
-  def nestedFieldsAddedOrRenamed(table: Any, schema: Any, fieldIds: Set[Int]): Seq[String] = {
+  def structsWithNoFieldsInCommon(table: Any, schema: Any, fieldIds: Set[Int]): Seq[String] = {
     import scala.jdk.CollectionConverters._
     val findField = getMethod(schema.getClass, "findField", classOf[Int])
     def fieldById(s: Any, id: Int): Option[Any] =
@@ -1289,29 +1356,31 @@ object IcebergReflection extends Logging {
       .asScala
       .toSeq
     fieldIds.toSeq.flatMap { id =>
-      fieldById(schema, id).filter(childFields(_).nonEmpty).toSeq.flatMap { field =>
+      fieldById(schema, id).toSeq.flatMap { field =>
         history.flatMap(fieldById(_, id)).flatMap { older =>
-          childFieldsChangedFrom(field, older, fieldName(field))
+          structsWithNoFieldsInCommon(field, older, fieldName(field))
         }
       }
     }.distinct
   }
 
-  /** The nested fields under `field`, at any depth, that `older` lacks or names differently. */
-  private def childFieldsChangedFrom(field: Any, older: Any, path: String): Seq[String] = {
+  /** `field` if it is a struct sharing no field with `older`, plus the same for its children. */
+  private def structsWithNoFieldsInCommon(field: Any, older: Any, path: String): Seq[String] = {
+    val children = childFields(field)
     val olderChildren = childFields(older).map(child => fieldIdOf(child) -> child).toMap
-    childFields(field).flatMap { child =>
-      val name = fieldName(child)
-      val childPath = s"$path.$name"
-      olderChildren.get(fieldIdOf(child)) match {
-        case Some(olderChild) =>
-          val olderName = fieldName(olderChild)
-          val renamed =
-            if (olderName != name) Seq(s"$childPath (renamed from $olderName)") else Nil
-          renamed ++ childFieldsChangedFrom(child, olderChild, childPath)
-        case None => Seq(s"$childPath (added)")
+    val disjoint = isStruct(field) && children.nonEmpty &&
+      !children.exists(child => olderChildren.contains(fieldIdOf(child)))
+    val here = if (disjoint) Seq(path) else Nil
+    here ++ children.flatMap { child =>
+      olderChildren.get(fieldIdOf(child)).toSeq.flatMap { olderChild =>
+        structsWithNoFieldsInCommon(child, olderChild, s"$path.${fieldName(child)}")
       }
     }
+  }
+
+  private def isStruct(field: Any): Boolean = {
+    val fieldType = getMethod(field.getClass, "type").invoke(field)
+    getMethod(fieldType.getClass, "isStructType").invoke(fieldType).asInstanceOf[Boolean]
   }
 
   /** A struct's fields, a list's element, or a map's key and value. Empty for other types. */
@@ -1335,6 +1404,8 @@ object IcebergReflection extends Logging {
 
   private def fieldIdOf(field: Any): Int =
     getMethod(field.getClass, "fieldId").invoke(field).asInstanceOf[Int]
+
+  private def fieldTypeOf(field: Any): Any = getMethod(field.getClass, "type").invoke(field)
 
   /**
    * Converts an Iceberg `Schema` to the Spark `StructType` it reads as, via
@@ -1367,8 +1438,8 @@ object IcebergReflection extends Logging {
   /**
    * Reads a `private final` field from a `SparkWrite` instance via reflection. The field names
    * referenced by callers (`queryId`, `targetFileSize`, `useFanoutWriter`, `outputSpecId`,
-   * `writeSchema`) are present on `SparkWrite` across the Iceberg 1.5.2 / 1.8.1 / 1.10.0 versions
-   * Comet supports.
+   * `writeSchema`) are present on `SparkWrite` across the Iceberg 1.9.1 / 1.10.0 / 1.11.0
+   * versions Comet supports.
    */
   private def getSparkWriteField(sparkWrite: Any, fieldName: String): Option[Any] =
     sparkWriteClassOpt.flatMap { cls =>
@@ -1377,11 +1448,7 @@ object IcebergReflection extends Logging {
         field.setAccessible(true)
         Option(field.get(sparkWrite))
       } catch {
-        case _: NoSuchFieldException =>
-          // Field may have been renamed across Iceberg versions. Callers that probe multiple
-          // candidate names (e.g. `useFanoutWriter` / `partitionedFanoutEnabled`) should expect
-          // this and `.orElse` onto the alternative.
-          None
+        case _: NoSuchFieldException => None
         case e: Exception =>
           logError(
             s"Iceberg reflection failure: Failed to read SparkWrite.$fieldName: ${e.getMessage}")
@@ -1401,16 +1468,10 @@ object IcebergReflection extends Logging {
   /**
    * Whether the planner would use a fanout writer.
    *
-   * Field name changed between Iceberg releases:
-   *   - 1.5.2 (Spark 3.4 profile): `partitionedFanoutEnabled`
-   *   - 1.8.1+ (Spark 3.5 / 4.0 profiles): `useFanoutWriter`
-   *
-   * Same semantic in both versions. Try the newer name first; fall back to the older one so the
-   * helper resolves across all supported Iceberg versions without a per-version shim.
+   * Iceberg 1.8.1 and later store this as `SparkWrite.useFanoutWriter`.
    */
   def getUseFanoutWriterFromSparkWrite(sparkWrite: Any): Option[Boolean] =
     getSparkWriteField(sparkWrite, "useFanoutWriter")
-      .orElse(getSparkWriteField(sparkWrite, "partitionedFanoutEnabled"))
       .map(_.asInstanceOf[java.lang.Boolean].booleanValue())
 
   /** Output partition spec id; sourced from `SparkWrite.outputSpecId`. */
@@ -1458,8 +1519,7 @@ object IcebergReflection extends Logging {
    * Stamping the table sort order id unconditionally (the previous behaviour) writes the wrong
    * value when Java would have used `unsorted`.
    *
-   * Iceberg 1.5.2 (Spark 3.4 profile) lacks this method on `SparkWriteConf`; we return `None` and
-   * let the caller fall back to `Table.sortOrder().orderId()`.
+   * Returns `None` when the pinned Iceberg version does not expose the resolver.
    */
   def getOutputSortOrderIdFromSparkWrite(sparkWrite: Any): Option[Int] = {
     val writeConf =
@@ -1643,17 +1703,24 @@ object IcebergReflection extends Logging {
    * write detection to decline schemas containing types the native writer cannot reproduce.
    * Reflection failures are deliberately not swallowed: the caller's detection wrapper turns them
    * into a fall-back, so a failed walk reads as "cannot verify" rather than "supported".
+   * `nestedOnly` skips the top-level columns.
    */
-  def findFieldWithTypeIds(schema: Any, typeIds: Set[String]): Option[(String, String)] = {
+  def findFieldWithTypeIds(
+      schema: Any,
+      typeIds: Set[String],
+      nestedOnly: Boolean = false): Option[(String, String)] = {
     val queue = new java.util.ArrayDeque[AnyRef]()
     queue.addAll(
       schema.getClass.getMethod("columns").invoke(schema).asInstanceOf[java.util.List[AnyRef]])
+    var topLevelLeft = if (nestedOnly) queue.size else 0
     while (!queue.isEmpty) {
       val field = queue.poll()
       val fieldType = field.getClass.getMethod("type").invoke(field)
       val typeId = fieldType.getClass.getMethod("typeId").invoke(fieldType)
       val typeIdName = typeId.asInstanceOf[Enum[_]].name()
-      if (typeIds.contains(typeIdName)) {
+      val skip = topLevelLeft > 0
+      if (skip) topLevelLeft -= 1
+      if (!skip && typeIds.contains(typeIdName)) {
         val name = field.getClass.getMethod("name").invoke(field).asInstanceOf[String]
         return Some((name, typeIdName))
       }
@@ -1909,52 +1976,19 @@ object IcebergReflection extends Logging {
   }
 
   /**
-   * Construct a `GenericManifestFile` pointing at an in-memory data manifest. Two version-skew
-   * issues to handle:
-   *
-   *   1. Iceberg 1.8 added a constructor that also takes the snapshot id, and 1.10 removed the
-   *      older one:
-   *      - 1.5.2 (Spark 3.4 profile): `(InputFile, int)` -- 2-arg
-   *      - 1.8+ (Spark 3.5 / 4.x profiles): `(InputFile, int, long)` -- 3-arg, the third being
-   *        the snapshot id. Both forms are package-private, and both leave the manifest's
-   *        `first_row_id` null, so the reader assigns no row ids to the decoded `DataFile`s. On a
-   *        format-version 3 table the commit assigns them, as it does for iceberg-java's files.
-   *
-   * 2. `ManifestFiles.read` on Iceberg 1.5.2 refuses to read a `ManifestFile` whose
-   * `snapshotId()` is `null` (`InheritableMetadataFactory.fromManifest` throws "Cannot read from
-   * ManifestFile with null (unassigned) snapshot ID"). Iceberg 1.8+ relaxed that check. We set
-   * `snapshotId = 0L` via reflection so the read path is happy across versions; the real snapshot
-   * id is stamped onto the embedded `DataFile`s later by `BatchWrite.commit(messages)`, so the
-   * placeholder never reaches storage.
+   * Construct a `GenericManifestFile` pointing at an in-memory data manifest. Iceberg 1.8 and
+   * later use the package-private `(InputFile, int, long)` constructor. The placeholder snapshot
+   * id never reaches storage: `BatchWrite.commit(messages)` stamps the real snapshot id onto the
+   * embedded `DataFile`s.
    */
   private def newDataManifestFile(inputFile: AnyRef, specId: Int): AnyRef = {
     val inputFileClass = loadClass(ClassNames.INPUT_FILE)
     val cls = loadClass(ClassNames.GENERIC_MANIFEST_FILE)
-    // `Constructor[AnyRef]` rather than `Constructor[_]`: the two `try`/`catch` branches
-    // would otherwise infer a top-level existential, which `-Xlint:existential` rejects.
-    val (ctor, args): (java.lang.reflect.Constructor[AnyRef], Array[Object]) =
-      try {
-        val c = cls
-          .getDeclaredConstructor(inputFileClass, classOf[Int], classOf[Long])
-          .asInstanceOf[java.lang.reflect.Constructor[AnyRef]]
-        (c, Array[Object](inputFile, Integer.valueOf(specId), java.lang.Long.valueOf(0L)))
-      } catch {
-        case _: NoSuchMethodException =>
-          val c = cls
-            .getDeclaredConstructor(inputFileClass, classOf[Int])
-            .asInstanceOf[java.lang.reflect.Constructor[AnyRef]]
-          (c, Array[Object](inputFile, Integer.valueOf(specId)))
-      }
+    val ctor = cls.getDeclaredConstructor(inputFileClass, classOf[Int], classOf[Long])
     ctor.setAccessible(true)
-    val manifest = ctor.newInstance(args: _*).asInstanceOf[AnyRef]
-    try {
-      val snapshotIdField = cls.getDeclaredField("snapshotId")
-      snapshotIdField.setAccessible(true)
-      snapshotIdField.set(manifest, java.lang.Long.valueOf(0L))
-    } catch {
-      case _: NoSuchFieldException => () // field renamed in a future release; soft-fail
-    }
-    manifest
+    ctor
+      .newInstance(inputFile, Integer.valueOf(specId), java.lang.Long.valueOf(0L))
+      .asInstanceOf[AnyRef]
   }
 
   private def readDataFilesFromManifest(
@@ -2388,11 +2422,19 @@ object IcebergReflection extends Logging {
  * @param metadataLocation
  *   Path to the table metadata file
  * @param nameMapping
- *   Optional name mapping from table properties (for schema evolution)
+ *   Name mapping from successfully read table properties, or None when not configured
  * @param tasks
  *   List of FileScanTask objects from Iceberg planning
  * @param scanSchema
  *   The expectedSchema from the SparkScan (for schema evolution / VERSION AS OF)
+ * @param prunedTaskSchema
+ *   The schema every task reads with when nested schema pruning is on: scanSchema without its
+ *   metadata columns, which iceberg-rust resolves by reserved field id, plus the partition
+ *   sources and equality-delete keys the tasks need. None when one of those is nested inside a
+ *   struct the query pruned away. See [[IcebergReflection.nativeTaskSchemas]].
+ * @param fullTaskSchema
+ *   The schema every task reads with otherwise: the scan's full table schema plus the
+ *   equality-delete keys it lacks. None when no name fits every task, which falls back to Spark.
  * @param globalFieldIdMapping
  *   Mapping from column names to Iceberg field IDs (built from scanSchema)
  * @param catalogProperties
@@ -2407,11 +2449,26 @@ case class CometIcebergNativeScanMetadata(
     nameMapping: Option[String],
     @transient tasks: java.util.List[_],
     scanSchema: Any,
+    prunedTaskSchema: Option[Any],
+    fullTaskSchema: Option[Any],
     tableSchema: Any,
     globalFieldIdMapping: Map[String, Int],
     catalogProperties: Map[String, String],
     catalogName: Option[String],
-    fileFormat: String)
+    fileFormat: String) {
+
+  /**
+   * The schema every task of the scan reads with: the pruned task schema while nested schema
+   * pruning is on and can apply, the full one otherwise. It is fixed when `extract` builds the
+   * metadata during planning, so the schema CometScanRule checks is the one
+   * CometIcebergNativeScan serializes at execution, even if the config changes in between. None
+   * falls back to Spark.
+   */
+  val taskSchema: Option[Any] =
+    prunedTaskSchema
+      .filter(_ => CometConf.COMET_ICEBERG_NESTED_SCHEMA_PRUNING_ENABLED.get())
+      .orElse(fullTaskSchema)
+}
 
 object CometIcebergNativeScanMetadata extends Logging {
 
@@ -2431,6 +2488,9 @@ object CometIcebergNativeScanMetadata extends Logging {
    *   The scan's FileScanTasks (already extracted). Passed in rather than re-read via
    *   [[IcebergReflection.getTasks]], which for a staged scan rebuilds a flattened list of every
    *   task on each call.
+   * @param requiredFieldIds
+   *   The partition sources and equality-delete keys of those tasks, which every task schema
+   *   holds
    * @return
    *   Some(metadata) if all reflection succeeds, None to trigger fallback
    */
@@ -2438,25 +2498,22 @@ object CometIcebergNativeScanMetadata extends Logging {
       scan: Any,
       metadataLocation: String,
       catalogProperties: Map[String, String],
-      tasks: java.util.List[_]): Option[CometIcebergNativeScanMetadata] = {
+      tasks: java.util.List[_],
+      requiredFieldIds: Set[Int]): Option[CometIcebergNativeScanMetadata] = {
     import org.apache.comet.iceberg.IcebergReflection._
 
     for {
       table <- getTable(scan)
       scanSchema <- getExpectedSchema(scan)
       tableSchema <- getSchema(table)
+      // Reading properties must succeed; only the mapping key is optional.
+      properties <- getTableProperties(table).filter(_ != null)
     } yield {
-      // nameMapping is optional - if it fails we just use None
-      val nameMapping = getTableProperties(table).flatMap { properties =>
-        val nameMappingKey = "schema.name-mapping.default"
-        if (properties.containsKey(nameMappingKey)) {
-          Some(properties.get(nameMappingKey))
-        } else {
-          None
-        }
-      }
+      val nameMapping = Option(properties.get("schema.name-mapping.default"))
 
       val globalFieldIdMapping = buildFieldIdMapping(scanSchema)
+      val (prunedTaskSchema, fullTaskSchema) =
+        nativeTaskSchemas(table, tableSchema, scanSchema, requiredFieldIds)
 
       // File format is always PARQUET,
       // validated in CometScanRule.validateIcebergFileScanTasks()
@@ -2467,6 +2524,8 @@ object CometIcebergNativeScanMetadata extends Logging {
         nameMapping = nameMapping,
         tasks = tasks,
         scanSchema = scanSchema,
+        prunedTaskSchema = prunedTaskSchema,
+        fullTaskSchema = fullTaskSchema,
         tableSchema = tableSchema,
         globalFieldIdMapping = globalFieldIdMapping,
         catalogProperties = catalogProperties,

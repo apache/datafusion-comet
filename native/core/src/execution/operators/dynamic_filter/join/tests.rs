@@ -32,7 +32,6 @@ use datafusion::common::test_util::batches_to_sort_string;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::memory::MemorySourceConfig;
-use datafusion::datasource::physical_plan::ParquetSource;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use datafusion::execution::object_store::ObjectStoreUrl;
@@ -687,6 +686,52 @@ fn filtered_probe(scan: &Arc<DataSourceExec>) -> Arc<CometFilterExec> {
     ))
 }
 
+#[tokio::test]
+async fn deterministic_residual_opt_in_skips_errors_only_on_pruned_rows() {
+    for (allowed, build_key) in [(false, 3), (true, 3), (true, 0)] {
+        let session = Arc::new(SessionContext::new_with_config(
+            SessionConfig::new().with_target_partitions(1),
+        ));
+        let (_file, scan) = parquet_probe((0..4).collect(), &session, 1);
+        let predicate = Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(
+                lit(10_i32),
+                Operator::Divide,
+                Arc::new(Column::new("key", 0)),
+            )),
+            Operator::Gt,
+            lit(0_i32),
+        ));
+        let filter = Arc::new(
+            CometFilterExec::from_datafusion(FilterExec::try_new(predicate, scan).unwrap())
+                .with_runtime_filter_pushdown(allowed),
+        );
+        let build = memory_exec(vec![RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("key", DataType::Int32, false)])),
+            vec![Arc::new(Int32Array::from(vec![build_key]))],
+        )
+        .unwrap()]);
+        let join = single_key_join_plans(build, filter, PartitionMode::Partitioned);
+        let wrapper =
+            DynamicFilterJoinExec::new(&join, session.copied_config().options().as_ref().clone())
+                .unwrap();
+        assert_eq!(
+            wrapper.build_runtime_join().unwrap().reader_filter_attached,
+            allowed
+        );
+        let result = collect(Arc::new(wrapper), session.task_ctx()).await;
+        if allowed && build_key != 0 {
+            assert_eq!(row_count(&result.unwrap()), 1);
+        } else {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .to_lowercase()
+                .contains("divide by zero"));
+        }
+    }
+}
+
 fn find_dynamic_filter(expr: &Arc<dyn PhysicalExpr>) -> Option<&DynamicFilterPhysicalExpr> {
     if let Some(filter) = expr.downcast_ref::<DynamicFilterPhysicalExpr>() {
         return Some(filter);
@@ -1091,7 +1136,13 @@ async fn broadcast_filter_reaches_parquet_reader_after_complete_build() {
         .downcast_ref::<CometFilterExec>()
         .unwrap();
     let reader = filter.input().downcast_ref::<DataSourceExec>().unwrap();
-    let (_, source) = reader.downcast_to_file_source::<ParquetSource>().unwrap();
+    let (_, source, wrapped) =
+        crate::execution::operators::dynamic_filter::parquet_reader::concrete_parquet_source(
+            reader,
+        )
+        .unwrap();
+    // Attaching the reader filter keeps the read-error context of a native Parquet scan.
+    assert!(wrapped);
     let reader_filter = source.filter().unwrap();
     let reader_filter = find_dynamic_filter(&reader_filter).unwrap();
     let join_filter = produced_join_filter(&runtime.join);
