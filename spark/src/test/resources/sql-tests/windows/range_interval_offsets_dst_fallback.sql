@@ -23,6 +23,12 @@
 -- back as well. A frame with one bound under a day and the other a day or more falls back for the
 -- longer bound. Offsets shorter than a day run in Comet in these zones
 -- (range_interval_offsets.sql).
+--
+-- For example, in America/New_York, `RANGE BETWEEN INTERVAL '24' HOUR PRECEDING AND CURRENT ROW`
+-- over hourly rows covers 23 real hours for a row just after the spring-forward transition
+-- (2025-03-09 07:00 UTC), one row fewer than the exact `86400 PRECEDING` over the epoch seconds,
+-- and 25 real hours just after the fall-back one (2025-11-02 06:00 UTC), one row more. On a day
+-- without a transition the two frames agree.
 
 -- ConfigMatrix: spark.sql.session.timeZone=America/Los_Angeles,America/New_York,Asia/Kolkata
 -- Config: spark.sql.parquet.outputTimestampType=TIMESTAMP_MICROS

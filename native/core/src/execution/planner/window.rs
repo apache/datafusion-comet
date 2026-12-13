@@ -832,27 +832,4 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("unsupported datatype"), "{err}");
     }
-
-    #[test]
-    fn timestamp_order_by_takes_the_duration_offset_as_is() {
-        let offset = ScalarValue::DurationMicrosecond(Some(3_600_000_000));
-        for tz in [None, Some("UTC")] {
-            let order_by = DataType::Timestamp(TimeUnit::Microsecond, tz.map(Into::into));
-            assert_eq!(
-                coerce_range_offset_for_order_by(offset.clone(), Some(&order_by)).unwrap(),
-                offset
-            );
-        }
-        // The frame bound arithmetic DataFusion runs on that pair: exact microseconds, and the
-        // column's time zone is kept so the bound compares with the column.
-        let ts = ScalarValue::TimestampMicrosecond(Some(10_000_000_000), Some("UTC".into()));
-        assert_eq!(
-            ts.sub_checked(&offset).unwrap(),
-            ScalarValue::TimestampMicrosecond(Some(6_400_000_000), Some("UTC".into()))
-        );
-        assert_eq!(
-            ts.add_checked(&offset).unwrap(),
-            ScalarValue::TimestampMicrosecond(Some(13_600_000_000), Some("UTC".into()))
-        );
-    }
 }

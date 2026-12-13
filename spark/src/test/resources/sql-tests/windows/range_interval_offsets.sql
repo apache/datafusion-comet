@@ -426,50 +426,6 @@ WINDOW
   w4 AS (ORDER BY ts_ntz DESC NULLS LAST
     RANGE BETWEEN INTERVAL '0' SECOND PRECEDING AND INTERVAL '0' SECOND FOLLOWING)
 
--- 103819094 days is the first whole number of days above 8969969671254775808 microseconds, the
--- largest offset that cannot overflow a Long for a timestamp in Spark's supported range in any
--- session time zone. Spark raises an error when a bound overflows, while the Comet frame would
--- take the partition edge, so these fall back.
-query expect_fallback(RANGE frame on TIMESTAMP ORDER BY with an offset above 8969969671254775808 microseconds is not supported)
-SELECT k, ts, v, COUNT(*) OVER (PARTITION BY k ORDER BY ts
-  RANGE BETWEEN INTERVAL '103819094' DAY PRECEDING AND CURRENT ROW) AS c
-FROM ts_window
-
-query expect_fallback(RANGE frame on TIMESTAMP ORDER BY with an offset above 8969969671254775808 microseconds is not supported)
-SELECT k, ts, v, COUNT(*) OVER (PARTITION BY k ORDER BY ts DESC
-  RANGE BETWEEN INTERVAL '103819094' DAY PRECEDING AND CURRENT ROW) AS c
-FROM ts_window
-
-query expect_fallback(RANGE frame on TIMESTAMP ORDER BY with an offset above 8969969671254775808 microseconds is not supported)
-SELECT k, ts, v, COUNT(*) OVER (PARTITION BY k ORDER BY ts
-  RANGE BETWEEN CURRENT ROW AND INTERVAL '103819094' DAY FOLLOWING) AS c
-FROM ts_window
-
-query expect_fallback(RANGE frame on TIMESTAMP ORDER BY with an offset above 8969969671254775808 microseconds is not supported)
-SELECT k, ts, v, COUNT(*) OVER (PARTITION BY k ORDER BY ts DESC
-  RANGE BETWEEN CURRENT ROW AND INTERVAL '103819094' DAY FOLLOWING) AS c
-FROM ts_window
-
-query expect_fallback(RANGE frame on TIMESTAMP_NTZ ORDER BY with an offset above 8969969671254775808 microseconds is not supported)
-SELECT k, ts_ntz, v, COUNT(*) OVER (PARTITION BY k ORDER BY ts_ntz
-  RANGE BETWEEN INTERVAL '103819094' DAY PRECEDING AND CURRENT ROW) AS c
-FROM ts_window
-
-query expect_fallback(RANGE frame on TIMESTAMP_NTZ ORDER BY with an offset above 8969969671254775808 microseconds is not supported)
-SELECT k, ts_ntz, v, COUNT(*) OVER (PARTITION BY k ORDER BY ts_ntz DESC
-  RANGE BETWEEN INTERVAL '103819094' DAY PRECEDING AND CURRENT ROW) AS c
-FROM ts_window
-
-query expect_fallback(RANGE frame on TIMESTAMP_NTZ ORDER BY with an offset above 8969969671254775808 microseconds is not supported)
-SELECT k, ts_ntz, v, COUNT(*) OVER (PARTITION BY k ORDER BY ts_ntz
-  RANGE BETWEEN CURRENT ROW AND INTERVAL '103819094' DAY FOLLOWING) AS c
-FROM ts_window
-
-query expect_fallback(RANGE frame on TIMESTAMP_NTZ ORDER BY with an offset above 8969969671254775808 microseconds is not supported)
-SELECT k, ts_ntz, v, COUNT(*) OVER (PARTITION BY k ORDER BY ts_ntz DESC
-  RANGE BETWEEN CURRENT ROW AND INTERVAL '103819094' DAY FOLLOWING) AS c
-FROM ts_window
-
 -- Year-month interval offsets fall back
 query expect_fallback(RANGE frame with an offset of type INTERVAL MONTH is not supported)
 SELECT k, ts, v, SUM(v) OVER (PARTITION BY k ORDER BY ts

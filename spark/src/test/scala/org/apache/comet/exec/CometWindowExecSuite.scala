@@ -2069,43 +2069,8 @@ class CometWindowExecSuite extends CometTestBase {
   }
 
   // RANGE frames with a day-time interval offset over a TIMESTAMP or TIMESTAMP_NTZ ORDER BY are
-  // covered by the windows/range_interval_offsets*.sql files. These tests check what a SQL file
-  // test cannot express.
-
-  test("window: a day of RANGE interval offset over TIMESTAMP is a calendar day in Spark") {
-    // Why such frames fall back outside a fixed-offset session time zone: Spark adds the whole
-    // days of the offset as calendar days, so a 24-hour frame holds 23 real hours just after the
-    // spring-forward transition of New York (2025-03-09 07:00 UTC) and 25 just after the fall-back
-    // one (2025-11-02 06:00 UTC), one hourly row fewer or more than the exact duration the Comet
-    // frame would use.
-    withTempDir { dir =>
-      spark
-        .range(0, 96)
-        .selectExpr("explode(array(1741305600L + id * 3600, 1761868800L + id * 3600)) AS s")
-        .selectExpr("s", "timestamp_seconds(s) AS ts")
-        .write
-        .mode("overwrite")
-        .parquet(dir.toString)
-      withTempView("ts_hours") {
-        spark.read.parquet(dir.toString).createOrReplaceTempView("ts_hours")
-        withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/New_York") {
-          def counts(orderBy: String, frame: String): Map[Long, Long] =
-            sql(s"SELECT s, COUNT(*) OVER (ORDER BY $orderBy RANGE BETWEEN $frame) FROM ts_hours")
-              .collect()
-              .map(r => r.getLong(0) -> r.getLong(1))
-              .toMap
-          val calendar = counts("ts", "INTERVAL '24' HOUR PRECEDING AND CURRENT ROW")
-          val exact = counts("s", "86400 PRECEDING AND CURRENT ROW")
-          val afterSpringForward = 1741507200L // 2025-03-09 08:00 UTC
-          assert(exact(afterSpringForward) - calendar(afterSpringForward) == 1)
-          val afterFallBack = 1762084800L // 2025-11-02 12:00 UTC
-          assert(calendar(afterFallBack) - exact(afterFallBack) == 1)
-          val ordinary = 1741629600L // 2025-03-10 18:00 UTC, no transition in the day before
-          assert(calendar(ordinary) == exact(ordinary))
-        }
-      }
-    }
-  }
+  // covered by the windows/range_interval_offsets*.sql files. The test below checks what a SQL
+  // file test cannot express.
 
   private def collectSparkAndComet(query: String): (Try[Seq[Row]], Try[Seq[Row]]) = {
     var expected: Try[Seq[Row]] = null

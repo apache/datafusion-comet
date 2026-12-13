@@ -42,3 +42,17 @@ query expect_fallback(RANGE frame on TIMESTAMP ORDER BY with an offset above 896
 SELECT us, COUNT(*) OVER (PARTITION BY us ORDER BY ts
   RANGE BETWEEN INTERVAL '103819094' DAY PRECEDING AND CURRENT ROW) AS c
 FROM ts_west
+
+-- The guard is the same for TIMESTAMP_NTZ, whose bound no session time zone moves.
+statement
+CREATE TABLE ts_ntz_edge(ts_ntz TIMESTAMP_NTZ, id INT) USING parquet
+
+statement
+INSERT INTO ts_ntz_edge VALUES
+  (TIMESTAMP_NTZ '9999-12-31 23:59:59.999999', 1),
+  (TIMESTAMP_NTZ '2025-01-01 00:00:00', 2)
+
+query expect_fallback(RANGE frame on TIMESTAMP_NTZ ORDER BY with an offset above 8969969671254775808 microseconds is not supported)
+SELECT id, COUNT(*) OVER (PARTITION BY id ORDER BY ts_ntz
+  RANGE BETWEEN INTERVAL '103819094' DAY PRECEDING AND CURRENT ROW) AS c
+FROM ts_ntz_edge
