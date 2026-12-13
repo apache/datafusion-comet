@@ -138,7 +138,10 @@ impl PhysicalPlanner {
 
     /// The bytes `expr` expands to the batch's length from its operands, given their
     /// `expansions`. A comparison or an `IN` list compares an operand that evaluates to a
-    /// scalar as a constant and does not expand it. `IN` expands its tested value.
+    /// scalar as a constant and does not expand it. `IN` expands a scalar tested value when a
+    /// member is not constant. When every member is, it compares the value against a static
+    /// filter instead, but the value is counted either way, which costs at most a split that
+    /// slices nothing it needed to.
     fn operand_bytes(
         &self,
         expr: &Arc<dyn PhysicalExpr>,
@@ -506,12 +509,26 @@ mod tests {
 
     #[test]
     fn counts_the_tested_value_of_a_column_free_in_list() {
+        use datafusion::common::ScalarValue;
+        use datafusion_comet_spark_expr::{create_query_context_map, ListExtract};
         let schema = schema();
         let wide = lit("x".repeat(256 * 1024));
-        // IN expands its tested value to the batch's length even when nothing in it is a
-        // column.
-        let expr = in_list(wide, vec![lit("a"), lit("b")], &false, &schema).unwrap();
-        assert_eq!(bytes(expr), 256 * 1024);
+        // element_at(array('a'), 1) returns an array, so the member is not constant and IN
+        // expands its tested value to the batch's length, even though nothing is a column.
+        let list =
+            ScalarValue::new_list_nullable(&[ScalarValue::Utf8(Some("a".into()))], &DataType::Utf8);
+        let member: Arc<dyn PhysicalExpr> = Arc::new(ListExtract::new(
+            lit(ScalarValue::List(list)),
+            lit(1),
+            None,
+            true,
+            false,
+            None,
+            create_query_context_map(),
+        ));
+        let expr = in_list(wide, vec![member, lit("b")], &false, &schema).unwrap();
+        // The tested value, plus the member's one-byte value and the list it came from.
+        assert_eq!(bytes(expr), 256 * 1024 + 2);
     }
 
     #[test]
