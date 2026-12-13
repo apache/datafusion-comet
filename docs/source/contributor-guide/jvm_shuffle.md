@@ -150,10 +150,10 @@ to protobuf and implements the partitioning logic in Rust.
 
 ### Shuffle Manager
 
-| Class                    | Location                                   | Description                                                                                                                                      |
-| ------------------------ | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `CometShuffleManager`    | `.../shuffle/CometShuffleManager.scala`    | Entry point. Extends Spark's `ShuffleManager`. Selects writer/reader based on handle type. Delegates non-Comet shuffles to `SortShuffleManager`. |
-| `CometShuffleDependency` | `.../shuffle/CometShuffleDependency.scala` | Extends `ShuffleDependency`. Contains `shuffleType` (`CometColumnarShuffle` or `CometNativeShuffle`) and schema info.                            |
+| Class                    | Location                                   | Description                                                                                                                                                                                                                |
+| ------------------------ | ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CometShuffleManager`    | `.../shuffle/CometShuffleManager.scala`    | Entry point. Extends `ShimBlockingShuffleManager` (Spark's `ShuffleManager`, or `BlockingShuffleManager` on Spark 4.3+). Selects writer/reader based on handle type. Delegates non-Comet shuffles to `SortShuffleManager`. |
+| `CometShuffleDependency` | `.../shuffle/CometShuffleDependency.scala` | Extends `ShuffleDependency`. Contains `shuffleType` (`CometColumnarShuffle` or `CometNativeShuffle`) and schema info.                                                                                                      |
 
 ### Shuffle Handles
 
