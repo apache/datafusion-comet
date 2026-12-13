@@ -56,8 +56,8 @@ import org.apache.spark.util.io.ChunkedByteBuffer
 import com.google.common.base.Objects
 import com.google.protobuf.CodedOutputStream
 
-import org.apache.comet.{CometConf, CometExecIterator, CometRuntimeException, ConfigEntry, ContribServices}
-import org.apache.comet.CometSparkSessionExtensions.{isCometShuffleEnabled, withFallbackReason}
+import org.apache.comet.{CometConf, CometExecIterator, CometExplainInfo, CometRuntimeException, ConfigEntry, ContribServices}
+import org.apache.comet.CometSparkSessionExtensions.{isCometShuffleEnabled, withFallbackReason, withFallbackReasons}
 import org.apache.comet.parquet.{CometParquetUtils, HadoopFileOutput}
 import org.apache.comet.rules.CometExecRule
 import org.apache.comet.serde.{CometCollectBuffer, CometOperatorSerde, Compatible, OperatorOuterClass, QueryContextInterner, SupportLevel, Unsupported}
@@ -1999,6 +1999,10 @@ object CometExplodeExec extends CometOperatorSerde[GenerateExec] {
     val childExprProto = exprToProto(childExpr, op.child.output)
 
     if (childExprProto.isEmpty) {
+      op.generator match {
+        case stack: Stack => liftRewriteReasons(stack, childExpr)
+        case _ =>
+      }
       return None
     }
 
@@ -2039,6 +2043,28 @@ object CometExplodeExec extends CometOperatorSerde[GenerateExec] {
         Seq(Literal(field.name), value)
       })
     })
+  }
+
+  /**
+   * The nodes that [[stackAsStructArray]] builds are not among the operator's expressions, so the
+   * fallback roll-up misses a reason recorded on them, such as one rejecting the whole tree at
+   * its root. Record those reasons on `stack` when none of its arguments has a reason of its own,
+   * which would be the more specific one.
+   */
+  private def liftRewriteReasons(stack: Stack, rewrite: Expression): Unit = {
+    val arguments = stack.children.flatMap(_.collect { case e: Expression => e })
+    if (arguments.forall(CometExplainInfo.currentFallbackReasons(_).isEmpty)) {
+      val inArguments = java.util.Collections.newSetFromMap(
+        new java.util.IdentityHashMap[Expression, java.lang.Boolean]())
+      arguments.foreach(inArguments.add)
+      val reasons = rewrite
+        .collect { case e: Expression if !inArguments.contains(e) => e }
+        .flatMap(CometExplainInfo.currentFallbackReasons)
+        .toSet
+      if (reasons.nonEmpty) {
+        val _ = withFallbackReasons(stack, reasons)
+      }
+    }
   }
 
   override def createExec(nativeOp: Operator, op: GenerateExec): CometNativeExec = {

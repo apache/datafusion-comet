@@ -388,6 +388,30 @@ class CometGenerateExecSuite extends CometTestBase {
     }
   }
 
+  test("stack reports a reason that rejects its rewritten array as a whole") {
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+        spark
+          .range(0, 2, 1, 1)
+          .selectExpr(
+            "CAST(2020 + id AS INT) AS y",
+            "date_add(DATE '2025-01-02', CAST(id AS INT)) AS dt")
+          .write
+          .parquet(path)
+      }
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+        // Read back from Parquet, `dt` is nullable, so `make_date` must run in Spark.
+        val df = spark.read
+          .parquet(path)
+          .selectExpr("stack(1, datediff(dt, make_date(y, 1, 1)))")
+        checkSparkAnswerAndFallbackReason(
+          df,
+          "make_date requires Spark evaluation under DateDiff")
+      }
+    }
+  }
+
   test("stack with more than 50 rows falls back") {
     withSQLConf(CometConf.COMET_EXEC_LOCAL_TABLE_SCAN_ENABLED.key -> "true") {
       val values = (1 to 51).map(i => s"v + $i").mkString(", ")
