@@ -93,7 +93,7 @@ under the License.
          hadoop-azure.version does: MiniDFSCluster cannot start when the minicluster is older than
          the hadoop-client-api/runtime Spark supplies. The default matches spark-4.1. -->
     <hadoop.version>3.4.2</hadoop.version>
-    <arrow.version>18.3.0</arrow.version>
+    <arrow.version>20.0.0</arrow.version>
     <codehaus.jackson.version>1.9.13</codehaus.jackson.version>
     <spotless.version>2.43.0</spotless.version>
     <!-- semanticdb-scalac is published per Scala patch version, so the 2.13 profiles need a
@@ -171,6 +171,10 @@ under the License.
          defaults to spark-4.1+; the spark-4.0 and 3.x profiles override it to an empty
          placeholder (spark-none) so they do not compile these 4.1+ shims. -->
     <shims.minorPlusVerSrc>spark-4.1+</shims.minorPlusVerSrc>
+    <!-- Source root shared by Spark 4.2 and later. The default build targets Spark 4.1, so this
+         defaults to an empty placeholder (spark-none); spark-4.2 and later profiles set it to
+         spark-4.2+. -->
+    <shims.spark42PlusVerSrc>spark-none</shims.spark42PlusVerSrc>
   </properties>
 
   <dependencyManagement>
@@ -273,11 +277,17 @@ under the License.
         <version>${arrow.version}</version>
         <!-- Arrow's per-buffer IPC compression codecs. Their backing libraries ship with Spark,
              so take them from there rather than bundling a second copy: commons-compress (LZ4
-             frame) and zstd-jni are both on every Spark version Comet supports. -->
+             frame), lz4-java and zstd-jni are all on every Spark version Comet supports. Arrow
+             depends on the at.yawk.lz4 fork of lz4-java, which has the same net.jpountz classes
+             as the org.lz4 artifact Spark ships, so excluding it avoids duplicate classes. -->
         <exclusions>
           <exclusion>
             <groupId>org.apache.commons</groupId>
             <artifactId>commons-compress</artifactId>
+          </exclusion>
+          <exclusion>
+            <groupId>at.yawk.lz4</groupId>
+            <artifactId>lz4-java</artifactId>
           </exclusion>
           <exclusion>
             <groupId>com.github.luben</groupId>
@@ -676,14 +686,6 @@ under the License.
       </properties>
     </profile>
 
-    <!-- Builds Comet with the jemalloc allocator instead of the system one, which is glibc malloc
-         on Linux. Maven does not build the native library, so the profile has no settings of its
-         own: make builds the native library with the jemalloc Cargo feature whenever PROFILES
-         names it, for example `make release PROFILES="-Pspark-4.1 -Pjemalloc"`. -->
-    <profile>
-      <id>jemalloc</id>
-    </profile>
-
     <profile>
       <id>Win-x86</id>
       <activation>
@@ -855,10 +857,38 @@ under the License.
         <slf4j.version>2.0.17</slf4j.version>
         <shims.majorVerSrc>spark-4.x</shims.majorVerSrc>
         <shims.minorPlusVerSrc>spark-4.1+</shims.minorPlusVerSrc>
+        <shims.spark42PlusVerSrc>spark-4.2+</shims.spark42PlusVerSrc>
         <shims.minorVerSrc>spark-4.2</shims.minorVerSrc>
         <!-- No Delta release targets Spark 4.2 yet (Delta 4.3.x still builds against
              Spark 4.1). The contrib compiles against 4.3.1 here but is unsupported on
              this profile until Delta ships Spark 4.2 support. -->
+        <delta.spark.version>4.3.1</delta.spark.version>
+        <!-- Use jdk17 by default -->
+        <java.version>17</java.version>
+        <maven.compiler.source>${java.version}</maven.compiler.source>
+        <maven.compiler.target>${java.version}</maven.compiler.target>
+      </properties>
+    </profile>
+
+    <profile>
+      <!-- Experimental Spark 4.3 support, targeting the 4.3.0 release. -->
+      <id>spark-4.3</id>
+      <properties>
+        <scala.version>2.13.18</scala.version>
+        <scala.binary.version>2.13</scala.binary.version>
+        <spark.version>4.3.0</spark.version>
+        <spark.version.short>4.3</spark.version.short>
+        <hadoop.version>3.5.0</hadoop.version>
+        <hadoop-azure.version>3.5.0</hadoop-azure.version>
+        <parquet.version>1.17.0</parquet.version>
+        <semanticdb.version>4.13.10</semanticdb.version>
+        <slf4j.version>2.0.17</slf4j.version>
+        <shims.majorVerSrc>spark-4.x</shims.majorVerSrc>
+        <shims.minorPlusVerSrc>spark-4.1+</shims.minorPlusVerSrc>
+        <shims.spark42PlusVerSrc>spark-4.2+</shims.spark42PlusVerSrc>
+        <shims.minorVerSrc>spark-4.3</shims.minorVerSrc>
+        <!-- No Delta release targets Spark 4.3. This keeps the property resolvable;
+             contrib/delta-spark is not built or tested on this profile. -->
         <delta.spark.version>4.3.1</delta.spark.version>
         <!-- Use jdk17 by default -->
         <java.version>17</java.version>
@@ -1006,6 +1036,7 @@ under the License.
                     <!-- Default extension hooks intentionally leave parameters for overrides. -->
                     <arg>-Wconf:cat=unused-params&amp;site=org\.apache\.comet\.rules\.CometScanContrib\.tryTransformV[12]\..*:s</arg>
                     <arg>-Wconf:cat=unused-params&amp;site=org\.apache\.comet\.serde\.CometExpressionSerde\.getSupportLevel\..*:s</arg>
+                    <arg>-Wconf:cat=unused-params&amp;site=org\.apache\.comet\.serde\.CodegenDispatchFallback\.dispatchDeclineReason\..*:s</arg>
                     <arg>-Wconf:cat=unused-params&amp;site=org\.apache\.comet\.serde\.CometAggregateExpressionSerde\.getSupportLevel\..*:s</arg>
                     <arg>-Wconf:cat=unused-params&amp;site=org\.apache\.comet\.serde\.CometOperatorSerde\.getSupportLevel\..*:s</arg>
                     <arg>-Wconf:cat=unused-params&amp;site=org\.apache\.comet\.serde\.CometAggregateExpressionSerde\.supportsSparkPartialToNativeFinal\..*:s</arg>
@@ -1053,6 +1084,7 @@ under the License.
                     <!-- Default extension hooks intentionally leave parameters for overrides. -->
                     <arg>-Wconf:cat=unused-params&amp;site=org\.apache\.comet\.rules\.CometScanContrib\.tryTransformV[12]\..*:s</arg>
                     <arg>-Wconf:cat=unused-params&amp;site=org\.apache\.comet\.serde\.CometExpressionSerde\.getSupportLevel\..*:s</arg>
+                    <arg>-Wconf:cat=unused-params&amp;site=org\.apache\.comet\.serde\.CodegenDispatchFallback\.dispatchDeclineReason\..*:s</arg>
                     <arg>-Wconf:cat=unused-params&amp;site=org\.apache\.comet\.serde\.CometAggregateExpressionSerde\.getSupportLevel\..*:s</arg>
                     <arg>-Wconf:cat=unused-params&amp;site=org\.apache\.comet\.serde\.CometOperatorSerde\.getSupportLevel\..*:s</arg>
                     <arg>-Wconf:cat=unused-params&amp;site=org\.apache\.comet\.serde\.CometAggregateExpressionSerde\.supportsSparkPartialToNativeFinal\..*:s</arg>

@@ -39,6 +39,34 @@ pub(crate) fn without_credentials(url: &Url) -> Url {
     stripped
 }
 
+/// Keep Spark's spelling for ordinary paths. For credentials, use the reader's URL,
+/// where a hostless S3 alias has already promoted its bucket into the authority.
+pub(crate) fn display_file_path<'a>(original: &'a str, normalized: &Url) -> Cow<'a, str> {
+    let path = original.split(['?', '#']).next().unwrap_or_default();
+    if !path.contains('@') {
+        return Cow::Borrowed(path);
+    }
+
+    let keep_container = matches!(normalized.scheme(), "abfs" | "abfss" | "az");
+    // A literal '@' that survives in the object key is part of the filename. An '@'
+    // missing from the key can also belong to a bucket discarded by '..'.
+    if normalized.password().is_none()
+        && (keep_container || path.matches('@').count() == normalized.path().matches('@').count())
+    {
+        return Cow::Borrowed(path);
+    }
+
+    let safe = if keep_container {
+        without_secrets(normalized)
+    } else {
+        without_credentials(normalized)
+    };
+    let scheme = path
+        .split_once(':')
+        .map_or(safe.scheme(), |(scheme, _)| scheme);
+    Cow::Owned(format!("{scheme}{}", &safe[Position::AfterScheme..]))
+}
+
 pub(crate) fn authority_without_password(url: &Url) -> Cow<'_, str> {
     if url.password().is_none() {
         return Cow::Borrowed(&url[Position::BeforeUsername..Position::AfterPort]);

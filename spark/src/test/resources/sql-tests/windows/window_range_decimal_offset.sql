@@ -126,6 +126,23 @@ SELECT d,
                            AND 90000000000000000000000000000000000000 FOLLOWING) AS c
 FROM dec_overflow_38_0
 
+-- Only the lower bound overflows here: the bound of the row -N is -2N, which
+-- would take the leading NULL in.
+statement
+CREATE TABLE dec_overflow_lower_38_0(d decimal(38, 0)) USING parquet
+
+statement
+INSERT INTO dec_overflow_lower_38_0
+SELECT CAST(s AS decimal(38, 0)) FROM VALUES
+  ('-90000000000000000000000000000000000000'), ('0'), (NULL) AS v(s)
+
+query expect_fallback(ORDER BY with an offset whose bound can overflow Decimal128 is not supported)
+SELECT d,
+  COUNT(*) OVER (ORDER BY d ASC NULLS FIRST
+                 RANGE BETWEEN 90000000000000000000000000000000000000 PRECEDING
+                           AND CURRENT ROW) AS c
+FROM dec_overflow_lower_38_0
+
 -- 2.2: DECIMAL(38, 0) at the limit, 2^127 - 1 minus the largest value of the
 -- type, 70141183460469231731687303715884105728. Spark negates a PRECEDING
 -- offset with 34 significant digits on Scala 2.13, which would round the
@@ -207,6 +224,14 @@ query
 SELECT d,
   COUNT(*) OVER (ORDER BY d DESC NULLS FIRST RANGE BETWEEN CURRENT ROW AND 7014118346046923173168730371.5884100000 FOLLOWING) AS c0,
   COUNT(*) OVER (ORDER BY d DESC NULLS FIRST RANGE BETWEEN 7014118346046923173168730371.5884100000 PRECEDING AND 7014118346046923173168730371.5884100000 FOLLOWING) AS c1
+FROM dec_edge_38_10
+
+-- The limit itself under a descending ORDER BY. Scala 2.13 rounds the negated
+-- offset past the limit and falls back, while Scala 2.12 keeps it exact and
+-- runs in Comet, so only the answer is checked.
+query spark_answer_only
+SELECT d,
+  COUNT(*) OVER (ORDER BY d DESC NULLS LAST RANGE BETWEEN CURRENT ROW AND 7014118346046923173168730371.5884105728 FOLLOWING) AS c0
 FROM dec_edge_38_10
 
 -- ============================================================
