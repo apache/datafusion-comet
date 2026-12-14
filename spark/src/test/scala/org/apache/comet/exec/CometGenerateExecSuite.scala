@@ -440,6 +440,36 @@ class CometGenerateExecSuite extends CometTestBase {
     }
   }
 
+  test("chained generators whose columns share a name keep a sort on the first one") {
+    // Both inner generators name their column `col0` (or `x`) natively, and the outer generator
+    // carries both. The outer sort on `a` must not be taken as satisfied by the inner sort on `b`.
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+        spark.range(0, 2, 1, 1).write.parquet(path)
+      }
+      spark.read.parquet(path).createOrReplaceTempView("t")
+      val generators = Seq(
+        ("stack(1, id)", "stack(1, -id)"),
+        ("inline(array(named_struct('x', id)))", "inline(array(named_struct('x', -id)))"))
+      for ((first, second) <- generators; aqe <- Seq("true", "false")) {
+        withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe) {
+          val df = sql(s"""
+            |SELECT * FROM (
+            |  SELECT * FROM t
+            |  LATERAL VIEW $first u AS a
+            |  LATERAL VIEW $second v AS b
+            |  SORT BY b
+            |) q
+            |LATERAL VIEW $first w AS c
+            |SORT BY a""".stripMargin)
+          checkSparkAnswerAndOperator(df)
+          assert(df.collect().map(_.getAs[Long]("a")).toSeq == Seq(0L, 1L))
+        }
+      }
+    }
+  }
+
   test("explode with nullable projected column") {
     withSQLConf(
       CometConf.COMET_EXEC_LOCAL_TABLE_SCAN_ENABLED.key -> "true",
