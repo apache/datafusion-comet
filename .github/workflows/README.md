@@ -650,6 +650,11 @@ Maven has no fallback from a mirror, and neither has a redirected
 fail the same way they do on a 429 today. The mirror can trail Central by a few
 hours, which only matters for a dependency released that day.
 
+The `Lint Scala (syntactic)` job runs coursier, not Maven, so it does not use
+this action. It passes the same mirror to `coursier/setup-action` through its
+`mirrors` input, which covers the later `cs launch scalafix` too, and installs
+no apps, since the default `sbtn` resolves sbt itself.
+
 ## Job timeouts
 
 Every job that runs on a runner sets `timeout-minutes`. Without it GitHub's
