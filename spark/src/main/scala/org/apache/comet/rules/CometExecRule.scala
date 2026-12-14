@@ -837,9 +837,13 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
    * still applies the offset and, for collect/global limits, preserves the single-partition
    * result. Keep local limits too, preserving their plan shape and AQE links.
    *
-   * Only handle an immediately adjacent projection. A filter or join between the limit and
-   * projection can require more input rows, and a blocking operator must consume its input.
-   * Throwing filter predicates and other partial-consumption gaps remain tracked in
+   * A generator evaluates its argument over the whole batch the same way. It is capped at the
+   * input rows that yield the limit's rows when it emits a known minimum per input row, along
+   * with a projection right below it.
+   *
+   * Only handle an immediately adjacent projection or generator. A filter or join between the
+   * limit and projection can require more input rows, and a blocking operator must consume its
+   * input. Throwing filter predicates and other partial-consumption gaps remain tracked in
    * https://github.com/apache/datafusion-comet/issues/7147.
    */
   private def limitProjectionInput(op: SparkPlan): SparkPlan = {
@@ -852,22 +856,33 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
     if (rows < 0) {
       op
     } else {
-      def capProjection(project: SparkPlan, original: SparkPlan): Option[SparkPlan] = {
-        val input = project.children.head
+      def capInput(
+          node: SparkPlan,
+          original: SparkPlan,
+          handler: CometOperatorSerde[_],
+          inputRows: Int,
+          capProjectionBelow: Boolean = false): Option[SparkPlan] = {
+        val input = node.children.head
         val cap = input match {
-          case bounded: CometLocalLimitExec if bounded.limit <= rows => Some(bounded)
-          case _ => convertToComet(LocalLimitExec(rows, input), CometLocalLimitExec)
+          case bounded: CometLocalLimitExec if bounded.limit <= inputRows => Some(bounded)
+          case _ =>
+            val limit = LocalLimitExec(inputRows, input)
+            convertToComet(
+              if (capProjectionBelow) limitProjectionInput(limit) else limit,
+              CometLocalLimitExec)
         }
         for {
           bounded <- cap
-          rebuilt <- convertToComet(original.withNewChildren(Seq(bounded)), CometProjectExec)
+          rebuilt <- convertToComet(original.withNewChildren(Seq(bounded)), handler)
         } yield {
-          // AQE can link the current projection to a materialized logical query stage.
+          // AQE can link the current node to a materialized logical query stage.
           // Its originalPlan may have an older link; preserve the current direct/inherited tags.
-          copyLogicalLinks(project, rebuilt, clearMissing = false)
+          copyLogicalLinks(node, rebuilt, clearMissing = false)
           rebuilt
         }
       }
+      def capProjection(project: SparkPlan, original: SparkPlan): Option[SparkPlan] =
+        capInput(project, original, CometProjectExec, rows)
 
       (op, op.children) match {
         case (_, Seq(project: CometProjectExec)) =>
@@ -888,6 +903,24 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
               .map(rebuilt => op.withNewChildren(Seq(rebuilt)))
               .getOrElse(op)
           }
+        case (_, Seq(generate: CometExplodeExec)) =>
+          // A generator that emits at least `k` rows for every input row needs only
+          // `ceil(rows / k)` of them. One that can emit none for a row cannot be capped.
+          val original = generate.originalPlan.asInstanceOf[GenerateExec]
+          CometExplodeExec
+            .minRowsPerInputRow(original)
+            .map(k => ((rows.toLong + k - 1) / k).toInt)
+            .filter(inputRows =>
+              generate.child match {
+                case cap: CometLocalLimitExec => cap.limit > inputRows
+                case _ => true
+              })
+            .flatMap { inputRows =>
+              // A projection right below the generator is evaluated over the same rows.
+              capInput(generate, original, CometExplodeExec, inputRows, capProjectionBelow = true)
+            }
+            .map(rebuilt => op.withNewChildren(Seq(rebuilt)))
+            .getOrElse(op)
         case (limit: CollectLimitExec, Seq(project: ProjectExec)) =>
           // The date guard stays in place until both the cap and projection convert. This
           // candidate excludes other lazy consumers and guarded producers below the projection.

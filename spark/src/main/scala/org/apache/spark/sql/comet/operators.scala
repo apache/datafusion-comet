@@ -2050,6 +2050,18 @@ object CometExplodeExec extends CometOperatorSerde[GenerateExec] {
   }
 
   /**
+   * The fewest rows `generate` emits for any input row, when that does not depend on the data. A
+   * null element of a built array still yields a row, and an outer generator yields one row for
+   * an empty array.
+   */
+  def minRowsPerInputRow(generate: GenerateExec): Option[Int] =
+    arraySize(generate.generator) match {
+      case Some(size) => Some(size)
+      case None if generate.outer => Some(1)
+      case None => None
+    }
+
+  /**
    * `stack(n, v1, ..., vk)` emits `n` rows of `ceil(k / n)` columns, filled row by row and padded
    * with nulls. That is `inline` over an array holding one struct per output row.
    */

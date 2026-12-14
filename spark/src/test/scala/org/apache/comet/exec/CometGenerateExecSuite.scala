@@ -440,6 +440,32 @@ class CometGenerateExecSuite extends CometTestBase {
     }
   }
 
+  test("a generator under a limit evaluates only the input rows the limit needs") {
+    // The valid row comes first, and Spark stops reading before the row that divides by zero.
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+        spark.range(0, 2, 1, 1).selectExpr("id", "1L - id AS d").write.parquet(path)
+      }
+      spark.read.parquet(path).createOrReplaceTempView("t")
+      withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+        Seq(
+          "SELECT stack(2, 10L DIV d, id) FROM t LIMIT 2",
+          "SELECT stack(2, 10L DIV d, id) FROM t LIMIT 1 OFFSET 1",
+          "SELECT inline(array(named_struct('a', 10L DIV d))) FROM t LIMIT 1",
+          "SELECT inline_outer(array(named_struct('a', 10L DIV d))) FROM t LIMIT 1",
+          "SELECT explode(array(10L DIV d, id)) FROM t LIMIT 2",
+          "SELECT explode_outer(array(10L DIV d)) FROM t LIMIT 1",
+          "SELECT id, stack(2, q, id) FROM (SELECT id, 10L DIV d AS q FROM t) LIMIT 2")
+          .foreach(query => checkSparkAnswerAndOperator(sql(query)))
+        // One more output row needs the second input row in both engines.
+        checkSparkError(sql("SELECT stack(2, 10L DIV d, id) FROM t LIMIT 3"), "DIVIDE_BY_ZERO")
+      }
+    }
+  }
+
   test("stack over strings runs natively when its input is split below the generator") {
     // The planner evaluates the built array over `batchSize / 4` input rows at a time.
     withSQLConf(CometConf.COMET_BATCH_SIZE.key -> "10") {
