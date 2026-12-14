@@ -234,9 +234,14 @@ class CometTimestampNanosFallbackSuite extends CometTestBase {
         }.isEmpty,
         localScanDf.queryExecution.executedPlan)
 
-      // CometCast.getSupportLevel must report Unsupported for literal casts producing nanos types.
+      // CometCast.getSupportLevel must report Unsupported for top-level and nested nanos literal
+      // casts.
       val literalCast = Cast(Literal("2024-01-01 00:00:00.123456789"), TimestampNTZNanosType(9))
       assert(CometCast.getSupportLevel(literalCast).isInstanceOf[Unsupported])
+      val nestedLiteralCast = Cast(
+        Literal.create(Seq("2024-01-01 00:00:00.123456789"), ArrayType(StringType)),
+        ArrayType(TimestampNTZNanosType(9)))
+      assert(CometCast.getSupportLevel(nestedLiteralCast).isInstanceOf[Unsupported])
 
       // CometSparkToColumnarExec must reject top-level and nested nanos schemas.
       for (dt <- Seq(

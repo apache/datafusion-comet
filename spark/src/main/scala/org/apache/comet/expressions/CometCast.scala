@@ -125,10 +125,10 @@ object CometCast
       // A cast whose child is a literal is folded by Spark at planning time via `cast.eval()`
       // (see `convert`), so the cast never executes natively and the result matches Spark by
       // definition. `CometLiteral` then validates the resulting literal's data type, except
-      // for `VariantType` which must be rejected here: the fold produces a `Literal[VariantType]`
-      // that no downstream Comet serde can serialize.
+      // for `VariantType` and nanosecond timestamp types which must be rejected here: the fold
+      // produces a literal that no downstream Comet serde can serialize.
       if (isVariantType(cast.child.dataType) || isVariantType(cast.dataType) ||
-        isTimestampNanosType(cast.dataType)) {
+        containsTimestampNanosType(cast.dataType)) {
         return unsupported(cast.child.dataType, cast.dataType)
       }
       if (Try(cast.eval()).isFailure) {
