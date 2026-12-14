@@ -667,7 +667,7 @@ to protobuf and implements the partitioning logic in Rust.</p>
 <h2>Architecture<a class="headerlink" href="#architecture" title="Link to this heading">#</a></h2>
 <div class="highlight-default notranslate"><div class="highlight"><pre><span></span>┌─────────────────────────────────────────────────────────────────────────┐
 │                         CometShuffleManager                             │
-│  - Extends Spark's ShuffleManager                                       │
+│  - Extends Spark's SortShuffleManager                                   │
 │  - Routes to appropriate writer/reader based on ShuffleHandle type      │
 └─────────────────────────────────────────────────────────────────────────┘
                                     │
@@ -709,7 +709,7 @@ to protobuf and implements the partitioning logic in Rust.</p>
 <tbody>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">CometShuffleManager</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">.../shuffle/CometShuffleManager.scala</span></code></p></td>
-<td><p>Entry point. Extends <code class="docutils literal notranslate"><span class="pre">ShimBlockingShuffleManager</span></code> (Spark’s <code class="docutils literal notranslate"><span class="pre">ShuffleManager</span></code>, or <code class="docutils literal notranslate"><span class="pre">BlockingShuffleManager</span></code> on Spark 4.3+). Selects writer/reader based on handle type. Delegates non-Comet shuffles to <code class="docutils literal notranslate"><span class="pre">SortShuffleManager</span></code>.</p></td>
+<td><p>Extends Spark’s <code class="docutils literal notranslate"><span class="pre">SortShuffleManager</span></code>. Selects Comet writers and readers for Comet handles. Spark handles all other shuffles and cleans up both kinds of output.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">CometShuffleDependency</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">.../shuffle/CometShuffleDependency.scala</span></code></p></td>
