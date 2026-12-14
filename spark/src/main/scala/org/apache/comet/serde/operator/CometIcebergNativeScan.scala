@@ -1393,13 +1393,7 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
     // schema so a filter column projected out of the scan output is still recognized.
     val pageIndexUnsupportedColumns =
       IcebergReflection.pageIndexUnsupportedColumns(metadata.tableSchema)
-    // add_files, migrate and snapshot set a name mapping and import files without checking their
-    // types against the schema. Such files commonly hold narrower physical types, such as Hive
-    // TINYINT and SMALLINT stored as INT32 with INT_8 or INT_16 annotations, which iceberg-rust
-    // compares incorrectly. So partial pushdown is not extended to these tables, and they push a
-    // residual only when it converts whole.
-    val partialPushdown = metadata.nameMapping.isEmpty &&
-      CometConf.COMET_ICEBERG_PARTIAL_PUSHDOWN_ENABLED.get()
+    val partialPushdown = CometConf.COMET_ICEBERG_PARTIAL_PUSHDOWN_ENABLED.get()
 
     // iceberg-rust reads every leaf of a projected column that the task schema holds. Reading with
     // the pruned task schema skips the nested fields Spark's schema pruning removed, which the

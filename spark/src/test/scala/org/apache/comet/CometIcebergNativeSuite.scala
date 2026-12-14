@@ -381,8 +381,9 @@ class CometIcebergNativeSuite
   // sees them.
   private val narrowFileUnpushedPredicates = Seq("d > 0.1", "d < 2.0", "id > 0 OR d < 2.0")
 
-  // Partial pushdown keeps `id > 0` of this residual and leaves the DOUBLE range above the scan.
-  private val narrowFilePartialPredicates = Seq("id > 0 AND d >= 0")
+  // Partial pushdown keeps the first conjunct of each residual and leaves the DOUBLE range above
+  // the scan. A narrower file stores 0.1 as a FLOAT, which is not the DOUBLE 0.1.
+  private val narrowFilePartialPredicates = Seq("id > 0 AND d >= 0", "d != 0.1 AND d >= 0")
 
   // Equality is safe on a narrower file, so it stays pushed.
   private val equalityPredicates = Seq("id = 2", "d = 1.5")
@@ -591,13 +592,11 @@ class CometIcebergNativeSuite
 
       checkNarrowFileScans(
         table,
-        narrowFilePredicates ++ Seq("t < 200", "t IN (1, 200)"),
+        narrowFilePredicates ++ narrowFilePartialPredicates ++ Seq("t < 200", "t IN (1, 200)"),
         splits = 1)
-      // A table with a name mapping pushes a residual only whole.
       checkNarrowFileScans(
         table,
-        equalityPredicates ++ narrowFileUnpushedPredicates ++ narrowFilePartialPredicates ++
-          Seq("t = 2"),
+        equalityPredicates ++ narrowFileUnpushedPredicates ++ Seq("t = 2"),
         splits = 0)
     }
   }

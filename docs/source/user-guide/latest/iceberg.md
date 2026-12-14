@@ -145,9 +145,6 @@ Iceberg still skips data files by their column bounds for these predicates, but 
 does not prune row groups for them. Restoring range pruning on `FLOAT` and `DOUBLE` columns is
 tracked in [#7588](https://github.com/apache/datafusion-comet/issues/7588).
 
-Tables with a `schema.name-mapping.default` property push a condition only when all of it can be
-pushed.
-
 A data file can store a narrower type than its column: `INT` values in a `BIGINT` column or `FLOAT`
 values in a `DOUBLE` column written before a type promotion, or `TINYINT`, `SMALLINT`, or `FLOAT`
 values in a file added by `add_files`, `migrate`, `snapshot`, or the Java API. When a pushed filter
