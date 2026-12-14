@@ -152,6 +152,7 @@ abstract class CometTestBase
     conf.set(CometConf.COMET_PARQUET_UNSIGNED_SMALL_INT_CHECK.key, "false")
     conf.set(CometConf.COMET_SCAN_ALLOW_DISABLED_PARQUET_VECTORIZED_READER.key, "true")
     conf.set(CometConf.COMET_EXEC_SORT_MERGE_JOIN_WITH_JOIN_FILTER_ENABLED.key, "true")
+    conf.set(CometConf.COMET_EXEC_HASH_JOIN_SPILL_ENABLED.key, "true")
     // Free a shared broadcast decode as soon as no task holds it. Suites that compare the Arrow
     // allocator's memory before and after a step would otherwise see the kept decode of an
     // earlier test's broadcast freed in between, whenever Spark cleans up that broadcast.
