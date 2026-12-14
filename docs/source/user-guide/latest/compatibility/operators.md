@@ -166,6 +166,9 @@ Spark reports the sort order of a hash join's streamed side as the join's own, a
 above the join that this order satisfies. Comet's hash joins keep that order where Comet can
 show that it holds. That includes a left or right outer join over a streamed side that was sorted
 outside the Rust plan, such as a sorted relation read from the [in-memory cache](#in-memory-cache).
+A shuffled hash join that can spill does not keep the order, so Comet lets a shuffled hash join
+spill only when no operator above it may read its order and Comet does not pass the order on to the
+Rust plan, and reports no order for a join that can spill.
 
 Comet passes the order to its Rust join as sort keys, and an outer join needs at least the first
 key to be one that Comet can express. Declaring any leading part of the order keeps the
@@ -237,6 +240,10 @@ incorrect result. When any single window expression in a `WindowExec` falls back
   frames, and a key that cannot hold a null element or field, such as `array(coalesce(x, 0))`, run in Comet.
 - `first_value` / `last_value` on a `RANGE` frame with a literal offset
   ([#4835](https://github.com/apache/datafusion-comet/issues/4835)).
+- A `ROWS` frame whose lower bound lies two or more rows after its upper bound, which Spark accepts when one of
+  them is `CURRENT ROW`, such as `ROWS BETWEEN 2 FOLLOWING AND CURRENT ROW` or
+  `ROWS BETWEEN CURRENT ROW AND 2 PRECEDING`, and evaluates as empty.
+- A `RANGE` frame with a `NaN` or infinite offset.
 - `lag` / `lead` with a non-literal default value ([#4268](https://github.com/apache/datafusion-comet/issues/4268)).
 - A `ROWS` offset that is not an integer or long, or a `RANGE` offset that is not numeric.
 - Any `PARTITION BY` or `ORDER BY` expression that Comet cannot serialize.
