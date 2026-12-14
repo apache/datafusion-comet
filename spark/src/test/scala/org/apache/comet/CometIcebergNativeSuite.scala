@@ -1897,23 +1897,22 @@ class CometIcebergNativeSuite
               .toJson(org.apache.iceberg.mapping.MappingUtil.create(icebergTable.schema())))
           .commit()
         def ts(s: String) = java.sql.Timestamp.from(java.time.Instant.parse(s))
-        val fileSchema =
-          withSQLConf("spark.sql.parquet.outputTimestampType" -> "TIMESTAMP_MILLIS") {
-            appendParquetFile(
-              table,
-              dir,
-              StructType(Seq(StructField("id", TimestampType), StructField("v", StringType))),
-              Seq(Row(ts("2024-01-01T12:00:00Z"), "a"), Row(ts("2024-01-01T12:00:01Z"), "b")))
-          }
-        assert(fileSchema.getFields.asScala.forall(_.getId == null), fileSchema)
-        assert(
-          fileSchema
-            .getType(fileSchema.getFieldIndex("id"))
-            .asPrimitiveType()
-            .getLogicalTypeAnnotation
-            .toString
-            .contains("MILLIS"),
-          fileSchema)
+        withSQLConf("spark.sql.parquet.outputTimestampType" -> "TIMESTAMP_MILLIS") {
+          val fileSchema = appendParquetFile(
+            table,
+            dir,
+            StructType(Seq(StructField("id", TimestampType), StructField("v", StringType))),
+            Seq(Row(ts("2024-01-01T12:00:00Z"), "a"), Row(ts("2024-01-01T12:00:01Z"), "b")))
+          assert(fileSchema.getFields.asScala.forall(_.getId == null), fileSchema)
+          assert(
+            fileSchema
+              .getType(fileSchema.getFieldIndex("id"))
+              .asPrimitiveType()
+              .getLogicalTypeAnnotation
+              .toString
+              .contains("MILLIS"),
+            fileSchema)
+        }
 
         commitEqualityDeletes(
           "narrow_cat",
