@@ -124,8 +124,8 @@ NULL checks on struct, array, and map columns still use native scans and return 
 results, but are not pushed into iceberg-rust, which binds accessors only for primitive fields.
 The other supported predicates in a positive conjunction are still pushed.
 iceberg-rust uses a pushed predicate to skip row groups and pages and to filter rows during
-decode, and the filter above the scan evaluates the complete condition. `OR` is pushed only when
-both branches can be, and `NOT` only when its whole child can be.
+decode. An `OR` is pushed when each branch has something to push, which can be part of that
+branch. A `NOT` is pushed only when its whole child can be.
 
 Partial pushdown is enabled by default. Set
 `spark.comet.scan.icebergNative.partialPushdown.enabled=false` to push only conditions that

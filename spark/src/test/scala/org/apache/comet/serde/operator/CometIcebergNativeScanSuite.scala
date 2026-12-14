@@ -413,7 +413,7 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
     // conjuncts a quadratic number of times.
     val reads = new AtomicInteger()
     val conjuncts = Seq.fill[Expression](64)(new CountingUnboundPredicate(reads))
-    serialize(conjuncts.reduceLeft((l, r) => Expressions.and(l, r))).nonEmpty shouldBe true
+    serializeWhole(conjuncts.reduceLeft((l, r) => Expressions.and(l, r))).nonEmpty shouldBe true
     // Once to collect the chain's NOT_NULL columns and once to convert the conjunct.
     reads.get() shouldBe 2 * conjuncts.size
   }

@@ -379,7 +379,8 @@ class CometIcebergNativeSuite
 
   // DOUBLE range predicates stay above the scan (#7136, #7588), so the narrow-type check never
   // sees them.
-  private val narrowFileUnpushedPredicates = Seq("d > 0.1", "d < 2.0", "id > 0 OR d < 2.0")
+  private val narrowFileUnpushedPredicates =
+    Seq("d > 0.1", "d < 2.0", "id > 0 OR d < 2.0", "id > 0 AND d >= 0")
 
   // Partial pushdown keeps the first conjunct of each residual and leaves the DOUBLE range above
   // the scan. A narrower file stores 0.1 as a FLOAT, which is not the DOUBLE 0.1.
@@ -395,9 +396,17 @@ class CometIcebergNativeSuite
     collectIcebergNativeScans(cometPlan).head.metrics("narrow_type_splits").value
   }
 
-  private def checkNarrowFileScans(table: String, predicates: Seq[String], splits: Long): Unit =
-    predicates.foreach { p =>
-      assert(narrowTypeSplits(s"SELECT * FROM $table WHERE $p") == splits, p)
+  /** Without `partialPushdown`, a residual reaches the scan only if all of it converts. */
+  private def checkNarrowFileScans(
+      table: String,
+      predicates: Seq[String],
+      splits: Long,
+      partialPushdown: Boolean = false): Unit =
+    withSQLConf(
+      CometConf.COMET_ICEBERG_PARTIAL_PUSHDOWN_ENABLED.key -> partialPushdown.toString) {
+      predicates.foreach { p =>
+        assert(narrowTypeSplits(s"SELECT * FROM $table WHERE $p") == splits, p)
+      }
     }
 
   private def withNarrowFileCatalog(f: File => Unit): Unit =
@@ -456,11 +465,10 @@ class CometIcebergNativeSuite
       spark.sql(s"ALTER TABLE $table ALTER COLUMN id TYPE BIGINT")
       spark.sql(s"ALTER TABLE $table ALTER COLUMN d TYPE DOUBLE")
       spark.sql(s"INSERT INTO $table VALUES (4, 4.0), (5, 5.0)")
-      checkNarrowFileScans(table, narrowFilePredicates ++ narrowFilePartialPredicates, splits = 1)
+      checkNarrowFileScans(table, narrowFilePredicates, splits = 1)
       checkNarrowFileScans(table, equalityPredicates ++ narrowFileUnpushedPredicates, splits = 0)
-      withSQLConf(CometConf.COMET_ICEBERG_PARTIAL_PUSHDOWN_ENABLED.key -> "false") {
-        checkNarrowFileScans(table, narrowFilePartialPredicates, splits = 0)
-      }
+      checkNarrowFileScans(table, narrowFilePartialPredicates, splits = 1, partialPushdown = true)
+      checkNarrowFileScans(table, narrowFilePartialPredicates, splits = 0)
 
       // With the check off, the scan pushes the residual to every file.
       withSQLConf(CometConf.COMET_ICEBERG_NARROW_TYPE_CHECK_ENABLED.key -> "false") {
@@ -548,10 +556,8 @@ class CometIcebergNativeSuite
         "s < 40000",
         "s IN (2, 40000)",
         "t = 2 AND s > 1")
-      checkNarrowFileScans(
-        table,
-        narrowFilePredicates ++ narrowFilePartialPredicates ++ narrowIntPredicates,
-        splits = 1)
+      checkNarrowFileScans(table, narrowFilePredicates ++ narrowIntPredicates, splits = 1)
+      checkNarrowFileScans(table, narrowFilePartialPredicates, splits = 1, partialPushdown = true)
       checkNarrowFileScans(
         table,
         equalityPredicates ++ narrowFileUnpushedPredicates ++ Seq("t = 200"),
@@ -592,8 +598,9 @@ class CometIcebergNativeSuite
 
       checkNarrowFileScans(
         table,
-        narrowFilePredicates ++ narrowFilePartialPredicates ++ Seq("t < 200", "t IN (1, 200)"),
+        narrowFilePredicates ++ Seq("t < 200", "t IN (1, 200)"),
         splits = 1)
+      checkNarrowFileScans(table, narrowFilePartialPredicates, splits = 1, partialPushdown = true)
       checkNarrowFileScans(
         table,
         equalityPredicates ++ narrowFileUnpushedPredicates ++ Seq("t = 2"),
@@ -5027,7 +5034,7 @@ class CometIcebergNativeSuite
   // Iceberg stores uuid as Parquet FIXED_LEN_BYTE_ARRAY(16), the same physical layout as decimal
   // and fixed. iceberg-rust's page-index evaluator does not support FIXED_LEN_BYTE_ARRAY, so a
   // predicate pushed over such a column fails the native scan during page-index pruning. The scan
-  // must drop the residual and stay native, leaving the filter to the post-scan CometFilter.
+  // must drop that predicate and stay native, leaving it to the post-scan CometFilter.
   // The trigger is IS NOT NULL (a unary predicate): it binds without a literal and reaches the
   // page-index read. An equality would push a string literal that iceberg-rust cannot bind to a
   // UUID field (Datum bind does not coerce), dropping the whole residual before any page probe.
@@ -5084,7 +5091,7 @@ class CometIcebergNativeSuite
   // Iceberg stores fixed[N] as Parquet FIXED_LEN_BYTE_ARRAY(N). As with uuid and decimal,
   // iceberg-rust's page-index evaluator does not support that physical type, so the IS NOT NULL
   // pushed over the fixed column (added by Iceberg for any filtered column) would fail the native
-  // scan. The residual must be dropped so the scan stays native and CometFilter enforces it.
+  // scan. That predicate must be dropped so the scan stays native and CometFilter enforces it.
   test("filter on a table with a fixed column does not fail the native scan") {
     assume(icebergAvailable, "Iceberg not available in classpath")
 
@@ -5137,7 +5144,7 @@ class CometIcebergNativeSuite
   // UTF-8 (String::from_utf8(..).unwrap()), so non-UTF-8 bounds panic the native scan. The decode
   // happens in calc_row_selection before the null-count closure runs, so even a bare IS NOT NULL
   // (added by Iceberg for any filtered column) triggers it. Binary must therefore be gated like the
-  // FIXED_LEN_BYTE_ARRAY types: the residual is dropped and CometFilter enforces the filter.
+  // FIXED_LEN_BYTE_ARRAY types: its predicates are dropped and CometFilter enforces the filter.
   test("filter on a table with a binary column does not fail the native scan") {
     assume(icebergAvailable, "Iceberg not available in classpath")
 
@@ -5223,14 +5230,8 @@ class CometIcebergNativeSuite
           // from the reader, rather than Iceberg's manifest/file pruning or partition selection.
           val files = spark.sql(s"SELECT file_path FROM $table.files").collect()
           assert(files.length == 1, s"Expected one data file, got ${files.length}")
-          val reader = org.apache.parquet.hadoop.ParquetFileReader.open(
-            org.apache.parquet.hadoop.util.HadoopInputFile.fromPath(
-              new org.apache.hadoop.fs.Path(files.head.getString(0)),
-              spark.sessionState.newHadoopConf()))
-          try {
+          withParquetReader(files.head.getString(0)) { reader =>
             assert(reader.getRowGroups.size > 3, "Fixture needs multiple row groups for pruning")
-          } finally {
-            reader.close()
           }
 
           def checkAndGetScan(predicate: String): CometIcebergNativeScanExec = {
