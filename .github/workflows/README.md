@@ -633,8 +633,13 @@ and a fork starts cold. `./.github/actions/maven-central-mirror`, which
   launcher jar, and `~/.sbt/repositories` (mirror first, then Maven Central)
   for the launcher's resolution of sbt itself. Spark's own build already lists
   the mirror first for its dependencies.
+- `~/.gradle/init.d/maven-central-mirror.gradle` for the Iceberg jobs, which
+  points `mavenCentral()` at the mirror and puts the mirror ahead of
+  `gradlePluginPortal()`, since the portal redirects requests for artifacts it
+  does not host to `repo.maven.apache.org`.
 
-Maven has no fallback from a mirror, so if Google's mirror is down, Maven jobs
+Maven has no fallback from a mirror, and neither has a redirected
+`mavenCentral()` in Gradle, so if Google's mirror is down, those jobs
 fail the same way they do on a 429 today. The mirror can trail Central by a few
 hours, which only matters for a dependency released that day.
 
