@@ -5452,17 +5452,22 @@ class CometIcebergNativeSuite
           // no such check and stays out.
           // Planning commonData leaks manifest streams on Iceberg versions before 1.8.0.
           if (icebergVersionAtLeast(1, 8)) {
-            for ((predicate, pushed) <- Seq(
-                "b = false" -> true,
-                "id != 1" -> true,
-                "id IS NOT NULL AND NOT (id <=> 1)" -> true,
-                "NOT (id <=> 1)" -> false,
-                "b IS NOT TRUE" -> false,
-                "id != 1 OR id = 2" -> false)) {
-              val (_, cometPlan) = checkSparkAnswer(s"SELECT id FROM $table WHERE $predicate")
-              val scans = collectIcebergNativeScans(cometPlan)
-              assert(scans.length == 1, s"$cometPlan")
-              assert(distinctResiduals(scans.head).size == (if (pushed) 1 else 0), s"$predicate")
+            // With partial pushdown on, the inferred null check alone would count as pushed.
+            withSQLConf(CometConf.COMET_ICEBERG_PARTIAL_PUSHDOWN_ENABLED.key -> "false") {
+              for ((predicate, pushed) <- Seq(
+                  "b = false" -> true,
+                  "id != 1" -> true,
+                  "id IS NOT NULL AND NOT (id <=> 1)" -> true,
+                  "NOT (id <=> 1)" -> false,
+                  "b IS NOT TRUE" -> false,
+                  "id != 1 OR id = 2" -> false)) {
+                val (_, cometPlan) = checkSparkAnswer(s"SELECT id FROM $table WHERE $predicate")
+                val scans = collectIcebergNativeScans(cometPlan)
+                assert(scans.length == 1, s"$cometPlan")
+                assert(
+                  distinctResiduals(scans.head).size == (if (pushed) 1 else 0),
+                  s"$predicate")
+              }
             }
             val (_, partialPlan) =
               checkSparkAnswer(s"SELECT id FROM $table WHERE l IS NOT NULL AND b = false")
