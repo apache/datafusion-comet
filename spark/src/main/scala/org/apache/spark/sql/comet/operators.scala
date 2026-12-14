@@ -31,7 +31,7 @@ import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeSeq, AttributeSet, CodegenObjectFactoryMode, Expression, ExpressionSet, Generator, LeafExpression, Literal, NamedExpression, SortOrder, XXH64}
+import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeSeq, AttributeSet, Coalesce, CodegenObjectFactoryMode, Expression, ExpressionSet, Generator, LeafExpression, Literal, NamedExpression, SortOrder, XXH64}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateMode, Average, CollectList, CollectSet, Final, ImperativeAggregate, Mode, Partial, PartialMerge, Percentile, Sum}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
@@ -59,7 +59,7 @@ import com.google.common.base.Objects
 import com.google.protobuf.CodedOutputStream
 
 import org.apache.comet.{CometConf, CometExecIterator, CometRuntimeException, ConfigEntry, ContribServices}
-import org.apache.comet.CometSparkSessionExtensions.{isCometShuffleEnabled, isSpark35Plus, withFallbackReason}
+import org.apache.comet.CometSparkSessionExtensions.{isCometShuffleEnabled, withFallbackReason}
 import org.apache.comet.parquet.{CometParquetUtils, HadoopFileOutput}
 import org.apache.comet.rules.CometExecRule
 import org.apache.comet.serde.{CometCollectBuffer, CometOperatorSerde, Compatible, OperatorOuterClass, QueryContextInterner, SupportLevel, Unsupported}
@@ -454,7 +454,7 @@ private[comet] object PlanDataInjector extends Logging {
    *   (commonByKey, perPartitionByKey) - common data is shared, per-partition varies
    */
   private[comet] def findAllPlanData(
-      plan: SparkPlan): (Map[String, Array[Byte]], Map[String, Array[Array[Byte]]]) = {
+      plan: SparkPlan): (Map[String, Array[Byte]], Map[String, Array[PartitionPlanData]]) = {
     plan match {
       case iceberg: CometIcebergNativeScanExec =>
         // Trigger Spark's standard prepare -> waitForSubqueries lifecycle so DPP
@@ -496,7 +496,9 @@ private[comet] object PlanDataInjector extends Logging {
         s.ensureSubqueriesResolved()
         s.sendDriverMetrics()
         if (s.commonData.nonEmpty && s.perPartitionData.nonEmpty) {
-          (Map(s.sourceKey -> s.commonData), Map(s.sourceKey -> s.perPartitionData))
+          (
+            Map(s.sourceKey -> s.commonData),
+            Map(s.sourceKey -> PartitionPlanData.wrap(s.perPartitionData)))
         } else {
           (Map.empty, Map.empty)
         }
@@ -518,12 +520,9 @@ private[comet] object PlanDataInjector extends Logging {
         val results = plan.children.map(findAllPlanData)
         (
           mergeByKey(results.map(_._1))(java.util.Arrays.equals(_, _)),
-          mergeByKey(results.map(_._2))(samePartitionData))
+          mergeByKey(results.map(_._2))(PartitionPlanData.same))
     }
   }
-
-  private def samePartitionData(a: Array[Array[Byte]], b: Array[Array[Byte]]): Boolean =
-    a.length == b.length && a.indices.forall(i => java.util.Arrays.equals(a(i), b(i)))
 
   /**
    * Merges the planning data found under sibling subtrees. The injector looks data up by key, so
@@ -573,11 +572,18 @@ private[comet] object IcebergPlanDataInjector extends PlanDataInjector {
   override def inject(op: Operator, common: Prepared, partitionBytes: Array[Byte]): Operator = {
     val scan = op.getIcebergScan
 
-    val tasksOnly = OperatorOuterClass.IcebergScan.parseFrom(partitionBytes)
+    val partition = OperatorOuterClass.IcebergScan.parseFrom(partitionBytes)
 
     val scanBuilder = scan.toBuilder
-    scanBuilder.setCommon(common)
-    scanBuilder.addAllFileScanTasks(tasksOnly.getFileScanTasksList)
+    // The partition carries the per-file pool entries its tasks use, which the common block does
+    // not hold. mergeFrom appends repeated fields, so the tasks' indices, which start at 0, stay
+    // valid.
+    if (partition.hasCommon) {
+      scanBuilder.setCommon(common.toBuilder.mergeFrom(partition.getCommon))
+    } else {
+      scanBuilder.setCommon(common)
+    }
+    scanBuilder.addAllFileScanTasks(partition.getFileScanTasksList)
 
     op.toBuilder.setIcebergScan(scanBuilder).build()
   }
@@ -887,7 +893,7 @@ private[comet] case class NativeExecContext(
     // Partition object - see CometNativeShuffleInputRDD / CometExecRDD); the executor reads its own
     // slice, never this map. Keeping it off the wire stops it from bloating the broadcast task
     // binary when this context rides on the non-transient CometShuffleDependency.nativeShuffleSpec.
-    @transient perPartitionByKey: Map[String, Array[Array[Byte]]],
+    @transient perPartitionByKey: Map[String, Array[PartitionPlanData]],
     shuffleScanIndices: Set[Int],
     hasScanInput: Boolean,
     // Like plan data, file paths are sliced onto each task's Partition on the driver.
@@ -1595,6 +1601,7 @@ object CometSortExec extends CometOperatorSerde[SortExec] {
       val sortBuilder = OperatorOuterClass.Sort
         .newBuilder()
         .addAllSortOrders(sortOrders.map(_.get).asJava)
+        .setCoalesceInput(CometConf.COMET_EXEC_SORT_COALESCE_INPUT_ENABLED.get(op.conf))
       Some(builder.setSort(sortBuilder).build())
     } else {
       withFallbackReason(op, "sort order not supported")
@@ -1645,11 +1652,23 @@ case class CometSortExec(
 
   override def hashCode(): Int = Objects.hashCode(output, sortOrder, child)
 
-  override lazy val metrics: Map[String, SQLMetric] =
-    CometMetricNode.baselineMetrics(sparkContext) ++
+  override lazy val metrics: Map[String, SQLMetric] = {
+    val sortMetrics = CometMetricNode.baselineMetrics(sparkContext) ++
       Map(
         "spill_count" -> SQLMetrics.createMetric(sparkContext, "number of spills"),
         "spilled_bytes" -> SQLMetrics.createSizeMetric(sparkContext, "total spilled bytes"))
+    if (nativeOp.getSort.getCoalesceInput) {
+      sortMetrics ++ Map(
+        "coalesced_input_batches" -> SQLMetrics.createMetric(
+          sparkContext,
+          "number of small input batches combined into larger ones"),
+        "coalesced_output_batches" -> SQLMetrics.createMetric(
+          sparkContext,
+          "number of batches produced by combining small input batches"))
+    } else {
+      sortMetrics
+    }
+  }
 }
 
 object CometLocalLimitExec extends CometOperatorSerde[LocalLimitExec] {
@@ -1946,12 +1965,8 @@ object CometExplodeExec extends CometOperatorSerde[GenerateExec] {
       return Unsupported(Some(s"Unsupported generator: ${op.generator.nodeName}"))
     }
     op.generator.children.head.dataType match {
-      case _: ArrayType =>
+      case _: ArrayType | _: MapType =>
         Compatible()
-      case _: MapType =>
-        // TODO add support for map types
-        // https://github.com/apache/datafusion-comet/issues/2837
-        Unsupported(Some("Comet only supports explode/explode_outer for arrays, not maps"))
       case other =>
         Unsupported(Some(s"Unsupported data type: $other"))
     }
@@ -2402,6 +2417,9 @@ trait CometBaseAggregate[T <: BaseAggregateExec] extends CometOperatorSerde[T] {
       if (childOp.nonEmpty && groupingExprs.forall(_.isDefined) &&
         aggExprs.forall(_.isDefined)) {
         val hashAggBuilder = OperatorOuterClass.HashAggregate.newBuilder()
+        hashAggBuilder.setDynamicFilterEnabled(
+          groupingExpressions.isEmpty && modeSet == Set(Partial) &&
+            CometConf.COMET_EXEC_AGGREGATE_DYNAMIC_FILTER_ENABLED.get(aggregate.conf))
         hashAggBuilder.addAllGroupingExprs(groupingExprs.map(_.get).asJava)
         hashAggBuilder.addAllAggExprs(aggExprs.map(_.get).asJava)
         hashAggBuilder.setModeValue(mode.getNumber)
@@ -2584,11 +2602,11 @@ object CometHashAggregateExec extends CometBaseAggregate[HashAggregateExec] {
     // decimal sum that leaves the precision, while the native accumulator keeps it unbounded.
     // Spark turns codegen off by config, for an imperative aggregate, for a non-leaf
     // CodegenFallback expression, or when the output or an input exceeds its field limit. The
-    // NO_CODEGEN factory mode turns whole-stage codegen off only from Spark 3.5 (SPARK-44236).
+    // NO_CODEGEN factory mode also turns whole-stage codegen off (SPARK-44236).
     val codegenOff = !op.conf.wholeStageEnabled ||
-      (isSpark35Plus && op.conf
+      op.conf
         .getConfString(SQLConf.CODEGEN_FACTORY_MODE.key)
-        .equalsIgnoreCase(CodegenObjectFactoryMode.NO_CODEGEN.toString)) ||
+        .equalsIgnoreCase(CodegenObjectFactoryMode.NO_CODEGEN.toString) ||
       op.aggregateExpressions.exists(_.aggregateFunction.isInstanceOf[ImperativeAggregate]) ||
       WholeStageCodegenExec.isTooManyFields(op.conf, op.schema) ||
       op.children.exists(child => WholeStageCodegenExec.isTooManyFields(op.conf, child.schema)) ||
@@ -2740,6 +2758,8 @@ abstract class CometBaseAggregateExec
   def resultExpressions: Seq[NamedExpression]
   def input: Seq[Attribute]
 
+  def dynamicFilterEnabled: Boolean = nativeOp.getHashAgg.getDynamicFilterEnabled
+
   // The aggExprs could be empty. For example, if the aggregate functions only have
   // distinct aggregate functions or only have group by, the aggExprs is empty and
   // modes is empty too.
@@ -2779,6 +2799,7 @@ abstract class CometBaseAggregateExec
         this.resultExpressions == other.resultExpressions &&
         this.input == other.input &&
         this.modes == other.modes &&
+        this.dynamicFilterEnabled == other.dynamicFilterEnabled &&
         this.child == other.child &&
         this.serializedPlanOpt == other.serializedPlanOpt
       case _ =>
@@ -2795,14 +2816,24 @@ abstract class CometBaseAggregateExec
       resultExpressions,
       input,
       modes,
+      Boolean.box(dynamicFilterEnabled),
       child)
 
   override lazy val metrics: Map[String, SQLMetric] = {
     val baseline = CometMetricNode.baselineMetrics(sparkContext)
-    if (groupingExpressions.nonEmpty) {
+    val aggregateMetrics = if (groupingExpressions.nonEmpty) {
       baseline ++ CometMetricNode.aggregateMetrics(sparkContext)
     } else {
       baseline
+    }
+    if (dynamicFilterEnabled) {
+      aggregateMetrics ++ Map(
+        "dynamic_filter_minmax_filters_attached" ->
+          SQLMetrics.createMetric(sparkContext, "MIN/MAX reader filters attached"),
+        "dynamic_filter_minmax_filters_skipped" ->
+          SQLMetrics.createMetric(sparkContext, "MIN/MAX reader filters skipped"))
+    } else {
+      aggregateMetrics
     }
   }
 
@@ -3013,6 +3044,30 @@ trait CometHashJoin {
         Nil
       }
 
+    // The spilling join emits the rows of spilled buckets after the others, so it is used only
+    // where Spark relies on no output order from the join: either Spark reports none, or nothing
+    // above uses the order it reports (see `CometExecRule.tagJoinsWhoseOrderIsUnused`). Nor is it
+    // used when the order is passed on to the native plan: an aggregate above the join in that
+    // plan groups in sorted mode on it, which a spilling join, declaring no order, would turn off,
+    // and an outer join over a probe input with no declared order moves its unmatched rows. A
+    // broadcast build side is bounded by the broadcast threshold, and a runtime filter would
+    // describe only part of a spilled build.
+    val dynamicFilterEnabled = CometConf.COMET_EXEC_JOIN_DYNAMIC_FILTER_ENABLED.get(join.conf)
+    val spillEnabled = join.isInstanceOf[ShuffledHashJoinExec] &&
+      CometConf.COMET_EXEC_HASH_JOIN_SPILL_ENABLED.get(join.conf) &&
+      !isNullAwareAntiJoin &&
+      !dynamicFilterEnabled &&
+      streamedSortOrders.isEmpty &&
+      (join.outputOrdering.isEmpty ||
+        join.getTagValue(CometExecRule.JOIN_ORDER_UNUSED_TAG).isDefined)
+    // An inner join that spills may switch to a DataFusion sort-merge join, which takes the key
+    // types that `CometSortMergeJoinExec` does.
+    val sortMergeFallback =
+      CometConf.COMET_EXEC_HASH_JOIN_SPILL_SORT_MERGE_FALLBACK_ENABLED.get(join.conf) &&
+        join.joinType == Inner &&
+        (join.leftKeys ++ join.rightKeys).forall(key =>
+          CometSortMergeJoinExec.supportedSortMergeJoinEqualType(key.dataType))
+
     if (leftKeys.forall(_.isDefined) &&
       rightKeys.forall(_.isDefined) &&
       childOp.nonEmpty) {
@@ -3024,14 +3079,25 @@ trait CometHashJoin {
         .setBuildSide(if (join.buildSide == BuildLeft) OperatorOuterClass.BuildSide.BuildLeft
         else OperatorOuterClass.BuildSide.BuildRight)
         .setNullAwareAntiJoin(isNullAwareAntiJoin)
-        .setDynamicFilterEnabled(CometConf.COMET_EXEC_JOIN_DYNAMIC_FILTER_ENABLED.get(join.conf))
+        .setDynamicFilterEnabled(dynamicFilterEnabled)
         .addAllStreamedSortOrders(streamedSortOrders.asJava)
+        .setSpillEnabled(spillEnabled)
+        .setSpillMaxBuildBufferBytes(CometConf.COMET_EXEC_HASH_JOIN_SPILL_MAX_BUILD_BUFFER_BYTES
+          .get(join.conf))
+        .setSpillSortMergeFallback(sortMergeFallback)
+        .setSpillSortMergeFallbackAlways(
+          CometConf.COMET_EXEC_HASH_JOIN_SPILL_SORT_MERGE_FALLBACK_ALWAYS.get(join.conf))
       condition.foreach(joinBuilder.setCondition)
       Some(builder.setHashJoin(joinBuilder).build())
     } else {
       None
     }
   }
+
+  // mayReportFalseOrder for a window's input, checked by CometWindowExec before it relies on that
+  // order and by CometExecRule before a window that stays in Spark does.
+  private[apache] def mayReportFalseInputOrder(plan: SparkPlan): Boolean =
+    mayReportFalseOrder(plan, countInPlan = true)
 
   // Whether the order that `plan` reports may be false, because something that feeds it with no
   // sort in between cannot be relied on to keep it. Comet's hash joins report the order of their
@@ -3403,11 +3469,13 @@ object CometHashJoinExec extends CometOperatorSerde[HashJoin] with CometHashJoin
     doConvert(join, builder, childOp: _*)
 
   override def createExec(nativeOp: Operator, op: HashJoin): CometNativeExec = {
+    // A spilling join keeps no input order.
+    val outputOrdering = if (nativeOp.getHashJoin.getSpillEnabled) Nil else op.outputOrdering
     CometHashJoinExec(
       nativeOp,
       op,
       op.output,
-      op.outputOrdering,
+      outputOrdering,
       op.leftKeys,
       op.rightKeys,
       op.joinType,
@@ -3468,6 +3536,8 @@ case class CometHashJoinExec(
         this.buildSide == other.buildSide &&
         this.left == other.left &&
         this.right == other.right &&
+        this.spillEnabled == other.spillEnabled &&
+        this.outputOrdering == other.outputOrdering &&
         this.serializedPlanOpt == other.serializedPlanOpt
       case _ =>
         false
@@ -3475,15 +3545,33 @@ case class CometHashJoinExec(
   }
 
   override def hashCode(): Int =
-    Objects.hashCode(output, leftKeys, rightKeys, joinType, condition, buildSide, left, right)
+    Objects.hashCode(
+      output,
+      leftKeys,
+      rightKeys,
+      joinType,
+      condition,
+      buildSide,
+      left,
+      right,
+      Boolean.box(spillEnabled))
+
+  private def spillEnabled: Boolean = nativeOp.getHashJoin.getSpillEnabled
 
   override lazy val metrics: Map[String, SQLMetric] = {
+    val hashJoin = nativeOp.getHashJoin
     val joinMetrics = CometMetricNode.joinMetrics(sparkContext)
-    if (nativeOp.getHashJoin.getDynamicFilterEnabled) {
-      joinMetrics ++ CometMetricNode.joinDynamicFilterMetrics(sparkContext)
+    val filterMetrics = if (hashJoin.getDynamicFilterEnabled) {
+      CometMetricNode.joinDynamicFilterMetrics(sparkContext)
     } else {
-      joinMetrics
+      Map.empty[String, SQLMetric]
     }
+    val spillMetrics = if (hashJoin.getSpillEnabled) {
+      CometMetricNode.hashJoinSpillMetrics(sparkContext)
+    } else {
+      Map.empty[String, SQLMetric]
+    }
+    joinMetrics ++ filterMetrics ++ spillMetrics
   }
 }
 
@@ -3669,9 +3757,18 @@ object CometSortMergeJoinExec extends CometOperatorSerde[SortMergeJoinExec] {
   // A sort on one integer column uses DataFusion's primitive merge cursor.
   private def canReduceRightKey(join: SortMergeJoinExec): Boolean =
     (join.right, join.rightKeys) match {
-      case (sort: CometSortExec, Seq(key: Attribute)) =>
-        key.dataType.isInstanceOf[IntegralType] && sort.output.size == 1 &&
-        key.semanticEquals(sort.output.head) && readsCometShuffle(sort.child)
+      case (sort: CometSortExec, Seq(key))
+          if key.dataType.isInstanceOf[IntegralType] && readsCometShuffle(sort.child) =>
+        key match {
+          case a: Attribute => sort.output.size == 1 && a.semanticEquals(sort.output.head)
+          // These operands have the key's type and are safe to evaluate before reduction.
+          case Coalesce(values) =>
+            values.forall {
+              case _: Attribute | _: Literal => true
+              case _ => false
+            }
+          case _ => false
+        }
       case _ => false
     }
 
@@ -3798,15 +3895,16 @@ object CometSortMergeJoinExec extends CometOperatorSerde[SortMergeJoinExec] {
   /**
    * Returns true if given datatype is supported as a key in DataFusion sort merge join.
    */
-  private def supportedSortMergeJoinEqualType(dataType: DataType): Boolean = dataType match {
-    case st: StringType if isStringCollationType(st) => false
-    case _: ByteType | _: ShortType | _: IntegerType | _: LongType | _: FloatType |
-        _: DoubleType | _: StringType | _: BinaryType | _: DateType | _: DecimalType |
-        _: BooleanType =>
-      true
-    case TimestampNTZType | _: TimestampType => true
-    case _ => false
-  }
+  private[comet] def supportedSortMergeJoinEqualType(dataType: DataType): Boolean =
+    dataType match {
+      case st: StringType if isStringCollationType(st) => false
+      case _: ByteType | _: ShortType | _: IntegerType | _: LongType | _: FloatType |
+          _: DoubleType | _: StringType | _: BinaryType | _: DateType | _: DecimalType |
+          _: BooleanType =>
+        true
+      case TimestampNTZType | _: TimestampType => true
+      case _ => false
+    }
 
 }
 

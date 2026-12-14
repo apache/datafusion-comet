@@ -71,6 +71,7 @@ instructions on each step.
   - [ ] Start the email voting thread
 - [ ] Once the vote passes:
   - [ ] Publish source tarball
+  - [ ] Update the download page
   - [ ] Create GitHub release
   - [ ] Promote Maven artifacts to production
   - [ ] Push the release tag
@@ -195,7 +196,7 @@ match a bare version too. Prefer patterns such as `comet-spark-spark3.5_2.12-*.j
 The release branch has the same CI workflows as `main`, so a `-SNAPSHOT`-only glob in a test harness or script
 fails only after the release branch is cut. The version bump pull request is where it shows up. It changes the
 `pom.xml` files, so it runs the suites that find the jar by file name or version, such as the PyArrow UDF tests and
-the Spark SQL and Iceberg suites. The Spark SQL suite for Spark 3.4 runs only with the `run-spark-3.4-tests` label.
+the Spark SQL and Iceberg suites.
 
 ### Update Version in main
 
@@ -203,9 +204,7 @@ Create a PR against the main branch to prepare for developing the next release:
 
 - Update the Rust crate version to `0.14.0` in `native/Cargo.toml` and in each `contrib/*/native/Cargo.toml`.
   The contrib crates sit outside the `native/` workspace, so they do not inherit its version. Then run
-  `cargo update --workspace` in `native/`, in `native/native-executors/` (a workspace with its own `Cargo.lock`,
-  which records the versions of the `native/` crates it uses) and in each contrib crate that has its own
-  `Cargo.lock`.
+  `cargo update --workspace` in `native/` and in each contrib crate that has its own `Cargo.lock`.
 - Update the Maven version to `0.14.0-SNAPSHOT` in the same set of files listed above (the `pom.xml` files,
   the Spark test diffs under `dev/diffs`, and the Iceberg test diffs under `dev/diffs/iceberg`).
 
@@ -294,8 +293,7 @@ change log file into `main`.
 
 Once the generated docs, version bump, and change log have merged to the release branch, run every CI suite
 against it. Each pull request ran against the branch as it stood when its run started, so nothing has yet tested
-the branch with all of them merged. Pull requests there also skip the Spark SQL suite for Spark 3.4 unless it is
-labeled, and Miri, which runs only on a schedule on `main`.
+the branch with all of them merged. Pull requests there also skip Miri, which runs only on a schedule on `main`.
 
 A dispatch runs every job in the release branch's own `ci.yml`, including `docs`, which publishes the website. So
 first check that the branch limits that job to `main`: the `if:` this prints must require
@@ -314,7 +312,7 @@ gh workflow run miri.yml --repo apache/datafusion-comet --ref branch-0.13
 ```
 
 A dispatched `ci.yml` run ignores the tiers and the path filters. It runs every suite in the
-[tier table](ci.md#three-tiers), including the Spark SQL suite for Spark 3.4, which sits outside every tier.
+[tier table](ci.md#three-tiers).
 `miri.yml` runs the unsafe code checks, which are not part of `ci.yml`. Expect the runs to take a few hours.
 
 A failed dispatched run does not open a `ci-nightly-failure` issue, so check the result yourself. This prints the
@@ -350,7 +348,7 @@ git push apache 0.13.0-rc1
 #### A note on workspace cleanliness
 
 The `build-release-comet.sh` script does not build Comet from your local checkout. It resolves the requested
-branch to a single commit when it starts, and builds the Docker images, the native binaries (inside the Docker
+branch to a single commit when it starts, and builds the Docker images, the native libraries (inside the Docker
 containers) and the jars from fresh clones of the repository at that commit. The script itself is the only file it
 uses from your checkout, so uncommitted changes and stale build output elsewhere in your working tree cannot end up
 in the release artifacts (see [#2232](https://github.com/apache/datafusion-comet/issues/2232) for how a stale
@@ -377,7 +375,7 @@ The `build-release-comet.sh` script will create a docker image for each architec
 to build the platform specific binaries. These builder images are created every time this script is run.
 The branch or tag to build is required, and the script optionally allows overriding the repository. For a release,
 always build from the release candidate tag created in the previous step. The tag is resolved to a single commit when
-the script starts, and the builder images, the native binaries and the final uber jar are all built from that commit.
+the script starts, and the builder images, the native libraries and the final uber jar are all built from that commit.
 Only the script itself comes from your local checkout, so the branch you have checked out does not matter.
 
 ```shell
@@ -575,6 +573,15 @@ Run the release-tarball script to move the tarball to the release subversion rep
 ./dev/release/release-tarball.sh 0.13.0 1
 ```
 
+### Update the Download Page
+
+After uploading the tarball, wait at least one hour for it to propagate, as required by the
+[ASF release policy](https://www.apache.org/legal/release-policy.html#release-announcements). Then update
+`docs/source/download.md`: replace the previous version in every file name and link, including the
+`user-guide/<major>.<minor>/` links, with the new one. Open a pull request against the main branch and wait for it
+to merge and the site to deploy. Before sending the announcement, check that the live download page shows the new
+version and that its download links work.
+
 ### Create a release in the GitHub repository
 
 Go to https://github.com/apache/datafusion-comet/releases and create a release for the release tag, and paste the
@@ -600,7 +607,7 @@ Reply to the vote thread to close the vote and announce the release. The announc
 
 - The release version
 - A link to the release notes / changelog
-- A link to the download page or Maven coordinates
+- A link to the [download page](../download.md)
 - Thanks to everyone who contributed and voted
 
 ## Post Release

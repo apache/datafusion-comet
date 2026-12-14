@@ -16,15 +16,16 @@
 // under the License.
 
 use crate::execution::operators::ExecutionError;
-use crate::parquet::field_resolver::FieldResolver;
+use crate::parquet::field_resolver::{FieldMatches, FieldResolver};
 use crate::parquet::name_fold::fold_names;
 use arrow::array::{
-    make_array, BooleanBufferBuilder, FixedSizeBinaryArray, GenericListViewArray, MapArray,
-    OffsetSizeTrait, StringArray,
+    downcast_dictionary_array, make_array, AnyDictionaryArray, FixedSizeBinaryArray,
+    GenericListViewArray, MapArray, OffsetSizeTrait, StringArray,
 };
 use arrow::buffer::NullBuffer;
 use arrow::compute::{can_cast_types, take};
 use arrow::datatypes::{FieldRef, Fields};
+use arrow::error::ArrowError;
 use arrow::{
     array::{
         cast::AsArray, new_null_array, types::TimestampMicrosecondType,
@@ -47,6 +48,7 @@ use log::debug;
 use object_store::path::Path;
 use object_store::{parse_url, ObjectStore, ObjectStoreScheme};
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -61,6 +63,9 @@ use url::Url;
 use super::objectstore;
 use super::objectstore::s3_blob_fs_support::{
     normalize_object_store_url, NormalizedObjectStoreUrl,
+};
+use super::objectstore::url_redaction::{
+    authority_without_password, without_credentials, without_secrets,
 };
 
 pub(crate) fn duplicate_parquet_field_error(name: &str) -> DataFusionError {
@@ -99,11 +104,11 @@ pub struct SparkParquetOptions {
     /// map exist in the Parquet file, true returns the entire value as null (pre-4.1
     /// legacy behavior); false preserves the parent's nullness from the file, so
     /// non-null parents keep their structure with all-null leaves. Comet sets it to true
-    /// on Spark 3.4 through 4.0, which always use the legacy behavior.
+    /// on Spark 3.5 through 4.0, which always use the legacy behavior.
     pub return_null_struct_if_all_fields_missing: bool,
-    /// When true, resolve fields by parquet.field.id metadata instead of name
-    /// (mirrors Spark's `spark.sql.parquet.fieldId.read.enabled`). Only takes effect
-    /// when both physical and logical fields actually carry IDs.
+    /// When true, requested fields carrying parquet.field.id metadata resolve only by id;
+    /// an absent file id never falls back to a name match. Requested fields without ids
+    /// still resolve by name (mirrors Spark's `spark.sql.parquet.fieldId.read.enabled`).
     pub use_field_id: bool,
     /// Whether type promotion (schema evolution) is allowed, e.g. INT32 -> INT64,
     /// FLOAT -> DOUBLE. Mirrors spark.comet.schemaEvolution.enabled.
@@ -209,6 +214,16 @@ fn parquet_convert_array(
     parquet_options: &SparkParquetOptions,
 ) -> DataFusionResult<ArrayRef> {
     parquet_convert_array_impl(array, to_type, parquet_options, None, false).map(|(array, _)| array)
+}
+
+/// Binary sources handled by the Parquet string decoder, including dictionary values.
+pub(crate) fn is_binary_string_source(data_type: &DataType) -> bool {
+    use DataType::*;
+    match data_type {
+        Binary | LargeBinary | BinaryView => true,
+        Dictionary(_, value) => matches!(value.as_ref(), Binary | LargeBinary),
+        _ => false,
+    }
 }
 
 // The boolean records whether any requested leaf exists in the file schema, independent
@@ -348,12 +363,12 @@ fn parquet_convert_array_impl(
 
             Ok(Arc::new(string_array))
         }
-        // Unannotated BINARY read as a string. Spark's cast replaces malformed UTF-8 with
-        // U+FFFD, where Arrow's safe cast below would return NULL. Top-level columns don't
-        // reach this arm (#7032). The reader keeps a file's ARROW:schema types, so an Arrow
+        // Unannotated BINARY read as a string. Comet uses JVM-compatible replacement
+        // decoding. Columns DataFusion coerces to strings during the read bypass this
+        // conversion (#7032). The reader keeps a file's ARROW:schema types, so an Arrow
         // writer's `LargeBinary` or `BinaryView` arrives as is; Spark's cast takes only
         // `Binary`, and converting `LargeBinary` reuses its value buffer.
-        (Binary | LargeBinary | BinaryView, Utf8) => {
+        (_, Utf8) if !matches!(from_type, Dictionary(..)) && is_binary_string_source(from_type) => {
             let array = match from_type {
                 Binary => array,
                 _ => cast_with_options(&array, &Binary, &PARQUET_OPTIONS)?,
@@ -379,28 +394,35 @@ fn parquet_convert_array_impl(
         // the batch into one string array with 32-bit offsets, so a batch whose rows reference
         // wide entries many times can decode past `i32::MAX` bytes and fail where Spark, which
         // keeps the dictionary, succeeds (#7254).
-        (Dictionary(_, value_type), Utf8) if matches!(value_type.as_ref(), Binary | LargeBinary) => {
+        (Dictionary(..), Utf8) if is_binary_string_source(from_type) => {
             let dictionary = array.as_any_dictionary();
-            let keys = dictionary.normalized_keys();
-            let key_nulls = dictionary.keys().nulls();
+            // A field with only null keys still counts as a match for its parent struct.
+            if dictionary.values().is_empty() {
+                return Ok((new_null_array(to_type, array.len()), true));
+            }
             let (values, _) = parquet_convert_array_impl(
-                referenced_dictionary_values(dictionary.values(), &keys, key_nulls)?,
+                referenced_dictionary_values(dictionary)?,
                 to_type,
                 parquet_options,
                 None,
                 in_map_key,
             )?;
-            let decoded_bytes =
-                decoded_bytes(values.as_string::<i32>().value_offsets(), &keys, key_nulls);
-            if decoded_bytes > i32::MAX as usize {
-                return Err(DataFusionError::Execution(format!(
-                    "Decoding the dictionary-encoded BINARY values of one batch as strings \
-                     takes {decoded_bytes} bytes, more than the {} a string column holds. \
-                     Lower spark.comet.batchSize so that a batch holds fewer rows.",
-                    i32::MAX
-                )));
-            }
-            Ok(take(values.as_ref(), dictionary.keys(), None)?)
+            take(values.as_ref(), dictionary.keys(), None).map_err(|err| match err {
+                ArrowError::OffsetOverflowError(_) => {
+                    let decoded_bytes = decoded_bytes(
+                        values.as_string::<i32>().value_offsets(),
+                        &dictionary.normalized_keys(),
+                        dictionary.keys().nulls(),
+                    );
+                    DataFusionError::Execution(format!(
+                        "Decoding the dictionary-encoded BINARY values of one batch as strings \
+                         takes {decoded_bytes} bytes, more than the {} a string column holds. \
+                         Lower spark.comet.batchSize so that a batch holds fewer rows.",
+                        i32::MAX
+                    ))
+                }
+                err => err.into(),
+            })
         }
         // If Arrow cast supports the cast, delegate the cast to Arrow
         _ if can_cast_types(from_type, to_type) => {
@@ -503,12 +525,14 @@ pub(crate) fn field_id(field: &arrow::datatypes::Field) -> Option<i32> {
         .and_then(|v| v.parse::<i32>().ok())
 }
 
-/// Resolve each requested (`to`) struct field to the index of the file (`from`) field it reads
-/// from, or `None` when the file holds no such field, with Spark's `clipParquetGroupFields` rules
-/// as [`FieldResolver::resolve`] applies them: an id-bearing requested field matches only by id
+/// Resolve each requested (`to`) struct field independently and record value ownership,
+/// with Spark's `clipParquetGroupFields` rules
+/// as [`FieldResolver::resolve_all`] applies them: an id-bearing requested field matches only by id
 /// when `use_field_id` is set, and every other field matches by name, folded with the same
 /// `toLowerCase(Locale.ROOT)` fold the top-level schema adapter uses when `case_sensitive` is
-/// false. A requested field that selects more than one file field is rejected.
+/// false. A requested field that selects more than one file field is rejected. Each file field
+/// belongs to its strongest claimant only. Keep losing selections for schema validation;
+/// runtime conversion masks them with [`FieldMatches::into_owned`] so they read NULL.
 ///
 /// Shared by the runtime convert (`parquet_convert_struct_to_struct`) and the plan-time
 /// conversion check in `schema_adapter`, so both resolve nested fields identically.
@@ -516,7 +540,7 @@ pub(crate) fn match_struct_fields(
     from_fields: &[FieldRef],
     to_fields: &[FieldRef],
     parquet_options: &SparkParquetOptions,
-) -> DataFusionResult<Vec<Option<usize>>> {
+) -> DataFusionResult<FieldMatches> {
     // Fold the file (`from`) and requested (`to`) field names once via the JVM's
     // `toLowerCase(Locale.ROOT)` (the same fold the top-level schema adapter uses), so
     // nested case-insensitive matching is byte-for-byte consistent with the top level.
@@ -534,9 +558,7 @@ pub(crate) fn match_struct_fields(
         parquet_options.case_sensitive,
         parquet_options.use_field_id,
     );
-    (0..to_fields.len())
-        .map(|to_pos| resolver.resolve(to_pos))
-        .collect()
+    resolver.resolve_all()
 }
 
 /// Cast between struct types based on logic in
@@ -551,7 +573,8 @@ fn parquet_convert_struct_to_struct(
 ) -> DataFusionResult<(ArrayRef, bool)> {
     match (from_type, to_type) {
         (DataType::Struct(from_fields), DataType::Struct(to_fields)) => {
-            let from_indices = match_struct_fields(from_fields, to_fields, parquet_options)?;
+            let from_indices =
+                match_struct_fields(from_fields, to_fields, parquet_options)?.into_owned();
 
             let mut field_overlap = false;
             let mut cast_fields: Vec<ArrayRef> = Vec::with_capacity(to_fields.len());
@@ -664,23 +687,16 @@ fn parquet_convert_map_to_map(
 /// every batch read from the row group, so a wide ill-formed entry that one batch uses would
 /// otherwise be decoded again for each of the others. A dictionary of up to 64 KiB is returned as
 /// is: decoding it costs less than finding the referenced entries.
-fn referenced_dictionary_values(
-    values: &ArrayRef,
-    keys: &[usize],
-    key_nulls: Option<&NullBuffer>,
-) -> DataFusionResult<ArrayRef> {
+fn referenced_dictionary_values(dictionary: &dyn AnyDictionaryArray) -> DataFusionResult<ArrayRef> {
     const SMALL_DICTIONARY_BYTES: usize = 64 * 1024;
+    let values = dictionary.values();
     if values.get_buffer_memory_size() <= SMALL_DICTIONARY_BYTES {
         return Ok(Arc::clone(values));
     }
-    let mut referenced = BooleanBufferBuilder::new(values.len());
-    referenced.append_n(values.len(), false);
-    for (row, key) in keys.iter().enumerate() {
-        if key_nulls.is_none_or(|nulls| nulls.is_valid(row)) {
-            referenced.set_bit(*key, true);
-        }
-    }
-    let referenced = referenced.finish();
+    let referenced = downcast_dictionary_array!(
+        dictionary => dictionary.occupancy(),
+        t => unreachable!("dictionary key type validated by Arrow: {t}"),
+    );
     if referenced.count_set_bits() == values.len() {
         return Ok(Arc::clone(values));
     }
@@ -747,14 +763,13 @@ fn uses_azure_container_key(scheme: &str) -> bool {
         || scheme.starts_with("abfss+comet-")
 }
 
-pub(crate) fn object_store_authority(url: &Url) -> &str {
-    let start = if uses_azure_container_key(url.scheme()) {
+pub(crate) fn object_store_authority(url: &Url) -> Cow<'_, str> {
+    if uses_azure_container_key(url.scheme()) {
         // ABFS URLs encode the container in the userinfo.
-        url::Position::BeforeUsername
+        authority_without_password(url)
     } else {
-        url::Position::BeforeHost
-    };
-    &url[start..url::Position::AfterPort]
+        Cow::Borrowed(&url[url::Position::BeforeHost..url::Position::AfterPort])
+    }
 }
 
 fn registry_url_key(url: &Url) -> String {
@@ -793,7 +808,10 @@ impl ObjectStoreRegistry for CometObjectStoreRegistry {
                 .unwrap_or_else(PoisonError::into_inner)
                 .remove(&registry_url_key(url))
                 .ok_or_else(|| {
-                    DataFusionError::Internal(format!("No suitable object store found for {url}"))
+                    DataFusionError::Internal(format!(
+                        "No suitable object store found for {}",
+                        registry_url_key(url)
+                    ))
                 })
         } else {
             self.default.deregister_store(url)
@@ -851,10 +869,13 @@ fn get_name_node_uri(url: &Url) -> Result<String, object_store::Error> {
         }
         Ok(uri_builder)
     } else {
-        Err(object_store::Error::InvalidPath {
-            source: object_store::path::Error::InvalidPath {
-                path: std::path::PathBuf::from(url.as_str()),
-            },
+        Err(object_store::Error::Generic {
+            store: "hdfs-opendal",
+            source: format!(
+                "{}:// URL has no host, so no name node can be derived",
+                url.scheme()
+            )
+            .into(),
         })
     }
 }
@@ -969,8 +990,9 @@ fn object_store_backend(url: &Url, is_hdfs: bool) -> Result<ObjectStoreBackend, 
         // Custom libhdfs schemes may look like cloud URLs but retain their own range-read API.
         return Ok(ObjectStoreBackend::Other);
     }
-    let (scheme, _) =
-        ObjectStoreScheme::parse(url).map_err(|e| ExecutionError::GeneralError(e.to_string()))?;
+    // The parser quotes the URL it rejects.
+    let (scheme, _) = ObjectStoreScheme::parse(&without_credentials(url))
+        .map_err(|e| ExecutionError::GeneralError(e.to_string()))?;
     Ok(match scheme {
         ObjectStoreScheme::Local => ObjectStoreBackend::Local,
         ObjectStoreScheme::AmazonS3
@@ -1073,7 +1095,14 @@ pub(crate) fn prepare_object_store_with_config_hash(
             } else if is_azure_scheme(url.scheme()) {
                 objectstore::azure::create_store(url, &backend_configs)
             } else {
-                parse_url(url)
+                // The builders and the HTTP store quote the URL in their errors. None of them
+                // reads the password or query; an `az` URL's username is read as its container.
+                let url = if url.scheme() == "az" {
+                    without_secrets(url)
+                } else {
+                    without_credentials(url)
+                };
+                parse_url(&url)
             }
             .map_err(|e| ExecutionError::GeneralError(e.to_string()))?;
 
@@ -1198,6 +1227,27 @@ mod tests {
             ("gs://bucket/k.parquet", "", "", "gs://bucket", false),
             (abfss_path.as_str(), "", "", abfss, false),
             (abfs_path.as_str(), "", "", abfs, false),
+            (
+                "abfss://container:secret@account.dfs.core.windows.net/k.parquet",
+                "",
+                "",
+                abfss,
+                false,
+            ),
+            (
+                "abfss://container:secret@account.dfs.core.windows.net:8443/k.parquet",
+                "",
+                "",
+                "abfss://container@account.dfs.core.windows.net:8443",
+                false,
+            ),
+            (
+                "abfss://:secret@account.dfs.core.windows.net/k.parquet",
+                "",
+                "",
+                "abfss://account.dfs.core.windows.net",
+                false,
+            ),
             (
                 "wasbs://container@account.blob.core.windows.net/k.parquet",
                 "",
@@ -1341,68 +1391,37 @@ mod tests {
     /// ill-formed entry another batch uses stays hidden behind a null.
     #[test]
     fn referenced_dictionary_values_hides_unreferenced_entries() {
-        use super::referenced_dictionary_values;
-        use arrow::array::{Array, ArrayRef, BinaryArray};
+        use arrow::array::{Array, ArrayRef, BinaryArray, DictionaryArray, Int32Array};
         use arrow::buffer::NullBuffer;
+        use arrow::datatypes::Int32Type;
         use std::sync::Arc;
 
+        let select = |values: &ArrayRef, keys: Int32Array| {
+            let dictionary = DictionaryArray::<Int32Type>::new(keys, Arc::clone(values));
+            super::referenced_dictionary_values(&dictionary).unwrap()
+        };
         let wide = vec![0xFF; 86_016];
         let values: ArrayRef = Arc::new(BinaryArray::from(vec![
             b"normal".as_slice(),
             wide.as_slice(),
             b"other".as_slice(),
         ]));
-        let hidden = referenced_dictionary_values(&values, &[0, 2, 0], None).unwrap();
+        let hidden = select(&values, Int32Array::from(vec![0, 2, 0]));
         assert!(hidden.is_valid(0));
         assert!(hidden.is_null(1));
         assert!(hidden.is_valid(2));
 
         // A null key's entry doesn't count as referenced.
         let nulls = NullBuffer::from(vec![true, false, true]);
-        let hidden = referenced_dictionary_values(&values, &[0, 1, 0], Some(&nulls)).unwrap();
+        let hidden = select(&values, Int32Array::new(vec![0, 1, 0].into(), Some(nulls)));
         assert!(hidden.is_null(1));
 
         // Every entry referenced, or a small dictionary: the values are returned as they are.
-        let all = referenced_dictionary_values(&values, &[0, 1, 2], None).unwrap();
+        let all = select(&values, Int32Array::from(vec![0, 1, 2]));
         assert!(Arc::ptr_eq(&all, &values));
         let small: ArrayRef = Arc::new(BinaryArray::from(vec![b"a".as_slice(), b"b"]));
-        let same = referenced_dictionary_values(&small, &[0], None).unwrap();
+        let same = select(&small, Int32Array::from(vec![0]));
         assert!(Arc::ptr_eq(&same, &small));
-    }
-
-    /// The bytes a batch's keys expand a decoded dictionary to are counted from the decoded
-    /// values, so that a batch past what a string column holds is reported before `take`
-    /// overflows the offsets. The error itself needs a 2 GiB batch and is not exercised here.
-    #[test]
-    fn nested_dictionary_binary_to_string_counts_decoded_bytes() {
-        use super::{decoded_bytes, parquet_convert_array, SparkParquetOptions};
-        use arrow::array::{Array, ArrayRef, AsArray, BinaryArray, DictionaryArray, Int32Array};
-        use arrow::buffer::NullBuffer;
-        use arrow::datatypes::{DataType, Int32Type};
-        use datafusion_comet_spark_expr::EvalMode;
-        use std::sync::Arc;
-
-        let offsets = [0, 1 << 30, (1 << 30) + 5];
-        assert_eq!(decoded_bytes(&offsets, &[0, 0, 0], None), 3 << 30);
-        let nulls = NullBuffer::from(vec![true, false, true]);
-        assert_eq!(
-            decoded_bytes(&offsets, &[0, 0, 1], Some(&nulls)),
-            (1 << 30) + 5
-        );
-
-        // The expanded, decoded size is checked, not the input's: 8 keys that reference one
-        // 1 KiB entry decode to 24 KiB, which fits.
-        let wide = vec![0xFF; 1024];
-        let values = BinaryArray::from(vec![b"one".as_slice(), wide.as_slice()]);
-        let input: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::new(
-            Int32Array::from(vec![1; 8]),
-            Arc::new(values),
-        ));
-        let options = SparkParquetOptions::new(EvalMode::Legacy, "UTC");
-        let result = parquet_convert_array(input, &DataType::Utf8, &options).unwrap();
-        let strings = result.as_string::<i32>();
-        assert_eq!(strings.len(), 8);
-        assert_eq!(strings.value(7).len(), 3 * 1024);
     }
 
     /// Checks parser-backed I/O labels without constructing stores, including libhdfs overrides
@@ -1428,6 +1447,10 @@ mod tests {
             "http://example.com/path",
             "https://example.com/path",
             "https://account.blob.core.windows.net/container/path",
+            // Stripping the credentials before parsing must not change the class.
+            "s3://alice:SECRET@bucket/path?sig=SAS-MARKER",
+            "abfss://data:SECRET@acct.dfs.core.windows.net/path?sig=SAS-MARKER",
+            "https://alice:SECRET@account.blob.core.windows.net/container/path?sig=SAS-MARKER",
         ] {
             let url = url::Url::parse(address).unwrap();
             assert_eq!(
@@ -2040,6 +2063,252 @@ mod tests {
             &runtime.object_store(&url_b).unwrap(),
             &store_b
         ));
+    }
+
+    #[test]
+    fn object_store_authority_drops_only_the_abfs_password() {
+        for (url, expected) in [
+            (
+                "abfss://data:SECRET@acct.dfs.core.windows.net/p?sig=SAS-MARKER",
+                "data@acct.dfs.core.windows.net",
+            ),
+            (
+                "abfs://data@acct.dfs.core.windows.net:8443/p",
+                "data@acct.dfs.core.windows.net:8443",
+            ),
+            (
+                "abfss://:SECRET@acct.dfs.core.windows.net/p",
+                "acct.dfs.core.windows.net",
+            ),
+            (
+                "abfss+comet-0123456789abcdef-native://data:SECRET@acct.dfs.core.windows.net/",
+                "data@acct.dfs.core.windows.net",
+            ),
+            (
+                "s3://alice:SECRET@bucket:9000/k?sig=SAS-MARKER",
+                "bucket:9000",
+            ),
+            ("hdfs://nn:8020/t", "nn:8020"),
+        ] {
+            let parsed = url::Url::parse(url).unwrap();
+            assert_eq!(super::object_store_authority(&parsed), expected, "{url}");
+        }
+    }
+
+    #[test]
+    fn deregister_error_does_not_echo_the_password_or_query() {
+        use datafusion::execution::object_store::ObjectStoreRegistry;
+
+        let url = url::Url::parse("abfss://data:SECRET@acct.dfs.core.windows.net/p?sig=SAS-MARKER")
+            .unwrap();
+        let err = super::CometObjectStoreRegistry::default()
+            .deregister_store(&url)
+            .expect_err("nothing is registered")
+            .to_string();
+        for leaked in ["SECRET", "SAS-MARKER"] {
+            assert!(!err.contains(leaked), "{leaked} echoed: {err}");
+        }
+        assert!(
+            err.contains("abfss://data@acct.dfs.core.windows.net"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn prepare_errors_do_not_echo_userinfo_or_query() {
+        let runtime = Arc::new(RuntimeEnv::default());
+        let options = HashMap::from([
+            ("comet.azure.resolution".into(), "resolved".into()),
+            ("comet.azure.auth.type".into(), "SharedKey".into()),
+            ("fs.azure.account.key".into(), "c2VjcmV0".into()),
+        ]);
+        let errors: Vec<(String, &str)> = [
+            // The Azure builder recognises only public cloud and Fabric hosts.
+            (
+                "abfss://data:SECRET@acct.dfs.core.chinacloudapi.cn/x?sig=SAS-MARKER",
+                "URL did not match any known pattern",
+            ),
+            (
+                "foo://alice:SECRET@host/x?sig=SAS-MARKER",
+                "Unable to recognise URL",
+            ),
+            (
+                "s3a://alice:SECRET@bucket:notaport/x?sig=SAS-MARKER",
+                "invalid port number",
+            ),
+        ]
+        .into_iter()
+        .map(|(url, reason)| {
+            let err = prepare_object_store_with_configs(Arc::clone(&runtime), url.into(), &options)
+                .expect_err("the URL is rejected")
+                .to_string();
+            (err, reason)
+        })
+        .collect();
+        for (err, reason) in &errors {
+            assert!(err.contains(reason), "{err}");
+        }
+        assert!(
+            errors[2].0.contains("Error parsing s3a URL"),
+            "{}",
+            errors[2].0
+        );
+        let leaks: Vec<&String> = errors
+            .iter()
+            .map(|(err, _)| err)
+            .filter(|err| {
+                ["alice", "SECRET", "SAS-MARKER"]
+                    .iter()
+                    .any(|s| err.contains(s))
+            })
+            .collect();
+        assert!(leaks.is_empty(), "credentials echoed: {leaks:#?}");
+    }
+
+    /// object_store sends these hosts to the S3 and Azure builders by suffix, and the builders
+    /// reject the ones they cannot split, quoting the URL.
+    #[test]
+    fn store_builder_errors_do_not_echo_userinfo_or_query() {
+        let runtime = Arc::new(RuntimeEnv::default());
+        for (url, kept) in [
+            (
+                "https://alice:SECRET@x.foo.amazonaws.com/p?sig=SAS-MARKER",
+                "https://x.foo.amazonaws.com/p",
+            ),
+            (
+                "https://alice:SECRET@a.b.dfs.core.windows.net/p?sig=SAS-MARKER",
+                "https://a.b.dfs.core.windows.net/p",
+            ),
+            (
+                "az://alice:SECRET@acct.dfs.core.chinacloudapi.cn/p?sig=SAS-MARKER",
+                "az://alice@acct.dfs.core.chinacloudapi.cn/p",
+            ),
+        ] {
+            let err = prepare_object_store_with_configs(
+                Arc::clone(&runtime),
+                url.into(),
+                &HashMap::new(),
+            )
+            .expect_err("the builder rejects the host")
+            .to_string();
+            for leaked in ["SECRET", "SAS-MARKER"] {
+                assert!(!err.contains(leaked), "{leaked} echoed: {err}");
+            }
+            if !url.starts_with("az:") {
+                assert!(!err.contains("alice"), "alice echoed: {err}");
+            }
+            assert!(err.contains("URL did not match any known pattern"), "{err}");
+            assert!(err.contains(kept), "{err}");
+        }
+    }
+
+    /// The HTTP store quotes its URL in request errors. Plain http is refused before any request
+    /// is sent, so this needs no server.
+    #[tokio::test]
+    async fn http_store_errors_do_not_echo_userinfo_or_query() {
+        use object_store::ObjectStoreExt;
+
+        let host = "127.0.0.1:9";
+        let runtime = Arc::new(RuntimeEnv::default());
+        let (url, path, _) = prepare_object_store_with_configs(
+            Arc::clone(&runtime),
+            format!("http://alice:SECRET@{host}/f.parquet?sig=SAS-MARKER"),
+            &HashMap::new(),
+        )
+        .unwrap();
+        let err = runtime
+            .object_store(&url)
+            .unwrap()
+            .head(&path)
+            .await
+            .expect_err("plain http is not allowed")
+            .to_string();
+        object_store_cache()
+            .write()
+            .unwrap()
+            .retain(|(key, _, _), _| !key.contains(host));
+        for leaked in ["alice", "SECRET", "SAS-MARKER"] {
+            assert!(!err.contains(leaked), "{leaked} echoed: {err}");
+        }
+        assert!(err.contains("127.0.0.1"), "{err}");
+    }
+
+    /// The Azure builder reads the container of an `az` URL from its username.
+    #[test]
+    fn az_url_keeps_its_container() {
+        let host = "comet-az-container.dfs.core.windows.net";
+        let result = prepare_object_store_with_configs(
+            Arc::new(RuntimeEnv::default()),
+            format!("az://data:SECRET@{host}/p/f.parquet?sig=SAS-MARKER"),
+            &HashMap::new(),
+        );
+        object_store_cache()
+            .write()
+            .unwrap()
+            .retain(|(key, _, _), _| !key.contains(host));
+        assert!(result.is_ok(), "{:?}", result.err());
+    }
+
+    #[cfg(feature = "hdfs-opendal")]
+    #[test]
+    fn hostless_hdfs_url_error_names_only_the_scheme() {
+        let url = url::Url::parse("hdfs:///tmp/x?sig=SAS-MARKER").unwrap();
+        assert_eq!(url.host(), None);
+        let err = super::get_name_node_uri(&url).unwrap_err().to_string();
+        for leaked in ["SAS-MARKER", "/tmp/x"] {
+            assert!(!err.contains(leaked), "{leaked} echoed: {err}");
+        }
+        assert!(err.contains("hdfs://"), "{err}");
+        let url = url::Url::parse("hdfs://nn:8020/t").unwrap();
+        assert_eq!(super::get_name_node_uri(&url).unwrap(), "hdfs://nn:8020");
+    }
+
+    /// Credentials come from the configuration, so the key keeps the container but no password.
+    #[test]
+    fn abfs_password_stays_out_of_store_identity() {
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+
+        let host = "comet-password-identity.dfs.core.windows.net";
+        let options = HashMap::from([
+            ("comet.azure.resolution".into(), "resolved".into()),
+            ("comet.azure.auth.type".into(), "SharedKey".into()),
+            ("fs.azure.account.key".into(), "c2VjcmV0".into()),
+        ]);
+        let runtime = RuntimeEnvBuilder::new()
+            .with_object_store_registry(Arc::new(super::CometObjectStoreRegistry::default()))
+            .build_arc()
+            .unwrap();
+        let register = |password: &str| {
+            let (url, _, _) = prepare_object_store_with_configs(
+                Arc::clone(&runtime),
+                format!("abfss://data:{password}@{host}/p/file.parquet?sig=SAS-MARKER"),
+                &options,
+            )
+            .unwrap();
+            (url.clone(), runtime.object_store(&url).unwrap())
+        };
+
+        let (url, store) = register("SECRET");
+        for leaked in ["SECRET", "SAS-MARKER"] {
+            assert!(!url.as_str().contains(leaked), "{leaked} in {url}");
+        }
+        assert!(url.as_str().contains(&format!("://data@{host}")), "{url}");
+        let (other_url, other_store) = register("OTHER");
+        assert_eq!(other_url, url);
+        assert!(Arc::ptr_eq(&other_store, &store));
+
+        let keys: Vec<String> = object_store_cache()
+            .read()
+            .unwrap()
+            .keys()
+            .filter(|(key, _, _)| key.contains(host))
+            .map(|(key, _, _)| key.clone())
+            .collect();
+        object_store_cache()
+            .write()
+            .unwrap()
+            .retain(|(key, _, _), _| !key.contains(host));
+        assert_eq!(keys, vec![format!("abfss://data@{host}")]);
     }
 
     /// Parses the url, registers the object store, and returns a tuple of the object store url and object store path

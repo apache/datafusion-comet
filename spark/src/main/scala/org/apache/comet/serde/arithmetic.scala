@@ -21,7 +21,7 @@ package org.apache.comet.serde
 
 import scala.math.min
 
-import org.apache.spark.sql.catalyst.expressions.{Add, Attribute, BinaryArithmetic, Cast, Divide, EmptyRow, EqualTo, EvalMode, Expression, If, IntegralDivide, Literal, Multiply, Remainder, Round, Subtract, UnaryMinus}
+import org.apache.spark.sql.catalyst.expressions.{Add, Attribute, BinaryArithmetic, Cast, Divide, EmptyRow, EvalMode, Expression, IntegralDivide, Literal, Multiply, Remainder, Round, Subtract, UnaryMinus}
 import org.apache.spark.sql.types.{ByteType, DataType, DecimalType, DoubleType, FloatType, IntegerType, LongType, ShortType}
 
 import org.apache.comet.expressions.{CometCast, CometEvalMode}
@@ -64,15 +64,6 @@ trait MathBase {
     }
   }
 
-  def nullIfWhenPrimitive(expression: Expression): Expression = {
-    val zero = Literal.default(expression.dataType)
-    expression match {
-      case _: Literal if expression != zero => expression
-      case _ =>
-        If(EqualTo(expression, zero), Literal.create(null, expression.dataType), expression)
-    }
-  }
-
   def supportedDataType(dt: DataType): Boolean = dt match {
     case _: ByteType | _: ShortType | _: IntegerType | _: LongType | _: FloatType |
         _: DoubleType | _: DecimalType =>
@@ -88,19 +79,12 @@ trait MathBase {
       Unsupported(Some(s"Unsupported datatype $dt"))
     }
 
-  // Only `Divide` and `IntegralDivide` need this. `spark_decimal_div` computes its
-  // scale-alignment exponents in `u32`, so a negative scale wraps to roughly 4.29e9, clears the
-  // precision check, and sends the BigInt branch into `10.pow(~4.29e9)`. That is an unbounded
-  // allocation rather than an overflow, so it hangs rather than failing. `decimal_div` now
-  // rejects a negative scale up front, which makes that diagnosable, but there is still no
-  // usable native result, so division stays unsupported here.
+  // Divide and IntegralDivide fall back because the native division kernel rejects negative
+  // scales. Its unsigned scale arithmetic could otherwise request a huge power of ten (#5013).
   //
-  // `Add`, `Subtract`, `Multiply`, `Remainder` and `UnaryMinus` are deliberately not guarded.
-  // Their kernels scale-align by `10^(max_scale - s)`, which is never negative. What used to
-  // break them was the decimal width test in `PhysicalPlanner::create_binary_expr_with_options`
-  // and `create_modulo_expr`, where a negative scale underflowed a `u8` and panicked in a debug
-  // build. Both compute that width in `i16` now. They run natively on negative-scale decimals
-  // and are pinned by a regression test in `CometExpressionSuite`. See issue #5013.
+  // Add and Subtract stay native. The planner bypasses Arrow when precision - scale exceeds
+  // i8, and the wide kernel uses BigInt when alignment or rescaling can exceed i256 (#7810).
+  // Remainder still uses Arrow's rem kernel even after widening to Decimal256 (#7865).
   private[comet] val negScaleDecimalArithmeticReason: String =
     "Decimal division with negative scale is not supported natively"
 
@@ -290,14 +274,9 @@ object CometDivide extends CometExpressionSerde[Divide] with MathBase {
       expr: Divide,
       inputs: Seq[Attribute],
       binding: Boolean): Option[ExprOuterClass.Expr] = {
-    // Datafusion now throws an exception for dividing by zero
-    // See https://github.com/apache/arrow-datafusion/pull/6792
-    // For now, use NullIf to swap zeros with nulls.
-    val rightExpr =
-      if (expr.evalMode != EvalMode.ANSI) nullIfWhenPrimitive(expr.right) else expr.right
     createMathExpression(
       expr.left,
-      rightExpr,
+      expr.right,
       inputs,
       binding,
       expr.dataType,
@@ -328,9 +307,7 @@ object CometIntegralDivide extends CometExpressionSerde[IntegralDivide] with Mat
       if (expr.right.dataType.isInstanceOf[DecimalType]) expr.right
       else Cast(expr.right, DecimalType(19, 0))
 
-    val rightExpr = if (expr.evalMode != EvalMode.ANSI) nullIfWhenPrimitive(right) else right
-
-    val dataType = (left.dataType, rightExpr.dataType) match {
+    val dataType = (left.dataType, right.dataType) match {
       case (l: DecimalType, r: DecimalType) =>
         // copy from IntegralDivide.resultDecimalType
         val intDig = l.precision - l.scale + r.scale
@@ -340,7 +317,7 @@ object CometIntegralDivide extends CometExpressionSerde[IntegralDivide] with Mat
 
     val divideExpr = createMathExpression(
       left,
-      rightExpr,
+      right,
       inputs,
       binding,
       dataType,

@@ -262,6 +262,35 @@ class CometTaskMetricsSuite extends CometTestBase with AdaptiveSparkPlanHelper {
     assert(ctx.taskMetrics.inputMetrics.recordsRead == 0L)
   }
 
+  test("scan input metrics reported while the task runs are not counted again at completion") {
+    val bytes = new SQLMetric("bytes", -1L)
+    val rows = new SQLMetric("rows")
+    val scan = CometMetricNode(Map("bytes_scanned" -> bytes, "output_rows" -> rows))
+    // Native code publishes to the iterator's own instance of the tree, on the task thread.
+    val instance = scan.newInstance()
+    def publish(b: Long, r: Long): Unit =
+      instance.set_all_from_bytes(
+        nativeMetricUpdate(Map("bytes_scanned" -> b, "output_rows" -> r)).toByteArray)
+
+    val ctx = TaskContext.empty()
+    TaskContext.setTaskContext(ctx)
+    val whileRunning =
+      try {
+        scan.reportScanInputMetricsWhileRunning(ctx)
+        publish(64L, 8L)
+        // The iterator's close publishes the final values at task completion, before the report.
+        ctx.addTaskCompletionListener[Unit](_ => publish(100L, 10L))
+        (ctx.taskMetrics.inputMetrics.bytesRead, ctx.taskMetrics.inputMetrics.recordsRead)
+      } finally {
+        ctx.markTaskCompleted(None)
+        TaskContext.unset()
+      }
+
+    assert(whileRunning == ((64L, 8L)))
+    assert(ctx.taskMetrics.inputMetrics.bytesRead == 100L)
+    assert(ctx.taskMetrics.inputMetrics.recordsRead == 10L)
+  }
+
   test("native sort in a non-shuffle stage reports task-level disk spill metrics") {
     val expectedRecords = 20000L
     val compressibleValue = "non-shuffle-sort-spill-metrics-" * 8
@@ -307,6 +336,52 @@ class CometTaskMetricsSuite extends CometTestBase with AdaptiveSparkPlanHelper {
           // The native sort exposes no memory-spill counter, and no memory value may be
           // inferred from its disk bytes.
           assert(newStages.map(_.memoryBytesSpilled).sum == 0L)
+        }
+      }
+    }
+  }
+
+  test("native sort combines small shuffle blocks before it spills") {
+    val value = "sort-coalesce-input-" * 8
+    withTempPath { path =>
+      // 80 files, read as 80 scan partitions below, so the shuffle has 80 map tasks. A
+      // repartition in the query would not do: Spark collapses it into the one above it.
+      spark
+        .createDataFrame((0 until 40000).map(index => (index, value)))
+        .repartition(80)
+        .write
+        .parquet(path.getAbsolutePath)
+
+      withParquetTable(path.getAbsolutePath, "tbl") {
+        Seq(true, false).foreach { enabled =>
+          withSQLConf(
+            SQLConf.FILES_MAX_PARTITION_BYTES.key -> "1024",
+            SQLConf.FILES_OPEN_COST_IN_BYTES.key -> "1",
+            SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
+            CometConf.COMET_BATCH_SIZE.key -> "1024",
+            CometConf.COMET_OFFHEAP_MEMORY_POOL_FRACTION.key -> "0.002",
+            CometConf.COMET_RESPECT_DATAFUSION_CONFIGS.key -> "true",
+            "spark.comet.datafusion.execution.sort_spill_reservation_bytes" -> "65536",
+            CometConf.COMET_EXEC_SORT_COALESCE_INPUT_ENABLED.key -> enabled.toString) {
+            // 80 map tasks write to 2 partitions, so each sort task reads 80 blocks of about
+            // 250 rows, more than the input that passes through before combining starts.
+            val sorted = sql("SELECT * FROM tbl")
+              .repartition(2, $"_1")
+              .sortWithinPartitions($"_1".desc)
+            val (_, plan) = checkSparkAnswerAndOperator(sorted)
+            val sorts = collect(plan) { case sort: CometSortExec => sort }
+            assert(sorts.nonEmpty, s"Expected a native sort:\n$plan")
+            val spilled = sorts.map(_.metrics("spill_count").value).sum
+            assert(spilled > 0L, s"The sort did not spill (enabled=$enabled):\n$plan")
+            if (enabled) {
+              val combined = sorts.map(_.metrics("coalesced_input_batches").value).sum
+              assert(combined > 0L, s"The sort did not combine any input batches:\n$plan")
+            } else {
+              assert(
+                sorts.forall(!_.metrics.contains("coalesced_input_batches")),
+                s"The sort declared combining metrics while disabled:\n$plan")
+            }
+          }
         }
       }
     }
@@ -766,7 +841,9 @@ class CometTaskMetricsSuite extends CometTestBase with AdaptiveSparkPlanHelper {
         CometConf.COMET_SHUFFLE_COMPRESSION_CODEC.key -> "zstd",
         CometConf.COMET_SHUFFLE_NATIVE_MAX_BUFFER_BYTES.key -> "32k",
         CometConf.COMET_BATCH_SIZE.key -> "1024",
-        CometConf.COMET_OFFHEAP_MEMORY_POOL_FRACTION.key -> "0.002",
+        // About 1 MB per task, which a scan task's 4,000 rows overflow even though the idle
+        // shuffle writer above the sort takes no share.
+        CometConf.COMET_OFFHEAP_MEMORY_POOL_FRACTION.key -> "0.0005",
         CometConf.COMET_RESPECT_DATAFUSION_CONFIGS.key -> "true",
         "spark.comet.datafusion.execution.spill_compression" -> "zstd",
         "spark.comet.datafusion.execution.sort_spill_reservation_bytes" -> "65536",

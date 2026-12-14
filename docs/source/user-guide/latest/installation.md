@@ -47,15 +47,8 @@ Other versions may work well enough for development and evaluation purposes.
 
 Comet requires JDK 17 or later. JDK 11 is no longer supported as of the 1.1.0 release.
 
-```{warning}
-Spark 3.4 support is deprecated as of the 1.0.0 release and will be removed in a future release.
-Apache Spark's own SQL test suite no longer runs against Spark 3.4 automatically; it runs only on
-demand. We recommend moving to Spark 3.5 or later.
-```
-
 | Spark Version | Java Version | Scala Version | Comet Tests in CI | Spark SQL Tests in CI |
 | ------------- | ------------ | ------------- | ----------------- | --------------------- |
-| 3.4.3         | 17           | 2.12/2.13     | Nightly           | On demand             |
 | 3.5.9         | 17           | 2.12/2.13     | Nightly           | Nightly               |
 | 4.0.4         | 17/21        | 2.13          | Nightly           | Nightly               |
 | 4.1.3         | 17/21        | 2.13          | Before merge      | Before merge          |
@@ -65,9 +58,7 @@ Note that we do not test the full matrix of supported Java and Scala versions in
 
 "Before merge" in the table above means the suite must pass before a change is merged. "Nightly" means
 the suite runs once a day against the `main` branch, so a regression it finds is caught after the change
-has been merged rather than before. "On demand" means the suite does not run automatically at all. A
-contributor can still run it against an individual pull request, but Spark 3.4 is no longer covered by
-default.
+has been merged rather than before.
 
 Note that Comet may not fully work with proprietary forks of Apache Spark such as the Spark versions offered by
 Cloud Service Providers.
@@ -93,7 +84,6 @@ records the commit each snapshot was built from.
 
 The following artifacts are published:
 
-- `comet-spark-spark3.4_2.12`
 - `comet-spark-spark3.5_2.12`
 - `comet-spark-spark4.0_2.13`
 - `comet-spark-spark4.1_2.13`
@@ -133,8 +123,6 @@ repository describing your environment, and [build from source] for your target 
 
 Here are the direct links for downloading the Comet $COMET_VERSION jar file.
 
-- [Comet plugin for Spark 3.4 / Scala 2.12](https://repo1.maven.org/maven2/org/apache/datafusion/comet-spark-spark3.4_2.12/$COMET_VERSION/comet-spark-spark3.4_2.12-$COMET_VERSION.jar)
-- [Comet plugin for Spark 3.4 / Scala 2.13](https://repo1.maven.org/maven2/org/apache/datafusion/comet-spark-spark3.4_2.13/$COMET_VERSION/comet-spark-spark3.4_2.13-$COMET_VERSION.jar)
 - [Comet plugin for Spark 3.5 / Scala 2.12](https://repo1.maven.org/maven2/org/apache/datafusion/comet-spark-spark3.5_2.12/$COMET_VERSION/comet-spark-spark3.5_2.12-$COMET_VERSION.jar)
 - [Comet plugin for Spark 3.5 / Scala 2.13](https://repo1.maven.org/maven2/org/apache/datafusion/comet-spark-spark3.5_2.13/$COMET_VERSION/comet-spark-spark3.5_2.13-$COMET_VERSION.jar)
 - [Comet plugin for Spark 4.0 / Scala 2.13](https://repo1.maven.org/maven2/org/apache/datafusion/comet-spark-spark4.0_2.13/$COMET_VERSION/comet-spark-spark4.0_2.13-$COMET_VERSION.jar)
@@ -217,13 +205,13 @@ WARN CometExecRule: Comet cannot execute some parts of this plan natively (set s
    +-  LocalTableScan [COMET: Native support for operator LocalTableScanExec is disabled. Set spark.comet.exec.localTableScan.enabled=true to enable it.]
 ```
 
-On Spark 3.4 and 3.5 the native writer replaces the whole write command rather than just the
+On Spark 3.5 the native writer replaces the whole write command rather than just the
 per-task write, so the same message appears on `Execute InsertIntoHadoopFsRelationCommand` and
 names `DataWritingCommandExec`.
 
 Query the data from the test source and check:
 
-- INFO message shows the native Comet library has been initialized.
+- INFO message shows Comet's native library has been initialized.
 - The query plan reflects Comet operators being used for this query instead of Spark ones
 
 ```scala
@@ -282,7 +270,7 @@ Some cluster managers may require additional configuration, see <https://spark.a
 ### Memory tuning
 
 In addition to Apache Spark memory configuration parameters, Comet introduces additional parameters to configure memory
-allocation for native execution. See [Comet Memory Tuning](./tuning/memory.md) for details.
+allocation for Comet. See [Comet Memory Tuning](./tuning/memory.md) for details.
 
 ### Kryo serialization
 
@@ -293,7 +281,7 @@ If the application uses Kryo (`spark.serializer=org.apache.spark.serializer.Kryo
 --conf spark.kryo.registrator=org.apache.comet.CometKryoRegistrator
 ```
 
-Without it, any query that uses Comet's native broadcast exchange, which is enabled by default,
+Without it, any query that uses Comet's broadcast exchange, which is enabled by default,
 fails with Kryo's "Class is not registered" error, for example on the first broadcast hash join.
 Comet's [in-memory cache](in-memory-cache.md#kryo) format needs the same registrations, and while
 Kryo has not registered Comet's cached batch, Comet's plugin keeps caches in Spark's format. Set it

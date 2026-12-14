@@ -31,7 +31,7 @@ use arrow::datatypes::{
     Decimal128Type, Float32Type, Float64Type, Int16Type, Int32Type, Int64Type, Int8Type,
     TimestampMicrosecondType,
 };
-use num::{cast::AsPrimitive, Float, ToPrimitive};
+use num::{cast::AsPrimitive, Bounded, Float, ToPrimitive};
 use std::fmt::{self, Write};
 use std::sync::Arc;
 
@@ -109,37 +109,41 @@ fn float_timestamp_micros(val: f64) -> Option<i64> {
 }
 
 /// ANSI error for a value [`float_timestamp_micros`] rejected. NaN and infinity
-/// are `CAST_INVALID_INPUT` into TIMESTAMP. A finite value whose product does
-/// not fit is `CAST_OVERFLOW` into BIGINT. The source type is DOUBLE even when
-/// the array was float32, because the check runs after the widening.
+/// are `CAST_INVALID_INPUT` into TIMESTAMP, raised as `SparkDateTimeException`
+/// and spelled the way Spark prints a double (`NaN`, `Infinity`). A finite value
+/// whose product does not fit is `CAST_OVERFLOW` into BIGINT. The source type is
+/// DOUBLE even when the array was float32, because the check runs after the
+/// widening.
 fn float_timestamp_error(val: f64) -> SparkError {
     if val.is_nan() || val.is_infinite() {
-        SparkError::CastInvalidValue {
-            value: val.to_string(),
+        SparkError::InvalidInputInCastToDatetime {
+            value: double_sql_text(val),
             from_type: "DOUBLE".to_string(),
             to_type: "TIMESTAMP".to_string(),
         }
     } else {
         let micros = val * MICROS_PER_SECOND as f64;
         SparkError::CastOverFlow {
-            value: float_timestamp_overflow_text(micros),
+            value: double_sql_text(micros),
             from_type: "DOUBLE".to_string(),
             to_type: "BIGINT".to_string(),
         }
     }
 }
 
-fn float_timestamp_overflow_text(micros: f64) -> String {
-    if micros.is_infinite() {
-        if micros.is_sign_positive() {
+/// Text for a double in an error, which the JVM side parses back to a double. NaN and the
+/// infinities use Spark's spelling.
+fn double_sql_text(value: f64) -> String {
+    if value.is_infinite() {
+        if value.is_sign_positive() {
             "Infinity".to_string()
         } else {
             "-Infinity".to_string()
         }
-    } else if micros.is_nan() {
+    } else if value.is_nan() {
         "NaN".to_string()
     } else {
-        format!("{:e}", micros).to_uppercase() + "D"
+        format!("{:e}", value).to_uppercase() + "D"
     }
 }
 
@@ -577,48 +581,57 @@ macro_rules! cast_decimal_to_int16_down {
     }};
 }
 
-macro_rules! cast_decimal_to_int32_up {
-    (
-        $array:expr,
-        $eval_mode:expr,
-        $dest_array_type:ty,
-        $rust_dest_type:ty,
-        $dest_type_str:expr,
-        $max_dest_val:expr,
-        $precision:expr,
-        $scale:expr
-    ) => {{
-        let cast_array = $array
-            .as_any()
-            .downcast_ref::<Decimal128Array>()
-            .expect("Expected a Decimal128ArrayType");
+/// Accept the full signed range after truncation, except where Spark rounds an expanded
+/// decimal to INT_MIN - 1 through DOUBLE. A string cast can produce an expanded DECIMAL(18,7)
+/// even when a scan would produce a compact one. Arrow loses that distinction, so preserve
+/// the overflow for both, even though Spark accepts the compact value.
+///
+/// Spark versions with SPARK-60843 (4.5 and 5.0 development branches) truncate both
+/// representations exactly. When supporting those versions, bypass the rounding check.
+/// See <https://github.com/apache/datafusion-comet/issues/7866>.
+fn decimal_to_i32_ansi(value: i128, divisor: i128) -> Option<i32> {
+    let result = i32::try_from(value / divisor).ok()?;
+    // At INT_MIN the remainder is nonpositive, so adding the divisor gives the distance
+    // above INT_MIN - 1 in unscaled units. Half a DOUBLE ulp (2^-22) is included because
+    // the tie rounds to that integer. Below scale 7 the threshold is zero.
+    if result == i32::MIN && divisor + value % divisor <= divisor / (1 << 22) {
+        return None;
+    }
+    Some(result)
+}
 
-        let divisor = 10_i128.pow($scale as u32);
-        // `try_unary` only visits valid slots, so a value under a null is neither divided nor,
-        // in ANSI mode, checked for overflow. The legacy conversion cannot fail, but the division
-        // is most of the cost for decimals, so it uses `try_unary` too, with a closure that
-        // always returns `Ok`, instead of `unary`, which would divide the slots under nulls.
-        let output_array: $dest_array_type = match $eval_mode {
-            EvalMode::Ansi => cast_array.try_unary(|value| {
-                let truncated = value / divisor;
-                let is_overflow = truncated.abs() > $max_dest_val.into();
-                if is_overflow {
-                    return Err(cast_overflow(
-                        &format!(
-                            "{}BD",
-                            format_decimal_str(&value.to_string(), $precision as usize, $scale)
-                        ),
-                        &format!("DECIMAL({},{})", $precision, $scale),
-                        $dest_type_str,
-                    ));
-                }
-                Ok(truncated as $rust_dest_type)
-            })?,
-            _ => cast_array
-                .try_unary(|value| Ok::<_, SparkError>((value / divisor) as $rust_dest_type))?,
-        };
-        Ok(Arc::new(output_array) as ArrayRef)
-    }};
+/// Cast Decimal128 to INT or BIGINT. The ANSI conversion checks the truncated value
+/// against the destination type. BIGINT always truncates exactly, even in older Spark.
+/// Legacy casts wrap on overflow. TRY casts are handled by Arrow in `cast_array`.
+fn cast_decimal_to_int32_up<T: ArrowPrimitiveType>(
+    array: &dyn Array,
+    eval_mode: EvalMode,
+    dest_type: &str,
+    ansi_cast: impl Fn(i128, i128) -> Option<T::Native>,
+) -> SparkResult<ArrayRef>
+where
+    i128: AsPrimitive<T::Native>,
+{
+    let array = array.as_primitive::<Decimal128Type>();
+    let precision = array.precision();
+    let scale = array.scale();
+    let divisor = 10_i128.pow(scale as u32);
+    // Skip null slots in both modes. Their payloads could raise spurious ANSI errors,
+    // and even in legacy mode the division is expensive.
+    let output: PrimitiveArray<T> = match eval_mode {
+        EvalMode::Ansi => array.try_unary(|value| {
+            ansi_cast(value, divisor).ok_or_else(|| {
+                let decimal = format_decimal_str(&value.to_string(), precision as usize, scale);
+                cast_overflow(
+                    &format!("{decimal}BD"),
+                    &format!("DECIMAL({precision},{scale})"),
+                    dest_type,
+                )
+            })
+        })?,
+        _ => array.try_unary(|value| Ok::<_, SparkError>((value / divisor).as_()))?,
+    };
+    Ok(Arc::new(output))
 }
 
 /// Casts a Decimal128 array to string using Java's BigDecimal.toString() semantics,
@@ -769,7 +782,7 @@ fn cast_int_to_decimal128_internal<T>(
 ) -> SparkResult<ArrayRef>
 where
     T: ArrowPrimitiveType,
-    T::Native: Into<i128>,
+    T::Native: Into<i128> + Bounded,
 {
     let multiplier = 10_i128.pow(scale as u32);
 
@@ -779,6 +792,17 @@ where
         v.checked_mul(multiplier)
             .filter(|scaled| is_validate_decimal_precision(*scaled, precision))
     };
+
+    // When both ends of the input type fit, no value can overflow in any eval mode, so one
+    // branch-free `unary` pass replaces the per-row check. It also scales the slots under nulls,
+    // which is safe because they hold values of the same type, and keeps the input null buffer.
+    if fits(T::Native::min_value().into()).is_some()
+        && fits(T::Native::max_value().into()).is_some()
+    {
+        let result: Decimal128Array =
+            array.unary::<_, Decimal128Type>(|v| Into::<i128>::into(v) * multiplier);
+        return Ok(Arc::new(result.with_precision_and_scale(precision, scale)?));
+    }
 
     // Single vectorized pass: a value that overflows the multiply or does not fit the output
     // precision maps to null. `unary_opt` only applies the closure to non-null slots and carries
@@ -950,7 +974,8 @@ pub(crate) fn decimal128_to_f64(unscaled: i128, scale: i8) -> f64 {
     // Fast path (also Java's): when the unscaled value and the power of ten are both exact
     // doubles, a single IEEE division or multiplication is correctly rounded.
     if unscaled.unsigned_abs() <= F64_EXACT_INT_LIMIT {
-        let m = unscaled as f64;
+        // The exactness bound also lets us use a native-width integer conversion.
+        let m = (unscaled as i64) as f64;
         match scale {
             1..=22 => return m / F64_EXACT_POW10[scale as usize],
             -22..=-1 => return m * F64_EXACT_POW10[scale.unsigned_abs() as usize],
@@ -972,7 +997,8 @@ pub(crate) fn decimal128_to_f32(unscaled: i128, scale: i8) -> f32 {
     }
 
     if unscaled.unsigned_abs() <= F32_EXACT_INT_LIMIT {
-        let m = unscaled as f32;
+        // The exactness bound also lets us use a native-width integer conversion.
+        let m = (unscaled as i32) as f32;
         match scale {
             1..=10 => return m / F32_EXACT_POW10[scale as usize],
             -10..=-1 => return m * F32_EXACT_POW10[scale.unsigned_abs() as usize],
@@ -1056,6 +1082,9 @@ where
     // digits are. The slack generously covers the same scaling error that TIE_GUARD below
     // bounds, so borderline values still take the exact path.
     let overflow_bound = 10_f64.powi(precision as i32) * (1.0 + 1e-12);
+    // Up to precision 18 the bound above keeps a rounded value below 2^63, so it converts
+    // through `i64`, one instruction, instead of the library call `to_i128` makes.
+    let fits_i64 = precision <= 18;
 
     // A value with no decimal form (NaN / infinity) or that does not fit the output
     // precision maps to null. `unary_opt` only applies the closure to non-null slots and
@@ -1080,9 +1109,13 @@ where
         const TIE_GUARD: f64 = 3.552713678800501e-15; // 2^-48
         let r = x.round();
         if (x - r).abs() + x.abs() * TIE_GUARD < 0.5 {
-            return r
-                .to_i128()
-                .filter(|u| is_validate_decimal_precision(*u, precision));
+            // `r` is finite here: NaN fails the comparison above.
+            let unscaled = if fits_i64 {
+                Some(r as i64 as i128)
+            } else {
+                r.to_i128()
+            };
+            return unscaled.filter(|u| is_validate_decimal_precision(*u, precision));
         }
         float_to_decimal128(f, precision, scale)
     });
@@ -1281,29 +1314,13 @@ pub(crate) fn spark_cast_nonintegral_numeric_to_integral(
                 array, eval_mode, Int16Array, i16, "SMALLINT", *precision, *scale
             )
         }
-        (DataType::Decimal128(precision, scale), DataType::Int32) => {
-            cast_decimal_to_int32_up!(
-                array,
-                eval_mode,
-                Int32Array,
-                i32,
-                "INT",
-                i32::MAX,
-                *precision,
-                *scale
-            )
+        (DataType::Decimal128(_, _), DataType::Int32) => {
+            cast_decimal_to_int32_up::<Int32Type>(array, eval_mode, "INT", decimal_to_i32_ansi)
         }
-        (DataType::Decimal128(precision, scale), DataType::Int64) => {
-            cast_decimal_to_int32_up!(
-                array,
-                eval_mode,
-                Int64Array,
-                i64,
-                "BIGINT",
-                i64::MAX,
-                *precision,
-                *scale
-            )
+        (DataType::Decimal128(_, _), DataType::Int64) => {
+            cast_decimal_to_int32_up::<Int64Type>(array, eval_mode, "BIGINT", |value, divisor| {
+                i64::try_from(value / divisor).ok()
+            })
         }
         _ => unreachable!(
             "{}",
@@ -2009,6 +2026,92 @@ mod tests {
     }
 
     #[test]
+    fn test_cast_int_to_decimal128_whole_range_fits_in_every_mode() {
+        // DECIMAL(3, 0) holds every TINYINT and DECIMAL(19, 0) every BIGINT, so the batch takes
+        // the branch-free path: the extremes scale exactly, nulls stay null and ANSI never raises.
+        for eval_mode in [EvalMode::Legacy, EvalMode::Try, EvalMode::Ansi] {
+            let array: ArrayRef = Arc::new(Int8Array::from(vec![
+                Some(i8::MIN),
+                None,
+                Some(0),
+                Some(i8::MAX),
+            ]));
+            let result = cast_int_to_decimal128(
+                &array,
+                eval_mode,
+                &DataType::Int8,
+                &DataType::Decimal128(3, 0),
+                3,
+                0,
+            )
+            .unwrap();
+            let d = result.as_primitive::<Decimal128Type>();
+            assert_eq!(d.value(0), -128, "{eval_mode:?}");
+            assert!(d.is_null(1), "{eval_mode:?}");
+            assert_eq!(d.value(2), 0, "{eval_mode:?}");
+            assert_eq!(d.value(3), 127, "{eval_mode:?}");
+            assert_eq!(d.data_type(), &DataType::Decimal128(3, 0));
+
+            let array: ArrayRef = Arc::new(Int64Array::from(vec![Some(i64::MIN), Some(i64::MAX)]));
+            let result = cast_int_to_decimal128(
+                &array,
+                eval_mode,
+                &DataType::Int64,
+                &DataType::Decimal128(23, 4),
+                23,
+                4,
+            )
+            .unwrap();
+            let d = result.as_primitive::<Decimal128Type>();
+            assert_eq!(d.value(0), i64::MIN as i128 * 10_000, "{eval_mode:?}");
+            assert_eq!(d.value(1), i64::MAX as i128 * 10_000, "{eval_mode:?}");
+        }
+    }
+
+    #[test]
+    fn test_cast_int_to_decimal128_one_digit_short_keeps_per_row_check() {
+        // DECIMAL(2, 0) cannot hold -128 or 127, so the per-row check still runs: values that fit
+        // convert, the ones that don't become null (LEGACY, TRY) or raise (ANSI).
+        let array: ArrayRef = Arc::new(Int8Array::from(vec![Some(99), Some(127), None, Some(-99)]));
+        for eval_mode in [EvalMode::Legacy, EvalMode::Try] {
+            let result = cast_int_to_decimal128(
+                &array,
+                eval_mode,
+                &DataType::Int8,
+                &DataType::Decimal128(2, 0),
+                2,
+                0,
+            )
+            .unwrap();
+            let d = result.as_primitive::<Decimal128Type>();
+            assert_eq!(d.value(0), 99, "{eval_mode:?}");
+            assert!(d.is_null(1), "{eval_mode:?}");
+            assert!(d.is_null(2), "{eval_mode:?}");
+            assert_eq!(d.value(3), -99, "{eval_mode:?}");
+        }
+        let err = cast_int_to_decimal128(
+            &array,
+            EvalMode::Ansi,
+            &DataType::Int8,
+            &DataType::Decimal128(2, 0),
+            2,
+            0,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SparkError::NumericValueOutOfRange {
+                    ref value,
+                    precision: 2,
+                    scale: 0
+                } if value == "127"
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
     fn test_cast_int_to_timestamp() {
         let timezones: [Option<Arc<str>>; 6] = [
             Some(Arc::from("UTC")),
@@ -2224,6 +2327,13 @@ mod tests {
                 -(magnitude as i128)
             };
             cases.push((unscaled, rng.random_range(-30_i8..=38)));
+        }
+        for limit in [1_i128 << 24, 1_i128 << 53] {
+            for value in [limit - 1, limit, limit + 1] {
+                for scale in [-2, 2] {
+                    cases.extend([(value, scale), (-value, scale)]);
+                }
+            }
         }
         // Values around the fast-path limits, where a wrong bound would show up.
         for _ in 0..10_000 {
@@ -2946,17 +3056,36 @@ mod tests {
     }
 
     #[test]
-    fn test_cast_float_invalid_from_type_is_double() {
+    fn test_cast_float_invalid_is_datetime_error() {
         let tz = Some(Arc::from("UTC"));
-        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let array: ArrayRef = Arc::new(Float64Array::from(vec![Some(value)]));
-            let err = cast_float_to_timestamp(&array, &tz, EvalMode::Ansi).unwrap_err();
-            let from_type = match err {
-                SparkError::CastInvalidValue { from_type, .. }
-                | SparkError::InvalidInputInCastToDatetime { from_type, .. } => from_type,
-                other => panic!("expected an invalid-input error, got {other:?}"),
-            };
-            assert_eq!(from_type, "DOUBLE");
+        let cases: [(ArrayRef, &str); 4] = [
+            (Arc::new(Float64Array::from(vec![f64::NAN])), "NaN"),
+            (
+                Arc::new(Float64Array::from(vec![f64::INFINITY])),
+                "Infinity",
+            ),
+            (
+                Arc::new(Float64Array::from(vec![f64::NEG_INFINITY])),
+                "-Infinity",
+            ),
+            (
+                Arc::new(Float32Array::from(vec![f32::INFINITY])),
+                "Infinity",
+            ),
+        ];
+        for (array, expected) in cases {
+            match cast_float_to_timestamp(&array, &tz, EvalMode::Ansi).unwrap_err() {
+                SparkError::InvalidInputInCastToDatetime {
+                    value,
+                    from_type,
+                    to_type,
+                } => {
+                    assert_eq!(value, expected);
+                    assert_eq!(from_type, "DOUBLE");
+                    assert_eq!(to_type, "TIMESTAMP");
+                }
+                other => panic!("expected InvalidInputInCastToDatetime, got {other:?}"),
+            }
         }
     }
 
@@ -2976,5 +3105,44 @@ mod tests {
         let array: ArrayRef = Arc::new(Float64Array::from(vec![Some(1.5e-6), Some(-1.5e-6)]));
         let out = cast_float_to_timestamp(&array, &tz, EvalMode::Ansi).unwrap();
         assert_ts(&out, &[Some(1), Some(-1)], Some("UTC"));
+    }
+
+    #[test]
+    fn test_cast_float_to_decimal_i64_path_matches_i128_path() {
+        // Precision 18 rounds through `i64` and precision 19 still through `to_i128`; wherever the
+        // value fits both, the unscaled results must agree, up to the edge of precision 18.
+        let mut inputs = vec![
+            0.0,
+            -0.0,
+            0.5,
+            -0.5,
+            1.5,
+            -2.5,
+            99_999_999_999_999.99,
+            -99_999_999_999_999.99,
+            1e14,
+            999_999_999_999_999.9,
+        ];
+        let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+        for _ in 0..10_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            inputs.push((x as i64 as f64) / 1e5);
+        }
+        for scale in [0i8, 4] {
+            let array: ArrayRef = Arc::new(Float64Array::from(inputs.clone()));
+            let narrow = cast_float64_to_decimal128(&array, 18, scale, EvalMode::Legacy).unwrap();
+            let wide = cast_float64_to_decimal128(&array, 19, scale, EvalMode::Legacy).unwrap();
+            let (narrow, wide) = (
+                narrow.as_primitive::<Decimal128Type>(),
+                wide.as_primitive::<Decimal128Type>(),
+            );
+            for (i, input) in inputs.iter().enumerate() {
+                if !narrow.is_null(i) {
+                    assert_eq!(narrow.value(i), wide.value(i), "{input} at scale {scale}");
+                }
+            }
+        }
     }
 }

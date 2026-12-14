@@ -29,6 +29,7 @@ import org.apache.spark.{ExecutorLostFailure, ShuffleDependency, SparkConf, Task
 import org.apache.spark.scheduler.OutputCommitCoordinator
 import org.apache.spark.shuffle.{BaseShuffleHandle, ShuffleBlockResolver, ShuffleHandle, ShuffleManager, ShuffleReader, ShuffleReadMetricsReporter, ShuffleWriteMetricsReporter, ShuffleWriter}
 import org.apache.spark.sql.comet.{NativeScanPlanDataInjector, PlanDataInjector}
+import org.apache.spark.sql.comet.shims.ShimBlockingShuffleManager
 
 import org.apache.comet.serde.OperatorOuterClass
 
@@ -49,7 +50,7 @@ class CometCelebornShuffleManagerSuite extends AnyFunSuite {
     def shuffleFallbackPartitionThreshold(): Long = partitionThreshold
   }
 
-  private class RecordingShuffleManager extends ShuffleManager {
+  private class RecordingShuffleManager extends ShimBlockingShuffleManager {
 
     val returnedHandle: ShuffleHandle = new BaseShuffleHandle[Any, Any, Any](31, null)
 
@@ -293,7 +294,7 @@ class CometCelebornShuffleManagerSuite extends AnyFunSuite {
         val original = coordinator.claimMapAttempt(ClaimCelebornMapAttempt(12, stageId, 0, 0, 0))
         assert(original.authorized)
 
-        // Spark 3.4 calls stageFailed when taskCompleted matches an authorized file committer.
+        // Spark calls stageFailed when taskCompleted matches an authorized file committer.
         // Keeping that slot empty also covers executor loss, where no task-side cleanup can run.
         assert(sparkCommitOwners(sparkCoordinator, stageId).forall(_ == null))
         completeFailedAttempt(sparkCoordinator, stageId, 0, 0, 0, reason)

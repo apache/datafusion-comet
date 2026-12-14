@@ -31,8 +31,10 @@ use opendal::Operator;
 #[cfg(feature = "hdfs-opendal")]
 use std::io::Cursor;
 
+use crate::execution::operators::RedactedValues;
 use crate::jvm_bridge::OutputStreamSink;
 use crate::parquet::datetime_rebase::SPARK_VERSION_METADATA_KEY;
+use crate::parquet::objectstore::url_redaction::{without_credentials, without_secrets};
 use crate::parquet::parquet_support::is_hdfs_scheme;
 #[cfg(feature = "hdfs-opendal")]
 use crate::parquet::parquet_support::{create_hdfs_operator, prepare_object_store_with_configs};
@@ -354,7 +356,6 @@ impl Write for OutputStreamWriter {
 }
 
 /// Parquet writer operator that writes input batches to a Parquet file
-#[derive(Debug)]
 pub struct ParquetWriterExec {
     /// Input execution plan
     input: Arc<dyn ExecutionPlan>,
@@ -568,6 +569,48 @@ impl ParquetWriterExec {
                 "Unsupported storage scheme in path: {}",
                 output_file_path
             )))
+        }
+    }
+}
+
+impl Debug for ParquetWriterExec {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ParquetWriterExec")
+            .field("input", &self.input)
+            .field("output_path", &RedactedPath(&self.output_path))
+            .field("compression", &self.compression)
+            .field("partition_id", &self.partition_id)
+            .field("column_names", &self.column_names)
+            .field("output_schema", &self.output_schema)
+            .field("spark_version", &self.spark_version)
+            .field(
+                "object_store_options",
+                &RedactedValues(&self.object_store_options),
+            )
+            .field("output_stream", &self.output_stream)
+            .field("metrics", &self.metrics)
+            .field("cache", &self.cache)
+            .finish()
+    }
+}
+
+/// Drops the password and query, which can hold a secret or SAS token, and the username, which
+/// can be an access key ID, except for Azure schemes, where it is the container.
+struct RedactedPath<'a>(&'a str);
+
+impl Debug for RedactedPath<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match Url::parse(self.0) {
+            Ok(url) => {
+                let url = if matches!(url.scheme(), "abfs" | "abfss" | "wasb" | "wasbs" | "az") {
+                    without_secrets(&url)
+                } else {
+                    without_credentials(&url)
+                };
+                Debug::fmt(url.as_str(), f)
+            }
+            // Credentials cannot be stripped from a path that does not parse.
+            Err(_) => f.write_str("<unparseable>"),
         }
     }
 }
@@ -1416,6 +1459,54 @@ mod tests {
             1,
             "the writer wrote to a failed stream"
         );
+    }
+
+    #[test]
+    fn test_parquet_writer_debug_redacts_credentials() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, true)]));
+        for (path, expected) in [
+            (
+                "s3a://AKIDEXAMPLE:s3cretpw@bucket/part-00000.parquet?sig=sastoken#fragsecret",
+                "\"s3a://bucket/part-00000.parquet\"",
+            ),
+            (
+                "abfss://container:s3cretpw@account.dfs.core.windows.net/x?sig=sastoken",
+                "\"abfss://container@account.dfs.core.windows.net/x\"",
+            ),
+            (
+                "s3a://AKIDEXAMPLE:s3cretpw@host:notaport/part.parquet",
+                "<unparseable>",
+            ),
+        ] {
+            let memory_source = MemorySourceConfig::try_new(&[vec![]], Arc::clone(&schema), None)?;
+            let writer = ParquetWriterExec::try_new(
+                Arc::new(DataSourceExec::new(Arc::new(memory_source))),
+                path.to_string(),
+                ParquetCompression::None,
+                0,
+                vec!["id".to_string()],
+                None,
+                HashMap::from([("fs.s3a.secret.key".to_string(), "supersecret".to_string())]),
+            )?;
+
+            let debug = format!("{writer:?}");
+            assert!(
+                debug.contains(&format!("output_path: {expected}")),
+                "{debug}"
+            );
+            assert!(debug.contains("fs.s3a.secret.key"), "{debug}");
+            for secret in [
+                "AKIDEXAMPLE",
+                "s3cretpw",
+                "sastoken",
+                "fragsecret",
+                "supersecret",
+            ] {
+                assert!(!debug.contains(secret), "{debug}");
+            }
+        }
+
+        Ok(())
     }
 
     #[tokio::test]

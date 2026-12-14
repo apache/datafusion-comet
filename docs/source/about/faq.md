@@ -26,11 +26,11 @@ answered here, see [Where can I ask questions or report bugs?](#where-can-i-ask-
 
 ### How does Comet compare to other open-source Spark accelerators?
 
-Several open-source projects speed up Spark by running query plans in native code. They differ in
-the engine they build on and the hardware they need.
+Several open-source projects speed up Spark by running query plans in engines outside the JVM. They
+differ in the engine they build on and the hardware they need.
 
 - [Apache Gluten](https://gluten.apache.org/) is the closest to Comet in design: a Spark plugin that
-  passes the parts of a plan it supports to a native engine, such as the C++ engine Velox. See
+  passes the parts of a plan it supports to a C++ engine, such as Velox. See
   [Comparison of Comet and Gluten](gluten_comparison.md).
 - [Apache Auron (incubating)](https://auron.apache.org/), formerly Blaze, is also a Spark plugin
   built on DataFusion. Comet is developed within the DataFusion project itself.
@@ -52,7 +52,7 @@ not documented, please [file an issue](https://github.com/apache/datafusion-come
 
 ### Which Spark and Java versions does Comet support?
 
-Spark 3.4, 3.5, 4.0, 4.1, and 4.2, on Java 17 or later. Spark 3.4 is deprecated. The
+Spark 3.5, 4.0, 4.1, and 4.2, on Java 17 or later. The
 [installation guide](../user-guide/latest/installation.md#supported-spark-versions) lists the exact
 Spark, Java, and Scala versions, and the
 [Spark Version Compatibility](../user-guide/latest/compatibility/spark-versions.md) page lists known
@@ -83,6 +83,10 @@ includes AVX2, on amd64, and Arm Neoverse N1 or newer cores on arm64. If Comet c
 (illegal instruction), the CPU is older than that. Build Comet from source for it, and please
 [open an issue](https://github.com/apache/datafusion-comet/issues) describing your environment.
 
+The jars use the jemalloc allocator, built for 4 KiB memory pages, and fail on arm64 kernels that
+use 64 KiB pages, such as the kernel of RHEL 8. On those machines,
+[build Comet from source](../user-guide/latest/source.md#building-with-the-jemalloc-allocator).
+
 A jar you build yourself is smaller than the published one because it contains the native library
 for one platform only.
 
@@ -90,7 +94,7 @@ for one platform only.
 
 ### Why do I get a `ClassNotFoundException` for `CometShuffleManager`?
 
-Spark could not find the Comet jar when it created the shuffle manager. On Spark 3.4 and 3.5,
+Spark could not find the Comet jar when it created the shuffle manager. On Spark 3.5,
 executors create the shuffle manager before they load jars passed with `--jars` or `--packages`, so
 the jar must be on the startup classpath. Either copy it into `$SPARK_HOME/jars` on every machine, or
 set `spark.driver.extraClassPath` and `spark.executor.extraClassPath` to its path, as the
@@ -103,10 +107,10 @@ driver or an executor.
 ### How much memory does Comet need?
 
 Comet needs Spark's off-heap memory: without `spark.memory.offHeap.enabled=true`, Comet disables
-itself and logs a warning. Comet's native operators share the off-heap pool, sized by
-`spark.memory.offHeap.size`, with Spark. When the pool runs out, operators that can spill, such as
-sorts, aggregations, and shuffle writes, spill to disk, and operators that cannot spill fail the
-task.
+itself and logs a warning. Comet's Rust-implemented operators and its JVM shuffle share the
+off-heap pool, sized by `spark.memory.offHeap.size`, with Spark. When the pool runs out, operators
+that can spill, such as sorts, aggregations, and shuffle writes, spill to disk, and operators that
+cannot spill fail the task.
 
 Comet also uses memory that the pool does not track, which has to fit in
 `spark.executor.memoryOverhead`. If the cluster manager kills executors for exceeding their memory
@@ -129,9 +133,11 @@ Common causes of a small speedup are:
   [Reducing Row/Columnar Conversion Overhead](../user-guide/latest/tuning/transitions.md).
 - **Comet's shuffle manager is not set.** If `spark.shuffle.manager` does not name Comet's shuffle
   manager, Comet disables itself and logs a warning, unless `spark.comet.shuffle.enabled=false`, in
-  which case Comet runs but every shuffle runs in Spark. See
+  which case Comet runs but every shuffle runs in Spark. On Spark 4.0 and later, `CometPlugin` sets
+  the manager when the application leaves `spark.shuffle.manager` unset, so this applies there only
+  when the application names another manager. On Spark 3.5 the application must set it. See
   [Shuffle Tuning](../user-guide/latest/tuning/shuffle.md).
-- **Too little memory.** Native operators spill to disk when the off-heap pool is too small. See
+- **Too little memory.** Comet's operators spill to disk when the off-heap pool is too small. See
   [Memory Tuning](../user-guide/latest/tuning/memory.md).
 - **Little computation to accelerate.** Queries that spend most of their time reading from storage,
   listing files, or planning, or that process little data, have less to gain.
@@ -173,7 +179,7 @@ the code generator instead.
 
 If you have a use case that a function of one row handles poorly, such as working on the UTF-8 bytes
 of strings or calling a library that processes whole batches, please describe it in
-[#6694](https://github.com/apache/datafusion-comet/issues/6694). For native speed, see the
+[#6694](https://github.com/apache/datafusion-comet/issues/6694). To run a function in Rust, see the
 experimental [Rust UDF API](../user-guide/latest/rust_udfs.md).
 
 ### Does Comet support Structured Streaming?

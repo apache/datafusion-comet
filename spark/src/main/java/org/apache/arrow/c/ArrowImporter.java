@@ -60,6 +60,7 @@ public class ArrowImporter {
       vector = field.createVector(allocator);
       ArrayImporter importer = new ArrayImporter(allocator, vector, provider);
       importer.importArray(array);
+      array.close();
       return vector;
     } catch (RuntimeException | Error failure) {
       if (vector != null) {
@@ -68,11 +69,14 @@ public class ArrowImporter {
       if (field != null) {
         closeDictionaries(field, provider, failure);
       }
-      // ArrayImporter.importArray moves the array into a copy it owns and closes the source
-      // before doImport can fail, so a closed array means the importer already took it and
-      // releasing it again would be a double release.
+      // ArrayImporter.importArray moves the array into a copy it owns and marks the source released
+      // before doImport can fail. Releasing a moved array again would be a double release, but the
+      // struct itself is still ours to close.
       if (!array.isClosed()) {
-        AutoCloseables.close(failure, array::release, array);
+        if (array.snapshot().release != NativeUtil.NULL) {
+          AutoCloseables.close(failure, array::release);
+        }
+        AutoCloseables.close(failure, array);
       }
       throw failure;
     }

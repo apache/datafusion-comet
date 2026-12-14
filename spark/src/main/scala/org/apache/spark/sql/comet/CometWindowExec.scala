@@ -36,7 +36,7 @@ import org.apache.comet.{CometConf, ConfigEntry}
 import org.apache.comet.CometSparkSessionExtensions.withFallbackReason
 import org.apache.comet.serde.{AggSerde, CometOperatorSerde, CometSortOrder, LiteralOuterClass, OperatorOuterClass}
 import org.apache.comet.serde.OperatorOuterClass.Operator
-import org.apache.comet.serde.QueryPlanSerde.{aggExprToProto, exprToProto, liftFallbackReasons, scalarFunctionExprToProto, serializeDataType}
+import org.apache.comet.serde.QueryPlanSerde.{aggExprToProto, exprToProto, hasNonDefaultStringCollation, liftFallbackReasons, scalarFunctionExprToProto, serializeDataType}
 
 object CometWindowExec extends CometOperatorSerde[WindowExec] {
 
@@ -75,16 +75,68 @@ object CometWindowExec extends CometOperatorSerde[WindowExec] {
         }
     }
 
+    // Spark plans no sort below the window when its input already reports the order the window
+    // needs. The native window relies on that order only when mayReportFalseOrder trusts it. A
+    // window that runs in Spark over a doubted order gets its input sorted again by
+    // CometExecRule, since Spark's window would trust that order too.
+    val requiredOrdering = op.requiredChildOrdering.head
+    val trustsInputOrder =
+      SortOrder.orderingSatisfies(op.child.outputOrdering, requiredOrdering) &&
+        !CometHashJoinExec.mayReportFalseInputOrder(op.child)
+
+    // The native window finds partitions and peers by comparing keys byte by byte, so it would
+    // tell apart collated strings that Spark treats as equal, as CometWindowGroupLimitExec notes.
+    val collated = (op.partitionSpec ++ op.orderSpec.map(_.child))
+      .filter(key => hasNonDefaultStringCollation(key.dataType))
+    if (collated.nonEmpty) {
+      withFallbackReason(
+        op,
+        collated
+          .map(_.sql)
+          .mkString("Window: non-default string collation on key(s): ", ", ", ""))
+      return None
+    }
+
+    // Without partition keys the native window checks no order at all, so over a doubted order it
+    // would compute over rows that may be out of order. With partition keys it rejects an input
+    // whose order it cannot see.
+    if (op.partitionSpec.isEmpty && op.orderSpec.nonEmpty && !trustsInputOrder) {
+      withFallbackReason(
+        op,
+        "the order of the window's input, which Spark relies on, may be false")
+      return None
+    }
+
     val partitionExprs = op.partitionSpec.map(exprToProto(_, op.child.output))
 
     val sortOrders = op.orderSpec.map(exprToProto(_, op.child.output))
 
     if (windowExprProto.forall(_.isDefined) && partitionExprs.forall(_.isDefined)
       && sortOrders.forall(_.isDefined)) {
+      // Rows from the JVM arrive through a ScanExec that declares no order. Send the partition
+      // keys' order, the only one the native window checks, for the planner to declare (see
+      // SortedInputExec).
+      val inputSortOrders =
+        if (op.partitionSpec.nonEmpty && trustsInputOrder) {
+          val partitionKeys = requiredOrdering.take(op.partitionSpec.length)
+          val orders = partitionKeys.flatMap(exprToProto(_, op.child.output))
+          if (orders.length < partitionKeys.length) {
+            withFallbackReason(
+              op,
+              "the order of the window's input, which Spark relies on, cannot be expressed " +
+                "natively")
+            return None
+          }
+          orders
+        } else {
+          Nil
+        }
+
       val windowBuilder = OperatorOuterClass.Window.newBuilder()
       windowBuilder.addAllWindowExpr(windowExprProto.map(_.get).asJava)
       windowBuilder.addAllPartitionByList(partitionExprs.map(_.get).asJava)
       windowBuilder.addAllOrderByList(sortOrders.map(_.get).asJava)
+      windowBuilder.addAllInputSortOrders(inputSortOrders.asJava)
       Some(builder.setWindow(windowBuilder).build())
     } else {
       // Whichever of the window / partition / order expressions failed has already recorded its
@@ -513,6 +565,17 @@ object CometWindowExec extends CometOperatorSerde[WindowExec] {
               .build()
           case e =>
             val preceding = boundOffset(e, frameType, isLower = true, output) match {
+              // Spark accepts a ROWS frame whose lower bound lies after its upper bound when the
+              // other bound is CURRENT ROW, such as `2 FOLLOWING AND CURRENT ROW`, and evaluates
+              // every frame as empty. For an offset of 2 or more DataFusion computes a range whose
+              // start is past its end, and its sliding accumulator fails on that range; an offset
+              // of 1 gives an empty range, as in Spark. RANGE frames in this order are rejected by
+              // rangeBoundLiteral.
+              case Right(RowOffset(offset)) if uBound == CurrentRow && offset >= 2 =>
+                withFallbackReason(
+                  windowExpr,
+                  reversedRowsFrame(s"$offset FOLLOWING", "CURRENT ROW"))
+                return None
               case Right(RowOffset(offset)) =>
                 OperatorOuterClass.Preceding
                   .newBuilder()
@@ -546,6 +609,11 @@ object CometWindowExec extends CometOperatorSerde[WindowExec] {
               .build()
           case e =>
             val following = boundOffset(e, frameType, isLower = false, output) match {
+              case Right(RowOffset(offset)) if lBound == CurrentRow && offset <= -2 =>
+                withFallbackReason(
+                  windowExpr,
+                  reversedRowsFrame("CURRENT ROW", s"${-offset} PRECEDING"))
+                return None
               case Right(RowOffset(offset)) =>
                 OperatorOuterClass.Following
                   .newBuilder()
@@ -664,6 +732,9 @@ object CometWindowExec extends CometOperatorSerde[WindowExec] {
       }
   }
 
+  private def reversedRowsFrame(lower: String, upper: String): String =
+    s"ROWS frame with lower bound $lower after upper bound $upper is not supported"
+
   private sealed trait BoundOffset
   private case class RowOffset(offset: Long) extends BoundOffset
   private case class RangeOffset(literal: LiteralOuterClass.Literal) extends BoundOffset
@@ -729,9 +800,13 @@ object CometWindowExec extends CometOperatorSerde[WindowExec] {
       case l: java.lang.Long =>
         if (l.longValue() == Long.MinValue) return None
         (java.lang.Long.signum(l.longValue()), java.lang.Long.valueOf(Math.abs(l.longValue())))
+      // A NaN offset, or an infinite one applied to an infinite key, gives a NaN bound that
+      // DataFusion's range search does not compare the way Spark does, in either sort direction.
       case f: java.lang.Float =>
+        if (f.isNaN || f.isInfinite) return None
         (Math.signum(f.doubleValue()).toInt, java.lang.Float.valueOf(Math.abs(f.floatValue())))
       case d: java.lang.Double =>
+        if (d.isNaN || d.isInfinite) return None
         (Math.signum(d.doubleValue()).toInt, java.lang.Double.valueOf(Math.abs(d.doubleValue())))
       case d: Decimal =>
         (d.toBigDecimal.signum, d.abs)
