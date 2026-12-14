@@ -513,21 +513,72 @@ class DeltaScanContribSuite extends CometDeltaTestBase {
     assert(!reason.exists(_.contains("secret")), s"$reason")
   }
 
-  test(
-    "multiStoreReason on abfs data + deletion-vector URIs declines a cross-container " +
-      "deletion vector (shallow clone then DELETE)") {
-    val source = new URI("abfss://source@account.dfs.core.windows.net/a/part-0.parquet")
-    val cloneDv =
-      new URI("abfss://clone@account.dfs.core.windows.net/_delta_log/dv/deletion_vector.bin")
-    assert(DeltaScanSupport.multiStoreReason(Seq(source, cloneDv)).isDefined)
+  test("userInfoBearingAuthorityReason still declines an ABFS userinfo that carries a password") {
+    // Hadoop reads the whole userinfo, password included, as the container, but native drops the
+    // password and addresses container `user`: Spark and native would read different containers.
+    val reason = DeltaScanSupport.userInfoBearingAuthorityReason(
+      Seq(new URI("abfss://user:pw@account.dfs.core.windows.net/a/part-0.parquet")))
+    assert(reason.exists(_.contains("userinfo")), s"$reason")
+    assert(reason.exists(_.contains("abfss://***@account.dfs.core.windows.net")), s"$reason")
+    assert(!reason.exists(_.contains("pw")), s"$reason")
+  }
+
+  private val abfsRoot = new URI("abfss://source@account.dfs.core.windows.net/t")
+  private val abfsData = new URI("abfss://source@account.dfs.core.windows.net/t/part-0.parquet")
+  private val abfsDv =
+    new URI("abfss://source@account.dfs.core.windows.net/t/deletion_vector_x.bin")
+
+  test("abfsSingleAuthorityReason passes root, data and deletion vectors in one container") {
     assert(
       DeltaScanSupport
-        .multiStoreReason(
-          Seq(
-            source,
-            new URI(
-              "abfss://source@account.dfs.core.windows.net/_delta_log/dv/deletion_vector.bin")))
+        .abfsSingleAuthorityReason(Seq(abfsRoot), Seq(abfsData), Seq(abfsDv))
         .isEmpty)
+    assert(DeltaScanSupport.abfsSingleAuthorityReason(Seq(abfsRoot), Seq(abfsData), Nil).isEmpty)
+  }
+
+  test("abfsSingleAuthorityReason declines a table root in another container or account") {
+    // A shallow clone: the clone's root, the source's data files. Options merge root-last, so the
+    // root's ABFS resolution would win for the data files' store.
+    for (root <- Seq(
+        new URI("abfss://clone@account.dfs.core.windows.net/t"),
+        new URI("abfss://source@other.dfs.core.windows.net/t"))) {
+      val reason = DeltaScanSupport.abfsSingleAuthorityReason(Seq(root), Seq(abfsData), Nil)
+      assert(reason.exists(_.contains("multiple object stores")), s"$root: $reason")
+    }
+  }
+
+  test("abfsSingleAuthorityReason declines a deletion vector or data file in another container") {
+    val otherDv =
+      new URI("abfss://clone@account.dfs.core.windows.net/_delta_log/dv/deletion_vector.bin")
+    val otherData = new URI("abfss://clone@account.dfs.core.windows.net/t/part-1.parquet")
+    assert(
+      DeltaScanSupport
+        .abfsSingleAuthorityReason(Seq(abfsRoot), Seq(abfsData), Seq(otherDv))
+        .isDefined)
+    assert(
+      DeltaScanSupport
+        .abfsSingleAuthorityReason(Seq(abfsRoot), Seq(abfsData, otherData), Nil)
+        .isDefined)
+  }
+
+  test("abfsSingleAuthorityReason declines abfs mixed with abfss or with another scheme") {
+    val abfs = new URI("abfs://source@account.dfs.core.windows.net/t/part-0.parquet")
+    val s3 = new URI("s3a://bucket/t/part-1.parquet")
+    assert(DeltaScanSupport.abfsSingleAuthorityReason(Seq(abfsRoot), Seq(abfs), Nil).isDefined)
+    assert(
+      DeltaScanSupport.abfsSingleAuthorityReason(Seq(abfsRoot), Seq(abfsData, s3), Nil).isDefined)
+  }
+
+  test("abfsSingleAuthorityReason leaves scans without ABFS alone (S3 DV in another bucket)") {
+    // Data in one bucket and its deletion vector in another is a supported S3 shape.
+    assert(
+      DeltaScanSupport
+        .abfsSingleAuthorityReason(
+          Seq(new URI("s3a://bucket-a/t")),
+          Seq(new URI("s3a://bucket-a/t/part-0.parquet")),
+          Seq(new URI("s3a://bucket-b/dv/deletion_vector.bin")))
+        .isEmpty)
+    assert(DeltaScanSupport.abfsSingleAuthorityReason(Nil, Nil, Nil).isEmpty)
   }
 
   test(
