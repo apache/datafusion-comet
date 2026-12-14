@@ -24,7 +24,6 @@ import java.io.File
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.comet.CometNativeScanExec
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.test.TestSparkSession
 
 import org.apache.comet.{CometConf, CometSparkSessionExtensions}
 
@@ -37,11 +36,15 @@ class CometVariantShreddingSuite extends VariantShreddingSuite {
     .set(CometConf.COMET_ONHEAP_ENABLED.key, "true")
     .set(CometConf.COMET_SHUFFLE_ENABLED.key, "false")
 
-  override protected def createSparkSession: TestSparkSession = {
+  // Spark 4.3 changed `SharedSparkSessionBase.createSparkSession` from `TestSparkSession` to
+  // `classic.SparkSession`, so let the compiler infer the matching override return type.
+  // scalafix:off ExplicitResultTypes
+  override protected def createSparkSession = {
     val session = super.createSparkSession
     new CometSparkSessionExtensions().apply(session.extensions)
     session
   }
+  // scalafix:on ExplicitResultTypes
 
   override def checkExpr(path: File, expr: String, expected: Any*): Unit = {
     super.checkExpr(path, expr, expected: _*)
