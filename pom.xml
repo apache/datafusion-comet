@@ -171,6 +171,10 @@ under the License.
          defaults to spark-4.1+; the spark-4.0 and 3.x profiles override it to an empty
          placeholder (spark-none) so they do not compile these 4.1+ shims. -->
     <shims.minorPlusVerSrc>spark-4.1+</shims.minorPlusVerSrc>
+    <!-- Source root shared by Spark 4.2 and later. The default build targets Spark 4.1, so this
+         defaults to an empty placeholder (spark-none); spark-4.2 and later profiles set it to
+         spark-4.2+. -->
+    <shims.spark42PlusVerSrc>spark-none</shims.spark42PlusVerSrc>
   </properties>
 
   <dependencyManagement>
@@ -853,10 +857,38 @@ under the License.
         <slf4j.version>2.0.17</slf4j.version>
         <shims.majorVerSrc>spark-4.x</shims.majorVerSrc>
         <shims.minorPlusVerSrc>spark-4.1+</shims.minorPlusVerSrc>
+        <shims.spark42PlusVerSrc>spark-4.2+</shims.spark42PlusVerSrc>
         <shims.minorVerSrc>spark-4.2</shims.minorVerSrc>
         <!-- No Delta release targets Spark 4.2 yet (Delta 4.3.x still builds against
              Spark 4.1). The contrib compiles against 4.3.1 here but is unsupported on
              this profile until Delta ships Spark 4.2 support. -->
+        <delta.spark.version>4.3.1</delta.spark.version>
+        <!-- Use jdk17 by default -->
+        <java.version>17</java.version>
+        <maven.compiler.source>${java.version}</maven.compiler.source>
+        <maven.compiler.target>${java.version}</maven.compiler.target>
+      </properties>
+    </profile>
+
+    <profile>
+      <!-- Experimental Spark 4.3 support, targeting the 4.3.0 release. -->
+      <id>spark-4.3</id>
+      <properties>
+        <scala.version>2.13.18</scala.version>
+        <scala.binary.version>2.13</scala.binary.version>
+        <spark.version>4.3.0</spark.version>
+        <spark.version.short>4.3</spark.version.short>
+        <hadoop.version>3.5.0</hadoop.version>
+        <hadoop-azure.version>3.5.0</hadoop-azure.version>
+        <parquet.version>1.17.0</parquet.version>
+        <semanticdb.version>4.13.10</semanticdb.version>
+        <slf4j.version>2.0.17</slf4j.version>
+        <shims.majorVerSrc>spark-4.x</shims.majorVerSrc>
+        <shims.minorPlusVerSrc>spark-4.1+</shims.minorPlusVerSrc>
+        <shims.spark42PlusVerSrc>spark-4.2+</shims.spark42PlusVerSrc>
+        <shims.minorVerSrc>spark-4.3</shims.minorVerSrc>
+        <!-- No Delta release targets Spark 4.3. This keeps the property resolvable;
+             contrib/delta-spark is not built or tested on this profile. -->
         <delta.spark.version>4.3.1</delta.spark.version>
         <!-- Use jdk17 by default -->
         <java.version>17</java.version>
