@@ -1175,11 +1175,19 @@ uses the table’s schema history, so the fallback stays after those files are r
 <li><p>Scans that read a struct, array, or map column from a table with
 <code class="docutils literal notranslate"><span class="pre">schema.name-mapping.default</span></code>, including tables imported with <code class="docutils literal notranslate"><span class="pre">snapshot</span></code>, <code class="docutils literal notranslate"><span class="pre">migrate</span></code>, or
 <code class="docutils literal notranslate"><span class="pre">add_files</span></code> (<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/6790">#6790</a>). The native reader
-does not apply name mappings to nested fields. Queries that read only primitive columns can
-still run in Comet. The fallback remains while the property is set, even if the data files
-have since been rewritten with field IDs. Iceberg’s nullness rules are separate from the
+does not apply name mappings to nested fields. Queries that read only non-<code class="docutils literal notranslate"><span class="pre">TIMESTAMP</span></code> primitive
+columns can still run in Comet. The fallback remains while the property is set, even if the data
+files have since been rewritten with field IDs. Iceberg’s nullness rules are separate from the
 Parquet legacy setting; <a class="reference external" href="https://github.com/apache/datafusion-comet/issues/6934">#6934</a> tracks
 the reader update and review of this fallback</p></li>
+<li><p>Scans that read a <code class="docutils literal notranslate"><span class="pre">TIMESTAMP</span></code> column from a table with <code class="docutils literal notranslate"><span class="pre">schema.name-mapping.default</span></code>
+(<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/7212">#7212</a>). The native reader can drop
+INT96 <code class="docutils literal notranslate"><span class="pre">TIMESTAMP</span></code> columns when projecting them alongside other columns through a name mapping,
+returning NULLs instead of the stored values. Because the check runs at planning time, the
+fallback applies whenever <code class="docutils literal notranslate"><span class="pre">schema.name-mapping.default</span></code> is set, regardless of whether the data
+files encode timestamps as INT96 or <code class="docutils literal notranslate"><span class="pre">TIMESTAMP_MICROS</span></code>, and remains even after
+<code class="docutils literal notranslate"><span class="pre">rewrite_data_files</span></code> rewrites the files. Queries that do not read <code class="docutils literal notranslate"><span class="pre">TIMESTAMP</span></code> columns can still
+run in Comet (<code class="docutils literal notranslate"><span class="pre">TIMESTAMP_NTZ</span></code> is not affected)</p></li>
 <li><p>Scans where no schema in the table’s history gives a partition source or equality-delete key a
 name that the scan’s other columns don’t use (every task of a native scan must give such a
 column the same name)</p></li>
@@ -1930,6 +1938,15 @@ NULL, and two columns that swapped names return each other’s values
 metadata through reflection, it continues with an empty or partial result instead of falling
 back, which can resolve a column to a different field id
 (<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/5257">#5257</a>).</p></li>
+<li><p><strong>INT96 <code class="docutils literal notranslate"><span class="pre">TIMESTAMP</span></code> columns in data files with embedded field ids and no name mapping.</strong> When
+the <code class="docutils literal notranslate"><span class="pre">TIMESTAMP</span></code> column in such a file is projected alongside another surviving column, the native
+scan drops the <code class="docutils literal notranslate"><span class="pre">TIMESTAMP</span></code> column during field-id projection and can return NULL for an optional
+column (or fail if the column is required and has no default). Comet does not detect this case
+when planning the scan, so these scans do not fall back. The iceberg-rust revision Comet uses
+lacks the <a class="reference external" href="https://github.com/apache/iceberg-rust/pull/3632">upstream fix</a> for both this case and
+the <a class="reference internal" href="#current-limitations">name-mapping case</a>, and
+<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/7212">#7212</a> tracks the iceberg-rust upgrade
+for both.</p></li>
 </ul>
 </section>
 <section id="writes-that-differ-from-spark">
