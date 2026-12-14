@@ -601,9 +601,8 @@ fn spark_has_updater(
     //     `ARROW:schema` hint can restore Timestamp; Spark still reads INT64 and
     //     accepts `decimal(20,0)`. The INT64 `canReadAsDecimal` rule above covers
     //     that case. See #7227.
-    //   - `Timestamp(Second, _) -> Timestamp`: the same unannotated INT64 leaf,
-    //     so it follows the `INT64 -> Timestamp` rule above. The footer check
-    //     sees it as `Int64` (see `mark_parquet_leaves`), so both paths agree.
+    // A second timestamp Arrow hint is ambiguous: the footer check uses the Parquet
+    // type to distinguish unannotated INT64 from INT96 instead of rejecting it here.
     //   - `Date32 -> Float32, Decimal*`: the INT32 case has no FloatType
     //     branch, and `isDecimalTypeMatched` refuses a date annotation.
     //
@@ -620,8 +619,6 @@ fn spark_has_updater(
         // Long -> date / timestamp (raw INT64; annotated columns surface as Date32/Timestamp).
         | (DataType::Int64, DataType::Date32)
         | (DataType::Int64, DataType::Timestamp(_, _))
-        // Unannotated INT64 that an `ARROW:schema` hint restored as a second timestamp.
-        | (DataType::Timestamp(TimeUnit::Second, _), DataType::Timestamp(_, _))
         // Int -> float (DoubleType is allowed via IntegerToDoubleUpdater; FloatType is not).
         | (
             DataType::Int8 | DataType::Int16 | DataType::Int32,
@@ -659,13 +656,14 @@ fn spark_has_updater(
         )
     );
     // Annotated timestamps (millis/micros/nanos, INT96) cannot be read as decimal.
-    // Second is the ArrowWriter/unannotated-INT64 case; see comment above.
+    // A second timestamp may also be an INT96 leaf with an Arrow hint. The footer
+    // marker takes precedence over that hint.
     let is_annotated_timestamp_to_decimal = matches!(
         (physical_type, target_type),
         (
             DataType::Timestamp(unit, _),
             DataType::Decimal128(_, _) | DataType::Decimal256(_, _),
-        ) if !matches!(unit, TimeUnit::Second)
+        ) if leaf == ParquetLeaf::Int96 || !matches!(unit, TimeUnit::Second)
     );
     if is_spark_rejected_conversion || is_annotated_timestamp_to_decimal {
         return false;
@@ -2531,6 +2529,13 @@ pub(crate) mod test {
     /// Write `id INT32 = 1` and `t INT96 = 1970-01-02 00:00:00.001` with the low-level Parquet
     /// writer, adding `arrow_schema` to the footer as the `ARROW:schema` hint when given.
     fn write_int96_file(arrow_schema: Option<&Schema>) -> Result<String, DataFusionError> {
+        write_int96_file_with_nanos(arrow_schema, 1_000_000)
+    }
+
+    fn write_int96_file_with_nanos(
+        arrow_schema: Option<&Schema>,
+        nanos: u32,
+    ) -> Result<String, DataFusionError> {
         use parquet::arrow::{encode_arrow_schema, ARROW_SCHEMA_META_KEY};
         use parquet::data_type::{Int32Type as ParquetInt32, Int96, Int96Type};
         use parquet::file::metadata::KeyValue;
@@ -2550,7 +2555,7 @@ pub(crate) mod test {
             }))
             .build();
         let mut t = Int96::new();
-        t.set_data(1_000_000, 0, 2_440_589);
+        t.set_data(nanos, 0, 2_440_589);
 
         let filename = get_temp_filename().to_str().unwrap().to_string();
         let mut writer =
@@ -2626,6 +2631,70 @@ pub(crate) mod test {
             ),
         ]);
         assert_int96_reads_as_timestamp(&write_int96_file(Some(&hint))?).await
+    }
+
+    /// PyArrow's Spark flavor can write INT96 while retaining a timestamp[s] Arrow hint.
+    /// The footer's physical type, not that hint, decides which conversions Spark accepts.
+    #[tokio::test]
+    async fn int96_with_arrow_seconds_hint_uses_parquet_type() -> Result<(), DataFusionError> {
+        let hint = Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "t",
+                DataType::Timestamp(TimeUnit::Second, Some("UTC".into())),
+                true,
+            ),
+        ]);
+        let filename = write_int96_file_with_nanos(Some(&hint), 1_000_000_000)?;
+        let required = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "t",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                true,
+            ),
+        ]));
+        for row_filters in [false, true] {
+            let mut stream = scan_parquet_file(
+                filename.clone(),
+                Arc::clone(&required),
+                default_options(),
+                None,
+                row_filters,
+            )?;
+            let batch = stream.next().await.unwrap()?;
+            assert_eq!(batch.num_rows(), 1);
+            assert_eq!(
+                batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<TimestampMicrosecondArray>()
+                    .unwrap(),
+                &TimestampMicrosecondArray::from(vec![86_401_000_000i64]).with_timezone("UTC")
+            );
+            assert!(stream.next().await.is_none());
+            for read_type in [DataType::Utf8, DataType::Decimal128(20, 0), DataType::Int64] {
+                let required =
+                    Arc::new(Schema::new(vec![Field::new("t", read_type.clone(), true)]));
+                let mut stream = scan_parquet_file(
+                    filename.clone(),
+                    required,
+                    default_options(),
+                    None,
+                    row_filters,
+                )?;
+                let mut error = None;
+                while let Some(batch) = stream.next().await {
+                    if let Err(e) = batch {
+                        error = Some(e.to_string());
+                        break;
+                    }
+                }
+                let msg = error.unwrap_or_else(|| panic!("INT96 read as {read_type} succeeded"));
+                assert!(msg.contains("Column: [[t]]"), "{msg}");
+            }
+        }
+        Ok(())
     }
 
     /// INT96 has no long updater in Spark, so an INT96 column read as `bigint` is rejected,
