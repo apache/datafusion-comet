@@ -490,10 +490,10 @@ POLICY = {
     # input, so dropping "push" here is what trims the push tier down to the
     # jobs that write an actions/cache entry. See issue #5929.
     "build_linux_full": ["pr", "queue"],
-    # The linux-test matrix's Spark profiles other than the default one. The
-    # six profiles cost about the same each, roughly 2,300 runner-minutes a
-    # day apiece on pull requests in mid-September 2026, and together they
-    # were three quarters of the Linux build. A pull request and the queue run
+    # The linux-test matrix's Spark profiles other than the default one.
+    # In mid-September 2026 the five profiles then in the matrix cost about
+    # 2,300 runner-minutes each per day on pull requests. Together they made
+    # up three quarters of the Linux build. A pull request and the queue run
     # the Comet test suites against Spark 4.1 only; the nightly run covers the
     # other five. The lint-java matrix still compiles every Spark profile on
     # every pull request, so what waits for the nightly is runtime behaviour,

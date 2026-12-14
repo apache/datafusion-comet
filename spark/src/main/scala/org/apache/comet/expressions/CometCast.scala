@@ -234,7 +234,8 @@ object CometCast
     // dispatcher also cannot serialize `VariantType` in the data args or return type. The
     // version-shimmed `isVariantType` returns false on Spark 3.x. Reporting `Unsupported` lets the
     // `CodegenDispatchFallback` mixin try the dispatcher and then fall back to Spark cleanly.
-    if (isVariantType(fromType) || isVariantType(toType)) {
+    if (isVariantType(fromType) || isVariantType(toType) ||
+      containsTimestampNanosType(fromType) || containsTimestampNanosType(toType)) {
       return unsupported(fromType, toType)
     }
 

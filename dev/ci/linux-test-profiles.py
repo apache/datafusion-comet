@@ -18,12 +18,10 @@
 # The `profile` dimension of the `linux-test` matrix in
 # .github/workflows/pr_build_linux.yml.
 #
-# The six Spark profiles cost about the same each, and together they are
-# most of what the Linux build spends on a pull request. Only one of
-# them is the default build profile, so a pull request and the merge queue run
-# the Comet test suites against that one and the nightly run covers the other
-# five. A job-level `if:` cannot see `matrix`, so the selection has to happen
-# before the matrix is expanded: the `lint` job runs this script and publishes
+# Pull requests and the merge queue run the Comet suites against the default
+# profile. The nightly run covers the other five. A job-level `if:` cannot
+# see `matrix`, so the selection has to happen before the matrix is expanded:
+# the `lint` job runs this script and publishes
 # the result as a job output that `linux-test` reads with `fromJSON`, the same
 # way spark-sql-modules.py picks the Spark SQL shards.
 #

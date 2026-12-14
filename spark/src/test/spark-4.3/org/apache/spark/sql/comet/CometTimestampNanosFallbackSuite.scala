@@ -36,7 +36,7 @@ import org.apache.spark.sql.execution.{ColumnarToRowExec, LeafExecNode, QueryExe
 import org.apache.spark.sql.execution.columnar.CometInMemoryRelationHelper
 import org.apache.spark.sql.execution.python.MapInArrowExec
 import org.apache.spark.sql.functions.{broadcast, col}
-import org.apache.spark.sql.types.{ArrayType, LongType, MapType, StringType, StructField, StructType, TimestampLTZNanosType, TimestampNTZNanosType, TimestampNTZType}
+import org.apache.spark.sql.types.{ArrayType, DataType, LongType, MapType, NullType, StringType, StructField, StructType, TimestampLTZNanosType, TimestampNTZNanosType, TimestampNTZType}
 import org.apache.spark.sql.util.QueryExecutionListener
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -183,19 +183,16 @@ class CometTimestampNanosFallbackSuite extends CometTestBase {
           // Scan + filter + projection must match sub-microsecond values and record fallback.
           val scanDf =
             sql("SELECT id, ntz9, ltz9, ntz7, st, arr FROM nanos_tbl WHERE id > 0 ORDER BY id")
-          checkSparkAnswerAndFallbackReason(scanDf, "TimestampNTZNanosType")
-          assert(
-            collect(scanDf.queryExecution.executedPlan) { case p: CometPlan => p }.isEmpty,
-            scanDf.queryExecution.executedPlan)
+          val (_, scanPlan) = checkSparkAnswerAndFallbackReason(scanDf, "TimestampNTZNanosType")
+          assert(collect(scanPlan) { case p: CometPlan => p }.isEmpty, scanPlan)
 
           // Repartition (shuffle) must fall back cleanly with an unsupported-type reason.
           val shuffleDf = sql("SELECT id, ntz9, ltz9 FROM nanos_tbl").repartition(2, col("id"))
-          checkSparkAnswerAndFallbackReason(shuffleDf, "TimestampNTZNanosType")
+          val (_, shufflePlan) =
+            checkSparkAnswerAndFallbackReason(shuffleDf, "TimestampNTZNanosType")
           assert(
-            collect(shuffleDf.queryExecution.executedPlan) { case s: CometShuffleExchangeExec =>
-              s
-            }.isEmpty,
-            shuffleDf.queryExecution.executedPlan)
+            collect(shufflePlan) { case s: CometShuffleExchangeExec => s }.isEmpty,
+            shufflePlan)
 
           // Broadcast exchange over a nanos column must fall back cleanly.
           val broadcastDf = sql("SELECT id, ntz9 FROM nanos_tbl")
@@ -203,12 +200,13 @@ class CometTimestampNanosFallbackSuite extends CometTestBase {
             .join(
               broadcast(sql("SELECT id, ltz9 FROM nanos_tbl")).as("r"),
               col("l.id") === col("r.id"))
-          checkSparkAnswerAndFallbackReason(broadcastDf, "Timestamp")
+          val (_, broadcastPlan) =
+            checkSparkAnswerAndFallbackReason(broadcastDf, "TimestampLTZNanosType")
           assert(
-            collect(broadcastDf.queryExecution.executedPlan) {
-              case b: CometBroadcastExchangeExec => b
+            collect(broadcastPlan) { case b: CometBroadcastExchangeExec =>
+              b
             }.isEmpty,
-            broadcastDf.queryExecution.executedPlan)
+            broadcastPlan)
 
           // Casts to/from nanosecond timestamps (column and literal) must match Spark.
           val colCastDf = sql(
@@ -227,12 +225,11 @@ class CometTimestampNanosFallbackSuite extends CometTestBase {
       val localScanDf = sql(
         "SELECT * FROM VALUES " +
           "(1, CAST('2024-01-01 00:00:00.123456789' AS TIMESTAMP_NTZ(9))) AS t(id, ts)")
-      checkSparkAnswerAndFallbackReason(localScanDf, "TimestampNTZNanosType")
+      val (_, localScanPlan) =
+        checkSparkAnswerAndFallbackReason(localScanDf, "TimestampNTZNanosType")
       assert(
-        collect(localScanDf.queryExecution.executedPlan) { case l: CometLocalTableScanExec =>
-          l
-        }.isEmpty,
-        localScanDf.queryExecution.executedPlan)
+        collect(localScanPlan) { case l: CometLocalTableScanExec => l }.isEmpty,
+        localScanPlan)
 
       // CometCast.getSupportLevel must report Unsupported for top-level and nested nanos literal
       // casts.
@@ -256,6 +253,34 @@ class CometTimestampNanosFallbackSuite extends CometTestBase {
             .isSchemaSupported(StructType(Seq(StructField("c", dt))), new ListBuffer[String]()))
       }
     }
+  }
+
+  test("identity and null casts cannot bypass nanosecond timestamp checks") {
+    val nanos = TimestampNTZNanosType(9)
+    for ((from, to) <- Seq(
+        nanos -> nanos,
+        NullType -> nanos,
+        ArrayType(NullType) -> ArrayType(TimestampLTZNanosType(9)))) {
+      val cast = Cast(AttributeReference("ts", from)(), to, Some("UTC"))
+      assert(CometCast.getSupportLevel(cast).isInstanceOf[Unsupported], cast)
+    }
+  }
+
+  test("columnar-to-row conversion falls back for top-level and nested nanos timestamps") {
+    def rewrite(dt: DataType): SparkPlan = {
+      val child = StubCometNanosLeaf(Seq(AttributeReference("ts", dt)()))
+      EliminateRedundantTransitions(spark).apply(ColumnarToRowExec(child))
+    }
+    for (dt <- Seq(TimestampNTZNanosType(9), ArrayType(TimestampLTZNanosType(9)))) {
+      val plan = rewrite(dt)
+      assert(plan.isInstanceOf[ColumnarToRowExec], plan)
+      val reasons = new ExtendedExplainInfo().getFallbackReasons(plan)
+      assert(
+        reasons.exists(
+          _.contains("columnar-to-row conversion does not support nanosecond timestamp types")),
+        reasons)
+    }
+    assert(rewrite(TimestampNTZType).isInstanceOf[CometColumnarToRowExec])
   }
 
   test("ArrowCachedBatchSerializer delegates tables containing nanosecond timestamps cleanly") {
