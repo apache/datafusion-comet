@@ -25,18 +25,15 @@ import java.net.URI
 import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicInteger
 
-import scala.jdk.CollectionConverters._
-
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileStatus, Path, RawLocalFileSystem}
-import org.apache.iceberg.{DeleteFile, FileContent, Schema}
+import org.apache.iceberg.{DeleteFile, FileContent}
 import org.apache.iceberg.expressions.{Expression, Expressions}
-import org.apache.iceberg.types.Types
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference}
-import org.apache.spark.sql.types.{ArrayType, BooleanType, DoubleType, FloatType, IntegerType, LongType, MapType, StringType, StructType}
+import org.apache.spark.sql.types.{ArrayType, BooleanType, DoubleType, FloatType, IntegerType, MapType, StringType, StructType}
 
 import org.apache.comet.iceberg.IcebergReflection
 
@@ -56,7 +53,6 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
             predicate,
             Seq(AttributeReference("value", dataType)()),
             Set.empty,
-            Set.empty,
             partialPushdown = true)
           .isEmpty shouldBe true
       }
@@ -65,7 +61,6 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
       .icebergExprToProto(
         Expressions.notNull("value"),
         Seq(AttributeReference("value", IntegerType)()),
-        Set.empty,
         Set.empty,
         partialPushdown = true)
       .nonEmpty shouldBe true
@@ -79,8 +74,11 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
       residual,
       intColumn,
       Set.empty,
-      Set.empty,
       partialPushdown = true)
+
+  /** Converts with partial pushdown off, so an AND that does not convert whole pushes nothing. */
+  private def serializeWhole(residual: Any, output: Seq[Attribute] = intColumn) =
+    CometIcebergNativeScan.serializeResidual(residual, output, Set.empty, partialPushdown = false)
 
   private def causes(t: Throwable): Iterator[Throwable] =
     Iterator.iterate(t)(_.getCause).takeWhile(_ != null)
@@ -134,7 +132,6 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
         Expressions.equal("value", Integer.valueOf(1)),
         intColumn,
         Set("value"),
-        Set.empty,
         partialPushdown = true)
       .isEmpty shouldBe true
     // The same predicate converts when nothing declines it, so the cases above are not vacuous.
@@ -160,7 +157,6 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
             residual,
             output,
             Set.empty,
-            Set.empty,
             partialPushdown = true) shouldBe expected
         }
       }
@@ -173,12 +169,7 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
     for (dataType <- Seq(FloatType, DoubleType)) {
       val output = intColumn :+ AttributeReference("floating", dataType)()
       def convert(expr: Any) =
-        CometIcebergNativeScan.serializeResidual(
-          expr,
-          output,
-          Set.empty,
-          Set.empty,
-          partialPushdown = true)
+        CometIcebergNativeScan.serializeResidual(expr, output, Set.empty, partialPushdown = true)
       def declined(predicate: Expression): Unit =
         withClue(s"$dataType: $predicate: ") {
           convert(predicate).isEmpty shouldBe true
@@ -237,12 +228,7 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
       predicate <- Seq(Expressions.isNaN("floating"), Expressions.notNaN("floating"))) {
       val output = intColumn :+ AttributeReference("floating", dataType)()
       def convert(expr: Any) =
-        CometIcebergNativeScan.serializeResidual(
-          expr,
-          output,
-          Set.empty,
-          Set.empty,
-          partialPushdown = true)
+        CometIcebergNativeScan.serializeResidual(expr, output, Set.empty, partialPushdown = true)
       withClue(s"$dataType: $predicate: ") {
         convert(predicate).isEmpty shouldBe true
         convert(Expressions.not(predicate)).isEmpty shouldBe true
@@ -258,98 +244,12 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
         Expressions.equal("floating", value),
         output,
         Set.empty,
-        Set.empty,
         partialPushdown = true)
     convert(Float.box(0.1f)).nonEmpty shouldBe true
     convert(Double.box(0.5)).nonEmpty shouldBe true
     // 0.1 is not a float, and 1e-50 narrows to 0.0f.
     convert(Double.box(0.1)).isEmpty shouldBe true
     convert(Double.box(1e-50)).isEmpty shouldBe true
-  }
-
-  test("promoted columns push only null checks and equality outside NOT") {
-    // Required, so that NOT keeps equality for any reason other than the promotion.
-    val required = Seq(AttributeReference("value", IntegerType, nullable = false)())
-    def unpromoted(expr: Any) =
-      CometIcebergNativeScan.serializeResidual(
-        expr,
-        required,
-        Set.empty,
-        Set.empty,
-        partialPushdown = true)
-    def promoted(expr: Any) =
-      CometIcebergNativeScan.serializeResidual(
-        expr,
-        required,
-        Set.empty,
-        Set("value"),
-        partialPushdown = true)
-    val equal = Expressions.equal("value", Integer.valueOf(1))
-    for (predicate <- Seq(equal, Expressions.isNull("value"), Expressions.notNull("value"))) {
-      withClue(s"$predicate: ") {
-        promoted(predicate).nonEmpty shouldBe true
-        promoted(predicate) shouldBe unpromoted(predicate)
-      }
-    }
-    for (predicate <- Seq(
-        Expressions.not(equal),
-        Expressions.notEqual("value", Integer.valueOf(1)),
-        Expressions.lessThan("value", Integer.valueOf(1)),
-        Expressions.greaterThanOrEqual("value", Integer.valueOf(1)),
-        Expressions.in("value", Integer.valueOf(1), Integer.valueOf(2)))) {
-      withClue(s"$predicate: ") {
-        unpromoted(predicate).nonEmpty shouldBe true
-        promoted(predicate).isEmpty shouldBe true
-      }
-    }
-  }
-
-  /** Stands in for an Iceberg `Table`, of which promotedColumns reads only `schemas()`. */
-  class SchemaHistory(history: (Int, Schema)*) {
-    def schemas(): java.util.Map[Integer, Schema] =
-      history.map { case (id, schema) => Integer.valueOf(id) -> schema }.toMap.asJava
-  }
-
-  test("promoted columns are found by field id across the schema history") {
-    val original = new Schema(
-      Types.NestedField.optional(1, "id", Types.IntegerType.get()),
-      Types.NestedField.optional(2, "f", Types.FloatType.get()),
-      Types.NestedField.optional(3, "s", Types.StringType.get()),
-      Types.NestedField.optional(4, "dropped", Types.IntegerType.get()))
-    val current = new Schema(
-      Types.NestedField.optional(1, "id", Types.LongType.get()),
-      Types.NestedField.optional(2, "f", Types.DoubleType.get()),
-      Types.NestedField.optional(3, "renamed", Types.StringType.get()),
-      Types.NestedField.optional(5, "added", Types.IntegerType.get()))
-    val table = new SchemaHistory(0 -> original, 1 -> current)
-    IcebergReflection.promotedColumns(table, current) shouldBe Set("id", "f")
-    IcebergReflection.promotedColumns(table, original) shouldBe Set("id", "f")
-    IcebergReflection.promotedColumns(new SchemaHistory(0 -> current), current) shouldBe empty
-  }
-
-  test("an incomplete schema history treats every promotable column as promoted") {
-    // Without schema 0, as after expiring snapshots with cleanExpiredMetadata, a long, double,
-    // decimal or timestamp column may still hold files written as a narrower type. A date can be
-    // promoted to a timestamp without a time zone (format v3), but not to timestamptz.
-    val schema = new Schema(
-      Types.NestedField.optional(1, "id", Types.LongType.get()),
-      Types.NestedField.optional(2, "f", Types.DoubleType.get()),
-      Types.NestedField.optional(3, "amount", Types.DecimalType.of(10, 2)),
-      Types.NestedField.optional(4, "i", Types.IntegerType.get()),
-      Types.NestedField.optional(5, "s", Types.StringType.get()),
-      Types.NestedField.optional(6, "ts", Types.TimestampType.withoutZone()),
-      Types.NestedField.optional(7, "tstz", Types.TimestampType.withZone()),
-      Types.NestedField.optional(8, "d", Types.DateType.get()))
-    IcebergReflection.promotedColumns(new SchemaHistory(1 -> schema), schema) shouldBe
-      Set("id", "f", "amount", "ts")
-    IcebergReflection.promotedColumns(
-      new SchemaHistory(0 -> schema, 2 -> schema),
-      schema) shouldBe
-      Set("id", "f", "amount", "ts")
-    IcebergReflection.promotedColumns(
-      new SchemaHistory(0 -> schema, 1 -> schema),
-      schema) shouldBe
-      empty
   }
 
   test("positive conjunctions retain only the supported input scope") {
@@ -365,7 +265,6 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
       Expressions.and(supported, other),
       output,
       Set("other"),
-      Set.empty,
       partialPushdown = true) shouldBe serialize(supported)
     serialize(Expressions.and(supported, other)) shouldBe serialize(supported)
   }
@@ -373,70 +272,11 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
   test("without partial pushdown, an AND is pushed only whole") {
     val supported = Expressions.equal("value", Integer.valueOf(1))
     val unsupported = Expressions.notIn("value", Integer.valueOf(2))
-    def convert(expr: Any) =
-      CometIcebergNativeScan.serializeResidual(
-        expr,
-        intColumn,
-        Set.empty,
-        Set.empty,
-        partialPushdown = false)
-    convert(Expressions.and(supported, unsupported)).isEmpty shouldBe true
-    convert(Expressions.and(unsupported, supported)).isEmpty shouldBe true
+    serializeWhole(Expressions.and(supported, unsupported)).isEmpty shouldBe true
+    serializeWhole(Expressions.and(unsupported, supported)).isEmpty shouldBe true
     val whole = Expressions.and(supported, Expressions.lessThan("value", Integer.valueOf(5)))
-    convert(whole).nonEmpty shouldBe true
-    convert(whole) shouldBe serialize(whole)
-  }
-
-  test("a partial residual compares BIGINT and DOUBLE columns only by equality") {
-    // A promotion made before Iceberg 0.12 left no older schema, so a partial residual treats
-    // every BIGINT and DOUBLE column as promoted. A whole residual relies on the recorded history.
-    val output = intColumn ++ Seq(
-      AttributeReference("big", LongType)(),
-      AttributeReference("dbl", DoubleType)(),
-      AttributeReference("l", ArrayType(IntegerType))())
-    def convert(expr: Any, promoted: Set[String] = Set.empty) =
-      CometIcebergNativeScan.serializeResidual(
-        expr,
-        output,
-        Set.empty,
-        promoted,
-        partialPushdown = true)
-    val supported = Expressions.greaterThan("value", Integer.valueOf(5))
-    val unsupported =
-      Seq(Expressions.notIn("value", Integer.valueOf(2)), Expressions.notNull("l"))
-    val ranged = Seq(
-      Expressions.greaterThan("big", java.lang.Long.valueOf(5)),
-      Expressions.lessThan("big", java.lang.Long.valueOf(3000000000L)),
-      Expressions.notEqual("big", java.lang.Long.valueOf(5)),
-      Expressions.in("big", java.lang.Long.valueOf(1), java.lang.Long.valueOf(3000000000L)),
-      Expressions.notEqual("dbl", Double.box(0.1)),
-      Expressions.in("dbl", Double.box(1.5), Double.box(2.5)))
-    val equalities = Seq(
-      Expressions.equal("big", java.lang.Long.valueOf(5)),
-      Expressions.equal("dbl", Double.box(1.5)),
-      Expressions.notNull("big"),
-      Expressions.isNull("dbl"))
-    for (predicate <- ranged) {
-      withClue(s"$predicate: ") {
-        convert(predicate).nonEmpty shouldBe true
-        convert(Expressions.and(predicate, supported)).nonEmpty shouldBe true
-        convert(Expressions.and(predicate, supported), Set("big", "dbl")) shouldBe
-          serialize(supported)
-        for (sibling <- unsupported) {
-          convert(Expressions.and(predicate, sibling)).isEmpty shouldBe true
-          convert(Expressions.and(sibling, predicate)).isEmpty shouldBe true
-          convert(Expressions.and(Expressions.and(predicate, supported), sibling)) shouldBe
-            serialize(supported)
-        }
-      }
-    }
-    for (predicate <- equalities; sibling <- unsupported) {
-      withClue(s"$predicate AND $sibling: ") {
-        convert(predicate).nonEmpty shouldBe true
-        convert(Expressions.and(predicate, sibling)) shouldBe convert(predicate)
-        convert(Expressions.and(sibling, predicate)) shouldBe convert(predicate)
-      }
-    }
+    serializeWhole(whole).nonEmpty shouldBe true
+    serializeWhole(whole) shouldBe serialize(whole)
   }
 
   test("positive OR requires a safe predicate from both branches") {
@@ -499,12 +339,7 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
     // A required column holds no NULLs.
     val required = Seq(AttributeReference("value", IntegerType, nullable = false)())
     CometIcebergNativeScan
-      .serializeResidual(
-        Expressions.not(eq),
-        required,
-        Set.empty,
-        Set.empty,
-        partialPushdown = true)
+      .serializeResidual(Expressions.not(eq), required, Set.empty, partialPushdown = true)
       .nonEmpty shouldBe true
   }
 
@@ -514,20 +349,18 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
     val eq = Expressions.equal("value", Integer.valueOf(1))
     val lt = Expressions.lessThan("value", Integer.valueOf(5))
     val notNull = Expressions.notNull("value")
-    def convert(residual: Any, output: Seq[Attribute]) =
-      CometIcebergNativeScan.serializeResidual(
-        residual,
-        output,
-        Set.empty,
-        Set.empty,
-        partialPushdown = false)
     for (residual <- Seq(
         Expressions.and(notNull, Expressions.not(eq)),
         Expressions.and(Expressions.and(lt, notNull), Expressions.not(eq)),
+        Expressions.and(Expressions.and(lt, Expressions.not(eq)), notNull),
         Expressions.and(notNull, Expressions.or(lt, Expressions.not(eq))),
-        Expressions.not(Expressions.and(notNull, eq)))) {
+        Expressions.not(Expressions.and(notNull, eq)),
+        // A chain below OR or NOT collects its own checks and keeps the enclosing chain's.
+        Expressions.and(lt, Expressions.or(lt, Expressions.and(notNull, Expressions.not(eq)))),
+        Expressions.and(lt, Expressions.not(Expressions.and(notNull, eq))),
+        Expressions.and(notNull, Expressions.or(lt, Expressions.and(lt, Expressions.not(eq)))))) {
       withClue(s"$residual: ") {
-        convert(residual, intColumn).nonEmpty shouldBe true
+        serializeWhole(residual).nonEmpty shouldBe true
       }
     }
     // The check must be a conjunct of an AND that encloses the equality.
@@ -538,7 +371,7 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
         Expressions.and(Expressions.not(notNull), Expressions.not(eq)),
         Expressions.and(Expressions.notNull("other"), Expressions.not(eq)))) {
       withClue(s"$residual: ") {
-        convert(residual, twoColumns).isEmpty shouldBe true
+        serializeWhole(residual, twoColumns).isEmpty shouldBe true
       }
     }
   }
@@ -549,12 +382,7 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
     val guarded = Expressions.and(
       Expressions.notNull("b"),
       Expressions.not(Expressions.equal("b", java.lang.Boolean.TRUE)))
-    val expected = CometIcebergNativeScan.serializeResidual(
-      guarded,
-      Seq(boolean.withNullability(false)),
-      Set.empty,
-      Set.empty,
-      partialPushdown = false)
+    val expected = serializeWhole(guarded, Seq(boolean.withNullability(false)))
     expected.nonEmpty shouldBe true
     for (residual <- Seq(
         Expressions.and(Expressions.notNull("l"), guarded),
@@ -563,28 +391,31 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
         residual,
         output,
         Set.empty,
-        Set.empty,
         partialPushdown = true) shouldBe expected
     }
   }
 
-  test("a partial promotion guard still declines negated equality with a null check") {
-    val output = Seq(
-      AttributeReference("big", LongType)(),
-      AttributeReference("l", ArrayType(IntegerType))())
-    def convert(residual: Any) =
-      CometIcebergNativeScan.serializeResidual(
-        residual,
-        output,
-        Set.empty,
-        Set.empty,
-        partialPushdown = true)
-    val notNull = Expressions.notNull("big")
-    val guarded = Expressions.and(
-      notNull,
-      Expressions.not(Expressions.equal("big", java.lang.Long.valueOf(5))))
-    convert(Expressions.and(Expressions.notNull("l"), guarded)) shouldBe convert(notNull)
-    convert(notNull).nonEmpty shouldBe true
+  /**
+   * A null check on `value` that counts how often the converter reads its operation. Like
+   * [[ThrowingUnboundPredicate]], it has to stay a named class.
+   */
+  class CountingUnboundPredicate(reads: AtomicInteger) extends Expression {
+    override def op(): Expression.Operation = {
+      reads.incrementAndGet()
+      Expression.Operation.NOT_NULL
+    }
+    def term(): AnyRef = Expressions.ref[Integer]("value")
+  }
+
+  test("an AND chain reads two operations per conjunct") {
+    // Iceberg ANDs a scan's filters left to right, and the driver converts the residual of every
+    // file task. Collecting the NOT_NULL columns again at each AND of the chain would read the
+    // conjuncts a quadratic number of times.
+    val reads = new AtomicInteger()
+    val conjuncts = Seq.fill[Expression](64)(new CountingUnboundPredicate(reads))
+    serialize(conjuncts.reduceLeft((l, r) => Expressions.and(l, r))).nonEmpty shouldBe true
+    // Once to collect the chain's NOT_NULL columns and once to convert the conjunct.
+    reads.get() shouldBe 2 * conjuncts.size
   }
 
   test("a transform residual is declined rather than read as its source column") {
@@ -597,6 +428,8 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
       Expressions.equal(Expressions.bucket[Integer]("value", 4), Integer.valueOf(1))
     serialize(bucketed).isEmpty shouldBe true
     val nested = Expressions.and(bucketed, Expressions.equal("value", Integer.valueOf(1)))
+    serializeWhole(nested).isEmpty shouldBe true
+    // Partial pushdown keeps the bare reference and still declines the transform.
     serialize(nested) shouldBe serialize(Expressions.equal("value", Integer.valueOf(1)))
   }
 

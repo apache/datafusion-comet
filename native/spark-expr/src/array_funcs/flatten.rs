@@ -182,6 +182,10 @@ fn spark_flatten_nulls<O: OffsetSizeTrait, P: OffsetSizeTrait>(
     outer: &GenericListArray<P>,
     inner: &GenericListArray<O>,
 ) -> Option<NullBuffer> {
+    if outer.null_count() == 0 && inner.null_count() == 0 {
+        return None;
+    }
+
     let mut nulls = NullBufferBuilder::new(outer.len());
     let inner_nulls = inner.nulls();
 
@@ -279,6 +283,22 @@ mod tests {
 
         assert_eq!(result.len(), 1);
         assert_list_value(result, 0, &[Some(1), None, None, Some(2)]);
+    }
+
+    #[test]
+    fn test_flatten_all_valid_slice() {
+        let input = nested_int_list_array(vec![
+            None,
+            Some(vec![]),
+            Some(vec![Some(vec![]), Some(vec![Some(1), None])]),
+            None,
+        ])
+        .slice(1, 2);
+        let result = spark_flatten_inner(&[Arc::new(input)]).unwrap();
+        let result = result.as_any().downcast_ref::<ListArray>().unwrap();
+        assert!(result.nulls().is_none());
+        assert_list_value(result, 0, &[]);
+        assert_list_value(result, 1, &[Some(1), None]);
     }
 
     #[test]
