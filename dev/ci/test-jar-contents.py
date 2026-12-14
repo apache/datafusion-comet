@@ -138,7 +138,7 @@ class JarContents(unittest.TestCase):
         artifact = self.jar("arrow.jar", allocator)
         self.rejected([artifact], allocator)
 
-        override = [artifact, "", "false", "org/apache/arrow/**"]
+        override = [artifact, artifact, "false", "org/apache/arrow/**"]
         self.passed(*override)
         with zipfile.ZipFile(artifact, "a") as archive:
             archive.writestr("org/apache/comet/shaded/arrow/memory/BufferAllocator.class", b"")
