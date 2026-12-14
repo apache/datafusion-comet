@@ -440,6 +440,19 @@ class CometGenerateExecSuite extends CometTestBase {
     }
   }
 
+  test("stack over strings runs natively when its input is split below the generator") {
+    // The planner evaluates the built array over `batchSize / 4` input rows at a time.
+    withSQLConf(CometConf.COMET_BATCH_SIZE.key -> "10") {
+      withParquetTable(
+        (0 until 100).map(i => (i, s"s$i", if (i % 7 == 0) null else s"日本$i")),
+        "t") {
+        checkSparkAnswerAndOperator(
+          sql("SELECT _1, stack(4, _2, _3, _3, _2, _2, _3, _3, _2) FROM t"))
+        checkSparkAnswerAndOperator(sql("SELECT _1, posexplode(array(_2, _3, _2, _3)) FROM t"))
+      }
+    }
+  }
+
   test("chained generators whose columns share a name keep a sort on the first one") {
     // Both inner generators name their column `col0` (or `x`) natively, and the outer generator
     // carries both. The outer sort on `a` must not be taken as satisfied by the inner sort on `b`.

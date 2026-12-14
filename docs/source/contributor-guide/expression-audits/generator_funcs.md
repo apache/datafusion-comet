@@ -49,6 +49,7 @@
 ## stack
 
 - Planned as `inline` over an array holding one struct per output row, so `stack(n, v1, ..., vk)` evaluates each argument once per input row, as Spark does, and pads the last row with NULLs. Spark 3.4.3, 3.5.8, 4.0.1, and 4.1.1 share one implementation. An argument that cannot run natively falls back with that argument's own reason.
-- A `stack` with more than 50 rows falls back to Spark. This is the bound at which Spark's `Stack.supportCodegen` turns false in every supported version. Above it, the rewrite would build one struct expression per row on the driver and materialize `batch_size * n` structs per input batch before unnesting.
+- A `stack` with more than 50 rows falls back to Spark. This is the bound at which Spark's `Stack.supportCodegen` turns false in every supported version. Above it, the rewrite would build one struct expression per row on the driver.
+- When the struct fields hold strings or binaries, the planner evaluates the array over `batch_size / n` input rows at a time. The array then holds about one output batch of values, so it fits Arrow's 32-bit offsets whenever an output batch does. `inline` and `explode` over `array(...)` get the same split.
 
 [Spark Expression Support]: ../../user-guide/latest/expressions.md

@@ -2023,9 +2023,30 @@ object CometExplodeExec extends CometOperatorSerde[GenerateExec] {
       .setOuter(op.outer)
       .setPosition(isPosExplode)
       .setInline(isInline)
+      .setArraySize(arraySize(op.generator).getOrElse(0))
       .addAllProjectList(projectExprs.map(_.get).asJava)
 
     Some(builder.setExplode(explodeBuilder).build())
+  }
+
+  /**
+   * How many elements the array that `generator` unnests holds for every input row, when its
+   * argument builds the array from a fixed list of elements. `stack(n, ...)` is planned as such
+   * an array of `n` structs.
+   */
+  def arraySize(generator: Generator): Option[Int] = {
+    val size = generator match {
+      case stack: Stack => Some(stack.children.head.eval().asInstanceOf[Int])
+      case inline: Inline => createArraySize(inline.child)
+      case explode: ExplodeBase => createArraySize(explode.child)
+      case _ => None
+    }
+    size.filter(_ > 0)
+  }
+
+  private def createArraySize(child: Expression): Option[Int] = child match {
+    case array: CreateArray => Some(array.children.length)
+    case _ => None
   }
 
   /**

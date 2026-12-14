@@ -5502,6 +5502,70 @@ mod tests {
             .unwrap()
     }
 
+    /// A built array of strings holds `array_size` values per input row, so the planner evaluates
+    /// it over at most one output batch's worth of rows. Fixed-width elements cannot overflow
+    /// offsets, and an array whose size depends on the data has no row count to split at.
+    #[test]
+    fn explode_splits_the_input_of_a_built_array_of_strings() {
+        use datafusion_comet_operators::BatchSplitExec;
+        use spark_expression::data_type::{data_type_info::DatatypeStruct, DataTypeInfo, ListInfo};
+
+        fn split_size(element_type_id: i32, array_size: u32) -> Option<usize> {
+            let array_type = spark_expression::DataType {
+                type_id: 14,
+                type_info: Some(Box::new(DataTypeInfo {
+                    datatype_struct: Some(DatatypeStruct::List(Box::new(ListInfo {
+                        element_type: Some(Box::new(spark_expression::DataType {
+                            type_id: element_type_id,
+                            type_info: None,
+                        })),
+                        contains_null: true,
+                        element_field_id: None,
+                    }))),
+                })),
+            };
+            let op = Operator {
+                children: vec![Operator {
+                    op_struct: Some(OpStruct::Scan(spark_operator::Scan {
+                        fields: vec![array_type.clone()],
+                        source: String::new(),
+                    })),
+                    ..Default::default()
+                }],
+                op_struct: Some(OpStruct::Explode(spark_operator::Explode {
+                    child: Some(Expr {
+                        expr_struct: Some(Bound(spark_expression::BoundReference {
+                            index: 0,
+                            datatype: Some(array_type),
+                        })),
+                        ..Default::default()
+                    }),
+                    array_size,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            let (_, _, plan) = batch_size_planner(10)
+                .create_plan(&op, &mut vec![], 1)
+                .unwrap();
+            let mut split = None;
+            let mut nodes = vec![Arc::clone(&plan.native_plan)];
+            while let Some(node) = nodes.pop() {
+                if let Some(exec) = node.downcast_ref::<BatchSplitExec>() {
+                    split = Some(exec.batch_size());
+                }
+                nodes.extend(node.children().into_iter().cloned());
+            }
+            split
+        }
+
+        let string = 7;
+        assert_eq!(split_size(string, 4), Some(2));
+        assert_eq!(split_size(string, 50), Some(1));
+        assert_eq!(split_size(string, 0), None);
+        assert_eq!(split_size(3, 4), None);
+    }
+
     #[tokio::test]
     async fn explode_evaluates_array_once_per_batch() {
         check_explode_evaluates_collection_once_per_batch(false).await;
@@ -5639,6 +5703,7 @@ mod tests {
                             position,
                             project_list: vec![bound],
                             inline: false,
+                            array_size: 0,
                         })),
                         ..Default::default()
                     };

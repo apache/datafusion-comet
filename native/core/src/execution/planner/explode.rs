@@ -27,7 +27,7 @@ use datafusion::{
     physical_expr::{expressions::Column, PhysicalExpr},
     physical_plan::{projection::ProjectionExec, unnest::ListUnnest, ExecutionPlan},
 };
-use datafusion_comet_operators::ExplodeExec;
+use datafusion_comet_operators::{BatchSplitExec, ExplodeExec};
 use datafusion_comet_proto::spark_operator::Operator;
 use datafusion_comet_spark_expr::ListPositionsExpr;
 use jni::objects::{Global, JObject};
@@ -94,6 +94,23 @@ impl OperatorBuilder for ExplodeBuilder {
             child_expr
         };
 
+        // A built array holds `array_size` values for every input row. Evaluate it over at most
+        // one output batch's worth of values, so that its strings and binaries fit Arrow's 32-bit
+        // offsets whenever an output batch's do. A wide input batch would otherwise overflow them
+        // even though every output batch is small.
+        let child_native_plan = match child_expr.data_type(&child_schema)? {
+            DataType::List(element)
+                if explode.array_size > 0 && holds_offsets(element.data_type()) =>
+            {
+                let batch_size = planner.session_ctx.copied_config().batch_size();
+                Arc::new(BatchSplitExec::new(
+                    Arc::clone(&child.native_plan),
+                    batch_size / explode.array_size as usize,
+                )) as Arc<dyn ExecutionPlan>
+            }
+            _ => Arc::clone(&child.native_plan),
+        };
+
         // Both posexplode variants reference the array twice: once for positions
         // and once for values. Materialize computed arrays so both references
         // share one evaluation. A plain Column is already materialized.
@@ -113,16 +130,13 @@ impl OperatorBuilder for ExplodeBuilder {
             let child_idx = pre_exprs.len();
             pre_exprs.push((child_expr, reserved_name.clone()));
 
-            let pre_exec = Arc::new(ProjectionExec::try_new(
-                pre_exprs,
-                Arc::clone(&child.native_plan),
-            )?);
+            let pre_exec = Arc::new(ProjectionExec::try_new(pre_exprs, child_native_plan)?);
             (
                 Arc::new(Column::new(&reserved_name, child_idx)) as Arc<dyn PhysicalExpr>,
                 pre_exec as Arc<dyn ExecutionPlan>,
             )
         } else {
-            (child_expr, Arc::clone(&child.native_plan))
+            (child_expr, child_native_plan)
         };
 
         // Create projection expressions for other columns
@@ -256,5 +270,20 @@ impl OperatorBuilder for ExplodeBuilder {
             shuffle_scans,
             Arc::new(SparkPlan::new(spark_plan.plan_id, unnest_exec, vec![child])),
         ))
+    }
+}
+
+/// Whether values of `data_type` are addressed through 32-bit offsets, at the top level or
+/// inside a list, struct or map.
+fn holds_offsets(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Utf8 | DataType::Binary | DataType::List(_) | DataType::Map(_, _) => true,
+        DataType::LargeList(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field) => holds_offsets(field.data_type()),
+        DataType::Struct(fields) => fields.iter().any(|field| holds_offsets(field.data_type())),
+        DataType::Dictionary(_, values) => holds_offsets(values),
+        _ => false,
     }
 }
