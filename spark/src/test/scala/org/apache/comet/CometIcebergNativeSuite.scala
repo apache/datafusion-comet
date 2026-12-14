@@ -50,7 +50,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, ByteType, FloatType, IntegerType, ShortType, StringType, StructField, StructType, TimestampType}
 
 import org.apache.comet.CometSparkSessionExtensions.{isSpark40Plus, isSpark41Plus, isSpark42Plus}
-import org.apache.comet.IcebergScanPlanData.{fileScanTaskCount, partitionPools, partitionScans, storedPools}
+import org.apache.comet.IcebergScanPlanData.{distinctResiduals, fileScanTaskCount, partitionPools, partitionScans, storedPools}
 import org.apache.comet.cloud.s3.MinioLocationScopedCredentialProvider
 import org.apache.comet.iceberg.{IcebergReflection, RESTCatalogHelper}
 import org.apache.comet.rules.CometScanRule
@@ -262,22 +262,22 @@ class CometIcebergNativeSuite
         spark.sql("""
           CREATE TABLE filter_cat.db.comparison_test (
             id INT,
-            value DOUBLE
+            value BIGINT
           ) USING iceberg
         """)
 
         spark.sql("""
           INSERT INTO filter_cat.db.comparison_test VALUES
-          (1, 10.5), (2, 20.3), (3, 30.7), (4, 15.2), (5, 25.8)
+          (1, 10), (2, 20), (3, 30), (4, 15), (5, 25)
         """)
 
-        checkIcebergNativeScan("SELECT * FROM filter_cat.db.comparison_test WHERE value > 20.0")
+        checkIcebergNativeScan("SELECT * FROM filter_cat.db.comparison_test WHERE value > 20")
 
-        checkIcebergNativeScan("SELECT * FROM filter_cat.db.comparison_test WHERE value >= 20.3")
+        checkIcebergNativeScan("SELECT * FROM filter_cat.db.comparison_test WHERE value >= 20")
 
-        checkIcebergNativeScan("SELECT * FROM filter_cat.db.comparison_test WHERE value < 20.0")
+        checkIcebergNativeScan("SELECT * FROM filter_cat.db.comparison_test WHERE value < 20")
 
-        checkIcebergNativeScan("SELECT * FROM filter_cat.db.comparison_test WHERE value <= 20.3")
+        checkIcebergNativeScan("SELECT * FROM filter_cat.db.comparison_test WHERE value <= 20")
 
         checkIcebergNativeScan("SELECT * FROM filter_cat.db.comparison_test WHERE id != 3")
 
@@ -302,24 +302,24 @@ class CometIcebergNativeSuite
           CREATE TABLE filter_cat.db.logical_test (
             id INT,
             category STRING,
-            value DOUBLE
+            value BIGINT
           ) USING iceberg
         """)
 
         spark.sql("""
           INSERT INTO filter_cat.db.logical_test VALUES
-          (1, 'A', 10.5), (2, 'B', 20.3), (3, 'A', 30.7),
-          (4, 'B', 15.2), (5, 'A', 25.8), (6, 'C', 35.0)
+          (1, 'A', 10), (2, 'B', 20), (3, 'A', 30),
+          (4, 'B', 15), (5, 'A', 25), (6, 'C', 35)
         """)
 
         checkIcebergNativeScan(
-          "SELECT * FROM filter_cat.db.logical_test WHERE category = 'A' AND value > 20.0")
+          "SELECT * FROM filter_cat.db.logical_test WHERE category = 'A' AND value > 20")
 
         checkIcebergNativeScan(
-          "SELECT * FROM filter_cat.db.logical_test WHERE category = 'B' OR value > 30.0")
+          "SELECT * FROM filter_cat.db.logical_test WHERE category = 'B' OR value > 30")
 
         checkIcebergNativeScan("""SELECT * FROM filter_cat.db.logical_test
-             WHERE (category = 'A' AND value > 20.0) OR category = 'C'""")
+             WHERE (category = 'A' AND value > 20) OR category = 'C'""")
 
         spark.sql("DROP TABLE filter_cat.db.logical_test")
       }
@@ -361,8 +361,8 @@ class CometIcebergNativeSuite
     }
   }
 
-  // #7138: predicates that drop rows from a file storing a narrower type, unless the scan stops
-  // pushing that file's residual.
+  // #7138: predicates that reach the native scan and drop rows from a file storing a narrower
+  // type, unless the scan stops pushing that file's residual.
   private val narrowFilePredicates = Seq(
     "id > 0",
     "id < 3",
@@ -372,12 +372,15 @@ class CometIcebergNativeSuite
     "id < 3000000000",
     "id != 3000000000",
     "NOT (id = 2)",
-    "d > 0.1",
-    "d < 2.0",
     "d IN (1.5, 4.0)",
     "d != 1.5",
-    "id > 0 OR d < 2.0",
-    "id > 0 AND d >= 0")
+    "id > 0 OR d IN (1.5, 4.0)",
+    "id > 0 AND d != 1.5")
+
+  // DOUBLE range predicates stay above the scan (#7136, #7588), so the narrow-type check never
+  // sees them.
+  private val narrowFileUnpushedPredicates =
+    Seq("d > 0.1", "d < 2.0", "id > 0 OR d < 2.0", "id > 0 AND d >= 0")
 
   // Equality is safe on a narrower file, so it stays pushed.
   private val equalityPredicates = Seq("id = 2", "d = 1.5")
@@ -445,13 +448,13 @@ class CometIcebergNativeSuite
         (1, 0.1), (2, 1.5), (3, 2.5), (NULL, NULL) AS v(id, d)
       """)
       // Before the promotion, the file stores the table's types.
-      checkNarrowFileScans(table, Seq("id > 1 AND d < 2.0"), splits = 0)
+      checkNarrowFileScans(table, Seq("id > 1 AND d != 2.0"), splits = 0)
 
       spark.sql(s"ALTER TABLE $table ALTER COLUMN id TYPE BIGINT")
       spark.sql(s"ALTER TABLE $table ALTER COLUMN d TYPE DOUBLE")
       spark.sql(s"INSERT INTO $table VALUES (4, 4.0), (5, 5.0)")
       checkNarrowFileScans(table, narrowFilePredicates, splits = 1)
-      checkNarrowFileScans(table, equalityPredicates, splits = 0)
+      checkNarrowFileScans(table, equalityPredicates ++ narrowFileUnpushedPredicates, splits = 0)
 
       // With the check off, the scan pushes the residual to every file.
       withSQLConf(CometConf.COMET_ICEBERG_NARROW_TYPE_CHECK_ENABLED.key -> "false") {
@@ -460,6 +463,13 @@ class CometIcebergNativeSuite
         val scan = collectIcebergNativeScans(df.queryExecution.executedPlan).head
         assert(scan.metrics("narrow_type_splits").value == 0)
       }
+
+      // VERSION AS OF reads with the snapshot's schema. Once id is dropped and added back, only
+      // that schema says the first file stores the filtered id narrower.
+      val snapshot = latestSnapshotId(table)
+      spark.sql(s"ALTER TABLE $table DROP COLUMN id")
+      spark.sql(s"ALTER TABLE $table ADD COLUMN id INT")
+      checkNarrowFileScans(s"$table VERSION AS OF $snapshot", narrowFilePredicates, splits = 1)
     }
   }
 
@@ -491,8 +501,9 @@ class CometIcebergNativeSuite
       // Every literal fits the file's types, so only the page index could drop these rows.
       checkNarrowFileScans(
         table,
-        Seq("id > 100", "id IN (50, 250, 450)", "d >= 100.0 AND d <= 300.0"),
+        Seq("id > 100", "id IN (50, 250, 450)", "d IN (50.0, 250.0, 450.0)"),
         splits = 1)
+      checkNarrowFileScans(table, Seq("d >= 100.0 AND d <= 300.0"), splits = 0)
     }
   }
 
@@ -532,7 +543,10 @@ class CometIcebergNativeSuite
         "s IN (2, 40000)",
         "t = 2 AND s > 1")
       checkNarrowFileScans(table, narrowFilePredicates ++ narrowIntPredicates, splits = 1)
-      checkNarrowFileScans(table, equalityPredicates ++ Seq("t = 200"), splits = 0)
+      checkNarrowFileScans(
+        table,
+        equalityPredicates ++ narrowFileUnpushedPredicates ++ Seq("t = 200"),
+        splits = 0)
     }
   }
 
@@ -571,7 +585,10 @@ class CometIcebergNativeSuite
         table,
         narrowFilePredicates ++ Seq("t < 200", "t IN (1, 200)"),
         splits = 1)
-      checkNarrowFileScans(table, equalityPredicates ++ Seq("t = 2"), splits = 0)
+      checkNarrowFileScans(
+        table,
+        equalityPredicates ++ narrowFileUnpushedPredicates ++ Seq("t = 2"),
+        splits = 0)
     }
   }
 
@@ -5151,6 +5168,150 @@ class CometIcebergNativeSuite
     }
   }
 
+  private def checkResidualPredicates(table: String, predicates: Seq[String]): Unit =
+    for (predicate <- predicates) {
+      checkIcebergNativeScan(s"SELECT id FROM $table WHERE ($predicate)")
+    }
+
+  test("floating-point residuals preserve signed zeros in native scans") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+
+    withHadoopCatalog("test_cat") {
+      withSQLConf(
+        CometConf.COMET_ENABLED.key -> "true",
+        CometConf.COMET_EXEC_ENABLED.key -> "true",
+        CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "true") {
+        val table = "test_cat.db.floating_residual_test"
+        spark.sql(s"CREATE TABLE $table (id INT, f FLOAT, d DOUBLE) USING iceberg")
+        try {
+          withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+            // One file containing both zeros keeps file pruning from deciding the comparison.
+            // Distinct ids make a missing signed-zero row observable without comparing floats.
+            spark
+              .sql("""
+                SELECT id, CAST(v AS FLOAT) AS f, CAST(v AS DOUBLE) AS d
+                FROM VALUES
+                  (1, '-0.0'),
+                  (2, '0.0'),
+                  (3, '1.0'),
+                  (4, '-1.0'),
+                  (5, NULL),
+                  (6, 'NaN')
+                AS input(id, v)
+              """)
+              .coalesce(1)
+              .write
+              .format("iceberg")
+              .mode("append")
+              .saveAsTable(table)
+            assert(spark.sql(s"SELECT file_path FROM $table.files").collect().length == 1)
+            val rows = spark.sql(s"SELECT id, f, d FROM $table").collect().sortBy(_.getInt(0))
+            assert(java.lang.Float.floatToRawIntBits(rows(0).getFloat(1)) == Int.MinValue)
+            assert(java.lang.Double.doubleToRawLongBits(rows(0).getDouble(2)) == Long.MinValue)
+            assert(java.lang.Float.floatToRawIntBits(rows(1).getFloat(1)) == 0)
+            assert(java.lang.Double.doubleToRawLongBits(rows(1).getDouble(2)) == 0L)
+          }
+
+          for ((column, dataType) <- Seq("f" -> "FLOAT", "d" -> "DOUBLE")) {
+            val zero = s"CAST(0 AS $dataType)"
+            val negativeZero = s"CAST('-0.0' AS $dataType)"
+            val one = s"CAST(1 AS $dataType)"
+            val minusOne = s"CAST(-1 AS $dataType)"
+            val predicates = Seq(
+              s"$column = $zero",
+              s"$column = $negativeZero",
+              s"$column >= $zero",
+              s"$column <= $negativeZero",
+              s"$column IN ($zero, $one)",
+              s"NOT ($column < $zero)",
+              // Nonzero literals push equality and IN; range comparisons stay out.
+              s"$column = $one",
+              s"$column IN ($one, $minusOne)",
+              s"NOT ($column IN ($one, $minusOne) AND id > 1)",
+              s"$column < $one",
+              s"$column > $minusOne",
+              s"NOT ($column = $one)",
+              s"$column = $zero OR id = 3",
+              s"NOT ($column = $zero AND id > 1)",
+              s"$column IS NULL",
+              s"$column IS NOT NULL")
+            checkResidualPredicates(table, predicates)
+          }
+        } finally {
+          spark.sql(s"DROP TABLE $table")
+        }
+      }
+    }
+  }
+
+  test("negated null-safe equality keeps NULL rows in native scans") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+
+    withHadoopCatalog("test_cat") {
+      withSQLConf(
+        CometConf.COMET_ENABLED.key -> "true",
+        CometConf.COMET_EXEC_ENABLED.key -> "true",
+        CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "true") {
+        val table = "test_cat.db.null_safe_residual_test"
+        spark.sql(s"CREATE TABLE $table (id INT, b BOOLEAN) USING iceberg")
+        try {
+          withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+            // One file keeps file pruning from deciding the comparison.
+            spark
+              .sql("""
+                SELECT * FROM VALUES
+                  (NULL, NULL), (1, true), (2, false)
+                AS t(id, b)
+              """)
+              .coalesce(1)
+              .write
+              .format("iceberg")
+              .mode("append")
+              .saveAsTable(table)
+            assert(spark.sql(s"SELECT file_path FROM $table.files").collect().length == 1)
+          }
+          // Iceberg converts `id <=> 1` to an equality, which is false for a NULL id in Spark but
+          // NULL in the native reader, so only its negation can drop the NULL row. Spark also
+          // writes that negation as IS DISTINCT FROM and, for booleans, IS NOT TRUE. A null
+          // check ANDed with it rejects the NULL row either way.
+          val predicates = Seq(
+            "NOT (id <=> 1)",
+            "NOT (id <=> 1 AND id < 5)",
+            "NOT (id <=> 1) OR id = 2",
+            "id IS DISTINCT FROM 1",
+            "b IS NOT TRUE",
+            "NOT b",
+            "b = false",
+            "id IS NOT NULL AND NOT (id <=> 1)",
+            "NOT (id = 1)",
+            "id != 1")
+          checkResidualPredicates(table, predicates)
+          // Spark pushes `id != 1` as `id IS NOT NULL AND NOT (id = 1)` and `b = false` as
+          // `b IS NOT NULL AND NOT (b = true)`. The inferred null check covers the negated
+          // equality in both, so they stay pushed. A negated `<=>`, or a `!=` inside an OR, has
+          // no such check and stays out.
+          // Planning commonData leaks manifest streams on Iceberg versions before 1.8.0.
+          if (icebergVersionAtLeast(1, 8)) {
+            for ((predicate, pushed) <- Seq(
+                "b = false" -> true,
+                "id != 1" -> true,
+                "id IS NOT NULL AND NOT (id <=> 1)" -> true,
+                "NOT (id <=> 1)" -> false,
+                "b IS NOT TRUE" -> false,
+                "id != 1 OR id = 2" -> false)) {
+              val (_, cometPlan) = checkSparkAnswer(s"SELECT id FROM $table WHERE $predicate")
+              val scans = collectIcebergNativeScans(cometPlan)
+              assert(scans.length == 1, s"$cometPlan")
+              assert(distinctResiduals(scans.head).size == (if (pushed) 1 else 0), s"$predicate")
+            }
+          }
+        } finally {
+          spark.sql(s"DROP TABLE $table")
+        }
+      }
+    }
+  }
+
   // A residual can arrive as NOT over an AND that mixes a supported conjunct with an unsupported
   // (FIXED_LEN_BYTE_ARRAY) one. Dropping only the unsupported conjunct is safe in positive
   // position (it weakens the pruning predicate), but under a NOT it strengthens it: NOT(id < 200
@@ -8078,10 +8239,8 @@ class CometIcebergNativeSuite
     }
   }
 
-  // Mirrors TestSelect.simpleTypesInFilter. A predicate literal on a FLOAT column is carried as a
-  // double, and iceberg-rust's Datum::to() has no double-to-float arm, so binding the residual to
-  // the schema fails. The residual only drives row-group pruning, so the native scan skips the
-  // failed pushdown and the post-scan CometFilter still enforces correctness.
+  // Mirrors TestSelect.simpleTypesInFilter. Float comparisons stay in the post-scan filter,
+  // including when the predicate literal is a double rather than the column's float type.
   test("float column compared to a double predicate literal") {
     assume(icebergAvailable, "Iceberg not available in classpath")
     withTempIcebergDir { warehouseDir =>
