@@ -625,6 +625,26 @@ the `java-test`, `rust-test` and `setup-spark-builder` callers. A new job that
 runs `./mvnw` without going through a setup action needs the step before its
 first Maven use.
 
+**Maven Central mirror.** `repo.maven.apache.org` answers GitHub-hosted runners
+with HTTP 429 often enough that retries alone do not save a job. Fork runs fail
+most, because the large dependency caches are written on upstream `main` only
+and a fork starts cold. `./.github/actions/maven-central-mirror`, which
+`maven-bootstrap` runs first, sends Maven Central downloads to Google's mirror
+(`maven-central.storage-download.googleapis.com`):
+
+- `MVNW_REPOURL` for the wrapper's download of Maven itself.
+- `MAVEN_ARGS=-gs <file>`: a global settings file with a `<mirror>` of
+  `central` only, so Apache snapshot and staging repositories are untouched and
+  a job's own `~/.m2/settings.xml` (`publish_snapshot`) still applies.
+- `DEFAULT_ARTIFACT_REPOSITORY` for Spark's `build/sbt` download of the sbt
+  launcher jar, and `~/.sbt/repositories` (mirror first, then Maven Central)
+  for the launcher's resolution of sbt itself. Spark's own build already lists
+  the mirror first for its dependencies.
+
+Maven has no fallback from a mirror, so if Google's mirror is down, Maven jobs
+fail the same way they do on a 429 today. The mirror can trail Central by a few
+hours, which only matters for a dependency released that day.
+
 ## Job timeouts
 
 Every job that runs on a runner sets `timeout-minutes`. Without it GitHub's
