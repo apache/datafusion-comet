@@ -16,6 +16,7 @@
 -- under the License.
 
 -- Config: spark.sql.legacy.allowHashOnMapType=true
+-- ConfigMatrix: parquet.enable.dictionary=false,true
 
 -- Primitive arrays, including empty, NULL, and NULL-element rows.
 statement
@@ -53,15 +54,12 @@ AS v(c)
 query expect_native(hash, xxhash64)
 SELECT c, hash(c), xxhash64(c) FROM test_hash_array_string
 
--- Repeated string elements with Parquet dictionary encoding on and off.
+-- Repeated strings, which the dictionary run writes as dictionary pages.
 statement
-SET parquet.enable.dictionary=true
+CREATE TABLE test_hash_array_string_repeated(c ARRAY<STRING>) USING parquet
 
 statement
-CREATE TABLE test_hash_array_string_dict(c ARRAY<STRING>) USING parquet
-
-statement
-INSERT INTO test_hash_array_string_dict
+INSERT INTO test_hash_array_string_repeated
 SELECT /*+ COALESCE(1) */ c FROM VALUES
   (array('a', 'b')),
   (array('a', 'b')),
@@ -70,27 +68,11 @@ SELECT /*+ COALESCE(1) */ c FROM VALUES
 AS v(c)
 
 query expect_native(hash, xxhash64)
-SELECT c, hash(c), xxhash64(c) FROM test_hash_array_string_dict
+SELECT c, hash(c), xxhash64(c) FROM test_hash_array_string_repeated
 
 -- Drop the NULL row to cover the null-free string array path.
 query expect_native(hash, xxhash64)
-SELECT c, hash(c), xxhash64(c) FROM test_hash_array_string_dict WHERE c IS NOT NULL
-
-statement
-SET parquet.enable.dictionary=false
-
-statement
-CREATE TABLE test_hash_array_string_plain(c ARRAY<STRING>) USING parquet
-
-statement
-INSERT INTO test_hash_array_string_plain
-SELECT /*+ COALESCE(1) */ c FROM test_hash_array_string_dict
-
-query expect_native(hash, xxhash64)
-SELECT c, hash(c), xxhash64(c) FROM test_hash_array_string_plain
-
-statement
-RESET parquet.enable.dictionary
+SELECT c, hash(c), xxhash64(c) FROM test_hash_array_string_repeated WHERE c IS NOT NULL
 
 statement
 CREATE TABLE test_hash_array_double(c ARRAY<DOUBLE>) USING parquet
