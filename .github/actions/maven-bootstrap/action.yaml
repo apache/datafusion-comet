@@ -34,6 +34,10 @@ description: >-
 runs:
   using: "composite"
   steps:
+    # First, so the wrapper's own download below goes to the mirror too.
+    - name: Use Maven Central mirror
+      uses: ./.github/actions/maven-central-mirror
+
     # The script-only wrapper installs distributions under $MAVEN_USER_HOME,
     # defaulting to $HOME/.m2 (see the MAVEN_USER_HOME line in ./mvnw). Compute
     # the directory with the same expression here, so restore and save look
