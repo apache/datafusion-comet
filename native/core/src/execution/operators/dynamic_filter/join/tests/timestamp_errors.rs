@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use crate::parquet::file_error_context::SparkReaderBatchSize;
 use arrow::array::{StructArray, TimestampMicrosecondArray, TimestampMillisecondArray};
 
 fn timestamp_payload(values: ArrayRef, nested: bool) -> ArrayRef {
@@ -81,18 +82,23 @@ async fn assert_timestamp_overflow_preserved(nested: bool) {
         key_field,
         Field::new("payload", logical_payload.data_type().clone(), false),
     ]));
-    for enabled in [false, true] {
-        // The two plans read the same file with fresh scan execution state.
+    for (enabled, spill_enabled) in [(false, false), (true, false), (false, true)] {
+        // Each plan reads the same file with fresh scan execution state.
+        let mut input_file =
+            PartitionedFile::from_path(file.path().to_string_lossy().into_owned()).unwrap();
+        if nested {
+            input_file = input_file.with_extension(SparkReaderBatchSize {
+                spark: 100,
+                comet: session.copied_config().batch_size(),
+            });
+        }
         let scan = init_datasource_exec(
             Arc::clone(&logical_schema),
             Some(Arc::clone(&logical_schema)),
             None,
             ObjectStoreUrl::local_filesystem(),
             ObjectStoreBackend::Local,
-            vec![vec![PartitionedFile::from_path(
-                file.path().to_string_lossy().into_owned(),
-            )
-            .unwrap()]],
+            vec![vec![input_file]],
             Some(vec![0, 1]),
             None,
             None,
@@ -121,12 +127,29 @@ async fn assert_timestamp_overflow_preserved(nested: bool) {
             session.copied_config().options(),
         )
         .unwrap();
-        let error = collect(plan, session.task_ctx())
-            .await
-            .expect_err("join runtime filtering must preserve the projected timestamp error");
+        let plan = PhysicalPlanner::apply_spilling_hash_join(
+            plan,
+            &datafusion_comet_proto::spark_operator::HashJoin {
+                dynamic_filter_enabled: enabled,
+                spill_enabled,
+                // Force the one matching build row to disk so the result requires replay.
+                spill_max_build_buffer_bytes: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut stream = plan.execute(0, session.task_ctx()).unwrap();
+        if nested {
+            // The join must drain its one buffered match before failing on the next group.
+            assert_eq!(stream.next().await.unwrap().unwrap().num_rows(), 1);
+        }
+        let error = stream.next().await.unwrap().unwrap_err();
+        if spill_enabled {
+            assert!(metric(&plan, "spilled_buckets") > 0);
+        }
         assert!(
             error.to_string().to_lowercase().contains("overflow"),
-            "enabled={enabled}, nested={nested}: {error}"
+            "enabled={enabled}, spill_enabled={spill_enabled}, nested={nested}: {error}"
         );
     }
 }

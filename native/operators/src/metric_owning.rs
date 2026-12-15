@@ -44,6 +44,15 @@ pub trait UnaryExec: ExecutionPlan + Clone {
     type Settings: Clone + Debug + Default + Send + Sync;
 
     fn input(&self) -> &Arc<dyn ExecutionPlan>;
+
+    /// An execution may adapt its input stream while preserving the child's properties.
+    fn execute_with_settings(
+        &self,
+        _settings: &Self::Settings,
+        execute: impl FnOnce(Arc<dyn ExecutionPlan>) -> Result<SendableRecordBatchStream>,
+    ) -> Result<SendableRecordBatchStream> {
+        execute(Arc::clone(self.input()))
+    }
 }
 
 #[derive(Debug)]
@@ -176,17 +185,18 @@ impl<T: UnaryExec> ExecutionPlan for MetricOwningExec<T> {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        // Each execution gets fresh DataFusion metrics. Register their handles
-        // before returning the stream, including when opening the child fails.
-        let inner = self.replace_input(
-            Arc::clone(self.input()),
-            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-        )?;
-        let result = inner.execute(partition, context);
-        for metric in inner.metrics().unwrap_or_default().iter() {
-            self.metrics.register(Arc::clone(metric));
-        }
-        result
+        self.inner.execute_with_settings(&self.settings, |input| {
+            // Register the fresh metrics even when opening the child fails.
+            let inner = self.replace_input(
+                input,
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep),
+            )?;
+            let result = inner.execute(partition, context);
+            for metric in inner.metrics().unwrap_or_default().iter() {
+                self.metrics.register(Arc::clone(metric));
+            }
+            result
+        })
     }
 
     fn metrics(&self) -> Option<MetricsSet> {

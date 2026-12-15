@@ -29,6 +29,7 @@ import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, UnknownPartit
 import org.apache.spark.sql.comet.shims.ShimStreamSourceAwareSparkPlan
 import org.apache.spark.sql.execution.{ScalarSubquery => ExecScalarSubquery, _}
 import org.apache.spark.sql.execution.datasources._
+import org.apache.spark.sql.execution.datasources.parquet.ParquetUtils
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -132,6 +133,15 @@ case class CometNativeScanExec(
 
   override lazy val outputOrdering: Seq[SortOrder] = originalPlan.outputOrdering
 
+  def checksNestedTimestampOverflow: Boolean = {
+    import org.apache.comet.DataTypeSupport.isComplexType
+
+    dataFilters.isEmpty && requiredSchema.exists { field =>
+      isComplexType(field.dataType) &&
+      field.dataType.existsRecursively(dt => dt == TimestampType || dt == TimestampNTZType)
+    }
+  }
+
   /**
    * Lazy partition serialization - deferred until execution time to reduce driver memory.
    *
@@ -181,7 +191,18 @@ case class CometNativeScanExec(
     // NativeScanCommon protobuf. Same approach as FileSourceScanLike.pushedDownFilters
     // (DataSourceScanExec.scala), which resolves ScalarSubquery -> Literal at execution time.
     val commonBytes = {
-      val base = nativeOp.getNativeScan.getCommon
+      val common = nativeOp.getNativeScan.getCommon
+      val base = if (checksNestedTimestampOverflow) {
+        val sqlConf = relation.sparkSession.sessionState.conf
+        val readSchema = StructType(relation.partitionSchema.fields ++ requiredSchema.fields)
+        val vectorized = ParquetUtils.isBatchReadSupportedForSchema(sqlConf, readSchema)
+        common.toBuilder
+          .setParquetReaderBatchSize(
+            if (vectorized) sqlConf.parquetVectorizedReaderBatchSize else 1)
+          .build()
+      } else {
+        common
+      }
       val scalarSubqueryFilters = dataFilters
         .filter(_.exists(_.isInstanceOf[ExecScalarSubquery]))
       scalarSubqueryFilters.foreach { f =>

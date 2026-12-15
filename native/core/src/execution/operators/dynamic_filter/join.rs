@@ -43,7 +43,10 @@ use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties,
     PlanProperties, ReplaceChildrenOptions, SendableRecordBatchStream,
 };
+use datafusion_comet_operators::defer_timestamp_overflow;
 use futures::StreamExt;
+
+use crate::parquet::file_error_context::streams_checked_nested_timestamps;
 
 use super::early::place_early_filter;
 use super::parquet_reader::try_attach_parquet_reader_filter;
@@ -165,7 +168,18 @@ impl DynamicFilterJoinExec {
             context.window_functions().clone(),
             context.runtime_env(),
         ));
-        let result = join.execute(partition, context);
+        let result = if streams_checked_nested_timestamps(self.template.right().as_ref()) {
+            // Install after runtime filter placement. The builder preserves both
+            // the connected predicate and this execution's metric handles.
+            defer_timestamp_overflow(Arc::clone(join.right()), |probe| {
+                join.builder()
+                    .with_new_children(vec![Arc::clone(join.left()), probe])?
+                    .build()?
+                    .execute(partition, context)
+            })
+        } else {
+            join.execute(partition, context)
+        };
         // HashJoinExec registers its metrics synchronously in execute(). Keep the
         // live counters, including on error, without retaining the producer plan.
         for metric in join.metrics().unwrap_or_default().iter() {

@@ -184,6 +184,10 @@ message NativeScanCommon {
   // SchemaColumnConvertNotSupportedException (Spark 3.x, SPARK-36182). Set
   // from Comet's per-Spark-version constant in ShimCometConf.
   bool allow_timestamp_ltz_to_ntz = 18;
+  // Rows Spark decodes per read within a row group (1 for the row reader).
+  // Set for V1 scans projecting nested timestamps without data filters.
+  // Other readers can select rows first (e.g. Delta deletion vectors).
+  optional int32 parquet_reader_batch_size = 21;
   // True when Spark supplied a Parquet data filter, including when Comet could
   // not serialize any of those filters into data_filters.
   bool has_data_filters = 19;

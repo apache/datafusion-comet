@@ -17,6 +17,7 @@
 
 use crate::errors::CometError;
 use crate::execution::spark_plan::SparkPlan;
+use crate::parquet::file_error_context::REPLANNED_FILE_RANGES;
 use datafusion::physical_plan::metrics::MetricValue;
 use datafusion_comet_proto::spark_metric::NativeMetricNode;
 use jni::{objects::JObject, Env};
@@ -85,6 +86,15 @@ pub(crate) fn to_native_metric_node(
         .aggregate_by_name()
         .iter()
         .for_each(|m| insert_metric_value(&mut native_metric_node.metrics, m.value()));
+
+    // DataFusion counts a match before loading the footer. Discard that match
+    // when a replacement planner makes the pruning decision for the same range.
+    let metrics = &mut native_metric_node.metrics;
+    if let Some(replans) = metrics.remove(REPLANNED_FILE_RANGES) {
+        if let Some(matched) = metrics.get_mut("files_ranges_matched_statistics") {
+            *matched = (*matched - replans).max(0);
+        }
+    }
 
     for child_plan in children {
         let child_node = to_native_metric_node(child_plan)?;

@@ -36,7 +36,6 @@ use datafusion::{
     },
     physical_plan::{
         empty::EmptyExec,
-        filter::FilterExec,
         joins::{
             utils::JoinFilter, CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PartitionMode,
             SortMergeJoinExec,
@@ -47,8 +46,8 @@ use datafusion::{
     },
 };
 use datafusion_comet_operators::{
-    CometFilterExec, CometProjectionExec, MembershipKeyReductionExec, SortInputCoalesceExec,
-    SortMergeFallback, SpillingHashJoinConfig, SpillingHashJoinExec,
+    CometFilterExec, CometProjectionExec, DrainProbeExec, MembershipKeyReductionExec,
+    SortInputCoalesceExec, SortMergeFallback, SpillingHashJoinConfig, SpillingHashJoinExec,
 };
 use datafusion_comet_proto::{
     spark_expression::Expr,
@@ -71,6 +70,7 @@ use crate::{
     jvm_bridge::{check_exception, JVMClasses},
 };
 
+use crate::parquet::file_error_context::streams_checked_nested_timestamps;
 use ExecutionError::GeneralError;
 
 struct JoinParameters {
@@ -442,7 +442,8 @@ impl OperatorBuilder for BroadcastNestedLoopJoinBuilder {
         )?);
 
         if bnlj.build_side == BuildSide::BuildRight as i32 {
-            let swapped_join = nested_loop_join.as_ref().swap_inputs()?;
+            let swapped_join =
+                PhysicalPlanner::prepare_join(nested_loop_join.as_ref().swap_inputs()?, None)?;
             let mut additional_native_plans = vec![];
             if swapped_join.is::<ProjectionExec>() {
                 additional_native_plans.push(Arc::clone(swapped_join.children()[0]));
@@ -463,7 +464,7 @@ impl OperatorBuilder for BroadcastNestedLoopJoinBuilder {
                 shuffle_scans,
                 Arc::new(SparkPlan::new(
                     spark_plan.plan_id,
-                    nested_loop_join,
+                    PhysicalPlanner::prepare_join(nested_loop_join, None)?,
                     vec![join_params.left, join_params.right],
                 )),
             ))
@@ -520,6 +521,7 @@ impl PhysicalPlanner {
         plan: Arc<SparkPlan>,
         source: Option<&Operator>,
     ) -> Result<Arc<SparkPlan>, ExecutionError> {
+        let filter = CometFilterExec::as_filter(plan.native_plan.as_ref());
         // Walk the serialized and Spark trees together. A mismatch must not lend
         // another filter's permission to this node or any of its descendants.
         let source = source.filter(|source| {
@@ -533,26 +535,26 @@ impl PhysicalPlanner {
                     .zip(&plan.children)
                     .all(|(native, spark)| Arc::ptr_eq(native, &spark.native_plan))
                 && match &source.op_struct {
-                    Some(OpStruct::Filter(_)) => plan.native_plan.is::<FilterExec>(),
+                    Some(OpStruct::Filter(_)) => filter.is_some(),
                     Some(OpStruct::Projection(_)) => plan.native_plan.is::<ProjectionExec>(),
                     _ => false,
                 }
         });
-        let mut native: Arc<dyn ExecutionPlan> =
-            if let Some(filter) = plan.native_plan.downcast_ref::<FilterExec>() {
-                let allowed = matches!(
-                    source.and_then(|source| source.op_struct.as_ref()),
-                    Some(OpStruct::Filter(filter)) if filter.allow_runtime_filter_pushdown
-                );
-                Arc::new(
-                    CometFilterExec::from_datafusion(filter.clone())
-                        .with_runtime_filter_pushdown(allowed),
-                )
-            } else if let Some(projection) = plan.native_plan.downcast_ref::<ProjectionExec>() {
-                Arc::new(CometProjectionExec::from_datafusion(projection.clone()))
-            } else {
-                return Ok(plan);
+        let mut native: Arc<dyn ExecutionPlan> = if let Some(filter) = filter {
+            let allowed = matches!(
+                source.and_then(|source| source.op_struct.as_ref()),
+                Some(OpStruct::Filter(filter)) if filter.allow_runtime_filter_pushdown
+            );
+            let filter = match plan.native_plan.downcast_ref::<CometFilterExec>() {
+                Some(wrapper) => wrapper.with_filter(filter.clone()),
+                None => CometFilterExec::from_datafusion(filter.clone()),
             };
+            Arc::new(filter.with_runtime_filter_pushdown(allowed))
+        } else if let Some(projection) = plan.native_plan.downcast_ref::<ProjectionExec>() {
+            Arc::new(CometProjectionExec::from_datafusion(projection.clone()))
+        } else {
+            return Ok(plan);
+        };
         let mut prepared = plan.as_ref().clone();
         if let ([child], [only]) = (plan.children.as_slice(), native.children().as_slice()) {
             if Arc::ptr_eq(only, &child.native_plan) {
@@ -666,7 +668,7 @@ impl PhysicalPlanner {
     /// the build side is final. A projection that `swap_inputs` emitted stays above it. A join
     /// with a runtime filter keeps the filter instead, because an inner join's filter would cover
     /// only the buckets it holds.
-    fn apply_spilling_hash_join(
+    pub(crate) fn apply_spilling_hash_join(
         plan: Arc<dyn ExecutionPlan>,
         join: &HashJoin,
     ) -> Result<Arc<dyn ExecutionPlan>, ExecutionError> {
@@ -696,6 +698,11 @@ impl PhysicalPlanner {
             }),
         };
         Ok(match SpillingHashJoinExec::try_new(hash_join, config)? {
+            // ExecutionPlan downcasts see through DrainProbeExec to the hash join.
+            // Keep the wrapper so replay emits earlier matches before a later probe overflow.
+            Some(spilling) if (plan.as_ref() as &dyn std::any::Any).is::<DrainProbeExec>() => {
+                Arc::new(DrainProbeExec::new(Arc::new(spilling)))
+            }
             Some(spilling) => Arc::new(spilling),
             None => plan,
         })
@@ -708,12 +715,15 @@ impl PhysicalPlanner {
         enabled: bool,
         config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>, ExecutionError> {
-        if !enabled {
-            return Ok(plan);
-        }
+        Self::prepare_join(plan, enabled.then_some(config))
+    }
+
+    fn prepare_join(
+        plan: Arc<dyn ExecutionPlan>,
+        dynamic_filter: Option<&ConfigOptions>,
+    ) -> Result<Arc<dyn ExecutionPlan>, ExecutionError> {
         if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
-            let child =
-                Self::apply_join_dynamic_filter(Arc::clone(projection.input()), enabled, config)?;
+            let child = Self::prepare_join(Arc::clone(projection.input()), dynamic_filter)?;
             return if !Arc::ptr_eq(&child, projection.input()) {
                 Ok(plan.replace_children(
                     vec![child],
@@ -723,17 +733,31 @@ impl PhysicalPlanner {
                 Ok(plan)
             };
         }
-        let Some(join) = plan.downcast_ref::<HashJoinExec>() else {
-            log::debug!(
-                "Join dynamic filter skipped: unexpected plan shape {}",
-                plan.name()
-            );
+        let (kind, probe) = if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
+            if let Some(config) = dynamic_filter {
+                if let Some(wrapper) = DynamicFilterJoinExec::try_new(join, config)? {
+                    return Ok(Arc::new(wrapper));
+                }
+            }
+            (join.join_type(), join.right())
+        } else if let Some(join) = plan.downcast_ref::<NestedLoopJoinExec>() {
+            (join.join_type(), join.right())
+        } else {
             return Ok(plan);
         };
-        match DynamicFilterJoinExec::try_new(join, config)? {
-            Some(wrapper) => Ok(Arc::new(wrapper)),
-            None => Ok(plan),
+        // Ending the probe early must never manufacture unmatched build rows.
+        if matches!(
+            kind,
+            DFJoinType::Inner
+                | DFJoinType::Right
+                | DFJoinType::RightSemi
+                | DFJoinType::RightAnti
+                | DFJoinType::RightMark
+        ) && streams_checked_nested_timestamps(probe.as_ref())
+        {
+            return Ok(Arc::new(DrainProbeExec::new(plan)));
         }
+        Ok(plan)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1031,6 +1055,7 @@ fn rewrite_physical_expr(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::physical_plan::filter::FilterExec;
     use datafusion_comet_proto::{spark_expression, spark_operator};
 
     fn column() -> Expr {
