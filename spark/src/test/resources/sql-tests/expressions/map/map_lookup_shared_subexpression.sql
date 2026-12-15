@@ -119,6 +119,13 @@ SELECT element_at(m1, 1.0D / x) FROM test_map_lookup_shared
 query expect_dispatch(getmapvalue)
 SELECT m1[1.0D / x] FROM test_map_lookup_shared
 
+query expect_dispatch(getmapvalue)
+SELECT m1[1.0D / x] + 1 <> 7 FROM test_map_lookup_shared
+
+-- TopK checks the sort key in the same scope that it uses at execution.
+query
+SELECT x FROM test_map_lookup_shared ORDER BY coalesce(m1[1D], 0), x LIMIT 2
+
 -- Subexpression elimination never shares a column.
 query expect_dispatch(element_at)
 SELECT element_at(m1, x), element_at(m2, x) FROM test_map_lookup_shared
