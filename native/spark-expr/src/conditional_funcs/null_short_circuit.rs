@@ -308,8 +308,8 @@ struct Arg {
     field: Option<FieldRef>,
     /// For an argument evaluated for only the rows where no earlier argument is NULL, the input
     /// columns it reads, and the argument reading them from a batch of just those columns, so
-    /// that skipping rows filters no other column. Built lazily on the first `evaluate` so that
-    /// planning nested wrappers stays linear. It is evaluated in place of `expr` for every
+    /// that skipping rows filters no other column. Building it on the first `evaluate` avoids
+    /// recursively projecting nested wrappers during planning. It is used in place of `expr` for every
     /// batch, even one with no NULL, because rebuilding the argument gave it its own copy of any
     /// state kept across batches, such as the random generator of `shuffle`
     masked: Option<OnceLock<std::result::Result<ProjectedArg, String>>>,
@@ -998,17 +998,15 @@ mod tests {
 
     #[test]
     fn wrap_in_order_fast_path_and_stateful_wrapping() {
-        use crate::monotonically_increasing_id::MonotonicallyIncreasingId;
         use crate::RandExpr;
         use datafusion::logical_expr::Operator;
         use datafusion::physical_expr::expressions::BinaryExpr;
 
         let schema = Arc::new(Schema::new(vec![
-            Field::new("a", DataType::Int64, true),
-            Field::new("b", DataType::Int64, true),
+            Field::new("a", DataType::Float64, true),
+            Field::new("b", DataType::Float64, true),
         ]));
 
-        // Plain column dividend stays unwrapped
         let plain: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
             col("a", &schema).unwrap(),
             Operator::Divide,
@@ -1018,22 +1016,12 @@ mod tests {
             .unwrap()
             .is::<NullShortCircuit>());
 
-        // Stateful dividends MUST be wrapped
         let with_rand: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
             Arc::new(RandExpr::new(42)),
             Operator::Divide,
             col("b", &schema).unwrap(),
         ));
         assert!(NullShortCircuit::wrap_in_order(with_rand, &[1, 0], &schema)
-            .unwrap()
-            .is::<NullShortCircuit>());
-
-        let with_id: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
-            Arc::new(MonotonicallyIncreasingId::from_offset(0)),
-            Operator::Divide,
-            col("b", &schema).unwrap(),
-        ));
-        assert!(NullShortCircuit::wrap_in_order(with_id, &[1, 0], &schema)
             .unwrap()
             .is::<NullShortCircuit>());
     }

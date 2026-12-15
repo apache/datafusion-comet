@@ -53,6 +53,29 @@ INSERT INTO dividends_shared
 SELECT id, CASE WHEN id IN (0, 1, 4) THEN NULL ELSE 3 END, '10'
 FROM range(0, 6, 1, 1)
 
-query expect_fallback(Cannot skip nondeterministic dividend on rows Spark skips)
+query expect_fallback(Comet cannot safely skip a nondeterministic dividend)
 SELECT id, CAST(txt AS BIGINT), (monotonically_increasing_id() + CAST(txt AS BIGINT)) / d
 FROM dividends_shared
+
+-- Spark reaches the first row's invalid cast before the second row's divisor overflows.
+statement
+CREATE TABLE dividend_errors(txt STRING, n BIGINT) USING parquet
+
+statement
+INSERT INTO dividend_errors
+SELECT IF(id = 0, 'bad', '10'), IF(id = 0, 1L, 9223372036854775807L) FROM range(0, 2, 1, 1)
+
+query expect_native(divide)
+SELECT monotonically_increasing_id() / (d + 1L) FROM dividends_ansi
+
+query expect_fallback(Both operands can raise errors)
+SELECT (monotonically_increasing_id() + CAST(txt AS BIGINT)) / (d + 1L) FROM dividends_shared
+
+query expect_error(CAST_INVALID_INPUT)
+SELECT (monotonically_increasing_id() + CAST(txt AS BIGINT)) / (n + 1L) FROM dividend_errors
+
+query expect_error(CAST_INVALID_INPUT)
+SELECT (monotonically_increasing_id() + CAST(txt AS BIGINT)) DIV (n + 1L) FROM dividend_errors
+
+query expect_error(CAST_INVALID_INPUT)
+SELECT (monotonically_increasing_id() + CAST(txt AS BIGINT)) % (n + 1L) FROM dividend_errors

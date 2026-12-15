@@ -67,6 +67,22 @@ trait MathBase {
     }
   }
 
+  protected val dividendSkipReason =
+    "Comet cannot safely skip a nondeterministic dividend when Spark may evaluate a shared " +
+      "subexpression on every row."
+  protected val dividendErrorReason =
+    "Both operands can raise errors and the dividend is nondeterministic. Evaluating the " +
+      "divisor for the whole batch could report a later row's error first."
+
+  protected def dividendErrorRejection(expr: BinaryArithmetic): Option[Unsupported] = {
+    def canRaise(e: Expression): Boolean = !QueryPlanSerde.cannotFail(e, allowStateful = true)
+    if (!expr.left.deterministic && canRaise(expr.right) && canRaise(expr.left)) {
+      Some(Unsupported(Some(dividendErrorReason)))
+    } else {
+      None
+    }
+  }
+
   protected def dividendShortCircuit(expr: BinaryArithmetic): Option[Boolean] = {
     if (expr.left.deterministic) {
       return Some(false)
@@ -74,7 +90,7 @@ trait MathBase {
     if (canSkipEvaluation(Seq(expr.left))) {
       Some(true)
     } else {
-      withFallbackReason(expr, "Cannot skip nondeterministic dividend on rows Spark skips")
+      withFallbackReason(expr, dividendSkipReason)
       None
     }
   }
@@ -271,10 +287,10 @@ object CometMultiply extends CometExpressionSerde[Multiply] with MathBase {
 object CometDivide extends CometExpressionSerde[Divide] with MathBase {
 
   override def getUnsupportedReasons(): Seq[String] =
-    Seq(negScaleDecimalArithmeticReason)
+    Seq(negScaleDecimalArithmeticReason, dividendSkipReason, dividendErrorReason)
 
   override def getSupportLevel(expr: Divide): SupportLevel =
-    negScaleDecimalRejection(expr).getOrElse {
+    negScaleDecimalRejection(expr).orElse(dividendErrorRejection(expr)).getOrElse {
       if (expr.dataType.isInstanceOf[DecimalType] &&
         (!expr.left.dataType.isInstanceOf[DecimalType] ||
           !expr.right.dataType.isInstanceOf[DecimalType])) {
@@ -306,10 +322,12 @@ object CometDivide extends CometExpressionSerde[Divide] with MathBase {
 object CometIntegralDivide extends CometExpressionSerde[IntegralDivide] with MathBase {
 
   override def getUnsupportedReasons(): Seq[String] =
-    Seq(negScaleDecimalArithmeticReason)
+    Seq(negScaleDecimalArithmeticReason, dividendSkipReason, dividendErrorReason)
 
   override def getSupportLevel(expr: IntegralDivide): SupportLevel =
-    negScaleDecimalRejection(expr).getOrElse(mathDataTypeSupportLevel(expr.left.dataType))
+    negScaleDecimalRejection(expr)
+      .orElse(dividendErrorRejection(expr))
+      .getOrElse(mathDataTypeSupportLevel(expr.left.dataType))
 
   override def convert(
       expr: IntegralDivide,
@@ -376,8 +394,10 @@ object CometIntegralDivide extends CometExpressionSerde[IntegralDivide] with Mat
 
 object CometRemainder extends CometExpressionSerde[Remainder] with MathBase {
 
+  override def getUnsupportedReasons(): Seq[String] = Seq(dividendSkipReason, dividendErrorReason)
+
   override def getSupportLevel(expr: Remainder): SupportLevel =
-    mathDataTypeSupportLevel(expr.left.dataType)
+    dividendErrorRejection(expr).getOrElse(mathDataTypeSupportLevel(expr.left.dataType))
 
   override def convert(
       expr: Remainder,

@@ -1525,12 +1525,17 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
    * conservative: an allowed expression whose children also cannot fail. Anything not listed is
    * treated as able to fail.
    */
-  def cannotFail(expr: Expression): Boolean = {
+  def cannotFail(expr: Expression): Boolean = cannotFail(expr, allowStateful = false)
+
+  // These generators cannot throw, but evaluating them on extra rows changes their results.
+  // Only count them when checking error order, never to justify eager evaluation.
+  private[serde] def cannotFail(expr: Expression, allowStateful: Boolean): Boolean = {
     def numeric: Boolean = expr.dataType.isInstanceOf[NumericType]
     def nonAnsiNumeric(evalMode: EvalMode.Value): Boolean = evalMode != EvalMode.ANSI && numeric
     // Floating-point arithmetic never overflows into an error, even in ANSI mode
     def floating: Boolean = expr.dataType == FloatType || expr.dataType == DoubleType
     val nodeCannotFail = expr match {
+      case _: MonotonicallyIncreasingID | _: Rand | _: Randn => allowStateful
       case _: Attribute | _: BoundReference | _: Literal => true
       case _: GetStructField => true
       case _: BinaryComparison | _: And | _: Or | _: Not | _: IsNull | _: IsNotNull => true
@@ -1566,7 +1571,7 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
       case p: Pmod => nonAnsiNumeric(p.evalMode)
       case _ => false
     }
-    nodeCannotFail && expr.children.forall(cannotFail)
+    nodeCannotFail && expr.children.forall(child => cannotFail(child, allowStateful))
   }
 
   private def roundCannotFail(dataType: DataType, ansiEnabled: Boolean): Boolean =
