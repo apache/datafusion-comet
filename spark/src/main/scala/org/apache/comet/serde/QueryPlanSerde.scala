@@ -1359,10 +1359,10 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
   private val evaluationParents = new DynamicVariable[List[Expression]](Nil)
 
   /**
-   * Track native parents while converting their children. A dispatched child runs on the rows
-   * its parents select, so even a valid standalone kernel can advance a counter on the wrong
-   * rows. Only omit parents that preserve child evaluation. Leave this scope before retrying
-   * the whole parent as one kernel so its own children no longer count as separate kernels.
+   * Track native parents while converting their children. A dispatched child runs on the rows its
+   * parents select, so even a valid standalone kernel can advance a counter on the wrong rows.
+   * Only omit parents that preserve child evaluation. Leave this scope before retrying the whole
+   * parent as one kernel so its own children no longer count as separate kernels.
    */
   def withChildEvaluation[T](parent: Expression)(f: => T): T = parent match {
     case _: LeafExpression | _: Alias | _: IsNull | _: IsNotNull | _: GetStructField |
