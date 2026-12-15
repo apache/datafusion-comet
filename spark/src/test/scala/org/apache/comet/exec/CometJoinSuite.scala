@@ -41,7 +41,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{HintInfo, Join, JoinHint, Lo
 import org.apache.spark.sql.catalyst.plans.physical.SinglePartition
 import org.apache.spark.sql.comet.{CometBroadcastExchangeExec, CometBroadcastHashJoinExec, CometBroadcastNestedLoopJoinExec, CometCartesianProductExec, CometFilterExec, CometHashJoin, CometHashJoinExec, CometNativeScanExec, CometProjectExec, CometRangeExec, CometSampleExec, CometSortExec, CometSortMergeJoinExec, CometSparkToColumnarExec, CometUnionExec, CometWindowExec, CometWindowGroupLimitExec}
 import org.apache.spark.sql.comet.execution.shuffle.CometShuffleExchangeExec
-import org.apache.spark.sql.execution.{CoalesceExec, ColumnarToRowTransition, CommandResultExec, InputAdapter, LocalTableScanExec, SortExec, SparkPlan, SparkStrategy, SQLExecution, WholeStageCodegenExec}
+import org.apache.spark.sql.execution.{CoalesceExec, CommandResultExec, LocalTableScanExec, SortExec, SparkPlan, SparkStrategy, SQLExecution}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AQEShuffleReadExec, QueryStageExec}
 import org.apache.spark.sql.execution.aggregate.SortAggregateExec
 import org.apache.spark.sql.execution.datasources.SchemaColumnConvertNotSupportedException
@@ -1131,8 +1131,10 @@ class CometJoinSuite extends CometTestBase {
 
   // The refusal is recorded as information on the kept join and rendered as COMET-INFO.
   private def assertKeptWithInfo(plan: SparkPlan, expected: String): Unit = {
-    val join = collect(plan) { case j: CometSortMergeJoinExec => j }.head
-    assert(join.getTagValue(CometExplainInfo.EXTENSION_INFO).exists(_.contains(expected)), plan)
+    val joins = collect(plan) { case j: CometSortMergeJoinExec => j }
+    assert(
+      joins.exists(_.getTagValue(CometExplainInfo.EXTENSION_INFO).exists(_.contains(expected))),
+      plan)
     val verbose = new ExtendedExplainInfo().generateVerboseInfo(plan)
     assert(verbose.contains("[COMET-INFO:") && verbose.contains(expected), verbose)
   }
@@ -1344,30 +1346,38 @@ class CometJoinSuite extends CometTestBase {
     case p => p.children.exists(reachesHashJoinInStage)
   }
 
-  // Whether a sort-merge join input is a sort over a hash join in the same stage. A Spark
-  // sort-merge join reads the sort through codegen wrappers and a columnar to row transition.
-  private def isSortOverHashJoin(input: SparkPlan): Boolean = input match {
-    case s: CometSortExec => reachesHashJoinInStage(s.child)
-    case s: SortExec => reachesHashJoinInStage(s.child)
-    case t: ColumnarToRowTransition => isSortOverHashJoin(t.child)
-    case w: WholeStageCodegenExec => isSortOverHashJoin(w.child)
-    case a: InputAdapter => isSortOverHashJoin(a.child)
-    case _ => false
+  private def hashJoins(plan: SparkPlan): Seq[SparkPlan] = collect(plan) {
+    case j: CometHashJoinExec => j
+    case j: ShuffledHashJoinExec => j
   }
 
-  private def checkSortRestoredOverHashJoin(query: String): Unit = {
+  private def sortMergeJoins(plan: SparkPlan): Seq[SparkPlan] = collect(plan) {
+    case j: CometSortMergeJoinExec => j
+    case j: SortMergeJoinExec => j
+  }
+
+  private val orderReadReason = rewriteReason("a sort-merge join above reads its order")
+
+  // Checks the answer, then that no join became a hash join and that a join kept for the one
+  // above says why. A kept existence join or a join on struct keys runs in Spark.
+  private def checkJoinsKeptBelow(query: String, joins: Int): Unit = {
     val (_, cometPlan) = checkSparkAnswer(query)
-    val inputs = collect(cometPlan) {
-      case j: CometSortMergeJoinExec => j.children
-      case j: SortMergeJoinExec => j.children
-    }.flatten
-    assert(inputs.exists(isSortOverHashJoin), cometPlan)
+    assert(hashJoins(cometPlan).isEmpty, cometPlan)
+    assert(sortMergeJoins(cometPlan).length == joins, cometPlan)
+    assertKeptWithInfo(cometPlan, orderReadReason)
+  }
+
+  // Checks the answer, then that the kept join reads a hash join below it.
+  private def checkHashJoinBelow(query: String): Unit = {
+    val (_, cometPlan) = checkSparkAnswer(query)
+    assert(hashJoins(cometPlan).length == 1, cometPlan)
+    assert(sortMergeJoins(cometPlan).length == 1, cometPlan)
   }
 
   private val chainedJoinQuery = "SELECT big._1, big._2, small._2, mid._2 FROM big " +
     "JOIN small ON big._1 = small._1 JOIN mid ON big._1 = mid._1"
 
-  test("forceShuffledHashJoin restores ordering for a kept SortMergeJoin, AQE=false") {
+  test("forceShuffledHashJoin keeps the join below a kept SortMergeJoin, AQE=false") {
     // The default limit, 3000 bytes times two partitions, falls between the two build sides.
     withSQLConf(
       SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
@@ -1375,12 +1385,12 @@ class CometJoinSuite extends CometTestBase {
       SQLConf.SHUFFLE_PARTITIONS.key -> "2",
       SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "3000") {
       withChainedJoinTables(midRows = 3000, midKeys = 100) {
-        checkSortRestoredOverHashJoin(chainedJoinQuery)
+        checkJoinsKeptBelow(chainedJoinQuery, joins = 2)
       }
     }
   }
 
-  test("forceShuffledHashJoin restores ordering for a kept SortMergeJoin, AQE=true") {
+  test("forceShuffledHashJoin keeps the join below a kept SortMergeJoin, AQE=true") {
     // Under AQE the decision uses the materialized shuffle sizes, so mid is made large enough
     // to stay over the limit while small stays under it.
     withSQLConf(
@@ -1391,29 +1401,176 @@ class CometJoinSuite extends CometTestBase {
       SQLConf.SHUFFLE_PARTITIONS.key -> "2",
       SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "3000") {
       withChainedJoinTables(midRows = 300000, midKeys = 30000) {
-        checkSortRestoredOverHashJoin(chainedJoinQuery)
+        checkJoinsKeptBelow(chainedJoinQuery, joins = 2)
       }
     }
   }
 
-  // Each predicate refers to small, so neither the filter nor the semi join is pushed down.
+  private val pushSemiJoinThroughJoin =
+    "org.apache.spark.sql.catalyst.optimizer.PushLeftSemiLeftAntiThroughJoin"
+
+  // Each predicate refers to every table joined before the subquery, so neither the filter nor
+  // the semi join is pushed down.
   for (adaptive <- Seq(false, true)) {
-    test(s"forceShuffledHashJoin restores ordering for a kept ExistenceJoin, AQE=$adaptive") {
+    test(s"forceShuffledHashJoin keeps the join below a kept ExistenceJoin, AQE=$adaptive") {
       withForcedShjTables(adaptive) {
-        checkSortRestoredOverHashJoin(
+        checkJoinsKeptBelow(
           "SELECT big._1, big._2, small._2 FROM big JOIN small ON big._1 = small._1 " +
-            "WHERE small._2 < 0 OR EXISTS (SELECT 1 FROM mid WHERE mid._1 = big._1)")
+            "WHERE small._2 < 0 OR EXISTS (SELECT 1 FROM mid WHERE mid._1 = big._1)",
+          joins = 2)
       }
     }
 
-    test(s"forceShuffledHashJoin restores ordering for a kept LeftSemi join, AQE=$adaptive") {
-      withSQLConf(
-        SQLConf.OPTIMIZER_EXCLUDED_RULES.key ->
-          "org.apache.spark.sql.catalyst.optimizer.PushLeftSemiLeftAntiThroughJoin") {
+    test(s"forceShuffledHashJoin keeps the join below a kept LeftSemi join, AQE=$adaptive") {
+      withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> pushSemiJoinThroughJoin) {
         withForcedShjTables(adaptive) {
-          checkSortRestoredOverHashJoin(
+          checkJoinsKeptBelow(
             "SELECT big._1, big._2, small._2 FROM big JOIN small ON big._1 = small._1 " +
-              "WHERE EXISTS (SELECT 1 FROM mid WHERE mid._1 = big._1 AND mid._2 > small._2)")
+              "WHERE EXISTS (SELECT 1 FROM mid WHERE mid._1 = big._1 AND mid._2 > small._2)",
+            joins = 2)
+        }
+      }
+    }
+
+    test(s"forceShuffledHashJoin keeps chained joins below a kept LeftSemi join, AQE=$adaptive") {
+      withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> pushSemiJoinThroughJoin) {
+        withForcedShjTables(adaptive) {
+          checkJoinsKeptBelow(
+            "SELECT big._1, big._2, small._2, m._2 FROM big JOIN small ON big._1 = small._1 " +
+              "JOIN mid m ON big._1 = m._1 WHERE EXISTS " +
+              "(SELECT 1 FROM mid WHERE mid._1 = big._1 AND mid._2 > small._2 + m._2)",
+            joins = 3)
+        }
+      }
+    }
+  }
+
+  // A MERGE hint keeps the join with mid, and a LEFT join there infers no filter that would turn
+  // an outer join below it into an inner one.
+  for ((name, query) <- Seq(
+      (
+        "an inner join read on its right key",
+        "SELECT /*+ MERGE(mid) */ big._2, small._2, mid._2 FROM big " +
+          "JOIN small ON big._1 = small._1 LEFT JOIN mid ON small._1 = mid._1"),
+      (
+        "a LEFT join read on its left key",
+        "SELECT /*+ MERGE(mid) */ big._2, small._2, mid._2 FROM big " +
+          "LEFT JOIN small ON big._1 = small._1 LEFT JOIN mid ON big._1 = mid._1"),
+      (
+        "a RIGHT join read on its right key",
+        "SELECT /*+ MERGE(mid) */ big._2, small._2, mid._2 FROM big " +
+          "RIGHT JOIN small ON big._1 = small._1 LEFT JOIN mid ON small._1 = mid._1"),
+      (
+        "a join read through an alias of its key",
+        "SELECT /*+ MERGE(mid) */ t.v, t.s, mid._2 FROM (SELECT big._1 AS k, big._2 AS v, " +
+          "small._2 AS s FROM big JOIN small ON big._1 = small._1) t " +
+          "LEFT JOIN mid ON t.k = mid._1"),
+      (
+        "a join read by a FULL OUTER join",
+        "SELECT /*+ MERGE(mid) */ big._2, small._2, mid._2 FROM big " +
+          "JOIN small ON big._1 = small._1 FULL OUTER JOIN mid ON big._1 = mid._1"),
+      (
+        "a join read through a filter",
+        "SELECT /*+ MERGE(mid) */ t.v, t.s, mid._2 FROM (SELECT big._1 AS k, big._2 AS v, " +
+          "small._2 AS s FROM big LEFT JOIN small ON big._1 = small._1 " +
+          "WHERE small._2 IS NULL OR big._2 > small._2) t LEFT JOIN mid ON t.k = mid._1"),
+      (
+        "a LEFT ANTI join read on its left key",
+        "SELECT /*+ MERGE(mid) */ t.v, mid._2 FROM (SELECT big._1 AS k, big._2 AS v FROM big " +
+          "LEFT ANTI JOIN small ON big._1 = small._1) t LEFT JOIN mid ON t.k = mid._1"))) {
+    test(s"forceShuffledHashJoin keeps $name below a MERGE hinted join") {
+      withForcedShjTables(adaptive = false) {
+        checkJoinsKeptBelow(query, joins = 2)
+      }
+    }
+  }
+
+  for ((name, query) <- Seq(
+      (
+        "a join on another key",
+        "SELECT /*+ MERGE(mid) */ big._2, small._2, mid._2 FROM big " +
+          "JOIN small ON big._2 = small._2 LEFT JOIN mid ON big._1 = mid._1"),
+      (
+        "a join under an aggregate",
+        "SELECT /*+ MERGE(mid) */ t.s, mid._2 FROM (SELECT DISTINCT big._1 AS k, " +
+          "small._2 AS s FROM big JOIN small ON big._1 = small._1) t " +
+          "LEFT JOIN mid ON t.k = mid._1"),
+      (
+        "a FULL OUTER join",
+        "SELECT /*+ MERGE(mid) */ big._2, small._2, mid._2 FROM big " +
+          "FULL OUTER JOIN small ON big._1 = small._1 LEFT JOIN mid ON big._1 = mid._1"),
+      (
+        "a LEFT join read on its right key",
+        "SELECT /*+ MERGE(mid) */ big._2, small._2, mid._2 FROM big " +
+          "LEFT JOIN small ON big._1 = small._1 LEFT JOIN mid ON small._1 = mid._1"),
+      (
+        "a RIGHT join read on its left key",
+        "SELECT /*+ MERGE(mid) */ big._2, small._2, mid._2 FROM big " +
+          "RIGHT JOIN small ON big._1 = small._1 LEFT JOIN mid ON big._1 = mid._1"),
+      (
+        "a join on more keys than the join above",
+        "SELECT /*+ MERGE(mid) */ big._2, small._2, mid._2 FROM big " +
+          "JOIN small ON big._1 = small._1 AND big._2 = small._2 " +
+          "LEFT JOIN mid ON big._1 = mid._1"),
+      (
+        "a join on fewer keys than the join above",
+        "SELECT /*+ MERGE(mid) */ big._2, small._2, mid._2 FROM big " +
+          "JOIN small ON big._1 = small._1 " +
+          "LEFT JOIN mid ON big._1 = mid._1 AND big._2 = mid._2"),
+      (
+        "an inner join read on keys from both of its sides",
+        "SELECT /*+ MERGE(mid) */ big._2, small._2, mid._2 FROM big " +
+          "JOIN small ON big._1 = small._1 AND big._2 = small._2 " +
+          "LEFT JOIN mid ON big._1 = mid._1 AND small._2 = mid._2"))) {
+    test(s"forceShuffledHashJoin hash joins $name below a MERGE hinted join") {
+      withForcedShjTables(adaptive = false) {
+        checkHashJoinBelow(query)
+      }
+    }
+  }
+
+  test("forceShuffledHashJoin hash joins below a join Spark plans as a hash join") {
+    withForcedShjTables(adaptive = false) {
+      val (_, cometPlan) = checkSparkAnswer(
+        "SELECT /*+ SHUFFLE_HASH(mid) */ big._2, small._2, mid._2 FROM big " +
+          "JOIN small ON big._1 = small._1 LEFT JOIN mid ON big._1 = mid._1")
+      assert(hashJoins(cometPlan).length == 2, cometPlan)
+      assert(sortMergeJoins(cometPlan).isEmpty, cometPlan)
+    }
+  }
+
+  // Comet's sort-merge join takes no struct keys, so a Spark one would replace the native hash
+  // join and its sort.
+  test("forceShuffledHashJoin hash joins on struct keys below a MERGE hinted join") {
+    withForcedShjTables(adaptive = false) {
+      withTempView("sbig", "ssmall", "smid") {
+        for (name <- Seq("big", "small", "mid")) {
+          sql(s"SELECT named_struct('k', _1) AS s, _2 AS v FROM $name")
+            .createOrReplaceTempView(s"s$name")
+        }
+        checkHashJoinBelow(
+          "SELECT /*+ MERGE(smid) */ sbig.v, ssmall.v, smid.v FROM sbig " +
+            "JOIN ssmall ON sbig.s = ssmall.s LEFT JOIN smid ON sbig.s = smid.s")
+      }
+    }
+  }
+
+  // AQE plans the join with small as a broadcast join once the shuffle of small is under the
+  // adaptive threshold, and nothing then reads the order of the join below.
+  test("forceShuffledHashJoin hash joins below a join AQE turns into a broadcast join") {
+    withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> pushSemiJoinThroughJoin) {
+      withForcedShjTables(adaptive = true) {
+        withSQLConf(SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD.key -> "2000") {
+          val (_, cometPlan) = checkSparkAnswer(
+            "SELECT big._1, big._2, mid._2 FROM big JOIN mid ON big._1 = mid._1 " +
+              "WHERE EXISTS (SELECT 1 FROM small WHERE small._1 = big._1 AND small._2 > mid._2)")
+          val broadcasts = collect(cometPlan) {
+            case j: CometBroadcastHashJoinExec => j
+            case j: BroadcastHashJoinExec => j
+          }
+          assert(broadcasts.length == 1, cometPlan)
+          assert(hashJoins(cometPlan).length == 1, cometPlan)
+          assert(sortMergeJoins(cometPlan).isEmpty, cometPlan)
         }
       }
     }

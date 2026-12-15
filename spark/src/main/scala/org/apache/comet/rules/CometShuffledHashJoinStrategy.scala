@@ -20,11 +20,13 @@
 package org.apache.comet.rules
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.expressions.RowOrdering
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeMap, Expression, RowOrdering}
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
 import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
-import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, LeftSemi}
-import org.apache.spark.sql.catalyst.plans.logical.{HintInfo, Join, JoinHint, JoinStrategyHint, LogicalPlan}
+import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, InnerLike, LeftAnti, LeftOuter, LeftSemi, RightOuter}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, HintInfo, Join, JoinHint, JoinStrategyHint, LogicalPlan, Project}
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
+import org.apache.spark.sql.comet.CometSortMergeJoinExec
 import org.apache.spark.sql.execution.{SparkPlan, SparkStrategy}
 import org.apache.spark.sql.execution.adaptive.{BroadcastQueryStageExec, LogicalQueryStage}
 import org.apache.spark.sql.execution.joins.{ShuffledHashJoinExec, SortMergeJoinExec}
@@ -43,7 +45,7 @@ case class CometShuffledHashJoinStrategy(session: SparkSession)
     with ShimJoinSelection {
 
   override def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
-    case join: Join if isEnabled(join) => planJoin(join)
+    case join: Join if isEnabled(join) => planJoin(join, takeOrderMark(join))
     case _ => Nil
   }
 
@@ -57,7 +59,22 @@ case class CometShuffledHashJoinStrategy(session: SparkSession)
       !join.isStreaming &&
       isCometLoaded(sqlConf)
 
-  private def planJoin(join: Join): Seq[SparkPlan] = join match {
+  /**
+   * Marks a join whose order a sort-merge join above reads, so that the join stays a sort-merge
+   * join and Spark sorts its inputs rather than its output. The planner plans the join above
+   * first, and then this one.
+   */
+  private val orderReadAbove = TreeNodeTag[Unit]("comet.orderReadByKeptSortMergeJoin")
+
+  // AQE plans the same logical joins again, and transforms copy tags to new instances, so a mark
+  // is cleared as it is read and holds for one planning only.
+  private def takeOrderMark(join: Join): Boolean = {
+    val isMarked = join.getTagValue(orderReadAbove).isDefined
+    if (isMarked) join.unsetTagValue(orderReadAbove)
+    isMarked
+  }
+
+  private def planJoin(join: Join, isOrderReadAbove: Boolean): Seq[SparkPlan] = join match {
     case ExtractEquiJoinKeys(joinType, leftKeys, rightKeys, condition, _, left, right, hint)
         if !isLeftToSpark(join, hint) && canSortMergeJoin(joinType) &&
           RowOrdering.isOrderable(leftKeys) && hashJoinSupportedShim(leftKeys, rightKeys) =>
@@ -68,6 +85,9 @@ case class CometShuffledHashJoinStrategy(session: SparkSession)
           planBySpark(join) { smj =>
             withFallbackReason(smj, declineReason(s"BuildRight with $joinType is not supported"))
           }
+        case _ if isOrderReadAbove =>
+          planBySpark(join)(smj =>
+            withInfo(smj, declineReason("a sort-merge join above reads its order")))
         case Some(side) =>
           buildSideOverLimit(join, side) match {
             case Some(reason) =>
@@ -84,14 +104,19 @@ case class CometShuffledHashJoinStrategy(session: SparkSession)
                   planLater(left),
                   planLater(right)))
           }
-        case None => Nil
+        case None => planBySpark(join)(identity)
       }
+    case ExtractEquiJoinKeys(_, _, _, _, _, _, _, _) if !isBroadcast(join) =>
+      planBySpark(join)(identity)
     case _ => Nil
   }
 
   private def isLeftToSpark(join: Join, hint: JoinHint): Boolean =
+    isBroadcast(join) || hasStrategyHint(hint)
+
+  private def isBroadcast(join: Join): Boolean =
     isBroadcastStage(join.left) || isBroadcastStage(join.right) ||
-      canPlanAsBroadcastHashJoin(join, sqlConf) || hasStrategyHint(hint)
+      canPlanAsBroadcastHashJoin(join, sqlConf)
 
   // canPlanAsBroadcastHashJoin misses a broadcast stage when the adaptive threshold is lower or
   // off, and AQE discards a re-plan that hash joins one.
@@ -112,8 +137,51 @@ case class CometShuffledHashJoinStrategy(session: SparkSession)
   private def planBySpark(join: Join)(
       record: SortMergeJoinExec => SortMergeJoinExec): Seq[SparkPlan] = {
     val planned = session.sessionState.planner.JoinSelection(join)
-    planned.flatMap(_.collect { case smj: SortMergeJoinExec => smj }).foreach(record)
+    planned.flatMap(_.collect { case smj: SortMergeJoinExec => smj }).foreach { smj =>
+      record(smj)
+      Seq(join.left -> smj.leftKeys, join.right -> smj.rightKeys).foreach { case (side, keys) =>
+        joinSortedBy(side, keys).foreach(_.setTagValue(orderReadAbove, ()))
+      }
+    }
     planned
+  }
+
+  /**
+   * The join whose output order and partitioning already meet what a sort-merge join on `keys`
+   * needs from `plan`, so that EnsureRequirements adds neither a sort nor an exchange between
+   * them: each of `keys` is the key in the same position on one side of the join, the same side
+   * for all of them. Only a Project or a Filter may stand between the two.
+   */
+  private def joinSortedBy(plan: LogicalPlan, keys: Seq[Expression]): Option[Join] =
+    plan match {
+      case Project(projectList, child) =>
+        val aliases =
+          AttributeMap(projectList.collect { case a: Alias => a.toAttribute -> a.child })
+        val childKeys = keys.map(_.transformUp { case a: Attribute => aliases.getOrElse(a, a) })
+        joinSortedBy(child, childKeys)
+      case Filter(_, child) => joinSortedBy(child, keys)
+      case join: Join if isSortedBy(join, keys) => Some(join)
+      case _ => None
+    }
+
+  /**
+   * Whether `keys` are the keys of one side of `join` whose order a sort-merge join for it
+   * reports, following SortMergeJoinExec.outputOrdering, and Comet's sort-merge join takes their
+   * types. A Spark sort-merge join costs more than a Comet hash join and a sort. Keys taken from
+   * both sides of an inner join meet the ordering but not the partitioning.
+   */
+  private def isSortedBy(join: Join, keys: Seq[Expression]): Boolean = join match {
+    case ExtractEquiJoinKeys(joinType, leftKeys, rightKeys, _, _, _, _, _)
+        if (leftKeys ++ rightKeys).forall(key =>
+          CometSortMergeJoinExec.supportedSortMergeJoinEqualType(key.dataType)) =>
+      val sortedSides: Seq[Seq[Expression]] = joinType match {
+        case _: InnerLike => Seq(leftKeys, rightKeys)
+        case LeftOuter | LeftSemi | LeftAnti | _: ExistenceJoin => Seq(leftKeys)
+        case RightOuter => Seq(rightKeys)
+        case _ => Nil
+      }
+      sortedSides.exists(sorted => keys.corresponds(sorted)(_.semanticEquals(_)))
+    case _ => false
   }
 
   // When AQE hints only one side to build on, that side wins, much as in

@@ -3909,7 +3909,7 @@ object CometSortMergeJoinExec extends CometOperatorSerde[SortMergeJoinExec] {
   /**
    * Returns true if given datatype is supported as a key in DataFusion sort merge join.
    */
-  private[comet] def supportedSortMergeJoinEqualType(dataType: DataType): Boolean =
+  private[apache] def supportedSortMergeJoinEqualType(dataType: DataType): Boolean =
     dataType match {
       case st: StringType if isStringCollationType(st) => false
       case _: ByteType | _: ShortType | _: IntegerType | _: LongType | _: FloatType |

@@ -78,9 +78,17 @@ set, else `spark.sql.shuffle.partitions`). When broadcasts are disabled with a n
 threshold of 10 MB is used instead. Set `spark.comet.exec.forceShuffledHashJoin.maxBuildSize` to a size in bytes to use a fixed
 limit, or to a non-positive value to convert every eligible join regardless of size.
 
-A join whose sorted output an operator above it reads is converted even when that operator is not converted itself,
-such as a left semi join on the same key that builds its right side. Spark then sorts the join's output for that
-operator, which can cost more than the hash join saves, as when the join emits more rows than it reads.
+A join stays a `SortMergeJoin` when a `SortMergeJoin` above it is not converted, such as a left semi join that builds
+its right side or a join with a `MERGE` hint, and the join above is not one Spark broadcasts or plans by a hint other
+than `MERGE`. Only projects and filters may stand between the two, the join above must use the same keys in the same
+order, all taken from one side of the join below whose order Spark keeps (either side of an inner join, the left side of
+a left outer, left semi or left anti join or of the join Spark plans for `EXISTS` under `OR`, the right side of a right
+outer join), and Comet's `SortMergeJoin` must
+support the key types of the join below. Spark then sorts the inputs of the join below rather than its output, which
+costs less when the join emits more rows than it reads, and more when it emits far fewer. Extended explain shows `Cannot
+rewrite SortMergeJoin to HashJoin: a sort-merge join above reads its order` for such a join. A join whose sorted output
+another operator reads, such as a window partitioned by the join key, is still converted, and Spark sorts the join's
+output for that operator.
 
 ### Left-semi sort-merge joins
 
