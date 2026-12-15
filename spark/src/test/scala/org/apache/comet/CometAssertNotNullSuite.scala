@@ -417,10 +417,13 @@ class CometAssertNotNullSuite extends CometTestBase {
     withParquetTable((0 until 10).map(i => Tuple1(i)), "tbl") {
       val df = spark.table("tbl")
       val checked = df.select(assertNotNull(df, "_1", Seq("_1")).as("v"))
-      checkSparkAnswerAndImpl(checked.sort("v"), native = Seq("assertnotnull"))
       checkSparkAnswerAndImpl(checked.repartition(2, col("v")), native = Seq("assertnotnull"))
-      // A caller of the plan, such as take or a scalar subquery, can stop reading early.
+      // A global sort shuffles its input first.
+      checkSparkAnswerAndImpl(checked.sort("v"), native = Seq("assertnotnull"))
+      // A caller of the plan, such as take or a scalar subquery, can stop reading early. A sort
+      // reads all of its input only once something pulls it, so it does not help.
       checkSparkAnswerAndFallbackReason(checked, partlyChecked)
+      checkSparkAnswerAndFallbackReason(checked.sortWithinPartitions("v"), partlyChecked)
       checkSparkAnswerAndFallbackReason(checked.where("v > 2"), partlyChecked)
     }
   }
@@ -546,6 +549,32 @@ class CometAssertNotNullSuite extends CometTestBase {
       withSQLConf(noAqe, nativeRange, SQLConf.SHUFFLE_PARTITIONS.key -> "2") {
         assertSameOutcome("""SELECT count(*) FROM (
           SELECT 1 FROM range(0, 3, 1, 1) DISTRIBUTE BY ann(CAST(NULL AS INT))) q""")
+      }
+    }
+  }
+
+  test("hole: sort-merge join does not pull its sorted side where the other side is empty") {
+    // The aggregate's output is already partitioned by k, so no shuffle sits between it and the
+    // join's sort. Put the NULL group in a partition where l has no rows: Spark's join never
+    // pulls the sort there, so it never computes that group.
+    val partitions = 4
+    def partitionOf(k: Int): Int =
+      sql(s"SELECT pmod(hash(CAST($k AS INT)), $partitions)").head.getInt(0)
+    val nullKey = (2 to 100).find(k => partitionOf(k) != partitionOf(1)).get
+    withTables(
+      "l" -> "SELECT CAST(1 AS INT) AS k",
+      "r" -> s"SELECT * FROM VALUES (1, 10), ($nullKey, CAST(NULL AS INT)) AS r(k, v)") {
+      withSQLConf(
+        noAqe,
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.SHUFFLE_PARTITIONS.key -> partitions.toString) {
+        val query = """SELECT * FROM l
+          JOIN (SELECT k, ann(max(v)) AS m FROM r GROUP BY k) g ON l.k = g.k"""
+        withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+          val plan = sql(query).queryExecution.executedPlan.toString
+          assert(plan.contains("SortMergeJoin"), plan)
+        }
+        assertSameOutcome(query)
       }
     }
   }

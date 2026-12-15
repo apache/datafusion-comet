@@ -246,9 +246,9 @@ column, or another kind of error, such as a cast overflow from another row.
 
 Spark evaluates the check only for the rows and values that an operator above it reads. A limit,
 an offset, a filter, a join, a sample, a projection with an `IF`, or a caller such as `take` can
-read only some of them. Comet runs the check natively only in a projection, a `MERGE`, or an
-aggregate's result, and only when the operator above reads every row in full: a write, a shuffle or
-a sort. This is where Spark puts the check for a write. Anywhere else, the operator holding the check
+read only some of them. Comet runs the check only in a projection, a `MERGE`, or an aggregate's
+result, and only when a write or a shuffle reads every row of it. A sort, or a projection that only
+selects columns, can sit in between. This is where Spark puts the check for a write. Anywhere else, the operator holding the check
 stays in Spark, and the plan shows why. For example, `INSERT INTO t SELECT * FROM src LIMIT 5`
 keeps the check's projection in Spark, while the write itself can still run in Comet. A write with
 `GROUP BY` or `DISTINCT` puts the check in the aggregate, so under a `LIMIT` or an `OFFSET` that

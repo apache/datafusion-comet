@@ -1589,9 +1589,9 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
    * a sample, a projection with an `IF`, or an outside caller such as `take`. A native check runs
    * on the whole batch. So the check runs natively only in an operator that computes whole rows,
    * a projection, `MergeRows` or an aggregate's result, read by an operator that reads every row
-   * in full: a write, a shuffle or a sort, possibly through projections that only select columns.
-   * This is where Spark puts the checks for a write into a NOT NULL column. Leaves are skipped,
-   * since a scan does not push these filters (see `CometScanExec.supportedDataFilters`).
+   * in full: a write or a shuffle, possibly through sorts and projections that only select
+   * columns. This is where Spark puts the checks for a write into a NOT NULL column. Leaves are
+   * skipped, since a scan does not push these filters (see `CometScanExec.supportedDataFilters`).
    */
   private def tagPartlyCheckedRows(plan: SparkPlan): Unit = {
     def computesWholeRows(op: SparkPlan): Boolean = op match {
@@ -1601,7 +1601,7 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
       case other => ShimCometMergeRows.nativeExecs.contains(other.getClass)
     }
     def readsEveryRow(op: SparkPlan): Boolean = op match {
-      case _: ShuffleExchangeExec | _: CometShuffleExchangeExec | _: SortExec => true
+      case _: ShuffleExchangeExec | _: CometShuffleExchangeExec => true
       case _: IcebergWriteExec | _: V2TableWriteExec | _: WriteFilesExec => true
       // AQE re-plans a stage with the write above it already converted.
       case _: CometIcebergWriteExec | _: CometNativeWriteExec | _: CometWriteFilesExec => true
@@ -1617,10 +1617,13 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
       AttributeSet(exprs.filter(e => CometAssertNotNull.containsCheck(Seq(e))).map(_.toAttribute))
     }
     // Whether `op`, itself read in full when `readInFull`, reads every row of `child` in full.
-    // A projection that only selects columns passes rows through, as long as it keeps every
-    // column holding a check: Spark never computes a column nobody reads.
+    // A sort reads all of its input, but only once something pulls it: Spark's sort-merge join
+    // does not pull its buffered side when the streamed side is empty. A projection that only
+    // selects columns passes rows through, as long as it keeps every column holding a check:
+    // Spark never computes a column nobody reads.
     def readsChildInFull(op: SparkPlan, readInFull: Boolean, child: SparkPlan): Boolean =
       readsEveryRow(op) || (op match {
+        case _: SortExec => readInFull
         case p: ProjectExec =>
           readInFull && p.projectList.forall(_.isInstanceOf[Attribute]) &&
           checkedColumns(child).subsetOf(p.references)

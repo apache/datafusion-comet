@@ -146,8 +146,8 @@ object CometAssertNotNull extends CometExpressionSerde[AssertNotNull] {
   val PartlyCheckedRows: TreeNodeTag[Unit] = TreeNodeTag[Unit]("comet.partlyCheckedRows")
 
   val PartlyCheckedRowsReason: String =
-    "Comet runs AssertNotNull only in a projection or aggregate result that a write, shuffle or " +
-      "sort reads in full. Here Spark may check only some rows, so this operator stays in Spark"
+    "Comet runs AssertNotNull only in a projection or aggregate result that a write or shuffle " +
+      "reads in full. Here Spark may check only some rows, so this operator stays in Spark"
 
   override def getCompatibleNotes(): Seq[String] = Seq(
     "Checks a whole batch at a time, so when a batch holds more than one bad value the error " +
