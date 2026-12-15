@@ -39,6 +39,9 @@ use datafusion::physical_plan::{
 /// above the join that trusts it leaves the rows unsorted. The planner puts this on the other
 /// side's input, so the join reports only the streamed side's order. The constants and
 /// equivalence classes the input knows of stay visible.
+///
+/// apache/datafusion#25053 fixes the join. Remove this operator once Comet uses a DataFusion
+/// release that has it, which should be 57.
 #[derive(Debug)]
 pub struct UnorderedInputExec {
     input: Arc<dyn ExecutionPlan>,
