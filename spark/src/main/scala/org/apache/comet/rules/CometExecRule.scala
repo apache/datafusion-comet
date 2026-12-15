@@ -1827,17 +1827,18 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
    * reports its streamed side's order, for example when it probes the sorted output of a
    * sort-merge join below it, but that order matters only if an operator above uses it. One does
    * if it requires a child ordering, which `EnsureRequirements` may have left without a sort
-   * because the order already satisfied it, or if the order reaches the root of the plan, whose
-   * output order a query relies on once `RemoveRedundantSorts` has dropped a sort that the order
-   * satisfied. Only an operator that keeps its input's order without reading it passes the
-   * question on to its child: a project, a filter, an expand, a union, a row or columnar
-   * transition, and the streamed side of a hash join. Only an operator that cannot see its
-   * input's order ends it: an exchange, an operator that sorts its input itself, the build side
-   * of a hash join, and a hash aggregate none of whose functions depends on the order of its
-   * input. Any other operator is taken to read its input in order, because it may: one that
-   * reports no order, such as `mapPartitions` or a limit, can still consume rows in the order a
-   * sort that `RemoveRedundantSorts` dropped promised. A tag left by an earlier pass is cleared
-   * if the order is relied on now.
+   * because the order already satisfied it, if any of its expressions is nondeterministic, since
+   * expressions such as `monotonically_increasing_id()` or `rand(seed)` see rows in arrival
+   * order, or if the order reaches the root of the plan, whose output order a query relies on
+   * once `RemoveRedundantSorts` has dropped a sort that the order satisfied. Only an operator
+   * that keeps its input's order without reading it passes the question on to its child: a
+   * project, a filter, an expand, a union, a row or columnar transition, and the streamed side of
+   * a hash join. Only an operator that cannot see its input's order ends it: an exchange, an
+   * operator that sorts its input itself, the build side of a hash join, and a hash aggregate
+   * none of whose functions depends on the order of its input. Any other operator is taken to
+   * read its input in order, because it may: one that reports no order, such as `mapPartitions`
+   * or a limit, can still consume rows in the order a sort that `RemoveRedundantSorts` dropped
+   * promised. A tag left by an earlier pass is cleared if the order is relied on now.
    */
   private def tagJoinsWhoseOrderIsUnused(plan: SparkPlan): Unit = {
     def visit(node: SparkPlan, orderRelied: Boolean): Unit = {
@@ -1857,8 +1858,10 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
         case join: CometBroadcastHashJoinExec => Some(join.buildSide)
         case _ => None
       }
+      lazy val hasNondeterministicExpr = hasNondeterministicExpression(node)
       node.children.zipWithIndex.foreach { case (child, i) =>
         val childOrderRelied = node match {
+          case _ if hasNondeterministicExpr => true
           case _: SortExec | _: CometSortExec | _: TakeOrderedAndProjectExec |
               _: CometTakeOrderedAndProjectExec =>
             false
@@ -1881,6 +1884,14 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
     }
     visit(plan, orderRelied = true)
   }
+
+  /**
+   * Whether `plan` holds a nondeterministic expression. Walks each expression tree because
+   * `Expression.deterministic` is not transitive everywhere (for example, `Invoke` skips its
+   * `targetObject`).
+   */
+  private def hasNondeterministicExpression(plan: SparkPlan): Boolean =
+    plan.expressions.exists(_.exists(!_.deterministic))
 
   /**
    * Whether an aggregate's result can depend on the order of its input rows, as that of `first`,

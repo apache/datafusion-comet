@@ -385,6 +385,8 @@ keys or a sorted bucketed scan, Spark reports that order, but it matters only if
 
 - An operator that requires a child ordering relies on the order, because `EnsureRequirements` may have left it
   without a sort.
+- An operator with a nondeterministic expression relies on the order, because expressions such as
+  `monotonically_increasing_id()` or `rand(seed)` see rows in the order they arrive.
 - The root of the plan relies on it, because `RemoveRedundantSorts` may have dropped a sort that the order
   satisfied.
 - Only an operator that keeps its input's order without reading it asks its parent: a project, a filter, an
