@@ -494,7 +494,8 @@ mod query {
 
     pub fn run() -> Result<()> {
         let args: Vec<_> = std::env::args().skip(1).collect();
-        if args.iter().any(|arg| arg == "--list") {
+        // Cargo's all-targets test runs this harness without the benchmark flag.
+        if args.is_empty() || args.iter().any(|arg| arg == "--list") {
             return Ok(());
         }
         let explicit_check = args.iter().any(|arg| arg == "--check");

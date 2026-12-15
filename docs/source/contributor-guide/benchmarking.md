@@ -86,7 +86,7 @@ A full sort by `id DESC` retains the projected nested payload. It uses one parti
 8,192 rows per batch, a 16 MiB spill-merge reservation, and uncompressed Arrow IPC spill files.
 Batches use distinct IDs and reuse the nested input buffers.
 
-From `native/`, run the diagnostic before collecting timings:
+On Unix, run the diagnostic from `native/` before collecting timings:
 
 ```shell
 cargo bench --locked -p datafusion-comet-spark-expr --bench nested_compaction_query -- --case map-75 128 10 12 --check
@@ -94,9 +94,13 @@ cargo bench --locked -p datafusion-comet-spark-expr --bench nested_compaction_qu
 ```
 
 `--case` makes fixture selection explicit and rejects unknown names. The legacy positional form
-still works. Cargo's default bench selection skips this runner, but wildcard selection can include
-it. Without `--case` or `--check`, an unknown filter skips the runner; a filter matching a fixture
-runs that fixture, and no filter runs the default `map-75` case. `--list` exits without querying.
+still works. Cargo includes this runner in the default benchmark selection and in matching
+wildcard selections. A benchmark run with no filter uses `map-75`, and a filter matching a
+fixture runs that fixture. An unknown filter skips this runner unless you use `--case` or
+`--check`. `--list` and the no-argument invocation from `cargo test --all-targets` exit without
+querying. `--test` runs a diagnostic for the selected fixture. Use a named Cargo benchmark target
+for runner-specific options. Workspace-wide runs can also launch libtest harnesses, which reject
+Criterion options such as `--save-baseline`.
 
 The values after `--case` are the fixture, DataFusion memory budget in MiB, measured samples, and batches.
 `map-75` looks up key 1 in non-null maps with two 128-element array values and about 75% missing
@@ -125,8 +129,13 @@ zeros in the allocation columns and marks `allocation_tracking=false`.
 
 First find a budget with no spills and one with spills that still completes. Include the
 transition between them when comparing threshold builds. Hold each case's size and budgets
-fixed across builds, use alternating process order, and record every sample. Change the shared
-threshold in a separate local build for each policy.
+fixed across builds, use alternating process order, and record every sample. Build each policy
+locally and save its executable. If the checkouts share a Cargo target directory, rebuild
+`datafusion-comet-spark-expr` when switching checkouts so the cached runner matches the source.
+For example, compare 2×, 4×, and 8× plus 64 bytes with `--case map-50 80 10 12`.
+Run the same case with `--check` for each build before collecting timings. Build with
+`COMET_BENCH_TRACK_ALLOCATIONS` unset for the timing comparison, and record the spill filesystem
+along with the build and machine details.
 
 For Spark SQL measurements, run one off-heap budget per process:
 
