@@ -371,7 +371,7 @@ object CometExplainInfo {
     }
   }
 
-  private[comet] def currentFallbackReasons(node: Expression): Set[String] = {
+  private[apache] def currentFallbackReasons(node: Expression): Set[String] = {
     Option(fallbackJournal.get())
       .flatMap(journal => Option(journal.get(node)))
       .getOrElse(Set.empty)
