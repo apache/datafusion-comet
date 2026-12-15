@@ -943,6 +943,24 @@ case class CometScanRule(session: SparkSession)
             "by Comet's native reader (#6790)"
         }
 
+        // iceberg-rust coerces INT96 timestamps to timezone-less microseconds even for
+        // `timestamptz` (Spark `TIMESTAMP`) columns, so field-ID projection drops the column
+        // when other columns are also projected and fills it with NULLs (#7212). Files with
+        // INT96 timestamps typically enter Iceberg via `add_files`, `migrate`, or `snapshot`
+        // with `schema.name-mapping.default` (external INT96 files with embedded field IDs and
+        // no name mapping are not detected at planning time).
+        // TODO(#7212): Remove this fallback together with the #7212 doc notes in
+        // docs/source/user-guide/latest/iceberg.md (both bullets and the non-TIMESTAMP
+        // qualifier on #6790) in the same change that pins an iceberg-rust revision containing
+        // https://github.com/apache/iceberg-rust/pull/3632, which needs Arrow 60 (after #7249
+        // and #7798).
+        val timestampNameMappingSupported = !(metadata.nameMapping.isDefined &&
+          projectedDataColumns.exists(_.dataType == TimestampType))
+        if (!timestampNameMappingSupported) {
+          fallbackReasons += "TIMESTAMP columns with Iceberg name mapping are not yet " +
+            "supported by Comet's native reader (#7212)"
+        }
+
         // The full task schema can be serialized to native, but iceberg-rust can represent
         // Variant in that schema as long as no projected field contains one. Check projected
         // roots strictly, and allow Variant only under entirely unprojected roots. Other
@@ -1345,7 +1363,7 @@ case class CometScanRule(session: SparkSession)
           unifiedPartitionTypeSupported &&
           transformFunctionsSupported && deleteFileTypesSupported && dppSubqueriesSupported &&
           nestedFieldsSupported && taskSchemaNamesSupported && hdfsSupported &&
-          nestedNameMappingSupported) {
+          nestedNameMappingSupported && timestampNameMappingSupported) {
           CometBatchScanExec(
             scanExec.clone().asInstanceOf[BatchScanExec],
             runtimeFilters = scanExec.runtimeFilters,

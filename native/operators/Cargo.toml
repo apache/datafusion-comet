@@ -49,6 +49,10 @@ name = "explode"
 harness = false
 
 [[bench]]
+name = "spilling_hash_join"
+harness = false
+
+[[bench]]
 name = "window"
 harness = false
 

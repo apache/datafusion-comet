@@ -1,0 +1,121 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+name: Use Maven Central mirror
+description: >-
+  Send this job's Maven Central downloads from Maven, the sbt launcher and
+  Gradle to Google's Maven Central mirror, which does not answer GitHub-hosted runners
+  with HTTP 429 the way repo.maven.apache.org does.
+
+# maven-bootstrap calls this first, so every job that goes through setup-builder
+# or setup-macos-builder is covered. Requires a JDK on PATH.
+#
+# Only Maven Central is redirected. Other repositories (Apache snapshots,
+# staging) are left alone. See "Maven Central mirror" in
+# ../../workflows/README.md.
+
+runs:
+  using: "composite"
+  steps:
+    - name: Configure Maven Central mirror
+      shell: bash
+      run: |
+        mirror=https://maven-central.storage-download.googleapis.com/maven2
+
+        # Read by ./mvnw when it downloads the Maven distribution itself.
+        echo "MVNW_REPOURL=$mirror" >> "$GITHUB_ENV"
+
+        # A global settings file (-gs), so a job that writes its own
+        # ~/.m2/settings.xml, such as publish_snapshot, keeps its servers.
+        settings="$RUNNER_TEMP/maven-central-mirror-settings.xml"
+        cat > "$settings" <<EOF
+        <settings>
+          <mirrors>
+            <mirror>
+              <id>google-maven-central</id>
+              <mirrorOf>central</mirrorOf>
+              <url>$mirror/</url>
+            </mirror>
+          </mirrors>
+        </settings>
+        EOF
+        echo "MAVEN_ARGS=-gs $settings" >> "$GITHUB_ENV"
+
+        # Spark's build/sbt downloads the launcher jar from here.
+        echo "DEFAULT_ARTIFACT_REPOSITORY=$mirror/" >> "$GITHUB_ENV"
+
+        # The sbt launcher then resolves sbt itself from the repositories in
+        # ~/.sbt/repositories, ahead of Spark's own resolvers (which already
+        # list this mirror first). Maven Central stays as the fallback. In the
+        # Linux job containers $HOME is /github/home but the JVM's user.home is
+        # /root, so write the file under both.
+        jvm_home=$(java -XshowSettings:properties -version 2>&1 | awk -F' = ' '/^ *user.home = /{print $2}')
+        for home in $(printf '%s\n' "$HOME" "$jvm_home" | sort -u); do
+          mkdir -p "$home/.sbt"
+          cat > "$home/.sbt/repositories" <<EOF
+        [repositories]
+          local
+          google-maven-central: $mirror/
+          maven-central
+        EOF
+
+          # Gradle (the Iceberg jobs) runs every script in init.d. It points
+          # mavenCentral() at the mirror, and puts the mirror ahead of the
+          # plugin portal, which redirects requests for Central-hosted
+          # artifacts to repo.maven.apache.org.
+          mkdir -p "$home/.gradle/init.d"
+          cat > "$home/.gradle/init.d/maven-central-mirror.gradle" <<EOF
+        def mirror = '$mirror/'
+        def central = ['https://repo.maven.apache.org/maven2', 'https://repo1.maven.org/maven2']
+
+        def redirectCentral = { RepositoryHandler repos ->
+            repos.withType(MavenArtifactRepository).configureEach { repo ->
+                if (central.any { repo.url.toString().startsWith(it) }) {
+                    repo.url = mirror
+                }
+            }
+        }
+
+        def mirrorFirst = { RepositoryHandler repos ->
+            if (repos.findByName('googleMavenCentral') == null) {
+                def repo = repos.maven { name = 'googleMavenCentral'; url = mirror }
+                repos.remove(repo)
+                repos.addFirst(repo)
+            }
+        }
+
+        beforeSettings { settings ->
+            redirectCentral(settings.buildscript.repositories)
+        }
+
+        settingsEvaluated { settings ->
+            def plugins = settings.pluginManagement.repositories
+            if (plugins.isEmpty()) {
+                plugins.gradlePluginPortal()
+            }
+            redirectCentral(plugins)
+            mirrorFirst(plugins)
+            redirectCentral(settings.dependencyResolutionManagement.repositories)
+        }
+
+        beforeProject { project ->
+            redirectCentral(project.repositories)
+            redirectCentral(project.buildscript.repositories)
+            mirrorFirst(project.buildscript.repositories)
+        }
+        EOF
+        done
