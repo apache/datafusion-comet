@@ -16,7 +16,7 @@
 // under the License.
 
 //! Full sort of Comet's nested extraction results. See the contributor benchmarking guide.
-//! Usage: cargo bench --bench nested_compaction_query -- [CASE [MiB [SAMPLES [BATCHES]]]] [--check]
+//! Usage: cargo bench --bench nested_compaction_query -- [--case CASE [MiB [SAMPLES [BATCHES]]]] [--check]
 
 #[cfg(unix)]
 #[path = "common/nested_compaction_query_metrics.rs"]
@@ -492,21 +492,40 @@ mod query {
         spill_rows: usize,
     }
 
+    fn looks_like_option(arg: &str) -> bool {
+        arg.strip_prefix('-').is_some_and(|option| {
+            option.starts_with(|ch: char| ch == '-' || ch.is_ascii_alphabetic())
+        })
+    }
+
     pub fn run() -> Result<()> {
         let args: Vec<_> = std::env::args().skip(1).collect();
-        // Cargo's all-targets test runs this harness without the benchmark flag.
-        if args.is_empty() || args.iter().any(|arg| arg == "--list") {
+        let option_end = args
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or(args.len());
+        let (option_args, remaining_args) = args.split_at(option_end);
+        if option_args.iter().any(|arg| arg == "--list") {
             return Ok(());
         }
-        let explicit_check = args.iter().any(|arg| arg == "--check");
-        let check = explicit_check || args.iter().any(|arg| arg == "--test");
-        let positional: Vec<_> = args
+        if option_args.iter().any(|arg| arg.starts_with("--case=")) {
+            return Err("Pass --case CASE as two separate arguments".into());
+        }
+        if option_args.iter().any(|arg| arg.starts_with("--check=")) {
+            return Err("Pass --check without a value".into());
+        }
+        let bench = option_args.iter().any(|arg| arg == "--bench");
+        let explicit_check = option_args.iter().any(|arg| arg == "--check");
+        let check = explicit_check || option_args.iter().any(|arg| arg == "--test");
+        // Keep the delimiter with the forwarded filter so it cannot select the default fixture.
+        let positional: Vec<_> = option_args
             .iter()
             .filter(|arg| !matches!(arg.as_str(), "--bench" | "--check" | "--test"))
+            .chain(remaining_args)
             .map(String::as_str)
             .collect();
         let explicit_case = positional.strip_prefix(&["--case"]);
-        if explicit_case.is_none() && positional.contains(&"--case") {
+        if explicit_case.is_none() && option_args.iter().any(|arg| arg == "--case") {
             return Err("--case must precede the fixture and other positional arguments".into());
         }
         let (name, values) = match explicit_case.unwrap_or(&positional).split_first() {
@@ -514,13 +533,22 @@ mod query {
             None if explicit_case.is_some() => return Err("expected CASE after --case".into()),
             None => ("map-75", &[][..]),
         };
+        // An unadorned fixture name also reaches this harness as a Cargo test filter.
+        if !bench && !check && explicit_case.is_none() && values.is_empty() {
+            return Ok(());
+        }
+        let explicit = explicit_case.is_some() || explicit_check;
+        // Cargo can forward another harness's options alongside a bare filter.
+        if !explicit && values.first().is_some_and(|arg| looks_like_option(arg)) {
+            return Ok(());
+        }
         let shape = match Shape::parse(name) {
             Ok(shape) => shape,
-            Err(error) if explicit_case.is_some() || explicit_check => return Err(error),
+            Err(error) if explicit => return Err(error),
             // Cargo passes the same argv for explicit and wildcard target selection.
             Err(_) => return Ok(()),
         };
-        if let Some(option) = values.iter().find(|arg| arg.starts_with("--")) {
+        if let Some(option) = values.iter().find(|arg| looks_like_option(arg)) {
             return Err(format!("Unsupported option {option}").into());
         }
         let (mib, samples, batches) = match values {

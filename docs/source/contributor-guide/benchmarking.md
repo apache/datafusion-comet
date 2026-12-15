@@ -93,14 +93,17 @@ cargo bench --locked -p datafusion-comet-spark-expr --bench nested_compaction_qu
 cargo bench --locked -p datafusion-comet-spark-expr --bench nested_compaction_query -- --case map-75 128 10 12
 ```
 
-`--case` makes fixture selection explicit and rejects unknown names. The legacy positional form
-still works. Cargo includes this runner in the default benchmark selection and in matching
-wildcard selections. A benchmark run with no filter uses `map-75`, and a filter matching a
-fixture runs that fixture. An unknown filter skips this runner unless you use `--case` or
-`--check`. `--list` and the no-argument invocation from `cargo test --all-targets` exit without
-querying. `--test` runs a diagnostic for the selected fixture. Use a named Cargo benchmark target
-for runner-specific options. Workspace-wide runs can also launch libtest harnesses, which reject
-Criterion options such as `--save-baseline`.
+Cargo includes this runner in the default benchmark selection and in matching wildcard
+selections. In benchmark mode, a bare filter matching a fixture runs that fixture, and no filter
+runs `map-75`. The runner skips unrelated filters and bare filters accompanied by options for
+other harnesses, such as `--exact` or `--save-baseline`. Use the named benchmark target with
+`--case` or `--check` to request this runner explicitly. Both forms reject unknown fixtures and
+unsupported options. The legacy positional form with a budget still works.
+
+`--list` exits without querying. A Cargo test invocation with no arguments or a single filter
+also exits without querying. To time a fixture by invoking the executable directly, pass
+`--case`. `--test` runs the diagnostic for the selected fixture. Workspace-wide runs can also
+launch libtest harnesses, which reject Criterion options such as `--save-baseline`.
 
 The values after `--case` are the fixture, DataFusion memory budget in MiB, measured samples, and batches.
 `map-75` looks up key 1 in non-null maps with two 128-element array values and about 75% missing
@@ -114,9 +117,13 @@ input for a given case. Set `COMET_BENCH_SPILL_DIR` to an existing directory on 
 you want to measure, or use the system temporary directory.
 
 The diagnostic compares the projection to an independent selection of fixture positions with
-Arrow take, reports raw and retained payload buffer capacities (excluding ID, deduplicating
-shared buffers across batches), and checks every sorted row. For timing,
-each sample creates a new sort and pool, drains the output, and shuts down that query's runtime.
+Arrow take and checks every sorted row. `raw_take_payload_capacity_bytes` measures the raw payload
+for one batch. `projection_payload_capacity_bytes` measures retained payload across
+`projected_batches` and counts shared buffers once. Both exclude the ID column. Use a batch count
+of `1` to compare raw and retained capacity for the same number of rows.
+
+For timing, each sample creates a new sort and pool, drains the output, and shuts down the query's
+runtime.
 The first three runs warm up the process. CSV output includes wall time, whole-process CPU time,
 pool reservation peak, spill files, and serialized IPC bytes written.
 
