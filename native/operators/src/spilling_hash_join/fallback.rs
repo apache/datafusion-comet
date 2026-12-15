@@ -301,7 +301,7 @@ pub(super) fn sort_batch_bytes(batch: &RecordBatch) -> Result<usize> {
     for array in batch.columns() {
         sliced += array.to_data().get_slice_memory_size()?;
         // The slice size of a view array counts only its views, and a slice keeps its data buffers.
-        let data_buffers = if let Some(views) = array.as_string_view_opt() {
+        let data_buffers: &[_] = if let Some(views) = array.as_string_view_opt() {
             views.data_buffers()
         } else if let Some(views) = array.as_binary_view_opt() {
             views.data_buffers()

@@ -519,7 +519,7 @@ impl Driver {
         if self.reserve_inner(memory, 0)? {
             // A build side that fits is never routed, so it needs no headroom.
             self.headroom.free();
-            let budget = self.held.size() + memory.reserved;
+            let budget = self.held.size() + memory.reserved + memory.transient;
             return self.start_inner_join(batches, probe, budget, After::Join);
         }
         let rest = batches_stream(self.spec.build_schema(), vec![]);
@@ -567,7 +567,7 @@ impl Driver {
                 None => {
                     // Nothing is resident. The join still runs, without build rows, for the
                     // probe rows with a null key.
-                    self.inner.grow(memory.reserved + memory.unreserved);
+                    self.inner.grow(memory.reserved);
                     break memory;
                 }
             }
@@ -590,7 +590,7 @@ impl Driver {
             self.filtered_probe_rows.clone(),
         )));
         let routed = RoutedProbeStream::new_stream(Arc::clone(&router), self.spec.probe_schema());
-        let budget = self.held.size() + memory.reserved;
+        let budget = self.held.size() + memory.reserved + memory.transient;
         self.start_inner_join(
             resident,
             routed,
@@ -682,14 +682,13 @@ impl Driver {
             let reserved = if build_rows == 0 {
                 // A pair without build rows needs only its read-ahead, which neither splitting nor
                 // chunking can shrink, so it is accounted without being refused.
-                self.inner
-                    .grow(memory.reserved + memory.unreserved + read_ahead);
+                self.inner.grow(memory.reserved + read_ahead);
                 true
             } else {
                 self.reserve_inner(memory, read_ahead)?
             };
             if reserved {
-                let budget = build_bytes + memory.reserved;
+                let budget = build_bytes + memory.reserved + memory.transient;
                 let probe = match &pair.probe {
                     Some(file) => file.read(&self.probe_reader)?,
                     None => batches_stream(self.spec.probe_schema(), vec![]),
@@ -864,9 +863,9 @@ impl Driver {
         // The chunk's keys are known now, so reserve exactly what its join needs.
         let memory = self.estimator.for_batches(&batches, self.held.size())?;
         self.inner
-            .resize(memory.reserved + memory.unreserved + chunked.read_ahead_bytes());
+            .resize(memory.reserved + chunked.read_ahead_bytes());
         self.concat.resize(memory.transient + memory.hashes);
-        let budget = self.held.size() + memory.reserved;
+        let budget = self.held.size() + memory.reserved + memory.transient;
         let join = chunked.chunk_join(&self.spec.template, batches, &self.probe_reader)?;
         if let Some(bytes) = chunked.probe_bytes() {
             self.chunk_replays.add(1);
@@ -1112,10 +1111,7 @@ impl Driver {
 
     /// Reserves what an inner join needs besides its build batches, plus `read_ahead`.
     fn reserve_inner(&self, memory: BuildMemory, read_ahead: usize) -> Result<bool> {
-        if !try_reserve(
-            &self.inner,
-            memory.reserved + memory.unreserved + read_ahead,
-        )? {
+        if !try_reserve(&self.inner, memory.reserved + read_ahead)? {
             return Ok(false);
         }
         if !try_reserve(&self.concat, memory.transient + memory.hashes)? {
