@@ -67,10 +67,10 @@ trait MathBase {
     }
   }
 
-  protected val dividendSkipReason =
+  protected val dividendSkipReason: String =
     "Comet cannot safely skip a nondeterministic dividend when Spark may evaluate a shared " +
       "subexpression on every row."
-  protected val dividendErrorReason =
+  protected val dividendErrorReason: String =
     "Both operands can raise errors and the dividend is nondeterministic. Evaluating the " +
       "divisor for the whole batch could report a later row's error first."
 
