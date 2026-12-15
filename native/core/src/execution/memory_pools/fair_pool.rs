@@ -414,6 +414,7 @@ mod tests {
     use arrow::record_batch::RecordBatch;
     use datafusion::common::Result as DFResult;
     use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::execution::memory_pool::UnboundedMemoryPool;
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::execution::TaskContext;
     use datafusion::functions_aggregate::count::count_udaf;
@@ -753,12 +754,12 @@ mod tests {
     /// Records each consumer that registers and whether it can spill.
     #[derive(Debug, Default)]
     struct RegistrationsPool {
-        inner: datafusion::execution::memory_pool::UnboundedMemoryPool,
-        registered: parking_lot::Mutex<Vec<(String, bool)>>,
+        inner: UnboundedMemoryPool,
+        registered: Mutex<Vec<(String, bool)>>,
     }
 
-    impl std::fmt::Display for RegistrationsPool {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    impl Display for RegistrationsPool {
+        fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
             write!(f, "RegistrationsPool")
         }
     }

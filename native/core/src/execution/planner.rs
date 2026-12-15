@@ -5118,8 +5118,8 @@ mod tests {
         use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
         use spark_expression::agg_expr::ExprStruct as AggExprStruct;
 
-        // A Spark PartialMerge grouped by (g, k) over a native sort on g, which DataFusion 55's
-        // Single would run with a GroupedHashAggregateStream that can fail to spill (#6880).
+        // A Spark PartialMerge grouped by (g, k) over a native sort on g, which the planner runs
+        // as Final over input sorted on some of its keys (#6880).
         let int64 = create_int64_datatype();
         let v = create_unbound_int64("v");
         let key = |index: i32| Expr {
