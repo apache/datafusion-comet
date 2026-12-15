@@ -620,8 +620,8 @@ object CometCast
    * cannot fail only where the conversion is always exact, such as a widening one or a string to
    * its bytes. Treat timestamp casts conservatively at any nesting depth. Some still use chrono
    * and can raise even in TRY mode for years Spark accepts. Date-to-timestamp casts use checked
-   * arithmetic and return NULL on TRY overflow. Date-to-string formatting can also raise in
-   * every mode for dates outside chrono's range
+   * arithmetic and return NULL on TRY overflow. Date-to-string formatting can also raise in every
+   * mode for dates outside chrono's range
    * (https://github.com/apache/datafusion-comet/issues/7471).
    */
   private[comet] def cannotFail(cast: Cast): Boolean = {
