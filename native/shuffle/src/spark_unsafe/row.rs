@@ -1249,6 +1249,9 @@ impl<'a> SortedRowEncoder<'a> {
         let start = self.buffer.len();
         let result = self.encode_block(row_addresses_ptr, row_sizes_ptr, row_start, row_end);
         let overflow = offset_overflow_bytes(&result);
+        if overflow.is_some() {
+            self.reset_builders()?;
+        }
         if let (Some(bytes), 1) = (overflow, row_end - row_start) {
             self.buffer.truncate(start);
             return Err(CometError::Internal(format!(
@@ -1258,12 +1261,13 @@ impl<'a> SortedRowEncoder<'a> {
                 i32::MAX
             )));
         }
-        if overflow.is_some() {
-            self.reset_builders()?;
-        }
-        if (overflow.is_some() || self.buffer.len() - start > self.max_block_bytes)
-            && row_end - row_start > 1
-        {
+        let block_too_big = self.buffer.len() - start > self.max_block_bytes
+            && (result.is_ok()
+                || matches!(
+                    &result,
+                    Err(CometError::Internal(msg)) if msg.contains("exceeds maximum size")
+                ));
+        if (overflow.is_some() || block_too_big) && row_end - row_start > 1 {
             self.buffer.truncate(start);
             // The dropped block could be gigabytes; do not keep that capacity for the spill.
             self.buffer.shrink_to(start.max(OUTPUT_BUFFER_BYTES));
