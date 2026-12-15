@@ -44,10 +44,15 @@ const SPARK_DEFAULT_SEED: i64 = 42;
 /// Compatible arguments at the default seed are delegated to `datafusion-spark`'s
 /// `SparkXxhash64`. The Comet kernel is kept for:
 /// - a non-default seed (`SparkXxhash64` always starts from 42)
-/// - `Date64`, which `SparkXxhash64` hashes as days and the Comet kernel as milliseconds
-/// - `Struct`, `Float32`, `Float64`, wide decimals and `Time64` (and anything containing one),
-///   and a `Dictionary` nested in a list or map. `SparkXxhash64` matches Spark for these, and
-///   #7764 tracks routing them to it.
+/// - `Struct` (and anything containing one), and a `Dictionary` nested in a list/map. DataFusion
+///   56's `SparkXxhash64` matches Spark for both (apache/datafusion#25774,
+///   apache/datafusion#25813), and #7764 tracks routing them to it.
+/// - wide decimals: `SparkXxhash64` hashes fixed-width little-endian bytes instead
+///   of Spark's minimal signed big-endian representation
+/// - `Time64`, which `SparkXxhash64` does not dispatch
+/// - `Float32`/`Float64` (and anything containing one): `SparkXxhash64` hashes the raw bits of a
+///   NaN, where Spark hashes every NaN as the canonical NaN
+///   (<https://github.com/apache/datafusion/issues/25913>)
 pub fn spark_xxhash64(args: &[ColumnarValue]) -> Result<ColumnarValue, DataFusionError> {
     let length = args.len();
     let seed = &args[length - 1];
@@ -127,7 +132,7 @@ fn type_compatible_with_spark_xxhash64(dt: &DataType, in_list_or_map: bool) -> b
     match dt {
         Boolean | Int8 | Int16 | Int32 | Int64 => true,
         Utf8 | LargeUtf8 | Binary | LargeBinary | FixedSizeBinary(_) => true,
-        Date32 | Timestamp(_, _) => true,
+        Date32 | Date64 | Timestamp(_, _) => true,
         Decimal128(precision, _) => *precision <= 18,
         Dictionary(_, value) if !in_list_or_map => {
             type_compatible_with_spark_xxhash64(value.as_ref(), true)
@@ -141,6 +146,8 @@ fn type_compatible_with_spark_xxhash64(dt: &DataType, in_list_or_map: bool) -> b
                 .all(|f| type_compatible_with_spark_xxhash64(f.data_type(), true)),
             _ => false,
         },
+        // Struct matches, but routing it is tracked in #7764. Time64 is a Comet-only dispatch
+        // arm. Float32/Float64: `SparkXxhash64` does not canonicalize NaN.
         _ => false,
     }
 }
