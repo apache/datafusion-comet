@@ -21,7 +21,6 @@ package org.apache.spark.sql.comet
 
 import java.lang.ref.WeakReference
 import java.nio.charset.StandardCharsets
-import java.util.Properties
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -32,8 +31,7 @@ import scala.util.Try
 import org.apache.arrow.vector.{IntVector, VarCharVector}
 import org.apache.arrow.vector.dictionary.{Dictionary, DictionaryProvider}
 import org.apache.arrow.vector.types.pojo.{ArrowType, DictionaryEncoding, FieldType}
-import org.apache.spark.{SparkConf, SparkEnv, TaskContextImpl, TaskKilledException}
-import org.apache.spark.executor.TaskMetrics
+import org.apache.spark.{SparkConf, SparkEnv, TaskContextImpl, TaskKilledException, TaskMemoryTestUtils}
 import org.apache.spark.memory.{TaskMemoryManager, TestMemoryManager}
 import org.apache.spark.serializer.{JavaSerializer, KryoSerializer}
 import org.apache.spark.sql.CometTestBase
@@ -585,20 +583,12 @@ class CometBroadcastValueSuite extends CometTestBase {
     }
 
   private def newTask(taskAttemptId: Long): TaskContextImpl =
-    new TaskContextImpl(
-      stageId = 0,
-      stageAttemptNumber = 0,
-      partitionId = taskAttemptId.toInt,
-      numPartitions = 8,
+    TaskMemoryTestUtils.newTaskContext(
       taskAttemptId = taskAttemptId,
-      attemptNumber = 0,
       taskMemoryManager =
         new TaskMemoryManager(new TestMemoryManager(new SparkConf()), taskAttemptId),
-      localProperties = new Properties,
-      metricsSystem = null,
-      taskMetrics = TaskMetrics.empty,
-      cpus = 1,
-      resources = Map.empty)
+      partitionId = taskAttemptId.toInt,
+      numPartitions = 8)
 
   /** Runs `f` on a thread of its own, as a task running beside the test's would. */
   private def inThread[T](f: => T): Future[T] = {

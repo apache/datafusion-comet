@@ -280,8 +280,9 @@ does not cover. Some examples:
   `run-spark-4.2-tests` run it against the others
 - code under `spark/src/main/spark-3.5/`, `spark-4.0/` or the shared `spark-3.x/`
   directory, or any change to `CometExprShim` and friends; `run-all-spark-profiles` runs the Comet
-  test suites against every Spark version rather than 4.1 alone (the Lint Java matrix already
-  compiles every Spark profile on every pull request, so this is for runtime differences)
+  test suites against every runtime-enabled Spark profile rather than 4.1 alone (the Lint Java
+  matrix already compiles every Spark profile, including lint-only profiles such as Spark 4.3,
+  when the Linux build runs, so this is for runtime differences)
 - a change to a Spark SQL diff under `dev/diffs/`
 - anything that touches Hive table support, `InsertIntoHiveTable`, or the `sql/hive` parts of
   the 4.1 diff

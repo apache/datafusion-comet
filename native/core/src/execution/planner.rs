@@ -80,7 +80,7 @@ use datafusion::{
     prelude::SessionContext,
 };
 use datafusion_comet_operators::{
-    range_exec, range_sort_expr, CometFilterExec, ExpandExec, SampleExec,
+    range_exec, range_sort_expr, CometFilterExec, ExpandExec, SampleExec, SortInputCoalesceExec,
 };
 use datafusion_comet_spark_expr::{
     create_comet_physical_fun, create_comet_physical_fun_with_eval_mode, BinaryOutputStyle,
@@ -1821,12 +1821,34 @@ impl PhysicalPlanner {
                     .collect();
 
                 let fetch = sort.fetch.map(|num| num as usize);
+                let ordering = LexOrdering::new(exprs?).unwrap();
 
-                let sort_plan = SortExec::new(
-                    LexOrdering::new(exprs?).unwrap(),
-                    Arc::clone(&child.native_plan),
-                )
-                .with_fetch(fetch);
+                // Only a full sort over unordered input merges: TopK never does, and a sort passes
+                // ordered input through. The coalescer's reservation cannot spill, so Spark could
+                // spill another consumer in the task to grant it.
+                let (sort_input, coalescer): (Arc<dyn ExecutionPlan>, Vec<_>) =
+                    if sort.coalesce_input
+                        && fetch.is_none()
+                        && !child
+                            .native_plan
+                            .properties()
+                            .equivalence_properties()
+                            .ordering_satisfy(ordering.clone())?
+                        && !join::other_spark_consumer_holds_memory(self)?
+                    {
+                        let config = self.session_ctx.copied_config();
+                        let coalescer: Arc<dyn ExecutionPlan> =
+                            Arc::new(SortInputCoalesceExec::new(
+                                Arc::clone(&child.native_plan),
+                                config.batch_size(),
+                                config.options().execution.sort_in_place_threshold_bytes,
+                            ));
+                        (Arc::clone(&coalescer), vec![coalescer])
+                    } else {
+                        (Arc::clone(&child.native_plan), vec![])
+                    };
+
+                let sort_plan = SortExec::new(ordering, sort_input).with_fetch(fetch);
                 let mut sort_exec: Arc<dyn ExecutionPlan> = if sort.dynamic_filter_enabled {
                     match TopKReaderFilterExec::try_new(
                         &sort_plan,
@@ -1846,10 +1868,11 @@ impl PhysicalPlanner {
                 Ok((
                     scans,
                     shuffle_scans,
-                    Arc::new(SparkPlan::new(
+                    Arc::new(SparkPlan::new_with_additional(
                         spark_plan.plan_id,
                         sort_exec,
                         vec![Arc::clone(&child)],
+                        coalescer,
                     )),
                 ))
             }
@@ -2685,21 +2708,7 @@ fn parse_file_scan_tasks_from_common(
                     .residual_pool
                     .get(idx as usize)
                     .and_then(iceberg_predicate_to_predicate)
-                    .and_then(|pred| {
-                        // The residual predicate only drives row-group pruning; the post-scan
-                        // filter still enforces correctness. iceberg-rust cannot bind a datum
-                        // whose type has no conversion to the column type, so on a bind failure
-                        // we skip pushdown rather than fail the scan.
-                        // rewrite_not first: iceberg-rust's scan evaluators require negation-normal
-                        // form and reject a bare NOT (e.g. from a `NOT (a = b)` residual).
-                        match pred.rewrite_not().bind(Arc::clone(&schema_ref), true) {
-                            Ok(bound) => Some(bound),
-                            Err(e) => {
-                                log::warn!("Skipping Iceberg predicate pushdown; bind failed: {e}");
-                                None
-                            }
-                        }
-                    })
+                    .and_then(|pred| bind_residual(pred, Arc::clone(&schema_ref)))
             } else {
                 None
             };
@@ -3070,6 +3079,24 @@ fn iceberg_predicate_to_predicate(
     }
 }
 
+/// Binds a residual predicate to the file's schema. The residual prunes reads and filters rows; the
+/// post-scan filter enforces any omitted predicates. iceberg-rust cannot bind a datum whose type
+/// has no conversion to the column type, so on a bind failure we skip pushdown rather than fail
+/// the scan. rewrite_not first: iceberg-rust's scan evaluators require negation-normal form and
+/// reject a bare NOT (e.g. from a `NOT (a = b)` residual).
+fn bind_residual(
+    pred: iceberg::expr::Predicate,
+    schema: Arc<iceberg::spec::Schema>,
+) -> Option<iceberg::expr::BoundPredicate> {
+    match pred.rewrite_not().bind(schema, true) {
+        Ok(bound) => Some(bound),
+        Err(e) => {
+            log::warn!("Skipping Iceberg predicate pushdown; bind failed: {e}");
+            None
+        }
+    }
+}
+
 /// Combines the two children of a logical residual node (And/Or), returning `None` unless both
 /// converted. A missing child is not expected: the Scala serde emits a logical node only when both
 /// children convert, and Rust decodes every node it emits, so both sides always convert for a
@@ -3146,6 +3173,7 @@ mod tests {
     mod min_max_reader_filter;
     mod multi_store_scan;
     mod semi_join_reduction;
+    mod sort_input_coalesce;
 
     use futures::{poll, StreamExt};
     use std::{
@@ -3194,7 +3222,7 @@ mod tests {
 
     use crate::execution::operators::ExecutionError;
     use crate::execution::planner::{
-        convert_spark_types_to_arrow_schema, literal_to_array_ref,
+        bind_residual, convert_spark_types_to_arrow_schema, literal_to_array_ref,
         parse_file_scan_tasks_from_common,
     };
     use crate::execution::shuffle::CometPartitioning;
@@ -3214,6 +3242,26 @@ mod tests {
         },
     };
     use datafusion_comet_spark_expr::EvalMode;
+
+    #[test]
+    fn iceberg_residual_bind_failure_skips_pushdown() {
+        use iceberg::expr::Reference;
+        use iceberg::spec::{Datum, NestedField, PrimitiveType, Schema as IcebergSchema, Type};
+
+        let schema = Arc::new(
+            IcebergSchema::builder()
+                .with_fields(vec![Arc::new(NestedField::optional(
+                    1,
+                    "id",
+                    Type::Primitive(PrimitiveType::Int),
+                ))])
+                .build()
+                .unwrap(),
+        );
+        let id = Reference::new("id");
+        assert!(bind_residual(!id.clone().equal_to(Datum::int(1)), Arc::clone(&schema)).is_some());
+        assert!(bind_residual(id.equal_to(Datum::bool(true)), schema).is_none());
+    }
 
     #[test]
     fn scan_default_rejects_struct_expressions() {
@@ -4086,6 +4134,57 @@ mod tests {
     }
 
     #[test]
+    fn spilling_hash_join_wraps_the_join_comet_plans() {
+        use datafusion::physical_plan::joins::HashJoinExec;
+        use datafusion::physical_plan::projection::ProjectionExec;
+        use datafusion_comet_operators::SpillingHashJoinExec;
+        use spark_operator::BuildSide;
+
+        let plan = |build_side: BuildSide, spill_enabled: bool, dynamic_filter_enabled: bool| {
+            let op_join = Operator {
+                children: vec![create_scan(), create_scan()],
+                op_struct: Some(OpStruct::HashJoin(spark_operator::HashJoin {
+                    left_join_keys: vec![create_bound_reference(0)],
+                    right_join_keys: vec![create_bound_reference(0)],
+                    join_type: spark_operator::JoinType::Inner as i32,
+                    build_side: build_side as i32,
+                    dynamic_filter_enabled,
+                    spill_enabled,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            let (_, _, plan) = PhysicalPlanner::default()
+                .create_plan(&op_join, &mut vec![], 1)
+                .unwrap();
+            Arc::clone(&plan.native_plan)
+        };
+
+        let build_left = plan(BuildSide::BuildLeft, true, false);
+        assert!(build_left.downcast_ref::<SpillingHashJoinExec>().is_some());
+        // It keeps the name of the join it runs.
+        assert_eq!("HashJoinExec", build_left.name());
+
+        // The projection that `swap_inputs` adds stays above the spilling join.
+        let build_right = plan(BuildSide::BuildRight, true, false);
+        let projection = build_right
+            .downcast_ref::<ProjectionExec>()
+            .expect("swap_inputs adds a projection for an inner join");
+        assert!(projection
+            .input()
+            .downcast_ref::<SpillingHashJoinExec>()
+            .is_some());
+
+        // Not asked to spill, or asked for a runtime filter: the plain join.
+        assert!(plan(BuildSide::BuildLeft, false, false)
+            .downcast_ref::<HashJoinExec>()
+            .is_some());
+        assert!(plan(BuildSide::BuildLeft, true, true)
+            .downcast_ref::<SpillingHashJoinExec>()
+            .is_none());
+    }
+
+    #[test]
     fn spark_plan_metrics_hash_join() {
         let op_scan = create_scan();
         let op_join = Operator {
@@ -4101,6 +4200,10 @@ mod tests {
                 null_aware_anti_join: false,
                 dynamic_filter_enabled: false,
                 streamed_sort_orders: vec![],
+                spill_enabled: false,
+                spill_max_build_buffer_bytes: 0,
+                spill_sort_merge_fallback: false,
+                spill_sort_merge_fallback_always: false,
             })),
         };
 
@@ -4117,9 +4220,17 @@ mod tests {
 
     /// With two JVM inputs, only the input the plan waits on asks to be pulled: a join waiting on
     /// its build side leaves the probe side alone, and an empty build side completes an inner
-    /// join before the probe side is ever wanted.
+    /// join before the probe side is ever wanted. The spilling join must keep both properties.
     #[test]
     fn hash_join_wants_only_the_input_it_waits_on() {
+        // Without spilling, with spilling, and with spilling and the sort-merge fallback, which
+        // the serde turns on for an inner join on a key type the sort-merge join supports.
+        for (spill_enabled, fallback) in [(false, false), (true, false), (true, true)] {
+            hash_join_wants_only_the_input_it_waits_on_with(spill_enabled, fallback);
+        }
+    }
+
+    fn hash_join_wants_only_the_input_it_waits_on_with(spill_enabled: bool, fallback: bool) {
         let op_scan = create_scan();
         let op_join = Operator {
             plan_id: 0,
@@ -4134,6 +4245,10 @@ mod tests {
                 null_aware_anti_join: false,
                 dynamic_filter_enabled: false,
                 streamed_sort_orders: vec![],
+                spill_enabled,
+                spill_max_build_buffer_bytes: 0,
+                spill_sort_merge_fallback: fallback,
+                spill_sort_merge_fallback_always: false,
             })),
         };
         let planner = PhysicalPlanner::default();
@@ -4149,7 +4264,10 @@ mod tests {
         runtime.block_on(async move {
             assert!(poll!(stream.next()).is_pending());
             assert!(scans[0].wants_input(), "the build side is waited on");
-            assert!(!scans[1].wants_input(), "the probe side is not");
+            assert!(
+                !scans[1].wants_input(),
+                "the probe side is not, spill_enabled={spill_enabled}, fallback={fallback}"
+            );
 
             // What `pull_input_batches` does for the build side: pull (clearing the request),
             // here the end of an empty input.
@@ -4158,7 +4276,10 @@ mod tests {
             assert!(!scans[0].wants_input());
 
             assert!(matches!(poll!(stream.next()), Poll::Ready(None)));
-            assert!(!scans[1].wants_input(), "the probe side is never wanted");
+            assert!(
+                !scans[1].wants_input(),
+                "the probe side is never wanted, spill_enabled={spill_enabled}, fallback={fallback}"
+            );
         });
     }
 

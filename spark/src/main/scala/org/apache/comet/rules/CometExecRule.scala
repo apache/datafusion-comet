@@ -27,7 +27,7 @@ import scala.jdk.CollectionConverters._
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Expression, SortOrder}
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateMode, Final, Partial, PartialMerge}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateMode, Final, Partial, PartialMerge}
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
 import org.apache.spark.sql.catalyst.plans.{FullOuter, LeftOuter, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
@@ -55,7 +55,7 @@ import org.apache.spark.sql.execution.datasources.v2.json.JsonScan
 import org.apache.spark.sql.execution.datasources.v2.parquet.ParquetScan
 import org.apache.spark.sql.execution.datasources.v2.text.TextScan
 import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, BroadcastExchangeLike, Exchange, ReusedExchangeExec, ShuffleExchangeExec, ShuffleExchangeLike}
-import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec, BroadcastNestedLoopJoinExec, CartesianProductExec, ShuffledHashJoinExec, SortMergeJoinExec}
+import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec, BroadcastNestedLoopJoinExec, CartesianProductExec, HashJoin, ShuffledHashJoinExec, SortMergeJoinExec}
 import org.apache.spark.sql.execution.window.{WindowExec, WindowExecBase}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -63,7 +63,7 @@ import org.apache.spark.sql.types._
 import org.apache.comet.{CometConf, CometExplainInfo, ConfigEntry, ExtendedExplainInfo}
 import org.apache.comet.CometConf.{COMET_SPARK_TO_ARROW_ENABLED, COMET_SPARK_TO_ARROW_SUPPORTED_OPERATOR_LIST}
 import org.apache.comet.CometSparkSessionExtensions._
-import org.apache.comet.rules.CometExecRule.{allExecs, copyLogicalLinks}
+import org.apache.comet.rules.CometExecRule.{allExecs, copyLogicalLinks, LeafConversionConfig}
 import org.apache.comet.serde._
 import org.apache.comet.serde.OperatorOuterClass.Operator
 import org.apache.comet.serde.operator._
@@ -217,6 +217,24 @@ object CometExecRule {
       "file can hold bytes that are not valid UTF-8"
 
   /**
+   * The `spark.comet.convert` config of a leaf operator that has one of its own and is not a file
+   * scan. File scans have a config per format, and `CometScanRule` records why it does not scan
+   * them natively.
+   */
+  private[rules] object LeafConversionConfig {
+    def unapply(op: SparkPlan): Option[ConfigEntry[Boolean]] = op match {
+      case _: RangeExec => Some(CometConf.COMET_CONVERT_FROM_RANGE_ENABLED)
+      case _: InMemoryTableScanExec => Some(CometConf.COMET_CONVERT_FROM_IN_MEMORY_CACHE_ENABLED)
+      // Spark plans a OneRowRelation as an RDDScanExec before 4.1, so this precedes that case.
+      case _ if ShimCometOneRowRelation.isOneRowRelation(op) =>
+        Some(CometConf.COMET_CONVERT_FROM_ONE_ROW_RELATION_ENABLED)
+      case _: RDDScanExec => Some(CometConf.COMET_CONVERT_FROM_RDD_ENABLED)
+      case _: RowDataSourceScanExec => Some(CometConf.COMET_CONVERT_FROM_ROW_DATA_SOURCE_ENABLED)
+      case _ => None
+    }
+  }
+
+  /**
    * Tag set on a scan leaf that sits on a broadcast join's build side. When
    * `spark.comet.convert.broadcastBuildSide.enabled` is on, such a scan is bridged to Arrow with
    * `CometSparkToColumnarExec` even when the general sparkToColumnar path is off, so the build
@@ -226,6 +244,41 @@ object CometExecRule {
    */
   val BROADCAST_BUILD_SIDE_TAG: org.apache.spark.sql.catalyst.trees.TreeNodeTag[Unit] =
     org.apache.spark.sql.catalyst.trees.TreeNodeTag[Unit]("comet.broadcastBuildSideLeaf")
+
+  /**
+   * Tag set on a shuffled hash join whose output order no operator above it relies on. The
+   * spilling join emits the rows of spilled buckets after the others, so its serde runs a join
+   * that Spark reports an output order for with spilling only when it carries this tag. See
+   * `tagJoinsWhoseOrderIsUnused`.
+   */
+  val JOIN_ORDER_UNUSED_TAG: org.apache.spark.sql.catalyst.trees.TreeNodeTag[Unit] =
+    org.apache.spark.sql.catalyst.trees.TreeNodeTag[Unit]("comet.joinOrderUnused")
+
+  /**
+   * Aggregate functions whose result does not depend on the order of their input rows. Any other
+   * aggregate, including a new or user-defined one, is taken to read its input in order.
+   */
+  val ORDER_INSENSITIVE_AGGREGATES: Set[String] = Set(
+    "Count",
+    "Sum",
+    "Average",
+    "Min",
+    "Max",
+    "BitAndAgg",
+    "BitOrAgg",
+    "BitXorAgg",
+    "StddevPop",
+    "StddevSamp",
+    "VariancePop",
+    "VarianceSamp",
+    "Corr",
+    "CovPopulation",
+    "CovSample",
+    "Kurtosis",
+    "Skewness",
+    "Percentile",
+    "HyperLogLogPlusPlus",
+    "BloomFilterAggregate")
 }
 
 /**
@@ -1187,9 +1240,10 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
     } else {
       val planWithDateEvaluation = MakeDateEvaluation.preserve(plan)
       preserveCollectMetricsRowConsumption(planWithDateEvaluation)
-      // The rewrite removes the sorts of each join it converts, so put back any sort a kept
-      // operator above still needs. This runs before transform(), which converts the sorts it
-      // adds like any other SortExec.
+      // The rewrite removes the sorts of each join it converts, so undo it for a join whose
+      // order a kept operator above still needs, or else sort for that operator. This runs
+      // before transform(), which converts the sort-merge joins and sorts it adds like any
+      // other.
       val planWithJoinRewritten = if (CometConf.COMET_FORCE_SHJ.get()) {
         RewriteJoin.restoreRequiredOrdering(planWithDateEvaluation.transformUp { case p =>
           if (MakeDateEvaluation.reason(p).isDefined) p else RewriteJoin.rewrite(p, conf)
@@ -1207,6 +1261,10 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
       // Tag leaves on broadcast join build sides so shouldApplySparkToColumnar can bridge an
       // unsupported build-side scan (e.g. ORC) to Arrow and let the join run natively (#6008).
       tagBroadcastBuildSideLeaves(planWithJoinRewritten)
+
+      // Tag shuffled hash joins whose output order nothing above relies on, so that they can
+      // spill even when Spark reports an order for them.
+      tagJoinsWhoseOrderIsUnused(planWithJoinRewritten)
 
       var transformed = transform(planWithJoinRewritten)
       // A build-side bridge is only worth keeping when its broadcast join went native. Where the
@@ -1730,16 +1788,14 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
             case _: TextScan => shouldConvertTextScan(conf, op)
             case _ => shouldBridgeUnsupportedScan(conf, op)
           }
-        case _: RangeExec =>
-          isConversionEnabled(conf, op, CometConf.COMET_CONVERT_FROM_RANGE_ENABLED)
-        case _: InMemoryTableScanExec =>
-          isConversionEnabled(conf, op, CometConf.COMET_CONVERT_FROM_IN_MEMORY_CACHE_ENABLED)
-        case _ if ShimCometOneRowRelation.isOneRowRelation(op) =>
-          isConversionEnabled(conf, op, CometConf.COMET_CONVERT_FROM_ONE_ROW_RELATION_ENABLED)
-        case _: RDDScanExec =>
-          isConversionEnabled(conf, op, CometConf.COMET_CONVERT_FROM_RDD_ENABLED)
-        case _: RowDataSourceScanExec =>
-          isConversionEnabled(conf, op, CometConf.COMET_CONVERT_FROM_ROW_DATA_SOURCE_ENABLED)
+        case LeafConversionConfig(entry) =>
+          isConversionEnabled(conf, op, entry) || {
+            withFallbackReason(
+              op,
+              s"Conversion of ${op.nodeName} to Arrow is disabled. " +
+                s"Set ${entry.key}=true to enable it.")
+            false
+          }
         // other leaf nodes
         case _: LeafExecNode =>
           isSparkToArrowEnabled(conf, op)
@@ -1748,6 +1804,10 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
           false
       }
     } else {
+      op match {
+        case LeafConversionConfig(_) => withFallbackReasons(op, fallbackReasons.toSet)
+        case _ =>
+      }
       false
     }
   }
@@ -1822,6 +1882,77 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
   private def isBroadcastBuildSideLeaf(op: SparkPlan): Boolean =
     broadcastBuildSideBridgeEnabled &&
       op.getTagValue(CometExecRule.BROADCAST_BUILD_SIDE_TAG).isDefined
+
+  /**
+   * Tags each shuffled hash join whose output order no operator above it relies on. A join
+   * reports its streamed side's order, for example when it probes the sorted output of a
+   * sort-merge join below it, but that order matters only if an operator above uses it. One does
+   * if it requires a child ordering, which `EnsureRequirements` may have left without a sort
+   * because the order already satisfied it, or if the order reaches the root of the plan, whose
+   * output order a query relies on once `RemoveRedundantSorts` has dropped a sort that the order
+   * satisfied. Only an operator that keeps its input's order without reading it passes the
+   * question on to its child: a project, a filter, an expand, a union, a row or columnar
+   * transition, and the streamed side of a hash join. Only an operator that cannot see its
+   * input's order ends it: an exchange, an operator that sorts its input itself, the build side
+   * of a hash join, and a hash aggregate none of whose functions depends on the order of its
+   * input. Any other operator is taken to read its input in order, because it may: one that
+   * reports no order, such as `mapPartitions` or a limit, can still consume rows in the order a
+   * sort that `RemoveRedundantSorts` dropped promised. A tag left by an earlier pass is cleared
+   * if the order is relied on now.
+   */
+  private def tagJoinsWhoseOrderIsUnused(plan: SparkPlan): Unit = {
+    def visit(node: SparkPlan, orderRelied: Boolean): Unit = {
+      node match {
+        case join: ShuffledHashJoinExec =>
+          if (orderRelied) {
+            join.unsetTagValue(CometExecRule.JOIN_ORDER_UNUSED_TAG)
+          } else {
+            join.setTagValue(CometExecRule.JOIN_ORDER_UNUSED_TAG, ())
+          }
+        case _ =>
+      }
+      val required = node.requiredChildOrdering
+      val buildChild = node match {
+        case join: HashJoin => Some(join.buildSide)
+        case join: CometHashJoinExec => Some(join.buildSide)
+        case join: CometBroadcastHashJoinExec => Some(join.buildSide)
+        case _ => None
+      }
+      node.children.zipWithIndex.foreach { case (child, i) =>
+        val childOrderRelied = node match {
+          case _: SortExec | _: CometSortExec | _: TakeOrderedAndProjectExec |
+              _: CometTakeOrderedAndProjectExec =>
+            false
+          case _ if required.lift(i).exists(_.nonEmpty) => true
+          case _: ShuffleExchangeLike | _: BroadcastExchangeLike => false
+          case agg: HashAggregateExec => readsInputOrder(agg.aggregateExpressions)
+          case agg: ObjectHashAggregateExec => readsInputOrder(agg.aggregateExpressions)
+          case agg: CometHashAggregateExec => readsInputOrder(agg.aggregateExpressions)
+          case _ if buildChild.contains(if (i == 0) BuildLeft else BuildRight) => false
+          case _ if buildChild.isDefined => orderRelied
+          case _: ProjectExec | _: CometProjectExec | _: FilterExec | _: CometFilterExec |
+              _: ExpandExec | _: CometExpandExec | _: UnionExec | _: CometUnionExec |
+              _: ColumnarToRowTransition | _: RowToColumnarTransition | _: InputAdapter |
+              _: WholeStageCodegenExec =>
+            orderRelied
+          case _ => true
+        }
+        visit(child, childOrderRelied)
+      }
+    }
+    visit(plan, orderRelied = true)
+  }
+
+  /**
+   * Whether an aggregate's result can depend on the order of its input rows, as that of `first`,
+   * `collect_list`, `max_by` or a user-defined aggregate can. Only the functions in
+   * `ORDER_INSENSITIVE_AGGREGATES` are taken not to, matched by name because some exist only in
+   * some Spark versions.
+   */
+  private def readsInputOrder(aggregates: Seq[AggregateExpression]): Boolean =
+    aggregates.exists(agg =>
+      !CometExecRule.ORDER_INSENSITIVE_AGGREGATES.contains(
+        agg.aggregateFunction.getClass.getSimpleName))
 
   /**
    * Tag the file-source scan leaves on a broadcast join's build side so
