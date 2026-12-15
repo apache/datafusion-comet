@@ -76,8 +76,8 @@ object CometSortAggregateBenchmark extends CometBenchmarkBase {
                 CAST(abs(value) % 1000000 AS INT) AS keys_1m,
                 CONCAT('key-', CAST(abs(value) % 10000 AS STRING)) AS str_keys_10k,
                 CAST(abs(value) % 10 AS INT) AS mk_a,
-                CONCAT('b-', CAST(abs(value) % 30 AS STRING)) AS mk_b,
-                CAST(abs(value) % 37 AS INT) AS mk_c,
+                CONCAT('b-', CAST(CAST(abs(value) / 10 AS BIGINT) % 30 AS STRING)) AS mk_b,
+                CAST(CAST(abs(value) / 300 AS BIGINT) % 37 AS INT) AS mk_c,
                 CONCAT('payload-', CAST((value * 7919) % 100003 AS STRING), '-', REPEAT('x', 16))
                   AS s
               FROM $tbl
