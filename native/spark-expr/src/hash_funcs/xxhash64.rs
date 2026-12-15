@@ -133,7 +133,7 @@ fn type_compatible_with_spark_xxhash64(dt: &DataType, in_list_or_map: bool) -> b
     match dt {
         Boolean | Int8 | Int16 | Int32 | Int64 => true,
         Utf8 | LargeUtf8 | Binary | LargeBinary | FixedSizeBinary(_) => true,
-        Date32 | Date64 | Timestamp(_, _) => true,
+        Date32 | Timestamp(_, _) => true,
         Decimal128(precision, _) => *precision <= 18,
         Dictionary(_, value) if !in_list_or_map => {
             type_compatible_with_spark_xxhash64(value.as_ref(), true)
@@ -147,9 +147,8 @@ fn type_compatible_with_spark_xxhash64(dt: &DataType, in_list_or_map: bool) -> b
                 .all(|f| type_compatible_with_spark_xxhash64(f.data_type(), true)),
             _ => false,
         },
-        // Struct: `SparkXxhash64` hashes child buffers without applying the parent null
-        // mask. Time64 is a Comet-only dispatch arm. Float32/Float64: `SparkXxhash64` does not
-        // canonicalize NaN.
+        // Date64: `SparkXxhash64` hashes it as days and Comet as milliseconds. Struct, Time64,
+        // Float32/Float64 and wide decimals match, but routing them is tracked in #7764.
         _ => false,
     }
 }
