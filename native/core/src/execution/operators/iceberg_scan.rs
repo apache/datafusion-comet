@@ -592,7 +592,7 @@ impl fmt::Debug for IcebergScanExec {
             .field("catalog_name", &self.catalog_name)
             .field(
                 "catalog_properties",
-                &RedactedProperties(&self.catalog_properties),
+                &super::RedactedValues(&self.catalog_properties),
             )
             .field("num_tasks", &self.tasks.len())
             .field(
@@ -601,20 +601,6 @@ impl fmt::Debug for IcebergScanExec {
             )
             .field("narrow_type_check", &self.narrow_type_check)
             .finish_non_exhaustive()
-    }
-}
-
-/// Wraps a property map so `Debug` shows keys but elides values, since the unfiltered FileIO bag
-/// may contain bearer tokens and OAuth secrets.
-struct RedactedProperties<'a>(&'a HashMap<String, String>);
-
-impl fmt::Debug for RedactedProperties<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut m = f.debug_map();
-        for k in self.0.keys() {
-            m.key(k).value(&"<redacted>");
-        }
-        m.finish()
     }
 }
 
