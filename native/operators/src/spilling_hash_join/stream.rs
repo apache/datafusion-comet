@@ -386,7 +386,8 @@ impl Driver {
             "HashJoinInput build spill",
             batch_rows,
             Arc::clone(&pending),
-        );
+        )
+        .with_computed_keys(estimator.computed_keys().to_vec());
         let probe_files = SpillWriterFactory::new(
             Arc::clone(&env),
             spec.probe_schema(),
@@ -669,7 +670,13 @@ impl Driver {
         let build_bytes = pair.build.as_ref().map_or(0, |file| file.bytes);
         let read_ahead = pair.build.as_ref().map_or(0, SpilledFile::read_ahead_bytes)
             + pair.probe.as_ref().map_or(0, SpilledFile::read_ahead_bytes);
-        let mut memory = self.estimator.for_rows(build_rows, build_bytes)?;
+        let computed_key_bytes = pair
+            .build
+            .as_ref()
+            .map_or(0, |file| file.computed_key_bytes);
+        let mut memory = self
+            .estimator
+            .for_rows(build_rows, build_bytes, computed_key_bytes)?;
         if pair
             .build
             .as_ref()
@@ -833,7 +840,7 @@ impl Driver {
         let mut batches = Vec::new();
         while let Some(batch) = chunked.next_build_batch().await? {
             let size = get_record_batch_memory_size(&batch);
-            let bound = self.estimator.chunk_bound(&batch, size);
+            let bound = self.estimator.chunk_bound(&batch, size)?;
             if batches.is_empty() {
                 // A chunk always takes one batch, or the join could not make progress.
                 self.held.grow(size);

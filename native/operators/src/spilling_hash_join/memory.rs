@@ -258,12 +258,8 @@ impl BuildMemoryEstimator {
             None
         };
         let mut computed_key_bytes = 0;
-        if !self.computed_keys.is_empty() {
-            for batch in batches {
-                for array in evaluate_expressions_to_arrays(&self.computed_keys, batch)? {
-                    computed_key_bytes += array.get_array_memory_size();
-                }
-            }
+        for batch in batches {
+            computed_key_bytes += computed_key_bytes_of(&self.computed_keys, batch)?;
         }
         let table = match array_map {
             Some(bytes) => bytes,
@@ -273,10 +269,14 @@ impl BuildMemoryEstimator {
     }
 
     /// For a build side that is on disk, whose key range is unknown, so an `ArrayMap` has to be
-    /// assumed at the largest size `HashJoinExec` would build one.
-    pub(super) fn for_rows(&self, rows: usize, batch_bytes: usize) -> Result<BuildMemory> {
-        // About what a computed key costs per row, whether fixed width or not.
-        let computed_key_bytes = rows.saturating_mul(32 * self.computed_keys.len());
+    /// assumed at the largest size `HashJoinExec` would build one. `computed_key_bytes` is what
+    /// the build side's computed keys measured when it was written.
+    pub(super) fn for_rows(
+        &self,
+        rows: usize,
+        batch_bytes: usize,
+        computed_key_bytes: usize,
+    ) -> Result<BuildMemory> {
         let hash_map = hash_map_bytes(rows)?;
         // Either structure may be built, so reserve the larger of the two.
         let largest = if self.integer_key {
@@ -294,15 +294,23 @@ impl BuildMemoryEstimator {
     /// A hash map holds a (u32 or u64, u64) entry and a control byte per slot, in a table of at
     /// most 16/7 slots per row, plus up to 8 bytes of chain per row: under 48 bytes a row. An
     /// `ArrayMap` that `HashJoinExec` chooses is smaller per row, apart from a range of up to the
-    /// small build threshold, which the constant covers. Then the bitmap, computed keys, the
-    /// row's hash while the table is built, and the batch's share of the concatenated copy.
-    pub(super) fn chunk_bound(&self, batch: &RecordBatch, batch_bytes: usize) -> usize {
+    /// small build threshold, which the constant covers. Then the bitmap, the row's hash while
+    /// the table is built, the batch's computed keys, and its share of the concatenated copy.
+    pub(super) fn chunk_bound(&self, batch: &RecordBatch, batch_bytes: usize) -> Result<usize> {
         let rows = batch.num_rows();
-        let per_row = 48 + size_of::<u64>() + 32 * self.computed_keys.len();
-        rows.saturating_mul(per_row)
+        let per_row = 48 + size_of::<u64>();
+        Ok(rows
+            .saturating_mul(per_row)
             .saturating_add(rows.div_ceil(8))
             .saturating_add(self.perfect_hash.small_build_threshold.saturating_mul(4))
-            .saturating_add(batch_bytes)
+            .saturating_add(computed_key_bytes_of(&self.computed_keys, batch)?)
+            .saturating_add(batch_bytes))
+    }
+
+    /// The join keys that `HashJoinExec` evaluates into arrays of their own, rather than reading
+    /// from columns.
+    pub(super) fn computed_keys(&self) -> &[PhysicalExprRef] {
+        &self.computed_keys
     }
 
     fn estimate(
@@ -380,6 +388,20 @@ impl BuildMemoryEstimator {
         let small_range = self.perfect_hash.small_build_threshold as u64;
         Some(array_map_estimate(dense_range.max(small_range), rows))
     }
+}
+
+/// What the arrays `computed_keys` evaluate to over `batch` hold, which `HashJoinExec` reserves.
+pub(super) fn computed_key_bytes_of(
+    computed_keys: &[PhysicalExprRef],
+    batch: &RecordBatch,
+) -> Result<usize> {
+    if computed_keys.is_empty() {
+        return Ok(0);
+    }
+    Ok(evaluate_expressions_to_arrays(computed_keys, batch)?
+        .iter()
+        .map(|array| array.get_array_memory_size())
+        .sum())
 }
 
 /// `ArrayMap::estimate_memory_size`: one u32 slot per key value in the range and one u32 chain
