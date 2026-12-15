@@ -189,10 +189,10 @@ it can see there.
 
 ## Broadcast Nested Loop Join
 
-Comet's broadcast nested loop join emits rows grouped by build row and does not keep the streamed
-side's order. When Spark reports an ordering for the join's streamed side, for example the output
-of a sort-merge join, a window, or a cached table sorted within its partitions, Comet falls back to
-Spark for the join so that a sort Spark removed above it on the strength of that order is not lost.
+Comet's broadcast nested loop join can group matches by build row, so it does not guarantee the
+streamed side's order. Spark may already have removed a sort that relies on that order. Comet
+therefore falls back to Spark when the streamed side reports an ordering, for example after a
+sort-merge join, a window, or a scan of a table cached in sorted order.
 
 ## Window Functions
 
