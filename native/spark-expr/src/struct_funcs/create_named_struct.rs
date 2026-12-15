@@ -69,14 +69,7 @@ impl CreateNamedStruct {
         self.values
             .iter()
             .zip(&self.names)
-            .map(|(expr, name)| {
-                let field = expr.return_field(schema)?;
-                let mut field = field.as_ref().clone().with_name(name);
-                field
-                    .metadata_mut()
-                    .retain(|key, _| key.starts_with("ARROW:extension:"));
-                Ok(field)
-            })
+            .map(|(expr, name)| Ok(expr.return_field(schema)?.as_ref().clone().with_name(name)))
             .collect()
     }
 
@@ -162,12 +155,12 @@ impl Display for CreateNamedStruct {
 #[cfg(test)]
 mod test {
     use super::CreateNamedStruct;
+    use crate::create_if_expr;
     use arrow::array::{
         Array, BinaryArray, BooleanArray, DictionaryArray, Int32Array, RecordBatch, StringArray,
         StructArray,
     };
-    use arrow::compute::kernels::zip::zip;
-    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::datatypes::{DataType, Field, Fields, Schema};
     use datafusion::common::Result;
     use datafusion::physical_expr::expressions::Column;
     use datafusion::physical_expr::PhysicalExpr;
@@ -210,7 +203,7 @@ mod test {
     }
 
     #[test]
-    fn test_create_struct_preserves_field_metadata() -> Result<()> {
+    fn test_if_with_named_structs_preserves_field_metadata() -> Result<()> {
         let extension_metadata = HashMap::from([
             ("ARROW:extension:name".to_string(), "spark.ext".to_string()),
             (
@@ -226,41 +219,40 @@ mod test {
         let schema = Arc::new(Schema::new(vec![
             input_field("left", "1"),
             input_field("right", "2"),
+            Field::new("predicate", DataType::Boolean, false),
         ]));
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![
                 Arc::new(BinaryArray::from_vec(vec![b"a", b"b"])),
                 Arc::new(BinaryArray::from_vec(vec![b"c", b"d"])),
+                Arc::new(BooleanArray::from(vec![true, false])),
             ],
         )?;
         let named_struct = |name, index| {
-            CreateNamedStruct::new(
+            Arc::new(CreateNamedStruct::new(
                 vec![Arc::new(Column::new(name, index))],
                 vec!["out_col".to_string()],
-            )
+            ))
         };
         let left = named_struct("left", 0);
         let right = named_struct("right", 1);
 
-        let data_type = left.data_type(&schema)?;
-        assert_eq!(data_type, right.data_type(&schema)?);
-        assert_eq!(left.return_field(&schema)?.data_type(), &data_type);
-        assert_eq!(right.return_field(&schema)?.data_type(), &data_type);
-        let DataType::Struct(fields) = &data_type else {
-            panic!("expected Struct");
-        };
-        assert_eq!(fields[0].name(), "out_col");
-        assert!(!fields[0].is_nullable());
-        assert_eq!(fields[0].metadata(), &extension_metadata);
+        let left_fields = Fields::from(vec![schema.field(0).clone().with_name("out_col")]);
+        let right_fields = Fields::from(vec![schema.field(1).clone().with_name("out_col")]);
+        let left_type = DataType::Struct(left_fields.clone());
+        let right_type = DataType::Struct(right_fields);
+        assert_eq!(left.data_type(&schema)?, left_type);
+        assert_eq!(right.data_type(&schema)?, right_type);
+        assert_eq!(left.evaluate(&batch)?.data_type(), left_type);
+        assert_eq!(right.evaluate(&batch)?.data_type(), right_type);
 
-        let left = left.evaluate(&batch)?.into_array(batch.num_rows())?;
-        let right = right.evaluate(&batch)?.into_array(batch.num_rows())?;
-        assert_eq!(left.data_type(), &data_type);
-        assert_eq!(right.data_type(), &data_type);
-        let result = zip(&BooleanArray::from(vec![true, false]), &left, &right)?;
+        let expr = create_if_expr(Arc::new(Column::new("predicate", 2)), left, right, &schema)?;
+        assert_eq!(expr.data_type(&schema)?, left_type);
+        let result = expr.evaluate(&batch)?.into_array(batch.num_rows())?;
+        assert_eq!(result.data_type(), &left_type);
         let expected = StructArray::new(
-            fields.clone(),
+            left_fields,
             vec![Arc::new(BinaryArray::from_vec(vec![b"a", b"d"]))],
             None,
         );
