@@ -122,9 +122,9 @@ class CometIcebergRewriteActionSuite extends CometTestBase with CometIcebergTest
             deleteCodes.nonEmpty && deleteCodes.forall(_ == 1),
             s"Expected MOR positional delete files, got $deleteCodes")
 
-          // Iceberg-spark-runtime-4.0 (used for the spark-4.1 and spark-4.2 profiles since no
-          // 4.1+ runtime is published) calls DataSourceV2Relation.create with a signature that
-          // Spark 4.1 removed (the 5th `timeTravelSpec` parameter was added). The action
+          // Iceberg-spark-runtime-4.0 (reused by profiles without a dedicated Iceberg runtime,
+          // such as spark-4.2 and spark-4.3) calls DataSourceV2Relation.create with a signature
+          // that Spark 4.1 removed (the 5th `timeTravelSpec` parameter was added). The action
           // therefore cannot run on those profiles; skip cleanly rather than fail. Tracked
           // upstream at https://github.com/apache/iceberg/issues/15238.
           val plans =
