@@ -157,7 +157,11 @@ async fn unprojected_partition_predicate_keeps_runtime_reader_pruning() {
             &session,
         );
         assert!(scan.schema().index_of("part").is_err());
-        let (_, source) = scan.downcast_to_file_source::<ParquetSource>().unwrap();
+        let (_, source, _) =
+            crate::execution::operators::dynamic_filter::parquet_reader::concrete_parquet_source(
+                &scan,
+            )
+            .unwrap();
         assert!(collect_columns(&source.filter().unwrap()).contains(&Column::new("part", 2)));
         let plan = filtered_join(Arc::clone(&scan), enabled, &session);
         let output = collect(Arc::clone(&plan), session.task_ctx())
