@@ -134,6 +134,7 @@ async fn reader_pruning_preserves_required_field_validation_for_null_defaults() 
                     false,
                     "CORRECTED",
                     "CORRECTED",
+                    false,
                 )
                 .unwrap();
                 let plain = aggregate(Arc::clone(&scan) as _, is_max);
