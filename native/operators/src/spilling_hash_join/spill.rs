@@ -17,7 +17,7 @@
 
 //! Spill files of [`super::SpillingHashJoinExec`].
 //!
-//! The files are Arrow IPC streams, written the way DataFusion 55.2 writes its own spill files
+//! The files are Arrow IPC streams, written the way DataFusion writes its own spill files
 //! (`IPCStreamWriter`), so that `SpillManager::read_spill_as_stream` reads them back. DataFusion's
 //! writer, `InProgressSpillFile`, cannot be named outside DataFusion, and the operator needs one
 //! open writer per spilled bucket.
@@ -77,11 +77,9 @@ pub(super) struct SpilledFile {
 impl SpilledFile {
     /// Reads the file back. `SpillManager` reads ahead by two batches.
     ///
-    /// A batch read back can hold up to twice the memory it held when written. DataFusion reads a
-    /// spill file in chunks of 128 KiB, and arrow's `StreamDecoder` assembles a message that spans
-    /// chunks in a buffer that grows by doubling, then slices the batch's buffers from it. A batch
-    /// read from a compressed file holds its decompressed buffers, and also that buffer if any
-    /// of its buffers were stored uncompressed.
+    /// DataFusion reads each message into an allocation of its own size, so a batch read back holds
+    /// about what it held when written. A batch read from a compressed file holds its decompressed
+    /// buffers, and also that allocation if any of its buffers were stored uncompressed.
     pub(super) fn read(&self, manager: &SpillManager) -> Result<SendableRecordBatchStream> {
         manager.read_spill_as_stream(Arc::clone(&self.file), Some(self.max_batch_bytes))
     }

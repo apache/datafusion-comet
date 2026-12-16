@@ -66,11 +66,12 @@ separate experimental stream proposed on the epic.
 
 ### The failure without spilling
 
-`HashJoinExec::collect_left_input` (DataFusion 55.2, `hash_join/exec.rs:2230`) reserves each build batch as it
-arrives (`try_grow`, line 2268). After the last batch it reserves its estimate of the hash table (lines
-2321-2338), about 19 bytes per build row with `u32` indices, on top of the batches. It then builds the table and
-concatenates all build batches into one (line 2365). That copy is not reserved, so the process briefly
-holds twice the build batches. Either `try_grow` can be refused. The error reaches the JVM as a
+`HashJoinExec::collect_left_input` (DataFusion 56, `hash_join/exec.rs:3064`) reserves each build batch as it
+arrives (`try_grow`, line 3101). After the last batch it reserves its estimate of the hash table with its chain of
+row indices (lines 2925-2954), about 19 bytes per build row with `u32` indices, on top of the batches. It reserves
+the copy it concatenates the build batches into before making it, and trims the reservation once the batches are
+dropped (`concat_build_batches`, line 2985), so it briefly holds twice the build batches. It also reserves the
+join keys it computes from expressions (line 3296). Any of these `try_grow` calls can be refused. The error reaches the JVM as a
 `CometNativeException` saying `Additional allocation failed for HashJoinInput[0] ...`, and the task fails.
 
 Spark's own `ShuffledHashJoinExec` cannot spill either. `HashedRelation` is built against the task memory manager
@@ -123,7 +124,7 @@ As a result, `SpillingHashJoinExec` never needs to know what a join type means. 
 schedules stock `HashJoinExec` instances, each created with `with_new_children` from the `HashJoinExec` Comet
 builds, already swapped for `BuildRight`. The probe-side helpers that a hand-written join would need
 (`build_batch_from_indices`, `adjust_indices_by_join_type`, `apply_join_filter_to_indices`) are `pub(crate)`
-in DataFusion 55.2, so the alternative would be copying them into Comet.
+in DataFusion 56, so the alternative would be copying them into Comet.
 
 ### States
 
@@ -315,7 +316,7 @@ each probe row with hundreds of build rows: its tasks take 179 s on average as a
 spilling hash join and over 1,000 s as a hash join without spilling. DataFusion tracks the hash join's cost in
 [apache/datafusion#17494]. A DataFusion reproduction with q72's shape, 16 partitions of about 4M build rows with
 100 rows a key, takes about 60 s with the hash join and 12 s with the sort-merge join on DataFusion 55.2 and on
-main, and 17.5 s with the hash join of [apache/datafusion#26447], which stores each key's build rows together.
+its main branch at the time, and 17.5 s with the hash join of [apache/datafusion#26447], which stores each key's build rows together.
 
 Spark's statistics cannot show this at planning time: without column statistics there are no distinct key
 counts, and even those would not show how many probe rows match. The run does, through metrics that the inner
@@ -358,11 +359,6 @@ A join that has switched takes on limits that its hash join did not have:
   `HashJoinExec` evaluates the filter first. A key with many matches and a wide variable-length or nested column
   can then overflow Arrow's 32-bit offsets, even when the filter rejects every match. Every filtered sort-merge
   join that Comet runs has the same limit.
-
-The sort-merge join takes the inner join's residual filter with its columns reordered. In DataFusion 55,
-`SortMergeJoinExec` passes a filter the left side's columns and then the right side's, whatever order the filter
-lists them in, and the filter of a `BuildRight` join, swapped along with its inputs, lists the right side's first.
-The fallback lists the left side's first until Comet moves to a DataFusion release with [apache/datafusion#25489].
 
 Only inner joins switch. Each probe row is joined by the hash join or by the sort-merge join, and an inner join
 emits the same rows either way. The other join types keep a record of which rows matched, which a sort-merge join
@@ -416,20 +412,19 @@ accumulated during routing.
 
 ### Memory accounting
 
-The rule is to reserve, as far as it can be known, every byte the join holds, including bytes that a plain
+The rule is to reserve, as far as it can be known, every byte the join holds, including the bytes that a plain
 `HashJoinExec` holds without reserving them:
 
 - One consumer, registered as spillable. Every inner join runs in a sub-pool funded by that consumer's
   reservation, as described above.
 - For each inner join, the operator reserves the inner join's own reservations: its build batches, the hash
-  table estimate from the same `estimate_memory_size` call, and the visited bitmap for join types that need one.
-- It also reserves the copy that `collect_left_input` makes when it concatenates the build batches, which
-  DataFusion does not reserve. The copy is reserved for the duration of the inner build and released
-  when the inner join first reads its probe input, by which point `collect_left_input` has dropped the
-  originals.
-- It reserves the hash of each row of the build batch that `collect_left_input` hashes at once, which it does not
-  reserve either. When the build side is one batch, that is a hash for every build row. It is released with the
-  copy.
+  table estimate with its chain of row indices, from the same `estimate_memory_size` call, the join keys computed
+  from expressions, measured as build batches are spilled, and the visited bitmap for join types that need one.
+- The inner join's budget also covers the copy that `collect_left_input` makes when it concatenates the build
+  batches, which it reserves until it has dropped the originals.
+- The operator reserves the hash of each row of the build batch that `collect_left_input` hashes at once, which
+  `collect_left_input` does not reserve. When the build side is one batch, that is a hash for every build row. It is
+  released when the inner join first reads its probe input.
 - Also reserved: the parts that spill files' writers hold, the probe filters, two batches of read-ahead for each
   open spill stream, the per-batch hash and routing scratch, and the chunked fallback's matched bitmap. The bitmap
   is reserved before it is allocated, and the join fails if the pool refuses it, since neither splitting nor
@@ -439,13 +434,9 @@ The rule is to reserve, as far as it can be known, every byte the join holds, in
   for the first batch, which grows as the written batches release their memory. The
   scratch, the headroom, is three times the largest input batch: one copy while its rows are routed, and when a
   writer writes the parts it holds, one while they are concatenated and one while the result is encoded.
-- A batch read back from a spill file can hold up to twice the memory it held when written, as `HashJoinExec`
-  counts it. DataFusion 55.2 reads spill files in chunks of 128 KiB, and arrow's `StreamDecoder` assembles a
-  message that spans chunks in a buffer that grows by doubling, then slices the batch's buffers from it. A small
-  batch inside one chunk keeps the whole chunk.
-  [apache/datafusion#24592] fixed both by reading each message into an allocation of its own size. It is in
-  DataFusion 55.3.0, and Comet is on 55.2. A batch read
-  from a compressed file also keeps that buffer when any of its buffers was stored uncompressed. So the build
+- DataFusion reads each message of a spill file into an allocation of its own size ([apache/datafusion#24592]),
+  so a batch read back holds about what it held when written, as `HashJoinExec` counts it. A batch read from a
+  compressed file also keeps that allocation when any of its buffers was stored uncompressed. The build
   side of a spilled bucket, which the inner join holds whole, is read back into one batch (see
   [Spilled pairs](#spilled-pairs)), or for nested, dictionary or view columns with every batch copied into buffers
   of its own size, dictionary values and view data included. Either way it is reserved at what it held when
@@ -587,8 +578,7 @@ can spill to a share of the task's share ([#7096], [#7630]). In summary:
    matches into the previous ones in fixed-size blocks, as the probe rows replay in the same order every time.
 4. **Decide how to account for the concatenated copy.** Measure RSS against reserved bytes under memory pressure,
    to see what the copy really costs. Then keep the reservation, or fix the copy upstream: `collect_left_input`
-   could reserve it, which is the F1 item of [apache/datafusion#24768], or build it without holding all of its
-   inputs at once.
+   could build it without holding all of its inputs at once.
 5. **Widen eligibility and settle the defaults.**
    - Once joins can spill, `spark.comet.exec.forceShuffledHashJoin.maxBuildSize` decides only when a join spills,
      so its default limit could be lifted.
@@ -605,16 +595,13 @@ can spill to a share of the task's share ([#7096], [#7630]). In summary:
      each join type, and the Bloom filters that keep unmatched probe rows off disk.
    - `InProgressSpillFile` cannot be named outside DataFusion, because its module is `pub(crate)`. Ask for it to
      be exported.
-   - Once Comet is on DataFusion 55.3 or later, which has [apache/datafusion#24592], read-back batches hold close
-     to what they held when written, and the compacted read-back can be reconsidered.
+   - With [apache/datafusion#24592], read-back batches hold close to what they held when written, so the compacted
+     read-back and the read-ahead reserved at twice the largest batch can be reconsidered.
    - arrow-rs compresses each IPC buffer with a new lz4 frame encoder, which allocates and zeroes its tables every
      time. Reusing the encoder was tried in [apache/arrow-rs#8423] and showed no gain on large buffers, but every
      buffer of a small batch pays for it.
    - `HashJoinExec` counts its final pass over the build rows as probe input in `input_rows`.
-   - Drop `left_columns_first` once Comet is on a DataFusion with [apache/datafusion#25489], see
-     [Sort-merge fallback](#sort-merge-fallback).
-   - `collect_left_input` allocates the concatenated copy and the hash map's chain of row indices without
-     reserving them.
+   - `collect_left_input` allocates the hash of each row of a build batch without reserving it.
 
 ## Working on it
 
@@ -654,6 +641,5 @@ The native code is in `native/operators/src/spilling_hash_join/`, and `mod.rs` t
 [apache/datafusion#24592]: https://github.com/apache/datafusion/pull/24592
 [apache/datafusion#24768]: https://github.com/apache/datafusion/issues/24768
 [apache/datafusion#25217]: https://github.com/apache/datafusion/pull/25217
-[apache/datafusion#25489]: https://github.com/apache/datafusion/pull/25489
 [apache/datafusion#26447]: https://github.com/apache/datafusion/pull/26447
 [apache/datafusion#26277]: https://github.com/apache/datafusion/pull/26277
