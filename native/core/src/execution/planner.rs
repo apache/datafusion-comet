@@ -4197,7 +4197,8 @@ mod tests {
                 .unwrap();
             let join = planned_hash_join(&planned.native_plan);
             assert_eq!(&datafusion::common::JoinType::Right, join.join_type());
-            assert_eq!("ScanExec", join.left().name());
+            assert_eq!("NullPaddedInputExec", join.left().name());
+            assert_eq!("ScanExec", join.left().children()[0].name());
             let probe = join.right();
             let sorted = probe
                 .downcast_ref::<crate::execution::operators::SortedInputExec>()
