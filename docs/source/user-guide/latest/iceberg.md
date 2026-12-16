@@ -1057,7 +1057,9 @@ are listed in [Accepted divergences](#accepted-divergences).
   fails with `Reading variant columns from Parquet files without field ids is not supported yet`.
   The planner does not open data files, so it cannot fall back to Spark. Iceberg's `add_files`
   procedure sets a name mapping, so this affects files that other tools added without one
-  ([apache/iceberg-rust#3808](https://github.com/apache/iceberg-rust/issues/3808)).
+  ([apache/iceberg-rust#3808](https://github.com/apache/iceberg-rust/issues/3808)). To read such
+  a table, set `spark.comet.scan.icebergNative.enabled=false` for the query, which then runs in
+  Spark.
 
 ### Writes that fail where Spark succeeds
 
