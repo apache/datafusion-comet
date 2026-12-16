@@ -805,6 +805,18 @@ object CometConf extends ShimCometConf {
       .booleanConf
       .createWithDefault(false)
 
+  val COMET_EXEC_AGGREGATE_DISJOINT_RANGES_ENABLED: ConfigEntry[Boolean] =
+    conf(s"$COMET_EXEC_CONFIG_PREFIX.aggregate.disjointRanges.enabled")
+      .category(CATEGORY_EXEC)
+      .doc(
+        "Group partial counts and averages by range when a global aggregate applies the " +
+          "same functions to disjoint ranges of an integer column. The range filters must " +
+          "be projected as columns and their union must match the input filter. Comet can " +
+          "then classify each row once. A local merge restores the original partial results " +
+          s"and can cost more than it saves on small inputs. $TUNING_GUIDE.")
+      .booleanConf
+      .createWithDefault(false)
+
   val COMET_EXEC_AGGREGATE_DYNAMIC_FILTER_ENABLED: ConfigEntry[Boolean] =
     conf(s"$COMET_EXEC_CONFIG_PREFIX.aggregate.dynamicFilter.enabled")
       .category(CATEGORY_EXEC)
