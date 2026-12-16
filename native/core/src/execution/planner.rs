@@ -135,7 +135,10 @@ use jni::objects::{Global, JObject};
 use log::warn;
 use num::{BigInt, ToPrimitive};
 use object_store::path::Path;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock},
+};
 
 pub type PlanCreationResult =
     Result<(Vec<ScanExec>, Vec<ShuffleScanExec>, Arc<SparkPlan>), ExecutionError>;
@@ -2225,12 +2228,25 @@ impl PhysicalPlanner {
             })
             .collect::<Vec<_>>();
 
+        static LEGACY_CONFIG: LazyLock<Arc<ConfigOptions>> =
+            LazyLock::new(|| Arc::new(ConfigOptions::default()));
+        static ANSI_CONFIG: LazyLock<Arc<ConfigOptions>> = LazyLock::new(|| {
+            let mut config = ConfigOptions::default();
+            config.execution.enable_ansi_mode = true;
+            Arc::new(config)
+        });
+        let config = if expr.fail_on_error {
+            Arc::clone(&ANSI_CONFIG)
+        } else {
+            Arc::clone(&LEGACY_CONFIG)
+        };
+
         let scalar_expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
             fun_name,
             fun_expr,
             args.to_vec(),
             Arc::new(Field::new(fun_name, data_type.clone(), true)),
-            Arc::new(ConfigOptions::default()),
+            config,
         ));
         let scalar_expr = if expr.null_short_circuit {
             NullShortCircuit::wrap(scalar_expr, &input_schema)?
@@ -6822,6 +6838,36 @@ mod tests {
                 datatype_struct: Some(DatatypeStruct::Decimal(DecimalInfo { precision, scale })),
             })),
         }
+    }
+
+    #[test]
+    fn scalar_function_config_follows_fail_on_error() -> Result<(), ExecutionError> {
+        use super::ScalarFunctionExpr;
+
+        let planner = PhysicalPlanner::default();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "unscaled",
+            DataType::Int64,
+            true,
+        )]));
+        for fail_on_error in [false, true] {
+            let make_decimal = expr(ExprStruct::ScalarFunc(spark_expression::ScalarFunc {
+                func: "make_decimal".to_string(),
+                args: vec![bound(0)],
+                return_type: Some(decimal_proto_type(10, 2)),
+                fail_on_error,
+                ..Default::default()
+            }));
+            let planned = planner.create_expr(&make_decimal, Arc::clone(&schema))?;
+            let scalar = planned
+                .downcast_ref::<ScalarFunctionExpr>()
+                .expect("make_decimal plans as a ScalarFunctionExpr");
+            assert_eq!(
+                scalar.config_options().execution.enable_ansi_mode,
+                fail_on_error
+            );
+        }
+        Ok(())
     }
 
     #[test]
