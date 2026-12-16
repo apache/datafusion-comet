@@ -21,11 +21,12 @@ use super::set_bits_before;
 use crate::float_semantics::{compare_floats, spark_equality};
 use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, BooleanBufferBuilder, ListArray};
 use arrow::buffer::{BooleanBuffer, NullBuffer};
-use arrow::datatypes::{ArrowPrimitiveType, DataType, Float32Type, Float64Type};
+use arrow::datatypes::{ArrowPrimitiveType, DataType, FieldRef, Float32Type, Float64Type};
 use datafusion::common::{exec_err, utils::take_function_args, Result, ScalarValue};
 use datafusion::logical_expr::{
-    ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
+use datafusion_spark::function::array::array_contains::SparkArrayContains;
 use num::Float;
 
 /// Spark's `array_contains` for arrays whose elements hold floats at any depth.
@@ -230,6 +231,59 @@ where
         found_rows.finish(),
         Some(NullBuffer::new(validity.finish())),
     ))
+}
+
+/// datafusion-spark's `array_contains`, which Comet uses for elements without floats, with a
+/// result of the right length for scalar arguments.
+///
+/// The upstream function turns its result into a one-row array whatever the batch size, so a
+/// NULL scalar value, such as a scalar subquery that returns NULL, or a pair of scalars fails the
+/// row count check of `ScalarFunctionExpr`.
+#[derive(Debug, Default, PartialEq, Eq, Hash)]
+pub struct CometArrayContains(SparkArrayContains);
+
+impl ScalarUDFImpl for CometArrayContains {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn signature(&self) -> &Signature {
+        self.0.signature()
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        self.0.return_type(arg_types)
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        self.0.return_field_from_args(args)
+    }
+
+    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        self.0.coerce_types(arg_types)
+    }
+
+    fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let [array, value] = take_function_args(self.name(), &args.args)?;
+        let is_null_scalar =
+            |arg: &ColumnarValue| matches!(arg, ColumnarValue::Scalar(s) if s.is_null());
+        if is_null_scalar(array) || is_null_scalar(value) {
+            return Ok(ColumnarValue::Scalar(ScalarValue::Boolean(None)));
+        }
+        let all_scalars = matches!(
+            (array, value),
+            (ColumnarValue::Scalar(_), ColumnarValue::Scalar(_))
+        );
+        if all_scalars {
+            args.number_rows = 1;
+        }
+        match (all_scalars, self.0.invoke_with_args(args)?) {
+            (true, ColumnarValue::Array(result)) => Ok(ColumnarValue::Scalar(
+                ScalarValue::try_from_array(&result, 0)?,
+            )),
+            (_, result) => Ok(result),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -443,5 +497,75 @@ mod tests {
         assert_eq!(booleans(lookup(-f64::NAN, 1)?), vec![Some(true)]);
         assert_eq!(booleans(lookup(0.0, 2)?), vec![Some(false)]);
         Ok(())
+    }
+
+    fn invoke_upstream(args: Vec<ColumnarValue>, rows: usize) -> ColumnarValue {
+        CometArrayContains::default()
+            .invoke_with_args(ScalarFunctionArgs {
+                arg_fields: args
+                    .iter()
+                    .map(|arg| Arc::new(Field::new("arg", arg.data_type(), true)))
+                    .collect(),
+                args,
+                number_rows: rows,
+                return_field: Arc::new(Field::new("result", DataType::Boolean, true)),
+                config_options: Arc::new(ConfigOptions::default()),
+            })
+            .unwrap()
+    }
+
+    fn int_lists() -> ArrayRef {
+        Arc::new(ListArray::from_iter_primitive::<
+            arrow::datatypes::Int32Type,
+            _,
+            _,
+        >(vec![
+            Some(vec![Some(1), Some(2)]),
+            Some(vec![Some(3), None]),
+            None,
+        ]))
+    }
+
+    #[test]
+    fn upstream_null_scalar_value_returns_a_null_scalar() {
+        let result = invoke_upstream(
+            vec![
+                ColumnarValue::Array(int_lists()),
+                ColumnarValue::Scalar(ScalarValue::Int32(None)),
+            ],
+            3,
+        );
+        assert!(matches!(
+            result,
+            ColumnarValue::Scalar(ScalarValue::Boolean(None))
+        ));
+    }
+
+    #[test]
+    fn upstream_scalar_arguments_return_a_scalar() {
+        let array = ScalarValue::try_from_array(&int_lists(), 0).unwrap();
+        let result = invoke_upstream(
+            vec![
+                ColumnarValue::Scalar(array),
+                ColumnarValue::Scalar(ScalarValue::Int32(Some(2))),
+            ],
+            3,
+        );
+        assert!(matches!(
+            result,
+            ColumnarValue::Scalar(ScalarValue::Boolean(Some(true)))
+        ));
+    }
+
+    #[test]
+    fn upstream_column_returns_one_row_per_input_row() {
+        let result = invoke_upstream(
+            vec![
+                ColumnarValue::Array(int_lists()),
+                ColumnarValue::Scalar(ScalarValue::Int32(Some(3))),
+            ],
+            3,
+        );
+        assert_eq!(booleans(result), vec![Some(false), Some(true), None]);
     }
 }
