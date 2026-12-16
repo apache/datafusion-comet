@@ -581,36 +581,19 @@ macro_rules! cast_decimal_to_int16_down {
     }};
 }
 
-/// Accept the full signed range after truncation, except where Spark rounds an expanded
-/// decimal to INT_MIN - 1 through DOUBLE. A string cast can produce an expanded DECIMAL(18,7)
-/// even when a scan would produce a compact one. Arrow loses that distinction, so preserve
-/// the overflow for both, even though Spark accepts the compact value.
-///
-/// Spark versions with SPARK-60843 (4.5 and 5.0 development branches) truncate both
-/// representations exactly. When supporting those versions, bypass the rounding check.
-/// See <https://github.com/apache/datafusion-comet/issues/7866>.
-fn decimal_to_i32_ansi(value: i128, divisor: i128) -> Option<i32> {
-    let result = i32::try_from(value / divisor).ok()?;
-    // At INT_MIN the remainder is nonpositive, so adding the divisor gives the distance
-    // above INT_MIN - 1 in unscaled units. Half a DOUBLE ulp (2^-22) is included because
-    // the tie rounds to that integer. Below scale 7 the threshold is zero.
-    if result == i32::MIN && divisor + value % divisor <= divisor / (1 << 22) {
-        return None;
-    }
-    Some(result)
-}
-
-/// Cast Decimal128 to INT or BIGINT. The ANSI conversion checks the truncated value
-/// against the destination type. BIGINT always truncates exactly, even in older Spark.
-/// Legacy casts wrap on overflow. TRY casts are handled by Arrow in `cast_array`.
+/// Cast Decimal128 to INT or BIGINT. The ANSI conversion truncates the exact decimal and checks
+/// the quotient against the destination type. On Spark releases prior to 4.5 (before SPARK-60843),
+/// Scala routes ANSI casts to INT that can round through DOUBLE to the JVM codegen dispatcher by
+/// default instead of reaching this kernel. Legacy casts wrap on overflow. TRY casts are handled
+/// by Arrow in `cast_array`.
 fn cast_decimal_to_int32_up<T: ArrowPrimitiveType>(
     array: &dyn Array,
     eval_mode: EvalMode,
     dest_type: &str,
-    ansi_cast: impl Fn(i128, i128) -> Option<T::Native>,
 ) -> SparkResult<ArrayRef>
 where
     i128: AsPrimitive<T::Native>,
+    T::Native: TryFrom<i128>,
 {
     let array = array.as_primitive::<Decimal128Type>();
     let precision = array.precision();
@@ -620,7 +603,7 @@ where
     // and even in legacy mode the division is expensive.
     let output: PrimitiveArray<T> = match eval_mode {
         EvalMode::Ansi => array.try_unary(|value| {
-            ansi_cast(value, divisor).ok_or_else(|| {
+            T::Native::try_from(value / divisor).map_err(|_| {
                 let decimal = format_decimal_str(&value.to_string(), precision as usize, scale);
                 cast_overflow(
                     &format!("{decimal}BD"),
@@ -1315,12 +1298,10 @@ pub(crate) fn spark_cast_nonintegral_numeric_to_integral(
             )
         }
         (DataType::Decimal128(_, _), DataType::Int32) => {
-            cast_decimal_to_int32_up::<Int32Type>(array, eval_mode, "INT", decimal_to_i32_ansi)
+            cast_decimal_to_int32_up::<Int32Type>(array, eval_mode, "INT")
         }
         (DataType::Decimal128(_, _), DataType::Int64) => {
-            cast_decimal_to_int32_up::<Int64Type>(array, eval_mode, "BIGINT", |value, divisor| {
-                i64::try_from(value / divisor).ok()
-            })
+            cast_decimal_to_int32_up::<Int64Type>(array, eval_mode, "BIGINT")
         }
         _ => unreachable!(
             "{}",
