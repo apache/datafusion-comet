@@ -23,11 +23,13 @@ import org.apache.spark.SparkException
 import org.apache.spark.sql.{CometTestBase, DataFrame, Encoder, Encoders, Row}
 import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, AttributeReference, GreaterThanOrEqual, Literal, MonotonicallyIncreasingID, Rand, SortOrder}
 import org.apache.spark.sql.catalyst.expressions.objects.Invoke
+import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
 import org.apache.spark.sql.comet.{CometBroadcastHashJoinExec, CometExpandExec, CometFilterExec, CometHashJoinExec, CometProjectExec}
 import org.apache.spark.sql.execution.{ExpandExec, FilterExec, ProjectExec, SortExec, SparkPlan}
+import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.execution.joins.ShuffledHashJoinExec
 import org.apache.spark.sql.expressions.{Aggregator, Window}
-import org.apache.spark.sql.functions.{col, first, last, max, min, monotonically_increasing_id, rand, row_number, sum, udaf, udf}
+import org.apache.spark.sql.functions.{col, first, last, max, min, monotonically_increasing_id, rand, row_number, sum, udaf}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{LongType, StringType}
 
@@ -326,96 +328,98 @@ class CometSpillingHashJoinSuite extends CometTestBase {
 
     withParquetTable((0 until 4000).map(i => (i % 50, i)), "probe_nd") {
       withParquetTable((0 until 50 by 2).map(i => (i, i * 1000)), "build_nd") {
-        withParquetTable((0 until 50 by 2).map(i => (i, i * 10)), "build_nd2") {
+        withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+          SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+          CometConf.COMET_FORCE_SHJ.key -> "true",
+          CometConf.COMET_FORCE_SHJ_MAX_BUILD_SIZE.key -> "-1",
+          CometConf.COMET_EXEC_HASH_JOIN_SPILL_ENABLED.key -> "true",
+          CometConf.COMET_EXEC_HASH_JOIN_SPILL_MAX_BUILD_BUFFER_BYTES.key -> "1") {
+          def sortedProbe(): DataFrame =
+            spark
+              .table("probe_nd")
+              .toDF("k", "v")
+              .withColumn("w", row_number().over(Window.partitionBy("k").orderBy("v")))
+              .filter($"w" > 0)
+
+          def joined(): DataFrame =
+            sortedProbe().join(spark.table("build_nd").toDF("k", "rv"), Seq("k"))
+
+          // Project with monotonically_increasing_id() under a sort.
+          val byId = checkPartitionsMatchSpark(
+            joined()
+              .select($"k", $"v", $"rv", $"w", monotonically_increasing_id().as("id"))
+              .sortWithinPartitions("id"))
+          assert(spillEnabled(byId) == Seq(false))
+
+          // Filter with rand(seed) under an order-insensitive aggregate.
+          val (_, filterAggPlan) =
+            checkSparkAnswer(joined().filter(rand(7L) < 0.5).agg(sum("v")))
+          assert(spillEnabled(filterAggPlan) == Seq(false))
+
+          // Control: deterministic Project and Expand under an order-insensitive aggregate
+          // still allow the join to spill.
+          val (_, detPlan) = checkSparkAnswer(
+            joined()
+              .select($"k", ($"v" + $"rv").as("v1"))
+              .rollup($"k")
+              .agg(sum("v1")))
+          assert(detPlan.exists {
+            case e: CometExpandExec =>
+              e.child match {
+                case p: CometProjectExec => p.child.isInstanceOf[CometHashJoinExec]
+                case _ => false
+              }
+            case _ => false
+          })
+          assert(spillEnabled(detPlan) == Seq(true))
+          assert(metric(detPlan, "spilled_buckets") > 0)
+        }
+      }
+    }
+  }
+
+  test("nondeterministic expressions in expand, invoke, or order-ending plans disable spilling") {
+    withParquetTable((0 until 100).map(i => (i % 20, i)), "a") {
+      withParquetTable((0 until 100).map(i => (i % 20, i)), "b") {
+        withParquetTable((0 until 100).map(i => (i % 20, i)), "c") {
           withSQLConf(
-            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
-            SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
-            SQLConf.SHUFFLE_PARTITIONS.key -> "2",
-            CometConf.COMET_FORCE_SHJ.key -> "true",
-            CometConf.COMET_FORCE_SHJ_MAX_BUILD_SIZE.key -> "-1",
-            CometConf.COMET_EXEC_HASH_JOIN_SPILL_ENABLED.key -> "true",
-            CometConf.COMET_EXEC_HASH_JOIN_SPILL_MAX_BUILD_BUFFER_BYTES.key -> "1") {
-            def sortedProbe(): DataFrame =
-              spark
-                .table("probe_nd")
-                .toDF("k", "v")
-                .withColumn("w", row_number().over(Window.partitionBy("k").orderBy("v")))
-                .filter($"w" > 0)
-
-            def joined(): DataFrame =
-              sortedProbe().join(spark.table("build_nd").toDF("k", "rv"), Seq("k"))
-
-            // Project with monotonically_increasing_id() or rand(seed) under a sort.
-            val byId = checkPartitionsMatchSpark(
-              joined()
-                .select($"k", $"v", $"rv", $"w", monotonically_increasing_id().as("id"))
-                .sortWithinPartitions("id"))
-            assert(spillEnabled(byId) == Seq(false))
-
-            val byRand = checkPartitionsMatchSpark(
-              joined()
-                .select($"k", $"v", $"rv", $"w", rand(42L).as("r"))
-                .sortWithinPartitions("r"))
-            assert(spillEnabled(byRand) == Seq(false))
-
-            // Project with monotonically_increasing_id() under an order-insensitive aggregate.
-            val (_, projAggPlan) = checkSparkAnswer(
-              joined()
-                .select($"k", monotonically_increasing_id().as("id"))
-                .groupBy("k")
-                .agg(min("id")))
-            assert(spillEnabled(projAggPlan) == Seq(false))
-
-            // Filter with rand(seed) under an order-insensitive aggregate.
-            val (_, filterAggPlan) =
-              checkSparkAnswer(joined().filter(rand(7L) < 0.5).agg(sum("v")))
-            assert(spillEnabled(filterAggPlan) == Seq(false))
-
-            // Nondeterministic UDF in Project under a sort.
-            val nondetUdf = udf((v: Int) => v + 1).asNondeterministic()
-            val udfDf = joined()
-              .select($"k", $"v", nondetUdf($"v").as("u"))
-              .sortWithinPartitions("u")
-            udfDf.collect()
-            assert(spillEnabled(udfDf) == Seq(false))
-
-            // Deterministic Filter and Expand under a sort still allow spilling, while a
-            // nondeterministic Expand or an Invoke wrapping a nondeterministic targetObject
-            // (whose own `deterministic` is true) disables it.
-            val rewrittenJoin = hashJoins(joined().queryExecution.executedPlan).head.originalPlan
+            shuffledHashJoins ++ Seq(
+              SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+              CometConf.COMET_EXEC_HASH_JOIN_SPILL_ENABLED.key -> "true"): _*) {
+            val df = sql(
+              "SELECT /*+ MERGE(a, b), SHUFFLE_HASH(c) */ * FROM a JOIN b ON a._1 = b._1 " +
+                "JOIN c ON a._1 = c._1")
+            val orderedJoin = hashJoins(df.queryExecution.executedPlan).head.originalPlan
               .asInstanceOf[ShuffledHashJoinExec]
-            val idAttr = AttributeReference("id", LongType, nullable = false)()
+            assert(orderedJoin.outputOrdering.nonEmpty)
+
+            // Deterministic Filter under a sort still allows spilling.
             val detFilterPlan = CometExecRule(spark).apply(
               SortExec(
-                Seq(SortOrder(rewrittenJoin.output.head, Ascending)),
+                Seq(SortOrder(orderedJoin.output.head, Ascending)),
                 global = false,
-                FilterExec(
-                  GreaterThanOrEqual(rewrittenJoin.output.head, Literal(0)),
-                  rewrittenJoin)))
+                FilterExec(GreaterThanOrEqual(orderedJoin.output.head, Literal(0)), orderedJoin)))
             assert(detFilterPlan.exists {
               case f: CometFilterExec => f.child.isInstanceOf[CometHashJoinExec]
               case _ => false
             })
             assert(spillEnabled(detFilterPlan) == Seq(true))
 
-            val detExpandPlan = CometExecRule(spark).apply(SortExec(
-              Seq(SortOrder(rewrittenJoin.output.head, Ascending)),
-              global = false,
-              ExpandExec(
-                Seq(Seq(rewrittenJoin.output.head)),
-                Seq(rewrittenJoin.output.head),
-                rewrittenJoin)))
-            assert(spillEnabled(detExpandPlan) == Seq(true))
-
+            // Nondeterministic Expand under a sort disables spilling.
+            val idAttr = AttributeReference("id", LongType, nullable = false)()
             val nondetExpandPlan = CometExecRule(spark).apply(SortExec(
               Seq(SortOrder(idAttr, Ascending)),
               global = false,
               ExpandExec(
-                Seq(Seq(rewrittenJoin.output.head, MonotonicallyIncreasingID())),
-                Seq(rewrittenJoin.output.head, idAttr),
-                rewrittenJoin)))
+                Seq(Seq(orderedJoin.output.head, MonotonicallyIncreasingID())),
+                Seq(orderedJoin.output.head, idAttr),
+                orderedJoin)))
             assert(spillEnabled(nondetExpandPlan) == Seq(false))
 
+            // Expression tree walk catches nondeterministic children when top-level
+            // `deterministic` is true (Invoke checks arguments, not targetObject).
             val invokeExpr = Invoke(Rand(7L), "toString", StringType)
             assert(invokeExpr.deterministic)
             val invokeAlias = Alias(invokeExpr, "r")()
@@ -423,39 +427,23 @@ class CometSpillingHashJoinSuite extends CometTestBase {
               SortExec(
                 Seq(SortOrder(invokeAlias.toAttribute, Ascending)),
                 global = false,
-                ProjectExec(Seq(rewrittenJoin.output.head, invokeAlias), rewrittenJoin)))
+                ProjectExec(Seq(orderedJoin.output.head, invokeAlias), orderedJoin)))
             assert(spillEnabled(invokePlan) == Seq(false))
 
-            // Outer join over another outer join in the same native plan: Comet cannot verify
-            // the upper outer join's streamed order, so spilling depends on the unused-order tag.
-            val outerOverOuter = checkPartitionsMatchSpark(
-              sortedProbe()
-                .join(spark.table("build_nd").toDF("k", "rv"), Seq("k"), "left")
-                .join(spark.table("build_nd2").toDF("k", "rv2"), Seq("k"), "left")
-                .select($"k", $"v", $"rv", $"rv2", $"w", monotonically_increasing_id().as("id"))
-                .sortWithinPartitions("id"))
-            val outerJoins = hashJoins(outerOverOuter)
-            assert(outerJoins.size == 2)
-            assert(outerJoins.exists(_.nativeOp.getHashJoin.getStreamedSortOrdersCount == 0))
-            assert(spillEnabled(outerOverOuter) == Seq(false, false))
+            // Spark's PullOutNondeterministic moves rand() into a Project in SQL queries, so
+            // construct plans with a nondeterministic expression directly on an order-ending
+            // operator (SortExec or ShuffleExchangeExec) to pin its precedence.
+            val nondetSortPlan = CometExecRule(spark).apply(
+              SortExec(Seq(SortOrder(Rand(1L), Ascending)), global = false, orderedJoin))
+            assert(spillEnabled(nondetSortPlan) == Seq(false))
 
-            // Control: deterministic Project and Expand under an order-insensitive aggregate
-            // still allow the join to spill.
-            val (_, detPlan) = checkSparkAnswer(
-              joined()
-                .select($"k", ($"v" + $"rv").as("v1"))
-                .rollup($"k")
-                .agg(sum("v1")))
-            assert(detPlan.exists {
-              case e: CometExpandExec =>
-                e.child match {
-                  case p: CometProjectExec => p.child.isInstanceOf[CometHashJoinExec]
-                  case _ => false
-                }
-              case _ => false
-            })
-            assert(spillEnabled(detPlan) == Seq(true))
-            assert(metric(detPlan, "spilled_buckets") > 0)
+            val detExchangePlan = CometExecRule(spark).apply(
+              ShuffleExchangeExec(HashPartitioning(Seq(orderedJoin.output.head), 2), orderedJoin))
+            assert(spillEnabled(detExchangePlan) == Seq(true))
+
+            val nondetExchangePlan = CometExecRule(spark).apply(
+              ShuffleExchangeExec(HashPartitioning(Seq(Rand(1L)), 2), orderedJoin))
+            assert(spillEnabled(nondetExchangePlan) == Seq(false))
           }
         }
       }

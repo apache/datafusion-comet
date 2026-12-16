@@ -383,17 +383,20 @@ sorted below the join with no exchange in between, for example the output of ano
 keys or a sorted bucketed scan, Spark reports that order, but it matters only if an operator above uses it.
 `CometExecRule` walks up from each shuffled hash join, after the forced hash join rewrite:
 
+- An operator with a nondeterministic expression relies on the order, because expressions such as
+  `monotonically_increasing_id()` or `rand(seed)` see rows in the order they arrive. This takes precedence even
+  when that operator would otherwise pass the question on or end it, such as a sort or an exchange keyed on
+  `rand(seed)`, or a hash aggregate evaluating one.
 - An operator that requires a child ordering relies on the order, because `EnsureRequirements` may have left it
   without a sort.
-- An operator with a nondeterministic expression relies on the order, because expressions such as
-  `monotonically_increasing_id()` or `rand(seed)` see rows in the order they arrive.
 - The root of the plan relies on it, because `RemoveRedundantSorts` may have dropped a sort that the order
   satisfied.
-- Only an operator that keeps its input's order without reading it asks its parent: a project, a filter, an
-  expand, a union, a row or columnar transition, and a hash join for its streamed side.
-- Only an operator that cannot see its input's order ends it: an exchange, an operator that sorts its input itself,
-  the build side of a hash join, and a hash aggregate whose functions do not depend on the order of their input.
-  `first`, `last`, `collect_list`, `collect_set`, `max_by`, `min_by`, `mode` and `listagg` do.
+- Only an operator with deterministic expressions that keeps its input's order without reading it asks its parent:
+  a project, a filter, an expand, a union, a row or columnar transition, and a hash join for its streamed side.
+- Only an operator with deterministic expressions that cannot see its input's order ends it: an exchange, an
+  operator that sorts its input itself, the build side of a hash join, and a hash aggregate whose functions do not
+  depend on the order of their input. `first`, `last`, `collect_list`, `collect_set`, `max_by`, `min_by`, `mode`
+  and `listagg` do.
 - Any other operator relies on the order, also one that reports no order, such as `mapPartitions`, a limit or a
   write, because it can still read its input in the order of a sort that `RemoveRedundantSorts` dropped. That holds
   whatever is above it: an exchange above `mapPartitions` discards the order only after the function has read it.
