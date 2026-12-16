@@ -113,6 +113,7 @@
 - Spark 3.5.8 (audited 2026-05-27): baseline. `ArrayPosition(left, right)`; returns 1-based `LongType` position, 0 if not found, NULL if either input is NULL. `CometArrayPosition` falls back for all-foldable args (constant folding handles those) and for unsupported element types (binary/struct/map/null).
 - Spark 4.0.1 (audited 2026-05-27): `NullIntolerant` -> `nullIntolerant` field refactor.
 - Spark 4.1.1 (audited 2026-05-27): identical to 4.0.1.
+- Current status: `CometArrayPosition` sends flat elements to Comet's native `spark_array_position` and nested arrays to datafusion-spark's `array_position` ([#7974](https://github.com/apache/datafusion-comet/issues/7974)). Both compare as Spark's `genEqual` does. On nested elements datafusion-spark's takes 0.62-1.02x the time of Comet's (benchmark: `benches/array_equality_paths.rs`). On flat elements it took 1.6-6.4x the time, so they stay on Comet's kernel.
 
 ## array_prepend
 
@@ -127,7 +128,8 @@
 - Spark 3.5.8 (audited 2026-05-27): baseline. `ArrayRemove(left, right)`; removes all occurrences equal to `right`. Falls back via `ArraysBase.isTypeSupported` for binary/struct/map/null child types.
 - Spark 4.0.1 (audited 2026-05-27): `NullIntolerant` -> `nullIntolerant` field refactor.
 - Spark 4.1.1 (audited 2026-05-27): identical to 4.0.1.
-- Current status: `CometArrayRemove` sends arrays whose elements hold a `FLOAT` or `DOUBLE` at any depth to the native `spark_array_remove`, which compares as Spark's `genEqual` does (`-0.0` equals `0.0`, all NaNs are equal, nested elements through `spark_equality`) and keeps the bits of the elements it keeps. Other element types use DataFusion's `array_remove_all`. Null elements stay, and a null array or value gives null.
+- Current status: `CometArrayRemove` sends arrays of `FLOAT` or `DOUBLE` elements to Comet's native `spark_array_remove`, and every other supported element type, nested arrays included, to datafusion-spark's `array_remove` ([#7974](https://github.com/apache/datafusion-comet/issues/7974)). Both compare as Spark's `genEqual` does (`-0.0` equals `0.0`, all NaNs are equal, at any depth) and keep the bits of the elements they keep. Null elements stay, and a null array or value gives null.
+- Performance (2026-12-16, [#7974](https://github.com/apache/datafusion-comet/issues/7974)): datafusion-spark's `array_remove` takes 0.15-1.04x the time of DataFusion's `array_remove_all`, which Comet used before, on flat `BIGINT` and `STRING` elements, 0.03-0.25x on nested ones, and 0.82-1.23x the time of `spark_array_remove` on nested `DOUBLE` elements. Benchmark: `benches/array_equality_paths.rs`. On flat `DOUBLE` elements it took 1.1-4.5x the time of `spark_array_remove`, so those stay on Comet's kernel.
 - Performance (tuned 2026-10-01, PR [#6518](https://github.com/apache/datafusion-comet/pull/6518)): with a constant value, `FLOAT` and `DOUBLE` elements get one keep mask over all the values from `BooleanBuffer::collect_bool`, with the inverted validity ORed in, one running popcount over the mask's words for each row's kept count, and one `filter`. 41-76% less time than DataFusion's `array_remove_all` with a constant value, and 47-95% less with a value per row. Benchmark: `benches/float_arrays.rs`.
 
 ## array_repeat

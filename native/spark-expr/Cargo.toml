@@ -164,6 +164,10 @@ name = "array_position"
 harness = false
 
 [[bench]]
+name = "array_equality_paths"
+harness = false
+
+[[bench]]
 name = "array_slice"
 harness = false
 

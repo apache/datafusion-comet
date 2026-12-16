@@ -49,15 +49,13 @@ object CometArrayRemove
       binding: Boolean): Option[ExprOuterClass.Expr] = {
     val arrayExprProto = exprToProtoInternal(expr.left, inputs, binding)
     val keyExprProto = exprToProtoInternal(expr.right, inputs, binding)
-    // DataFusion's array_remove_all compares floats by their bits. spark_array_remove compares
-    // them as Spark does, with -0.0 equal to 0.0 and all NaNs equal.
-    val elementType = expr.left.dataType.asInstanceOf[ArrayType].elementType
-    val function =
-      if (SupportLevel.containsType(elementType, classOf[FloatType], classOf[DoubleType])) {
-        "spark_array_remove"
-      } else {
-        "array_remove_all"
-      }
+    // datafusion-spark's array_remove compares as Spark does, with -0.0 equal to 0.0 and all
+    // NaNs equal at any depth. Comet's spark_array_remove does too, and is faster for flat FLOAT
+    // and DOUBLE elements.
+    val function = expr.left.dataType.asInstanceOf[ArrayType].elementType match {
+      case FloatType | DoubleType => "spark_array_remove"
+      case _ => "array_remove"
+    }
     withNullShortCircuit(expr, scalarFunctionExprToProto(function, arrayExprProto, keyExprProto))
   }
 }
@@ -1370,10 +1368,14 @@ object CometArrayPosition extends CometExpressionSerde[ArrayPosition] with Array
     val arrayExprProto = exprToProtoInternal(expr.left, inputs, binding)
     val elementExprProto = exprToProtoInternal(expr.right, inputs, binding)
 
-    // Use spark_array_position which returns Int64 and 0 when not found
-    // (matching Spark's behavior)
-    val optExpr =
-      scalarFunctionExprToProto("spark_array_position", arrayExprProto, elementExprProto)
+    // Both return a BIGINT that is 0 when the element is not found, as Spark does. Comet's
+    // spark_array_position is faster for flat elements, and datafusion-spark's array_position
+    // for nested ones.
+    val function = expr.left.dataType.asInstanceOf[ArrayType].elementType match {
+      case _: ArrayType => "array_position"
+      case _ => "spark_array_position"
+    }
+    val optExpr = scalarFunctionExprToProto(function, arrayExprProto, elementExprProto)
     withNullShortCircuit(expr, optExpr)
   }
 }
