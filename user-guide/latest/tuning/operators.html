@@ -954,9 +954,13 @@ set, else <code class="docutils literal notranslate"><span class="pre">spark.sql
 threshold of 10 MB is used instead. Set <code class="docutils literal notranslate"><span class="pre">spark.comet.exec.forceShuffledHashJoin.maxBuildSize</span></code> to a size in bytes to use a fixed
 limit, or to a non-positive value to convert every eligible join regardless of size.</p>
 <p>A join whose sorted output an operator above it reads is also left as a <code class="docutils literal notranslate"><span class="pre">SortMergeJoin</span></code> when that operator is not
-converted itself, such as a left semi join on the same key that builds its right side. Converting it would mean
-sorting the join’s output, which can cost more than the hash join saves, as when the join emits more rows than it
-reads.</p>
+converted to a <code class="docutils literal notranslate"><span class="pre">ShuffledHashJoin</span></code> itself and needs no more order than the join’s keys. Examples are a window
+partitioned by the join key and a left semi join on the same key that builds its right side. Converting the join
+would mean sorting its output, which costs more than sorting its inputs when the join emits more rows than it reads.
+A selective join emits fewer rows than it reads, so keeping it as a <code class="docutils literal notranslate"><span class="pre">SortMergeJoin</span></code> sorts more rows than converting
+it would. Extended explain output shows <code class="docutils literal notranslate"><span class="pre">an</span> <span class="pre">operator</span> <span class="pre">above</span> <span class="pre">reads</span> <span class="pre">its</span> <span class="pre">order</span></code> for a join kept this way.
+The join is still converted, with a sort above it, when its <code class="docutils literal notranslate"><span class="pre">SortMergeJoin</span></code> would fall back to Spark, for example
+on struct keys.</p>
 </section>
 <section id="left-semi-sort-merge-joins">
 <h3>Left-semi sort-merge joins<a class="headerlink" href="#left-semi-sort-merge-joins" title="Link to this heading">#</a></h3>
