@@ -47,6 +47,11 @@ Here is an overview of the changes that the diffs make to Iceberg:
   reported in the test output together with the reason it was declined. The output goes to the JUnit XML
   reports rather than the CI job log; see [Which writer ran each Iceberg write](#which-writer-ran-each-iceberg-write)
   for how CI reports native write coverage.
+- Register `CometRewriteCheck` on `TestRewriteDataFilesAction` and `TestRewriteDataFilesProcedure`. A test
+  fails when Comet's native writer wrote a file group with no shuffle or sort before the write, but the
+  write's native plan did not run the group's native Iceberg scan itself. Each test logs how many of its
+  file group rewrites the native writer wrote and how many of those ran the scan inside the write. Set
+  `COMET_REWRITE_CHECK=report` to log a failure instead of failing the test.
 
 [#3739]: https://github.com/apache/datafusion-comet/pull/3739
 [#5259]: https://github.com/apache/datafusion-comet/issues/5259
@@ -183,10 +188,19 @@ records one of three writers:
 - `spark`: Spark's own V2 write operator ran the write, so Comet's split operator never saw it. Examples
   are `WriteToDataSourceV2` for a streaming micro-batch.
 
+A `native` line also records in `input` how the write's native plan reads its input, taken from the
+plan's leaf:
+
+- `iceberg_scan`: the plan runs the native Iceberg scan itself. A plain write over a native Iceberg scan
+  does this, such as a bin-pack rewrite of one file group.
+- `shuffle_scan`: the plan decodes a Comet shuffle's blocks itself.
+- `scan`: the plan imports its child's Arrow batches over FFI.
+
 `dev/ci/summarize-iceberg-writes.py` turns these records into a table on the job's summary page. It
-shows the count and share of each writer, the most common fallback reasons, and the Spark write
-operators. Each shard and the extensions job gets its own table. The shard coverage job adds one for
-all shards together, counting only the latest attempt of each shard. A shard whose latest attempt
-recorded no writes is named above the table rather than counted from an earlier attempt. The raw
-records are uploaded with the job's other reports. The summary never fails a job.
+shows the count and share of each writer, how the native writes read their input, the most common
+fallback reasons, and the Spark write operators. Each shard and the extensions job gets its own
+table. The shard coverage job adds one for all shards together, counting only the latest attempt of
+each shard. A shard whose latest attempt recorded no writes is named above the table rather than
+counted from an earlier attempt. The raw records are uploaded with the job's other reports. The
+summary never fails a job.
 `dev/local-ci.sh iceberg` prints the same summary after each shard and after the extensions target.

@@ -69,7 +69,8 @@ private case class ReportedWrite(
     writer: String,
     node: String,
     reasons: Seq[String],
-    failed: Boolean)
+    failed: Boolean,
+    input: Option[String])
 
 class CometIcebergWriteActionSuite
     extends CometTestBase
@@ -5506,6 +5507,38 @@ class CometIcebergWriteActionSuite
     }
   }
 
+  test("write report records how each native write read its input") {
+    assumeNativeAcceleration()
+    withIcebergCatalog { _ =>
+      // No distribution, so that no shuffle sits between a write and its input.
+      Seq("report_input_src", "report_input_dst").foreach { table =>
+        createTable(
+          table,
+          partitionSpec = "",
+          properties = Some("'write.distribution-mode'='none'"))
+      }
+      val src = s"$catalog.$ns.report_input_src"
+      val dst = s"$catalog.$ns.report_input_dst"
+      val writes = reportedWrites {
+        withNativeEnabled {
+          spark.sql(s"INSERT INTO $src VALUES (1, 'us-east', 1.5), (2, 'eu', 2.5)")
+          spark.sql(s"INSERT INTO $dst SELECT * FROM $src")
+          // The filter sits between the scan and the write, so the write imports its batches.
+          spark.sql(s"INSERT INTO $dst SELECT * FROM $src WHERE id > 1")
+        }
+        // This suite keeps the native writer off outside `withNativeEnabled`.
+        spark.sql(s"INSERT INTO $dst SELECT * FROM $src")
+      }
+      val expected = Seq(
+        "native" -> Some("scan"),
+        "native" -> Some("iceberg_scan"),
+        "native" -> Some("scan"),
+        "jvm" -> None)
+      assert(writes.map(w => w.writer -> w.input) == expected, writes.mkString("\n"))
+      assertRows("report_input_dst", Seq(1, 1, 2, 2, 2))
+    }
+  }
+
   test("write report records a CTAS and an RTAS once each") {
     assumeNativeAcceleration()
     withIcebergCatalog { _ =>
@@ -5590,7 +5623,8 @@ class CometIcebergWriteActionSuite
             (w \ "writer").extract[String],
             (w \ "node").extract[String],
             (w \ "reasons").extract[Seq[String]],
-            (w \ "failed").extract[Boolean])
+            (w \ "failed").extract[Boolean],
+            (w \ "input").extractOpt[String])
         }
     }
     writes
