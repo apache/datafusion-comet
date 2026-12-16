@@ -17,6 +17,8 @@
 
 -- ConfigMatrix: parquet.enable.dictionary=false,true
 -- Config: spark.comet.expression.ArrayInsert.allowIncompatible=true
+-- Config: spark.comet.expression.ArrayExcept.allowIncompatible=true
+-- Config: spark.comet.expression.ArrayIntersect.allowIncompatible=true
 
 -- ============================================================
 -- Integer arrays with column arguments
@@ -128,6 +130,84 @@ SELECT array_insert(array(1, 2, 3), 5, 99)
 -- far beyond end
 query
 SELECT array_insert(array(1, 2, 3), 10, 99)
+
+-- sequence() declares its elements not null. Padding still adds NULLs, so Spark declares the
+-- result's elements nullable and Comet must too.
+statement
+CREATE TABLE test_array_insert_non_null(n int, nb bigint, pos int) USING parquet
+
+statement
+INSERT INTO test_array_insert_non_null VALUES
+  (2, 2, 5),
+  (3, 3, 2),
+  (2, 2, 3),
+  (2, 2, -3),
+  (1, 1, -4),
+  (0, 0, 4),
+  (2, 2, NULL),
+  (NULL, NULL, 3)
+
+query
+SELECT n, pos, array_insert(sequence(1, n), pos, 99) FROM test_array_insert_non_null
+
+query
+SELECT n, array_insert(sequence(1, n), 6, -1), array_insert(sequence(1, n), -6, -1) FROM test_array_insert_non_null
+
+-- A NULL item needs a nullable result even without padding.
+query
+SELECT n, pos, array_insert(sequence(1, n), 2, CAST(NULL AS INT)), array_insert(sequence(1, n), 1, if(pos > 2, NULL, pos)) FROM test_array_insert_non_null
+
+-- bigint elements, also declared not null by sequence().
+query
+SELECT nb, pos, array_insert(sequence(1L, nb), pos, -1L) FROM test_array_insert_non_null
+
+-- An empty array whose elements are declared not null: slice() keeps sequence()'s element field.
+query
+SELECT pos, array_insert(slice(sequence(1, 1), 1, 0), pos, 7) FROM test_array_insert_non_null
+
+-- array_prepend, and array_append on Spark 4, are rewritten to array_insert.
+query
+SELECT n, array_prepend(sequence(1, n), CAST(NULL AS INT)), array_prepend(sequence(1, n), pos) FROM test_array_insert_non_null
+
+query
+SELECT n, array_append(sequence(1, n), CAST(NULL AS INT)), array_append(sequence(1, n), pos) FROM test_array_insert_non_null
+
+-- The result's elements are nullable and the input's are not, so these mix the two types.
+query
+SELECT n, pos, if(pos > 2, array_insert(sequence(1, n), 5, 0), sequence(1, n)), coalesce(array_insert(sequence(1, n), pos, 0), sequence(1, n)) FROM test_array_insert_non_null
+
+-- An insert inside the array adds no NULLs, but its result still declares nullable elements.
+-- Functions that combine it with the non-null input must still work.
+statement
+CREATE TABLE test_ai_inrange(n int) USING parquet
+
+statement
+INSERT INTO test_ai_inrange VALUES (1), (2), (3), (NULL)
+
+query expect_native(array_insert)
+SELECT n, array_union(sequence(1, n), array_insert(sequence(1, n), 1, 0)) FROM test_ai_inrange
+
+query expect_native(array_insert)
+SELECT n, array_except(sequence(1, n), array_insert(sequence(1, n), 1, 0)) FROM test_ai_inrange
+
+query expect_native(array_insert)
+SELECT n, arrays_overlap(sequence(1, n), array_insert(sequence(1, n), 1, 0)) FROM test_ai_inrange
+
+query expect_native(array_insert)
+SELECT n, array_intersect(array_insert(sequence(1, n), 1, 0), sequence(1, n)) FROM test_ai_inrange
+
+-- Arrays of structs, arrays and maps whose elements are declared not null. The serde casts these
+-- to fully nullable types before the native kernel runs, so these guard that cast rather than the
+-- native change.
+query expect_native(array_insert)
+SELECT n, pos, array_insert(transform(sequence(1, n), x -> named_struct('a', x)), pos, named_struct('a', 0)), array_insert(transform(sequence(1, n), x -> named_struct('a', x)), 2, CAST(NULL AS STRUCT<a: INT>)) FROM test_array_insert_non_null
+
+query expect_native(array_insert)
+SELECT n, pos, array_insert(transform(sequence(1, n), x -> sequence(1, x)), pos, array(0)), array_insert(transform(sequence(1, n), x -> sequence(1, x)), -6, CAST(NULL AS ARRAY<INT>)) FROM test_array_insert_non_null
+
+query expect_native(array_insert)
+SELECT n, pos, array_insert(transform(sequence(1, n), x -> map(x, x)), pos, map(0, 0)) FROM test_array_insert_non_null
+
 
 -- ============================================================
 -- Negative indices (non-legacy mode, which is the default)

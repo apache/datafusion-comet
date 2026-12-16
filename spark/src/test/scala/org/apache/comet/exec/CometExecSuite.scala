@@ -4763,6 +4763,9 @@ class CometExecSuite extends CometTestBase {
       "slice(xs, 2, 2) AS s",
       "map_entries(m) AS e",
       "array_insert(xs, 1, 0) AS i",
+      // A position past either end pads with NULLs, so the result's elements are nullable.
+      "array_insert(xs, 6, 0) AS i_end",
+      "array_insert(xs, -7, 0) AS i_start",
       "array_prepend(xs, -1) AS p")
     withSQLConf(
       SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
