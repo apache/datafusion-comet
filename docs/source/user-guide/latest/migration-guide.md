@@ -80,6 +80,23 @@ being converted and having its output sorted again. This does not depend on
 `spark.comet.exec.hashJoin.spill.enabled`. See
 [Spilling Shuffled Hash Joins](tuning/operators.md#spilling-shuffled-hash-joins).
 
+### Native Iceberg Writes Are On by Default
+
+`spark.comet.write.iceberg.enabled` now defaults to `true`. Comet plans every Iceberg
+`INSERT INTO`, `INSERT OVERWRITE`, copy-on-write `DELETE`, `UPDATE` or `MERGE`, and
+`rewrite_data_files` write as `IcebergWrite` under `IcebergCommit`, and writes the data files of
+each eligible write with iceberg-rust. A write that is not eligible uses iceberg-java's writer under
+the same plan, and iceberg-java commits every write. Merge-on-read writes keep Spark's operator, as
+in `1.3`.
+
+The native writer's buffers come from Comet's off-heap memory pool rather than the JVM heap, so a
+fanout write can produce more, smaller files when the pool runs short, and an unpartitioned or
+clustered write whose open file outgrows the pool fails its task. On S3 or GCS the native write also
+reads each file's footer back after writing it. See [Writes](iceberg.md#writes) for these costs,
+for how files written with iceberg-rust differ from iceberg-java's, and for the
+[known issues](iceberg.md#known-issues) that affect native writes. Set
+`spark.comet.write.iceberg.enabled=false` to plan Spark's own write operator, as in `1.3`.
+
 ## Upgrading to Comet 1.3.0
 
 Comet `1.3.0` makes no behavior changes that need a `spark.comet.legacy.*` key. The changes below

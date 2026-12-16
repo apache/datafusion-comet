@@ -195,10 +195,9 @@ class CometIcebergWriteActionSuite
   }
 
   // The suite pins both write flags, so this test unsets them to see what an application that
-  // sets neither gets: Spark's own write operator, even for a write the native writer could take.
-  // A Parquet scan is a native input, so the write is eligible.
+  // sets neither gets. A Parquet scan is a native input, so the write is eligible.
   // https://github.com/apache/datafusion-comet/issues/5644
-  test("an eligible Iceberg write keeps Spark's own write plan when no flag is set") {
+  test("an eligible Iceberg write runs natively under the split plan when no flag is set") {
     assume(icebergAvailable, "Iceberg not available in classpath")
     withIcebergCatalog { _ =>
       withTempPath { dir =>
@@ -219,10 +218,13 @@ class CometIcebergWriteActionSuite
           }
         }
         assert(snapshot.snapshotDelta == 1L, s"expected 1 commit, got ${snapshot.snapshotDelta}")
-        val (commits, writes) = collectIcebergWriteOps(snapshot.plans)
+        val (commits, _) = collectIcebergWriteOps(snapshot.plans)
+        val nativeWrites = snapshot.plans.flatMap { plan =>
+          collectWithSubqueries(plan) { case e: CometIcebergWriteExec => e }
+        }
         assert(
-          commits.isEmpty && writes.isEmpty,
-          "expected Spark's own write plan with no flag set. Plans:\n" +
+          commits.nonEmpty && nativeWrites.nonEmpty,
+          "expected an IcebergCommitExec over a CometIcebergWriteExec. Plans:\n" +
             snapshot.plans.mkString("\n--\n"))
         assertRows("write_defaults", expectedIds = 0 until 10)
       }
