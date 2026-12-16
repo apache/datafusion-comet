@@ -2048,6 +2048,41 @@ abstract class ParquetReadSuite extends CometTestBase {
     }
   }
 
+  test("native scan rejects fixed-length binary requested as string") {
+    withSQLConf(SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true") {
+      withTempDir { dir =>
+        for (width <- Seq(3, 16)) {
+          val path = new Path(dir.toURI.toString, s"fixed-$width.parquet")
+          val schema = MessageTypeParser.parseMessageType(
+            s"message root { optional fixed_len_byte_array($width) value; }")
+          val writer = createParquetWriter(schema, path)
+          try {
+            val row = new SimpleGroup(schema)
+            row.add(0, Binary.fromConstantByteArray(Array.tabulate[Byte](width)(_.toByte)))
+            writer.write(row)
+          } finally {
+            writer.close()
+          }
+          for (binaryAsString <- Seq(false, true)) {
+            withSQLConf(SQLConf.PARQUET_BINARY_AS_STRING.key -> binaryAsString.toString) {
+              val df = spark.read.schema("value string").parquet(path.toString)
+              val errorClass =
+                if (isSpark40Plus) "FAILED_READ_FILE.PARQUET_COLUMN_DATA_TYPE_MISMATCH"
+                else "_LEGACY_ERROR_TEMP_2063"
+              val error = checkSparkError(df, errorClass)
+              val cause = error.getCause.asInstanceOf[SchemaColumnConvertNotSupportedException]
+              assert(cause.getColumn == "[value]")
+              assert(cause.getPhysicalType == "FIXED_LEN_BYTE_ARRAY")
+              assert(cause.getLogicalType == "string")
+              checkSparkAnswerAndOperator(
+                spark.read.schema("value binary").parquet(path.toString))
+            }
+          }
+        }
+      }
+    }
+  }
+
   test("native scan preserves conversion errors with row filter pushdown") {
     for (pushdown <- Seq(false, true); nested <- Seq(false, true)) {
       withSQLConf(

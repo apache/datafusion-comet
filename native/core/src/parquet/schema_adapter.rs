@@ -271,7 +271,7 @@ fn spark_catalog_name(dt: &DataType) -> String {
         DataType::Int64 => "bigint".to_string(),
         DataType::Float32 => "float".to_string(),
         DataType::Float64 => "double".to_string(),
-        DataType::Utf8 | DataType::LargeUtf8 => "string".to_string(),
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "string".to_string(),
         DataType::Binary | DataType::LargeBinary => "binary".to_string(),
         DataType::Date32 => "date".to_string(),
         DataType::Timestamp(_, Some(_)) => "timestamp".to_string(),
@@ -317,6 +317,7 @@ fn parquet_primitive_name(dt: &DataType) -> &'static str {
         DataType::Int64 => "INT64",
         DataType::Float32 => "FLOAT",
         DataType::Float64 => "DOUBLE",
+        DataType::FixedSizeBinary(_) => "FIXED_LEN_BYTE_ARRAY",
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Binary | DataType::LargeBinary => "BINARY",
         // Spark stores DATE as INT32 with a DATE logical-type annotation.
         DataType::Date32 => "INT32",
@@ -477,6 +478,12 @@ fn spark_has_updater(
     options: &SparkParquetOptions,
     nanos_timestamp: bool,
 ) -> bool {
+    if !options.render_fixed_binary_as_uuid
+        && matches!(physical_type, DataType::FixedSizeBinary(_))
+        && target_type.is_string()
+    {
+        return false;
+    }
     // Reject reading a string/binary Parquet column as anything else. Spark's
     // `ParquetVectorUpdaterFactory.getUpdater` BINARY case allows StringType /
     // BinaryType, or DecimalType only when the column carries a
@@ -2078,6 +2085,62 @@ pub(crate) mod test {
                 msg.contains("Found: INT64") && msg.contains("Expected: int"),
                 "allow_type_promotion={allow_type_promotion}: {msg}"
             );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fixed_binary_string_read_depends_on_scan_type() -> Result<(), DataFusionError> {
+        let values = arrow::array::FixedSizeBinaryArray::try_from_iter([[0u8; 16]].into_iter())?;
+        let file_schema = Schema::new(vec![Field::new("id", DataType::FixedSizeBinary(16), false)]);
+        let batch = RecordBatch::try_new(Arc::new(file_schema), vec![Arc::new(values)])?;
+        let required = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+
+        let mut plain = scan_parquet(&batch, Arc::clone(&required), default_options())?;
+        let error = plain.next().await.unwrap().unwrap_err().to_string();
+        assert!(error.contains("Found: FIXED_LEN_BYTE_ARRAY"), "{error}");
+
+        let mut options = default_options();
+        options.render_fixed_binary_as_uuid = true;
+        let mut iceberg = scan_parquet(&batch, required, options)?;
+        let result = iceberg.next().await.unwrap()?;
+        assert_eq!(
+            result.column(0).as_string::<i32>().value(0),
+            "00000000-0000-0000-0000-000000000000"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nested_fixed_binary_string_read_depends_on_scan_type() -> Result<(), DataFusionError> {
+        let plain = default_options();
+        let mut iceberg = default_options();
+        iceberg.render_fixed_binary_as_uuid = true;
+        let bytes = DataType::FixedSizeBinary(16);
+        for (physical, target, path) in [
+            (
+                struct_type(vec![("id", bytes.clone())]),
+                struct_type(vec![("id", DataType::Utf8)]),
+                "s, id",
+            ),
+            (
+                list_type(bytes),
+                list_type(DataType::Utf8),
+                "s, list, element",
+            ),
+        ] {
+            assert!(matches!(
+                check_conversion(&physical, &target, "s", &plain)?,
+                ConversionCheck::RejectOnNonEmpty {
+                    column,
+                    physical_type: DataType::FixedSizeBinary(16),
+                    target_type: DataType::Utf8,
+                } if column == path
+            ));
+            assert!(matches!(
+                check_conversion(&physical, &target, "s", &iceberg)?,
+                ConversionCheck::Accept
+            ));
         }
         Ok(())
     }
