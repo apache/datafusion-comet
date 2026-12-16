@@ -300,6 +300,26 @@ class CometSpillingHashJoinSuite extends CometTestBase {
       }
     }
   }
+
+  test("a spilled hash join can replay computed keys wider than its input rows") {
+    withParquetTable((0 until 16384).map(i => Tuple1(f"$i%08d")), "r") {
+      withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.EXCHANGE_REUSE_ENABLED.key -> "false",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "1",
+        CometConf.COMET_EXEC_HASH_JOIN_SPILL_ENABLED.key -> "true",
+        CometConf.COMET_EXEC_JOIN_DYNAMIC_FILTER_ENABLED.key -> "false",
+        // 768 KiB of the suite's 2 GiB off-heap pool.
+        CometConf.COMET_OFFHEAP_MEMORY_POOL_FRACTION.key -> (768.0 / 2097152).toString) {
+        val df = sql(
+          "SELECT /*+ SHUFFLE_HASH(b) */ b._1, p._1 FROM r p JOIN r b " +
+            "ON repeat(p._1, 128) = repeat(b._1, 128)")
+        val (_, plan) = checkSparkAnswerAndOperator(df)
+        assert(metric(plan, "spilled_buckets") > 0)
+      }
+    }
+  }
 }
 
 /** Whether its input arrives in ascending order, as seen by one partition's aggregate. */
