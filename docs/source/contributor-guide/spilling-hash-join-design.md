@@ -380,20 +380,27 @@ sorted below the join with no exchange in between, for example the output of ano
 keys or a sorted bucketed scan, Spark reports that order, but it matters only if an operator above uses it.
 `CometExecRule` walks up from each shuffled hash join, after the forced hash join rewrite:
 
-- An operator with a nondeterministic expression relies on the order, because expressions such as
+- An operator with an order-dependent nondeterministic expression relies on the order, because expressions such as
   `monotonically_increasing_id()` or `rand(seed)` see rows in the order they arrive. This takes precedence even
   when that operator would otherwise pass the question on or end it, such as a sort or an exchange keyed on
-  `rand(seed)`, or a hash aggregate evaluating one.
+  `rand(seed)`, or a hash aggregate evaluating one. `spark_partition_id()` is constant within each partition, so
+  expressions whose only nondeterministic leaf is `spark_partition_id()` do not depend on row order. For a top-k
+  operator (`TakeOrderedAndProjectExec` / `CometTakeOrderedAndProjectExec`), only `sortOrder` runs before sorting;
+  `projectList` runs after the global sort, so a nondeterministic projection does not rely on the child's order as
+  long as `sortOrder` is non-empty, not already satisfied by the child's ordering (when it is, the operator takes
+  the first rows per partition without sorting), and free of order-dependent nondeterministic expressions.
 - An operator that requires a child ordering relies on the order, because `EnsureRequirements` may have left it
   without a sort.
 - The root of the plan relies on it, because `RemoveRedundantSorts` may have dropped a sort that the order
   satisfied.
-- Only an operator with deterministic expressions that keeps its input's order without reading it asks its parent:
-  a project, a filter, an expand, a union, a row or columnar transition, and a hash join for its streamed side.
-- Only an operator with deterministic expressions that cannot see its input's order ends it: an exchange, an
-  operator that sorts its input itself, the build side of a hash join, and a hash aggregate whose functions do not
-  depend on the order of their input. `first`, `last`, `collect_list`, `collect_set`, `max_by`, `min_by`, `mode`
-  and `listagg` do.
+- Only an operator without order-dependent nondeterministic expressions that keeps its input's order without
+  reading it asks its parent: a project, a filter, an expand, a union, a row or columnar transition, and a hash
+  join for its streamed side.
+- Only an operator without order-dependent nondeterministic expressions (or a top-k whose `sortOrder` meets the
+  conditions above) that cannot see its input's order ends it: an exchange, an operator that sorts its input
+  itself (with a non-empty `sortOrder`), the build side of a hash join, and a hash aggregate whose functions do
+  not depend on the order of their input. `first`, `last`, `collect_list`, `collect_set`, `max_by`, `min_by`,
+  `mode` and `listagg` do.
 - Any other operator relies on the order, also one that reports no order, such as `mapPartitions`, a limit or a
   write, because it can still read its input in the order of a sort that `RemoveRedundantSorts` dropped. That holds
   whatever is above it: an exchange above `mapPartitions` discards the order only after the function has read it.
