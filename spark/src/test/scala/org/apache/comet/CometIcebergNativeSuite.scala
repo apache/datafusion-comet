@@ -42,14 +42,15 @@ import org.apache.spark.sql.comet._
 import org.apache.spark.sql.comet.execution.shuffle.{CometNativeShuffle, CometShuffleExchangeExec}
 import org.apache.spark.sql.execution.{InSubqueryExec, LocalTableScanExec, ReusedSubqueryExec, SparkPlan, SubqueryAdaptiveBroadcastExec, SubqueryBroadcastExec, SubqueryExec}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AdaptiveSparkPlanHelper, AQEShuffleReadExec, BroadcastQueryStageExec}
+import org.apache.spark.sql.execution.datasources.parquet.ParquetUtils
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.execution.exchange.{ReusedExchangeExec, ShuffleExchangeExec, ShuffleExchangeLike}
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, IntegerType, StringType, StructType, TimestampType}
+import org.apache.spark.sql.types.{ArrayType, ByteType, FloatType, IntegerType, ShortType, StringType, StructField, StructType, TimestampType}
 
 import org.apache.comet.CometSparkSessionExtensions.{isSpark40Plus, isSpark41Plus, isSpark42Plus}
-import org.apache.comet.IcebergScanPlanData.{fileScanTaskCount, partitionPools, partitionScans, storedPools}
+import org.apache.comet.IcebergScanPlanData.{distinctResiduals, fileScanTaskCount, partitionPools, partitionScans, storedPools}
 import org.apache.comet.cloud.s3.MinioLocationScopedCredentialProvider
 import org.apache.comet.iceberg.{IcebergReflection, RESTCatalogHelper}
 import org.apache.comet.rules.CometScanRule
@@ -261,22 +262,22 @@ class CometIcebergNativeSuite
         spark.sql("""
           CREATE TABLE filter_cat.db.comparison_test (
             id INT,
-            value DOUBLE
+            value BIGINT
           ) USING iceberg
         """)
 
         spark.sql("""
           INSERT INTO filter_cat.db.comparison_test VALUES
-          (1, 10.5), (2, 20.3), (3, 30.7), (4, 15.2), (5, 25.8)
+          (1, 10), (2, 20), (3, 30), (4, 15), (5, 25)
         """)
 
-        checkIcebergNativeScan("SELECT * FROM filter_cat.db.comparison_test WHERE value > 20.0")
+        checkIcebergNativeScan("SELECT * FROM filter_cat.db.comparison_test WHERE value > 20")
 
-        checkIcebergNativeScan("SELECT * FROM filter_cat.db.comparison_test WHERE value >= 20.3")
+        checkIcebergNativeScan("SELECT * FROM filter_cat.db.comparison_test WHERE value >= 20")
 
-        checkIcebergNativeScan("SELECT * FROM filter_cat.db.comparison_test WHERE value < 20.0")
+        checkIcebergNativeScan("SELECT * FROM filter_cat.db.comparison_test WHERE value < 20")
 
-        checkIcebergNativeScan("SELECT * FROM filter_cat.db.comparison_test WHERE value <= 20.3")
+        checkIcebergNativeScan("SELECT * FROM filter_cat.db.comparison_test WHERE value <= 20")
 
         checkIcebergNativeScan("SELECT * FROM filter_cat.db.comparison_test WHERE id != 3")
 
@@ -301,24 +302,24 @@ class CometIcebergNativeSuite
           CREATE TABLE filter_cat.db.logical_test (
             id INT,
             category STRING,
-            value DOUBLE
+            value BIGINT
           ) USING iceberg
         """)
 
         spark.sql("""
           INSERT INTO filter_cat.db.logical_test VALUES
-          (1, 'A', 10.5), (2, 'B', 20.3), (3, 'A', 30.7),
-          (4, 'B', 15.2), (5, 'A', 25.8), (6, 'C', 35.0)
+          (1, 'A', 10), (2, 'B', 20), (3, 'A', 30),
+          (4, 'B', 15), (5, 'A', 25), (6, 'C', 35)
         """)
 
         checkIcebergNativeScan(
-          "SELECT * FROM filter_cat.db.logical_test WHERE category = 'A' AND value > 20.0")
+          "SELECT * FROM filter_cat.db.logical_test WHERE category = 'A' AND value > 20")
 
         checkIcebergNativeScan(
-          "SELECT * FROM filter_cat.db.logical_test WHERE category = 'B' OR value > 30.0")
+          "SELECT * FROM filter_cat.db.logical_test WHERE category = 'B' OR value > 30")
 
         checkIcebergNativeScan("""SELECT * FROM filter_cat.db.logical_test
-             WHERE (category = 'A' AND value > 20.0) OR category = 'C'""")
+             WHERE (category = 'A' AND value > 20) OR category = 'C'""")
 
         spark.sql("DROP TABLE filter_cat.db.logical_test")
       }
@@ -357,6 +358,237 @@ class CometIcebergNativeSuite
 
         spark.sql("DROP TABLE filter_cat.db.null_test")
       }
+    }
+  }
+
+  // #7138: predicates that reach the native scan and drop rows from a file storing a narrower
+  // type, unless the scan stops pushing that file's residual.
+  private val narrowFilePredicates = Seq(
+    "id > 0",
+    "id < 3",
+    "id >= 2 AND id <= 3",
+    "id IN (1, 2)",
+    "id IN (1, 3000000000)",
+    "id < 3000000000",
+    "id != 3000000000",
+    "NOT (id = 2)",
+    "d IN (1.5, 4.0)",
+    "d != 1.5",
+    "id > 0 OR d IN (1.5, 4.0)",
+    "id > 0 AND d != 1.5")
+
+  // DOUBLE range predicates stay above the scan (#7136, #7588), so the narrow-type check never
+  // sees them.
+  private val narrowFileUnpushedPredicates =
+    Seq("d > 0.1", "d < 2.0", "id > 0 OR d < 2.0", "id > 0 AND d >= 0")
+
+  // Equality is safe on a narrower file, so it stays pushed.
+  private val equalityPredicates = Seq("id = 2", "d = 1.5")
+
+  /** Runs `query` against Spark and returns its native scan's `narrow_type_splits`. */
+  private def narrowTypeSplits(query: String): Long = {
+    val (_, cometPlan) = checkSparkAnswer(query)
+    assertSingleNativeScan(cometPlan)
+    collectIcebergNativeScans(cometPlan).head.metrics("narrow_type_splits").value
+  }
+
+  private def checkNarrowFileScans(table: String, predicates: Seq[String], splits: Long): Unit =
+    predicates.foreach { p =>
+      assert(narrowTypeSplits(s"SELECT * FROM $table WHERE $p") == splits, p)
+    }
+
+  private def withNarrowFileCatalog(f: File => Unit): Unit =
+    withHadoopCatalog("narrow_cat") {
+      withSQLConf(
+        CometConf.COMET_ENABLED.key -> "true",
+        CometConf.COMET_EXEC_ENABLED.key -> "true",
+        CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "true")(withTempIcebergDir(f))
+    }
+
+  /**
+   * Writes `rows` as one Parquet file and appends it to `table` through the Java API, which does
+   * not check the file's types against the table schema. Returns the file's Parquet schema.
+   */
+  private def appendParquetFile(
+      table: String,
+      dir: File,
+      schema: StructType,
+      rows: Seq[Row]): org.apache.parquet.schema.MessageType = {
+    val out = new File(dir, s"import_${UUID.randomUUID()}").getAbsolutePath
+    spark.createDataFrame(spark.sparkContext.parallelize(rows, 1), schema).write.parquet(out)
+    val file = new File(out).listFiles().filter(_.getName.endsWith(".parquet")).head
+    val icebergTable = Spark3Util.loadIcebergTable(spark, table)
+    icebergTable
+      .newAppend()
+      .appendFile(
+        org.apache.iceberg.DataFiles
+          .builder(icebergTable.spec())
+          .withPath(file.getAbsolutePath)
+          .withFileSizeInBytes(file.length())
+          .withRecordCount(rows.size.toLong)
+          .withFormat(org.apache.iceberg.FileFormat.PARQUET)
+          .build())
+      .commit()
+    withParquetReader(file.getAbsolutePath)(_.getFooter.getFileMetaData.getSchema)
+  }
+
+  private def parquetFieldId(id: Int): org.apache.spark.sql.types.Metadata =
+    new org.apache.spark.sql.types.MetadataBuilder()
+      .putLong(ParquetUtils.FIELD_ID_METADATA_KEY, id.toLong)
+      .build()
+
+  test("residuals keep rows from files written before a type promotion (#7138)") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    withNarrowFileCatalog { _ =>
+      val table = "narrow_cat.db.promoted"
+      spark.sql(s"CREATE TABLE $table (id INT, d FLOAT) USING iceberg")
+      // One file, so each predicate below affects exactly one split.
+      spark.sql(s"""
+        INSERT INTO $table SELECT /*+ COALESCE(1) */ * FROM VALUES
+        (1, 0.1), (2, 1.5), (3, 2.5), (NULL, NULL) AS v(id, d)
+      """)
+      // Before the promotion, the file stores the table's types.
+      checkNarrowFileScans(table, Seq("id > 1 AND d != 2.0"), splits = 0)
+
+      spark.sql(s"ALTER TABLE $table ALTER COLUMN id TYPE BIGINT")
+      spark.sql(s"ALTER TABLE $table ALTER COLUMN d TYPE DOUBLE")
+      spark.sql(s"INSERT INTO $table VALUES (4, 4.0), (5, 5.0)")
+      checkNarrowFileScans(table, narrowFilePredicates, splits = 1)
+      checkNarrowFileScans(table, equalityPredicates ++ narrowFileUnpushedPredicates, splits = 0)
+
+      // With the check off, the scan pushes the residual to every file.
+      withSQLConf(CometConf.COMET_ICEBERG_NARROW_TYPE_CHECK_ENABLED.key -> "false") {
+        val df = spark.sql(s"SELECT * FROM $table WHERE id > 0")
+        df.collect()
+        val scan = collectIcebergNativeScans(df.queryExecution.executedPlan).head
+        assert(scan.metrics("narrow_type_splits").value == 0)
+      }
+
+      // VERSION AS OF reads with the snapshot's schema. Once id is dropped and added back, only
+      // that schema says the first file stores the filtered id narrower.
+      val snapshot = latestSnapshotId(table)
+      spark.sql(s"ALTER TABLE $table DROP COLUMN id")
+      spark.sql(s"ALTER TABLE $table ADD COLUMN id INT")
+      checkNarrowFileScans(s"$table VERSION AS OF $snapshot", narrowFilePredicates, splits = 1)
+    }
+  }
+
+  // iceberg-rust's page index skips every page of a narrower file, as it skips the only page of
+  // each file in the test above.
+  test("residuals keep rows from every page of a file written before a type promotion (#7138)") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    withNarrowFileCatalog { _ =>
+      val table = "narrow_cat.db.promoted_pages"
+      spark.sql(s"""
+        CREATE TABLE $table (id INT, d FLOAT) USING iceberg
+        TBLPROPERTIES ('write.parquet.page-row-limit' = '100')
+      """)
+      spark
+        .range(600)
+        .selectExpr("CAST(id AS INT) AS id", "CAST(id AS FLOAT) AS d")
+        .coalesce(1)
+        .writeTo(table)
+        .append()
+      val files = spark.sql(s"SELECT file_path FROM $table.files").collect().map(_.getString(0))
+      assert(files.length == 1, files.mkString(", "))
+      val pages = withParquetReader(files.head) { reader =>
+        reader.readOffsetIndex(reader.getRowGroups.get(0).getColumns.get(0)).getPageCount
+      }
+      assert(pages > 1, s"id is stored in $pages page")
+
+      spark.sql(s"ALTER TABLE $table ALTER COLUMN id TYPE BIGINT")
+      spark.sql(s"ALTER TABLE $table ALTER COLUMN d TYPE DOUBLE")
+      // Every literal fits the file's types, so only the page index could drop these rows.
+      checkNarrowFileScans(
+        table,
+        Seq("id > 100", "id IN (50, 250, 450)", "d IN (50.0, 250.0, 450.0)"),
+        splits = 1)
+      checkNarrowFileScans(table, Seq("d >= 100.0 AND d <= 300.0"), splits = 0)
+    }
+  }
+
+  // Nothing in the table metadata (one schema, no name mapping) shows that the appended file is
+  // narrower, as for a table promoted before Iceberg 0.12.
+  test("residuals keep rows from an appended file whose field ids carry narrower types (#7138)") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    withNarrowFileCatalog { dir =>
+      val table = "narrow_cat.db.appended"
+      spark.sql(s"CREATE TABLE $table (id BIGINT, t INT, s INT, d DOUBLE) USING iceberg")
+      spark.sql(s"INSERT INTO $table VALUES (4, 4, 4, 4.0), (5, 5, 5, 5.0)")
+      val fileSchema = appendParquetFile(
+        table,
+        dir,
+        StructType(
+          Seq(
+            StructField("id", IntegerType, nullable = true, parquetFieldId(1)),
+            StructField("t", ByteType, nullable = true, parquetFieldId(2)),
+            StructField("s", ShortType, nullable = true, parquetFieldId(3)),
+            StructField("d", FloatType, nullable = true, parquetFieldId(4)))),
+        Seq(
+          Row(1, 1.toByte, 1.toShort, 0.1f),
+          Row(2, 2.toByte, 2.toShort, 1.5f),
+          Row(3, 100.toByte, 30000.toShort, 2.5f),
+          Row(null, null, null, null)))
+      assert(fileSchema.getFields.asScala.map(_.getId.intValue()) == Seq(1, 2, 3, 4), fileSchema)
+      val icebergTable = Spark3Util.loadIcebergTable(spark, table)
+      assert(icebergTable.properties().get("schema.name-mapping.default") == null)
+      assert(icebergTable.schemas().size() == 1)
+
+      val narrowIntPredicates = Seq(
+        "t < 200",
+        "t IN (1, 200)",
+        "t >= -200",
+        "t != 200",
+        "s < 40000",
+        "s IN (2, 40000)",
+        "t = 2 AND s > 1")
+      checkNarrowFileScans(table, narrowFilePredicates ++ narrowIntPredicates, splits = 1)
+      checkNarrowFileScans(
+        table,
+        equalityPredicates ++ narrowFileUnpushedPredicates ++ Seq("t = 200"),
+        splits = 0)
+    }
+  }
+
+  // The shape add_files, migrate and snapshot leave: no field ids, read through the name mapping.
+  // The file's column order differs from the table's, so matching by position would be wrong.
+  test("residuals keep rows from an imported file read through a name mapping (#7138)") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    withNarrowFileCatalog { dir =>
+      val table = "narrow_cat.db.imported"
+      spark.sql(s"CREATE TABLE $table (id BIGINT, t INT, d DOUBLE) USING iceberg")
+      spark.sql(s"INSERT INTO $table VALUES (4, 4, 4.0), (5, 5, 5.0)")
+      val icebergTable = Spark3Util.loadIcebergTable(spark, table)
+      icebergTable
+        .updateProperties()
+        .set(
+          "schema.name-mapping.default",
+          org.apache.iceberg.mapping.NameMappingParser
+            .toJson(org.apache.iceberg.mapping.MappingUtil.create(icebergTable.schema())))
+        .commit()
+      val fileSchema = appendParquetFile(
+        table,
+        dir,
+        StructType(
+          Seq(
+            StructField("d", FloatType),
+            StructField("t", ByteType),
+            StructField("id", IntegerType))),
+        Seq(
+          Row(0.1f, 1.toByte, 1),
+          Row(1.5f, 2.toByte, 2),
+          Row(2.5f, 100.toByte, 3),
+          Row(null, null, null)))
+      assert(fileSchema.getFields.asScala.forall(_.getId == null), fileSchema)
+
+      checkNarrowFileScans(
+        table,
+        narrowFilePredicates ++ Seq("t < 200", "t IN (1, 200)"),
+        splits = 1)
+      checkNarrowFileScans(
+        table,
+        equalityPredicates ++ narrowFileUnpushedPredicates ++ Seq("t = 2"),
+        splits = 0)
     }
   }
 
@@ -3323,8 +3555,10 @@ class CometIcebergNativeSuite
   // Data files written without Iceberg field ids and read with no name mapping: neither reader
   // can match such a file's nested fields to the table's, so a struct's fields read as NULL.
   // Spark's reader gives them fallback readers; iceberg-rust, since apache/iceberg-rust#3437,
-  // treats them as absent, whether the struct is read whole or pruned. Top-level columns still
-  // read. A list of structs is the one shape the readers still disagree on.
+  // treats them as absent, whether the struct is read whole or pruned, sits in a map value, or
+  // has field names that differ from the table's. Top-level columns still read. The readers
+  // agree when the file stores the struct as required. They still disagree on an optional
+  // struct and on a list of structs (#6794).
   test("nested fields of data files without field ids read as NULL, as in Spark") {
     assume(icebergAvailable, "Iceberg not available in classpath")
 
@@ -3344,7 +3578,10 @@ class CometIcebergNativeSuite
               CAST(id AS INT) AS id,
               named_struct('a', CAST(id AS INT), 'pad', repeat('x', 50), 'b', CAST(-id AS INT))
                 AS s,
-              array(named_struct('x', CAST(id AS INT), 'pad', repeat('y', 50))) AS items
+              array(named_struct('x', CAST(id AS INT), 'pad', repeat('y', 50))) AS items,
+              map('k', named_struct('v', CAST(id AS INT))) AS m,
+              named_struct('p', CAST(id AS INT), 'q', CAST(-id AS INT)) AS r,
+              map('k', IF(id < 0, NULL, named_struct('v', CAST(id AS INT)))) AS om
             FROM range(100)
           """)
           .coalesce(1)
@@ -3356,7 +3593,10 @@ class CometIcebergNativeSuite
           CREATE TABLE $table (
             id INT,
             s STRUCT<a: INT, pad: STRING, b: INT>,
-            items ARRAY<STRUCT<x: INT, pad: STRING>>
+            items ARRAY<STRUCT<x: INT, pad: STRING>>,
+            m MAP<STRING, STRUCT<v: INT>>,
+            r STRUCT<a: INT, b: INT>,
+            om MAP<STRING, STRUCT<v: INT>>
           ) USING iceberg
         """)
         try {
@@ -3385,15 +3625,23 @@ class CometIcebergNativeSuite
           spark.sql(
             s"ALTER TABLE $table UNSET TBLPROPERTIES IF EXISTS ('schema.name-mapping.default')")
 
-          // Both readers agree, with the struct read whole and read pruned.
+          // Spark writes `named_struct` as a required group, so both readers agree, with the
+          // struct read whole and read pruned.
           Seq(
             s"SELECT id, s FROM $table ORDER BY id",
             s"SELECT id, s.b FROM $table ORDER BY id",
             s"SELECT count(*) FROM $table WHERE s.a IS NULL",
-            s"SELECT count(*) FROM $table WHERE s IS NULL").foreach(checkPrunedAndFullReads)
+            s"SELECT count(*) FROM $table WHERE s IS NULL",
+            s"SELECT id, m FROM $table ORDER BY id",
+            s"SELECT id, m['k'].v FROM $table ORDER BY id",
+            s"SELECT id, r FROM $table ORDER BY id",
+            s"SELECT id, r.a, r.b FROM $table ORDER BY id").foreach(checkPrunedAndFullReads)
           // And NULL is what they agree on, not the file's values.
-          val rows = spark.sql(s"SELECT id, s.b FROM $table ORDER BY id").collect()
-          assert(rows.length == 100 && rows.forall(_.isNullAt(1)), rows.mkString(","))
+          val rows =
+            spark.sql(s"SELECT id, s.b, m['k'].v, r.a, r.b FROM $table ORDER BY id").collect()
+          assert(
+            rows.length == 100 && rows.forall(row => (1 to 4).forall(row.isNullAt)),
+            rows.take(3).mkString(","))
           // A list of structs: Spark's reader drops the elements and returns an empty list, the
           // native read keeps each element with its fields NULL.
           val listQuery = s"SELECT items.x FROM $table ORDER BY id"
@@ -3413,6 +3661,27 @@ class CometIcebergNativeSuite
             val vanilla = spark.sql(listQuery).collect()
             assert(
               vanilla.length == 100 && vanilla.forall(_.getSeq[Any](0).isEmpty),
+              vanilla.take(3).mkString(","))
+          }
+          // An optional struct, here a nullable map value: Spark's reader returns NULL for the
+          // struct itself, the native read returns the struct with its fields NULL.
+          val optionalQuery = s"SELECT om['k'] FROM $table ORDER BY id"
+          Seq(true, false).foreach { pruneNestedFields =>
+            withSQLConf(
+              CometConf.COMET_ICEBERG_NESTED_SCHEMA_PRUNING_ENABLED.key ->
+                pruneNestedFields.toString) {
+              val df = spark.sql(optionalQuery)
+              val native = df.collect()
+              assertSingleNativeScan(df.queryExecution.executedPlan)
+              assert(
+                native.length == 100 && native.forall(_.getStruct(0) == Row(null)),
+                native.take(3).mkString(","))
+            }
+          }
+          withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+            val vanilla = spark.sql(optionalQuery).collect()
+            assert(
+              vanilla.length == 100 && vanilla.forall(_.isNullAt(0)),
               vanilla.take(3).mkString(","))
           }
 
@@ -4899,6 +5168,150 @@ class CometIcebergNativeSuite
     }
   }
 
+  private def checkResidualPredicates(table: String, predicates: Seq[String]): Unit =
+    for (predicate <- predicates) {
+      checkIcebergNativeScan(s"SELECT id FROM $table WHERE ($predicate)")
+    }
+
+  test("floating-point residuals preserve signed zeros in native scans") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+
+    withHadoopCatalog("test_cat") {
+      withSQLConf(
+        CometConf.COMET_ENABLED.key -> "true",
+        CometConf.COMET_EXEC_ENABLED.key -> "true",
+        CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "true") {
+        val table = "test_cat.db.floating_residual_test"
+        spark.sql(s"CREATE TABLE $table (id INT, f FLOAT, d DOUBLE) USING iceberg")
+        try {
+          withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+            // One file containing both zeros keeps file pruning from deciding the comparison.
+            // Distinct ids make a missing signed-zero row observable without comparing floats.
+            spark
+              .sql("""
+                SELECT id, CAST(v AS FLOAT) AS f, CAST(v AS DOUBLE) AS d
+                FROM VALUES
+                  (1, '-0.0'),
+                  (2, '0.0'),
+                  (3, '1.0'),
+                  (4, '-1.0'),
+                  (5, NULL),
+                  (6, 'NaN')
+                AS input(id, v)
+              """)
+              .coalesce(1)
+              .write
+              .format("iceberg")
+              .mode("append")
+              .saveAsTable(table)
+            assert(spark.sql(s"SELECT file_path FROM $table.files").collect().length == 1)
+            val rows = spark.sql(s"SELECT id, f, d FROM $table").collect().sortBy(_.getInt(0))
+            assert(java.lang.Float.floatToRawIntBits(rows(0).getFloat(1)) == Int.MinValue)
+            assert(java.lang.Double.doubleToRawLongBits(rows(0).getDouble(2)) == Long.MinValue)
+            assert(java.lang.Float.floatToRawIntBits(rows(1).getFloat(1)) == 0)
+            assert(java.lang.Double.doubleToRawLongBits(rows(1).getDouble(2)) == 0L)
+          }
+
+          for ((column, dataType) <- Seq("f" -> "FLOAT", "d" -> "DOUBLE")) {
+            val zero = s"CAST(0 AS $dataType)"
+            val negativeZero = s"CAST('-0.0' AS $dataType)"
+            val one = s"CAST(1 AS $dataType)"
+            val minusOne = s"CAST(-1 AS $dataType)"
+            val predicates = Seq(
+              s"$column = $zero",
+              s"$column = $negativeZero",
+              s"$column >= $zero",
+              s"$column <= $negativeZero",
+              s"$column IN ($zero, $one)",
+              s"NOT ($column < $zero)",
+              // Nonzero literals push equality and IN; range comparisons stay out.
+              s"$column = $one",
+              s"$column IN ($one, $minusOne)",
+              s"NOT ($column IN ($one, $minusOne) AND id > 1)",
+              s"$column < $one",
+              s"$column > $minusOne",
+              s"NOT ($column = $one)",
+              s"$column = $zero OR id = 3",
+              s"NOT ($column = $zero AND id > 1)",
+              s"$column IS NULL",
+              s"$column IS NOT NULL")
+            checkResidualPredicates(table, predicates)
+          }
+        } finally {
+          spark.sql(s"DROP TABLE $table")
+        }
+      }
+    }
+  }
+
+  test("negated null-safe equality keeps NULL rows in native scans") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+
+    withHadoopCatalog("test_cat") {
+      withSQLConf(
+        CometConf.COMET_ENABLED.key -> "true",
+        CometConf.COMET_EXEC_ENABLED.key -> "true",
+        CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "true") {
+        val table = "test_cat.db.null_safe_residual_test"
+        spark.sql(s"CREATE TABLE $table (id INT, b BOOLEAN) USING iceberg")
+        try {
+          withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+            // One file keeps file pruning from deciding the comparison.
+            spark
+              .sql("""
+                SELECT * FROM VALUES
+                  (NULL, NULL), (1, true), (2, false)
+                AS t(id, b)
+              """)
+              .coalesce(1)
+              .write
+              .format("iceberg")
+              .mode("append")
+              .saveAsTable(table)
+            assert(spark.sql(s"SELECT file_path FROM $table.files").collect().length == 1)
+          }
+          // Iceberg converts `id <=> 1` to an equality, which is false for a NULL id in Spark but
+          // NULL in the native reader, so only its negation can drop the NULL row. Spark also
+          // writes that negation as IS DISTINCT FROM and, for booleans, IS NOT TRUE. A null
+          // check ANDed with it rejects the NULL row either way.
+          val predicates = Seq(
+            "NOT (id <=> 1)",
+            "NOT (id <=> 1 AND id < 5)",
+            "NOT (id <=> 1) OR id = 2",
+            "id IS DISTINCT FROM 1",
+            "b IS NOT TRUE",
+            "NOT b",
+            "b = false",
+            "id IS NOT NULL AND NOT (id <=> 1)",
+            "NOT (id = 1)",
+            "id != 1")
+          checkResidualPredicates(table, predicates)
+          // Spark pushes `id != 1` as `id IS NOT NULL AND NOT (id = 1)` and `b = false` as
+          // `b IS NOT NULL AND NOT (b = true)`. The inferred null check covers the negated
+          // equality in both, so they stay pushed. A negated `<=>`, or a `!=` inside an OR, has
+          // no such check and stays out.
+          // Planning commonData leaks manifest streams on Iceberg versions before 1.8.0.
+          if (icebergVersionAtLeast(1, 8)) {
+            for ((predicate, pushed) <- Seq(
+                "b = false" -> true,
+                "id != 1" -> true,
+                "id IS NOT NULL AND NOT (id <=> 1)" -> true,
+                "NOT (id <=> 1)" -> false,
+                "b IS NOT TRUE" -> false,
+                "id != 1 OR id = 2" -> false)) {
+              val (_, cometPlan) = checkSparkAnswer(s"SELECT id FROM $table WHERE $predicate")
+              val scans = collectIcebergNativeScans(cometPlan)
+              assert(scans.length == 1, s"$cometPlan")
+              assert(distinctResiduals(scans.head).size == (if (pushed) 1 else 0), s"$predicate")
+            }
+          }
+        } finally {
+          spark.sql(s"DROP TABLE $table")
+        }
+      }
+    }
+  }
+
   // A residual can arrive as NOT over an AND that mixes a supported conjunct with an unsupported
   // (FIXED_LEN_BYTE_ARRAY) one. Dropping only the unsupported conjunct is safe in positive
   // position (it weakens the pruning predicate), but under a NOT it strengthens it: NOT(id < 200
@@ -5140,6 +5553,76 @@ class CometIcebergNativeSuite
           case _: ClassNotFoundException =>
             cancel("SparkTableUtil not available")
         }
+      }
+    }
+  }
+
+  test("INT96 TIMESTAMP with name mapping (#7212)") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+
+    withTempIcebergDir { warehouseDir =>
+      withSQLConf(
+        "spark.sql.catalog.test_cat" -> "org.apache.iceberg.spark.SparkCatalog",
+        "spark.sql.catalog.test_cat.type" -> "hadoop",
+        "spark.sql.catalog.test_cat.warehouse" -> warehouseDir.getAbsolutePath,
+        CometConf.COMET_ENABLED.key -> "true",
+        CometConf.COMET_EXEC_ENABLED.key -> "true",
+        CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "true") {
+
+        val table = "test_cat.db.int96_name_mapping"
+        spark.sql("CREATE NAMESPACE IF NOT EXISTS test_cat.db")
+        spark.sql(
+          s"CREATE TABLE $table (id BIGINT, ts TIMESTAMP, ts_ntz TIMESTAMP_NTZ, s STRING) " +
+            "USING iceberg")
+
+        val icebergTable = Spark3Util.loadIcebergTable(spark, table)
+        icebergTable
+          .updateProperties()
+          .set(
+            "schema.name-mapping.default",
+            org.apache.iceberg.mapping.NameMappingParser
+              .toJson(org.apache.iceberg.mapping.MappingUtil.create(icebergTable.schema())))
+          .commit()
+
+        val rows = Seq(
+          Row(
+            -1L,
+            java.sql.Timestamp.from(java.time.Instant.ofEpochSecond(-86400L, 123000L)),
+            java.time.LocalDateTime.of(1969, 12, 31, 0, 0, 0, 123000),
+            "-1")) ++
+          (0L until 5L).map { id =>
+            val instant = java.time.Instant.ofEpochSecond(id, id * 3000L)
+            val ntz = java.time.LocalDateTime.of(2024, 1, 1, 0, 0, id.toInt, id.toInt * 1000)
+            Row(id, java.sql.Timestamp.from(instant), ntz, id.toString)
+          } ++ Seq(Row(5L, null, null, "5"))
+        val schema = StructType(
+          Seq(
+            StructField("id", org.apache.spark.sql.types.LongType, nullable = true),
+            StructField("ts", TimestampType, nullable = true),
+            StructField("ts_ntz", org.apache.spark.sql.types.TimestampNTZType, nullable = true),
+            StructField("s", StringType, nullable = true)))
+        withSQLConf(SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key -> "INT96") {
+          val fileSchema = appendParquetFile(table, warehouseDir, schema, rows)
+          assert(fileSchema.getFields.asScala.forall(_.getId == null), fileSchema)
+          val tsCol = fileSchema.getColumns.asScala.find(_.getPath.mkString(".") == "ts").get
+          assert(
+            tsCol.getPrimitiveType.getPrimitiveTypeName ==
+              org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT96,
+            fileSchema)
+        }
+
+        spark.sql(s"REFRESH TABLE $table")
+
+        // Multi-column projection and filter-only on ts fall back and match Spark.
+        for (query <- Seq(
+            s"SELECT id, ts, s FROM $table ORDER BY id",
+            s"SELECT id FROM $table WHERE ts > TIMESTAMP '1970-01-01 00:00:01Z' ORDER BY id")) {
+          val (_, plan) = checkSparkAnswerAndFallbackReason(query, "#7212")
+          assert(collectIcebergNativeScans(plan).isEmpty, s"$query unexpectedly used native scan")
+        }
+
+        // Queries that do not read TIMESTAMP (such as TIMESTAMP_NTZ) stay in Comet.
+        checkIcebergNativeScan(s"SELECT id, ts_ntz, s FROM $table ORDER BY id")
       }
     }
   }
@@ -7826,10 +8309,8 @@ class CometIcebergNativeSuite
     }
   }
 
-  // Mirrors TestSelect.simpleTypesInFilter. A predicate literal on a FLOAT column is carried as a
-  // double, and iceberg-rust's Datum::to() has no double-to-float arm, so binding the residual to
-  // the schema fails. The residual only drives row-group pruning, so the native scan skips the
-  // failed pushdown and the post-scan CometFilter still enforces correctness.
+  // Mirrors TestSelect.simpleTypesInFilter. Float comparisons stay in the post-scan filter,
+  // including when the predicate literal is a double rather than the column's float type.
   test("float column compared to a double predicate literal") {
     assume(icebergAvailable, "Iceberg not available in classpath")
     withTempIcebergDir { warehouseDir =>

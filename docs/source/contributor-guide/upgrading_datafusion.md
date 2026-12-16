@@ -129,7 +129,7 @@ A test that fails on the new DataFusion revision and passes on `main` is a regre
      tests see [Running Spark SQL Tests](spark-sql-tests.md). Document the limitation on the
      affected feature's user guide page and in the
      [Comet Upgrade Guide](../user-guide/latest/migration-guide.md) section for the next release.
-   - If a native expression or operator that is enabled by default now returns a different result
+   - If a Rust-implemented expression or operator that is enabled by default now returns a different result
      from Spark, an ignored test and a note leave the wrong result enabled. Before the upgrade
      merges, make that path fall back to Spark or move it behind an incompatible opt-in, and then
      ignore the test as above. If neither is possible, defer the upgrade until the fix lands.

@@ -249,6 +249,11 @@ val info = new ExtendedExplainInfo()
 
 // Sorted, deduplicated list of fallback reasons across the whole plan.
 val reasons: Seq[String] = info.getFallbackReasons(plan)
+// The same for a DataFrame's executed plan. It does not run the query, so for
+// an adaptive query, run it first to get the reasons for the final plan.
+val dfReasons: Seq[String] = info.getFallbackReasons(df)
+// True when Comet is enabled for the session and the plan has no fallback reasons.
+val fullyAccelerated: Boolean = info.isFullyAccelerated(df)
 
 // Sorted, deduplicated names of the expressions Comet accelerated, split by how
 // they run. Structural nodes (attribute references, literals, aliases) are not
@@ -286,6 +291,30 @@ Project [COMET: from_unixtime(eventTime#5L, yyyy-MM-dd HH:mm:ss, Some(GMT)) is n
 Comet accelerated 1 out of 2 eligible operators (50%). Final plan contains 1 transitions between Spark and Comet. Accelerated expressions: 0 native, 0 codegen dispatch.
 ```
 
+### Checking That a Query Is Fully Accelerated
+
+`isFullyAccelerated(df)` returns `true` when both of the following hold:
+
+- Comet is enabled for the DataFrame's session. This is the same check Comet's
+  planner rules make, so it is `false` when Comet disables itself, for example
+  because Spark is not in off-heap mode or the Comet shuffle manager is not set,
+  even if `spark.comet.enabled` is `true`.
+- `getFallbackReasons(df)` is empty.
+
+The check is a plan-wide yes or no. A plan with partial fallback, where some
+operators run in Comet and others fall back to Spark, is not fully accelerated.
+Use `getFallbackReasons(df)` to see what fell back. Codegen dispatch is not a
+fallback, so a plan whose expressions use it can still be fully accelerated.
+
+Like `getFallbackReasons(df)`, it reads the executed plan and does not run the
+query. With AQE, run the query first so the check covers the final plan:
+
+```scala
+val df = spark.sql("SELECT ...")
+df.collect()
+assert(new ExtendedExplainInfo().isFullyAccelerated(df), "query fell back to Spark")
+```
+
 ## Comet Operator Reference
 
 The following sections describe the Comet nodes you will see in plans, grouped
@@ -314,28 +343,28 @@ own Rust plan over its child's output. `CometTakeOrderedAndProject` is another: 
 Rust plan, and when its input has several partitions, it first gathers the top rows of each partition
 through a single-partition Comet shuffle.
 
-| Node                           | Spark equivalent                                                                  |
-| ------------------------------ | --------------------------------------------------------------------------------- |
-| `CometProject`                 | `ProjectExec`                                                                     |
-| `CometFilter`                  | `FilterExec`                                                                      |
-| `CometSort`                    | `SortExec`                                                                        |
-| `CometLocalLimit`              | `LocalLimitExec`                                                                  |
-| `CometGlobalLimit`             | `GlobalLimitExec`                                                                 |
-| `CometExpand`                  | `ExpandExec`                                                                      |
-| `CometExplode`                 | `GenerateExec` (for `explode`, `explode_outer`, `posexplode`, `posexplode_outer`) |
-| `CometHashAggregate`           | `HashAggregateExec`, `ObjectHashAggregateExec`                                    |
-| `CometHashJoin`                | `ShuffledHashJoinExec`                                                            |
-| `CometBroadcastHashJoin`       | `BroadcastHashJoinExec`                                                           |
-| `CometBroadcastNestedLoopJoin` | `BroadcastNestedLoopJoinExec`                                                     |
-| `CometSortMergeJoin`           | `SortMergeJoinExec`                                                               |
-| `CometMergeRows`               | `MergeRowsExec` (Spark 3.5+; opt-in)                                              |
-| `CometWindowExec`              | `WindowExec`                                                                      |
-| `CometWindowGroupLimitExec`    | `WindowGroupLimitExec` (Spark 3.5 and later)                                      |
-| `CometSample`                  | `SampleExec` (sampling without replacement)                                       |
-| `CometTakeOrderedAndProject`   | `TakeOrderedAndProjectExec`                                                       |
-| `CometWriteFiles`              | `WriteFilesExec` (Spark 4.0 and later, experimental Rust Parquet writer)          |
-| `CometNativeWrite`             | `DataWritingCommandExec` (Spark 3.x, experimental Rust Parquet writer)            |
-| `CometIcebergWrite`            | `IcebergWrite` (native Iceberg data-file writes, opt-in)                          |
+| Node                           | Spark equivalent                                                                                                     |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------- |
+| `CometProject`                 | `ProjectExec`                                                                                                        |
+| `CometFilter`                  | `FilterExec`                                                                                                         |
+| `CometSort`                    | `SortExec`                                                                                                           |
+| `CometLocalLimit`              | `LocalLimitExec`                                                                                                     |
+| `CometGlobalLimit`             | `GlobalLimitExec`                                                                                                    |
+| `CometExpand`                  | `ExpandExec`                                                                                                         |
+| `CometExplode`                 | `GenerateExec` (for `explode`, `explode_outer`, `posexplode`, `posexplode_outer`, `inline`, `inline_outer`, `stack`) |
+| `CometHashAggregate`           | `HashAggregateExec`, `ObjectHashAggregateExec`                                                                       |
+| `CometHashJoin`                | `ShuffledHashJoinExec`                                                                                               |
+| `CometBroadcastHashJoin`       | `BroadcastHashJoinExec`                                                                                              |
+| `CometBroadcastNestedLoopJoin` | `BroadcastNestedLoopJoinExec`                                                                                        |
+| `CometSortMergeJoin`           | `SortMergeJoinExec`                                                                                                  |
+| `CometMergeRows`               | `MergeRowsExec` (Spark 3.5+; opt-in)                                                                                 |
+| `CometWindowExec`              | `WindowExec`                                                                                                         |
+| `CometWindowGroupLimitExec`    | `WindowGroupLimitExec` (Spark 3.5 and later)                                                                         |
+| `CometSample`                  | `SampleExec` (sampling without replacement)                                                                          |
+| `CometTakeOrderedAndProject`   | `TakeOrderedAndProjectExec`                                                                                          |
+| `CometWriteFiles`              | `WriteFilesExec` (Spark 4.0 and later, experimental Rust Parquet writer)                                             |
+| `CometNativeWrite`             | `DataWritingCommandExec` (Spark 3.x, experimental Rust Parquet writer)                                               |
+| `CometIcebergWrite`            | `IcebergWrite` (native Iceberg data-file writes, opt-in)                                                             |
 
 ### JVM-Side Operators
 
