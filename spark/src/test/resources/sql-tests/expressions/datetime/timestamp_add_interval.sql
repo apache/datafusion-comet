@@ -98,3 +98,8 @@ query
 SELECT k, ts + make_dt_interval(dd, h, mi, s) AS r, ts_ntz + make_interval(0, 1, 0, dd) AS r_ntz
 FROM test_timestamp_add_interval
 DISTRIBUTE BY k
+
+-- 106751991 days fits in the interval but not once added to these timestamps, so
+-- instantToMicros throws an ArithmeticException inside the generated kernel
+query expect_error(long overflow)
+SELECT ts + make_dt_interval(106751991, 0, 0, 0) FROM test_timestamp_add_interval

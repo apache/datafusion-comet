@@ -41,3 +41,7 @@ SELECT ts1, ts2, ts1 - ts2, ts2 - ts1 FROM test_subtract_timestamps_long_span
 
 query
 SELECT ntz1 - ntz2, ntz2 - ntz1 FROM test_subtract_timestamps_long_span
+
+-- the 2300 row's span is past 2^63 microseconds, so ChronoUnit.MICROS.between overflows
+query expect_error(long overflow)
+SELECT ts1 - timestamp'-290000-01-01 00:00:00' FROM test_subtract_timestamps_long_span

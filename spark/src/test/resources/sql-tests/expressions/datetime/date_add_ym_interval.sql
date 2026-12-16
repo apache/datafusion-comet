@@ -60,3 +60,7 @@ query
 SELECT k, d + make_ym_interval(y, m) AS r
 FROM test_date_add_ym_interval
 DISTRIBUTE BY k
+
+-- Int.MaxValue months lands past the int epoch-day range, so localDateToDays throws
+query expect_error_class(ARITHMETIC_OVERFLOW)
+SELECT d + make_ym_interval(178956970, 7) FROM test_date_add_ym_interval
