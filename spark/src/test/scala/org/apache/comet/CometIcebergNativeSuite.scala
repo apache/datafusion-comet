@@ -483,12 +483,16 @@ class CometIcebergNativeSuite
         CREATE TABLE $table (id INT, d FLOAT) USING iceberg
         TBLPROPERTIES ('write.parquet.page-row-limit' = '100')
       """)
-      spark
-        .range(600)
-        .selectExpr("CAST(id AS INT) AS id", "CAST(id AS FLOAT) AS d")
-        .coalesce(1)
-        .writeTo(table)
-        .append()
+      // The columns are written as required. parquet-rs checks the page row limit of a required
+      // column only every 1024 values, so the native writer would store these rows in one page.
+      withSQLConf(CometConf.COMET_ICEBERG_NATIVE_WRITE_ENABLED.key -> "false") {
+        spark
+          .range(600)
+          .selectExpr("CAST(id AS INT) AS id", "CAST(id AS FLOAT) AS d")
+          .coalesce(1)
+          .writeTo(table)
+          .append()
+      }
       val files = spark.sql(s"SELECT file_path FROM $table.files").collect().map(_.getString(0))
       assert(files.length == 1, files.mkString(", "))
       val pages = withParquetReader(files.head) { reader =>
