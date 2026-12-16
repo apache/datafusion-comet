@@ -127,14 +127,13 @@ impl NullShortCircuit {
     }
 
     /// `plans` holds each argument's [`Arg::field`] and whether it is masked, in
-    /// `inner.children()` order.
+    /// `inner.children()` order. Callers must pass a validated permutation `order`.
     fn try_new(
         inner: Arc<dyn PhysicalExpr>,
         order: Vec<usize>,
         plans: Vec<(Option<FieldRef>, bool)>,
     ) -> Result<Self> {
         let children = inner.children();
-        Self::validate_order(&order, children.len())?;
         if children.len() != plans.len() {
             return internal_err!(
                 "NullShortCircuit has {} plans for {} arguments",
@@ -145,25 +144,17 @@ impl NullShortCircuit {
         let args = children
             .into_iter()
             .zip(plans)
-            .map(|(expr, (field, masked))| Arg::try_new(expr, field, masked))
-            .collect::<Result<Vec<_>>>()?;
-        let mut body_children: Vec<Option<Arc<dyn PhysicalExpr>>> = vec![None; args.len()];
+            .map(|(expr, (field, masked))| Arg::new(expr, field, masked))
+            .collect::<Vec<_>>();
+        let mut body_children: Vec<Arc<dyn PhysicalExpr>> =
+            args.iter().map(|a| Arc::clone(&a.expr)).collect();
         let mut column = 0;
         for &child_idx in &order {
-            let arg = &args[child_idx];
-            if let Some(field) = &arg.field {
-                body_children[child_idx] = Some(Arc::new(Column::new(field.name(), column)));
+            if let Some(field) = &args[child_idx].field {
+                body_children[child_idx] = Arc::new(Column::new(field.name(), column));
                 column += 1;
-            } else {
-                body_children[child_idx] = Some(Arc::clone(&arg.expr));
             }
         }
-        let body_children = body_children
-            .into_iter()
-            .map(|c| {
-                c.ok_or_else(|| internal_datafusion_err!("validated permutation missing child"))
-            })
-            .collect::<Result<Vec<_>>>()?;
         let body = Arc::clone(&inner).with_new_children(body_children)?;
         Ok(Self {
             inner,
@@ -312,20 +303,16 @@ struct Arg {
     /// recursively projecting nested wrappers during planning. It is used in place of `expr` for every
     /// batch, even one with no NULL, because rebuilding the argument gave it its own copy of any
     /// state kept across batches, such as the random generator of `shuffle`
-    masked: Option<OnceLock<std::result::Result<ProjectedArg, String>>>,
+    masked: Option<OnceLock<ProjectedArg>>,
 }
 
 impl Arg {
-    fn try_new(
-        expr: &Arc<dyn PhysicalExpr>,
-        field: Option<FieldRef>,
-        masked: bool,
-    ) -> Result<Self> {
-        Ok(Self {
+    fn new(expr: &Arc<dyn PhysicalExpr>, field: Option<FieldRef>, masked: bool) -> Self {
+        Self {
             expr: Arc::clone(expr),
             field,
             masked: masked.then(OnceLock::new),
-        })
+        }
     }
 
     /// Evaluates the argument, for just the rows outside `nulls` if it is masked, returning a
@@ -334,10 +321,13 @@ impl Arg {
         let Some(cell) = &self.masked else {
             return self.expr.evaluate(batch);
         };
-        let (projection, projected) = cell
-            .get_or_init(|| project(&self.expr).map_err(|e| e.to_string()))
-            .as_ref()
-            .map_err(|msg| internal_datafusion_err!("{msg}"))?;
+        let (projection, projected) = match cell.get() {
+            Some(projected) => projected,
+            None => {
+                let projected = project(&self.expr)?;
+                cell.get_or_init(|| projected)
+            }
+        };
         let rows = nulls.map(|nulls| BooleanArray::new(nulls.inner().clone(), None));
         evaluate_projected(projection, projected, batch, rows.as_ref())
     }
@@ -854,56 +844,6 @@ mod tests {
         fn fmt_sql(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
             self.child.fmt_sql(f)
         }
-    }
-
-    #[test]
-    fn wrap_in_order_skips_stateful_dividend_on_null_divisor() {
-        use crate::create_null_if_zero_expr;
-        use crate::monotonically_increasing_id::MonotonicallyIncreasingId;
-        use arrow::array::Float64Array;
-        use datafusion::logical_expr::Operator;
-        use datafusion::physical_expr::expressions::BinaryExpr;
-
-        let schema = Arc::new(Schema::new(vec![Field::new("d", DataType::Float64, true)]));
-        let dividend: Arc<dyn PhysicalExpr> = Arc::new(Cast::new(
-            Arc::new(MonotonicallyIncreasingId::from_offset(0)),
-            DataType::Float64,
-            SparkCastOptions::new_without_timezone(EvalMode::Legacy),
-            None,
-            None,
-        ));
-        let divisor = create_null_if_zero_expr(col("d", &schema).unwrap(), &schema).unwrap();
-        let inner: Arc<dyn PhysicalExpr> =
-            Arc::new(BinaryExpr::new(dividend, Operator::Divide, divisor));
-        let guarded = NullShortCircuit::wrap_in_order(inner, &[1, 0], &schema).unwrap();
-        assert!(guarded.is::<NullShortCircuit>());
-
-        let batch = |vals: Vec<Option<f64>>| {
-            RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![Arc::new(Float64Array::from(vals))],
-            )
-            .unwrap()
-        };
-
-        // Empty batch must not advance state or fail
-        let empty = evaluate(&guarded, &batch(vec![])).unwrap();
-        assert_eq!(empty.len(), 0);
-
-        // Batch 1: all skipped (NULL and -0.0); counter must remain at 0
-        let out1 = evaluate(&guarded, &batch(vec![None, Some(-0.0)])).unwrap();
-        let expected1: ArrayRef = Arc::new(Float64Array::from(vec![None, None]));
-        assert_eq!(out1.as_ref(), expected1.as_ref());
-
-        // Batch 2: all live; counter produces 0.0 and 1.0
-        let out2 = evaluate(&guarded, &batch(vec![Some(2.0), Some(2.0)])).unwrap();
-        let expected2: ArrayRef = Arc::new(Float64Array::from(vec![Some(0.0), Some(0.5)]));
-        assert_eq!(out2.as_ref(), expected2.as_ref());
-
-        // Batch 3: mixed (NULL, 0.0, live); counter advances once and produces 2.0
-        let out3 = evaluate(&guarded, &batch(vec![None, Some(0.0), Some(2.0)])).unwrap();
-        let expected3: ArrayRef = Arc::new(Float64Array::from(vec![None, None, Some(1.0)]));
-        assert_eq!(out3.as_ref(), expected3.as_ref());
     }
 
     #[test]

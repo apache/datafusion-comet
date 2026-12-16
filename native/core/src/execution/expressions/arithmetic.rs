@@ -36,13 +36,17 @@ macro_rules! arithmetic_expr_builder {
                 let expr = $crate::extract_expr!(spark_expr, $expr_type);
                 let eval_mode =
                     $crate::execution::planner::from_protobuf_eval_mode(expr.eval_mode)?;
-                planner.create_binary_expr(
+                planner.create_binary_expr_with_options(
                     spark_expr, // Pass the full spark_expr for query_context lookup
                     expr.left.as_ref().unwrap(),
                     expr.right.as_ref().unwrap(),
                     expr.return_type.as_ref(),
                     $operator,
                     input_schema,
+                    $crate::execution::planner::BinaryExprOptions {
+                        null_short_circuit: expr.null_short_circuit,
+                        ..Default::default()
+                    },
                     eval_mode,
                 )
             }
@@ -80,35 +84,8 @@ define_basic_arithmetic_builders![
     (AddBuilder, Add, DataFusionOperator::Plus),
     (SubtractBuilder, Subtract, DataFusionOperator::Minus),
     (MultiplyBuilder, Multiply, DataFusionOperator::Multiply),
+    (DivideBuilder, Divide, DataFusionOperator::Divide),
 ];
-
-/// Builder for Divide expressions
-pub struct DivideBuilder;
-
-impl ExpressionBuilder for DivideBuilder {
-    fn build(
-        &self,
-        spark_expr: &Expr,
-        input_schema: SchemaRef,
-        planner: &PhysicalPlanner,
-    ) -> Result<Arc<dyn PhysicalExpr>, ExecutionError> {
-        let expr = extract_expr!(spark_expr, Divide);
-        let eval_mode = from_protobuf_eval_mode(expr.eval_mode)?;
-        planner.create_binary_expr_with_options(
-            spark_expr,
-            expr.left.as_ref().unwrap(),
-            expr.right.as_ref().unwrap(),
-            expr.return_type.as_ref(),
-            DataFusionOperator::Divide,
-            input_schema,
-            BinaryExprOptions {
-                null_short_circuit: expr.null_short_circuit,
-                ..Default::default()
-            },
-            eval_mode,
-        )
-    }
-}
 
 /// Builder for IntegralDivide expressions (requires special options)
 pub struct IntegralDivideBuilder;
