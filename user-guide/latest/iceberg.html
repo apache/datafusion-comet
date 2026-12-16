@@ -1961,9 +1961,6 @@ are listed in <a class="reference internal" href="#accepted-divergences">Accepte
 <ul class="simple">
 <li><p><strong><code class="docutils literal notranslate"><span class="pre">VERSION</span> <span class="pre">AS</span> <span class="pre">OF</span></code> reads of a column whose type was promoted after the snapshot</strong>
 (<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/6993">#6993</a>).</p></li>
-<li><p><strong>Column names that only newer Unicode case data folds together</strong>, such as a pair of Vithkuqi
-letters, which Unicode 14 added. Queries on such a table fail with a duplicate-field error
-(<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/5540">#5540</a>).</p></li>
 <li><p><strong>Iceberg tables whose metadata location has no host.</strong> The native Iceberg scan skips the
 credential provider configured with <code class="docutils literal notranslate"><span class="pre">s3.comet.credential.provider.class</span></code>
 (<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/6536">#6536</a>).</p></li>
