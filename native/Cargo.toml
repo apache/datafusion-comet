@@ -59,12 +59,9 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # Already in the tree through arrow's `chrono-tz` feature. Comet uses it directly only to report the
 # IANA database version it bundles, which can differ from the JVM's (see NativeBase.getTzdataVersion).
 chrono-tz = "0.10"
-# Pinned exactly rather than left to the default caret range. The crate is pre-1.0 and every
-# minor release so far has broken its API or changed what it serializes. `hll_sketch.rs` sizes
-# accumulators from what the crate reports it holds (checked by
-# `heap_size_follows_the_crates_layout`) and rewrites the preamble flags it serializes to match
-# DataSketches-Java (`spark_layout`). The version moves only with a deliberate change that
-# re-runs those tests and the Java fixtures in `agg_funcs/testdata`.
+# Pinned exactly: the crate is pre-1.0, and `hll_sketch.rs` depends on what it serializes and how
+# it reports heap size. Bump deliberately and rerun the `hll_sketch` tests and the Java fixtures
+# in `agg_funcs/testdata`.
 datasketches = { version = "=0.7.1", features = ["hll"] }
 futures = "0.3.32"
 # Declared once so no crate can drift to another major. That would build a second copy of the

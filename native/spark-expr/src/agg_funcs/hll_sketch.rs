@@ -92,20 +92,17 @@ impl SparkHllSketch {
         self.inner.estimate()
     }
 
-    /// Heap bytes the sketch currently holds, for accumulator `size()`: none in LIST mode, whose
-    /// coupons the crate keeps inline, the coupon array in SET mode, and the `2^lgConfigK`-byte
-    /// register array once dense. Most groups stay small, and
-    /// charging every group the register array makes grouped high-`lgConfigK` queries exhaust the
-    /// memory pool. The crate reads this off its containers without computing an estimate.
+    /// Heap bytes the sketch holds now, for accumulator `size()`. Most groups stay small, and
+    /// charging every group the `2^lgConfigK`-byte register array makes grouped high-`lgConfigK`
+    /// queries exhaust the memory pool.
     pub fn heap_size(&self) -> usize {
         self.inner.estimated_size()
     }
 }
 
-/// Clears the COMPACT flag the crate sets on an HLL_6 or HLL_8 register image. Those register
-/// arrays have the same layout in compact and updatable form, and DataSketches-Java sets the flag
-/// only for HLL_4, so without it the bytes equal the updatable image Spark writes. HLL_4 keeps the
-/// flag, which tells a reader its auxiliary exceptions are stored compactly.
+/// DataSketches-Java sets the COMPACT flag only on HLL_4 images. An HLL_6 or HLL_8 register array
+/// has the same layout either way, so clearing the flag makes the bytes equal Spark's. HLL_4 keeps
+/// it because it marks the auxiliary exceptions as stored compactly.
 fn spark_layout(mut bytes: Vec<u8>) -> Vec<u8> {
     const FLAGS: usize = 5;
     const COMPACT_FLAG: u8 = 0x08;
@@ -237,9 +234,6 @@ mod tests {
         );
     }
 
-    /// An HLL_8 register image written back by Comet has the same bytes as Spark's updatable
-    /// image. `datasketches` 0.7 sets the COMPACT flag on every HLL-mode image, which
-    /// DataSketches-Java sets only for HLL_4, so `spark_layout` clears it for HLL_6 and HLL_8.
     #[test]
     fn register_images_set_the_compact_flag_as_java_does() {
         let bytes = include_bytes!("testdata/hll_sketch_spark_lgk12.bin");
@@ -260,7 +254,6 @@ mod tests {
             "no COMPACT flag on an HLL_8 register image"
         );
 
-        // An HLL_4 image keeps the flag, because its auxiliary exceptions are stored compactly.
         let hll4 = include_bytes!("testdata/hll4_compact_aux_lgk12_2000000.bin");
         assert_ne!(hll4[5] & 0x08, 0);
         let sketch = SparkHllSketch::from_bytes(hll4).unwrap();
@@ -350,9 +343,7 @@ mod tests {
         );
     }
 
-    /// Heap bytes the crate allocated for an HLL_8 sketch, read back from the preamble it
-    /// serializes: nothing in LIST mode, which is stored inline, `2^lgArr` four-byte slots in SET
-    /// mode, and one byte per register in HLL mode.
+    /// Heap bytes an HLL_8 sketch holds, read back from its preamble. A LIST is stored inline.
     fn allocated(bytes: &[u8]) -> usize {
         const LG_K: usize = 3;
         const LG_ARR: usize = 4;
