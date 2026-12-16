@@ -17,6 +17,7 @@
 
 //! Connect a local TopK's improving threshold to its native Parquet reader.
 
+use std::any::Any;
 use std::fmt::Formatter;
 use std::sync::Arc;
 
@@ -244,7 +245,7 @@ fn produced_topk_filter(sort: &SortExec) -> Result<Arc<DynamicFilterPhysicalExpr
     sort.dynamic_expressions_produced()
         .into_iter()
         .find_map(|expr| {
-            (expr as Arc<dyn std::any::Any + Send + Sync>)
+            (expr as Arc<dyn Any + Send + Sync>)
                 .downcast::<DynamicFilterPhysicalExpr>()
                 .ok()
         })

@@ -125,9 +125,8 @@ fn invoke_spark_xxhash64(
 
 /// Types whose `SparkXxhash64` hashes are bit-identical to Comet at seed 42.
 ///
-/// `in_list_or_map` is set when walking list/map element types. A dictionary hashed as a
-/// list/map element is sliced to one row per recursive call, and `SparkXxhash64` then
-/// treats it as a first column and restarts from seed 42.
+/// `in_list_or_map` is set when walking list/map element types, so that a dictionary nested in a
+/// list or map keeps the Comet kernel until #7764 routes it.
 fn type_compatible_with_spark_xxhash64(dt: &DataType, in_list_or_map: bool) -> bool {
     use DataType::*;
     match dt {
@@ -147,9 +146,8 @@ fn type_compatible_with_spark_xxhash64(dt: &DataType, in_list_or_map: bool) -> b
                 .all(|f| type_compatible_with_spark_xxhash64(f.data_type(), true)),
             _ => false,
         },
-        // Struct: `SparkXxhash64` hashes child buffers without applying the parent null
-        // mask. Time64 is a Comet-only dispatch arm. Float32/Float64: `SparkXxhash64` does not
-        // canonicalize NaN.
+        // Struct matches, but routing it is tracked in #7764. Time64 is a Comet-only dispatch
+        // arm. Float32/Float64: `SparkXxhash64` does not canonicalize NaN.
         _ => false,
     }
 }

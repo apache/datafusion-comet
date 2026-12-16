@@ -18,13 +18,14 @@
 //! Preserve the file identity across Parquet's asynchronous planning and decoding.
 //!
 //! The schema adapter receives no file identity. Capture it when planning a file and retain it
-//! through that file's pending planners and streams. Delegate source operations to preserve
-//! Parquet's projection, filter, and sort pushdown.
+//! through that file's pending planners and streams, and name the file in the per-file errors
+//! they raise: read failures, schema conversions, missing or duplicate field ids and timestamp
+//! overflow.
+//! Delegate source operations to preserve Parquet's projection, filter, and sort pushdown.
 
+use crate::errors::with_scan_file_path;
 use arrow::array::RecordBatch;
-use datafusion::common::{
-    config::ConfigOptions, tree_node::TreeNodeRecursion, DataFusionError, Result,
-};
+use datafusion::common::{config::ConfigOptions, tree_node::TreeNodeRecursion, Result};
 use datafusion::datasource::physical_plan::{FileScanConfig, FileSource};
 use datafusion::physical_expr::{
     projection::ProjectionExprs, EquivalenceProperties, LexOrdering, PhysicalExpr, PhysicalSortExpr,
@@ -33,7 +34,6 @@ use datafusion::physical_plan::{
     filter_pushdown::FilterPushdownPropagation, metrics::ExecutionPlanMetricsSet,
     DisplayFormatType, SortOrderPushdownResult,
 };
-use datafusion_comet_common::SparkError;
 use datafusion_datasource::{
     file_stream::FileOpener,
     morsel::{Morsel, MorselPlan, MorselPlanner, Morselizer},
@@ -188,7 +188,11 @@ struct FileContext<T> {
 impl MorselPlanner for FileContext<Box<dyn MorselPlanner>> {
     fn plan(self: Box<Self>) -> Result<Option<MorselPlan>> {
         let Self { inner, path } = *self;
-        let Some(mut plan) = inner.plan()? else {
+        // Planning reads the footer, so a corrupt or truncated file fails here.
+        let Some(mut plan) = inner
+            .plan()
+            .map_err(|error| with_scan_file_path(error, &path))?
+        else {
             return Ok(None);
         };
         let morsels = plan
@@ -213,10 +217,10 @@ impl MorselPlanner for FileContext<Box<dyn MorselPlanner>> {
             .collect();
         if let Some(pending) = plan.take_pending_planner() {
             plan.set_pending_planner(async move {
-                Ok(Box::new(FileContext {
-                    inner: pending.await?,
-                    path,
-                }) as Box<dyn MorselPlanner>)
+                let inner = pending
+                    .await
+                    .map_err(|error| with_scan_file_path(error, &path))?;
+                Ok(Box::new(FileContext { inner, path }) as Box<dyn MorselPlanner>)
             });
         }
         Ok(Some(plan.with_morsels(morsels).with_planners(planners)))
@@ -226,22 +230,10 @@ impl MorselPlanner for FileContext<Box<dyn MorselPlanner>> {
 impl Morsel for FileContext<Box<dyn Morsel>> {
     fn into_stream(self: Box<Self>) -> BoxStream<'static, Result<RecordBatch>> {
         let Self { inner, path } = *self;
+        // Conversion runs inside this file's stream, before batches from other files mix.
         inner
             .into_stream()
-            .map_err(move |error| {
-                // Conversion runs inside this file's stream, before batches from other files mix.
-                if let DataFusionError::External(source) = &error {
-                    if let Some(SparkError::ParquetTimestampOverflow { .. }) =
-                        source.downcast_ref::<SparkError>()
-                    {
-                        return SparkError::ParquetTimestampOverflow {
-                            file_path: path.to_string(),
-                        }
-                        .into();
-                    }
-                }
-                error
-            })
+            .map_err(move |error| with_scan_file_path(error, &path))
             .boxed()
     }
 }
@@ -249,6 +241,9 @@ impl Morsel for FileContext<Box<dyn Morsel>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::common::DataFusionError;
+    use datafusion_comet_common::SparkError;
+    use parquet::errors::ParquetError;
 
     #[derive(Debug)]
     struct FailedMorsel(SparkError);
@@ -257,6 +252,99 @@ mod tests {
         fn into_stream(self: Box<Self>) -> BoxStream<'static, Result<RecordBatch>> {
             futures::stream::once(async move { Err(self.0.into()) }).boxed()
         }
+    }
+
+    /// A morsel whose stream fails the way the Parquet reader does on a corrupt page.
+    #[derive(Debug)]
+    struct CorruptMorsel;
+
+    impl Morsel for CorruptMorsel {
+        fn into_stream(self: Box<Self>) -> BoxStream<'static, Result<RecordBatch>> {
+            futures::stream::once(async move {
+                Err(DataFusionError::ParquetError(Box::new(
+                    ParquetError::General("corrupt page".to_string()),
+                )))
+            })
+            .boxed()
+        }
+    }
+
+    /// A planner that fails the way opening a file with a corrupt footer does.
+    #[derive(Debug)]
+    struct CorruptFooterPlanner;
+
+    impl MorselPlanner for CorruptFooterPlanner {
+        fn plan(self: Box<Self>) -> Result<Option<MorselPlan>> {
+            Err(DataFusionError::ParquetError(Box::new(
+                ParquetError::General("Corrupt footer".to_string()),
+            )))
+        }
+    }
+
+    fn spark_error(error: &DataFusionError) -> &SparkError {
+        match error {
+            DataFusionError::External(source) => source
+                .downcast_ref::<SparkError>()
+                .expect("expected a structured Spark error"),
+            other => panic!("expected a structured Spark error, got {other:?}"),
+        }
+    }
+
+    /// A corrupt footer fails while the file is planned, and a corrupt page while it streams.
+    /// Both must name the file before streams from a multi-file task are combined (#7213).
+    #[tokio::test]
+    async fn read_failures_name_their_file() {
+        let path = "file:///data/part-00001.parquet";
+        let Err(planned) = Box::new(FileContext {
+            inner: Box::new(CorruptFooterPlanner) as Box<dyn MorselPlanner>,
+            path: Arc::from(path),
+        })
+        .plan() else {
+            panic!("planning a corrupt footer must fail");
+        };
+        let streamed = Box::new(FileContext {
+            inner: Box::new(CorruptMorsel) as Box<dyn Morsel>,
+            path: Arc::from(path),
+        })
+        .into_stream()
+        .next()
+        .await
+        .unwrap()
+        .unwrap_err();
+        for (error, message) in [(planned, "Corrupt footer"), (streamed, "corrupt page")] {
+            assert!(
+                matches!(spark_error(&error),
+                    SparkError::CannotReadFile { file_path, message: m }
+                        if file_path == path && m.contains(message)),
+                "{error:?}"
+            );
+        }
+    }
+
+    /// A schema-conversion rejection names the file it was raised for (#4316).
+    #[tokio::test]
+    async fn schema_conversion_names_its_file() {
+        let path = "s3a://bucket/table/part-00000.parquet";
+        let error = Box::new(FileContext {
+            inner: Box::new(FailedMorsel(SparkError::ParquetSchemaConvert {
+                file_path: String::new(),
+                column: "[a]".to_string(),
+                physical_type: "BINARY".to_string(),
+                spark_type: "int".to_string(),
+            })) as Box<dyn Morsel>,
+            path: Arc::from(path),
+        })
+        .into_stream()
+        .next()
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            matches!(spark_error(&error),
+                SparkError::ParquetSchemaConvert { file_path, column, .. }
+                    if file_path == path && column == "[a]"),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]
