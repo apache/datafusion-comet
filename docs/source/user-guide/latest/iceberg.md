@@ -906,6 +906,13 @@ a data file but not what any reader computes from it:
   Neither writer puts statistics in page headers; page pruning uses the column index, which both
   writers produce.
 - Dictionary-encoded pages are labeled `RLE_DICTIONARY` (parquet-mr v1 files: `PLAIN_DICTIONARY`).
+- Data pages can hold more rows than `write.parquet.page-row-limit`. parquet-rs checks the limit
+  every 1024 values for a required column and for a nullable column that holds nulls, so such a
+  column's page ends at the first multiple of 1024 rows at or past the limit. At the default limit
+  of 20,000 a page holds 20,480 rows, and with a limit below 1024 every page holds 1024 rows.
+  iceberg-java ends the page at the limit. Larger pages make page-index pruning coarser, as a
+  larger limit would, but do not change what a reader returns
+  ([#7994](https://github.com/apache/datafusion-comet/issues/7994)).
 - The native writer uses parquet-mr's size accounting to choose dictionary encoding: a column
   whose sampled rows show the dictionary saving no space is written plain, with no dictionary page,
   instead of carrying a dictionary page that every selective read of it would have to fetch

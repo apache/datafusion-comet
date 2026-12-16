@@ -485,6 +485,7 @@ class CometIcebergNativeSuite
       """)
       // The columns are written as required. parquet-rs checks the page row limit of a required
       // column only every 1024 values, so the native writer would store these rows in one page.
+      // https://github.com/apache/datafusion-comet/issues/7994
       withSQLConf(CometConf.COMET_ICEBERG_NATIVE_WRITE_ENABLED.key -> "false") {
         spark
           .range(600)
