@@ -29,6 +29,7 @@ import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, UnknownPartit
 import org.apache.spark.sql.comet.shims.ShimStreamSourceAwareSparkPlan
 import org.apache.spark.sql.execution.{ScalarSubquery => ExecScalarSubquery, _}
 import org.apache.spark.sql.execution.datasources._
+import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ReusedExchangeExec}
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -160,21 +161,7 @@ case class CometNativeScanExec(
     // CometLeafExec.ensureSubqueriesResolved called from
     // PlanDataInjector.findAllPlanData before commonData is read.
     //
-    // Inner scan.partitionFilters holds a SEPARATE InSubqueryExec instance that
-    // Spark's expressions walk does not see (scan is @transient and not a sibling
-    // expression). It still needs explicit resolution because
-    // CometScanExec.dynamicallySelectedPartitions evaluates its own partitionFilters.
-    // updateResult is a no-op if already resolved.
-    if (scan != null) {
-      scan.partitionFilters.foreach {
-        case DynamicPruningExpression(e: InSubqueryExec) if e.values().isEmpty =>
-          logDebug(
-            "Resolving CometScanExec DPP subquery: " +
-              s"plan=${e.plan.getClass.getSimpleName}")
-          e.updateResult()
-        case _ =>
-      }
-    }
+    val pruningFilters = if (scan != null) resolvePartitionFilters() else Nil
     // Resolve scalar subqueries in dataFilters and push to the native Parquet reader.
     // supportedDataFilters excludes PlanExpression at planning time (unresolved), so these
     // aren't in the serialized native plan yet. We resolve them here and append to the
@@ -212,7 +199,7 @@ case class CometNativeScanExec(
     }
 
     // Get file partitions from CometScanExec (handles bucketing, etc.)
-    val filePartitions = scan.getFilePartitions()
+    val filePartitions = scan.getFilePartitions(pruningFilters)
 
     // Serialize each partition's files
     import org.apache.comet.serde.operator.partition2Proto
@@ -341,6 +328,54 @@ case class CometNativeScanExec(
    * See [[org.apache.spark.sql.execution.DataSourceScanExec.inputRDDs]]. Only used for tests.
    */
   override def inputRDDs(): Seq[RDD[InternalRow]] = originalPlan.inputRDDs()
+
+  @scala.annotation.tailrec
+  private def sparkBroadcastSubquery(plan: BaseSubqueryExec): Option[SubqueryBroadcastExec] =
+    plan match {
+      case ReusedSubqueryExec(child) => sparkBroadcastSubquery(child)
+      case sub: SubqueryBroadcastExec =>
+        sub.child match {
+          case _: BroadcastExchangeExec | ReusedExchangeExec(_, _: BroadcastExchangeExec) =>
+            Some(sub)
+          case _ => None
+        }
+      case _ => None
+    }
+
+  private def resolvePartitionFilters(): Seq[Expression] = {
+    // The nested scan is invisible to Spark's reuse rule. The full subquery canonical form
+    // checks both the selected indices and the keys bound against its own child's output.
+    val resolved = partitionFilters
+      .collect {
+        case DynamicPruningExpression(in: InSubqueryExec) if in.values().isDefined =>
+          sparkBroadcastSubquery(in.plan).map(sub => (in.exprId, (in, sub)))
+      }
+      .flatten
+      .toMap
+    var replaced = false
+    val filters = scan.partitionFilters.map {
+      case filter @ DynamicPruningExpression(in: InSubqueryExec) if in.values().isEmpty =>
+        val equivalent = resolved.get(in.exprId).filter { case (outer, resolvedSubquery) =>
+          in.child.semanticEquals(outer.child) && (in.plan match {
+            case sub: SubqueryBroadcastExec => sub.sameResult(resolvedSubquery)
+            case _ => false
+          })
+        }
+        equivalent match {
+          case Some((outer, _)) =>
+            replaced = true
+            DynamicPruningExpression(outer)
+          case None =>
+            logDebug(
+              "Resolving CometScanExec DPP subquery: " +
+                s"plan=${in.plan.getClass.getSimpleName}")
+            in.updateResult()
+            filter
+        }
+      case filter => filter
+    }
+    if (replaced) filters else scan.partitionFilters
+  }
 }
 
 object CometNativeScanExec {

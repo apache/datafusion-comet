@@ -107,8 +107,11 @@ case class CometScanExec(
   // We can only determine the actual partitions at runtime when a dynamic partition filter is
   // present. This is because such a filter relies on information that is only available at run
   // time (for instance the keys used in the other side of a join).
-  @transient private lazy val dynamicallySelectedPartitions: Array[PartitionDirectory] = {
-    val dynamicPartitionFilters = partitionFilters.filter(isDynamicPruningFilter)
+  @transient private lazy val dynamicallySelectedPartitions: Array[PartitionDirectory] =
+    selectDynamicPartitions(partitionFilters)
+
+  private def selectDynamicPartitions(filters: Seq[Expression]): Array[PartitionDirectory] = {
+    val dynamicPartitionFilters = filters.filter(isDynamicPruningFilter)
 
     if (dynamicPartitionFilters.nonEmpty) {
       val startTime = System.nanoTime()
@@ -253,11 +256,18 @@ case class CometScanExec(
    * Get the file partitions for this scan without instantiating readers or RDD. This is useful
    * for native scans that only need partition metadata.
    */
-  def getFilePartitions(): Seq[FilePartition] = {
-    val filePartitions = if (bucketedScan) {
-      createFilePartitionsForBucketedScan(relation.bucketSpec.get, dynamicallySelectedPartitions)
+  def getFilePartitions(): Seq[FilePartition] = getFilePartitions(partitionFilters)
+
+  private[comet] def getFilePartitions(filters: Seq[Expression]): Seq[FilePartition] = {
+    val partitions = if (filters eq partitionFilters) {
+      dynamicallySelectedPartitions
     } else {
-      createFilePartitionsForNonBucketedScan(dynamicallySelectedPartitions, relation)
+      selectDynamicPartitions(filters)
+    }
+    val filePartitions = if (bucketedScan) {
+      createFilePartitionsForBucketedScan(relation.bucketSpec.get, partitions)
+    } else {
+      createFilePartitionsForNonBucketedScan(partitions, relation)
     }
     sendDriverMetrics()
     filePartitions

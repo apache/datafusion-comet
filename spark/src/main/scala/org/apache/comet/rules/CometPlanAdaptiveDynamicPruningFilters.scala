@@ -57,7 +57,7 @@ import org.apache.comet.shims.{ShimPrepareExecutedPlan, ShimSubqueryBroadcast}
  * @see
  *   PlanAdaptiveDynamicPruningFilters (Spark's equivalent for BroadcastHashJoinExec)
  * @see
- *   CometExecRule.convertSubqueryBroadcasts (non-AQE DPP + SAB wrapping)
+ *   CometExecRule.wrapAdaptivePruningSubqueries
  */
 case object CometPlanAdaptiveDynamicPruningFilters
     extends Rule[SparkPlan]
@@ -364,7 +364,7 @@ case object CometPlanAdaptiveDynamicPruningFilters
    * True when `plan` (a DPP subquery's build, taken from an AdaptiveSparkPlanExec.executedPlan)
    * produces native Comet columnar output, so it is safe as a CometBroadcastExchangeExec child.
    * Unwraps AQE stage wrappers and any columnar->row transition (mirrors the stripping in
-   * CometExecRule.rewriteInSubqueryPlan), then checks for a columnar CometPlan (not only a
+   * CometExecRule.stripBroadcastRowTransition), then checks for a columnar CometPlan (not only a
    * CometNativeExec - see the comment on the final check). See issue #6008.
    */
   private def isNativeBuildSide(plan: SparkPlan): Boolean = {
