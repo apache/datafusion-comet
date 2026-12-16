@@ -71,8 +71,8 @@ arrives (`try_grow`, line 3101). After the last batch it reserves its estimate o
 row indices (lines 2925-2954), about 19 bytes per build row with `u32` indices, on top of the batches. It reserves
 the copy it concatenates the build batches into before making it, and trims the reservation once the batches are
 dropped (`concat_build_batches`, line 2985), so it briefly holds twice the build batches. It also reserves the
-join keys it computes from expressions (line 3296). Any of these `try_grow` calls can be refused. The error reaches the JVM as a
-`CometNativeException` saying `Additional allocation failed for HashJoinInput[0] ...`, and the task fails.
+join keys it computes from expressions (line 3296). Any of these `try_grow` calls can be refused. The error reaches
+the JVM as a `CometNativeException` saying `Additional allocation failed for HashJoinInput[0] ...`, and the task fails.
 
 Spark's own `ShuffledHashJoinExec` cannot spill either. `HashedRelation` is built against the task memory manager
 and fails when it is short. Spark avoids this by planning a shuffled hash join only when asked to, by a hint or
@@ -316,7 +316,8 @@ each probe row with hundreds of build rows: its tasks take 179 s on average as a
 spilling hash join and over 1,000 s as a hash join without spilling. DataFusion tracks the hash join's cost in
 [apache/datafusion#17494]. A DataFusion reproduction with q72's shape, 16 partitions of about 4M build rows with
 100 rows a key, takes about 60 s with the hash join and 12 s with the sort-merge join on DataFusion 55.2 and on
-its main branch at the time, and 17.5 s with the hash join of [apache/datafusion#26447], which stores each key's build rows together.
+its main branch at the time, and 17.5 s with the hash join of [apache/datafusion#26447], which stores each key's
+build rows together.
 
 Spark's statistics cannot show this at planning time: without column statistics there are no distinct key
 counts, and even those would not show how many probe rows match. The run does, through metrics that the inner
