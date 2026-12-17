@@ -19,7 +19,7 @@ statement
 CREATE TABLE test_log(d double) USING parquet
 
 statement
-INSERT INTO test_log VALUES (1.0), (2.718281828459045), (10.0), (0.5), (NULL), (cast('NaN' as double)), (cast('Infinity' as double)), (0.0), (-1.0)
+INSERT INTO test_log VALUES (1.0), (2.718281828459045), (10.0), (0.5), (NULL), (cast('NaN' as double)), (cast('Infinity' as double)), (0.0), (cast('-0.0' as double)), (-1.0)
 
 query tolerance=1e-6
 SELECT ln(d) FROM test_log
