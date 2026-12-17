@@ -323,6 +323,10 @@ The following scenarios will fall back to the JVM Iceberg reader:
 - Scans where no schema in the table's history gives a partition source or equality-delete key a
   name that the scan's other columns don't use (every task of a native scan must give such a
   column the same name)
+- Local (`file`) data or delete file locations that carry a URL host, such as `file://host/a/b/c`.
+  The native reader opens local files by their raw path, so it would read the host as the first
+  path segment and open a different file. A location with no host is read natively: `file:/a/b/c`
+  and `file:///a/b/c` both resolve to the path `/a/b/c`
 
 The cases in which the native reader returns different results from Spark, or fails where Spark
 succeeds, without falling back are listed under [Known Issues](#known-issues).
