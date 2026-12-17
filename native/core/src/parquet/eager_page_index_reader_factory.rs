@@ -551,6 +551,7 @@ struct FileConversionCheck {
     options: SparkParquetOptions,
     row_filters: bool,
     max_decimal_precision: u8,
+    flat_decimals: Option<HashMap<String, (i32, i32)>>,
 }
 
 impl FileConversionCheck {
@@ -565,6 +566,7 @@ impl FileConversionCheck {
             .max()
             .unwrap_or(0);
         Self {
+            flat_decimals: flat_decimal_types(&required, &options),
             required,
             options,
             row_filters,
@@ -574,13 +576,10 @@ impl FileConversionCheck {
 
     // The largest requested precision bounds which updaters might be missing.
     // The adapter resolves the actual pairs by name or field id, including nested leaves.
-    fn needs_decimal_descriptor(&self, index: usize, column: &ColumnDescPtr) -> bool {
+    fn needs_decimal_descriptor(&self, column: &ColumnDescPtr) -> bool {
         let precision = self.max_decimal_precision;
-        if precision == 0 {
-            return false;
-        }
         if column.converted_type() != ConvertedType::DECIMAL {
-            return is_repeated_integer(column);
+            return precision > 0 && is_repeated_integer(column);
         }
         let check_width = !self.options.allow_type_promotion;
         let needs_check = match column.physical_type() {
@@ -593,17 +592,51 @@ impl FileConversionCheck {
             PhysicalType::BYTE_ARRAY => return true,
             _ => false,
         };
-        if !needs_check || self.options.use_field_id || column.path().parts().len() != 1 {
+        if !needs_check || column.path().parts().len() != 1 {
             return needs_check;
         }
-        // Most flat scans preserve file order. Only skip an exact name and type
-        // match; a different order or a folded name goes through the resolver.
-        !self.required.fields().get(index).is_some_and(|field| {
-            field.name() == column.name()
-                && matches!(field.data_type(), DataType::Decimal128(p, s)
-                    if i32::from(*p) == column.type_precision() && i32::from(*s) == column.type_scale())
-        })
+        let Some(decimals) = &self.flat_decimals else {
+            return true;
+        };
+        if !can_match_exactly(column.name(), self.options.case_sensitive) {
+            return true;
+        }
+        decimals
+            .get(column.name())
+            .is_some_and(|&requested| requested != (column.type_precision(), column.type_scale()))
     }
+}
+
+// A container request (e.g. ARRAY<INT> over a stored decimal) can need the
+// descriptor for its error even if no decimal was requested. Leave nested,
+// ID and case-folded matches to the full resolver.
+fn flat_decimal_types(
+    schema: &Schema,
+    options: &SparkParquetOptions,
+) -> Option<HashMap<String, (i32, i32)>> {
+    if options.use_field_id {
+        return None;
+    }
+    let mut decimals = HashMap::new();
+    for field in schema.fields() {
+        if field.data_type().is_nested() {
+            return None;
+        }
+        if let DataType::Decimal128(p, s) = field.data_type() {
+            if !can_match_exactly(field.name(), options.case_sensitive) {
+                return None;
+            }
+            let requested = (i32::from(*p), i32::from(*s));
+            if decimals.insert(field.name().clone(), requested).is_some() {
+                return None;
+            }
+        }
+    }
+    Some(decimals)
+}
+
+fn can_match_exactly(name: &str, case_sensitive: bool) -> bool {
+    case_sensitive || (name.is_ascii() && !name.bytes().any(|c| c.is_ascii_uppercase()))
 }
 
 // The repeated group in an integer list read as decimals can be `bag` instead of `list`.
@@ -857,10 +890,10 @@ impl AsyncFileReader for EagerPageIndexReader {
                 let columns = file.schema_descr().columns();
                 let defer_at_read = check.row_filters || columns.iter().any(is_nanos_timestamp);
                 let needs_check = defer_at_read
-                    || columns.iter().enumerate().any(|(index, column)| {
+                    || columns.iter().any(|column| {
                         column.self_type().get_basic_info().repetition()
                             == parquet::basic::Repetition::REPEATED
-                            || check.needs_decimal_descriptor(index, column)
+                            || check.needs_decimal_descriptor(column)
                     });
                 if !needs_check {
                     return Ok(metadata);
@@ -1827,6 +1860,7 @@ mod tests {
                 OPTIONAL INT32 id;
                 OPTIONAL FIXED_LEN_BYTE_ARRAY(4) d (DECIMAL(9,2));
                 OPTIONAL BINARY b (DECIMAL(9,2));
+                OPTIONAL INT64 wide (DECIMAL(9,2));
             }",
         )
         .unwrap();
@@ -1842,13 +1876,23 @@ mod tests {
         let d = Field::new("d", DataType::Decimal128(9, 2), true);
         let b = Field::new("b", DataType::Decimal128(9, 2), true);
         let matching = check(vec![id.clone(), d.clone(), b.clone()]);
-        assert!(!check(vec![id.clone()]).needs_decimal_descriptor(1, &parquet.column(1)));
-        assert!(!matching.needs_decimal_descriptor(1, &parquet.column(1)));
-        assert!(matching.needs_decimal_descriptor(2, &parquet.column(2)));
+        assert!(!check(vec![id.clone()]).needs_decimal_descriptor(&parquet.column(1)));
+        let list = DataType::List(Arc::new(Field::new_list_field(DataType::Int32, true)));
+        assert!(
+            check(vec![Field::new("d", list, true)]).needs_decimal_descriptor(&parquet.column(1))
+        );
+        assert!(!matching.needs_decimal_descriptor(&parquet.column(1)));
+        assert!(!check(vec![d.clone()]).needs_decimal_descriptor(&parquet.column(1)));
+        assert!(matching.needs_decimal_descriptor(&parquet.column(2)));
+        assert!(
+            !check(vec![d.clone().with_name("wide")]).needs_decimal_descriptor(&parquet.column(3))
+        );
+        assert!(check(vec![d.clone().with_name("D")]).needs_decimal_descriptor(&parquet.column(1)));
         let changed = d.with_data_type(DataType::Decimal128(9, 3));
-        assert!(check(vec![id.clone(), changed.clone()])
-            .needs_decimal_descriptor(1, &parquet.column(1)));
-        assert!(check(vec![changed, b, id]).needs_decimal_descriptor(1, &parquet.column(1)));
+        assert!(
+            check(vec![id.clone(), changed.clone()]).needs_decimal_descriptor(&parquet.column(1))
+        );
+        assert!(check(vec![changed, b, id]).needs_decimal_descriptor(&parquet.column(1)));
     }
 
     #[test]
@@ -1886,7 +1930,7 @@ mod tests {
                 let required = Arc::new(Schema::new(vec![requested.clone()]));
                 let check = FileConversionCheck::new(Arc::clone(&required), options.clone(), false);
                 if rejected && !promote {
-                    assert!(check.needs_decimal_descriptor(id - 1, &parquet.column(id - 1)));
+                    assert!(check.needs_decimal_descriptor(&parquet.column(id - 1)));
                 }
                 let rejection = check_file_conversions(
                     required,

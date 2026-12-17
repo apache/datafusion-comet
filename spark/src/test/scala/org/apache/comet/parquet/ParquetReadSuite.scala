@@ -1808,14 +1808,17 @@ abstract class ParquetReadSuite extends CometTestBase {
     }
   }
 
-  testStandardAndLegacyModes("Parquet schema conversion: decimal scale widening") {
+  testStandardAndLegacyModes("Parquet schema conversion: decimal scale and shape") {
     withSQLConf(
       SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
-      SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true") {
+      SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true",
+      SQLConf.PARQUET_VECTORIZED_READER_NESTED_COLUMN_ENABLED.key -> "true",
+      SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "true") {
       withTempPath { dir =>
         val path = dir.getCanonicalPath
         withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
-          sql("SELECT 1.0 a, CAST(1.23 AS DECIMAL(17,2)) b, CAST(-1.23 AS DECIMAL(36,2)) c").write
+          sql(
+            "SELECT 1.0 a, CAST(1.23 AS DECIMAL(17,2)) b, CAST(-1.23 AS DECIMAL(36,2)) c, 1 id").write
             .parquet(path)
         }
         Seq("a decimal(3,2)", "b decimal(18,3)", "c decimal(37,3)").foreach { schema =>
@@ -1828,6 +1831,9 @@ abstract class ParquetReadSuite extends CometTestBase {
         checkSchemaConversion(
           spark.read.schema("a decimal(9,1), b decimal(18,2), c decimal(38,2)").parquet(path),
           rejected = false)
+        val wrongShape = spark.read.schema("a array<int>, id int").parquet(path)
+        checkSchemaConversion(wrongShape, rejected = true)
+        checkSchemaConversion(wrongShape.where("id = 2"), rejected = false)
       }
     }
   }
