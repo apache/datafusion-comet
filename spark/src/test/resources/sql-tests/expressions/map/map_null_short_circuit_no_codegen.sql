@@ -23,7 +23,6 @@
 
 -- Config: spark.sql.ansi.enabled=true
 -- Config: spark.sql.subexpressionElimination.enabled=true
--- Config: spark.sql.codegen.wholeStage=false
 -- Config: spark.sql.codegen.factoryMode=NO_CODEGEN
 
 statement
@@ -45,5 +44,6 @@ query expect_native(getmapvalue)
 SELECT max(m[CAST(s AS INT)]), max(m2[CAST(s AS INT)]) FROM map_null_short_circuit_no_codegen
 
 -- Where the map is not NULL, the key is evaluated and raises as in Spark
-query expect_error(CAST_INVALID_INPUT)
+query expect_error_class(CAST_INVALID_INPUT)
 SELECT m[CAST(s || 'x' AS INT)], m2[CAST(s || 'x' AS INT)] FROM map_null_short_circuit_no_codegen
+WHERE m IS NOT NULL
