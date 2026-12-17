@@ -222,6 +222,7 @@ ROUTING_CASES = [
             "iceberg_1_9",
             "iceberg_1_10",
             "iceberg_1_11",
+            "iceberg_1_12",
             "spark_4_2",
         },
     ),
@@ -242,6 +243,7 @@ ROUTING_CASES = [
             "iceberg_1_9",
             "iceberg_1_10",
             "iceberg_1_11",
+            "iceberg_1_12",
             "pyarrow_udf",
             "spark_4_2",
         },
@@ -263,6 +265,7 @@ ROUTING_CASES = [
             "iceberg_1_9",
             "iceberg_1_10",
             "iceberg_1_11",
+            "iceberg_1_12",
         },
     ),
     (
@@ -281,6 +284,7 @@ ROUTING_CASES = [
             "iceberg_1_9",
             "iceberg_1_10",
             "iceberg_1_11",
+            "iceberg_1_12",
         },
     ),
 ]
