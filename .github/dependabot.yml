@@ -53,6 +53,26 @@ updates:
         update-types:
           - "minor"
           - "patch"
+  - package-ecosystem: cargo
+    directory: "/native/comet-ballista"
+    schedule:
+      interval: weekly
+    target-branch: main
+    labels: [dependencies]
+    ignore:
+      # Ballista, DataFusion and datafusion-spark move to a new major together, by hand
+      - dependency-name: "ballista*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "datafusion*"
+        update-types: ["version-update:semver-major"]
+    groups:
+      all-cargo-deps:
+        applies-to: version-updates
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
