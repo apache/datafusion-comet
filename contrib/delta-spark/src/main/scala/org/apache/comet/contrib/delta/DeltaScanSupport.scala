@@ -252,7 +252,8 @@ object DeltaScanSupport {
       return Some("Native Delta scan does not support row index generation")
     }
 
-    // Mirror core's vectorized-reader compatibility gate.
+    // Delta uses the table schema and declines tables with type widening, so it does
+    // not need the extra check for user-specified decimal conversions in plain Parquet.
     if (!SQLConf.get.getConf(SQLConf.PARQUET_VECTORIZED_READER_ENABLED) &&
       !CometConf.COMET_SCAN_ALLOW_DISABLED_PARQUET_VECTORIZED_READER.get()) {
       return Some(

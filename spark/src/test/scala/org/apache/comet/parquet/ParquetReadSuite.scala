@@ -1857,6 +1857,53 @@ abstract class ParquetReadSuite extends CometTestBase {
     }
   }
 
+  test("Parquet schema conversion: unsigned integers and BINARY decimals") {
+    withSQLConf(
+      SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
+      SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true") {
+      withTempDir { dir =>
+        val path = new Path(dir.toURI.toString, "physical.parquet")
+        val schema = MessageTypeParser.parseMessageType("""message f {
+            | required INT32 a (UINT_8);
+            | required INT32 b (UINT_16);
+            | required INT32 c (UINT_32);
+            | required INT64 u (UINT_64);
+            | required BINARY d (DECIMAL(9,2));
+            |}""".stripMargin)
+        val writer = createParquetWriter(schema, path)
+        try {
+          val record = new SimpleGroup(schema)
+          record.add(0, 255)
+          record.add(1, 65535)
+          record.add(2, -1)
+          record.add(3, -1L)
+          record.add(4, Binary.fromConstantByteArray(Array(123.toByte)))
+          writer.write(record)
+        } finally {
+          writer.close()
+        }
+        for (field <- Seq(
+            "a decimal(10,0)",
+            "b decimal(10,0)",
+            "c decimal(10,0)",
+            "u decimal(21,0)",
+            "u decimal(22,2)")) {
+          checkSchemaConversion(spark.read.schema(field).parquet(path.toString), rejected = true)
+        }
+        if (!isSpark40Plus) {
+          for (precision <- Seq(9, 10)) {
+            checkSchemaConversion(
+              spark.read.schema(s"d decimal($precision,2)").parquet(path.toString),
+              rejected = true)
+          }
+        }
+        checkSchemaConversion(
+          spark.read.schema("u decimal(20,0), d decimal(19,2)").parquet(path.toString),
+          rejected = false)
+      }
+    }
+  }
+
   testStandardAndLegacyModes(
     "Parquet schema conversion: decimal precision across storage widths") {
     withSQLConf(
@@ -1881,6 +1928,74 @@ abstract class ParquetReadSuite extends CometTestBase {
             checkSchemaConversion(df, rejected)
             checkSchemaConversion(df.where("id = 100"), rejected = false)
           }
+        }
+      }
+    }
+  }
+
+  test("Parquet schema conversion: prune on the decimal column before validating it") {
+    withSQLConf(
+      SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
+      SQLConf.CASE_SENSITIVE.key -> "false",
+      SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true",
+      SQLConf.PARQUET_WRITE_LEGACY_FORMAT.key -> "false",
+      SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "true") {
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        sql("""SELECT CAST(1.23 AS DECIMAL(5,2)) D, CAST(1.23 AS DECIMAL(9,2)) W,
+              |       1 I, CAST(NULL AS DECIMAL(5,2)) N""".stripMargin).write.parquet(path)
+        for (pushdown <- Seq(false, true)) {
+          withSQLConf(
+            CometConf.COMET_PARQUET_ROW_FILTER_PUSHDOWN_ENABLED.key -> pushdown.toString) {
+            for ((name, dt, rejected) <- Seq(
+                ("d", "decimal(5,3)", true),
+                ("d", "decimal(7,4)", !isSpark40Plus),
+                ("i", "decimal(12,2)", !isSpark40Plus),
+                ("w", "decimal(10,2)", !isSpark40Plus))) {
+              withClue(s"$name $dt, pushdown=$pushdown: ") {
+                val df = spark.read.schema(s"$name $dt").parquet(path)
+                checkSchemaConversion(df.where(s"$name IS NULL"), rejected = false)
+                checkSchemaConversion(df.where(s"$name IS NOT NULL"), rejected)
+              }
+            }
+            val w = spark.read.schema("w decimal(10,2)").parquet(path)
+            checkSchemaConversion(w.where("w > 99.00"), rejected = false)
+            val n = spark.read.schema("n decimal(5,3)").parquet(path)
+            checkSchemaConversion(n.where("n IS NOT NULL"), rejected = false)
+          }
+        }
+      }
+    }
+  }
+
+  test("Parquet schema conversion: decimal field selected by ID after a rename") {
+    withSQLConf(
+      SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
+      SQLConf.PARQUET_FIELD_ID_READ_ENABLED.key -> "true",
+      SQLConf.PARQUET_FIELD_ID_WRITE_ENABLED.key -> "true",
+      SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true") {
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        sql("SELECT CAST(1.23 AS DECIMAL(5,2)) d")
+          .select(col("d").as("stored", withId(1)))
+          .write
+          .parquet(path)
+        def read(name: String, dt: DecimalType): DataFrame =
+          spark.read.schema(new StructType().add(name, dt, true, withId(1))).parquet(path)
+        checkSchemaConversion(read("renamed", DecimalType(6, 2)), rejected = false)
+        val renamed = read("renamed", DecimalType(7, 4))
+        if (isSpark40Plus) {
+          checkSchemaConversion(renamed, rejected = false)
+          checkSchemaConversion(read("renamed", DecimalType(5, 3)), rejected = true)
+        } else {
+          // Before SPARK-52267 Spark can reinterpret the unscaled digits after a rename.
+          // Compare with Spark's updater for the same field selected by its original name.
+          val expected = checkSparkAnswerMaybeThrows(read("stored", DecimalType(7, 4)))._1
+            .getOrElse(fail("Spark accepted the scale change"))
+          val plan = renamed.queryExecution.executedPlan
+          assert(collect(plan) { case s: CometNativeScanExec => s }.nonEmpty, plan.toString)
+          val actual = intercept[SparkException](renamed.collect())
+          assert(causeChain(actual).last.getMessage == causeChain(expected).last.getMessage)
         }
       }
     }
@@ -1932,19 +2047,18 @@ abstract class ParquetReadSuite extends CometTestBase {
               "d decimal(7,4), s struct<x:int>, t struct<x:decimal(7,4)>, w decimal(10,2), i decimal(12,2)")
             .parquet(path)
 
+        val narrow = spark.read.schema("d decimal(5,1), s struct<x:int>").parquet(path)
         for (df <- Seq(
             read().select("d", "s"),
             read().select("t"),
-            read().select("w", "i", "s"))) {
-          if (isSpark40Plus) {
-            checkSchemaConversion(df, rejected = false)
-          } else {
-            checkSparkAnswerAndFallbackReason(
-              df,
-              s"${SQLConf.PARQUET_VECTORIZED_READER_NESTED_COLUMN_ENABLED.key}=false")
-          }
+            read().select("w", "i", "s"),
+            narrow)) {
+          checkSparkAnswerAndFallbackReason(
+            df,
+            s"${SQLConf.PARQUET_VECTORIZED_READER_NESTED_COLUMN_ENABLED.key}=false")
         }
         checkSchemaConversion(read().select("d"), rejected = !isSpark40Plus)
+        checkSchemaConversion(narrow.select("d"), rejected = true)
         checkSchemaConversion(read().select("s"), rejected = false)
         withSQLConf(SQLConf.PARQUET_VECTORIZED_READER_NESTED_COLUMN_ENABLED.key -> "true") {
           checkSchemaConversion(read().select("t"), rejected = !isSpark40Plus)

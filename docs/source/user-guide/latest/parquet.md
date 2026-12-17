@@ -37,7 +37,6 @@ described in [Supported Data Sources](datasources.md#supported-storages).
 
 The following features are not supported and cause Comet to fall back to Spark:
 
-- Decimals encoded in binary format.
 - Scans configured for Parquet modular encryption that read a timestamp inside an array, including
   through nested structs or maps. Falling back to Spark avoids the INT96 overflow in legacy lists
   described under [Reads that differ from Spark](#reads-that-differ-from-spark). Comet checks the
@@ -60,7 +59,7 @@ The following features are not supported and cause Comet to fall back to Spark:
   Comet's Parquet scan does not use Spark's `FileScanRDD`, so these functions cannot populate their values.
 - No support for `ignoreMissingFiles` or `ignoreCorruptFiles` being set to `true`
 - `spark.sql.parquet.enableVectorizedReader=false`. Comet falls back to Spark because the
-  parquet-mr reader permits conversions that Spark's vectorized reader rejects. On Spark 3.5,
+  parquet-mr reader permits conversions that Spark's vectorized reader rejects.
   `spark.sql.parquet.enableNestedColumnVectorizedReader=false` also selects parquet-mr for the
   whole scan when the query reads a nested column. In that case Comet falls back if any requested
   column is or contains a decimal. Set `spark.comet.scan.allowDisabledParquetVectorizedReader=true`
@@ -128,10 +127,7 @@ A field that exists in the file but contains only NULL values is not a missing f
 
 ### Schema Mismatch Handling
 
-The issues in this subsection apply only when the requested read schema differs from the schema written
-to the Parquet file. They do **not** affect a plain `spark.read.parquet(path)` that infers the schema
-from file metadata, because in that case the requested schema and file schema match by construction.
-Schema mismatch happens in two real-world scenarios:
+The requested read schema can differ from the schema written to a Parquet file in two ways:
 
 1. The user provides an explicit read schema: `spark.read.schema(<schema>).parquet(path)` (or the
    equivalent DataFrame API).
@@ -142,7 +138,7 @@ Schema mismatch happens in two real-world scenarios:
 
 Spark's vectorized Parquet reader fully validates these conversions in `ParquetVectorUpdaterFactory.getUpdater`
 and throws `SchemaColumnConvertNotSupportedException` for unsupported pairs. Comet's Parquet scan
-mirrors that validation in its schema adapter; the entries below are the remaining gaps.
+mirrors that validation in its schema adapter.
 
 Comet follows Spark's vectorized Parquet reader when you request a decimal:
 
@@ -150,11 +146,14 @@ Comet follows Spark's vectorized Parquet reader when you request a decimal:
   `INT32` can widen to at most 9 digits and one stored as `INT64` to at most 18. For example,
   reading `DECIMAL(9,2)` as `DECIMAL(10,2)` fails for `INT32` but succeeds for the
   `FIXED_LEN_BYTE_ARRAY` encoding used by Spark's legacy writer. Reading a signed integer without
-  a decimal annotation as a decimal fails regardless of the requested precision.
+  a decimal annotation as a decimal fails regardless of the requested precision. A decimal stored
+  as variable-length `BINARY` requires a requested precision above 18, even if Spark infers the
+  schema from the file.
 - **Spark 4.0 and later** allow the scale to increase if the precision increases by at least as
   much. For example, `DECIMAL(5,2)` can widen to `DECIMAL(7,4)`. A signed integer can be read as
   a decimal if the requested precision minus scale is at least 10 for `INT32` or 20 for `INT64`.
 
+The only unsigned integer conversion to decimal is `UINT_64` to `DECIMAL(20,0)`.
 Spark 4.0 also added support for `INT32 → INT64`, `FLOAT → DOUBLE`, `INT32 → DOUBLE` and
 `TimestampLTZ → TimestampNTZ`.
 
@@ -397,6 +396,14 @@ With `spark.comet.write.parquet.enabled=true`:
 
 ### Differences that are not Comet bugs
 
+- **Reading a renamed decimal field by id before Spark 4.0.1.** Spark's vectorized reader can
+  match a field by id but look up its requested type by name. It can then reinterpret `1.23` as
+  `0.0123` when reading `DECIMAL(5,2)` as `DECIMAL(7,4)`
+  ([SPARK-52267](https://issues.apache.org/jira/browse/SPARK-52267)). Comet validates the
+  conversion against the matched file field, just as it does when the names agree.
+- **Variable-length `BINARY` decimals.** When reading a `DECIMAL(9,2)` stored as `BINARY` as
+  `DECIMAL(9,2)` or `DECIMAL(10,2)`, Spark 4.1.3's vectorized reader can fail with a
+  `NullPointerException`. Comet reads the decimal values.
 - **Small decimals stored as `INT64` with dictionary encoding.** When you read a
   `DECIMAL(9,2)` stored this way as `DECIMAL(10,2)`, Spark's vectorized reader can fail with
   `UnsupportedOperationException` from `PlainLongDictionary`. Comet and Spark's parquet-mr

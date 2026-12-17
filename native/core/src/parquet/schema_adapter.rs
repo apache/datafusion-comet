@@ -32,7 +32,7 @@ use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, Result as DataFusionResult};
-use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::expressions::{CastExpr, Column, IsNotNullExpr, IsNullExpr};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::ColumnarValue;
 use datafusion::scalar::ScalarValue;
@@ -320,8 +320,13 @@ fn spark_catalog_name(dt: &DataType) -> String {
 fn parquet_primitive_name(dt: &DataType) -> &'static str {
     match dt {
         DataType::Boolean => "BOOLEAN",
-        DataType::Int8 | DataType::Int16 | DataType::Int32 => "INT32",
-        DataType::Int64 => "INT64",
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32 => "INT32",
+        DataType::Int64 | DataType::UInt64 => "INT64",
         DataType::Float32 => "FLOAT",
         DataType::Float64 => "DOUBLE",
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Binary | DataType::LargeBinary => "BINARY",
@@ -450,7 +455,7 @@ fn check_leaf_conversion(
     field: &Field,
     footer: Option<&SchemaDescriptor>,
 ) -> DataFusionResult<ConversionCheck> {
-    if physical_type == target_type {
+    if physical_type == target_type && !(footer.is_some() && target_type.is_decimal()) {
         return Ok(ConversionCheck::Accept);
     }
     // Only the temporary footer schema has trusted ordinals. A file's ARROW:schema
@@ -589,6 +594,9 @@ fn spark_has_updater(
                 return options.allow_type_promotion && digits >= 10;
             }
             DataType::Int64 => return options.allow_type_promotion && digits >= 20,
+            DataType::UInt8 | DataType::UInt16 | DataType::UInt32 => return false,
+            // Spark's UnsignedLongUpdater only supports the inferred decimal type.
+            DataType::UInt64 => return (*p, *s) == (20, 0),
             _ => {}
         }
     }
@@ -1166,7 +1174,10 @@ impl PhysicalExprAdapter for SparkPhysicalExprAdapter {
                 // - CometCastColumnExpr (for Struct/List/Map, uses spark_parquet_convert)
                 // - Spark Cast (for simple scalar types)
                 rewritten
-                    .transform(|e| self.replace_with_spark_cast(e))
+                    .transform_down_up(
+                        |e| self.physical_decimal_null_check(e),
+                        |e| self.replace_with_spark_cast(e),
+                    )
                     .data()?
             }
             Err(e) => {
@@ -1191,6 +1202,42 @@ impl PhysicalExprAdapter for SparkPhysicalExprAdapter {
 }
 
 impl SparkPhysicalExprAdapter {
+    fn physical_name<'a>(&'a self, name: &'a str) -> &'a str {
+        self.logical_to_physical_names
+            .as_ref()
+            .and_then(|names| names.get(name))
+            .map_or(name, String::as_str)
+    }
+
+    // Spark pushes null predicates to the stored column before it asks for a decimal
+    // updater. A cast or RejectOnNonEmpty would hide the column's null statistics
+    // from DataFusion. Validation still applies when surviving pages are read.
+    fn physical_decimal_null_check(
+        &self,
+        expr: Arc<dyn PhysicalExpr>,
+    ) -> DataFusionResult<Transformed<Arc<dyn PhysicalExpr>>> {
+        let arg = if let Some(is_null) = expr.downcast_ref::<IsNullExpr>() {
+            is_null.arg()
+        } else if let Some(not_null) = expr.downcast_ref::<IsNotNullExpr>() {
+            not_null.arg()
+        } else {
+            return Ok(Transformed::no(expr));
+        };
+        if let Some(cast) = arg.downcast_ref::<CastExpr>() {
+            if cast.has_explicit_metadata()
+                && cast.cast_type().is_decimal()
+                && cast.expr().is::<Column>()
+            {
+                let source = cast.expr().data_type(&self.physical_file_schema)?;
+                if source.is_decimal() || source.is_integer() {
+                    let child = Arc::clone(cast.expr());
+                    return Ok(Transformed::yes(expr.with_new_children(vec![child])?));
+                }
+            }
+        }
+        Ok(Transformed::no(expr))
+    }
+
     /// Check if any Column references multiple physical fields under the configured fold.
     /// Only the columns actually referenced trigger the error (not the whole schema).
     fn check_duplicate_columns(&self, expr: &Arc<dyn PhysicalExpr>) -> DataFusionResult<()> {
@@ -1344,7 +1391,7 @@ impl SparkPhysicalExprAdapter {
                         match check_field_conversion(
                             physical_field,
                             logical_field.data_type(),
-                            physical_field.name(),
+                            self.physical_name(physical_field.name()),
                             &self.parquet_options,
                             self.footer.as_deref(),
                         )? {
@@ -1444,7 +1491,8 @@ impl SparkPhysicalExprAdapter {
             // place blocks DataFusion's pruning-predicate analyzer from
             // recognizing the column reference, defeating row-group / page-index
             // stats pruning.
-            if physical_type == target_type {
+            let identity = physical_type == target_type;
+            if identity && !(self.footer.is_some() && target_type.is_decimal()) {
                 return Ok(Transformed::yes(child));
             }
 
@@ -1455,7 +1503,7 @@ impl SparkPhysicalExprAdapter {
             match check_field_conversion(
                 &input_field,
                 target_type,
-                input_field.name(),
+                self.physical_name(input_field.name()),
                 &self.parquet_options,
                 self.footer.as_deref(),
             )? {
@@ -1467,6 +1515,20 @@ impl SparkPhysicalExprAdapter {
                         rejected,
                     )?));
                 }
+            }
+
+            if identity {
+                return Ok(Transformed::yes(child));
+            }
+
+            // Same-scale precision widening is exact. Keep the cast visible to
+            // statistics pruning before the footer guard rejects a width crossing.
+            if !self.parquet_options.allow_type_promotion
+                && matches!((physical_type, target_type),
+                    (DataType::Decimal128(p, s), DataType::Decimal128(q, t))
+                    if s == t && ((*p <= 9 && *q > 9) || (*p <= 18 && *q > 18)))
+            {
+                return Ok(Transformed::no(expr));
             }
 
             // Leave DataFusion's `CastExpr` in place for a pure structural narrowing instead

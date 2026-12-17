@@ -253,10 +253,9 @@ case class CometScanRule(session: SparkSession)
       withFallbackReason(scanExec, rootPathReason.get)
       return None
     }
-    // Spark selects parquet-mr for the whole scan when it cannot vectorize a requested
-    // nested column. On Spark 3.5 this permits scale changes even for a decimal sibling.
-    val needsRowDecimalReader = !COMET_SCHEMA_EVOLUTION_ENABLED &&
-      !conf.parquetVectorizedReaderNestedColumnEnabled &&
+    // A nested projection can select parquet-mr for the whole scan. It permits
+    // decimal narrowing even for a top-level sibling (SPARK-34212).
+    val needsRowDecimalReader = !conf.parquetVectorizedReaderNestedColumnEnabled &&
       SupportLevel.containsType(scanExec.requiredSchema, classOf[DecimalType]) &&
       !r.fileFormat.supportBatch(
         session,

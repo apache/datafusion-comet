@@ -577,12 +577,7 @@ impl FileConversionCheck {
     fn needs_decimal_descriptor(&self, column: &ColumnDescPtr) -> bool {
         let precision = self.max_decimal_precision;
         if column.converted_type() != ConvertedType::DECIMAL {
-            return precision > 0
-                && column.max_rep_level() > 0
-                && matches!(
-                    column.physical_type(),
-                    PhysicalType::INT32 | PhysicalType::INT64
-                );
+            return precision > 0 && is_repeated_integer(column);
         }
         let check_width = !self.options.allow_type_promotion;
         match column.physical_type() {
@@ -595,6 +590,15 @@ impl FileConversionCheck {
             _ => false,
         }
     }
+}
+
+// The repeated group in an integer list read as decimals can be `bag` instead of `list`.
+fn is_repeated_integer(column: &ColumnDescPtr) -> bool {
+    column.max_rep_level() > 0
+        && matches!(
+            column.physical_type(),
+            PhysicalType::INT32 | PhysicalType::INT64
+        )
 }
 
 /// Mark the ephemeral schema used by the conversion check, never the shared footer cache
@@ -627,12 +631,7 @@ fn mark_parquet_leaves(schema: &Schema, parquet: &SchemaDescriptor) -> Schema {
                 });
                 let nanos = column.is_some_and(is_nanos_timestamp);
                 let decimal = column.is_some_and(|c| {
-                    c.converted_type() == ConvertedType::DECIMAL
-                        || (c.max_rep_level() > 0
-                            && matches!(
-                                c.physical_type(),
-                                PhysicalType::INT32 | PhysicalType::INT64
-                            ))
+                    c.converted_type() == ConvertedType::DECIMAL || is_repeated_integer(c)
                 });
                 if repeated || nanos || decimal || field.metadata().contains_key(DECIMAL_LEAF_KEY) {
                     let mut field = field.as_ref().clone();
@@ -1814,6 +1813,7 @@ mod tests {
                 OPTIONAL INT32 narrow (DECIMAL(9,2)) = 1;
                 OPTIONAL INT64 wide (DECIMAL(9,2)) = 2;
                 OPTIONAL FIXED_LEN_BYTE_ARRAY(4) legacy (DECIMAL(9,2)) = 3;
+                OPTIONAL BINARY bytes (DECIMAL(9,2)) = 4;
             }",
         )
         .unwrap();
@@ -1822,15 +1822,25 @@ mod tests {
         let marked = Arc::new(mark_parquet_leaves(&schema, &parquet));
         let mut options = SparkParquetOptions::new(EvalMode::Legacy, "UTC");
         options.use_field_id = true;
-        for (id, precision, rejected) in
-            [(1, 10, true), (2, 10, false), (2, 19, true), (3, 19, false)]
-        {
+        for (id, precision, rejected) in [
+            (1, 10, true),
+            (2, 10, false),
+            (2, 19, true),
+            (3, 19, false),
+            (4, 9, true),
+            (4, 19, false),
+        ] {
             let requested = Field::new("renamed", DataType::Decimal128(precision, 2), true)
                 .with_metadata([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())]);
             for promote in [false, true] {
                 options.allow_type_promotion = promote;
+                let required = Arc::new(Schema::new(vec![requested.clone()]));
+                let check = FileConversionCheck::new(Arc::clone(&required), options.clone(), false);
+                if rejected && !promote {
+                    assert!(check.needs_decimal_descriptor(&parquet.column(id - 1)));
+                }
                 let rejection = check_file_conversions(
-                    Arc::new(Schema::new(vec![requested.clone()])),
+                    required,
                     Arc::clone(&marked),
                     options.clone(),
                     Some(Arc::clone(&parquet)),
