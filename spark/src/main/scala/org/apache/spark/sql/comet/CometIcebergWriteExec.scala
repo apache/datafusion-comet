@@ -21,10 +21,10 @@ package org.apache.spark.sql.comet
 
 import java.util.concurrent.atomic.AtomicReference
 
-import org.apache.spark.{Partition, TaskContext}
+import org.apache.spark.{Partition, SparkContext, TaskContext}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.Attribute
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, NamedExpression}
 import org.apache.spark.sql.catalyst.expressions.AttributeSet
 import org.apache.spark.sql.catalyst.expressions.UnsafeProjection
 import org.apache.spark.sql.comet.execution.arrow.CometArrowStream
@@ -37,7 +37,7 @@ import org.apache.spark.util.TaskFailureListener
 
 import com.google.protobuf.CodedOutputStream
 
-import org.apache.comet.CometExecIterator
+import org.apache.comet.{CometExecIterator, CometShuffleBlockIterator}
 import org.apache.comet.iceberg.IcebergReflection
 import org.apache.comet.serde.OperatorOuterClass.Operator
 
@@ -58,7 +58,9 @@ import org.apache.comet.serde.OperatorOuterClass.Operator
  *   The JVM Iceberg write operator restored when Comet reverts a transition-heavy stage.
  * @param child
  *   Comet native child. The native plan imports its Arrow batches over FFI, or, when the child is
- *   a Comet shuffle that the plan reads with a `ShuffleScan`, decodes its shuffle blocks.
+ *   a Comet shuffle that the plan reads with a `ShuffleScan`, decodes its shuffle blocks. When
+ *   the child is a native Iceberg scan, or projections over one that only select its columns, the
+ *   plan runs the child's native plan itself (see `scanReadByWrite`).
  * @param output
  *   Commit-message output attributes copied from the JVM Iceberg write plan.
  * @param batchWrite
@@ -236,6 +238,27 @@ case class CometIcebergWriteExec(
 
   override def doExecuteColumnar(): RDD[ColumnarBatch] = {
     val schedulerProbe = IcebergSchedulerTestProbe.current
+    // The write's native plan runs the child's native plan itself, down to the scan's
+    // `IcebergScan` leaf (see `buildInputScan` in `CometIcebergNativeWrite`), so the child's own
+    // native block never runs.
+    if (CometExec.nativeLeaves(nativeOp).exists(_.hasIcebergScan)) {
+      val scan = CometIcebergWriteExec
+        .scanReadByWrite(child)
+        .getOrElse(
+          throw new IllegalStateException(
+            s"Native Iceberg write reads an IcebergScan, but its child is not one: $child"))
+      val (commonByKey, perPartitionByKey) = PlanDataInjector.findAllPlanData(child)
+      // The write's native tree is `IcebergWrite` over the child's, so the child's nodes line up
+      // with the child operators' own SQLMetrics, which nothing else updates now.
+      return new CometIcebergScanWriteRDD(
+        sparkContext,
+        nativeOp,
+        CometMetricNode(metrics, Seq(CometMetricNode.fromCometPlan(child))),
+        commonByKey,
+        perPartitionByKey,
+        scan.numPartitions,
+        schedulerProbe)
+    }
     val inputRDD = if (child.supportsColumnar) {
       child.executeColumnar()
     } else {
@@ -322,6 +345,26 @@ case class CometIcebergWriteExec(
 }
 
 object CometIcebergWriteExec {
+
+  /**
+   * The native Iceberg scan that a write over `plan` reads in its own native plan, when `plan` is
+   * the scan or projections over it that only select or rename its columns, such as the one Spark
+   * adds for `INSERT INTO ... SELECT *`. Such a plan needs nothing from the JVM while it runs but
+   * the scan's file tasks, which [[CometIcebergScanWriteRDD]] injects.
+   */
+  private[apache] def scanReadByWrite(plan: SparkPlan): Option[CometIcebergNativeScanExec] =
+    plan match {
+      case scan: CometIcebergNativeScanExec => Some(scan)
+      case project: CometProjectExec if project.projectList.forall(selectsColumn) =>
+        scanReadByWrite(project.child)
+      case _ => None
+    }
+
+  private def selectsColumn(expr: NamedExpression): Boolean = expr match {
+    case _: Attribute => true
+    case Alias(_: Attribute, _) => true
+    case _ => false
+  }
 
   // Local-executor test hook after the native output batch arrives but before the JVM decodes and
   // takes cleanup ownership of its locations. The callback is absent outside a scoped test.
@@ -448,13 +491,41 @@ private class CometIcebergWriteRDD(
     shuffleProbe.foreach(_.beforeInput())
     val (inputObjects, shuffleBlockIterators) =
       CometExecRDD.resolveInputObjects(Seq(input), Array(split), shuffleScanIndices, context)
+    CometIcebergWriteRDD.writeTask(
+      nativeOp,
+      inputObjects,
+      shuffleBlockIterators,
+      nativeMetrics,
+      numPartitions,
+      context)
+  }
+
+  override def clearDependencies(): Unit = {
+    super.clearDependencies()
+    input = null
+  }
+}
+
+private object CometIcebergWriteRDD {
+
+  /**
+   * Runs `plan` as one write task, on a copy stamped with the task's `partition_id` and
+   * `task_attempt_id`, which the native writer needs to name its files.
+   */
+  def writeTask(
+      plan: Operator,
+      inputObjects: Array[Object],
+      shuffleBlockIterators: Map[Int, CometShuffleBlockIterator],
+      nativeMetrics: CometMetricNode,
+      numPartitions: Int,
+      context: TaskContext): Iterator[ColumnarBatch] = {
     val partitionId = context.partitionId()
-    val icebergWrite = nativeOp.getIcebergWrite.toBuilder
+    val icebergWrite = plan.getIcebergWrite.toBuilder
       .setPartitionId(partitionId)
       .setTaskAttemptId(context.taskAttemptId())
       .build()
     val planBytes =
-      CometExec.serializeNativePlan(nativeOp.toBuilder.setIcebergWrite(icebergWrite).build())
+      CometExec.serializeNativePlan(plan.toBuilder.setIcebergWrite(icebergWrite).build())
     // Native side emits the per-task Avro `DataFile` blob and the locations it wrote, one Binary
     // column each (see `build_output_schema` in `iceberg_write.rs`).
     val numOutputCols = 2
@@ -468,9 +539,63 @@ private class CometIcebergWriteRDD(
       partitionId,
       shuffleBlockIterators = shuffleBlockIterators)
   }
+}
 
-  override def clearDependencies(): Unit = {
-    super.clearDependencies()
-    input = null
-  }
+/**
+ * Runs one native Iceberg write task per partition of the native Iceberg scan whose `IcebergScan`
+ * is the write plan's leaf, so the scan's batches reach the writer without leaving the plan. The
+ * scan's own native block does not run. Each task injects its partition's file tasks into the
+ * plan, as [[CometExecRDD]] does for a scan fused into any other native block.
+ */
+private class CometIcebergScanWriteRDD(
+    sc: SparkContext,
+    nativeOp: Operator,
+    nativeMetrics: CometMetricNode,
+    commonByKey: Map[String, Array[Byte]],
+    @transient perPartitionByKey: Map[String, Array[PartitionPlanData]],
+    numPartitions: Int,
+    probe: Option[IcebergSchedulerTestProbe])
+    extends RDD[ColumnarBatch](sc, Nil) {
+
+  require(
+    perPartitionByKey.values.forall(_.length == numPartitions),
+    s"The scan's file tasks must cover its $numPartitions partitions, got " +
+      perPartitionByKey.map { case (key, data) => s"$key -> ${data.length}" }.mkString(", "))
+
+  // The plan is the same for every task, so tasks share its parsed form (see `parseBasePlan`).
+  private val basePlan = CometExec.serializeNativePlan(nativeOp)
+  private val basePlanFingerprint = PlanDataInjector.planFingerprint(basePlan)
+  private val sqlConf = CapturedSQLConf.capture()
+
+  override protected def getPartitions: Array[Partition] =
+    Array.tabulate[Partition](numPartitions) { idx =>
+      new CometExecPartition(
+        idx,
+        Array.empty,
+        perPartitionByKey.map { case (key, data) => key -> data(idx) })
+    }
+
+  override def compute(split: Partition, context: TaskContext): Iterator[ColumnarBatch] =
+    sqlConf.withConf {
+      // The probe is test-only. As for a shuffle the plan reads itself, there is no `afterInput`,
+      // because the JVM never sees the rows.
+      probe.foreach(_.beforeInput())
+      // Before the iterator, so this listener runs after its close has published the final scan
+      // metrics, which feed the task's input metrics as they would for the scan's own block.
+      Option(context).foreach(nativeMetrics.reportScanInputMetrics)
+      val partitionBytes = split.asInstanceOf[CometExecPartition].planDataByKey.map {
+        case (key, data) => key -> data.bytes
+      }
+      val plan = PlanDataInjector.injectPlanData(
+        PlanDataInjector.parseBasePlan(basePlan, basePlanFingerprint),
+        commonByKey,
+        partitionBytes)
+      CometIcebergWriteRDD.writeTask(
+        plan,
+        Array.empty,
+        Map.empty,
+        nativeMetrics,
+        numPartitions,
+        context)
+    }
 }

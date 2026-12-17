@@ -37,6 +37,7 @@ import org.json4s.{DefaultFormats, Formats}
 import org.json4s.jackson.JsonMethods.parse
 
 import org.apache.hadoop.fs.{Path => HadoopPath}
+import org.apache.iceberg.{Table => IcebergTable}
 import org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.parquet.hadoop.metadata.ParquetMetadata
 import org.apache.parquet.hadoop.util.HadoopInputFile
@@ -48,7 +49,7 @@ import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.Attribute
-import org.apache.spark.sql.comet.{CometExec, CometIcebergWriteExec, CometMergeRowsExec, IcebergCommitExec, IcebergSchedulerTestProbe, IcebergWriteExec}
+import org.apache.spark.sql.comet.{CometExec, CometIcebergNativeScanExec, CometIcebergWriteExec, CometMergeRowsExec, IcebergCommitExec, IcebergSchedulerTestProbe, IcebergWriteExec}
 import org.apache.spark.sql.connector.catalog.InMemoryTableCatalog
 import org.apache.spark.sql.connector.write.{BatchWrite, DataWriterFactory, PhysicalWriteInfo, Write, WriterCommitMessage}
 import org.apache.spark.sql.execution.{ColumnarToRowTransition, LeafExecNode, SparkPlan}
@@ -69,7 +70,8 @@ private case class ReportedWrite(
     writer: String,
     node: String,
     reasons: Seq[String],
-    failed: Boolean)
+    failed: Boolean,
+    input: Option[String])
 
 class CometIcebergWriteActionSuite
     extends CometTestBase
@@ -1303,6 +1305,180 @@ class CometIcebergWriteActionSuite
           s"$name: data file record counts differ between direct read on and off: " +
             fileRecordCounts)
       }
+    }
+  }
+
+  test("native acceleration: a write over a native Iceberg scan reads the scan's files itself") {
+    assumeNativeAcceleration()
+    withIcebergCatalog { _ =>
+      val columns = "id BIGINT, s STRING, d DOUBLE, st STRUCT<a: INT, b: STRING>, " +
+        "arr ARRAY<INT>, m MAP<STRING, INT>, dt DATE, ts TIMESTAMP, dec DECIMAL(12, 3), " +
+        "bin BINARY, b BOOLEAN"
+      // A split per file, so the scan has a partition per file and every write task gets its own
+      // file tasks.
+      spark.sql(
+        s"CREATE TABLE $catalog.$ns.scan_src ($columns) USING iceberg " +
+          "TBLPROPERTIES ('read.split.target-size'='1')")
+      spark.sql(s"""
+        INSERT INTO $catalog.$ns.scan_src
+        SELECT /*+ REPARTITION(4) */ id,
+          CASE WHEN id % 7 = 0 THEN NULL
+            WHEN id % 5 = 0 THEN CONCAT('日本語-', CAST(id AS STRING))
+            WHEN id % 3 = 0 THEN CONCAT('é😀-', CAST(id AS STRING))
+            ELSE CONCAT('s', CAST(id AS STRING)) END,
+          CASE id % 11 WHEN 0 THEN NULL WHEN 1 THEN CAST('NaN' AS DOUBLE) WHEN 2 THEN -0.0D
+            ELSE id / 3.0 END,
+          IF(id % 13 = 0, NULL,
+            NAMED_STRUCT('a', CAST(id AS INT), 'b', IF(id % 2 = 0, NULL, CAST(id AS STRING)))),
+          IF(id % 17 = 0, NULL, ARRAY(CAST(id AS INT), NULL)),
+          IF(id % 19 = 0, NULL, MAP(CAST(id AS STRING), CAST(id AS INT))),
+          IF(id % 23 = 0, NULL, DATE_ADD(DATE '1970-01-01', CAST(id * 7 AS INT))),
+          IF(id % 29 = 0, NULL, TIMESTAMP_MICROS(id * 1000003)),
+          IF(id % 37 = 0, NULL, CAST(CAST(id AS DECIMAL(12, 3)) / 7 AS DECIMAL(12, 3))),
+          IF(id % 41 = 0, NULL, CAST(CONCAT('b', CAST(id AS STRING)) AS BINARY)),
+          IF(id % 43 = 0, NULL, id % 2 = 0)
+        FROM range(0, 2000)""")
+      val expected = spark.sql(s"SELECT * FROM $catalog.$ns.scan_src").collect().toSeq
+
+      // (case, filter, whether the write may run the scan in its plan, the write's leaf). Spark puts
+      // a projection that only selects the columns between the scan and the write, which the
+      // write's plan runs along with the scan. The filter adds a `CometFilter`, so that write still
+      // reads its input through an FFI `Scan`.
+      val cases = Seq(
+        ("direct", "", true, "ICEBERG_SCAN"),
+        ("ffi", "", false, "SCAN"),
+        ("filtered", "WHERE id >= 0", true, "SCAN"))
+      val fileRecordCounts = for {
+        adaptive <- Seq(true, false)
+        (name, filter, scanInPlan, expectedLeaf) <- cases
+      } yield {
+        val table = s"scan_${name}_$adaptive"
+        spark.sql(
+          s"CREATE TABLE $catalog.$ns.$table ($columns) USING iceberg " +
+            "TBLPROPERTIES ('write.distribution-mode'='none')")
+        var snapshot: WriteSnapshot = null
+        val reported = reportedWrites {
+          snapshot = withNativeEnabled {
+            captureWrite(table) {
+              withSQLConf(
+                SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+                CometConf.COMET_ICEBERG_WRITE_SCAN_IN_PLAN_ENABLED.key -> scanInPlan.toString) {
+                spark.sql(
+                  s"INSERT INTO $catalog.$ns.$table SELECT * FROM $catalog.$ns.scan_src $filter")
+              }
+            }
+          }
+        }
+        assert(
+          snapshot.snapshotDelta == 1L,
+          s"$table: expected 1 commit, got ${snapshot.snapshotDelta}")
+        val writes = snapshot.plans.flatMap { plan =>
+          collectWithSubqueries(plan) { case write: CometIcebergWriteExec => write }
+        }
+        val leaves =
+          writes.map(write => CometExec.nativeLeaves(write.nativeOp).map(_.getOpStructCase.name))
+        assert(
+          leaves == Seq(Seq(expectedLeaf)),
+          s"$table: expected the write to read its input with $expectedLeaf, got $leaves. " +
+            s"Plans:\n${snapshot.plans.mkString("\n--\n")}")
+        assert(
+          reported.map(_.input) == Seq(Some(expectedLeaf.toLowerCase(java.util.Locale.ROOT))),
+          s"$table: reported $reported")
+        // The scan's metrics still arrive when the write's plan reads the scan's files.
+        val scanRows = writes.flatMap(_.collect { case scan: CometIcebergNativeScanExec =>
+          scan.metrics("output_rows").value
+        })
+        assert(scanRows == Seq(expected.length.toLong), s"$table: scan output rows $scanRows")
+        checkAnswer(spark.table(s"$catalog.$ns.$table"), expected)
+        spark
+          .sql(s"SELECT record_count FROM $catalog.$ns.$table.files ORDER BY record_count")
+          .collect()
+          .map(_.getLong(0))
+          .toSeq
+      }
+      // One file per source file, whichever way the write read them.
+      assert(
+        fileRecordCounts.distinct.length == 1 && fileRecordCounts.head.length == 4,
+        s"data file record counts differ between the cases: $fileRecordCounts")
+    }
+  }
+
+  // A write that runs the native Iceberg scan in its own plan gets the scan's errors from the
+  // input's Tokio task rather than over FFI. A source file that is gone fails the scan after the
+  // writer has finished files of the rows it read before, which the task deletes, and the write
+  // fails with the same error as when it reads the scan over FFI.
+  test("native acceleration: a scan failure in the write's plan fails and cleans up like FFI") {
+    assumeNativeAcceleration()
+    withIcebergCatalog { _ =>
+      createTable("lost_src", partitionSpec = "")
+      (0 until 2).foreach { i =>
+        coalesceInsert("lost_src", (i * 10000 until (i + 1) * 10000).map(n => (n, s"r$n", 1.0)))
+      }
+      val targets = Seq("lost_control", "lost_in_plan", "lost_ffi")
+      targets.foreach { table =>
+        createTable(
+          table,
+          partitionSpec = "",
+          properties =
+            Some("'write.target-file-size-bytes'='1', 'write.distribution-mode'='none'"))
+        coalesceInsert(table, Seq((-1, "seed", 0.0)))
+      }
+      def insert(table: String, scanInPlan: Boolean): (Seq[SparkPlan], Option[Exception]) =
+        withNativeEnabled {
+          withSessionConf(
+            CometConf.COMET_ICEBERG_WRITE_SCAN_IN_PLAN_ENABLED.key -> Some(scanInPlan.toString),
+            // One file at a time, in the order of the task's file tasks.
+            CometConf.COMET_ICEBERG_DATA_FILE_CONCURRENCY_LIMIT.key -> Some("1")) {
+            captureFailedPlans(spark) {
+              spark.sql(s"INSERT INTO $catalog.$ns.$table SELECT * FROM $catalog.$ns.lost_src")
+            }
+          }
+        }
+      // Control: with every file present, the rows of one source file roll into several files.
+      assert(insert("lost_control", scanInPlan = true)._2.isEmpty)
+      assert(parquetFiles(dataDir("lost_control")).size > 3)
+
+      val tasks = loadIcebergTable(spark, catalog, ns, "lost_src")
+        .asInstanceOf[IcebergTable]
+        .newScan()
+        .planTasks()
+      val order =
+        try tasks.asScala.toSeq.map(_.files().asScala.toSeq.map(_.file().location()))
+        finally tasks.close()
+      assert(order.size == 1 && order.head.size == 2, s"expected one task of two files: $order")
+      val lost = order.head(1)
+      val lostName = lost.substring(lost.lastIndexOf('/') + 1)
+      val lostUri = new java.net.URI(lost)
+      Files.delete((if (lostUri.getScheme == null) new File(lost) else new File(lostUri)).toPath)
+
+      val inPlan = insert("lost_in_plan", scanInPlan = true)
+      val ffi = insert("lost_ffi", scanInPlan = false)
+      Seq(("lost_in_plan", inPlan, "ICEBERG_SCAN"), ("lost_ffi", ffi, "SCAN")).foreach {
+        case (table, (plans, error), leaf) =>
+          assert(error.isDefined, s"$table: the write did not fail")
+          val leaves = plans.flatMap(plan =>
+            collectWithSubqueries(plan) { case write: CometIcebergWriteExec =>
+              CometExec.nativeLeaves(write.nativeOp).map(_.getOpStructCase.name)
+            })
+          assert(leaves == Seq(Seq(leaf)), s"$table: the write read its input with $leaves")
+          // The seed's file is the only one left, and the only one the manifests reference.
+          val referenced = spark
+            .sql(s"SELECT file_path FROM $catalog.$ns.$table.files")
+            .collect()
+            .map(row => row.getString(0).substring(row.getString(0).lastIndexOf('/') + 1))
+            .toSet
+          val onDisk = parquetFiles(dataDir(table)).map(path => new File(path).getName)
+          assert(referenced.size == 1 && onDisk == referenced, s"$table: $onDisk on disk")
+          assertRows(table, Seq(-1))
+      }
+      def rootCause(error: Option[Exception]): (Class[_], String) = {
+        val cause = exceptionChain(error.get).last
+        (cause.getClass, cause.getMessage)
+      }
+      assert(
+        rootCause(inPlan._2) == rootCause(ffi._2),
+        s"in the write's plan: ${inPlan._2.get}\nover FFI: ${ffi._2.get}")
+      assert(rootCause(inPlan._2)._2.contains(lostName), s"the error names no $lostName")
     }
   }
 
@@ -5418,6 +5594,10 @@ class CometIcebergWriteActionSuite
       }
       val expectedWriters = Seq("native", "jvm", "jvm", "spark")
       assert(writes.map(_.writer) == expectedWriters, writes.mkString("\n"))
+      // Only a native write has a native plan whose input to record.
+      assert(
+        writes.map(_.input.isDefined) == Seq(true, false, false, false),
+        writes.mkString("\n"))
       assert(writes(1).reasons.exists(_.contains("only parquet")))
       assert(writes.last.node == "AppendData")
       assert(writes.forall(!_.failed))
@@ -5508,7 +5688,8 @@ class CometIcebergWriteActionSuite
             (w \ "writer").extract[String],
             (w \ "node").extract[String],
             (w \ "reasons").extract[Seq[String]],
-            (w \ "failed").extract[Boolean])
+            (w \ "failed").extract[Boolean],
+            (w \ "input").extractOpt[String])
         }
     }
     writes
