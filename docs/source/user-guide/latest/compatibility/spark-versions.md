@@ -30,12 +30,6 @@ of the versioning policy.
 
 Spark 3.5.9 is supported with Java 17 and Scala 2.12/2.13.
 
-### Known Limitations
-
-- **Parquet decimal conversions**: Comet accepts some integer-to-decimal reads and decimal
-  precision increases that Spark 3.5's vectorized reader rejects.
-  See [Schema Mismatch Handling](../parquet.md#schema-mismatch-handling) for examples.
-
 ## Spark 4.0
 
 Spark 4.0.4 is supported with Java 17/21 and Scala 2.13.

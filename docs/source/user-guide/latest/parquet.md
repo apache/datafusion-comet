@@ -144,11 +144,19 @@ Spark's vectorized Parquet reader fully validates these conversions in `ParquetV
 and throws `SchemaColumnConvertNotSupportedException` for unsupported pairs. Comet's Parquet scan
 mirrors that validation in its schema adapter; the entries below are the remaining gaps.
 
-Spark 3.5's vectorized Parquet reader requires the requested decimal scale to match the stored
-scale. Spark 4.0 and later allow the scale to increase if the precision increases by at least as
-much. For example, reading `DECIMAL(5,2)` as `DECIMAL(7,4)` with the vectorized reader fails on
-Spark 3.5 and succeeds on Spark 4.0 and later. Spark 4.0 also added support for `INT32 → INT64`,
-`FLOAT → DOUBLE`, `INT32 → DOUBLE` and `TimestampLTZ → TimestampNTZ`.
+Comet follows Spark's vectorized Parquet reader when you request a decimal:
+
+- **Spark 3.5** requires the same scale and at least the stored precision. A decimal stored as
+  `INT32` can widen to at most 9 digits and one stored as `INT64` to at most 18. For example,
+  reading `DECIMAL(9,2)` as `DECIMAL(10,2)` fails for `INT32` but succeeds for the
+  `FIXED_LEN_BYTE_ARRAY` encoding used by Spark's legacy writer. Reading a signed integer without
+  a decimal annotation as a decimal fails regardless of the requested precision.
+- **Spark 4.0 and later** allow the scale to increase if the precision increases by at least as
+  much. For example, `DECIMAL(5,2)` can widen to `DECIMAL(7,4)`. A signed integer can be read as
+  a decimal if the requested precision minus scale is at least 10 for `INT32` or 20 for `INT64`.
+
+Spark 4.0 also added support for `INT32 → INT64`, `FLOAT → DOUBLE`, `INT32 → DOUBLE` and
+`TimestampLTZ → TimestampNTZ`.
 
 - **Conversion errors precede pushed row filters**. Empty files and files whose row groups or
   pages are all pruned read without decode-time conversion errors. When row-filter pushdown is
@@ -159,10 +167,6 @@ Spark 3.5 and succeeds on Spark 4.0 and later. Spark 4.0 also added support for 
   writer, Comet uses the file's column path and physical type, including `FIXED_LEN_BYTE_ARRAY`
   for small decimals. For other elements Comet assumes Spark's standard `list` group name,
   so the path can differ for legacy or custom LIST encodings.
-- **Spark 3.5 decimal conversions**. Comet can read a `DECIMAL(9,2)` stored as `INT32` as
-  `DECIMAL(10,2)`, or a `DECIMAL(18,2)` stored as `INT64` as `DECIMAL(19,2)`. It can also read
-  an unannotated `INT32` as `DECIMAL(12,2)` or `INT64` as `DECIMAL(22,2)`. Spark 3.5's vectorized
-  reader rejects these conversions.
 
 ### Read Error Wrapping
 

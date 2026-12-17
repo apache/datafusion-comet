@@ -1832,6 +1832,60 @@ abstract class ParquetReadSuite extends CometTestBase {
     }
   }
 
+  test("Parquet schema conversion: signed integers read as decimals") {
+    withSQLConf(
+      SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
+      SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true") {
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        Seq((Int.MinValue, Long.MinValue), (Int.MaxValue, Long.MaxValue))
+          .toDF("i", "l")
+          .write
+          .parquet(path)
+        for (field <- Seq(
+            "i decimal(10,0)",
+            "i decimal(12,2)",
+            "l decimal(20,0)",
+            "l decimal(22,2)")) {
+          withClue(field) {
+            checkSchemaConversion(
+              spark.read.schema(field).parquet(path),
+              rejected = !isSpark40Plus)
+          }
+        }
+      }
+    }
+  }
+
+  testStandardAndLegacyModes(
+    "Parquet schema conversion: decimal precision across storage widths") {
+    withSQLConf(
+      SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
+      SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true",
+      SQLConf.PARQUET_VECTORIZED_READER_NESTED_COLUMN_ENABLED.key -> "true",
+      SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "true") {
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+          sql("""SELECT 1 id, CAST(-1.23 AS DECIMAL(9,2)) d, CAST(1.23 AS DECIMAL(18,2)) e,
+                |       array(CAST(1.23 AS DECIMAL(9,2)), NULL) a, array(1, NULL) i""".stripMargin).write
+            .parquet(path)
+        }
+        val rejected = !isSpark40Plus && !SQLConf.get.writeLegacyParquetFormat
+        checkSchemaConversion(
+          spark.read.schema("i array<decimal(12,2)>").parquet(path),
+          rejected = !isSpark40Plus)
+        for (field <- Seq("d decimal(10,2)", "e decimal(19,2)", "a array<decimal(10,2)>")) {
+          withClue(field) {
+            val df = spark.read.schema(s"id int, $field").parquet(path)
+            checkSchemaConversion(df, rejected)
+            checkSchemaConversion(df.where("id = 100"), rejected = false)
+          }
+        }
+      }
+    }
+  }
+
   testStandardAndLegacyModes("Parquet schema conversion: decimal errors after pruning") {
     withSQLConf(
       SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
@@ -1869,14 +1923,19 @@ abstract class ParquetReadSuite extends CometTestBase {
       withTempPath { dir =>
         val path = dir.getCanonicalPath
         sql("""SELECT CAST(1.23 AS DECIMAL(5,2)) d, named_struct('x', 1) s,
-              |       named_struct('x', CAST(1.23 AS DECIMAL(5,2))) t""".stripMargin).write
+              |       named_struct('x', CAST(1.23 AS DECIMAL(5,2))) t,
+              |       CAST(1.23 AS DECIMAL(9,2)) w, 1 i""".stripMargin).write
           .parquet(path)
         def read(): DataFrame =
           spark.read
-            .schema("d decimal(7,4), s struct<x:int>, t struct<x:decimal(7,4)>")
+            .schema(
+              "d decimal(7,4), s struct<x:int>, t struct<x:decimal(7,4)>, w decimal(10,2), i decimal(12,2)")
             .parquet(path)
 
-        for (df <- Seq(read().select("d", "s"), read().select("t"))) {
+        for (df <- Seq(
+            read().select("d", "s"),
+            read().select("t"),
+            read().select("w", "i", "s"))) {
           if (isSpark40Plus) {
             checkSchemaConversion(df, rejected = false)
           } else {
