@@ -53,13 +53,12 @@
 //! the join: Comet's `fair_unified` pool limits each consumer that can spill to a share of what the
 //! consumers that cannot spill leave. So the join hands what it reserved for the sort's start to
 //! the pool, and starts the sort on its first probe batch while the rest of the probe input waits
-//! (see [`ProbeSort::try_start`]). Only once the sort holds what it needs, and can spill, does the
-//! join drop its hash table. The join reserves the sort's start before handing it over, so that a
-//! refusal of the task's total leaves the join free to try again at its next batch. A refusal that
-//! reaches the sort then comes from its share, which under `fair_unified` the sort splits with the
-//! join's own consumer for as long as the join runs. So a join whose sort is refused carries on as
-//! a hash join without trying again, and a spilled pair whose sort is refused is joined as a hash
-//! join.
+//! (see [`ProbeSort::try_start`]). The join reserves the sort's start before handing it over, so
+//! that a refusal of the task's total leaves the join free to try again at its next batch. A
+//! refusal that reaches the sort then comes from its share, which under `fair_unified` the sort
+//! splits with the join's own consumer for as long as the join runs. So when the sort is refused, a
+//! hash join over the same build side joins the rest of the probe input without trying again, and
+//! a spilled pair whose sort is refused is joined as a hash join.
 
 use std::fmt::Debug;
 use std::mem::size_of;
@@ -188,16 +187,15 @@ struct HandoffState {
     /// sort of the probe side reserves to start on the probe batch the join switches before.
     sort_memory: MemoryReservation,
     build_sort_bytes: usize,
-    /// Set once the join has switched.
-    sort: Option<StartedSort>,
-    /// Set once the pool has refused the sort of the probe side its start.
-    refused: bool,
+    /// Set once the join has switched: the probe batch it switched before, and what the sort of
+    /// the probe side reserves to start on it.
+    switched: Option<(RecordBatch, usize)>,
 }
 
 impl ProbeHandoff {
     /// Returns the handoff, and the stream for the inner join to read `input` through. The join
     /// switches only once `sort_memory` has reserved `build_sort_bytes` and what `probe_sort`
-    /// needs to start, and `probe_sort` has started.
+    /// needs to start.
     pub(super) fn new(
         input: SendableRecordBatchStream,
         fallback: SortMergeFallback,
@@ -212,8 +210,7 @@ impl ProbeHandoff {
                 progress: None,
                 sort_memory,
                 build_sort_bytes,
-                sort: None,
-                refused: false,
+                switched: None,
             }),
             fallback,
             probe_sort,
@@ -230,16 +227,40 @@ impl ProbeHandoff {
         self.state.lock().progress = progress;
     }
 
-    /// The probe input that the inner join left unread when it switched, sorted, and the memory
-    /// reserved for sorting its build side, or None if it did not switch.
-    pub(super) fn take_switched_input(
-        &self,
-    ) -> Option<(SendableRecordBatchStream, MemoryReservation)> {
+    /// The probe input that the inner join left unread when it switched, or None if it did not
+    /// switch.
+    pub(super) fn take_switched_input(&self) -> Option<SwitchedInput> {
         let mut state = self.state.lock();
-        let sort = state.sort.take()?;
-        let input = state.input.take()?;
-        Some((sort.finish(input), state.sort_memory.take()))
+        let (first, start_bytes) = state.switched.take()?;
+        let rest = state.input.take()?;
+        Some(SwitchedInput {
+            first,
+            rest,
+            sort_memory: state.sort_memory.take(),
+            start_bytes,
+        })
     }
+}
+
+/// The probe input that an inner join left unread when it switched, and what the handoff reserved
+/// for the switch.
+pub(super) struct SwitchedInput {
+    /// The probe batch the join switched before, which the sort of the probe side starts on.
+    pub(super) first: RecordBatch,
+    pub(super) rest: SendableRecordBatchStream,
+    /// `build_sort_bytes`, and `start_bytes` for the sort of the probe side to start.
+    pub(super) sort_memory: MemoryReservation,
+    pub(super) start_bytes: usize,
+}
+
+/// `first` and then `rest`.
+pub(super) fn prepend(
+    first: RecordBatch,
+    rest: SendableRecordBatchStream,
+) -> SendableRecordBatchStream {
+    let schema = rest.schema();
+    let input = futures::stream::once(futures::future::ready(Ok(first))).chain(rest);
+    Box::pin(RecordBatchStreamAdapter::new(schema, input))
 }
 
 /// The inner join's view of a [`ProbeHandoff`]: the probe input, which ends early at a batch
@@ -254,7 +275,7 @@ impl Stream for HandoffStream {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let mut state = self.handoff.state.lock();
-        if state.sort.is_some() {
+        if state.switched.is_some() {
             return Poll::Ready(None);
         }
         let Some(input) = state.input.as_mut() else {
@@ -270,7 +291,6 @@ impl Stream for HandoffStream {
         };
         // A batch without rows reserves nothing in the sort, so it cannot test the sort's start.
         let switch = batch.num_rows() > 0
-            && !state.refused
             && state
                 .progress
                 .as_ref()
@@ -286,19 +306,8 @@ impl Stream for HandoffStream {
         )? {
             return Poll::Ready(Some(Ok(batch)));
         }
-        // The sort reserves its start itself, while the hash table is still held.
-        state.sort_memory.shrink(start_bytes);
-        match probe_sort.try_start(batch.clone())? {
-            Some(sort) => {
-                state.sort = Some(sort);
-                Poll::Ready(None)
-            }
-            None => {
-                state.sort_memory.free();
-                state.refused = true;
-                Poll::Ready(Some(Ok(batch)))
-            }
-        }
+        state.switched = Some((batch, start_bytes));
+        Poll::Ready(None)
     }
 }
 

@@ -1281,7 +1281,7 @@ fn join_progress(probe_rows: usize, matches: usize) -> MetricsSet {
 
 /// An inner join switches only once it has reserved the memory to sort its build side, and to
 /// sort the probe batch it switches before, and reads its probe input on until then. The probe
-/// side's sort then holds what it reserved to start, and the handoff what sorts the build side.
+/// side's sort then starts in what the handoff reserved for it.
 #[tokio::test]
 async fn sort_merge_fallback_waits_for_memory() -> Result<()> {
     let probe = table(3000, FEW_KEYS, 29);
@@ -1311,7 +1311,7 @@ async fn sort_merge_fallback_waits_for_memory() -> Result<()> {
         let (handoff, mut join_input) = ProbeHandoff::new(
             input,
             SortMergeFallback::always(),
-            probe_sort,
+            probe_sort.clone(),
             memory,
             build_sort_bytes,
         );
@@ -1321,13 +1321,19 @@ async fn sort_merge_fallback_waits_for_memory() -> Result<()> {
             joined += batch.num_rows();
         }
         match handoff.take_switched_input() {
-            Some((rest, memory)) => {
+            Some(input) => {
                 assert!(switches);
-                assert_eq!(memory.size(), build_sort_bytes);
+                assert_eq!(input.start_bytes, batch);
+                assert_eq!(input.sort_memory.size(), build_sort_bytes + batch);
+                assert_eq!(pool.reserved(), build_sort_bytes + batch);
+                input.sort_memory.shrink(input.start_bytes);
+                let sort = probe_sort
+                    .try_start(input.first)?
+                    .expect("the sort starts in what the handoff released");
                 assert_eq!(pool.reserved(), build_sort_bytes + batch);
                 // The pool is full, so the sort reads the rest of the input in what this releases.
-                drop(memory);
-                let rest: Vec<RecordBatch> = rest.try_collect().await?;
+                drop(input.sort_memory);
+                let rest: Vec<RecordBatch> = sort.finish(input.rest).try_collect().await?;
                 assert_eq!(joined, 0);
                 assert_eq!(rest.iter().map(RecordBatch::num_rows).sum::<usize>(), total);
             }

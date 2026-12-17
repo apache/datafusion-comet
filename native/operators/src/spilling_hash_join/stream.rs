@@ -41,8 +41,8 @@ use parking_lot::Mutex;
 use super::bloom::KeyFilter;
 use super::chunked::ChunkedPair;
 use super::fallback::{
-    sort_memory, sort_merge_join, JoinProgress, ProbeHandoff, ProbeSort, SortMergeFallback,
-    SortedBuild,
+    prepend, sort_memory, sort_merge_join, JoinProgress, ProbeHandoff, ProbeSort,
+    SortMergeFallback, SortedBuild, SwitchedInput,
 };
 use super::memory::{
     hash_buffer_bytes, try_reserve, BudgetPool, BuildMemory, BuildMemoryEstimator,
@@ -274,6 +274,16 @@ fn add_to_filter(
     Ok(())
 }
 
+/// An inner join that may switch to a sort-merge join.
+struct Watched {
+    handoff: Arc<ProbeHandoff>,
+    /// Its build side.
+    build: RecordBatch,
+    /// Its budget, with which a hash join over the same build side replaces it if the pool refuses
+    /// the sort of the probe side its start.
+    budget: usize,
+}
+
 /// Joins one partition.
 pub(super) struct Driver {
     spec: Arc<JoinSpec>,
@@ -320,8 +330,8 @@ pub(super) struct Driver {
     /// When an inner join switches to a sort-merge join, or None if this join never does.
     fallback: Option<SortMergeFallback>,
     probe_sort: ProbeSort,
-    /// The probe input and the build side of the running inner join, if it may switch.
-    watched: Option<(Arc<ProbeHandoff>, RecordBatch)>,
+    /// The running inner join, if it may switch.
+    watched: Option<Watched>,
     /// Set once an inner join has switched, after which spilled pairs whose build side fits in
     /// memory are joined by sort-merge joins too.
     sort_merge: bool,
@@ -473,9 +483,9 @@ impl Driver {
                         else {
                             unreachable!()
                         };
-                        if let Some((handoff, build)) = self.watched.take() {
-                            if let Some((probe, sort_memory)) = handoff.take_switched_input() {
-                                self.switch(build, probe, sort_memory, after)?;
+                        if let Some(watched) = self.watched.take() {
+                            if let Some(input) = watched.handoff.take_switched_input() {
+                                self.switch(watched, input, after)?;
                                 continue;
                             }
                         }
@@ -989,25 +999,45 @@ impl Driver {
         )?;
         let metrics = self.start_inner(join, budget, after)?;
         handoff.watch(JoinProgress::find(&metrics));
-        self.watched = Some((handoff, build));
+        self.watched = Some(Watched {
+            handoff,
+            build,
+            budget,
+        });
         Ok(())
     }
 
-    /// Joins `build` with `probe`, the probe input that an inner join over `build` left unread
-    /// when it switched, sorted, by a sort-merge join, and then carries on as `after` says.
-    /// `sort_memory` is what the handoff reserved for sorting `build`.
-    fn switch(
-        &mut self,
-        build: RecordBatch,
-        probe: SendableRecordBatchStream,
-        sort_memory: MemoryReservation,
-        after: After,
-    ) -> Result<()> {
+    /// Joins the build side of `watched`, an inner join that switched, with `input`, the probe
+    /// input it left unread, by a sort-merge join, and then carries on as `after` says. The sort of
+    /// the probe side starts only now, after the inner join has emitted every row it held, because
+    /// its merge memory, which cannot spill, would shrink the share of a sort above the join before
+    /// that sort could spill. If the pool refuses the sort its start, a hash join over the same
+    /// build side joins `input` instead, and does not switch.
+    fn switch(&mut self, watched: Watched, input: SwitchedInput, after: After) -> Result<()> {
+        let Watched { build, budget, .. } = watched;
+        let SwitchedInput {
+            first,
+            rest,
+            sort_memory,
+            start_bytes,
+        } = input;
+        // The sort reserves its start itself.
+        sort_memory.shrink(start_bytes);
+        let Some(sort) = self.probe_sort.try_start(first.clone())? else {
+            drop(sort_memory);
+            // The pool granted the hashes to the first build of this table, so the second is
+            // accounted without being refused.
+            self.concat.resize(hash_buffer_bytes(build.num_rows()));
+            let build = batches_stream(self.spec.build_schema(), vec![build]);
+            let join = self.inner_join(build, prepend(first, rest))?;
+            self.start_inner(join, budget, after)?;
+            return Ok(());
+        };
         self.concat.free();
         self.sort_merge = true;
         // The inner join has dropped its hash table, and the build side is sorted in the memory
         // reserved for the table and by the handoff.
-        self.run_sort_merge(build, probe, sort_memory, 0, after)
+        self.run_sort_merge(build, sort.finish(rest), sort_memory, 0, after)
     }
 
     /// Sorts the row indices of `build`, which stays held until the sort-merge join of it with

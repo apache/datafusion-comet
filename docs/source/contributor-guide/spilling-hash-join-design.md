@@ -347,13 +347,17 @@ the same way. Without that memory the join carries on as a hash join, and tries 
 
 The sort reserves for consumers of its own, so the pool can refuse it what it granted the join. Under
 `fair_unified`, the sort's merge memory cannot spill, and the sort's first batch is limited to a share of what that
-leaves, which it splits with the join's consumer. So the handoff releases the merge memory and the first batch's
-share of what it reserved, and starts the sort on that batch while the inner join still holds its hash table: the
-sort reads the batch, reserves for it, and then waits for the rest of the probe input. Only once the sort holds its
-reservations, after which it can spill, does the join switch and drop its table. If the pool refuses the sort, the
-handoff drops it, releases the rest of what it reserved, and gives the batch to the inner join, which carries on as a
-hash join without trying again. The handoff reserved the sort's start itself before handing it over, so a refusal
-of the task's total stops there, and the join tries again at its next batch. A refusal that reaches the sort comes
+leaves, which it splits with the join's consumer. So the operator releases the merge memory and the first batch's
+share of what the handoff reserved, and starts the sort on that batch: the sort reads the batch, reserves for it,
+and then waits for the rest of the probe input. The sort starts only once the inner join has ended its output,
+because a `HashJoinExec` emits the rows it still holds when its probe input ends. A sort above the join reserves
+for those rows, and the probe sort's merge memory would shrink that sort's share before it holds a batch it could
+spill. If the pool refuses the probe sort, the operator drops it, releases the rest of what the handoff reserved,
+and a hash join over the same build batch, in the memory the inner join was granted, joins the rest of the probe
+input from that batch on, without trying again. It builds the hash table again, which costs less than the quarter
+of the probe time that the switch waits for. The handoff reserved the sort's start itself before handing it over,
+so a refusal of the task's total stops there, and the join tries again at its next batch. A refusal that reaches
+the sort comes
 from its share: under `fair_unified`, what the consumers that cannot spill leave, divided among the consumers that
 can, which include the join's own consumer for as long as the join runs. The sort gets about half of that, the
 share does not grow while the join carries on, and each try asks Spark for memory and gives it back. So under

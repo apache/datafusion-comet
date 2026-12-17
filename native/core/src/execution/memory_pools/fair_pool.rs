@@ -1517,4 +1517,133 @@ mod tests {
         // Guards against a vacuous pass: some of the joins switched.
         assert!(switched > 0, "no join switched");
     }
+
+    /// A hash join that switches emits the rows it still holds before the switch. The sort of
+    /// the probe side must not start, and take its merge memory out of the shares, until a sort
+    /// above the join has reserved them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sort_above_a_hash_join_that_switches_gets_its_input() {
+        use datafusion::common::{JoinSide, JoinType, NullEquality};
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::expressions::{BinaryExpr, Column};
+        use datafusion::physical_plan::joins::utils::{ColumnIndex, JoinFilter};
+        use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+        use datafusion_comet_operators::{
+            SortMergeFallback, SpillingHashJoinConfig, SpillingHashJoinExec,
+        };
+
+        let build_schema = Arc::new(Schema::new(vec![
+            Field::new("bk", DataType::Int64, false),
+            Field::new("tag", DataType::Utf8, false),
+            Field::new("payload", DataType::Utf8, false),
+        ]));
+        let probe_schema = Arc::new(Schema::new(vec![
+            Field::new("pk", DataType::Int64, false),
+            Field::new("threshold", DataType::Utf8, false),
+        ]));
+        let build = vec![RecordBatch::try_new(
+            Arc::clone(&build_schema),
+            vec![
+                int64s(std::iter::repeat_n(1, 16)),
+                Arc::new(StringArray::from_iter_values(
+                    (0..16).map(|_| "b".repeat(1024)),
+                )),
+                Arc::new(StringArray::from_iter_values(
+                    (0..16).map(|_| "p".repeat(7 * 1024)),
+                )),
+            ],
+        )
+        .unwrap()];
+        // Only the first 64 probe rows pass the filter, so the join emits 1,024 rows of 8 KiB,
+        // which it still holds when it switches.
+        let probe_batch = |key: i64, rows: std::ops::Range<usize>| {
+            RecordBatch::try_new(
+                Arc::clone(&probe_schema),
+                vec![
+                    int64s(rows.clone().map(|_| key)),
+                    Arc::new(StringArray::from_iter_values(rows.map(|row| {
+                        if row < 64 {
+                            "a"
+                        } else {
+                            "c"
+                        }
+                    }))),
+                ],
+            )
+            .unwrap()
+        };
+        let probe = vec![
+            probe_batch(1, 0..8192),
+            probe_batch(1, 8192..16384),
+            probe_batch(2, 16384..16385),
+        ];
+        let filter = JoinFilter::new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("tag", 0)),
+                Operator::Gt,
+                Arc::new(Column::new("threshold", 1)),
+            )),
+            vec![
+                ColumnIndex {
+                    index: 1,
+                    side: JoinSide::Left,
+                },
+                ColumnIndex {
+                    index: 1,
+                    side: JoinSide::Right,
+                },
+            ],
+            Arc::new(Schema::new(vec![
+                Field::new("tag", DataType::Utf8, false),
+                Field::new("threshold", DataType::Utf8, false),
+            ])),
+        );
+        let join = HashJoinExec::try_new(
+            MemorySourceConfig::try_new_exec(&[build], build_schema, None).unwrap(),
+            MemorySourceConfig::try_new_exec(&[probe], probe_schema, None).unwrap(),
+            vec![(
+                Arc::new(Column::new("bk", 0)) as _,
+                Arc::new(Column::new("pk", 0)) as _,
+            )],
+            Some(filter),
+            &JoinType::Inner,
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )
+        .unwrap();
+        // Switches before the third probe batch, whatever the timings.
+        let config = SpillingHashJoinConfig {
+            max_build_buffer_bytes: None,
+            sort_merge_fallback: Some(SortMergeFallback {
+                min_probe_rows: 16384,
+                ..SortMergeFallback::always()
+            }),
+        };
+        let join: Arc<dyn ExecutionPlan> = Arc::new(
+            SpillingHashJoinExec::try_new(&join, config)
+                .unwrap()
+                .unwrap(),
+        );
+        let plan = sort_on("bk", Arc::clone(&join));
+
+        let fake = FakeSpark::with(usize::MAX);
+        let output = try_collect_with(
+            plan,
+            pool(&fake, 48 * 1024 * 1024),
+            SessionConfig::new().with_batch_size(8192),
+        )
+        .await
+        .unwrap();
+        let rows: usize = output.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, 1024);
+        let metrics = join.metrics().unwrap().aggregate_by_name();
+        assert!(
+            metrics
+                .sum_by_name("sort_merge_joins")
+                .is_some_and(|joins| joins.as_usize() > 0),
+            "the join did not switch"
+        );
+    }
 }
