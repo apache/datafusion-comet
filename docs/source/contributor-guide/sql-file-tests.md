@@ -544,9 +544,31 @@ SELECT arr[idx] FROM test_get_array_item
 
 When the bug is fixed, remove the `ignore(...)` and restore the original query mode.
 
+## Recording Spark's answers as sqllogictest files
+
+Comet Unplugged (`native/comet-unplugged`) runs Spark SQL without Spark, so it can't compare its
+results with Spark's as the suite does. Instead, the suite can record Spark's answers as
+[sqllogictest](https://sqlite.org/sqllogictest/doc/trunk/about.wiki) files that Comet Unplugged's
+`sqllogictests` test runs. CI records them on every run, so they are not in the repository. To
+record them locally:
+
+```shell
+COMET_SQL_FILE_TEST_SLT_DIR=$PWD/native/comet-unplugged/tests/slt \
+  ./mvnw test -Dsuites="org.apache.comet.CometSqlFileTestSuite" -Dtest=none
+```
+
+With `COMET_SQL_FILE_TEST_SLT_DIR` set, the suite runs each file on Spark with Comet disabled and
+writes it to that directory, instead of checking Comet. Each `statement` becomes `statement ok`,
+each `query` a `query` with Spark's answer, and each `expect_error` or `expect_error_class` query a
+`statement error`. Queries in `ignore(...)` mode are left out, and so are the files under
+`iceberg/`, which need an Iceberg catalog. Spark's settings for the file, such as ANSI mode and the
+session time zone, go in the file's header. When a `ConfigMatrix` changes Spark's answers, each
+distinct set of answers gets its own file. Delete the directory first when test files have been
+renamed or removed.
+
 ## Architecture
 
-The test infrastructure consists of two Scala files:
+The test infrastructure consists of three Scala files:
 
 - **`SqlFileTestParser`** (`spark/src/test/scala/org/apache/comet/SqlFileTestParser.scala`) --
   Parses `.sql` files into a `SqlTestFile` data structure containing directives, statements,
@@ -555,5 +577,8 @@ The test infrastructure consists of two Scala files:
 - **`CometSqlFileTestSuite`** (`spark/src/test/scala/org/apache/comet/CometSqlFileTestSuite.scala`) --
   Discovers test files at suite initialization time, generates ScalaTest test cases for each
   file and config combination, and executes them using `CometTestBase` assertion methods.
+
+- **`SqlFileSlt`** (`spark/src/test/scala/org/apache/comet/SqlFileSlt.scala`) -- Writes a file's
+  statements and Spark's answers in sqllogictest format.
 
 Tables created in test files are automatically cleaned up after each test.

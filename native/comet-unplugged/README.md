@@ -65,6 +65,24 @@ Without `--scheduler`, `comet-sql` starts a scheduler and an executor in its own
 
 A Rust application gets the same session from `comet_unplugged::remote` or `comet_unplugged::standalone`.
 
+## Testing against Spark's answers
+
+The `sqllogictests` test runs Comet's SQL file tests (`spark/src/test/resources/sql-tests`) with Spark's answers,
+which `CometSqlFileTestSuite` records as sqllogictest files in `tests/slt` (see the
+[SQL file tests guide](../../docs/source/contributor-guide/sql-file-tests.md)). CI records them on every run and
+reports how many records pass in the job summary. The files are not in the repository: record them first to run the
+test locally.
+
+```shell
+cargo test --test sqllogictests                              # every file, with each file's passing records
+cargo test --test sqllogictests -- string/                   # files whose path contains string/, with each failure
+COMET_UNPLUGGED_SLT_VERBOSE=1 cargo test --test sqllogictests # the first line of every failure
+```
+
+The test fails only when a file can't be parsed or run, not when a record gives other results than Spark. The runner
+applies the Spark settings it has an equivalent for (ANSI mode, the session time zone and
+`spark.sql.mapKeyDedupPolicy`) and ignores the others, and runs `CREATE TABLE ... USING <format>` as a memory table.
+
 ## Differences from Spark
 
 - Tables are registered with DataFusion's `CREATE EXTERNAL TABLE`. Spark's `CREATE TABLE ... USING` is

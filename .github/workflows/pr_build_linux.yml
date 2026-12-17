@@ -458,11 +458,59 @@ jobs:
       - name: Rust test steps
         uses: ./.github/actions/rust-test
 
+  # Records Spark's answers to the SQL file tests (spark/src/test/resources/sql-tests) as
+  # sqllogictest files, for linux-test-comet-unplugged. They are generated on every run
+  # rather than committed, so they always match the .sql files.
+  linux-record-spark-slt:
+    needs: build-native
+    name: ubuntu-latest/record-spark-slt
+    if: ${{ !inputs.cache-refresh-only && inputs.profiles != 'nightly' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    container:
+      image: amd64/rust
+      env:
+        JAVA_TOOL_OPTIONS: '--add-exports=java.base/sun.nio.ch=ALL-UNNAMED --add-exports=java.base/sun.util.calendar=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED'
+    env:
+      COMET_SQL_FILE_TEST_SLT_DIR: /tmp/comet-unplugged-slt
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Rust & Java toolchain
+        uses: ./.github/actions/setup-builder
+        with:
+          rust-version: ${{ env.RUST_VERSION }}
+          jdk-version: 17
+
+      - name: Download native library
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          name: native-lib-linux
+          # Download to release/ since Maven's -Prelease expects libcomet.so there
+          path: native/target/release/
+
+      - name: Record Spark's answers
+        uses: ./.github/actions/java-test
+        with:
+          artifact_name: record-spark-slt-${{ github.run_id }}-${{ github.run_number }}-${{ github.run_attempt }}
+          suites: org.apache.comet.CometSqlFileTestSuite
+          skip-native-build: true
+
+      - name: Upload sqllogictest files
+        uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: comet-unplugged-slt
+          path: /tmp/comet-unplugged-slt
+          if-no-files-found: error
+          retention-days: 1
+
   # native/comet-unplugged, Spark SQL on Ballista, is a Cargo workspace of its
   # own on Ballista's DataFusion version, so linux-test-rust doesn't build it.
-  # This job does, and the lint job checks its formatting.
+  # This job does, and the lint job checks its formatting. Its sqllogictests
+  # test runs the files linux-record-spark-slt records and reports how many
+  # records pass, in the job summary.
   linux-test-comet-unplugged:
-    needs: lint
+    needs: [lint, linux-record-spark-slt]
     name: ubuntu-latest/comet-unplugged
     if: ${{ !inputs.cache-refresh-only && inputs.profiles != 'nightly' }}
     runs-on: ubuntu-24.04
@@ -477,6 +525,12 @@ jobs:
         with:
           rust-version: ${{ env.RUST_VERSION }}
           jdk-version: 17
+
+      - name: Download sqllogictest files
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          name: comet-unplugged-slt
+          path: native/comet-unplugged/tests/slt
 
       - name: Check Cargo clippy
         run: |

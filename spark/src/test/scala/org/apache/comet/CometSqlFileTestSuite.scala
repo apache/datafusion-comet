@@ -20,6 +20,8 @@
 package org.apache.comet
 
 import java.io.File
+import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.file.Files
 
 import scala.util.{Failure, Success, Try}
 
@@ -65,6 +67,13 @@ class CometSqlFileTestSuite extends CometTestBase with AdaptiveSparkPlanHelper {
       case _ => None
     }
   }
+
+  /**
+   * When set, each SQL file is run on Spark alone and written to this directory as a sqllogictest
+   * file with Spark's answers, instead of being checked against Comet. See [[SqlFileSlt]].
+   */
+  private val sltOutputDir: Option[File] =
+    sys.env.get("COMET_SQL_FILE_TEST_SLT_DIR").filter(_.nonEmpty).map(new File(_))
 
   private val testResourceDir = {
     val url = getClass.getClassLoader.getResource("sql-tests")
@@ -239,6 +248,86 @@ class CometSqlFileTestSuite extends CometTestBase with AdaptiveSparkPlanHelper {
             }
         }
       }
+    }
+  }
+
+  /**
+   * Runs a file on Spark with Comet disabled, returning its settings and sqllogictest records.
+   */
+  private def recordSlt(
+      relativePath: String,
+      file: SqlTestFile): (Seq[(String, String)], Seq[String]) = {
+    var recorded: (Seq[(String, String)], Seq[String]) = null
+    withFixtureConfigs(file) {
+      withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+        withTable(file.tables: _*) {
+          val conf = spark.sessionState.conf
+          val keys = (Seq(SQLConf.ANSI_ENABLED.key, SQLConf.SESSION_LOCAL_TIMEZONE.key) ++
+            file.configs.map(_._1).filter { key =>
+              key.startsWith("spark.sql.") && key != SQLConf.OPTIMIZER_EXCLUDED_RULES.key
+            }).distinct
+          val configs = keys.map(key => key -> conf.getConfString(key))
+          val records = file.records.flatMap { record =>
+            try {
+              record match {
+                case SqlStatement(sql, _) =>
+                  spark.sql(sql)
+                  Some(SqlFileSlt.statement(sql))
+                case SqlQuery(_, _: Ignore, _) => None
+                case SqlQuery(sql, _: ExpectError | _: ExpectErrorClass, line) =>
+                  assert(
+                    Try(spark.sql(sql).collect()).isFailure,
+                    s"$relativePath:$line: expected Spark to fail:\n$sql")
+                  Some(SqlFileSlt.error(sql))
+                case SqlQuery(sql, _, _) => Some(SqlFileSlt.query(spark.sql(sql), sql))
+              }
+            } catch {
+              case e: Exception =>
+                throw new RuntimeException(s"In SQL file $relativePath, recording $record", e)
+            }
+          }
+          recorded = (configs, records)
+        }
+      }
+    }
+    recorded
+  }
+
+  /**
+   * Writes one sqllogictest file per distinct set of Spark answers across the file's
+   * `ConfigMatrix`. Most matrices vary settings that don't change the answers, which gives one
+   * file. Otherwise the file names carry the settings that differ.
+   */
+  private def writeSlt(relativePath: String, parsed: SqlTestFile, dir: File): Unit = {
+    // Iceberg fixtures need an Iceberg catalog, and Spark's answers include their files' paths.
+    val reason = skipReason(parsed).orElse {
+      if (relativePath.startsWith("iceberg/")) Some("needs an Iceberg catalog") else None
+    }
+    reason match {
+      case Some(reason) => logInfo(s"SKIPPED ($reason): $relativePath")
+      case None =>
+        val combinations = configMatrix(parsed.configMatrix)
+        val recorded = combinations.map { matrixConfigs =>
+          matrixConfigs -> recordSlt(
+            relativePath,
+            parsed.copy(configs = parsed.configs ++ matrixConfigs))
+        }
+        val distinct = recorded.filter { case (matrixConfigs, (_, records)) =>
+          recorded.find(_._2._2 == records).map(_._1).contains(matrixConfigs)
+        }
+        val differing = parsed.configMatrix.map(_._1).filter { key =>
+          distinct.map(_._1.toMap.get(key)).distinct.size > 1
+        }
+        distinct.foreach { case (matrixConfigs, (configs, records)) =>
+          val suffix = differing
+            .map(key => s"${key.split('.').last}=${matrixConfigs.toMap.apply(key)}")
+            .map("." + _.replaceAll("[^A-Za-z0-9_=.-]", "_"))
+            .mkString
+          val target = new File(dir, relativePath.stripSuffix(".sql") + suffix + ".slt")
+          target.getParentFile.mkdirs()
+          val source = s"spark/src/test/resources/sql-tests/$relativePath"
+          Files.write(target.toPath, SqlFileSlt.file(source, configs, records).getBytes(UTF_8))
+        }
     }
   }
 
@@ -529,6 +618,8 @@ class CometSqlFileTestSuite extends CometTestBase with AdaptiveSparkPlanHelper {
       case Failure(error) =>
         // A malformed file must not prevent every other fixture from being registered.
         test(s"sql-file: $relativePath") { throw error }
+      case Success(parsed) if sltOutputDir.isDefined =>
+        test(s"slt: $relativePath") { writeSlt(relativePath, parsed, sltOutputDir.get) }
       case Success(parsed) =>
         val combinations = configMatrix(parsed.configMatrix)
 

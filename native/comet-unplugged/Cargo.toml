@@ -49,6 +49,11 @@ tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
+async-trait = "0.1"
+chrono = "0.4"
+futures = "0.3"
+regex = "1"
+sqllogictest = "0.29"
 tempfile = "3"
 
 [[bin]]
@@ -62,3 +67,8 @@ path = "src/bin/comet-executor.rs"
 [[bin]]
 name = "comet-sql"
 path = "src/bin/comet-sql.rs"
+
+[[test]]
+name = "sqllogictests"
+path = "tests/sqllogictests/main.rs"
+harness = false
