@@ -100,9 +100,9 @@ impl SparkHllSketch {
     }
 }
 
-/// DataSketches-Java sets the COMPACT flag only on HLL_4 images. An HLL_6 or HLL_8 register array
-/// has the same layout either way, so clearing the flag makes the bytes equal Spark's. HLL_4 keeps
-/// it because it marks the auxiliary exceptions as stored compactly.
+/// Among register images, DataSketches-Java sets the COMPACT flag only on HLL_4. An HLL_6 or HLL_8
+/// register array has the same layout either way, so the flag is cleared to match Spark's. HLL_4
+/// keeps it because it marks the auxiliary exceptions as stored compactly.
 fn spark_layout(mut bytes: Vec<u8>) -> Vec<u8> {
     const FLAGS: usize = 5;
     const COMPACT_FLAG: u8 = 0x08;
