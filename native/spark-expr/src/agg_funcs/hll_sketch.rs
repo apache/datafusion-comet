@@ -103,6 +103,8 @@ impl SparkHllSketch {
 /// Among register images, DataSketches-Java sets the COMPACT flag only on HLL_4. An HLL_6 or HLL_8
 /// register array has the same layout either way, so the flag is cleared to match Spark's. HLL_4
 /// keeps it because it marks the auxiliary exceptions as stored compactly.
+/// The curMin and numAtCurMin header fields of a union result can still differ from Java's
+/// (<https://github.com/apache/datafusion-comet/issues/8004>).
 fn spark_layout(mut bytes: Vec<u8>) -> Vec<u8> {
     const FLAGS: usize = 5;
     const COMPACT_FLAG: u8 = 0x08;
