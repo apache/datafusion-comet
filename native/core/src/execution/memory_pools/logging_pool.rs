@@ -113,6 +113,17 @@ impl MemoryPool for LoggingMemoryPool {
         }
     }
 
+    fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usize) {
+        info!(
+            "[Task {}] MemoryPool[{}].transfer({}, {})",
+            self.task_attempt_id,
+            from.consumer().name(),
+            to.consumer().name(),
+            bytes
+        );
+        self.pool.transfer(from, to, bytes);
+    }
+
     fn reserved(&self) -> usize {
         self.pool.reserved()
     }

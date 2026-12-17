@@ -142,6 +142,10 @@ impl MemoryPool for CometUnifiedMemoryPool {
         Ok(())
     }
 
+    /// Moves bytes the task holds from one consumer to another, which changes neither the task's
+    /// total nor what Spark granted.
+    fn transfer(&self, _: &MemoryReservation, _: &MemoryReservation, _: usize) {}
+
     fn reserved(&self) -> usize {
         self.used.load(Relaxed)
     }

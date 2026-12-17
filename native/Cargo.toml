@@ -89,6 +89,16 @@ iceberg = { git = "https://github.com/apache/iceberg-rust", rev = "219078c9d8d82
 iceberg-storage-opendal = { git = "https://github.com/apache/iceberg-rust", rev = "219078c9d8d82cdc431af77a430e07c8fe56bd65", features = ["opendal-memory", "opendal-fs", "opendal-s3", "opendal-gcs", "opendal-oss", "opendal-azdls", "opendal-hdfs-native"] }
 reqsign-core = "3"
 
+# DataFusion 56.0.0 with the `MemoryPool::transfer` of apache/datafusion#28316. Remove once Comet
+# is on a DataFusion release that has it (#7995).
+[patch.crates-io]
+datafusion = { git = "https://github.com/comphead/arrow-datafusion", branch = "memory-pool-transfer-56" }
+datafusion-datasource = { git = "https://github.com/comphead/arrow-datafusion", branch = "memory-pool-transfer-56" }
+datafusion-functions = { git = "https://github.com/comphead/arrow-datafusion", branch = "memory-pool-transfer-56" }
+datafusion-functions-nested = { git = "https://github.com/comphead/arrow-datafusion", branch = "memory-pool-transfer-56" }
+datafusion-physical-expr-adapter = { git = "https://github.com/comphead/arrow-datafusion", branch = "memory-pool-transfer-56" }
+datafusion-spark = { git = "https://github.com/comphead/arrow-datafusion", branch = "memory-pool-transfer-56" }
+
 [profile.release]
 debug = true
 overflow-checks = false
