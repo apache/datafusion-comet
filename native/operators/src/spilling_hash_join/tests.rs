@@ -494,8 +494,7 @@ async fn the_hashes_of_a_one_batch_build_are_reserved() -> Result<()> {
     let context = context(None, SpillCompression::Uncompressed);
     collect(Arc::clone(&spilling) as _, context).await?;
     let one_batch = concat_batches(&schema(), &build)?;
-    let (table, chain) = hash_map_bytes(20000)?;
-    let at_least = get_record_batch_memory_size(&one_batch) + table + chain + 20000 * 8;
+    let at_least = get_record_batch_memory_size(&one_batch) + hash_map_bytes(20000)? + 20000 * 8;
     let peak = metric(spilling.as_ref(), "build_mem_used");
     assert!(peak >= at_least, "peak {peak} under {at_least}");
     Ok(())
