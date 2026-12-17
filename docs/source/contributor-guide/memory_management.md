@@ -344,7 +344,7 @@ JNI, which goes through Spark's ordinary `TaskMemoryManager`. That means:
 `CometFairMemoryPool` exists because Spark cannot ask a Rust-implemented operator to spill. Spark
 limits each task to an even share of its off-heap pool among the tasks that hold memory from it.
 Once one operator holds its task's share, Spark refuses the task's other operators, and one that
-cannot spill, such as a sort's merge or the build side of a hash join, fails the task. The pool
+cannot spill, such as a sort's merge or the build side of a broadcast hash join, fails the task. The pool
 keeps memory for those operators by limiting the ones that can spill to a share of the task's, as
 DataFusion's `FairSpillPool` does over its whole pool
 ([issue #7088](https://github.com/apache/datafusion-comet/issues/7088)).
@@ -412,8 +412,8 @@ A consumer that cannot spill takes what Spark grants. The pool refuses it only w
 total plus the request would exceed `pool_size`, which Spark's own limit on the task is at least as
 tight as unless the deprecated fraction is below `1 / N`.
 
-The pool goes by what a consumer declares, with one exception. DataFusion 55.2 registers
-`OrderedFinalAggregateStream` as able to spill even when its input is sorted on every grouping key,
+The pool goes by what a consumer declares, with one exception. DataFusion registers
+`ClusteredFinalAggregateStream` as able to spill even when its input is sorted on every grouping key,
 as a workaround for [apache/datafusion#17334](https://github.com/apache/datafusion/issues/17334), but
 builds a spill path only for partially sorted input. Fully sorted, as in a `CometSortAggregateExec`
 over a Comet sort, a refusal fails the query, so the pool checks its requests only against the
@@ -454,7 +454,7 @@ Four details matter for tuning:
   reservation for a sorted batch. A sort can therefore fail when one batch is larger than its
   share, as can happen with wide rows, many cores, little off-heap memory and several consumers
   that can spill in the task. It can also fail on its first request when consumers that cannot
-  spill, such as the build side of a shuffled hash join or a sort-merge join's buffered rows, hold
+  spill, such as the build side of a broadcast hash join or a sort-merge join's buffered rows, hold
   the task's whole share, because the limit is then zero. Spark lets such a consumer hold more than
   `off_heap_size / running_tasks` while other tasks have not yet asked for memory. A larger
   `spark.memory.offHeap.size`, a smaller `spark.comet.batchSize` or `spark.comet.exec.memoryPool=greedy_unified`
@@ -512,14 +512,15 @@ the task's last open native plan closes.
 ### Final aggregates reading their spill files back
 
 `SpillReplayPool` (`spill_replay.rs`) wraps both Comet pools to work around
-[issue #6254](https://github.com/apache/datafusion-comet/issues/6254). Once one of DataFusion 55's
+[issue #6254](https://github.com/apache/datafusion-comet/issues/6254). Once one of DataFusion's
 final aggregates has spilled, it reads its spill files back through an aggregate that cannot spill,
-so a refused `try_grow` there fails the task. When the pool refuses such a request,
-`SpillReplayPool` records it with the pool's `grow` instead, which skips `CometFairMemoryPool`'s
-local checks and carries what Spark does not grant as overcommit. Every other refusal is passed on
-unchanged. `spill_replay.rs` describes how the wrapper recognizes these requests and what that relies
-on in DataFusion. [Issue #6583](https://github.com/apache/datafusion-comet/issues/6583) tracks
-removing it.
+so a refused `try_grow` there fails the task. DataFusion 56 checks for room for this when it picks
+the spill files to merge, but it does not keep that room, so the request can still be refused. When
+the pool refuses such a request, `SpillReplayPool` records it with the pool's `grow` instead, which
+skips `CometFairMemoryPool`'s local checks and carries what Spark does not grant as overcommit.
+Every other refusal is passed on unchanged. `spill_replay.rs` describes how the wrapper recognizes
+these requests and what that relies on in DataFusion.
+[Issue #6583](https://github.com/apache/datafusion-comet/issues/6583) tracks removing it.
 
 ## How DataFusion consumes the pool
 
@@ -812,6 +813,7 @@ A checklist for triaging an executor OOM kill:
    simply being too small, or at the JVM side, which the same lines report as `JVM Arrow allocated`.
 3. Check `spark.comet.batchSize` against the schema width. Peak memory scales with
    `batch_size * columns`, and wide or deeply nested schemas amplify it.
-4. Check whether the operators involved can spill at all. `ShuffledHashJoin` cannot, so
-   `spark.comet.exec.forceShuffledHashJoin=true` converts a spillable sort-merge join into one that
-   is not, for build sides under `spark.comet.exec.forceShuffledHashJoin.maxBuildSize`.
+4. Check whether the operators involved can spill at all. A `ShuffledHashJoin` that runs in Comet spills only
+   when `spark.comet.exec.hashJoin.spill.enabled` is on, and not when an operator above may read its output order,
+   Comet passes its streamed side's order to the Rust plan, or it uses the join runtime filter. A join that cannot spill fails when its build
+   side does not fit.
