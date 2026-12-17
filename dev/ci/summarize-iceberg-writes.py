@@ -129,9 +129,9 @@ def summarize(title, writes, missing=()):
     if failed:
         lines += [f"{failed} of the {total} writes ran in queries that failed.", ""]
 
-    inputs = Counter(w.get("input") for w in writes if w["writer"] == "native")
-    if inputs:
-        native = sum(inputs.values())
+    native = by_writer.get("native", 0)
+    if native:
+        inputs = Counter(w.get("input") for w in writes if w["writer"] == "native")
         lines += [
             "#### How the native writes read their input",
             "",

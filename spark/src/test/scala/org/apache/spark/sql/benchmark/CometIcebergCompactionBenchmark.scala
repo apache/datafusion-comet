@@ -41,13 +41,15 @@ import org.apache.comet.CometSparkSessionExtensions.{isSpark40Plus, isSpark42Plu
  * Benchmark of Iceberg's `CALL system.rewrite_data_files` with the bin-pack strategy, under stock
  * Spark and under Comet.
  *
- * Each table is compacted under two configurations:
+ * Each table is compacted under three configurations:
  *
  *   1. `Spark`: stock Spark runs Iceberg's procedure. The baseline the `Relative` column is
  *      computed against.
- *   1. `Comet scan + native write`: Iceberg's procedure still plans the file groups, runs a job
- *      for each and commits, but Comet reads each group with its native Iceberg scan and writes
- *      it with its native writer.
+ *   1. `Comet, scan over FFI`: Iceberg's procedure still plans the file groups, runs a job for
+ *      each and commits, but Comet reads each group with its native Iceberg scan and writes it
+ *      with its native writer, which reads the scan's batches over Arrow FFI.
+ *   1. `Comet, scan in write plan`: the same, with the native writer running the group's native
+ *      scan inside its own native plan.
  *
  * Three tables of small files are compacted:
  *
@@ -91,18 +93,28 @@ object CometIcebergCompactionBenchmark extends CometBenchmarkBase {
    * than left to its default, because `new SparkConf()` inherits `-Dspark.*` system properties
    * and a caller's `BENCH_MAVEN_OPTS` could otherwise set one for the whole session.
    */
-  private case class Arm(name: String, comet: Boolean, confs: Seq[(String, String)])
+  private case class Arm(
+      name: String,
+      comet: Boolean,
+      confs: Seq[(String, String)],
+      scanInPlan: Boolean = false)
 
-  private val arms: Seq[Arm] = Seq(
-    Arm("Spark", comet = false, Seq(CometConf.COMET_ENABLED.key -> "false")),
+  private def cometArm(name: String, scanInPlan: Boolean): Arm =
     Arm(
-      "Comet scan + native write",
+      name,
       comet = true,
       Seq(
         CometConf.COMET_ENABLED.key -> "true",
         CometConf.COMET_EXEC_ENABLED.key -> "true",
         CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "true",
-        CometConf.COMET_ICEBERG_NATIVE_WRITE_ENABLED.key -> "true")))
+        CometConf.COMET_ICEBERG_NATIVE_WRITE_ENABLED.key -> "true",
+        CometConf.COMET_ICEBERG_WRITE_SCAN_IN_PLAN_ENABLED.key -> scanInPlan.toString),
+      scanInPlan)
+
+  private val arms: Seq[Arm] = Seq(
+    Arm("Spark", comet = false, Seq(CometConf.COMET_ENABLED.key -> "false")),
+    cometArm("Comet, scan over FFI", scanInPlan = false),
+    cometArm("Comet, scan in write plan", scanInPlan = true))
 
   /**
    * A table to compact, and what compacting it must do.
@@ -271,11 +283,11 @@ object CometIcebergCompactionBenchmark extends CometBenchmarkBase {
    * Compacts a freshly built table once under the arm's configuration and checks that what ran is
    * what the arm's name claims, before any timing happens.
    *
-   * A Comet case that lost its native scan or writer is reported and renamed, because a recorded
-   * run that says what fell back is more useful than no run at all. What makes the comparison
-   * meaningless throws: a table that is not the one the workload describes, a compaction that
-   * changed the rows, did not rewrite every file or rewrote other file groups, or a baseline that
-   * ran Comet.
+   * A Comet case that lost its native scan or writer, or read the scan over another path than its
+   * name says, is reported and renamed, because a recorded run that says what fell back is more
+   * useful than no run at all. What makes the comparison meaningless throws: a table that is not
+   * the one the workload describes, a compaction that changed the rows, did not rewrite every
+   * file or rewrote other file groups, or a baseline that ran Comet.
    *
    * @return
    *   the case name to time under.
@@ -331,15 +343,24 @@ object CometIcebergCompactionBenchmark extends CometBenchmarkBase {
           "neither Comet's native Iceberg scan nor its native writer ran, so this case does " +
             "not measure Comet")
       }
-      if (fellBack.isEmpty) {
-        arm.name
-      } else {
+      // Both read paths have the same plan nodes, so only the RDDs the jobs ran tell them apart.
+      val scanInPlan = trace.rddNames.contains("CometIcebergScanWriteRDD")
+      if (fellBack.nonEmpty) {
         warn(
           benchmark,
           s"${workload.title} / ${arm.name}: the plans have no " +
             s"${fellBack.mkString(" and ")}, so the numbers below do not describe Comet's " +
             "native Iceberg scan and writer.")
         s"${arm.name} (fell back to ${fellBack.mkString(" and ")})"
+      } else if (scanInPlan != arm.scanInPlan) {
+        val path = if (scanInPlan) "scan in write plan" else "scan over FFI"
+        warn(
+          benchmark,
+          s"${workload.title} / ${arm.name}: the writes ran with the $path, so the numbers below " +
+            "do not describe this case.")
+        s"${arm.name} (ran with the $path)"
+      } else {
+        arm.name
       }
     } else {
       // The baseline is the divisor of every `Relative` figure. Comet's extensions are installed
@@ -459,8 +480,14 @@ object CometIcebergCompactionBenchmark extends CometBenchmarkBase {
    *   the number of tasks of the largest stage
    * @param nodeNames
    *   the names of the operators in the plans of the queries
+   * @param rddNames
+   *   the names of the RDDs the jobs ran
    */
-  private case class Trace(jobGroups: Seq[String], largestStage: Int, nodeNames: Set[String]) {
+  private case class Trace(
+      jobGroups: Seq[String],
+      largestStage: Int,
+      nodeNames: Set[String],
+      rddNames: Set[String]) {
 
     /** The job groups of Iceberg's procedure, one for each file group it rewrites. */
     def rewriteJobs: Seq[String] = jobGroups.filter(_.startsWith("REWRITE-DATA-FILES"))
@@ -475,6 +502,7 @@ object CometIcebergCompactionBenchmark extends CometBenchmarkBase {
     val jobGroups = ConcurrentHashMap.newKeySet[String]()
     val stageTasks = new ConcurrentLinkedQueue[Int]()
     val nodeNames = ConcurrentHashMap.newKeySet[String]()
+    val rddNames = ConcurrentHashMap.newKeySet[String]()
 
     def addNodeNames(info: SparkPlanInfo): Unit = {
       nodeNames.add(info.nodeName)
@@ -482,10 +510,12 @@ object CometIcebergCompactionBenchmark extends CometBenchmarkBase {
     }
 
     val listener = new SparkListener {
-      override def onJobStart(jobStart: SparkListenerJobStart): Unit =
+      override def onJobStart(jobStart: SparkListenerJobStart): Unit = {
         Option(jobStart.properties)
           .flatMap(properties => Option(properties.getProperty("spark.jobGroup.id")))
           .foreach(jobGroups.add)
+        jobStart.stageInfos.foreach(_.rddInfos.foreach(rdd => rddNames.add(rdd.name)))
+      }
 
       override def onStageSubmitted(stageSubmitted: SparkListenerStageSubmitted): Unit = {
         stageTasks.add(stageSubmitted.stageInfo.numTasks)
@@ -510,6 +540,7 @@ object CometIcebergCompactionBenchmark extends CometBenchmarkBase {
     Trace(
       jobGroups.asScala.toSeq.sorted,
       if (stageTasks.isEmpty) 0 else stageTasks.asScala.max,
-      nodeNames.asScala.toSet)
+      nodeNames.asScala.toSet,
+      rddNames.asScala.toSet)
   }
 }

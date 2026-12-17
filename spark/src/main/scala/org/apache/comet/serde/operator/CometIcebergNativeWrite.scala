@@ -1351,7 +1351,9 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
    * metrics.
    */
   private def readsIcebergScan(op: IcebergWriteExec): Boolean =
-    op.dispatch == PlainIcebergWrite && CometIcebergWriteExec.scanReadByWrite(op.child).isDefined
+    CometConf.COMET_ICEBERG_WRITE_SCAN_IN_PLAN_ENABLED.get() &&
+      op.dispatch == PlainIcebergWrite &&
+      CometIcebergWriteExec.scanReadByWrite(op.child).isDefined
 
   private def buildFfiScan(op: IcebergWriteExec): Option[OperatorOuterClass.Operator] = {
     val scan = NativeWriteUtils.buildFfiScan(op.child, op.id)
