@@ -65,6 +65,44 @@ Without `--scheduler`, `comet-sql` starts a scheduler and an executor in its own
 
 A Rust application gets the same session from `comet_unplugged::remote` or `comet_unplugged::standalone`.
 
+## Spark Connect
+
+`comet-connect` serves the [Spark Connect] protocol of Spark 4.1, so PySpark and other Spark Connect
+clients can run queries on a `comet-scheduler`:
+
+```shell
+target/release/comet-connect --scheduler df://localhost:50050
+```
+
+Without `--scheduler`, queries run on DataFusion in the `comet-connect` process, without Ballista.
+Clients connect to port 15002, Spark's default:
+
+```python
+from pyspark.sql import SparkSession
+spark = SparkSession.builder.remote("sc://localhost:15002").getOrCreate()
+spark.read.parquet("/data/t").groupBy("a").count().show()
+```
+
+The pure client package, `pyspark-client`, is enough: it needs no JVM. `tests/pyspark/smoke.py`
+runs a set of DataFrame and SQL operations against a server.
+
+It is a proof of concept. It supports `spark.sql`, reading Parquet, CSV and JSON files and tables,
+`createDataFrame`, temporary views, and the common DataFrame operations: `select`, `filter`,
+`withColumn`, `groupBy` with `agg`, `rollup` and `cube`, `join`, `union`, `intersect`, `subtract`,
+`distinct`, `dropDuplicates`, `orderBy`, `limit`, `show`, `printSchema`, `explain` and
+`spark.conf`. It does not support:
+
+- Python UDFs, pandas UDFs, `mapInPandas` and `applyInPandas`.
+- Window functions, `pivot`, writes (`df.write`, `saveAsTable`), streaming, the catalog API, ML and
+  artifacts.
+- Reattaching to an operation after the connection breaks.
+
+Results are computed by DataFusion, so column types can differ from Spark's: `SELECT 1` is a `long`,
+not an `int`. Functions are resolved by name, with the Spark functions of datafusion-spark first,
+and types are coerced by DataFusion's rules, not Spark's.
+
+[Spark Connect]: https://spark.apache.org/docs/latest/spark-connect-overview.html
+
 ## Differences from Spark
 
 - Tables are registered with DataFusion's `CREATE EXTERNAL TABLE`. Spark's `CREATE TABLE ... USING` is

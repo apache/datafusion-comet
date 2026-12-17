@@ -902,12 +902,20 @@ dependencies = [
  "clap",
  "datafusion",
  "datafusion-spark",
+ "futures",
  "log",
  "mimalloc",
+ "prost",
+ "prost-types",
  "tempfile",
  "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
  "tracing-appender",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

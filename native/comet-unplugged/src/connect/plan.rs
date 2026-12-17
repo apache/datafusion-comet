@@ -1,0 +1,1047 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! Turns the unresolved plans of Spark Connect into DataFusion logical plans.
+//!
+//! Spark's analyzer resolves names case-insensitively and disambiguates columns of the same name by
+//! the `plan_id` of the DataFrame they came from. This planner does both, but types are coerced by
+//! DataFusion, not by Spark's rules.
+
+use std::collections::HashMap;
+use std::io::Cursor;
+use std::sync::Arc;
+
+use datafusion::arrow::datatypes::{DataType, TimeUnit};
+use datafusion::arrow::ipc::reader::StreamReader;
+use datafusion::common::{Column, DFSchema, DFSchemaRef, JoinType, ScalarValue, TableReference};
+use datafusion::error::{DataFusionError, Result};
+use datafusion::execution::SessionState;
+use datafusion::functions::core::expr_fn::{coalesce, get_field};
+use datafusion::functions_nested::expr_fn::array_element;
+use datafusion::logical_expr::expr::{
+    AggregateFunction, AggregateFunctionParams, ScalarFunction, WildcardOptions,
+};
+use datafusion::logical_expr::planner::{PlannerResult, RawBinaryExpr};
+use datafusion::logical_expr::select_expr::SelectExpr;
+use datafusion::logical_expr::{
+    binary_expr, cast, lit, try_cast, Aggregate, Case, EmptyRelation, Expr, GroupingSet, Like,
+    LogicalPlan, LogicalPlanBuilder, Operator, SortExpr,
+};
+use datafusion::prelude::{CsvReadOptions, JsonReadOptions, ParquetReadOptions, SessionContext};
+use datafusion::sql::sqlparser::ast::BinaryOperator;
+use futures::future::BoxFuture;
+use futures::FutureExt;
+
+use super::proto::expression::{self as pe, ExprType};
+use super::proto::relation::RelType;
+use super::proto::{self, Expression, Relation};
+use super::types::{arrow_type, parse_type_string};
+
+pub struct Planner {
+    ctx: SessionContext,
+    state: SessionState,
+    /// The schema of each relation the client gave a `plan_id`, to resolve its columns by.
+    plans: HashMap<i64, DFSchemaRef>,
+    next_alias: usize,
+}
+
+fn not_impl<T>(what: impl Into<String>) -> Result<T> {
+    Err(DataFusionError::NotImplemented(format!(
+        "Spark Connect: {} is not supported",
+        what.into()
+    )))
+}
+
+fn plan_err<T>(msg: impl Into<String>) -> Result<T> {
+    Err(DataFusionError::Plan(msg.into()))
+}
+
+fn required<'a, T>(v: &'a Option<T>, what: &str) -> Result<&'a T> {
+    v.as_ref()
+        .ok_or_else(|| DataFusionError::Plan(format!("missing {what}")))
+}
+
+impl Planner {
+    pub fn new(ctx: &SessionContext) -> Self {
+        Self {
+            ctx: ctx.clone(),
+            state: ctx.state(),
+            plans: HashMap::new(),
+            next_alias: 0,
+        }
+    }
+
+    pub fn relation<'a>(&'a mut self, rel: &'a Relation) -> BoxFuture<'a, Result<LogicalPlan>> {
+        async move {
+            let plan = self.relation_inner(rel).await?;
+            if let Some(id) = rel.common.as_ref().and_then(|c| c.plan_id) {
+                self.plans.insert(id, Arc::clone(plan.schema()));
+            }
+            Ok(plan)
+        }
+        .boxed()
+    }
+
+    /// Leaves get a qualifier of their own, so the columns of two leaves never clash in a join.
+    fn leaf(&mut self, plan: LogicalPlan) -> Result<LogicalPlan> {
+        self.next_alias += 1;
+        LogicalPlanBuilder::from(plan)
+            .alias(format!("__r{}", self.next_alias))?
+            .build()
+    }
+
+    async fn relation_inner(&mut self, rel: &Relation) -> Result<LogicalPlan> {
+        let Some(rel_type) = &rel.rel_type else {
+            return plan_err("relation without a type");
+        };
+        match rel_type {
+            #[allow(deprecated)]
+            RelType::Sql(sql) => {
+                if !sql.named_arguments.is_empty()
+                    || !sql.pos_arguments.is_empty()
+                    || !sql.args.is_empty()
+                    || !sql.pos_args.is_empty()
+                {
+                    return not_impl("SQL parameters");
+                }
+                let plan = self.state.create_logical_plan(&sql.query).await?;
+                self.leaf(plan)
+            }
+            RelType::Read(read) => {
+                if read.is_streaming {
+                    return not_impl("streaming reads");
+                }
+                let plan = match &read.read_type {
+                    Some(proto::read::ReadType::NamedTable(t)) => self
+                        .ctx
+                        .table(t.unparsed_identifier.as_str())
+                        .await?
+                        .into_unoptimized_plan(),
+                    Some(proto::read::ReadType::DataSource(ds)) => self.data_source(ds).await?,
+                    None => return plan_err("read without a source"),
+                };
+                self.leaf(plan)
+            }
+            RelType::LocalRelation(local) => {
+                let plan = self.local_relation(local)?;
+                self.leaf(plan)
+            }
+            RelType::Range(range) => {
+                let start = range.start.unwrap_or(0);
+                let step = if range.step == 0 { 1 } else { range.step };
+                // `range` the table function cannot be sent to a Ballista scheduler.
+                let sql = format!(
+                    "SELECT CAST(unnest(range({start}, {}, {step})) AS BIGINT) AS id",
+                    range.end
+                );
+                let plan = self.state.create_logical_plan(&sql).await?;
+                self.leaf(plan)
+            }
+            RelType::Project(p) => {
+                let input = match &p.input {
+                    Some(input) => self.relation(input).await?,
+                    // `spark.range(1).select(...)` has an input, `select 1` does not.
+                    None => LogicalPlanBuilder::empty(true).build()?,
+                };
+                let schema = Arc::clone(input.schema());
+                let mut exprs: Vec<SelectExpr> = vec![];
+                for e in &p.expressions {
+                    exprs.push(self.select_expr(e, &schema)?);
+                }
+                LogicalPlanBuilder::from(input).project(exprs)?.build()
+            }
+            RelType::Filter(f) => {
+                let input = self.relation(required(&f.input, "filter input")?).await?;
+                let cond =
+                    self.expr(required(&f.condition, "filter condition")?, input.schema())?;
+                LogicalPlanBuilder::from(input).filter(cond)?.build()
+            }
+            RelType::Limit(l) => {
+                let input = self.relation(required(&l.input, "limit input")?).await?;
+                LogicalPlanBuilder::from(input)
+                    .limit(0, Some(l.limit as usize))?
+                    .build()
+            }
+            RelType::Offset(o) => {
+                let input = self.relation(required(&o.input, "offset input")?).await?;
+                LogicalPlanBuilder::from(input)
+                    .limit(o.offset as usize, None)?
+                    .build()
+            }
+            RelType::Sort(s) => {
+                let input = self.relation(required(&s.input, "sort input")?).await?;
+                let order = s
+                    .order
+                    .iter()
+                    .map(|o| self.sort_order(o, input.schema()))
+                    .collect::<Result<Vec<_>>>()?;
+                LogicalPlanBuilder::from(input).sort(order)?.build()
+            }
+            RelType::Aggregate(a) => self.aggregate(a).await,
+            RelType::Join(j) => self.join(j).await,
+            RelType::SetOp(s) => {
+                let left = self
+                    .relation(required(&s.left_input, "left input")?)
+                    .await?;
+                let right = self
+                    .relation(required(&s.right_input, "right input")?)
+                    .await?;
+                let is_all = s.is_all.unwrap_or(false);
+                use proto::set_operation::SetOpType;
+                match SetOpType::try_from(s.set_op_type).unwrap_or(SetOpType::Unspecified) {
+                    SetOpType::Union => {
+                        let b = LogicalPlanBuilder::from(left);
+                        match (s.by_name.unwrap_or(false), is_all) {
+                            (true, true) => b.union_by_name(right)?.build(),
+                            (true, false) => b.union_by_name_distinct(right)?.build(),
+                            (false, true) => b.union(right)?.build(),
+                            (false, false) => b.union_distinct(right)?.build(),
+                        }
+                    }
+                    SetOpType::Intersect => LogicalPlanBuilder::intersect(left, right, is_all),
+                    SetOpType::Except => LogicalPlanBuilder::except(left, right, is_all),
+                    SetOpType::Unspecified => plan_err("set operation without a type"),
+                }
+            }
+            RelType::SubqueryAlias(a) => {
+                let input = self.relation(required(&a.input, "alias input")?).await?;
+                LogicalPlanBuilder::from(input)
+                    .alias(a.alias.as_str())?
+                    .build()
+            }
+            RelType::ToDf(t) => {
+                let input = self.relation(required(&t.input, "toDF input")?).await?;
+                if t.column_names.len() != input.schema().fields().len() {
+                    return plan_err(format!(
+                        "toDF expects {} column names, got {}",
+                        input.schema().fields().len(),
+                        t.column_names.len()
+                    ));
+                }
+                let exprs: Vec<Expr> = input
+                    .schema()
+                    .columns()
+                    .into_iter()
+                    .zip(&t.column_names)
+                    .map(|(c, n)| Expr::Column(c).alias(n))
+                    .collect();
+                LogicalPlanBuilder::from(input).project(exprs)?.build()
+            }
+            RelType::WithColumns(w) => {
+                let input = self
+                    .relation(required(&w.input, "withColumns input")?)
+                    .await?;
+                let schema = Arc::clone(input.schema());
+                let mut exprs: Vec<(String, Expr)> = schema
+                    .columns()
+                    .into_iter()
+                    .map(|c| (c.name.clone(), Expr::Column(c)))
+                    .collect();
+                for alias in &w.aliases {
+                    let [name] = alias.name.as_slice() else {
+                        return not_impl("multi-part aliases");
+                    };
+                    let e = self
+                        .expr(required(&alias.expr, "withColumn expression")?, &schema)?
+                        .alias(name);
+                    match exprs.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
+                        Some(slot) => slot.1 = e,
+                        None => exprs.push((name.clone(), e)),
+                    }
+                }
+                LogicalPlanBuilder::from(input)
+                    .project(exprs.into_iter().map(|(_, e)| e))?
+                    .build()
+            }
+            RelType::WithColumnsRenamed(w) => {
+                let input = self.relation(required(&w.input, "rename input")?).await?;
+                let mut renames: Vec<(String, String)> = w
+                    .renames
+                    .iter()
+                    .map(|r| (r.col_name.clone(), r.new_col_name.clone()))
+                    .collect();
+                #[allow(deprecated)]
+                renames.extend(w.rename_columns_map.clone());
+                let exprs: Vec<Expr> = input
+                    .schema()
+                    .columns()
+                    .into_iter()
+                    .map(|c| {
+                        match renames
+                            .iter()
+                            .find(|(from, _)| from.eq_ignore_ascii_case(&c.name))
+                        {
+                            Some((_, to)) => Expr::Column(c).alias(to),
+                            None => Expr::Column(c),
+                        }
+                    })
+                    .collect();
+                LogicalPlanBuilder::from(input).project(exprs)?.build()
+            }
+            RelType::Drop(d) => {
+                let input = self.relation(required(&d.input, "drop input")?).await?;
+                let schema = Arc::clone(input.schema());
+                let mut dropped: Vec<Column> = vec![];
+                for e in &d.columns {
+                    if let Expr::Column(c) = self.expr(e, &schema)? {
+                        dropped.push(c);
+                    }
+                }
+                let exprs: Vec<Expr> = schema
+                    .columns()
+                    .into_iter()
+                    .filter(|c| {
+                        !dropped.contains(c)
+                            && !d
+                                .column_names
+                                .iter()
+                                .any(|n| n.eq_ignore_ascii_case(&c.name))
+                    })
+                    .map(Expr::Column)
+                    .collect();
+                LogicalPlanBuilder::from(input).project(exprs)?.build()
+            }
+            RelType::Deduplicate(d) => {
+                let input = self
+                    .relation(required(&d.input, "dropDuplicates input")?)
+                    .await?;
+                if d.all_columns_as_keys.unwrap_or(false) || d.column_names.is_empty() {
+                    return LogicalPlanBuilder::from(input).distinct()?.build();
+                }
+                let schema = Arc::clone(input.schema());
+                let on = d
+                    .column_names
+                    .iter()
+                    .map(|n| self.column(n, None, &schema).map(Expr::Column))
+                    .collect::<Result<Vec<_>>>()?;
+                let select: Vec<Expr> = schema.columns().into_iter().map(Expr::Column).collect();
+                LogicalPlanBuilder::from(input)
+                    .distinct_on(on, select, None)?
+                    .build()
+            }
+            RelType::Hint(h) => self.relation(required(&h.input, "hint input")?).await,
+            RelType::Repartition(r) => {
+                self.relation(required(&r.input, "repartition input")?)
+                    .await
+            }
+            RelType::RepartitionByExpression(r) => {
+                self.relation(required(&r.input, "repartition input")?)
+                    .await
+            }
+            other => not_impl(format!("relation {}", rel_type_name(other))),
+        }
+    }
+
+    async fn data_source(&self, ds: &proto::read::DataSource) -> Result<LogicalPlan> {
+        if ds.schema.as_deref().is_some_and(|s| !s.is_empty()) {
+            return not_impl("a user-specified schema on read");
+        }
+        let option = |key: &str| {
+            ds.options
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v.as_str())
+        };
+        let paths = ds.paths.clone();
+        let df = match ds.format.as_deref().unwrap_or("parquet") {
+            "parquet" => {
+                self.ctx
+                    .read_parquet(paths, ParquetReadOptions::default())
+                    .await?
+            }
+            "csv" => {
+                let delimiter = option("sep").or(option("delimiter")).unwrap_or(",");
+                let opts = CsvReadOptions::new()
+                    .has_header(option("header") == Some("true"))
+                    .delimiter(*delimiter.as_bytes().first().unwrap_or(&b','))
+                    .file_extension("");
+                self.ctx.read_csv(paths, opts).await?
+            }
+            "json" => {
+                let opts = JsonReadOptions {
+                    file_extension: "",
+                    ..Default::default()
+                };
+                self.ctx.read_json(paths, opts).await?
+            }
+            other => return not_impl(format!("format {other:?}")),
+        };
+        Ok(df.into_unoptimized_plan())
+    }
+
+    /// The rows go into the plan as `VALUES`, which Ballista can send to its scheduler, where it
+    /// cannot send an in-memory table.
+    fn local_relation(&self, local: &proto::LocalRelation) -> Result<LogicalPlan> {
+        let Some(data) = &local.data else {
+            return not_impl("a local relation without data");
+        };
+        let reader = StreamReader::try_new(Cursor::new(data.as_slice()), None)?;
+        let schema = reader.schema();
+        let df_schema = Arc::new(DFSchema::try_from(Arc::clone(&schema))?);
+        let mut rows: Vec<Vec<Expr>> = vec![];
+        for batch in reader {
+            let batch = batch?;
+            for row in 0..batch.num_rows() {
+                rows.push(
+                    batch
+                        .columns()
+                        .iter()
+                        .map(|c| Ok(lit(ScalarValue::try_from_array(c, row)?)))
+                        .collect::<Result<_>>()?,
+                );
+            }
+        }
+        if rows.is_empty() || schema.fields().is_empty() {
+            return Ok(LogicalPlan::EmptyRelation(EmptyRelation {
+                produce_one_row: false,
+                schema: df_schema,
+            }));
+        }
+        LogicalPlanBuilder::values_with_schema(rows, &df_schema)?.build()
+    }
+
+    async fn aggregate(&mut self, a: &proto::Aggregate) -> Result<LogicalPlan> {
+        use proto::aggregate::GroupType;
+        let input = self
+            .relation(required(&a.input, "aggregate input")?)
+            .await?;
+        let schema = Arc::clone(input.schema());
+        let groups = a
+            .grouping_expressions
+            .iter()
+            .map(|e| self.named_expr(e, &schema))
+            .collect::<Result<Vec<_>>>()?;
+        let groups = match GroupType::try_from(a.group_type).unwrap_or(GroupType::Unspecified) {
+            GroupType::Groupby | GroupType::Unspecified => groups,
+            GroupType::Rollup => vec![Expr::GroupingSet(GroupingSet::Rollup(groups))],
+            GroupType::Cube => vec![Expr::GroupingSet(GroupingSet::Cube(groups))],
+            GroupType::Pivot => return not_impl("pivot"),
+            GroupType::GroupingSets => return not_impl("grouping sets"),
+        };
+        let aggs = a
+            .aggregate_expressions
+            .iter()
+            .map(|e| self.named_expr(e, &schema))
+            .collect::<Result<Vec<_>>>()?;
+        let plan = LogicalPlanBuilder::from(input)
+            .aggregate(groups, aggs)?
+            .build()?;
+        // Grouping sets add an internal grouping id that Spark does not output.
+        if !plan
+            .schema()
+            .has_column_with_unqualified_name(Aggregate::INTERNAL_GROUPING_ID)
+        {
+            return Ok(plan);
+        }
+        let exprs: Vec<Expr> = plan
+            .schema()
+            .columns()
+            .into_iter()
+            .filter(|c| c.name != Aggregate::INTERNAL_GROUPING_ID)
+            .map(Expr::Column)
+            .collect();
+        LogicalPlanBuilder::from(plan).project(exprs)?.build()
+    }
+
+    async fn join(&mut self, j: &proto::Join) -> Result<LogicalPlan> {
+        use proto::join::JoinType as J;
+        let left = self.relation(required(&j.left, "join left")?).await?;
+        let right = self.relation(required(&j.right, "join right")?).await?;
+        let jt = J::try_from(j.join_type).unwrap_or(J::Unspecified);
+        let join_type = match jt {
+            J::Inner | J::Unspecified | J::Cross => JoinType::Inner,
+            J::FullOuter => JoinType::Full,
+            J::LeftOuter => JoinType::Left,
+            J::RightOuter => JoinType::Right,
+            J::LeftAnti => JoinType::LeftAnti,
+            J::LeftSemi => JoinType::LeftSemi,
+        };
+        if !j.using_columns.is_empty() {
+            return self.join_using(left, right, join_type, &j.using_columns);
+        }
+        let Some(cond) = &j.join_condition else {
+            return LogicalPlanBuilder::from(left).cross_join(right)?.build();
+        };
+        let schema = left.schema().join(right.schema())?;
+        let cond = self.expr(cond, &schema)?;
+        LogicalPlanBuilder::from(left)
+            .join_on(right, join_type, vec![cond])?
+            .build()
+    }
+
+    /// Spark puts the `USING` columns first, once, then the other columns of each side.
+    fn join_using(
+        &self,
+        left: LogicalPlan,
+        right: LogicalPlan,
+        join_type: JoinType,
+        names: &[String],
+    ) -> Result<LogicalPlan> {
+        let (ls, rs) = (Arc::clone(left.schema()), Arc::clone(right.schema()));
+        let lkeys = names
+            .iter()
+            .map(|n| self.column(n, None, &ls))
+            .collect::<Result<Vec<_>>>()?;
+        let rkeys = names
+            .iter()
+            .map(|n| self.column(n, None, &rs))
+            .collect::<Result<Vec<_>>>()?;
+        let plan = LogicalPlanBuilder::from(left)
+            .join(right, join_type, (lkeys.clone(), rkeys.clone()), None)?
+            .build()?;
+        let mut exprs: Vec<Expr> = lkeys
+            .iter()
+            .zip(&rkeys)
+            .zip(names)
+            .map(|((l, r), n)| match join_type {
+                JoinType::Right => Expr::Column(r.clone()).alias(n),
+                JoinType::Full => {
+                    coalesce(vec![Expr::Column(l.clone()), Expr::Column(r.clone())]).alias(n)
+                }
+                _ => Expr::Column(l.clone()).alias(n),
+            })
+            .collect();
+        exprs.extend(
+            ls.columns()
+                .into_iter()
+                .filter(|c| !lkeys.contains(c))
+                .map(Expr::Column),
+        );
+        if !matches!(join_type, JoinType::LeftSemi | JoinType::LeftAnti) {
+            exprs.extend(
+                rs.columns()
+                    .into_iter()
+                    .filter(|c| !rkeys.contains(c))
+                    .map(Expr::Column),
+            );
+        }
+        LogicalPlanBuilder::from(plan).project(exprs)?.build()
+    }
+
+    fn select_expr(&self, e: &Expression, schema: &DFSchema) -> Result<SelectExpr> {
+        if let Some(ExprType::UnresolvedStar(star)) = &e.expr_type {
+            return Ok(match star.unparsed_target.as_deref() {
+                None => SelectExpr::Wildcard(WildcardOptions::default()),
+                Some(target) => {
+                    let qualifier = target.strip_suffix(".*").unwrap_or(target);
+                    SelectExpr::QualifiedWildcard(
+                        self.qualifier(qualifier, schema)?,
+                        WildcardOptions::default(),
+                    )
+                }
+            });
+        }
+        Ok(SelectExpr::Expression(self.named_expr(e, schema)?))
+    }
+
+    /// Finds the qualifier `name` names in `schema`, ignoring case.
+    fn qualifier(&self, name: &str, schema: &DFSchema) -> Result<TableReference> {
+        schema
+            .iter()
+            .filter_map(|(q, _)| q)
+            .find(|q| q.table().eq_ignore_ascii_case(name) || q.to_string() == name)
+            .cloned()
+            .ok_or_else(|| DataFusionError::Plan(format!("cannot resolve {name}.*")))
+    }
+
+    /// An expression named the way Spark names its output column.
+    fn named_expr(&self, e: &Expression, schema: &DFSchema) -> Result<Expr> {
+        let expr = self.expr(e, schema)?;
+        Ok(match expr {
+            Expr::Column(_) | Expr::Alias(_) => expr,
+            _ => expr.alias(spark_name(e)),
+        })
+    }
+
+    fn sort_order(&self, o: &pe::SortOrder, schema: &DFSchema) -> Result<SortExpr> {
+        use pe::sort_order::{NullOrdering, SortDirection};
+        let e = self.expr(required(&o.child, "sort expression")?, schema)?;
+        let asc = SortDirection::try_from(o.direction) != Ok(SortDirection::Descending);
+        let nulls_first = match NullOrdering::try_from(o.null_ordering) {
+            Ok(NullOrdering::SortNullsFirst) => true,
+            Ok(NullOrdering::SortNullsLast) => false,
+            _ => asc,
+        };
+        Ok(e.sort(asc, nulls_first))
+    }
+
+    pub fn expr(&self, e: &Expression, schema: &DFSchema) -> Result<Expr> {
+        let Some(expr_type) = &e.expr_type else {
+            return plan_err("expression without a type");
+        };
+        match expr_type {
+            ExprType::Literal(l) => Ok(lit(literal(l)?)),
+            ExprType::UnresolvedAttribute(a) => {
+                self.attribute(&a.unparsed_identifier, a.plan_id, schema)
+            }
+            ExprType::UnresolvedFunction(f) => {
+                self.function(&f.function_name, &f.arguments, f.is_distinct, schema)
+            }
+            ExprType::CallFunction(f) => {
+                self.function(&f.function_name, &f.arguments, false, schema)
+            }
+            ExprType::ExpressionString(s) => self.state.create_logical_expr(&s.expression, schema),
+            ExprType::Alias(a) => {
+                let [name] = a.name.as_slice() else {
+                    return not_impl("multi-part aliases");
+                };
+                Ok(self
+                    .expr(required(&a.expr, "aliased expression")?, schema)?
+                    .alias(name))
+            }
+            ExprType::Cast(c) => {
+                use pe::cast::{CastToType, EvalMode};
+                let e = self.expr(required(&c.expr, "cast expression")?, schema)?;
+                let to = match &c.cast_to_type {
+                    Some(CastToType::Type(t)) => arrow_type(t)?,
+                    Some(CastToType::TypeStr(s)) => parse_type_string(s)?,
+                    None => return plan_err("cast without a type"),
+                };
+                Ok(if EvalMode::try_from(c.eval_mode) == Ok(EvalMode::Try) {
+                    try_cast(e, to)
+                } else {
+                    cast(e, to)
+                })
+            }
+            ExprType::UnresolvedExtractValue(x) => {
+                let child = self.expr(required(&x.child, "extract child")?, schema)?;
+                let Some(ExprType::Literal(key)) =
+                    &required(&x.extraction, "extraction")?.expr_type
+                else {
+                    return not_impl("a non-literal extraction");
+                };
+                match literal(key)? {
+                    ScalarValue::Utf8(Some(field)) => Ok(get_field(child, field)),
+                    ScalarValue::Int32(Some(i)) => Ok(array_element(child, lit(i as i64 + 1))),
+                    other => not_impl(format!("extracting {other}")),
+                }
+            }
+            ExprType::UnresolvedStar(_) => not_impl("* outside a select or count"),
+            other => not_impl(format!("expression {}", expr_type_name(other))),
+        }
+    }
+
+    fn attribute(&self, name: &str, plan_id: Option<i64>, schema: &DFSchema) -> Result<Expr> {
+        let parts = parse_identifier(name);
+        if let Some(c) = plan_id
+            .and_then(|id| self.plans.get(&id))
+            .and_then(|s| find_column(s, &parts).ok())
+            .filter(|c| schema.has_column(c))
+        {
+            return Ok(Expr::Column(c));
+        }
+        match find_column(schema, &parts) {
+            Ok(c) => Ok(Expr::Column(c)),
+            // `s.x` where `s` is a struct column.
+            Err(e) if parts.len() > 1 => match find_column(schema, &parts[..1]) {
+                Ok(c) => Ok(parts[1..]
+                    .iter()
+                    .fold(Expr::Column(c), |acc, f| get_field(acc, f.as_str()))),
+                Err(_) => Err(e),
+            },
+            Err(e) => Err(e),
+        }
+    }
+
+    fn column(&self, name: &str, plan_id: Option<i64>, schema: &DFSchema) -> Result<Column> {
+        match self.attribute(name, plan_id, schema)? {
+            Expr::Column(c) => Ok(c),
+            _ => plan_err(format!("{name} is not a column")),
+        }
+    }
+
+    fn function(
+        &self,
+        name: &str,
+        args: &[Expression],
+        distinct: bool,
+        schema: &DFSchema,
+    ) -> Result<Expr> {
+        let lower = name.to_ascii_lowercase();
+        let is_star = |e: &Expression| matches!(e.expr_type, Some(ExprType::UnresolvedStar(_)));
+        if lower == "count" && args.len() == 1 && is_star(&args[0]) {
+            let count = self
+                .state
+                .aggregate_functions()
+                .get("count")
+                .cloned()
+                .ok_or_else(|| DataFusionError::Plan("no count function".into()))?;
+            return Ok(Expr::AggregateFunction(AggregateFunction::new_udf(
+                count,
+                vec![lit(1i32)],
+                false,
+                None,
+                vec![],
+                None,
+            )));
+        }
+        let args = args
+            .iter()
+            .map(|a| self.expr(a, schema))
+            .collect::<Result<Vec<_>>>()?;
+
+        if let Some((op, sql_op)) = binary_operator(&lower) {
+            let [l, r] = <[Expr; 2]>::try_from(args)
+                .map_err(|_| DataFusionError::Plan(format!("{name} takes two arguments")))?;
+            return self.binary(op, sql_op, l, r, schema);
+        }
+        let mut args = args;
+        let one = |args: &mut Vec<Expr>| -> Result<Expr> {
+            if args.len() != 1 {
+                return plan_err(format!("{name} takes one argument"));
+            }
+            Ok(args.remove(0))
+        };
+        match lower.as_str() {
+            "and" | "or" => {
+                let [l, r] = <[Expr; 2]>::try_from(args)
+                    .map_err(|_| DataFusionError::Plan(format!("{name} takes two arguments")))?;
+                let op = if lower == "and" {
+                    Operator::And
+                } else {
+                    Operator::Or
+                };
+                return Ok(binary_expr(l, op, r));
+            }
+            "not" | "!" => return Ok(Expr::Not(Box::new(one(&mut args)?))),
+            "negative" => return Ok(Expr::Negative(Box::new(one(&mut args)?))),
+            "-" if args.len() == 1 => return Ok(Expr::Negative(Box::new(one(&mut args)?))),
+            "isnull" => return Ok(one(&mut args)?.is_null()),
+            "isnotnull" => return Ok(one(&mut args)?.is_not_null()),
+            "in" => {
+                if args.is_empty() {
+                    return plan_err("in takes at least one argument");
+                }
+                let value = args.remove(0);
+                return Ok(value.in_list(args, false));
+            }
+            "when" => {
+                let otherwise = (args.len() % 2 == 1).then(|| Box::new(args.pop().unwrap()));
+                let mut pairs = vec![];
+                let mut it = args.into_iter();
+                while let (Some(c), Some(v)) = (it.next(), it.next()) {
+                    pairs.push((Box::new(c), Box::new(v)));
+                }
+                return Ok(Expr::Case(Case::new(None, pairs, otherwise)));
+            }
+            "like" | "ilike" if args.len() == 2 => {
+                let pattern = args.pop().unwrap();
+                let value = args.pop().unwrap();
+                return Ok(Expr::Like(Like::new(
+                    false,
+                    Box::new(value),
+                    Box::new(pattern),
+                    None,
+                    lower == "ilike",
+                )));
+            }
+            _ => {}
+        }
+
+        if let Some(f) = self.state.aggregate_functions().get(&lower) {
+            return Ok(Expr::AggregateFunction(AggregateFunction {
+                func: Arc::clone(f),
+                params: AggregateFunctionParams {
+                    args,
+                    distinct,
+                    filter: None,
+                    order_by: vec![],
+                    null_treatment: None,
+                },
+            }));
+        }
+        if let Some(f) = self.state.scalar_functions().get(&lower) {
+            return Ok(Expr::ScalarFunction(ScalarFunction::new_udf(
+                Arc::clone(f),
+                args,
+            )));
+        }
+        not_impl(format!("function {name}"))
+    }
+
+    /// Plans a binary operator the way the session plans it in SQL, so that `/` is Spark's
+    /// division in both.
+    fn binary(
+        &self,
+        op: Operator,
+        sql_op: BinaryOperator,
+        left: Expr,
+        right: Expr,
+        schema: &DFSchema,
+    ) -> Result<Expr> {
+        let mut raw = RawBinaryExpr {
+            op: sql_op,
+            left,
+            right,
+        };
+        for planner in self.state.expr_planners() {
+            match planner.plan_binary_op(raw, schema)? {
+                PlannerResult::Planned(e) => return Ok(e),
+                PlannerResult::Original(r) => raw = r,
+            }
+        }
+        Ok(binary_expr(raw.left, op, raw.right))
+    }
+}
+
+fn binary_operator(name: &str) -> Option<(Operator, BinaryOperator)> {
+    Some(match name {
+        "==" | "=" => (Operator::Eq, BinaryOperator::Eq),
+        "!=" | "<>" => (Operator::NotEq, BinaryOperator::NotEq),
+        "<" => (Operator::Lt, BinaryOperator::Lt),
+        "<=" => (Operator::LtEq, BinaryOperator::LtEq),
+        ">" => (Operator::Gt, BinaryOperator::Gt),
+        ">=" => (Operator::GtEq, BinaryOperator::GtEq),
+        "<=>" => (Operator::IsNotDistinctFrom, BinaryOperator::Spaceship),
+        "+" => (Operator::Plus, BinaryOperator::Plus),
+        "-" => (Operator::Minus, BinaryOperator::Minus),
+        "*" => (Operator::Multiply, BinaryOperator::Multiply),
+        "/" => (Operator::Divide, BinaryOperator::Divide),
+        "%" => (Operator::Modulo, BinaryOperator::Modulo),
+        _ => return None,
+    })
+}
+
+/// Splits a Spark identifier such as ``t.`a.b` `` into its parts.
+fn parse_identifier(name: &str) -> Vec<String> {
+    let mut parts = vec![];
+    let mut cur = String::new();
+    let mut quoted = false;
+    let mut chars = name.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '`' if quoted && chars.peek() == Some(&'`') => {
+                chars.next();
+                cur.push('`');
+            }
+            '`' => quoted = !quoted,
+            '.' if !quoted => parts.push(std::mem::take(&mut cur)),
+            c => cur.push(c),
+        }
+    }
+    parts.push(cur);
+    parts
+}
+
+/// Finds the column `parts` names in `schema`: an exact match first, then one ignoring case.
+fn find_column(schema: &DFSchema, parts: &[String]) -> Result<Column> {
+    let (qualifier, name) = match parts {
+        [name] => (None, name),
+        [rest @ .., name] => (Some(rest.join(".")), name),
+        [] => return plan_err("empty column name"),
+    };
+    let matches = |exact: bool| -> Vec<Column> {
+        let eq = |a: &str, b: &str| {
+            if exact {
+                a == b
+            } else {
+                a.eq_ignore_ascii_case(b)
+            }
+        };
+        schema
+            .iter()
+            .filter(|(q, f)| {
+                eq(f.name(), name)
+                    && match (&qualifier, q) {
+                        (None, _) => true,
+                        (Some(want), Some(q)) => eq(q.table(), want) || eq(&q.to_string(), want),
+                        (Some(_), None) => false,
+                    }
+            })
+            .map(|(q, f)| Column::new(q.cloned(), f.name()))
+            .collect()
+    };
+    let mut found = matches(true);
+    if found.is_empty() {
+        found = matches(false);
+    }
+    match found.len() {
+        1 => Ok(found.remove(0)),
+        0 => plan_err(format!(
+            "[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column with name `{}` cannot be resolved. \
+             Did you mean one of the following? [{}]",
+            parts.join("."),
+            schema
+                .fields()
+                .iter()
+                .map(|f| format!("`{}`", f.name()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+        _ => plan_err(format!(
+            "[AMBIGUOUS_REFERENCE] Reference `{}` is ambiguous",
+            parts.join(".")
+        )),
+    }
+}
+
+fn literal(l: &pe::Literal) -> Result<ScalarValue> {
+    use pe::literal::LiteralType as L;
+    let Some(t) = &l.literal_type else {
+        return plan_err("literal without a type");
+    };
+    Ok(match t {
+        L::Null(t) => ScalarValue::try_from(&arrow_type(t)?)?,
+        L::Binary(b) => ScalarValue::Binary(Some(b.clone())),
+        L::Boolean(b) => ScalarValue::Boolean(Some(*b)),
+        L::Byte(v) => ScalarValue::Int8(Some(*v as i8)),
+        L::Short(v) => ScalarValue::Int16(Some(*v as i16)),
+        L::Integer(v) => ScalarValue::Int32(Some(*v)),
+        L::Long(v) => ScalarValue::Int64(Some(*v)),
+        L::Float(v) => ScalarValue::Float32(Some(*v)),
+        L::Double(v) => ScalarValue::Float64(Some(*v)),
+        L::String(s) => ScalarValue::Utf8(Some(s.clone())),
+        L::Date(d) => ScalarValue::Date32(Some(*d)),
+        L::Timestamp(t) => ScalarValue::TimestampMicrosecond(Some(*t), Some("UTC".into())),
+        L::TimestampNtz(t) => ScalarValue::TimestampMicrosecond(Some(*t), None),
+        L::DayTimeInterval(v) => ScalarValue::DurationMicrosecond(Some(*v)),
+        L::YearMonthInterval(v) => ScalarValue::IntervalYearMonth(Some(*v)),
+        L::Decimal(d) => {
+            let digits = d.value.trim_start_matches('-');
+            let scale = d
+                .scale
+                .unwrap_or_else(|| digits.split_once('.').map_or(0, |(_, f)| f.len() as i32));
+            let precision = d.precision.unwrap_or_else(|| {
+                (digits.chars().filter(|c| c.is_ascii_digit()).count() as i32).max(scale + 1)
+            });
+            ScalarValue::Utf8(Some(d.value.clone()))
+                .cast_to(&DataType::Decimal128(precision as u8, scale as i8))?
+        }
+        L::Array(a) => {
+            let values = a.elements.iter().map(literal).collect::<Result<Vec<_>>>()?;
+            let element_type = values
+                .first()
+                .map(|v| v.data_type())
+                .unwrap_or(DataType::Null);
+            ScalarValue::List(ScalarValue::new_list(&values, &element_type, true))
+        }
+        other => return not_impl(format!("literal {other:?}")),
+    })
+}
+
+/// The name Spark gives the output column of an unaliased expression.
+pub fn spark_name(e: &Expression) -> String {
+    let Some(t) = &e.expr_type else {
+        return "col".into();
+    };
+    match t {
+        ExprType::Literal(l) => match literal(l) {
+            Ok(ScalarValue::Utf8(Some(s))) => s,
+            Ok(v) if v.is_null() => "NULL".into(),
+            Ok(ScalarValue::TimestampMicrosecond(..)) | Ok(ScalarValue::Date32(_)) => {
+                "literal".into()
+            }
+            Ok(v) => v.to_string(),
+            Err(_) => "literal".into(),
+        },
+        ExprType::UnresolvedAttribute(a) => parse_identifier(&a.unparsed_identifier)
+            .pop()
+            .unwrap_or_default(),
+        ExprType::UnresolvedFunction(f) => {
+            function_name(&f.function_name, &f.arguments, f.is_distinct)
+        }
+        ExprType::CallFunction(f) => function_name(&f.function_name, &f.arguments, false),
+        ExprType::Alias(a) => a.name.join("."),
+        ExprType::Cast(c) => {
+            use pe::cast::CastToType;
+            let to = match &c.cast_to_type {
+                Some(CastToType::Type(t)) => {
+                    arrow_type(t).map(|t| sql_type_name(&t)).unwrap_or_default()
+                }
+                Some(CastToType::TypeStr(s)) => s.to_ascii_uppercase(),
+                None => String::new(),
+            };
+            let child = c.expr.as_deref().map(spark_name).unwrap_or_default();
+            format!("CAST({child} AS {to})")
+        }
+        ExprType::ExpressionString(s) => s.expression.clone(),
+        ExprType::UnresolvedStar(_) => "*".into(),
+        ExprType::UnresolvedExtractValue(x) => {
+            let child = x.child.as_deref().map(spark_name).unwrap_or_default();
+            let key = x.extraction.as_deref().map(spark_name).unwrap_or_default();
+            format!("{child}[{key}]")
+        }
+        _ => "col".into(),
+    }
+}
+
+fn function_name(name: &str, args: &[Expression], distinct: bool) -> String {
+    let a: Vec<String> = args.iter().map(spark_name).collect();
+    let lower = name.to_ascii_lowercase();
+    let symbol = match lower.as_str() {
+        "==" => Some("="),
+        "and" => Some("AND"),
+        "or" => Some("OR"),
+        _ if binary_operator(&lower).is_some() => Some(name),
+        _ => None,
+    };
+    match (lower.as_str(), a.as_slice()) {
+        (_, [l, r]) if symbol.is_some() => format!("({l} {} {r})", symbol.unwrap()),
+        ("not" | "!", [x]) => format!("(NOT {x})"),
+        ("negative" | "-", [x]) => format!("(- {x})"),
+        ("isnull", [x]) => format!("({x} IS NULL)"),
+        ("isnotnull", [x]) => format!("({x} IS NOT NULL)"),
+        ("in", [x, rest @ ..]) => format!("({x} IN ({}))", rest.join(", ")),
+        ("count", [x]) if x == "*" => "count(1)".into(),
+        ("when", _) => {
+            let mut s = String::from("CASE");
+            for pair in a.chunks(2) {
+                match pair {
+                    [c, v] => s.push_str(&format!(" WHEN {c} THEN {v}")),
+                    [o] => s.push_str(&format!(" ELSE {o}")),
+                    _ => {}
+                }
+            }
+            s.push_str(" END");
+            s
+        }
+        _ => format!(
+            "{lower}({}{})",
+            if distinct { "DISTINCT " } else { "" },
+            a.join(", ")
+        ),
+    }
+}
+
+fn sql_type_name(t: &DataType) -> String {
+    match t {
+        DataType::Boolean => "BOOLEAN".into(),
+        DataType::Int8 => "TINYINT".into(),
+        DataType::Int16 => "SMALLINT".into(),
+        DataType::Int32 => "INT".into(),
+        DataType::Int64 => "BIGINT".into(),
+        DataType::Float32 => "FLOAT".into(),
+        DataType::Float64 => "DOUBLE".into(),
+        DataType::Utf8 => "STRING".into(),
+        DataType::Binary => "BINARY".into(),
+        DataType::Date32 => "DATE".into(),
+        DataType::Timestamp(TimeUnit::Microsecond, Some(_)) => "TIMESTAMP".into(),
+        DataType::Timestamp(_, None) => "TIMESTAMP_NTZ".into(),
+        DataType::Decimal128(p, s) => format!("DECIMAL({p},{s})"),
+        other => other.to_string().to_ascii_uppercase(),
+    }
+}
+
+fn rel_type_name(r: &RelType) -> String {
+    let debug = format!("{r:?}");
+    debug.split('(').next().unwrap_or("").to_string()
+}
+
+fn expr_type_name(e: &ExprType) -> String {
+    let debug = format!("{e:?}");
+    debug.split('(').next().unwrap_or("").to_string()
+}

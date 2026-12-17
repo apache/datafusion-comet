@@ -27,6 +27,7 @@
 //! [Apache DataFusion Ballista]: https://datafusion.apache.org/ballista/
 //! [datafusion-spark]: https://github.com/apache/datafusion-spark
 
+pub mod connect;
 pub mod logging;
 
 use ballista::prelude::SessionContextExt;

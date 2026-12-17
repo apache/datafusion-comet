@@ -39,14 +39,24 @@ ballista-core = { version = "56.0.0", features = ["build-binary"] }
 ballista-executor = "56.0.0"
 ballista-scheduler = "56.0.0"
 clap = { version = "4", features = ["derive"] }
+futures = "0.3"
 datafusion = "56.0.0"
 # `sql` plans SQL `/` as Spark's division
 datafusion-spark = { version = "56.1.0", features = ["core", "sql"] }
 log = "0.4"
 mimalloc = { version = "0.1", default-features = false }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-std", "io-util"] }
+prost = "0.14"
+prost-types = "0.14"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-std", "io-util", "signal"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = "0.14"
+tonic-prost = "0.14"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+
+[build-dependencies]
+tonic-prost-build = "0.14"
 
 [dev-dependencies]
 tempfile = "3"
@@ -62,3 +72,7 @@ path = "src/bin/comet-executor.rs"
 [[bin]]
 name = "comet-sql"
 path = "src/bin/comet-sql.rs"
+
+[[bin]]
+name = "comet-connect"
+path = "src/bin/comet-connect.rs"
