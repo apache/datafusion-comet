@@ -400,6 +400,30 @@ object CometConf extends ShimCometConf {
     createExecEnabledConfig("filter", defaultValue = true)
   val COMET_EXEC_SORT_ENABLED: ConfigEntry[Boolean] =
     createExecEnabledConfig("sort", defaultValue = true)
+  val COMET_EXEC_SORT_COALESCE_INPUT_ENABLED: ConfigEntry[Boolean] =
+    conf(s"$COMET_EXEC_CONFIG_PREFIX.sort.coalesceInput.enabled")
+      .category(CATEGORY_EXEC)
+      .doc(
+        "Experimental: whether `CometSort` combines small input batches before sorting them. " +
+          "A shuffle with many map tasks and many partitions gives each reduce task many tiny " +
+          "Arrow batches. DataFusion's sort then merges one stream per batch, at least when it " +
+          "spills or sorts on more than one key, which is slow. Batches pass through " +
+          "unchanged until a task's sort input is large enough that the sort would merge " +
+          "instead of sorting in place, so small sorts are not affected. After that, batches " +
+          "with fewer rows than half of `spark.comet.batchSize`, and fewer than 512, are " +
+          "combined into batches of at most `spark.comet.batchSize` rows and half of " +
+          "DataFusion's in-place sort threshold in bytes, 512 KiB by default, kept between 64 " +
+          "KiB and 4 MiB. The threshold is " +
+          "`spark.comet.datafusion.execution.sort_in_place_threshold_bytes`, which takes " +
+          "effect with `spark.comet.exec.respectDataFusionConfigs=true`. A sort with a " +
+          "limit is not affected. Off by default for two reasons. A combined batch is larger " +
+          "than the batches it replaces, so a sort with a very small memory share can fail " +
+          "with \"Not enough memory to continue external sort\" where the original batches " +
+          "fit. And a sort on one key whose input is combined but that does not spill gets " +
+          "slower, about 16% in one measurement. It helps most when a sort spills over many " +
+          "small batches.")
+      .booleanConf
+      .createWithDefault(false)
   val COMET_EXEC_LOCAL_LIMIT_ENABLED: ConfigEntry[Boolean] =
     createExecEnabledConfig("localLimit", defaultValue = true)
   val COMET_EXEC_GLOBAL_LIMIT_ENABLED: ConfigEntry[Boolean] =
@@ -829,6 +853,60 @@ object CometConf extends ShimCometConf {
           "all standalone projections (including column-only projections), and limits remain " +
           "reader propagation boundaries. When false, " +
           "only direct-column IS NOT NULL checks combined with AND can be crossed.")
+      .booleanConf
+      .createWithDefault(false)
+
+  val COMET_EXEC_HASH_JOIN_SPILL_ENABLED: ConfigEntry[Boolean] =
+    conf(s"$COMET_EXEC_CONFIG_PREFIX.hashJoin.spill.enabled")
+      .category(CATEGORY_EXEC)
+      .doc("Whether a shuffled hash join that runs in Comet spills its build side to disk when " +
+        "it does not fit in memory, instead of failing the task. A join whose build side fits " +
+        "writes nothing to disk. Applies to joins whose output order nothing relies on, and " +
+        "not to joins that use " +
+        s"`${COMET_EXEC_JOIN_DYNAMIC_FILTER_ENABLED.key}`. $TUNING_GUIDE.")
+      .booleanConf
+      .createWithDefault(false)
+
+  val COMET_EXEC_HASH_JOIN_SPILL_MAX_BUILD_BUFFER_BYTES: ConfigEntry[Long] =
+    conf(s"$COMET_EXEC_CONFIG_PREFIX.hashJoin.spill.maxBuildBufferBytes")
+      .category(CATEGORY_EXEC)
+      .doc(
+        "Maximum number of bytes of build side that a shuffled hash join that runs in Comet " +
+          "holds in memory before it spills, even if the memory pool would grant more. The " +
+          "default of 0 disables this limit, in which case the join spills only when the " +
+          "memory pool denies an allocation. Mainly for testing: a small value runs every join " +
+          "through its " +
+          s"spilling path. Has no effect unless `${COMET_EXEC_HASH_JOIN_SPILL_ENABLED.key}` " +
+          "is enabled.")
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(v => v >= 0, "Must not be negative")
+      .createWithDefault(0)
+
+  val COMET_EXEC_HASH_JOIN_SPILL_SORT_MERGE_FALLBACK_ENABLED: ConfigEntry[Boolean] =
+    conf(s"$COMET_EXEC_CONFIG_PREFIX.hashJoin.spill.sortMergeFallback.enabled")
+      .category(CATEGORY_EXEC)
+      .doc(
+        "Whether an inner shuffled hash join that can spill switches to a sort-merge join for " +
+          "the rest of its input once its probe rows turn out to match many build rows each, " +
+          "its build side does not fit in the CPU cache, and its probe has taken several times " +
+          "as long as its build, whether or not it has spilled. A hash join is then several " +
+          "times slower than a sort-merge join. Applies to the join key types that Comet's " +
+          "sort-merge join supports. A join that has switched can fail where its hash join " +
+          "would have completed: when a later probe batch is much larger than the one it " +
+          "switched at, or under the fair_unified memory pool, when the sort cannot get the " +
+          "memory the switch was admitted with. Has no effect unless " +
+          s"`${COMET_EXEC_HASH_JOIN_SPILL_ENABLED.key}` is enabled.")
+      .booleanConf
+      .createWithDefault(true)
+
+  val COMET_EXEC_HASH_JOIN_SPILL_SORT_MERGE_FALLBACK_ALWAYS: ConfigEntry[Boolean] =
+    conf(s"$COMET_EXEC_CONFIG_PREFIX.hashJoin.spill.sortMergeFallback.always")
+      .category(CATEGORY_TESTING)
+      .doc(
+        "For testing: switch every spilling inner join to a sort-merge join after its first " +
+          "probe batch that matches, whatever its matches cost. Has no effect unless " +
+          s"`${COMET_EXEC_HASH_JOIN_SPILL_SORT_MERGE_FALLBACK_ENABLED.key}` is enabled.")
+      .internal()
       .booleanConf
       .createWithDefault(false)
 
