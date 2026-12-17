@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::utils::resolve_local_datetime;
+use crate::utils::resolve_start_of_day;
 use crate::{EvalMode, SparkCastOptions, SparkResult};
 use arrow::array::timezone::Tz;
 use arrow::array::{ArrayRef, AsArray, TimestampMicrosecondBuilder};
@@ -72,15 +72,8 @@ pub(crate) fn cast_date_to_timestamp(
                 // number of years possible with days as i32 (~ 6 mil yrs)
                 // convert date in session timezone to timestamp in UTC
                 let naive_date = epoch + chrono::Duration::days(d as i64);
-                let local_midnight = naive_date.and_hms_opt(0, 0, 0).unwrap();
-                // Use resolve_local_datetime to correctly handle DST transitions:
-                // - Single: normal case, uses the given offset
-                // - Ambiguous (fall back): uses the earlier/DST occurrence, matching Spark
-                // - None (spring forward gap at midnight, e.g. America/Sao_Paulo): uses the
-                //   pre-transition offset to compute the correct UTC time, matching Spark's
-                //   LocalDate.atStartOfDay(zoneId) behaviour.
                 let local_midnight_in_microsec =
-                    resolve_local_datetime(&tz, local_midnight).timestamp_micros();
+                    resolve_start_of_day(&tz, naive_date).timestamp_micros();
                 builder.append_value(local_midnight_in_microsec);
             }
             None => {
@@ -157,6 +150,42 @@ mod tests {
         assert_eq!(ts.value(1), non_dst_date + seven_hours_ts);
         assert_eq!(ts.value(2), dst_date + seven_hours_ts);
         assert!(ts.is_null(3));
+    }
+
+    #[test]
+    fn test_cast_date_to_timestamp_dst_midnight_transitions() {
+        use arrow::array::{Array, Date32Array};
+        use arrow::datatypes::TimestampMicrosecondType;
+        use chrono::DateTime;
+
+        let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+        let day =
+            |s: &str| (NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap() - epoch).num_days() as i32;
+        let utc_micros = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().timestamp_micros();
+
+        let cases = [
+            ("America/Toronto", "1919-03-31", "1919-03-31T04:30:00Z"),
+            ("Pacific/Apia", "2011-12-30", "2011-12-30T10:00:00Z"),
+            ("America/Havana", "2020-11-01", "2020-11-01T04:00:00Z"),
+        ];
+
+        let target_tz: Option<Arc<str>> = Some("UTC".into());
+        for (tz, date_str, expected_utc) in cases {
+            let dates: ArrayRef = Arc::new(Date32Array::from(vec![Some(day(date_str)), None]));
+            let result = cast_date_to_timestamp(
+                &dates,
+                &SparkCastOptions::new(EvalMode::Legacy, tz),
+                &target_tz,
+            )
+            .unwrap();
+            let ts = result.as_primitive::<TimestampMicrosecondType>();
+            assert_eq!(
+                ts.value(0),
+                utc_micros(expected_utc),
+                "tz={tz}, date={date_str}"
+            );
+            assert!(ts.is_null(1), "tz={tz}, null preserved");
+        }
     }
 
     #[test]

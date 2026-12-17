@@ -42,6 +42,7 @@ use datafusion::{
 use datafusion_comet_common::{civil_from_days, days_from_civil};
 use datafusion_functions::datetime;
 
+use crate::utils::resolve_start_of_day;
 use crate::SparkError;
 
 /// Invoke DataFusion's physical `date_trunc` implementation with a scalar granularity.
@@ -993,46 +994,7 @@ fn timestamp_trunc_coarse_tz(
         |dt| {
             let truncated_local = trunc_fn(dt.naive_local())
                 .expect("truncated coarse local datetime must be a valid datetime");
-
-            match tz.from_local_datetime(&truncated_local) {
-                LocalResult::Single(resolved) => resolved.timestamp_micros(),
-                // `LocalDate.atStartOfDay` takes the earlier occurrence in an overlap.
-                LocalResult::Ambiguous(earlier, _) => earlier.timestamp_micros(),
-                LocalResult::None => {
-                    // atStartOfDay returns the end of the gap, not midnight shifted by its
-                    // length. Find a valid pre-gap instant, extending the usual three-hour
-                    // probe for zones that skipped an entire date (e.g. Pacific/Apia).
-                    let mut probe = truncated_local - Duration::hours(3);
-                    let before_gap = loop {
-                        match tz.from_local_datetime(&probe) {
-                            LocalResult::Single(resolved) | LocalResult::Ambiguous(resolved, _) => {
-                                break resolved;
-                            }
-                            LocalResult::None => probe -= Duration::hours(3),
-                        }
-                    };
-                    let pre_gap_offset_secs = before_gap.offset().fix().local_minus_utc();
-                    let mut low = before_gap.timestamp();
-                    let mut high =
-                        truncated_local.and_utc().timestamp() - i64::from(pre_gap_offset_secs);
-                    // TZ offsets and transitions have whole-second precision. The old offset
-                    // holds at low, and has changed by high; find the first changed second.
-                    while high - low > 1 {
-                        let mid = low + (high - low) / 2;
-                        let utc = DateTime::from_timestamp(mid, 0)
-                            .expect("midnight gap probe must be a valid datetime")
-                            .naive_utc();
-                        if tz.offset_from_utc_datetime(&utc).fix().local_minus_utc()
-                            == pre_gap_offset_secs
-                        {
-                            low = mid;
-                        } else {
-                            high = mid;
-                        }
-                    }
-                    high * 1_000_000
-                }
-            }
+            resolve_start_of_day(&tz, truncated_local.date()).timestamp_micros()
         },
     )
 }

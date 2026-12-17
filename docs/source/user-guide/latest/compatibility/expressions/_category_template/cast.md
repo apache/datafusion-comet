@@ -137,11 +137,10 @@ Supported input formats match Spark exactly:
 ## Date to Timestamp
 
 Comet's native implementation of `CAST(date AS TIMESTAMP)` interprets each date as midnight in the
-session timezone and converts it to a UTC epoch value. At an ambiguous midnight, Comet picks the
-earlier occurrence, as Spark's `LocalDate.atStartOfDay(zoneId)` does. When a spring-forward gap
-starts before midnight and ends after it, Comet can return a later instant than Spark
-([#7821](https://github.com/apache/datafusion-comet/issues/7821)). The
-UTC offset can differ from Spark's when the timezone databases disagree, including for dates beyond
+session timezone and converts it to a UTC epoch value. DST transitions follow Spark's
+`LocalDate.atStartOfDay(zoneId)`: an ambiguous midnight picks the earlier occurrence, and a
+midnight inside a spring-forward gap resolves to the first valid instant after the gap. The UTC
+offset can differ from Spark's when the timezone databases disagree, including for dates beyond
 chrono-tz's last DST transition (see "Date and Time Functions" on the
 [datetime page](datetime.md)). Outside chrono's date range, the cast can fail in Rust even when
 Spark returns a value ([#7471](https://github.com/apache/datafusion-comet/issues/7471)).
