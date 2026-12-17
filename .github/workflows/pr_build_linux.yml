@@ -120,10 +120,15 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # apps: the default installs sbtn, which resolves sbt from Maven Central
+      # and fails this job on a 429, and nothing here runs sbt.
       - name: Setup coursier
         uses: coursier/setup-action@v3
         with:
           jvm: temurin:21
+          apps: ""
+          mirrors: |
+            https://repo1.maven.org/maven2=https://maven-central.storage-download.googleapis.com/maven2
 
       # Split the network from the lint. `cs launch` resolves and downloads the
       # scalafix artifacts from Maven Central, which resets connections now and
@@ -515,6 +520,8 @@ jobs:
               org.apache.spark.sql.comet.execution.shuffle.CometCelebornLocalFetchFailureSuite
               org.apache.spark.sql.comet.execution.shuffle.CometCelebornShuffleReaderSuite
               org.apache.spark.sql.comet.execution.shuffle.CometCelebornShufflePlanningSuite
+              org.apache.spark.sql.comet.execution.shuffle.CometShuffleManagerSparkShuffleSuite
+              org.apache.spark.sql.comet.execution.shuffle.CometLegacyMapIdSuite
               org.apache.spark.sql.comet.execution.shuffle.CometNativeShuffleInputRDDSuite
               org.apache.spark.sql.comet.execution.shuffle.CometNativeShuffleWriterSuite
               org.apache.spark.sql.comet.execution.shuffle.CometNativePositionalRoundRobinSuite

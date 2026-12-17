@@ -127,15 +127,16 @@ impl ParquetWriter {
                 // Write batch to in-memory buffer
                 arrow_writer.write(batch)?;
 
-                // `flush()` closes the in-progress row group but leaves bytes in the internal
-                // `BufWriter`. `sync()` pushes those bytes down into our cursor so the upload
-                // is genuinely incremental. Then take ownership of the cursor's buffer and
-                // reset it to empty for the next batch (no clone, no explicit clear).
-                arrow_writer.flush()?;
+                // `write()` closes a row group only once it is full, so the cursor receives bytes
+                // only then. Upload them as they arrive and leave the in-progress row group in the
+                // writer.
                 arrow_writer.sync()?;
                 let cursor = arrow_writer.inner_mut();
                 let current_data = std::mem::take(cursor.get_mut());
                 cursor.set_position(0);
+                if current_data.is_empty() {
+                    return Ok(());
+                }
 
                 // Create HDFS writer lazily on first write
                 if hdfs_writer.is_none() {
@@ -171,9 +172,9 @@ impl ParquetWriter {
 
     /// Memory the writer holds between batches: parquet-rs's estimate for the in-progress row
     /// group, which counts encoded pages, encoder buffers, dictionaries and any Bloom filters.
-    /// The remote writer flushes a row group after every batch and hands its staging buffer to
-    /// the upload, so that buffer counts only for what it still holds. The buffer an output
-    /// stream writer collects its next write in counts too.
+    /// The remote writer hands each completed row group's bytes to the upload, so its staging
+    /// buffer counts only for what it still holds. The buffer an output stream writer collects
+    /// its next write in counts too.
     fn memory_size(&self) -> usize {
         match self {
             ParquetWriter::LocalFile(writer) => writer.memory_size(),
@@ -1167,6 +1168,127 @@ mod tests {
             actual_rows += batch.num_rows() as i64;
         }
         assert_eq!(actual_rows, expected_rows);
+
+        Ok(())
+    }
+
+    #[cfg(feature = "hdfs-opendal")]
+    const MEMORY_REMOTE_PATH: &str = "test/data.parquet";
+
+    /// A remote writer that uploads to an in-memory opendal `Operator`, and that operator.
+    #[cfg(feature = "hdfs-opendal")]
+    fn memory_remote_writer(
+        schema: Arc<Schema>,
+        props: WriterProperties,
+    ) -> Result<(ParquetWriter, opendal::Operator)> {
+        let op = opendal::Operator::new(opendal::services::Memory::default()).map_err(|e| {
+            DataFusionError::Execution(format!("Failed to create memory operator: {e}"))
+        })?;
+        let writer = ParquetWriter::Remote {
+            arrow_writer: Box::new(ArrowWriter::try_new(
+                Cursor::new(Vec::new()),
+                schema,
+                Some(props),
+            )?),
+            hdfs_writer: None,
+            op: Box::new(op.clone()),
+            output_path: MEMORY_REMOTE_PATH.to_string(),
+        };
+        Ok((writer, op))
+    }
+
+    /// Reads the file a writer from [`memory_remote_writer`] uploaded to `op`.
+    #[cfg(feature = "hdfs-opendal")]
+    async fn read_uploaded(op: &opendal::Operator) -> Result<SerializedFileReader<bytes::Bytes>> {
+        let uploaded = op.read(MEMORY_REMOTE_PATH).await.map_err(|e| {
+            DataFusionError::Execution(format!("Failed to read uploaded object: {e}"))
+        })?;
+        Ok(SerializedFileReader::new(uploaded.to_bytes())?)
+    }
+
+    /// The remote writer cuts row groups where the local writer does, rather than one per batch.
+    #[tokio::test]
+    #[cfg(feature = "hdfs-opendal")]
+    async fn test_parquet_writer_remote_cuts_row_groups_like_local() -> Result<()> {
+        let batch = create_test_record_batch(1)?;
+        let schema = batch.schema();
+        let props = WriterProperties::builder()
+            .set_compression(Compression::UNCOMPRESSED)
+            .build();
+
+        let temp_dir = tempfile::tempdir()?;
+        let local_path = temp_dir.path().join("part-00000.parquet");
+        let mut local = ParquetWriter::LocalFile(ArrowWriter::try_new(
+            File::create(&local_path)?,
+            Arc::clone(&schema),
+            Some(props.clone()),
+        )?);
+        let (mut remote, op) = memory_remote_writer(schema, props)?;
+
+        for _ in 0..5 {
+            local.write(&batch).await?;
+            remote.write(&batch).await?;
+        }
+        local.close().await?;
+        remote.close().await?;
+
+        let local_row_groups = SerializedFileReader::new(File::open(&local_path)?)?
+            .metadata()
+            .num_row_groups();
+        let remote_row_groups = read_uploaded(&op).await?.metadata().num_row_groups();
+        assert_eq!(local_row_groups, 1);
+        assert_eq!(
+            remote_row_groups, local_row_groups,
+            "the remote writer cut {remote_row_groups} row groups where the local writer cut {local_row_groups}"
+        );
+
+        Ok(())
+    }
+
+    /// The remote writer uploads a row group as soon as it is full, not only when the file closes,
+    /// and keeps the row group in progress until then.
+    #[tokio::test]
+    #[cfg(feature = "hdfs-opendal")]
+    async fn test_parquet_writer_remote_uploads_each_full_row_group() -> Result<()> {
+        let batch = create_test_record_batch(1)?;
+        let props = WriterProperties::builder()
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_max_row_group_row_count(Some(2500))
+            .build();
+        let (mut remote, op) = memory_remote_writer(batch.schema(), props)?;
+        // Bytes the writer has produced, and those of them still waiting in its staging buffer.
+        let progress = |writer: &ParquetWriter| {
+            let ParquetWriter::Remote { arrow_writer, .. } = writer else {
+                unreachable!("not a remote writer")
+            };
+            (
+                arrow_writer.bytes_written(),
+                arrow_writer.inner().get_ref().len(),
+            )
+        };
+
+        remote.write(&batch).await?;
+        remote.write(&batch).await?;
+        let (header_only, _) = progress(&remote);
+        assert_eq!(
+            header_only, 4,
+            "2000 rows closed a row group of at most 2500"
+        );
+
+        remote.write(&batch).await?;
+        let (written, staged) = progress(&remote);
+        assert!(written > header_only, "3000 rows did not close a row group");
+        assert_eq!(staged, 0, "the full row group was not handed to the upload");
+
+        remote.close().await?;
+        let rows: Vec<i64> = read_uploaded(&op)
+            .await?
+            .metadata()
+            .row_groups()
+            .iter()
+            .map(|rg| rg.num_rows())
+            .collect();
+        assert_eq!(rows, vec![2500, 500]);
 
         Ok(())
     }
