@@ -5569,7 +5569,7 @@ class CometIcebergNativeSuite
     }
   }
 
-  test("INT96 TIMESTAMP reads natively with name mapping or embedded field ids (#7212)") {
+  test("INT96 TIMESTAMP falls back with a name mapping and reads natively otherwise (#7212)") {
     assume(icebergAvailable, "Iceberg not available in classpath")
 
     withTempIcebergDir { warehouseDir =>
@@ -5595,8 +5595,6 @@ class CometIcebergNativeSuite
             Row(id, java.sql.Timestamp.from(instant), ntz, id.toString)
           } ++ Seq(Row(5L, null, null, "5"))
 
-        // A name mapping resolves a file without field ids, and with no mapping the file's own
-        // field ids do. Both reach iceberg-rust's field-id projection of the INT96 column.
         for (nameMapping <- Seq(true, false)) {
           val table = s"test_cat.db.int96_${if (nameMapping) "name_mapping" else "field_ids"}"
           spark.sql(
@@ -5635,10 +5633,17 @@ class CometIcebergNativeSuite
 
           spark.sql(s"REFRESH TABLE $table")
 
-          checkIcebergNativeScan(s"SELECT id, ts, s FROM $table ORDER BY id")
-          checkIcebergNativeScan(s"SELECT ts FROM $table ORDER BY ts")
-          checkIcebergNativeScan(
-            s"SELECT id FROM $table WHERE ts > TIMESTAMP '1970-01-01 00:00:01Z' ORDER BY id")
+          for (query <- Seq(
+              s"SELECT id, ts, s FROM $table ORDER BY id",
+              s"SELECT ts FROM $table ORDER BY ts",
+              s"SELECT id FROM $table WHERE ts > TIMESTAMP '1970-01-01 00:00:01Z' ORDER BY id")) {
+            if (nameMapping) {
+              val (_, plan) = checkSparkAnswerAndFallbackReason(query, "#7212")
+              assert(collectIcebergNativeScans(plan).isEmpty, s"$query used the native scan")
+            } else {
+              checkIcebergNativeScan(query)
+            }
+          }
           checkIcebergNativeScan(s"SELECT id, ts_ntz, s FROM $table ORDER BY id")
         }
       }
@@ -8713,6 +8718,70 @@ class CometIcebergNativeSuite
           spark.sql(s"DROP TABLE IF EXISTS $table PURGE")
         }
       }
+    }
+  }
+
+  test("TIMESTAMP_NTZ file under a TIMESTAMP column falls back with a name mapping (#7212)") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+      withNarrowFileCatalog { dir =>
+        val table = "narrow_cat.db.ntz_under_ts"
+        spark.sql(s"CREATE TABLE $table (id BIGINT, ts TIMESTAMP) USING iceberg")
+        val icebergTable = Spark3Util.loadIcebergTable(spark, table)
+        icebergTable
+          .updateProperties()
+          .set(
+            "schema.name-mapping.default",
+            org.apache.iceberg.mapping.NameMappingParser
+              .toJson(org.apache.iceberg.mapping.MappingUtil.create(icebergTable.schema())))
+          .commit()
+        appendParquetFile(
+          table,
+          dir,
+          StructType(Seq(StructField("id", LongType), StructField("ts", TimestampNTZType))),
+          Seq(Row(1L, java.time.LocalDateTime.of(2024, 1, 1, 0, 0, 1)), Row(2L, null)))
+        spark.sql(s"REFRESH TABLE $table")
+        for (query <- Seq(
+            s"SELECT id, ts FROM $table ORDER BY id",
+            s"SELECT ts FROM $table ORDER BY ts")) {
+          val (_, plan) = checkSparkAnswerAndFallbackReason(query, "#7212")
+          assert(collectIcebergNativeScans(plan).isEmpty, s"$query used the native scan")
+        }
+      }
+    }
+  }
+
+  test("variant columns read natively from data files without field ids") {
+    assume(isSpark40Plus, "VARIANT type requires Spark 4.0+")
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    assume(icebergVersionAtLeast(1, 10), "VARIANT type requires Iceberg 1.10+")
+    withNarrowFileCatalog { dir =>
+      // A file written before the variant column was added.
+      val added = "narrow_cat.db.variant_added_after_file"
+      spark.sql(
+        s"CREATE TABLE $added (id BIGINT) USING iceberg TBLPROPERTIES ('format-version' = '3')")
+      val oldFile = appendParquetFile(
+        added,
+        dir,
+        StructType(Seq(StructField("id", LongType))),
+        Seq(Row(1L), Row(2L)))
+      assert(oldFile.getFields.asScala.forall(_.getId == null), oldFile)
+      spark.sql(s"ALTER TABLE $added ADD COLUMN data VARIANT")
+      spark.sql(s"""INSERT INTO $added VALUES (3, parse_json('{"a": 1}'))""")
+      checkIcebergNativeScan(s"SELECT id, to_json(data) FROM $added ORDER BY id")
+
+      // A file that stores the variant column itself.
+      val stored = "narrow_cat.db.variant_in_file"
+      spark.sql(
+        s"CREATE TABLE $stored (id BIGINT, data VARIANT) USING iceberg " +
+          "TBLPROPERTIES ('format-version' = '3')")
+      val rows = spark.sql("""SELECT * FROM VALUES
+        (1L, parse_json('{"a": 1, "b": [true, null]}')), (2L, parse_json('"s"')),
+        (3L, parse_json('null')), (4L, NULL) AS t(id, data)""")
+      val variantFile = appendParquetFile(stored, dir, rows.schema, rows.collect().toSeq)
+      assert(variantFile.getFields.asScala.forall(_.getId == null), variantFile)
+      checkIcebergNativeScan(s"SELECT id, to_json(data) FROM $stored ORDER BY id")
+      checkIcebergNativeScan(s"SELECT id FROM $stored WHERE data IS NULL ORDER BY id")
     }
   }
 

@@ -952,6 +952,24 @@ case class CometScanRule(session: SparkSession)
             "by Comet's native reader (#6790)"
         }
 
+        // Through a name mapping, iceberg-rust drops a TIMESTAMP column from files that store it
+        // with the opposite isAdjustedToUTC flag (TIMESTAMP_NTZ) and fills it with NULLs when
+        // another column is also projected, and it fails on TIMESTAMP(MILLIS) files (#7892).
+        // DataFile carries no Parquet physical type, so the check covers every TIMESTAMP column
+        // of a table with a name mapping. The isAdjustedToUTC case also reaches files with
+        // embedded field ids and TIMESTAMP_NTZ columns stored with isAdjustedToUTC=true, which
+        // don't fall back (#8005).
+        // TODO(#7212): Remove this fallback and its notes in
+        // docs/source/user-guide/latest/iceberg.md once the iceberg-rust pin includes fixes for
+        // https://github.com/apache/iceberg-rust/issues/3617 and
+        // https://github.com/apache/iceberg-rust/issues/3899.
+        val timestampNameMappingSupported = !(metadata.nameMapping.isDefined &&
+          projectedDataColumns.exists(_.dataType == TimestampType))
+        if (!timestampNameMappingSupported) {
+          fallbackReasons += "TIMESTAMP columns with Iceberg name mapping are not yet " +
+            "supported by Comet's native reader (#7212)"
+        }
+
         // The full task schema is serialized to native, so its types must be supported too.
         val fullTaskSchema = metadata.fullTaskSchema.getOrElse(metadata.tableSchema)
         val schemaTypesSupported =
@@ -1333,7 +1351,7 @@ case class CometScanRule(session: SparkSession)
           unifiedPartitionTypeSupported &&
           transformFunctionsSupported && deleteFileTypesSupported && dppSubqueriesSupported &&
           nestedFieldsSupported && taskSchemaNamesSupported && hdfsSupported &&
-          nestedNameMappingSupported) {
+          nestedNameMappingSupported && timestampNameMappingSupported) {
           CometBatchScanExec(
             scanExec.clone().asInstanceOf[BatchScanExec],
             runtimeFilters = scanExec.runtimeFilters,

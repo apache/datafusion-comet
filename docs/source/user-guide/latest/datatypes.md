@@ -122,10 +122,8 @@ Shredded reconstruction can be slower than Spark's reader; see the
 [focused scan and allocation measurements in PR #5868](https://github.com/apache/datafusion-comet/pull/5868).
 
 Native Iceberg scans read Variant columns at any depth, shredded or not, and the Parquet settings
-above do not apply to them. A native Iceberg scan fails a query that reads a Variant column from a
-data file with neither Parquet field ids nor a name mapping, because the planner does not open data
-files (see [Reads that fail where Spark succeeds](iceberg.md#reads-that-fail-where-spark-succeeds)
-and [apache/iceberg-rust#3808](https://github.com/apache/iceberg-rust/issues/3808)).
+above do not apply to them. [Known Issues](iceberg.md#known-issues) lists the Variant objects they
+read differently from Spark.
 
 ## Other
 
