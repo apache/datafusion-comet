@@ -37,6 +37,7 @@ import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan}
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, IdentityBroadcastMode, RoundRobinPartitioning, SinglePartition}
 import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.comet._
 import org.apache.spark.sql.comet.CometExec.nativeLeaves
 import org.apache.spark.sql.comet.execution.shuffle.{CometNativeShuffle, CometShuffleExchangeExec}
@@ -49,6 +50,7 @@ import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec
 import org.apache.spark.sql.functions.expr
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DataTypes, DoubleType, FloatType, StructField, StructType}
+import org.apache.spark.unsafe.types.CalendarInterval
 
 import org.apache.comet.{CometConf, CometCoverageStats, CometExplainInfo, CometSparkSessionExtensions, ConfigEntry, ExtendedExplainInfo}
 import org.apache.comet.CometSparkSessionExtensions.{isSpark40Plus, isSpark42Plus, withFallbackReason}
@@ -1063,7 +1065,7 @@ class CometExecRuleSuite extends CometTestBase {
         assert(MakeDateEvaluation.reason(guarded).isEmpty)
         val converted = applyCometExecRule(guarded)
         assert(countOperators(converted, classOf[CometProjectExec]) == 1, converted.treeString)
-        assert(countOperators(converted, classOf[CometLocalLimitExec]) == 1, converted.treeString)
+        assert(countOperators(converted, classOf[CometLocalLimitExec]) == 2, converted.treeString)
         withParquetTable(Seq((2024, 1, 1), (2025, 1, 1)), "make_date_opt_out") {
           checkSparkAnswerAndOperator(
             sql("SELECT unix_date(make_date(_1, _2, _3)) FROM make_date_opt_out LIMIT 1"),
@@ -1343,34 +1345,88 @@ class CometExecRuleSuite extends CometTestBase {
     }
   }
 
-  test("CometExecRule preserves the current direct AQE logical link") {
-    withSQLConf(
-      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
-      SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
-      CometConf.COMET_CONVERT_FROM_RANGE_ENABLED.key -> "true") {
-      val originalTags =
-        Seq(Some(SparkPlan.LOGICAL_PLAN_TAG), Some(SparkPlan.LOGICAL_PLAN_INHERITED_TAG), None)
+  private val logicalPlanTags =
+    Seq(SparkPlan.LOGICAL_PLAN_TAG, SparkPlan.LOGICAL_PLAN_INHERITED_TAG)
+
+  private def forEachOriginalLogicalTag(
+      f: (CometHashAggregateExec, LogicalPlan, Option[TreeNodeTag[LogicalPlan]]) => Unit): Unit =
+    withAdaptiveAggregateConf {
+      val originalTags = logicalPlanTags.map(Some(_)) :+ None
       originalTags.foreach { originalTag =>
         withClue(s"original logical tag: $originalTag") {
           val aggregate = createAdaptiveAggregate()
           val original = aggregate.originalPlan
           val originalLogicalPlan = original.logicalLink.get
-          original.unsetTagValue(SparkPlan.LOGICAL_PLAN_TAG)
-          original.unsetTagValue(SparkPlan.LOGICAL_PLAN_INHERITED_TAG)
+          logicalPlanTags.foreach(original.unsetTagValue(_))
           originalTag.foreach(original.setTagValue(_, originalLogicalPlan))
-
-          var current: SparkPlan = aggregate
-          (1 to 2).foreach { _ =>
-            val logicalStage = LogicalQueryStage(originalLogicalPlan, current)
-            val replanned = spark.sessionState.planner.plan(logicalStage).next()
-            assert(replanned eq current)
-            assert(replanned.getTagValue(SparkPlan.LOGICAL_PLAN_TAG).exists(_ eq logicalStage))
-
-            current = applyCometExecRule(replanned)
-            assert(current.getTagValue(SparkPlan.LOGICAL_PLAN_TAG).exists(_ eq logicalStage))
-          }
+          f(aggregate, originalLogicalPlan, originalTag)
         }
       }
+    }
+
+  test("CometExecRule preserves the current direct AQE logical link") {
+    forEachOriginalLogicalTag { (aggregate, originalLogicalPlan, _) =>
+      var current: SparkPlan = aggregate
+      (1 to 2).foreach { _ =>
+        val logicalStage = LogicalQueryStage(originalLogicalPlan, current)
+        val replanned = spark.sessionState.planner.plan(logicalStage).next()
+        assert(replanned eq current)
+        assert(replanned.getTagValue(SparkPlan.LOGICAL_PLAN_TAG).exists(_ eq logicalStage))
+
+        current = applyCometExecRule(replanned)
+        assert(current.getTagValue(SparkPlan.LOGICAL_PLAN_TAG).exists(_ eq logicalStage))
+      }
+    }
+  }
+
+  for ((name, makeLimit) <- Seq[(String, (Int, SparkPlan) => SparkPlan)](
+      "local" -> ((n, child) => LocalLimitExec(n, child)),
+      "global" -> ((n, child) => GlobalLimitExec(n, child)))) {
+    test(s"$name limit caps a directly adjacent throwing projection") {
+      withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
+        SQLConf.ANSI_ENABLED.key -> "true",
+        CometConf.COMET_CONVERT_FROM_RANGE_ENABLED.key -> "true",
+        CometConf.COMET_SCALA_UDF_CODEGEN_ENABLED.key -> "true") {
+        val query = "SELECT CAST(IF(id = 1, 'bad', '0') AS INT) AS parsed " +
+          "FROM range(0, 2, 1, 1)"
+        val expected = makeLimit(1, createSparkPlan(spark, query))
+          .executeCollect()
+          .map(_.getInt(0))
+          .toSeq
+        assert(expected == Seq(0))
+        val result = applyCometExecRule(makeLimit(1, createSparkPlan(spark, query)))
+        assert(result.executeCollect().map(_.getInt(0)).toSeq == expected)
+        val project = result.collectFirst { case p: CometProjectExec => p }.get
+        assert(project.child.asInstanceOf[CometLocalLimitExec].limit == 1)
+        assert(project.nativeOp.getChildren(0).getLimit.getLimit == 1)
+        val empty = applyCometExecRule(makeLimit(0, createSparkPlan(spark, query)))
+        assert(empty.executeCollect().isEmpty)
+      }
+    }
+  }
+
+  test("global limit keeps the offset prefix inside the projection input cap") {
+    withSQLConf(
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
+      SQLConf.ANSI_ENABLED.key -> "true",
+      CometConf.COMET_CONVERT_FROM_RANGE_ENABLED.key -> "true",
+      CometConf.COMET_SCALA_UDF_CODEGEN_ENABLED.key -> "true") {
+      val query = "SELECT CAST(IF(id = 3, 'bad', CAST(id AS STRING)) AS INT) AS parsed " +
+        "FROM range(0, 5, 1, 1)"
+      val expected = GlobalLimitExec(3, createSparkPlan(spark, query), offset = 1)
+        .executeCollect()
+        .map(_.getInt(0))
+        .toSeq
+      assert(expected == Seq(1, 2))
+      val result =
+        applyCometExecRule(GlobalLimitExec(3, createSparkPlan(spark, query), offset = 1))
+      assert(result.executeCollect().map(_.getInt(0)).toSeq == expected)
+      val project = result.collectFirst { case p: CometProjectExec => p }.get
+      assert(project.child.asInstanceOf[CometLocalLimitExec].limit == 3)
+      assert(result.asInstanceOf[CometGlobalLimitExec].offset == 1)
     }
   }
 
@@ -1391,109 +1447,153 @@ class CometExecRuleSuite extends CometTestBase {
           val serialized =
             OperatorOuterClass.Operator.parseFrom(project.serializedPlanOpt.plan.get)
           assert(serialized.getChildren(0).hasFilter)
+          Seq(LocalLimitExec(1, project), GlobalLimitExec(1, project)).foreach { limit =>
+            val bounded = applyCometExecRule(limit).collectFirst { case p: CometProjectExec =>
+              p
+            }.get
+            assert(bounded.child.isInstanceOf[CometFilterExec])
+            assert(bounded.nativeOp.getChildren(0).hasFilter)
+          }
         }
       }
     }
   }
 
-  test("collect limit projection input cap respects disabled native local limits") {
-    withSQLConf(
-      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
-      SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
-      CometConf.COMET_CONVERT_FROM_RANGE_ENABLED.key -> "true",
-      CometConf.COMET_EXEC_LOCAL_LIMIT_ENABLED.key -> "false") {
-      val original =
-        createSparkPlan(spark, "SELECT id + 1 AS value FROM range(0, 10, 1, 1) LIMIT 2")
-      val result = applyCometExecRule(original)
-      assert(result.collect { case p: CometProjectExec => p }.size == 1)
-      assert(!result.exists(_.isInstanceOf[ProjectExec]))
-      assert(!result.exists(_.isInstanceOf[CometLocalLimitExec]))
-      assert(result.executeCollect().map(_.getLong(0)).toSeq == Seq(1L, 2L))
-    }
-  }
-
-  test("collect limit projection input cap preserves AQE links and repeated planning") {
+  test("projection input caps leave tail and offset-only limits unchanged") {
     withSQLConf(
       SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
       SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
       CometConf.COMET_CONVERT_FROM_RANGE_ENABLED.key -> "true") {
-      val original = createSparkPlan(spark, "SELECT id + 1 AS value FROM range(0, 10, 1, 1)")
-      val project = applyCometExecRule(original).asInstanceOf[CometProjectExec]
-      val stage = LogicalQueryStage(project.originalPlan.logicalLink.get, project)
-      val reused = spark.sessionState.planner.plan(stage).next()
-      assert(reused eq project)
+      val query = "SELECT id + 1 AS value FROM range(0, 5, 1, 1)"
+      val tail = applyCometExecRule(CollectTailExec(1, createSparkPlan(spark, query)))
+      assert(!tail.exists(_.isInstanceOf[CometLocalLimitExec]))
+      assert(tail.executeCollect().map(_.getLong(0)).toSeq == Seq(5L))
 
-      val result = applyCometExecRule(CollectLimitExec(2, reused))
-      val bounded = result.collectFirst { case p: CometProjectExec => p }.get
-      assert(bounded.getTagValue(SparkPlan.LOGICAL_PLAN_TAG).exists(_ eq stage))
-      assert(bounded.child.asInstanceOf[CometLocalLimitExec].limit == 2)
-      assert(bounded.nativeOp.getChildren(0).getLimit.getLimit == 2)
-      val serialized = OperatorOuterClass.Operator.parseFrom(bounded.serializedPlanOpt.plan.get)
-      assert(serialized.getChildren(0).getLimit.getLimit == 2)
-
-      // AQE may wrap a previously converted projection in a newly planned collect limit.
-      val repeated = applyCometExecRule(CollectLimitExec(2, bounded))
-      val again = repeated.collectFirst { case p: CometProjectExec => p }.get
-      assert(again.nativeOp eq bounded.nativeOp)
-      assert(again.getTagValue(SparkPlan.LOGICAL_PLAN_TAG).exists(_ eq stage))
-      assert(repeated.collect { case cap: CometLocalLimitExec => cap }.size == 1)
+      val offset =
+        applyCometExecRule(GlobalLimitExec(-1, createSparkPlan(spark, query), offset = 2))
+      assert(!offset.exists(_.isInstanceOf[CometLocalLimitExec]))
+      assert(offset.executeCollect().map(_.getLong(0)).toSeq == Seq(3L, 4L, 5L))
     }
   }
 
-  test("collect limit projection input cap does not cross a filter or sort") {
-    withSQLConf(
-      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
-      SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
-      CometConf.COMET_CONVERT_FROM_RANGE_ENABLED.key -> "true") {
-      Seq(false, true).foreach { sorted =>
+  for ((name, makeLimit) <- Seq[(String, (Int, SparkPlan) => SparkPlan)](
+      "collect" -> ((n, child) => CollectLimitExec(n, child)),
+      "local" -> ((n, child) => LocalLimitExec(n, child)),
+      "global" -> ((n, child) => GlobalLimitExec(n, child)))) {
+    test(s"$name limit projection input cap respects disabled native local limits") {
+      withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
+        CometConf.COMET_CONVERT_FROM_RANGE_ENABLED.key -> "true",
+        CometConf.COMET_EXEC_LOCAL_LIMIT_ENABLED.key -> "false") {
+        val original =
+          makeLimit(2, createSparkPlan(spark, "SELECT id + 1 AS value FROM range(0, 10, 1, 1)"))
+        val result = applyCometExecRule(original)
+        assert(result.collect { case p: CometProjectExec => p }.size == 1)
+        assert(!result.exists(_.isInstanceOf[ProjectExec]))
+        assert(!result.exists(_.isInstanceOf[CometLocalLimitExec]))
+        assert(result.executeCollect().map(_.getLong(0)).toSeq == Seq(1L, 2L))
+      }
+    }
+
+    test(s"$name limit projection input cap preserves AQE links and repeated planning") {
+      withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
+        CometConf.COMET_CONVERT_FROM_RANGE_ENABLED.key -> "true") {
         val original = createSparkPlan(spark, "SELECT id + 1 AS value FROM range(0, 10, 1, 1)")
         val project = applyCometExecRule(original).asInstanceOf[CometProjectExec]
-        val child = if (sorted) {
-          SortExec(
-            Seq(SortOrder(project.output.head, Descending)),
-            global = false,
-            child = project)
-        } else {
-          FilterExec(GreaterThan(project.output.head, Literal(2L)), project)
+        val stage = LogicalQueryStage(project.originalPlan.logicalLink.get, project)
+        val reused = spark.sessionState.planner.plan(stage).next()
+        assert(reused eq project)
+
+        val result = applyCometExecRule(makeLimit(2, reused))
+        val bounded = result.collectFirst { case p: CometProjectExec => p }.get
+        assert(bounded.getTagValue(SparkPlan.LOGICAL_PLAN_TAG).exists(_ eq stage))
+        assert(bounded.child.asInstanceOf[CometLocalLimitExec].limit == 2)
+        assert(bounded.nativeOp.getChildren(0).getLimit.getLimit == 2)
+        val block = result.collectFirst {
+          case p: CometNativeExec if p.serializedPlanOpt.plan.isDefined => p
+        }.get
+        val serialized = OperatorOuterClass.Operator.parseFrom(block.serializedPlanOpt.plan.get)
+        val serializedProject =
+          if (serialized.hasProjection) serialized else serialized.getChildren(0)
+        assert(serializedProject.hasProjection)
+        assert(serializedProject.getChildren(0).getLimit.getLimit == 2)
+
+        // AQE may wrap a previously converted projection in a newly planned limit.
+        val repeated = applyCometExecRule(makeLimit(2, bounded))
+        val again = repeated.collectFirst { case p: CometProjectExec => p }.get
+        assert(again.nativeOp eq bounded.nativeOp)
+        assert(again.getTagValue(SparkPlan.LOGICAL_PLAN_TAG).exists(_ eq stage))
+        assert(again.collect { case cap: CometLocalLimitExec => cap }.size == 1)
+      }
+    }
+
+    test(s"$name limit projection input cap does not cross a filter or sort") {
+      withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
+        CometConf.COMET_CONVERT_FROM_RANGE_ENABLED.key -> "true") {
+        Seq(false, true).foreach { sorted =>
+          val original = createSparkPlan(spark, "SELECT id + 1 AS value FROM range(0, 10, 1, 1)")
+          val project = applyCometExecRule(original).asInstanceOf[CometProjectExec]
+          val child = if (sorted) {
+            SortExec(
+              Seq(SortOrder(project.output.head, Descending)),
+              global = false,
+              child = project)
+          } else {
+            FilterExec(GreaterThan(project.output.head, Literal(2L)), project)
+          }
+          val result = applyCometExecRule(makeLimit(1, child))
+          val expectedLimits = if (name == "local") 1 else 0
+          assert(result.collect { case cap: CometLocalLimitExec => cap }.size == expectedLimits)
+          val expected = if (sorted) 10L else 3L
+          assert(result.executeCollect().map(_.getLong(0)).toSeq == Seq(expected))
         }
-        val result = applyCometExecRule(CollectLimitExec(1, child))
-        assert(!result.exists(_.isInstanceOf[CometLocalLimitExec]))
-        val expected = if (sorted) 10L else 3L
-        assert(result.executeCollect().map(_.getLong(0)).toSeq == Seq(expected))
       }
     }
   }
 
-  test("CometExecRule repairs ordinary and inherited logical links from the original plan") {
-    withSQLConf(
-      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
-      SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
-      CometConf.COMET_CONVERT_FROM_RANGE_ENABLED.key -> "true") {
-      val originalTags =
-        Seq(Some(SparkPlan.LOGICAL_PLAN_TAG), Some(SparkPlan.LOGICAL_PLAN_INHERITED_TAG), None)
-      for (originalTag <- originalTags; hasDirectLink <- Seq(false, true)) {
-        withClue(s"original logical tag: $originalTag, ordinary direct link: $hasDirectLink") {
-          val aggregate = createAdaptiveAggregate()
-          val original = aggregate.originalPlan
-          val originalLogicalPlan = original.logicalLink.get
-          original.unsetTagValue(SparkPlan.LOGICAL_PLAN_TAG)
-          original.unsetTagValue(SparkPlan.LOGICAL_PLAN_INHERITED_TAG)
-          originalTag.foreach(original.setTagValue(_, originalLogicalPlan))
+  test("CometExecRule preserves an inherited AQE stage for its original logical subtree") {
+    forEachOriginalLogicalTag { (aggregate, logicalPlan, originalTag) =>
+      val stage = LogicalQueryStage(LogicalQueryStage(logicalPlan, aggregate), aggregate)
+      aggregate.unsetTagValue(SparkPlan.LOGICAL_PLAN_TAG)
+      aggregate.setTagValue(SparkPlan.LOGICAL_PLAN_INHERITED_TAG, stage)
 
+      val repaired = applyCometExecRule(aggregate)
+      assert(repaired.getTagValue(SparkPlan.LOGICAL_PLAN_TAG).isEmpty)
+      if (originalTag.isDefined) {
+        assert(repaired.logicalLink.exists(_ eq stage))
+      } else {
+        assert(repaired.logicalLink.isEmpty)
+      }
+    }
+  }
+
+  test("CometExecRule repairs stale logical links from the original plan") {
+    Seq(false, true).foreach { hasDirectLink =>
+      forEachOriginalLogicalTag { (aggregate, originalLogicalPlan, originalTag) =>
+        withClue(s"ordinary direct link: $hasDirectLink") {
+          // Without a direct link, use a structurally equal but unrelated logical node.
+          // With a direct link, even a matching inherited stage is shadowed.
+          val stagePlan = if (hasDirectLink) originalLogicalPlan else originalLogicalPlan.clone()
           aggregate.unsetTagValue(SparkPlan.LOGICAL_PLAN_TAG)
           aggregate.setTagValue(
             SparkPlan.LOGICAL_PLAN_INHERITED_TAG,
-            LogicalQueryStage(originalLogicalPlan, aggregate))
+            LogicalQueryStage(stagePlan, aggregate))
           if (hasDirectLink) {
             aggregate.setTagValue(SparkPlan.LOGICAL_PLAN_TAG, LocalRelation(aggregate.output))
           }
 
           val transformed = applyCometExecRule(aggregate)
-          if (originalTag.isDefined) {
-            assert(transformed.logicalLink.exists(_ eq originalLogicalPlan))
-          } else {
-            assert(transformed.getTagValue(SparkPlan.LOGICAL_PLAN_TAG).isEmpty)
-            assert(transformed.getTagValue(SparkPlan.LOGICAL_PLAN_INHERITED_TAG).isEmpty)
+          logicalPlanTags.foreach { tag =>
+            if (originalTag.contains(tag)) {
+              assert(transformed.getTagValue(tag).exists(_ eq originalLogicalPlan))
+            } else {
+              assert(transformed.getTagValue(tag).isEmpty)
+            }
           }
         }
       }
@@ -1723,7 +1823,17 @@ class CometExecRuleSuite extends CometTestBase {
   private def checkUnchangedDppReplans(): Unit = {
     val observed = new ConcurrentLinkedQueue[(CometBroadcastExchangeExec, LogicalPlan)]()
     val tempTag = AdaptiveSparkPlanExec.TEMP_LOGICAL_PLAN_TAG
-    val costEvaluator = SimpleCostEvaluator(forceOptimizeSkewedJoin = false)
+    // Spark 4.3 added a `countLocalSort` flag to `SimpleCostEvaluator` and changed `SimpleCost`
+    // from `(Long)` to `(Int, Int, Int)`, so build both reflectively with all flags off and
+    // counts zero (`Integer` widens to `long` on older Spark).
+    def newWithAll[T](cls: Class[T], value: AnyRef): T = {
+      val constructor = cls.getConstructors.head
+      constructor
+        .newInstance(Seq.fill(constructor.getParameterCount)(value): _*)
+        .asInstanceOf[T]
+    }
+    val costEvaluator = newWithAll(classOf[SimpleCostEvaluator], java.lang.Boolean.FALSE)
+    val zeroCost = newWithAll(classOf[SimpleCost], Int.box(0))
     withReplanObserver { (broadcast, stage) =>
       assert(stage.physicalPlan eq broadcast)
       assert(broadcast.getTagValue(tempTag).exists(_ eq stage.logicalPlan))
@@ -1734,8 +1844,8 @@ class CometExecRuleSuite extends CometTestBase {
       // Spark rejects an equal-cost candidate when its physical tree is unchanged.
       // Pin both inputs to that decision, including Comet's retained temporary link.
       assert(previous == broadcast)
-      assert(costEvaluator.evaluateCost(previous) == SimpleCost(0))
-      assert(costEvaluator.evaluateCost(broadcast) == SimpleCost(0))
+      assert(costEvaluator.evaluateCost(previous) == zeroCost)
+      assert(costEvaluator.evaluateCost(broadcast) == zeroCost)
       observed.add((broadcast.clone().asInstanceOf[CometBroadcastExchangeExec], logicalPlan))
     } {
       val plan = checkDppLinkQuery()
@@ -3701,8 +3811,17 @@ class CometExecRuleSuite extends CometTestBase {
    * The leaf operators that `CometExecRule` converts to Arrow in the plan of `query`, with every
    * Spark-to-Arrow conversion off apart from what `confs` turns on.
    */
-  private def convertedLeaves(query: String, confs: (String, String)*): Seq[SparkPlan] = {
-    var leaves = Seq.empty[SparkPlan]
+  private def convertedLeaves(query: String, confs: (String, String)*): Seq[SparkPlan] =
+    planWithConversions(query, confs: _*).collect { case c: CometSparkToColumnarExec =>
+      c.child
+    }
+
+  /**
+   * The plan of `query` after `CometExecRule`, with every Spark-to-Arrow conversion off apart
+   * from what `confs` turns on.
+   */
+  private def planWithConversions(query: String, confs: (String, String)*): SparkPlan = {
+    var plan: SparkPlan = null
     withSQLConf(
       Seq(
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
@@ -3710,11 +3829,9 @@ class CometExecRuleSuite extends CometTestBase {
         CometConf.COMET_EXEC_RANGE_ENABLED.key -> "false",
         CometConf.COMET_EXEC_LOCAL_TABLE_SCAN_ENABLED.key -> "false") ++
         sparkToArrowConversionConfs(enabled = false) ++ confs: _*) {
-      leaves = applyCometExecRule(createSparkPlan(spark, query)).collect {
-        case c: CometSparkToColumnarExec => c.child
-      }
+      plan = applyCometExecRule(createSparkPlan(spark, query))
     }
-    leaves
+    plan
   }
 
   /** Runs `f` with a query over each leaf operator that has a `spark.comet.convert` config. */
@@ -3751,6 +3868,44 @@ class CometExecRuleSuite extends CometTestBase {
       for ((entry, query) <- queries; (enabled, _) <- queries) {
         withClue(s"${enabled.key}=true, $query: ") {
           assert(convertedLeaves(query, enabled.key -> "true").nonEmpty == (entry eq enabled))
+        }
+      }
+    }
+  }
+
+  test("a leaf with a spark.comet.convert config says why Comet does not convert it") {
+    def leafReasons(plan: SparkPlan): Set[String] =
+      plan.collectLeaves().flatMap(_.getTagValue(CometExplainInfo.FALLBACK_REASONS)).flatten.toSet
+    withConversionQueries { queries =>
+      for ((entry, query) <- queries) {
+        val reasons = leafReasons(planWithConversions(query))
+        withClue(s"$query: ") {
+          assert(reasons.exists(_.endsWith(s"Set ${entry.key}=true to enable it.")), reasons)
+          assert(!reasons.exists(_.endsWith(" is not supported")), reasons)
+        }
+      }
+    }
+    // A column the conversion does not support keeps the leaf on Spark whatever the config says,
+    // so the reason names the column rather than the config.
+    withTempView("interval_input") {
+      val schema = StructType(
+        Seq(
+          StructField("a", DataTypes.IntegerType),
+          StructField("i", DataTypes.CalendarIntervalType)))
+      val rows = Seq(Row(1, new CalendarInterval(1, 2, 3L)))
+      spark
+        .createDataFrame(spark.sparkContext.parallelize(rows, 1), schema)
+        .createOrReplaceTempView("interval_input")
+      val rdd = CometConf.COMET_CONVERT_FROM_RDD_ENABLED.key
+      for (enabled <- Seq(false, true)) {
+        val plan = planWithConversions("SELECT a + 1 FROM interval_input", rdd -> s"$enabled")
+        val reasons = leafReasons(plan)
+        withClue(s"$rdd=$enabled: ") {
+          assert(
+            reasons.exists(_.startsWith("Unsupported i of type CalendarIntervalType")),
+            reasons)
+          assert(!reasons.exists(_.contains(rdd)), reasons)
+          assert(!reasons.exists(_.endsWith(" is not supported")), reasons)
         }
       }
     }
