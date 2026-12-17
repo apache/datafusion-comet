@@ -1808,15 +1808,16 @@ abstract class ParquetReadSuite extends CometTestBase {
     }
   }
 
-  test("Parquet schema conversion: decimal scale widening follows the vectorized reader") {
+  testStandardAndLegacyModes("Parquet schema conversion: decimal scale widening") {
     withSQLConf(
       SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
-      SQLConf.PARQUET_WRITE_LEGACY_FORMAT.key -> "false",
       SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true") {
       withTempPath { dir =>
         val path = dir.getCanonicalPath
-        sql("SELECT 1.0 a, CAST(1.23 AS DECIMAL(17,2)) b, CAST(-1.23 AS DECIMAL(36,2)) c").write
-          .parquet(path)
+        withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+          sql("SELECT 1.0 a, CAST(1.23 AS DECIMAL(17,2)) b, CAST(-1.23 AS DECIMAL(36,2)) c").write
+            .parquet(path)
+        }
         Seq("a decimal(3,2)", "b decimal(18,3)", "c decimal(37,3)").foreach { schema =>
           withClue(s"$schema: ") {
             checkSchemaConversion(
@@ -1827,6 +1828,34 @@ abstract class ParquetReadSuite extends CometTestBase {
         checkSchemaConversion(
           spark.read.schema("a decimal(9,1), b decimal(18,2), c decimal(38,2)").parquet(path),
           rejected = false)
+      }
+    }
+  }
+
+  testStandardAndLegacyModes("Parquet schema conversion: decimal errors after pruning") {
+    withSQLConf(
+      SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
+      SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true",
+      SQLConf.PARQUET_VECTORIZED_READER_NESTED_COLUMN_ENABLED.key -> "true",
+      SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "true") {
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+          sql("SELECT 1 id, CAST(1.23 AS DECIMAL(5,2)) d, array(1.23, NULL) a").write.parquet(
+            path)
+        }
+        for (pushdown <- Seq(false, true)) {
+          withSQLConf(
+            CometConf.COMET_PARQUET_ROW_FILTER_PUSHDOWN_ENABLED.key -> pushdown.toString) {
+            for (field <- Seq("d decimal(5,3)", "a array<decimal(3,3)>")) {
+              withClue(s"$field, pushdown=$pushdown: ") {
+                val df = spark.read.schema(s"id int, $field").parquet(path)
+                checkSchemaConversion(df.where("id = 1"), rejected = true)
+                checkSchemaConversion(df.where("id = 100"), rejected = false)
+              }
+            }
+          }
+        }
       }
     }
   }

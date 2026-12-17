@@ -43,6 +43,8 @@ use datafusion_physical_expr_adapter::{
     PhysicalExprAdapterFactory,
 };
 use itertools::Itertools;
+use parquet::basic::{ConvertedType, Type as PhysicalType};
+use parquet::schema::types::SchemaDescriptor;
 use parquet::variant::VariantType;
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Display};
@@ -276,7 +278,10 @@ fn spark_catalog_name(dt: &DataType) -> String {
         DataType::Date32 => "date".to_string(),
         DataType::Timestamp(_, Some(_)) => "timestamp".to_string(),
         DataType::Timestamp(_, None) => "timestamp_ntz".to_string(),
-        DataType::Decimal128(p, s) | DataType::Decimal256(p, s) => {
+        DataType::Decimal32(p, s)
+        | DataType::Decimal64(p, s)
+        | DataType::Decimal128(p, s)
+        | DataType::Decimal256(p, s) => {
             format!("decimal({p},{s})")
         }
         // Spark's `catalogString` for the complex types (e.g. `array<int>`), so a
@@ -325,9 +330,11 @@ fn parquet_primitive_name(dt: &DataType) -> &'static str {
         // the original physical name we report INT64, which matches the
         // common case.
         DataType::Timestamp(_, _) => "INT64",
-        // Mirror Spark's `SparkToParquetSchemaConverter` decimal mapping:
-        // precision 1-9 -> INT32, 10-18 -> INT64, 19+ -> FIXED_LEN_BYTE_ARRAY.
-        DataType::Decimal128(p, _) | DataType::Decimal256(p, _) => {
+        // The footer check supplies the descriptor for nonstandard decimal encodings.
+        DataType::Decimal32(p, _)
+        | DataType::Decimal64(p, _)
+        | DataType::Decimal128(p, _)
+        | DataType::Decimal256(p, _) => {
             if *p <= 9 {
                 "INT32"
             } else if *p <= 18 {
@@ -364,23 +371,52 @@ fn parquet_schema_convert_err(
     }))
 }
 
-/// Build a `RejectOnNonEmpty` expr wrapping `child`. The rejection fires only
-/// when the input batch is non-empty (mirrors Spark's per-row-group check).
-/// `column` is the Spark-style column path, as for [`parquet_schema_convert_err`].
-fn reject_on_non_empty_expr(
-    child: Arc<dyn PhysicalExpr>,
-    target_field: &FieldRef,
-    column: &str,
-    physical_type: &DataType,
-    target_type: &DataType,
-) -> Arc<dyn PhysicalExpr> {
-    Arc::new(RejectOnNonEmpty {
-        child,
-        target_field: Arc::clone(target_field),
-        column: format!("[{}]", column),
-        physical_type: parquet_primitive_name(physical_type).to_string(),
-        spark_type: spark_catalog_name(target_type),
-    })
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct RejectedColumn {
+    path: String,
+    physical_type: String,
+    spark_type: String,
+    decimal_leaf: Option<usize>,
+}
+
+impl RejectedColumn {
+    /// Only the raw footer check has the actual primitive type and repeated group names.
+    /// Resolve them on rejection, not for every decimal in every successful scan.
+    pub(crate) fn resolve_decimal_leaf(&mut self, schema: &SchemaDescriptor) -> bool {
+        let Some(leaf) = self.decimal_leaf.and_then(|i| schema.columns().get(i)) else {
+            return false;
+        };
+        if leaf.converted_type() != ConvertedType::DECIMAL {
+            return false;
+        }
+        self.physical_type = match leaf.physical_type() {
+            PhysicalType::BYTE_ARRAY => "BINARY".to_string(),
+            other => other.to_string(),
+        };
+        self.path = format!("[{}]", leaf.path().parts().join(", "));
+        true
+    }
+
+    pub(crate) fn error(&self) -> SparkError {
+        SparkError::ParquetSchemaConvert {
+            file_path: String::new(),
+            column: self.path.clone(),
+            physical_type: self.physical_type.clone(),
+            spark_type: self.spark_type.clone(),
+        }
+    }
+
+    fn reject_on_non_empty(
+        self,
+        child: Arc<dyn PhysicalExpr>,
+        target_field: &FieldRef,
+    ) -> Arc<dyn PhysicalExpr> {
+        Arc::new(RejectOnNonEmpty {
+            child,
+            target_field: Arc::clone(target_field),
+            column: self,
+        })
+    }
 }
 
 /// Outcome of checking one Parquet (physical) -> Spark (logical) type pair against the
@@ -393,11 +429,7 @@ enum ConversionCheck {
     /// deferred to runtime via [`RejectOnNonEmpty`] (SPARK-26709). A file with nothing to
     /// decode, empty or with every row group pruned, reads. Carries the offending
     /// leaf's column path and physical / requested types for the error message.
-    RejectOnNonEmpty {
-        column: String,
-        physical_type: DataType,
-        target_type: DataType,
-    },
+    RejectOnNonEmpty(RejectedColumn),
 }
 
 /// Whether Parquet stores `data_type` as a group: a struct, a list or a map.
@@ -430,7 +462,7 @@ fn check_leaf_conversion(
     target_type: &DataType,
     column: &str,
     options: &SparkParquetOptions,
-    nanos_timestamp: bool,
+    field: &Field,
 ) -> DataFusionResult<ConversionCheck> {
     if physical_type == target_type {
         return Ok(ConversionCheck::Accept);
@@ -456,14 +488,23 @@ fn check_leaf_conversion(
                 target_type,
             ));
         }
-    } else if spark_has_updater(physical_type, target_type, options, nanos_timestamp) {
+    } else if spark_has_updater(
+        physical_type,
+        target_type,
+        options,
+        field.metadata().contains_key(NANOS_TIMESTAMP_KEY),
+    ) {
         return Ok(ConversionCheck::Accept);
     }
-    Ok(ConversionCheck::RejectOnNonEmpty {
-        column: column.to_string(),
-        physical_type: physical_type.clone(),
-        target_type: target_type.clone(),
-    })
+    Ok(ConversionCheck::RejectOnNonEmpty(RejectedColumn {
+        path: format!("[{column}]"),
+        physical_type: parquet_primitive_name(physical_type).to_string(),
+        spark_type: spark_catalog_name(target_type),
+        decimal_leaf: field
+            .metadata()
+            .get(DECIMAL_LEAF_KEY)
+            .and_then(|s| s.parse().ok()),
+    }))
 }
 
 /// Whether Spark's `ParquetVectorUpdaterFactory.getUpdater` has an updater that reads the
@@ -480,7 +521,7 @@ fn spark_has_updater(
     // Reject reading a string/binary Parquet column as anything else. Spark's
     // `ParquetVectorUpdaterFactory.getUpdater` BINARY case allows StringType /
     // BinaryType, or DecimalType only when the column carries a
-    // `DecimalLogicalTypeAnnotation` (which arrow-rs surfaces as `Decimal128`,
+    // `DecimalLogicalTypeAnnotation` (which arrow-rs surfaces as a decimal,
     // not `Binary`). Without this guard, runtime cast paths silently return
     // nulls, parse strings, or surface as a generic Arrow type-mismatch error.
     // See #4088 and #4351.
@@ -506,17 +547,20 @@ fn spark_has_updater(
 
     // Without type promotion the scales must match. With promotion (SPARK-40876),
     // the scale can grow if the integer part still has room for every digit.
-    if let (DataType::Decimal128(src_p, src_s), DataType::Decimal128(dst_p, dst_s)) =
-        (physical_type, target_type)
+    if let (
+        DataType::Decimal32(src_p, src_s)
+        | DataType::Decimal64(src_p, src_s)
+        | DataType::Decimal128(src_p, src_s)
+        | DataType::Decimal256(src_p, src_s),
+        DataType::Decimal128(dst_p, dst_s),
+    ) = (physical_type, target_type)
     {
-        if !options.allow_type_promotion && dst_s != src_s {
-            return false;
+        if !options.allow_type_promotion {
+            return dst_s == src_s && dst_p >= src_p;
         }
         let src_int_precision = i32::from(*src_p) - i32::from(*src_s);
         let dst_int_precision = i32::from(*dst_p) - i32::from(*dst_s);
-        if dst_s < src_s || dst_int_precision < src_int_precision {
-            return false;
-        }
+        return dst_s >= src_s && dst_int_precision >= src_int_precision;
     }
 
     // Integer-to-decimal narrowing. The capacity check from SPARK-40876
@@ -675,7 +719,12 @@ fn check_conversion(
     column: &str,
     options: &SparkParquetOptions,
 ) -> DataFusionResult<ConversionCheck> {
-    check_nested_conversion(physical_type, target_type, column, options, false)
+    check_field_conversion(
+        &Field::new(column, physical_type.clone(), true),
+        target_type,
+        column,
+        options,
+    )
 }
 
 /// Check a physical/logical type pair the way Spark's vectorized reader does. Spark runs
@@ -683,47 +732,25 @@ fn check_conversion(
 /// (struct / list / map, at any depth) are walked and [`check_leaf_conversion`] is applied to
 /// each leaf, extending the column path the way `descriptor.getPath()` does (struct field
 /// names, the map entries field plus its `key` / `value`, and `list` plus the element field).
-/// Arrow omits the repeated list group name, so `list` assumes the standard three-level
-/// encoding used by Spark. Legacy or custom group names cannot be recovered from this schema.
+/// Arrow omits the repeated list group name, so assume the standard `list` unless the footer
+/// check supplies the decimal leaf's original path.
 /// Requested struct fields resolve to file fields with the same field-id / case-fold rules the runtime
 /// convert uses ([`match_struct_fields`]); requested fields missing from the file are skipped
 /// (they read as null / default, as before). Independently selected losing fields still undergo
 /// open-time shape validation and deferred leaf checks, like Spark's `getUpdater`. Only runtime
 /// conversion masks their values with NULL. Sibling verdicts combine as in [`combine_checks`].
 ///
-/// `physical_field` may carry [`NANOS_TIMESTAMP_KEY`].
+/// The raw footer check marks leaves whose Arrow type loses their Parquet representation.
 fn check_field_conversion(
     physical_field: &Field,
     target_type: &DataType,
     column: &str,
     options: &SparkParquetOptions,
 ) -> DataFusionResult<ConversionCheck> {
-    check_nested_conversion(
-        physical_field.data_type(),
-        target_type,
-        column,
-        options,
-        is_nanos_timestamp(physical_field),
-    )
-}
-
-/// Whether the footer check marked `field` as a `TIMESTAMP(NANOS)` leaf.
-fn is_nanos_timestamp(field: &Field) -> bool {
-    field.metadata().contains_key(NANOS_TIMESTAMP_KEY)
-}
-
-/// [`check_field_conversion`] where `nanos_timestamp` says whether `physical_type` is the type
-/// of a `TIMESTAMP(NANOS)` leaf.
-fn check_nested_conversion(
-    physical_type: &DataType,
-    target_type: &DataType,
-    column: &str,
-    options: &SparkParquetOptions,
-    nanos_timestamp: bool,
-) -> DataFusionResult<ConversionCheck> {
     // Normalize before dispatching on shape, including dictionary-wrapped containers.
-    if let DataType::Dictionary(_, value_type) = physical_type {
-        return check_nested_conversion(value_type, target_type, column, options, nanos_timestamp);
+    let mut physical_type = physical_field.data_type();
+    while let DataType::Dictionary(_, value_type) = physical_type {
+        physical_type = value_type;
     }
     match (physical_type, target_type) {
         (DataType::Struct(physical_fields), DataType::Struct(target_fields)) => {
@@ -734,12 +761,11 @@ fn check_nested_conversion(
                     .zip(physical_indices.iter())
                     .filter_map(|(target_field, (physical_index, _))| {
                         let physical_field = &physical_fields[physical_index?];
-                        Some(check_nested_conversion(
-                            physical_field.data_type(),
+                        Some(check_field_conversion(
+                            physical_field,
                             target_field.data_type(),
                             &format!("{column}, {}", physical_field.name()),
                             options,
-                            is_nanos_timestamp(physical_field),
                         ))
                     }),
             )
@@ -767,12 +793,11 @@ fn check_nested_conversion(
                     target_type,
                 ));
             }
-            check_nested_conversion(
-                physical_item.data_type(),
+            check_field_conversion(
+                physical_item,
                 target_item.data_type(),
                 &format!("{column}, list, {}", physical_item.name()),
                 options,
-                is_nanos_timestamp(physical_item),
             )
         }
         (
@@ -793,8 +818,8 @@ fn check_nested_conversion(
                 }
                 return combine_checks(physical_kv.iter().zip(target_kv.iter()).map(
                     |(physical_field, target_field)| {
-                        check_nested_conversion(
-                            physical_field.data_type(),
+                        check_field_conversion(
+                            physical_field,
                             target_field.data_type(),
                             &format!(
                                 "{column}, {}, {}",
@@ -802,7 +827,6 @@ fn check_nested_conversion(
                                 physical_field.name()
                             ),
                             options,
-                            is_nanos_timestamp(physical_field),
                         )
                     },
                 ));
@@ -813,7 +837,7 @@ fn check_nested_conversion(
                 target_type,
             ))
         }
-        _ => check_leaf_conversion(physical_type, target_type, column, options, nanos_timestamp),
+        _ => check_leaf_conversion(physical_type, target_type, column, options, physical_field),
     }
 }
 
@@ -1301,18 +1325,8 @@ impl SparkPhysicalExprAdapter {
                             &self.parquet_options,
                         )? {
                             ConversionCheck::Accept => {}
-                            ConversionCheck::RejectOnNonEmpty {
-                                column,
-                                physical_type: leaf_physical_type,
-                                target_type: leaf_target_type,
-                            } => {
-                                let rejected = reject_on_non_empty_expr(
-                                    remapped,
-                                    logical_field,
-                                    &column,
-                                    &leaf_physical_type,
-                                    &leaf_target_type,
-                                );
+                            ConversionCheck::RejectOnNonEmpty(column) => {
+                                let rejected = column.reject_on_non_empty(remapped, logical_field);
                                 return Ok(Transformed::yes(checked_decoded_expr(
                                     physical_field.data_type(),
                                     rejected,
@@ -1421,18 +1435,8 @@ impl SparkPhysicalExprAdapter {
                 &self.parquet_options,
             )? {
                 ConversionCheck::Accept => {}
-                ConversionCheck::RejectOnNonEmpty {
-                    column,
-                    physical_type: leaf_physical_type,
-                    target_type: leaf_target_type,
-                } => {
-                    let rejected = reject_on_non_empty_expr(
-                        child,
-                        cast.target_field(),
-                        &column,
-                        &leaf_physical_type,
-                        &leaf_target_type,
-                    );
+                ConversionCheck::RejectOnNonEmpty(column) => {
+                    let rejected = column.reject_on_non_empty(child, cast.target_field());
                     return Ok(Transformed::yes(checked_decoded_expr(
                         physical_type,
                         rejected,
@@ -1608,13 +1612,16 @@ pub(crate) const REPEATED_PRIMITIVE_KEY: &str = "comet.parquet.repeated_primitiv
 /// type. Like [`REPEATED_PRIMITIVE_KEY`], it never reaches the decoder or the shared footer cache.
 pub(crate) const NANOS_TIMESTAMP_KEY: &str = "comet.parquet.nanos_timestamp";
 
+/// Physical leaf ordinal in the unprojected footer, before name or field-id remapping.
+pub(crate) const DECIMAL_LEAF_KEY: &str = "comet.parquet.decimal_leaf";
+
 /// Check only requested columns, using the same resolver and conversion rules as projection
 /// adaptation. Return the first deferred failure, but continue to let open-time errors win.
 pub(crate) fn check_file_conversions(
     required: SchemaRef,
     physical: SchemaRef,
     options: SparkParquetOptions,
-) -> DataFusionResult<Option<RejectOnNonEmpty>> {
+) -> DataFusionResult<Option<RejectedColumn>> {
     let adapter = SparkPhysicalExprAdapterFactory::new(options, None)
         .create(Arc::clone(&required), physical)?;
     let mut deferred = None;
@@ -1623,7 +1630,7 @@ pub(crate) fn check_file_conversions(
         expr.apply(|node| {
             if deferred.is_none() {
                 if let Some(rejection) = node.downcast_ref::<RejectOnNonEmpty>() {
-                    deferred = Some(rejection.clone());
+                    deferred = Some(rejection.column.clone());
                 }
             }
             Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
@@ -1642,12 +1649,10 @@ pub(crate) fn check_file_conversions(
 /// with another whose schema would otherwise fail the conversion check
 /// (SPARK-26709) is still readable.
 #[derive(Debug, Clone, Eq)]
-pub(crate) struct RejectOnNonEmpty {
+struct RejectOnNonEmpty {
     child: Arc<dyn PhysicalExpr>,
     target_field: FieldRef,
-    column: String,
-    physical_type: String,
-    spark_type: String,
+    column: RejectedColumn,
 }
 
 impl PartialEq for RejectOnNonEmpty {
@@ -1655,8 +1660,6 @@ impl PartialEq for RejectOnNonEmpty {
         self.child.eq(&other.child)
             && self.target_field.eq(&other.target_field)
             && self.column == other.column
-            && self.physical_type == other.physical_type
-            && self.spark_type == other.spark_type
     }
 }
 
@@ -1665,8 +1668,6 @@ impl Hash for RejectOnNonEmpty {
         self.child.hash(state);
         self.target_field.hash(state);
         self.column.hash(state);
-        self.physical_type.hash(state);
-        self.spark_type.hash(state);
     }
 }
 
@@ -1675,19 +1676,8 @@ impl Display for RejectOnNonEmpty {
         write!(
             f,
             "REJECT_PARQUET_TYPE_PROMOTION({} AS {})",
-            self.column, self.spark_type
+            self.column.path, self.column.spark_type
         )
-    }
-}
-
-impl RejectOnNonEmpty {
-    pub(crate) fn error(&self) -> SparkError {
-        SparkError::ParquetSchemaConvert {
-            file_path: String::new(),
-            column: self.column.clone(),
-            physical_type: self.physical_type.clone(),
-            spark_type: self.spark_type.clone(),
-        }
     }
 }
 
@@ -1706,14 +1696,7 @@ impl PhysicalExpr for RejectOnNonEmpty {
                 self.target_field.data_type(),
             )));
         }
-        Err(DataFusionError::External(Box::new(
-            SparkError::ParquetSchemaConvert {
-                file_path: String::new(),
-                column: self.column.clone(),
-                physical_type: self.physical_type.clone(),
-                spark_type: self.spark_type.clone(),
-            },
-        )))
+        Err(DataFusionError::External(Box::new(self.column.error())))
     }
 
     fn return_field(&self, _input_schema: &Schema) -> DataFusionResult<FieldRef> {
@@ -1733,8 +1716,6 @@ impl PhysicalExpr for RejectOnNonEmpty {
             child: children.pop().expect("child"),
             target_field: Arc::clone(&self.target_field),
             column: self.column.clone(),
-            physical_type: self.physical_type.clone(),
-            spark_type: self.spark_type.clone(),
         }))
     }
 
@@ -1990,6 +1971,40 @@ pub(crate) mod test {
                     "{src:?} -> {dst:?}, allow_type_promotion={allow_type_promotion}: {err}"
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn decimal_scale_validation_survives_arrow_schema_hints() -> Result<(), DataFusionError> {
+        use arrow::array::{Decimal256Array, Decimal32Array, Decimal64Array};
+        use arrow::datatypes::{i256, Decimal128Type};
+
+        // The Arrow hint restores a different in-memory width for the same Parquet decimal.
+        let sources: [ArrayRef; 3] = [
+            Arc::new(Decimal32Array::from(vec![123]).with_precision_and_scale(5, 2)?),
+            Arc::new(Decimal64Array::from(vec![123]).with_precision_and_scale(5, 2)?),
+            Arc::new(
+                Decimal256Array::from(vec![i256::from_i128(123)]).with_precision_and_scale(5, 2)?,
+            ),
+        ];
+        let required = Arc::new(Schema::new(vec![Field::new(
+            "a",
+            DataType::Decimal128(7, 4),
+            false,
+        )]));
+        for source in sources {
+            let batch = RecordBatch::try_from_iter([("a", source)])?;
+            let err = roundtrip(&batch, Arc::clone(&required)).await.unwrap_err();
+            assert!(err.to_string().contains("Found: INT32"), "{err}");
+            let mut options = default_options();
+            options.allow_type_promotion = true;
+            let mut stream = scan_parquet(&batch, Arc::clone(&required), options)?;
+            let result = stream.next().await.unwrap()?;
+            assert_eq!(
+                result.column(0).as_primitive::<Decimal128Type>().values(),
+                &[12300]
+            );
         }
         Ok(())
     }
@@ -2350,7 +2365,7 @@ pub(crate) mod test {
                     let expected = marked || (tz.is_some() && target == micros_ntz);
                     let check = check_field_conversion(&physical, &target, "a", &options)?;
                     assert_eq!(
-                        matches!(check, ConversionCheck::RejectOnNonEmpty { .. }),
+                        matches!(check, ConversionCheck::RejectOnNonEmpty(_)),
                         expected,
                         "{physical:?} (marked: {marked}) read as {target}"
                     );
@@ -3670,7 +3685,7 @@ pub(crate) mod test {
             ));
             assert!(matches!(
                 check_conversion(&dictionary, &invalid_target, "a", &options)?,
-                ConversionCheck::RejectOnNonEmpty { .. }
+                ConversionCheck::RejectOnNonEmpty(_)
             ));
         }
         Ok(())
@@ -4319,7 +4334,7 @@ pub(crate) mod test {
             assert!(
                 matches!(
                     check_conversion(&physical, &target, "a", &options)?,
-                    ConversionCheck::RejectOnNonEmpty { .. }
+                    ConversionCheck::RejectOnNonEmpty(_)
                 ),
                 "{physical} read as {target}"
             );
@@ -4506,11 +4521,8 @@ pub(crate) mod test {
                     if matches!(losing_type, DataType::Int32) {
                         assert!(matches!(
                             result?,
-                            ConversionCheck::RejectOnNonEmpty {
-                                column,
-                                physical_type: DataType::Int64,
-                                target_type: DataType::Int32,
-                            } if column.ends_with(", A")
+                            ConversionCheck::RejectOnNonEmpty(c)
+                                if c.path.ends_with(", A]") && c.physical_type == "INT64" && c.spark_type == "int"
                         ));
                     } else {
                         let error = result

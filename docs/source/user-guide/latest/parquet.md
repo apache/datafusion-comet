@@ -155,17 +155,14 @@ Spark 3.5 and succeeds on Spark 4.0 and later. Spark 4.0 also added support for 
   enabled, Comet checks rejected conversions before reading surviving data pages, so a row filter
   cannot suppress the error by discarding every row. Legacy LIST shape mismatches that Spark cannot
   clip are rejected when the file is opened, including for empty and fully pruned files.
-- **List conversion error paths assume Spark's standard encoding**. Comet inserts `list`
-  before the element name when reporting a rejected array element conversion. Arrow's schema
-  omits the repeated group name, so paths for legacy LIST encodings or custom group names may
-  differ from Spark's Parquet column path.
+- **List conversion error paths**. For decimal elements written by Spark's legacy Parquet
+  writer, Comet uses the file's column path and physical type, including `FIXED_LEN_BYTE_ARRAY`
+  for small decimals. For other elements Comet assumes Spark's standard `list` group name,
+  so the path can differ for legacy or custom LIST encodings.
 - **Spark 3.5 decimal conversions**. Comet can read a `DECIMAL(9,2)` stored as `INT32` as
   `DECIMAL(10,2)`, or a `DECIMAL(18,2)` stored as `INT64` as `DECIMAL(19,2)`. It can also read
   an unannotated `INT32` as `DECIMAL(12,2)` or `INT64` as `DECIMAL(22,2)`. Spark 3.5's vectorized
   reader rejects these conversions.
-- **Decimal conversion errors can name the wrong physical type**. For example, Spark's legacy
-  Parquet writer stores `DECIMAL(5,2)` as `FIXED_LEN_BYTE_ARRAY`. The native scan infers the
-  physical type from precision and reports `INT32` in the exception instead.
 
 ### Read Error Wrapping
 

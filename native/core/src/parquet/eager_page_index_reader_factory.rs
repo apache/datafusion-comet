@@ -72,9 +72,9 @@
 //! the stamped copy too; nothing outside the rebase path reads the key, and the copy is otherwise
 //! identical.
 //!
-//! Conversion checks also use the raw footer to preserve legacy LIST clipping failures and to see
-//! which leaves the file declares `TIMESTAMP(NANOS)`. With row filters enabled, or for a file with
-//! a `TIMESTAMP(NANOS)` leaf even without them, a deferred conversion failure is raised on the
+//! Conversion checks also use the raw footer to preserve legacy LIST clipping failures, distinguish
+//! `TIMESTAMP(NANOS)` and report decimal storage types that Arrow loses. With row filters enabled
+//! or when a conversion needs a footer descriptor, a deferred failure is raised on the
 //! first data-page request. Footer, Bloom-filter and page-index reads still proceed, so format
 //! pruning can discard a file without decoding it, but row selection cannot hide the failure.
 //!
@@ -96,7 +96,8 @@
 use crate::parquet::datetime_rebase::stamp_int96_leaves;
 use crate::parquet::parquet_support::SparkParquetOptions;
 use crate::parquet::schema_adapter::{
-    check_file_conversions, RejectOnNonEmpty, NANOS_TIMESTAMP_KEY, REPEATED_PRIMITIVE_KEY,
+    check_file_conversions, RejectedColumn, DECIMAL_LEAF_KEY, NANOS_TIMESTAMP_KEY,
+    REPEATED_PRIMITIVE_KEY,
 };
 use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef};
 use async_trait::async_trait;
@@ -127,7 +128,9 @@ use object_store::{
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::arrow::{encode_arrow_schema, parquet_to_arrow_schema, ARROW_SCHEMA_META_KEY};
-use parquet::basic::{ConvertedType, LogicalType, TimeUnit as ParquetTimeUnit, TimestampType};
+use parquet::basic::{
+    ConvertedType, LogicalType, TimeUnit as ParquetTimeUnit, TimestampType, Type as PhysicalType,
+};
 use parquet::encryption::decrypt::FileDecryptionProperties;
 use parquet::errors::{ParquetError, Result as ParquetResult};
 use parquet::file::metadata::{FileMetaData, KeyValue, ParquetMetaDataBuilder};
@@ -234,7 +237,7 @@ pub struct EagerPageIndexReaderFactory {
     require_field_ids: bool,
     stamp_int96_leaves: bool,
     conversion_check: Option<(SchemaRef, SparkParquetOptions, bool)>,
-    deferred_rejections: Arc<Mutex<HashMap<Path, (ObjectMeta, RejectOnNonEmpty)>>>,
+    deferred_rejections: Arc<Mutex<HashMap<Path, (ObjectMeta, RejectedColumn)>>>,
     next_file_prefetch: Option<Arc<NextFileMetadataPrefetch>>,
 }
 
@@ -272,9 +275,8 @@ impl EagerPageIndexReaderFactory {
         }
     }
 
-    /// Retain raw LIST encoding and `TIMESTAMP(NANOS)` leaves for open-time validation. When row
-    /// filters are enabled, or the file has a `TIMESTAMP(NANOS)` leaf, enforce deferred failures
-    /// at the first data-page read, after format pruning.
+    /// Retain leaf details lost in Arrow conversion. Check deferred failures at the first
+    /// data-page read, after format pruning, when row filters or a footer-only detail require it.
     pub(crate) fn with_conversion_check(
         mut self,
         required: SchemaRef,
@@ -394,8 +396,8 @@ struct EagerPageIndexReader {
     require_field_ids: bool,
     stamp_int96_leaves: bool,
     conversion_check: Option<(SchemaRef, SparkParquetOptions, bool)>,
-    deferred_rejections: Arc<Mutex<HashMap<Path, (ObjectMeta, RejectOnNonEmpty)>>>,
-    deferred_rejection: Option<RejectOnNonEmpty>,
+    deferred_rejections: Arc<Mutex<HashMap<Path, (ObjectMeta, RejectedColumn)>>>,
+    deferred_rejection: Option<RejectedColumn>,
     next_file_prefetch: Option<Arc<NextFileMetadataPrefetch>>,
 }
 
@@ -539,10 +541,23 @@ fn is_nanos_timestamp(column: &ColumnDescPtr) -> bool {
     )
 }
 
-/// Arrow normalizes both standard and legacy LISTs to the same type, and gives INT96 and
-/// `TIMESTAMP(NANOS)` leaves the same nanosecond timestamp type. Carry the repeated primitive
-/// and `TIMESTAMP(NANOS)` distinctions in an ephemeral schema used by the conversion check,
-/// never in the shared footer cache or in the schema given to the decoder.
+/// Only consult the footer for decimal encodings whose type or path cannot be inferred
+/// from precision and the Arrow schema. Spark's legacy writer uses fixed bytes even for
+/// small decimals and may wrap array elements in `bag` rather than `list`.
+fn needs_decimal_descriptor(column: &ColumnDescPtr) -> bool {
+    column.converted_type() == ConvertedType::DECIMAL
+        && match column.physical_type() {
+            PhysicalType::INT64 => column.type_precision() <= 9,
+            PhysicalType::FIXED_LEN_BYTE_ARRAY => {
+                column.type_precision() <= 18 || column.max_rep_level() > 0
+            }
+            PhysicalType::BYTE_ARRAY => true,
+            _ => false,
+        }
+}
+
+/// Mark the ephemeral schema used by the conversion check, never the shared footer cache
+/// or the schema given to the decoder. Match the leaves by ordinal before any projection.
 fn mark_parquet_leaves(schema: &Schema, parquet: &SchemaDescriptor) -> Schema {
     fn mark(field: &FieldRef, columns: &[ColumnDescPtr], index: &mut usize) -> FieldRef {
         let data_type = match field.data_type() {
@@ -562,25 +577,33 @@ fn mark_parquet_leaves(schema: &Schema, parquet: &SchemaDescriptor) -> Schema {
             DataType::LargeListView(item) => DataType::LargeListView(mark(item, columns, index)),
             DataType::Map(entries, sorted) => DataType::Map(mark(entries, columns, index), *sorted),
             _ => {
-                let column = columns.get(*index);
+                let ordinal = *index;
+                let column = columns.get(ordinal);
                 *index += 1;
                 let repeated = column.is_some_and(|column| {
                     column.self_type().get_basic_info().repetition()
                         == parquet::basic::Repetition::REPEATED
                 });
                 let nanos = column.is_some_and(is_nanos_timestamp);
-                let mut field = field.as_ref().clone();
-                if repeated || nanos {
-                    let mut metadata = field.metadata().clone();
+                let decimal = column.is_some_and(needs_decimal_descriptor);
+                if repeated || nanos || decimal || field.metadata().contains_key(DECIMAL_LEAF_KEY) {
+                    let mut field = field.as_ref().clone();
+                    let metadata = field.metadata_mut();
                     if repeated {
                         metadata.insert(REPEATED_PRIMITIVE_KEY.to_string(), "true".to_string());
                     }
                     if nanos {
                         metadata.insert(NANOS_TIMESTAMP_KEY.to_string(), "true".to_string());
                     }
-                    field = field.with_metadata(metadata);
+                    if decimal {
+                        metadata.insert(DECIMAL_LEAF_KEY, ordinal.to_string());
+                    } else {
+                        // The ordinal belongs to this footer, never to an embedded Arrow schema.
+                        metadata.remove(DECIMAL_LEAF_KEY);
+                    }
+                    return Arc::new(field);
                 }
-                return Arc::new(field);
+                return Arc::clone(field);
             }
         };
         Arc::new(field.as_ref().clone().with_data_type(data_type))
@@ -773,14 +796,12 @@ impl AsyncFileReader for EagerPageIndexReader {
             {
                 let file = metadata.file_metadata();
                 let columns = file.schema_descr().columns();
-                // Only this check sees the Parquet type of a nanosecond timestamp leaf, so a
-                // `TIMESTAMP(NANOS)` rejection is deferred from here even without row filters.
-                let has_nanos = columns.iter().any(is_nanos_timestamp);
-                let needs_check = *row_filters
-                    || has_nanos
+                let defer_at_read = *row_filters || columns.iter().any(is_nanos_timestamp);
+                let needs_check = defer_at_read
                     || columns.iter().any(|column| {
                         column.self_type().get_basic_info().repetition()
                             == parquet::basic::Repetition::REPEATED
+                            || needs_decimal_descriptor(column)
                     });
                 if !needs_check {
                     return Ok(metadata);
@@ -788,7 +809,7 @@ impl AsyncFileReader for EagerPageIndexReader {
                 let schema =
                     parquet_to_arrow_schema(file.schema_descr(), file.key_value_metadata())?;
                 let schema = mark_parquet_leaves(&schema, file.schema_descr());
-                let rejection = check_file_conversions(
+                let mut rejection = check_file_conversions(
                     Arc::clone(required),
                     Arc::new(schema),
                     conversion_options.clone(),
@@ -799,7 +820,10 @@ impl AsyncFileReader for EagerPageIndexReader {
                     DataFusionError::External(source) => ParquetError::External(source),
                     other => ParquetError::External(Box::new(other)),
                 })?;
-                if *row_filters || has_nanos {
+                let resolved_decimal = rejection
+                    .as_mut()
+                    .is_some_and(|r| r.resolve_decimal_leaf(file.schema_descr()));
+                if defer_at_read || resolved_decimal {
                     if let Some(rejection) = &rejection {
                         self.deferred_rejections.lock().unwrap().insert(
                             object_meta.location.clone(),
@@ -1733,6 +1757,56 @@ mod tests {
             ),
             "unexpected error: {source}"
         );
+    }
+
+    #[test]
+    fn rejected_decimal_uses_the_file_leaf_after_projection_and_id_remapping() {
+        use arrow::datatypes::Field;
+        use datafusion_comet_spark_expr::EvalMode;
+        use parquet::schema::parser::parse_message_type;
+
+        let message = parse_message_type(
+            "message file {
+                OPTIONAL INT32 first (DECIMAL(5,2)) = 1;
+                OPTIONAL FIXED_LEN_BYTE_ARRAY(3) stored (DECIMAL(5,2)) = 2;
+                OPTIONAL INT64 last (DECIMAL(5,2)) = 3;
+                OPTIONAL BINARY bytes (DECIMAL(5,2)) = 4;
+            }",
+        )
+        .unwrap();
+        let parquet = SchemaDescriptor::new(Arc::new(message));
+        let schema = parquet_to_arrow_schema(&parquet, None).unwrap();
+        let marked = Arc::new(mark_parquet_leaves(&schema, &parquet));
+        let mut options = SparkParquetOptions::new(EvalMode::Legacy, "UTC");
+        options.use_field_id = true;
+        for (id, stored, primitive) in [
+            (2, "stored", "FIXED_LEN_BYTE_ARRAY"),
+            (3, "last", "INT64"),
+            (4, "bytes", "BINARY"),
+        ] {
+            let requested = Field::new("renamed", DataType::Decimal128(7, 4), true)
+                .with_metadata([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())]);
+            let mut rejection = check_file_conversions(
+                Arc::new(Schema::new(vec![requested])),
+                Arc::clone(&marked),
+                options.clone(),
+            )
+            .unwrap()
+            .expect("scale increase must be rejected");
+            assert!(rejection.resolve_decimal_leaf(&parquet));
+            let SparkError::ParquetSchemaConvert {
+                column,
+                physical_type,
+                spark_type,
+                ..
+            } = rejection.error()
+            else {
+                panic!("expected a typed Parquet conversion failure");
+            };
+            assert_eq!(column, format!("[{stored}]"));
+            assert_eq!(physical_type, primitive);
+            assert_eq!(spark_type, "decimal(7,4)");
+        }
     }
 
     #[test]
