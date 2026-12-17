@@ -49,8 +49,8 @@ struct Args {
 async fn main() -> Result<()> {
     let args = Args::parse();
     let ctx = match &args.scheduler {
-        Some(url) => comet_ballista::remote(url).await?,
-        None => comet_ballista::standalone().await?,
+        Some(url) => comet_unplugged::remote(url).await?,
+        None => comet_unplugged::standalone().await?,
     };
 
     let mut scripts = args.commands;

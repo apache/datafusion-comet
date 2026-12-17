@@ -16,7 +16,7 @@
 // under the License.
 //! The Spark SQL session in one process, without Ballista.
 
-use comet_ballista::{spark_session_config, spark_session_state};
+use comet_unplugged::{spark_session_config, spark_session_state};
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::error::Result;
 use datafusion::prelude::SessionContext;

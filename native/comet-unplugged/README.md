@@ -17,29 +17,29 @@ specific language governing permissions and limitations
 under the License.
 -->
 
-# comet-ballista
+# comet-unplugged
 
-comet-ballista runs Spark SQL on [Apache DataFusion Ballista], without Spark or a JVM. It is Ballista's
+comet-unplugged runs Spark SQL on [Apache DataFusion Ballista], without Spark or a JVM. It is Ballista's
 scheduler and executor with a Spark SQL session: the Spark SQL dialect, the Spark functions of
 [datafusion-spark] in place of DataFusion's functions of the same names, and Spark 4's defaults for
 null ordering and ANSI mode.
 
-It is experimental, and it is not the Comet Spark plugin. The plugin runs inside Spark and keeps Spark's
-results. comet-ballista only approximates Spark's semantics, as far as datafusion-spark and DataFusion
+It is experimental, and it is Comet unplugged from Spark: not the Comet Spark plugin. The plugin runs inside Spark and keeps Spark's
+results. comet-unplugged only approximates Spark's semantics, as far as datafusion-spark and DataFusion
 implement them, and gives no compatibility guarantee. In exchange, an executor is one process with
 one memory pool, where an executor running Spark with Comet needs JVM heap, off-heap memory for
 Comet and Spark's memory overhead. Choose the plugin when results must match Spark, and
-comet-ballista when faster and cheaper execution matters more.
+comet-unplugged when faster and cheaper execution matters more.
 
 [Apache DataFusion Ballista]: https://datafusion.apache.org/ballista/
 [datafusion-spark]: https://github.com/apache/datafusion-spark
 
 ## Building
 
-comet-ballista is a Cargo workspace of its own, and depends on no other Comet crate:
+comet-unplugged is a Cargo workspace of its own, and depends on no other Comet crate:
 
 ```shell
-cd native/comet-ballista
+cd native/comet-unplugged
 cargo build --release
 ```
 
@@ -63,7 +63,7 @@ target/release/comet-sql --scheduler df://localhost:50050 \
 
 Without `--scheduler`, `comet-sql` starts a scheduler and an executor in its own process.
 
-A Rust application gets the same session from `comet_ballista::remote` or `comet_ballista::standalone`.
+A Rust application gets the same session from `comet_unplugged::remote` or `comet_unplugged::standalone`.
 
 ## Differences from Spark
 

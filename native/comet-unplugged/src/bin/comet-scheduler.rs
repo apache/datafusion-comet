@@ -26,7 +26,7 @@ use ballista_scheduler::cluster::BallistaCluster;
 use ballista_scheduler::config::{Config, SchedulerConfig};
 use ballista_scheduler::scheduler_process::start_server_with_shutdown;
 use clap::Parser;
-use comet_ballista::{logging, spark_session_config, spark_session_state};
+use comet_unplugged::{logging, spark_session_config, spark_session_state};
 
 fn main() -> ballista_core::error::Result<()> {
     // Ballista's scheduler binary uses the same stack size, for deep plans.

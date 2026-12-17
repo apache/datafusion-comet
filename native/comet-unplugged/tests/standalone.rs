@@ -35,7 +35,7 @@ async fn executors_run_spark_functions() {
         .await
         .unwrap();
 
-    let ctx = comet_ballista::standalone().await.unwrap();
+    let ctx = comet_unplugged::standalone().await.unwrap();
     ctx.sql(&format!(
         "CREATE EXTERNAL TABLE t STORED AS PARQUET LOCATION '{}'",
         path.display()

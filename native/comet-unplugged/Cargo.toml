@@ -22,7 +22,7 @@
 [workspace]
 
 [package]
-name = "comet-ballista"
+name = "comet-unplugged"
 version = "0.1.0"
 homepage = "https://datafusion.apache.org/comet"
 repository = "https://github.com/apache/datafusion-comet"

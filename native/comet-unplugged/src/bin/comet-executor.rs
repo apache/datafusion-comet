@@ -29,7 +29,7 @@ use ballista_executor::executor_process::{
 };
 use ballista_executor::health::spawn_health_server;
 use clap::Parser;
-use comet_ballista::{logging, spark_function_registry, spark_session_config};
+use comet_unplugged::{logging, spark_function_registry, spark_session_config};
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;

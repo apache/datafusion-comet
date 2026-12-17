@@ -54,7 +54,7 @@ updates:
           - "minor"
           - "patch"
   - package-ecosystem: cargo
-    directory: "/native/comet-ballista"
+    directory: "/native/comet-unplugged"
     schedule:
       interval: weekly
     target-branch: main

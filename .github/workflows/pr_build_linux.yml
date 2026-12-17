@@ -107,7 +107,7 @@ jobs:
         run: |
           rustup component add rustfmt
           cd native && cargo fmt --all -- --check
-          cargo fmt --manifest-path comet-ballista/Cargo.toml --all -- --check
+          cargo fmt --manifest-path comet-unplugged/Cargo.toml --all -- --check
 
   # Fast syntactic-only scalafix check. Parses sources without compiling, so it
   # surfaces version-independent style issues (e.g. RedundantSyntax) in seconds,
@@ -458,12 +458,12 @@ jobs:
       - name: Rust test steps
         uses: ./.github/actions/rust-test
 
-  # native/comet-ballista, Spark SQL on Ballista, is a Cargo workspace of its
+  # native/comet-unplugged, Spark SQL on Ballista, is a Cargo workspace of its
   # own on Ballista's DataFusion version, so linux-test-rust doesn't build it.
   # This job does, and the lint job checks its formatting.
-  linux-test-comet-ballista:
+  linux-test-comet-unplugged:
     needs: lint
-    name: ubuntu-latest/comet-ballista
+    name: ubuntu-latest/comet-unplugged
     if: ${{ !inputs.cache-refresh-only && inputs.profiles != 'nightly' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -480,11 +480,11 @@ jobs:
 
       - name: Check Cargo clippy
         run: |
-          cargo clippy --manifest-path native/comet-ballista/Cargo.toml --color=never \
+          cargo clippy --manifest-path native/comet-unplugged/Cargo.toml --color=never \
             --all-targets -- -D warnings
 
       - name: Run Cargo test
-        run: cargo test --manifest-path native/comet-ballista/Cargo.toml --color=never
+        run: cargo test --manifest-path native/comet-unplugged/Cargo.toml --color=never
 
   linux-test:
     # `lint` is already upstream via build-native; it is listed here so this

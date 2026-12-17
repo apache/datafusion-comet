@@ -20,8 +20,8 @@ default-members = ["core", "spark-expr", "common", "proto", "jni-bridge", "shuff
 members = ["core", "spark-expr", "common", "proto", "jni-bridge", "shuffle", "operators", "comet-udf-sdk", "comet-test-udfs", "local"]
 # Crates under ../contrib are intentionally NOT workspace members. Core pulls them in as
 # optional path dependencies when their corresponding contrib feature is enabled.
-# comet-ballista is its own workspace, so that this one never depends on Ballista.
-exclude = ["../contrib", "comet-ballista"]
+# comet-unplugged is its own workspace, so that this one never depends on Ballista.
+exclude = ["../contrib", "comet-unplugged"]
 resolver = "2"
 
 [workspace.package]
