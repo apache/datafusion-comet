@@ -1893,8 +1893,9 @@ class CometIcebergNativeSuite
   }
 
   // An imported file can store a TIMESTAMP as TIMESTAMP(MILLIS), and the pinned iceberg-rust
-  // truncates the delete value to milliseconds. The query does not read the key: reading a
-  // millisecond timestamp column natively fails first (#7892), which would hide the row loss.
+  // truncates the delete value to milliseconds. The query does not read the key, because a scan
+  // that reads a TIMESTAMP column of a name-mapped table falls back to Spark (#7212), which would
+  // hide the row loss.
   test("equality delete keyed on a name-mapped TIMESTAMP column falls back to Spark") {
     assume(icebergAvailable, "Iceberg not available in classpath")
     withNarrowFileCatalog { dir =>
