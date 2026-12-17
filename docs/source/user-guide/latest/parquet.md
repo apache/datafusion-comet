@@ -59,11 +59,12 @@ The following features are not supported and cause Comet to fall back to Spark:
 - No support for `input_file_name()`, `input_file_block_start()`, or `input_file_block_length()` SQL functions.
   Comet's Parquet scan does not use Spark's `FileScanRDD`, so these functions cannot populate their values.
 - No support for `ignoreMissingFiles` or `ignoreCorruptFiles` being set to `true`
-- `spark.sql.parquet.enableVectorizedReader=false`. Disabling the vectorized reader opts into
-  Spark's parquet-mr semantics (silent overflow, null-on-narrowing), which Comet's native reader
-  does not replicate. By default Comet falls back to Spark in this case. Set
-  `spark.comet.scan.allowDisabledParquetVectorizedReader=true` to opt in to running the
-  Comet Parquet scan regardless.
+- `spark.sql.parquet.enableVectorizedReader=false`. Comet falls back to Spark because the
+  parquet-mr reader permits conversions that Spark's vectorized reader rejects. On Spark 3.5,
+  `spark.sql.parquet.enableNestedColumnVectorizedReader=false` also selects parquet-mr for the
+  whole scan when the query reads a nested column. In that case Comet falls back if any requested
+  column is or contains a decimal. Set `spark.comet.scan.allowDisabledParquetVectorizedReader=true`
+  to opt in to the native scan in either case.
 - A read schema that repeats a Parquet field id, at the top level or within a struct, when
   `spark.sql.parquet.fieldId.read.enabled=true`.
 - A read schema with sibling struct fields whose names collide case-insensitively, when
@@ -143,11 +144,11 @@ Spark's vectorized Parquet reader fully validates these conversions in `ParquetV
 and throws `SchemaColumnConvertNotSupportedException` for unsupported pairs. Comet's Parquet scan
 mirrors that validation in its schema adapter; the entries below are the remaining gaps.
 
-The native scan follows Spark's vectorized Parquet reader. Spark 3.5 requires the requested
-decimal scale to match the stored scale. Spark 4.0 and later allow the scale to increase if
-the precision increases by at least as much. For example, reading `DECIMAL(5,2)` as `DECIMAL(7,4)`
-fails on Spark 3.5 and succeeds on Spark 4.0 and later. Spark 4.0 also added support for
-`INT32 → INT64`, `FLOAT → DOUBLE`, `INT32 → DOUBLE` and `TimestampLTZ → TimestampNTZ`.
+Spark 3.5's vectorized Parquet reader requires the requested decimal scale to match the stored
+scale. Spark 4.0 and later allow the scale to increase if the precision increases by at least as
+much. For example, reading `DECIMAL(5,2)` as `DECIMAL(7,4)` with the vectorized reader fails on
+Spark 3.5 and succeeds on Spark 4.0 and later. Spark 4.0 also added support for `INT32 → INT64`,
+`FLOAT → DOUBLE`, `INT32 → DOUBLE` and `TimestampLTZ → TimestampNTZ`.
 
 - **Conversion errors precede pushed row filters**. Empty files and files whose row groups or
   pages are all pruned read without decode-time conversion errors. When row-filter pushdown is
@@ -158,11 +159,13 @@ fails on Spark 3.5 and succeeds on Spark 4.0 and later. Spark 4.0 also added sup
   before the element name when reporting a rejected array element conversion. Arrow's schema
   omits the repeated group name, so paths for legacy LIST encodings or custom group names may
   differ from Spark's Parquet column path.
-- **`ParquetSchemaConvert` errors do not include the file path**. The mismatch itself is detected and
-  rejected correctly, but the resulting Spark error message reads
-  `Encountered error while reading file . Data type mismatches…` (note the empty path). Behavior is
-  consistent across Spark versions. See
-  [#4316](https://github.com/apache/datafusion-comet/issues/4316).
+- **Spark 3.5 decimal conversions**. Comet can read a `DECIMAL(9,2)` stored as `INT32` as
+  `DECIMAL(10,2)`, or a `DECIMAL(18,2)` stored as `INT64` as `DECIMAL(19,2)`. It can also read
+  an unannotated `INT32` as `DECIMAL(12,2)` or `INT64` as `DECIMAL(22,2)`. Spark 3.5's vectorized
+  reader rejects these conversions.
+- **Decimal conversion errors can name the wrong physical type**. For example, Spark's legacy
+  Parquet writer stores `DECIMAL(5,2)` as `FIXED_LEN_BYTE_ARRAY`. The native scan infers the
+  physical type from precision and reports `INT32` in the exception instead.
 
 ### Read Error Wrapping
 

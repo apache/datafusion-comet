@@ -253,16 +253,24 @@ case class CometScanRule(session: SparkSession)
       withFallbackReason(scanExec, rootPathReason.get)
       return None
     }
-    // Disabling the vectorized reader opts into parquet-mr's permissive behavior
-    // (silent overflow / null-on-narrowing). Comet has no parquet-mr-equivalent
-    // backend, so by default fall back to Spark. Users can opt in to letting Comet
-    // replace the scan via COMET_SCAN_ALLOW_DISABLED_PARQUET_VECTORIZED_READER.
-    if (!conf.parquetVectorizedReaderEnabled &&
+    // Spark selects parquet-mr for the whole scan when it cannot vectorize a requested
+    // nested column. On Spark 3.5 this permits scale changes even for a decimal sibling.
+    val needsRowDecimalReader = !COMET_SCHEMA_EVOLUTION_ENABLED &&
+      !conf.parquetVectorizedReaderNestedColumnEnabled &&
+      SupportLevel.containsType(scanExec.requiredSchema, classOf[DecimalType]) &&
+      !r.fileFormat.supportBatch(
+        session,
+        StructType(r.partitionSchema.fields ++ scanExec.requiredSchema.fields))
+    if ((!conf.parquetVectorizedReaderEnabled || needsRowDecimalReader) &&
       !COMET_SCAN_ALLOW_DISABLED_PARQUET_VECTORIZED_READER.get()) {
+      val disabled = if (!conf.parquetVectorizedReaderEnabled) {
+        SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key
+      } else {
+        SQLConf.PARQUET_VECTORIZED_READER_NESTED_COLUMN_ENABLED.key
+      }
       withFallbackReason(
         scanExec,
-        "Native Parquet scan is incompatible with " +
-          s"${SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key}=false; set " +
+        s"Native Parquet scan is incompatible with $disabled=false; set " +
           s"${COMET_SCAN_ALLOW_DISABLED_PARQUET_VECTORIZED_READER.key}=true to opt in")
       return None
     }

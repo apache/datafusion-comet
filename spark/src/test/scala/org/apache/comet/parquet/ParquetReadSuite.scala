@@ -1804,7 +1804,7 @@ abstract class ParquetReadSuite extends CometTestBase {
       assert(errorClasses(actual) == errorClasses(expected))
       assert(actual.last.getMessage == expected.last.getMessage)
     } else {
-      val _ = checkSparkAnswer(df)
+      val _ = checkSparkAnswerAndOperator(df)
     }
   }
 
@@ -1827,6 +1827,40 @@ abstract class ParquetReadSuite extends CometTestBase {
         checkSchemaConversion(
           spark.read.schema("a decimal(9,1), b decimal(18,2), c decimal(38,2)").parquet(path),
           rejected = false)
+      }
+    }
+  }
+
+  test("Parquet schema conversion: nested vectorization selects the reader for the whole scan") {
+    withSQLConf(
+      SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
+      SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true",
+      SQLConf.PARQUET_VECTORIZED_READER_NESTED_COLUMN_ENABLED.key -> "false",
+      CometConf.COMET_SCAN_ALLOW_DISABLED_PARQUET_VECTORIZED_READER.key -> "false") {
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        sql("""SELECT CAST(1.23 AS DECIMAL(5,2)) d, named_struct('x', 1) s,
+              |       named_struct('x', CAST(1.23 AS DECIMAL(5,2))) t""".stripMargin).write
+          .parquet(path)
+        def read(): DataFrame =
+          spark.read
+            .schema("d decimal(7,4), s struct<x:int>, t struct<x:decimal(7,4)>")
+            .parquet(path)
+
+        for (df <- Seq(read().select("d", "s"), read().select("t"))) {
+          if (isSpark40Plus) {
+            checkSchemaConversion(df, rejected = false)
+          } else {
+            checkSparkAnswerAndFallbackReason(
+              df,
+              s"${SQLConf.PARQUET_VECTORIZED_READER_NESTED_COLUMN_ENABLED.key}=false")
+          }
+        }
+        checkSchemaConversion(read().select("d"), rejected = !isSpark40Plus)
+        checkSchemaConversion(read().select("s"), rejected = false)
+        withSQLConf(SQLConf.PARQUET_VECTORIZED_READER_NESTED_COLUMN_ENABLED.key -> "true") {
+          checkSchemaConversion(read().select("t"), rejected = !isSpark40Plus)
+        }
       }
     }
   }

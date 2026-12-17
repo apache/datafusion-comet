@@ -504,7 +504,7 @@ fn spark_has_updater(
         return false;
     }
 
-    // Spark 3.5 requires equal scales. With type promotion (SPARK-40876),
+    // Without type promotion the scales must match. With promotion (SPARK-40876),
     // the scale can grow if the integer part still has room for every digit.
     if let (DataType::Decimal128(src_p, src_s), DataType::Decimal128(dst_p, dst_s)) =
         (physical_type, target_type)
@@ -519,9 +519,9 @@ fn spark_has_updater(
         }
     }
 
-    // Integer-to-decimal narrowing. Spark's `canReadAsDecimal` requires
-    // `precision - scale >= 10` for an INT32 source and `>= 20` for INT64.
-    // Unconditional in all Spark versions. See #4344.
+    // Integer-to-decimal narrowing. The capacity check from SPARK-40876
+    // requires `precision - scale >= 10` for INT32 and `>= 20` for INT64.
+    // Spark 3.5 also rejects wider targets for unannotated integers.
     let int_decimal_min_int_precision = match physical_type {
         DataType::Int8 | DataType::Int16 | DataType::Int32 => Some(10i32),
         DataType::Int64 => Some(20i32),
@@ -1971,46 +1971,26 @@ pub(crate) mod test {
         Ok(())
     }
 
-    /// Reading Decimal(P, S) as Decimal(P', S') where the integer-precision
-    /// `P - S` shrinks must raise the Spark-compatible error. Example:
-    /// Decimal(10, 4) (int-precision 6) -> Decimal(5, 2) (int-precision 3).
-    /// See #4343.
     #[tokio::test]
-    async fn parquet_decimal_int_precision_narrowing_errors() -> Result<(), DataFusionError> {
-        let batch = decimal_batch(10, 4)?;
-        let required_schema = Arc::new(Schema::new(vec![Field::new(
-            "a",
-            DataType::Decimal128(5, 2),
-            false,
-        )]));
-
-        let err = roundtrip(&batch, required_schema)
-            .await
-            .expect_err("expected ParquetSchemaConvert for Decimal(10, 4) -> Decimal(5, 2)");
-        let msg = err.to_string();
-        assert!(msg.contains("Column: [[a]]"), "unexpected error: {msg}");
-        Ok(())
-    }
-
-    /// Reading Decimal(P, S) as Decimal(P, S') where S' > S but `P - S` did
-    /// not grow means the cast would shift integer digits into the fractional
-    /// part and lose the most-significant digit. Example: Decimal(5, 2) ->
-    /// Decimal(5, 3): scaleIncrease=1, precisionIncrease=0. See #4343.
-    #[tokio::test]
-    async fn parquet_decimal_scale_widening_without_precision_errors() -> Result<(), DataFusionError>
-    {
-        let batch = decimal_batch(5, 2)?;
-        let required_schema = Arc::new(Schema::new(vec![Field::new(
-            "a",
-            DataType::Decimal128(5, 3),
-            false,
-        )]));
-
-        let err = roundtrip(&batch, required_schema)
-            .await
-            .expect_err("expected ParquetSchemaConvert for Decimal(5, 2) -> Decimal(5, 3)");
-        let msg = err.to_string();
-        assert!(msg.contains("Column: [[a]]"), "unexpected error: {msg}");
+    async fn parquet_decimal_lossy_scale_changes_fail() -> Result<(), DataFusionError> {
+        for (src, dst) in [((10, 4), (5, 2)), ((10, 4), (10, 2)), ((5, 2), (5, 3))] {
+            let batch = decimal_batch(src.0, src.1)?;
+            let required = Arc::new(Schema::new(vec![Field::new(
+                "a",
+                DataType::Decimal128(dst.0, dst.1),
+                false,
+            )]));
+            for allow_type_promotion in [false, true] {
+                let mut options = SparkParquetOptions::new(EvalMode::Legacy, "UTC");
+                options.allow_type_promotion = allow_type_promotion;
+                let mut stream = scan_parquet(&batch, Arc::clone(&required), options)?;
+                let err = stream.next().await.unwrap().unwrap_err();
+                assert!(
+                    err.to_string().contains("Column: [[a]]"),
+                    "{src:?} -> {dst:?}, allow_type_promotion={allow_type_promotion}: {err}"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -2042,7 +2022,9 @@ pub(crate) mod test {
                 };
                 assert!(matches!(
                     source.downcast_ref::<SparkError>(),
-                    Some(SparkError::ParquetSchemaConvert { .. })
+                    Some(SparkError::ParquetSchemaConvert {
+                        column, physical_type, spark_type, ..
+                    }) if column == "[a]" && physical_type == "INT32" && spark_type == "decimal(7,4)"
                 ));
             }
 
