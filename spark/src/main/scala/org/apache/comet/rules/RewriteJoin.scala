@@ -24,9 +24,10 @@ import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide
 import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.Join
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
+import org.apache.spark.sql.comet.CometSortMergeJoinExec
 import org.apache.spark.sql.execution.{SortExec, SparkPlan, UnaryExecNode}
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeLike
-import org.apache.spark.sql.execution.joins.{HashJoin, ShuffledHashJoinExec, SortMergeJoinExec}
+import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, HashJoin, ShuffledHashJoinExec, SortMergeJoinExec}
 import org.apache.spark.sql.internal.SQLConf
 
 import org.apache.comet.CometConf
@@ -79,9 +80,11 @@ object RewriteJoin extends JoinSelectionHelper {
    * that join into a hash join and removes its sorts, a kept parent such as another sort-merge
    * join on the same key would read unsorted input. The rewrite is undone for the joins whose
    * order the parent reads, since sorting a join's output costs more than sorting its inputs
-   * whenever the join emits more rows than it reads. Where that does not restore the ordering, a
-   * local sort is added under the parent. Plans that already satisfy their required orderings are
-   * returned unchanged.
+   * whenever the join emits more rows than it reads. A selective join emits fewer, so there the
+   * revert sorts more rows than a sort above the hash join would. Neither shape can be told from
+   * Spark's estimates, which without CBO put an inner join's size at the product of its inputs'.
+   * Where the revert does not restore the ordering, a local sort is added under the parent. Plans
+   * that already satisfy their required orderings are returned unchanged.
    */
   def restoreRequiredOrdering(plan: SparkPlan): SparkPlan = plan.transformUp { case p =>
     withOrderedChildren(p)
@@ -104,6 +107,11 @@ object RewriteJoin extends JoinSelectionHelper {
    * sort-merge joins. The ordering passes through operators with one child, other than a sort or
    * an exchange, and through a hash join's streamed side. A sort-merge join needs its own inputs
    * ordered too, so a chain of rewritten joins on the same key is undone down to its first join.
+   *
+   * A join stays a hash join, with a sort above it, where the revert would leave Comet running
+   * less of the plan in Comet. Comet runs the sort-merge join in Spark for keys such as structs.
+   * It runs a null-aware anti join in Spark when its streamed side is ordered, so the walk does
+   * not go below one.
    */
   private def revertOrderedJoins(plan: SparkPlan): SparkPlan = plan match {
     case j: ShuffledHashJoinExec if j.getTagValue(REWRITTEN_TAG).isDefined =>
@@ -115,11 +123,18 @@ object RewriteJoin extends JoinSelectionHelper {
         j.left,
         j.right,
         j.isSkewJoin)
-      val sorted = withOrderedChildren(smj)
-      // Takes the logical link and the other tags the hash join took from the sort-merge join.
-      sorted.copyTagsFrom(j)
-      sorted.unsetTagValue(REWRITTEN_TAG)
-      sorted
+      if (!CometSortMergeJoinExec.supportsKeysAndCondition(smj)) {
+        plan
+      } else {
+        val sorted = withOrderedChildren(smj)
+        // Takes the logical link and the other tags the hash join took from the sort-merge join.
+        sorted.copyTagsFrom(j)
+        sorted.unsetTagValue(REWRITTEN_TAG)
+        withInfo(
+          sorted,
+          "Cannot rewrite SortMergeJoin to HashJoin: an operator above reads its order")
+      }
+    case j: BroadcastHashJoinExec if j.isNullAwareAntiJoin => plan
     case j: HashJoin =>
       j.buildSide match {
         case BuildLeft => j.withNewChildren(Seq(j.left, revertOrderedJoins(j.right)))
