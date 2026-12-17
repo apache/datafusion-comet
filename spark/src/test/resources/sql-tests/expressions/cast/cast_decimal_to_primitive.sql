@@ -94,8 +94,8 @@ SELECT cast(d38 as float) FROM test_cast_decimal_high_precision
 query
 SELECT cast(d38 as double) FROM test_cast_decimal_high_precision
 
--- decimal(38,18) column to INT
-query
+-- decimal(38,18) column to INT (pinned to Rust so LEGACY high-scale casts stay off dispatch)
+query expect_native(cast)
 SELECT cast(d38 as int) FROM test_cast_decimal_high_precision
 
 -- decimal(38,18) column to LONG
@@ -116,6 +116,8 @@ CREATE TABLE test_cast_decimal_extra(
 
 statement
 INSERT INTO test_cast_decimal_extra VALUES
+  (2147483647.00000, 9223372036854775807),
+  (-2147483648.00000, -9223372036854775808),
   (2147483648.12345, 9223372036854775808),    -- d15_5 overflows INT; d20_0 overflows LONG
   (-2147483649.12345, -9223372036854775809),
   (123.45678, 2147483648),                    -- fractional truncation; d20_0 overflows INT only
@@ -124,9 +126,9 @@ INSERT INTO test_cast_decimal_extra VALUES
   (0.00000, 0),
   (NULL, NULL)
 
--- decimal(15,5) to INT (exercises fractional truncation and int overflow)
+-- Keep the input with the result because legacy overflow wraps to the opposite bound.
 query
-SELECT cast(d15_5 as int) FROM test_cast_decimal_extra
+SELECT d15_5, cast(d15_5 as int) FROM test_cast_decimal_extra
 
 -- decimal(15,5) to LONG
 query
@@ -142,7 +144,7 @@ SELECT cast(d20_0 as int) FROM test_cast_decimal_extra
 
 -- decimal(20,0) to LONG (exercises long overflow)
 query
-SELECT cast(d20_0 as long) FROM test_cast_decimal_extra
+SELECT d20_0, cast(d20_0 as long) FROM test_cast_decimal_extra
 
 -- decimal(20,0) to BOOLEAN
 query

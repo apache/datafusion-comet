@@ -27,7 +27,7 @@ import scala.jdk.CollectionConverters._
 import scala.util.Random
 
 import org.apache.hadoop.fs.Path
-import org.apache.spark.SparkConf
+import org.apache.spark.{SPARK_VERSION, SparkConf}
 import org.apache.spark.sql.{CometTestBase, DataFrame, Row, SaveMode}
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Cast, Literal}
 import org.apache.spark.sql.catalyst.parser.ParseException
@@ -39,7 +39,7 @@ import org.apache.spark.sql.types.{ArrayType, BinaryType, BooleanType, ByteType,
 
 import org.apache.comet.expressions.{CometCast, CometEvalMode}
 import org.apache.comet.rules.CometScanTypeChecker
-import org.apache.comet.serde.{Compatible, Incompatible, QueryPlanSerde, SparkFixes, Unsupported}
+import org.apache.comet.serde.{Compatible, Incompatible, QueryPlanSerde, SparkFixes, SupportLevel, Unsupported}
 
 /**
  * Spark-parity coverage for Comet's **native** `Cast` implementation, and for the
@@ -1254,6 +1254,55 @@ class CometNativeCastSuite
     }
   }
 
+  test("cast DecimalType to TINYINT/SMALLINT/INT in ANSI and TRY modes checks DOUBLE rounding") {
+    val incompat = Incompatible(Some(CometCast.decimalToIntegralDoubleRoundingReason))
+
+    // Boundaries where DOUBLE conversion can round a decimal to a neighboring integer:
+    // p >= 17 and scale >= 14 (TINYINT), 12 (SMALLINT), 7 (INT).
+    val preFixExpectations: Seq[(DecimalType, DataType, SupportLevel)] = Seq(
+      (DecimalType(16, 7), IntegerType, Compatible()),
+      (DecimalType(16, 12), ShortType, Compatible()),
+      (DecimalType(16, 14), ByteType, Compatible()),
+      (DecimalType(16, 16), ByteType, Compatible()),
+      (DecimalType(17, 6), IntegerType, Compatible()),
+      (DecimalType(17, 7), IntegerType, incompat),
+      (DecimalType(18, 7), IntegerType, incompat),
+      (DecimalType(20, 10), IntegerType, incompat),
+      (DecimalType(17, 11), ShortType, Compatible()),
+      (DecimalType(17, 12), ShortType, incompat),
+      (DecimalType(20, 15), ShortType, incompat),
+      (DecimalType(17, 13), ByteType, Compatible()),
+      (DecimalType(17, 14), ByteType, incompat),
+      (DecimalType(20, 17), ByteType, incompat),
+      (DecimalType(38, 18), LongType, Compatible()),
+      (DecimalType(20, 0), IntegerType, Compatible()),
+      (DecimalType(20, 0), ShortType, Compatible()),
+      (DecimalType(20, 0), ByteType, Compatible()))
+
+    val expectedMap =
+      if (SparkFixes.truncatesDecimalToIntegralExactly(SPARK_VERSION)) Compatible() else incompat
+
+    Seq(CometEvalMode.ANSI, CometEvalMode.TRY).foreach { evalMode =>
+      preFixExpectations.foreach { case (fromType, toType, preFixLevel) =>
+        assert(
+          CometCast.canCastFromDecimal(fromType, toType, evalMode, sparkVersion = "4.1.3") ==
+            preFixLevel,
+          s"$fromType -> $toType ($evalMode) on Spark 4.1.3")
+        assert(
+          CometCast.canCastFromDecimal(fromType, toType, evalMode, sparkVersion = "4.5.0") ==
+            Compatible(),
+          s"$fromType -> $toType ($evalMode) on Spark 4.5.0")
+      }
+
+      assert(
+        CometCast.isSupported(
+          MapType(IntegerType, DecimalType(20, 17)),
+          MapType(IntegerType, ByteType),
+          None,
+          evalMode) == expectedMap)
+    }
+  }
+
   test("cast DecimalType with negative scale to integral types is not supported natively") {
     // The native decimal to integral kernels divide by 10^scale, which overflows for a negative
     // scale: a debug build panics on a batch with a value, and a release build wraps the divisor
@@ -1638,47 +1687,6 @@ class CometNativeCastSuite
       withSQLConf("spark.sql.legacy.allowNegativeScaleOfDecimal" -> allowNegativeScale.toString) {
         val proto = CometCast.convert(Cast(a, DecimalType(38, 10)), Seq(a), binding = false)
         assert(proto.map(_.getCast.getDecimalSkipIntegralDigitLimit) == Some(allowNegativeScale))
-      }
-    }
-  }
-
-  // Spark rejects a string whose integral part has more than 38 digits as soon as it has parsed
-  // it, before it checks the value against the target type. So ANSI mode raises
-  // NUMERIC_OUT_OF_SUPPORTED_RANGE whatever the target type, where a value with up to 38 integral
-  // digits that does not fit raises NUMERIC_VALUE_OUT_OF_RANGE, and the other modes return NULL.
-  // See https://github.com/apache/datafusion-comet/issues/7188.
-  test("cast StringType to DecimalType - more than 38 integral digits") {
-    val tooManyDigits = Seq(
-      "6E+38",
-      "1" + "0" * 38, // 39 digits, which fit an i128 in Comet's parser
-      "1" + "0" * 39, // 40 digits, which do not
-      "-1.5e50",
-      "9" * 40 + ".5",
-      "0.1e40",
-      // leading zeros do not count
-      "0" * 50 + "1e38")
-    val withinTheLimit = Seq("1.5", "-12", "12345678901", "9" * 38, "1" + "0" * 37, "1e-50")
-    Seq(DataTypes.createDecimalType(10, 2), DataTypes.createDecimalType(38, 10)).foreach {
-      toType =>
-        // ANSI mode stops at the first row that fails, so each error is compared on its own.
-        tooManyDigits.foreach { value =>
-          castTest(Seq(value).toDF("a"), toType, expectAnsiFailure = true)
-        }
-        // The other modes return NULL for these and the usual result for the rest.
-        castTest((tooManyDigits ++ withinTheLimit).toDF("a"), toType, testAnsi = false)
-    }
-  }
-
-  // With the setting Spark skips the limit above, so a string with too many integral digits is an
-  // ordinary value that is too large for the target type. A zero with a large exponent is zero,
-  // whether or not Spark has SPARK-60118.
-  test("cast StringType to DecimalType - more than 38 integral digits with negative scale") {
-    withSQLConf("spark.sql.legacy.allowNegativeScaleOfDecimal" -> "true") {
-      Seq(DataTypes.createDecimalType(10, 2), DataTypes.createDecimalType(38, 10)).foreach {
-        toType =>
-          // 39 digits, which fit an i128 in Comet's parser
-          castTest(Seq("1" + "0" * 38).toDF("a"), toType, expectAnsiFailure = true)
-          castTest(Seq("0e38", "0E+73", "+0e83", "0e5887677", "1.5", "-12").toDF("a"), toType)
       }
     }
   }

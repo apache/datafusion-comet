@@ -250,6 +250,20 @@ mod tests {
         }
     }
 
+    /// jemalloc is a default feature, so a build that asks for mimalloc has both features and must
+    /// still get mimalloc, not the system allocator.
+    #[test]
+    fn selects_the_requested_allocator_backend() {
+        let requested = if cfg!(feature = "mimalloc") {
+            "mimalloc"
+        } else if cfg!(all(feature = "jemalloc", not(target_env = "msvc"))) {
+            "jemalloc"
+        } else {
+            "system"
+        };
+        assert_eq!(crate::ALLOCATOR_BACKEND, requested);
+    }
+
     /// A real allocation must move the reported balance. This is the one test that checks the
     /// wrapper is actually installed as the global allocator. The block is zeroed and never
     /// touched, so it costs address space rather than resident memory.

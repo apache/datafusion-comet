@@ -50,6 +50,7 @@ import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec
 import org.apache.spark.sql.functions.expr
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DataTypes, DoubleType, FloatType, StructField, StructType}
+import org.apache.spark.unsafe.types.CalendarInterval
 
 import org.apache.comet.{CometConf, CometCoverageStats, CometExplainInfo, CometSparkSessionExtensions, ConfigEntry, ExtendedExplainInfo}
 import org.apache.comet.CometSparkSessionExtensions.{isSpark40Plus, isSpark42Plus, withFallbackReason}
@@ -1822,7 +1823,17 @@ class CometExecRuleSuite extends CometTestBase {
   private def checkUnchangedDppReplans(): Unit = {
     val observed = new ConcurrentLinkedQueue[(CometBroadcastExchangeExec, LogicalPlan)]()
     val tempTag = AdaptiveSparkPlanExec.TEMP_LOGICAL_PLAN_TAG
-    val costEvaluator = SimpleCostEvaluator(forceOptimizeSkewedJoin = false)
+    // Spark 4.3 added a `countLocalSort` flag to `SimpleCostEvaluator` and changed `SimpleCost`
+    // from `(Long)` to `(Int, Int, Int)`, so build both reflectively with all flags off and
+    // counts zero (`Integer` widens to `long` on older Spark).
+    def newWithAll[T](cls: Class[T], value: AnyRef): T = {
+      val constructor = cls.getConstructors.head
+      constructor
+        .newInstance(Seq.fill(constructor.getParameterCount)(value): _*)
+        .asInstanceOf[T]
+    }
+    val costEvaluator = newWithAll(classOf[SimpleCostEvaluator], java.lang.Boolean.FALSE)
+    val zeroCost = newWithAll(classOf[SimpleCost], Int.box(0))
     withReplanObserver { (broadcast, stage) =>
       assert(stage.physicalPlan eq broadcast)
       assert(broadcast.getTagValue(tempTag).exists(_ eq stage.logicalPlan))
@@ -1833,8 +1844,8 @@ class CometExecRuleSuite extends CometTestBase {
       // Spark rejects an equal-cost candidate when its physical tree is unchanged.
       // Pin both inputs to that decision, including Comet's retained temporary link.
       assert(previous == broadcast)
-      assert(costEvaluator.evaluateCost(previous) == SimpleCost(0))
-      assert(costEvaluator.evaluateCost(broadcast) == SimpleCost(0))
+      assert(costEvaluator.evaluateCost(previous) == zeroCost)
+      assert(costEvaluator.evaluateCost(broadcast) == zeroCost)
       observed.add((broadcast.clone().asInstanceOf[CometBroadcastExchangeExec], logicalPlan))
     } {
       val plan = checkDppLinkQuery()
@@ -3800,8 +3811,17 @@ class CometExecRuleSuite extends CometTestBase {
    * The leaf operators that `CometExecRule` converts to Arrow in the plan of `query`, with every
    * Spark-to-Arrow conversion off apart from what `confs` turns on.
    */
-  private def convertedLeaves(query: String, confs: (String, String)*): Seq[SparkPlan] = {
-    var leaves = Seq.empty[SparkPlan]
+  private def convertedLeaves(query: String, confs: (String, String)*): Seq[SparkPlan] =
+    planWithConversions(query, confs: _*).collect { case c: CometSparkToColumnarExec =>
+      c.child
+    }
+
+  /**
+   * The plan of `query` after `CometExecRule`, with every Spark-to-Arrow conversion off apart
+   * from what `confs` turns on.
+   */
+  private def planWithConversions(query: String, confs: (String, String)*): SparkPlan = {
+    var plan: SparkPlan = null
     withSQLConf(
       Seq(
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
@@ -3809,11 +3829,9 @@ class CometExecRuleSuite extends CometTestBase {
         CometConf.COMET_EXEC_RANGE_ENABLED.key -> "false",
         CometConf.COMET_EXEC_LOCAL_TABLE_SCAN_ENABLED.key -> "false") ++
         sparkToArrowConversionConfs(enabled = false) ++ confs: _*) {
-      leaves = applyCometExecRule(createSparkPlan(spark, query)).collect {
-        case c: CometSparkToColumnarExec => c.child
-      }
+      plan = applyCometExecRule(createSparkPlan(spark, query))
     }
-    leaves
+    plan
   }
 
   /** Runs `f` with a query over each leaf operator that has a `spark.comet.convert` config. */
@@ -3850,6 +3868,44 @@ class CometExecRuleSuite extends CometTestBase {
       for ((entry, query) <- queries; (enabled, _) <- queries) {
         withClue(s"${enabled.key}=true, $query: ") {
           assert(convertedLeaves(query, enabled.key -> "true").nonEmpty == (entry eq enabled))
+        }
+      }
+    }
+  }
+
+  test("a leaf with a spark.comet.convert config says why Comet does not convert it") {
+    def leafReasons(plan: SparkPlan): Set[String] =
+      plan.collectLeaves().flatMap(_.getTagValue(CometExplainInfo.FALLBACK_REASONS)).flatten.toSet
+    withConversionQueries { queries =>
+      for ((entry, query) <- queries) {
+        val reasons = leafReasons(planWithConversions(query))
+        withClue(s"$query: ") {
+          assert(reasons.exists(_.endsWith(s"Set ${entry.key}=true to enable it.")), reasons)
+          assert(!reasons.exists(_.endsWith(" is not supported")), reasons)
+        }
+      }
+    }
+    // A column the conversion does not support keeps the leaf on Spark whatever the config says,
+    // so the reason names the column rather than the config.
+    withTempView("interval_input") {
+      val schema = StructType(
+        Seq(
+          StructField("a", DataTypes.IntegerType),
+          StructField("i", DataTypes.CalendarIntervalType)))
+      val rows = Seq(Row(1, new CalendarInterval(1, 2, 3L)))
+      spark
+        .createDataFrame(spark.sparkContext.parallelize(rows, 1), schema)
+        .createOrReplaceTempView("interval_input")
+      val rdd = CometConf.COMET_CONVERT_FROM_RDD_ENABLED.key
+      for (enabled <- Seq(false, true)) {
+        val plan = planWithConversions("SELECT a + 1 FROM interval_input", rdd -> s"$enabled")
+        val reasons = leafReasons(plan)
+        withClue(s"$rdd=$enabled: ") {
+          assert(
+            reasons.exists(_.startsWith("Unsupported i of type CalendarIntervalType")),
+            reasons)
+          assert(!reasons.exists(_.contains(rdd)), reasons)
+          assert(!reasons.exists(_.endsWith(" is not supported")), reasons)
         }
       }
     }
