@@ -1210,6 +1210,55 @@ mod tests {
     }
 
     #[test]
+    fn test_cast_decimal_to_int32_ansi_truncates_exactly() {
+        let input: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![
+                None,
+                Some(-21_474_836_489_999_999),
+                Some(21_474_836_479_999_999),
+                Some(10_000_000_009_999_999),
+            ])
+            .with_data_type(DataType::Decimal128(18, 7)),
+        );
+        let output = cast_array(
+            input,
+            &DataType::Int32,
+            &SparkCastOptions::new_without_timezone(EvalMode::Ansi),
+        )
+        .unwrap();
+        let ints = output.as_primitive::<Int32Type>();
+        assert!(ints.is_null(0));
+        assert_eq!(ints.value(1), i32::MIN);
+        assert_eq!(ints.value(2), i32::MAX);
+        assert_eq!(ints.value(3), 1_000_000_000);
+
+        for unscaled in [-21_474_836_490_000_000_i128, 21_474_836_480_000_000_i128] {
+            let overflow_input: ArrayRef = Arc::new(
+                Decimal128Array::from(vec![Some(unscaled)])
+                    .with_data_type(DataType::Decimal128(18, 7)),
+            );
+            let error = cast_array(
+                overflow_input,
+                &DataType::Int32,
+                &SparkCastOptions::new_without_timezone(EvalMode::Ansi),
+            )
+            .unwrap_err();
+            match error {
+                DataFusionError::External(error) => {
+                    assert!(
+                        matches!(
+                            error.downcast_ref::<SparkError>(),
+                            Some(SparkError::CastOverFlow { .. })
+                        ),
+                        "expected CastOverFlow, got {error:?}"
+                    );
+                }
+                other => panic!("expected external SparkError, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn utf8_capacity_checks_decoded_row_lengths_against_offset_limit() {
         // C2 A2 spans two rows, each requiring a replacement. The surrogate in
         // the last row decodes to one replacement, for nine bytes in total.
