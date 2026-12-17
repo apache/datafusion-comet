@@ -29,6 +29,9 @@
 
 pub mod logging;
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use ballista::prelude::SessionContextExt;
 use ballista_core::object_store::{session_config_with_s3_support, session_state_with_s3_support};
 use ballista_core::registry::BallistaFunctionRegistry;
@@ -57,9 +60,55 @@ pub fn spark_session_config() -> SessionConfig {
 /// without the `spark.*` options would silently use their defaults.
 pub fn spark_session_state(config: SessionConfig) -> Result<SessionState> {
     let state = session_state_with_s3_support(config)?;
-    Ok(SessionStateBuilder::new_from_existing(state)
+    let state = SessionStateBuilder::new_from_existing(state)
         .with_spark_features()
-        .build())
+        .build();
+    Ok(without_shadowed_functions(state))
+}
+
+/// Drops each DataFusion function that a Spark function took a name or alias from, such as
+/// DataFusion's `avg`, which kept only its alias `mean`, and `array_has`, which lost its alias
+/// `array_contains`. Ballista rebuilds the session state on the client, the scheduler and every
+/// executor, registering each function under all of its names in no fixed order. A function
+/// left like this would take its names back in some of the rebuilt states, and the scheduler and
+/// the executors could then plan and run the same query with different functions.
+///
+/// The names that go with them are not Spark's, except `mean`, which stays as Spark's `avg`.
+fn without_shadowed_functions(state: SessionState) -> SessionState {
+    fn owning<F>(
+        functions: &HashMap<String, Arc<F>>,
+        names: impl Fn(&F) -> Vec<String>,
+    ) -> Vec<Arc<F>> {
+        let mut kept: Vec<Arc<F>> = vec![];
+        for f in functions.values() {
+            let owns_all = names(f)
+                .iter()
+                .all(|n| functions.get(n).is_some_and(|g| Arc::ptr_eq(f, g)));
+            if owns_all && !kept.iter().any(|k| Arc::ptr_eq(k, f)) {
+                kept.push(Arc::clone(f));
+            }
+        }
+        kept
+    }
+    let scalar = owning(state.scalar_functions(), |f| {
+        [vec![f.name().to_string()], f.aliases().to_vec()].concat()
+    });
+    let mut aggregate = owning(state.aggregate_functions(), |f| {
+        [vec![f.name().to_string()], f.aliases().to_vec()].concat()
+    });
+    let window = owning(state.window_functions(), |f| {
+        [vec![f.name().to_string()], f.aliases().to_vec()].concat()
+    });
+    if let Some(avg) = aggregate.iter_mut().find(|f| f.name() == "avg") {
+        if !avg.aliases().iter().any(|a| a == "mean") {
+            *avg = Arc::new(avg.as_ref().clone().with_aliases(["mean"]));
+        }
+    }
+    SessionStateBuilder::new_from_existing(state)
+        .with_scalar_functions(scalar)
+        .with_aggregate_functions(aggregate)
+        .with_window_functions(window)
+        .build()
 }
 
 /// The functions an executor decodes stage plans with.
@@ -73,21 +122,27 @@ pub fn spark_function_registry() -> Result<BallistaFunctionRegistry> {
 pub async fn remote(url: &str) -> Result<SessionContext> {
     let state = spark_session_state(spark_session_config())?;
     let ctx = SessionContext::remote_with_state(url, state).await?;
-    register_spark_functions(&ctx)?;
-    Ok(ctx)
+    with_spark_functions(ctx)
 }
 
 /// A session that runs Spark SQL on a scheduler and an executor in this process.
 pub async fn standalone() -> Result<SessionContext> {
     let state = spark_session_state(spark_session_config())?;
     let ctx = SessionContext::standalone_with_state(state).await?;
-    register_spark_functions(&ctx)?;
-    Ok(ctx)
+    with_spark_functions(ctx)
 }
 
 /// Ballista 56 replaces the functions of the state given to `remote_with_state` and
 /// `standalone_with_state` with DataFusion's defaults on the client
-/// (apache/datafusion-ballista#2959), so they are registered again.
-fn register_spark_functions(ctx: &SessionContext) -> Result<()> {
-    datafusion_spark::register_all(&mut *ctx.state_ref().write())
+/// (apache/datafusion-ballista#2959), so they are replaced with those of [`spark_session_state`]
+/// again. Registering the Spark functions on top of DataFusion's would leave DataFusion functions
+/// that share names with them, which [`without_shadowed_functions`] removes.
+fn with_spark_functions(ctx: SessionContext) -> Result<SessionContext> {
+    let spark = spark_session_state(spark_session_config())?;
+    let state = SessionStateBuilder::new_from_existing(ctx.state())
+        .with_scalar_functions(spark.scalar_functions().values().cloned().collect())
+        .with_aggregate_functions(spark.aggregate_functions().values().cloned().collect())
+        .with_window_functions(spark.window_functions().values().cloned().collect())
+        .build();
+    Ok(SessionContext::new_with_state(state))
 }

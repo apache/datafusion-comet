@@ -16,9 +16,13 @@
 // under the License.
 //! The Spark SQL session in one process, without Ballista.
 
+use std::any::Any;
+use std::sync::Arc;
+
 use comet_unplugged::{spark_session_config, spark_session_state};
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::error::Result;
+use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::SessionContext;
 use datafusion_spark::{MapKeyDedupPolicy, SparkOptions};
 
@@ -106,5 +110,68 @@ async fn spark_options_can_be_set() {
     assert_eq!(
         options.unwrap().map_key_dedup_policy,
         MapKeyDedupPolicy::LastWin
+    );
+}
+
+/// Ballista rebuilds the session state on the client, the scheduler and every executor, so a
+/// rebuilt state must resolve every function name as the original does, or the scheduler and the
+/// executors can disagree on which `avg` a plan uses.
+#[test]
+fn rebuilding_the_session_state_keeps_the_spark_functions() {
+    // Building a state recreates the functions that depend on the config, so functions are
+    // compared by name and implementation, not by pointer.
+    fn same(name: &str, a: &dyn Any, b: &dyn Any, a_name: &str, b_name: &str) {
+        assert_eq!(a.type_id(), b.type_id(), "{name}");
+        assert_eq!(a_name, b_name, "{name}");
+    }
+    let state = spark_session_state(spark_session_config()).unwrap();
+    for _ in 0..20 {
+        let rebuilt = SessionStateBuilder::new_from_existing(state.clone()).build();
+        for (name, f) in state.scalar_functions() {
+            let g = &rebuilt.scalar_functions()[name];
+            same(
+                name,
+                f.inner().as_ref(),
+                g.inner().as_ref(),
+                f.name(),
+                g.name(),
+            );
+        }
+        for (name, f) in state.aggregate_functions() {
+            let g = &rebuilt.aggregate_functions()[name];
+            same(
+                name,
+                f.inner().as_ref(),
+                g.inner().as_ref(),
+                f.name(),
+                g.name(),
+            );
+        }
+        for (name, f) in state.window_functions() {
+            let g = &rebuilt.window_functions()[name];
+            same(
+                name,
+                f.inner().as_ref(),
+                g.inner().as_ref(),
+                f.name(),
+                g.name(),
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn mean_is_spark_avg() {
+    let ctx = context();
+    let state = ctx.state();
+    assert!(Arc::ptr_eq(
+        &state.aggregate_functions()["mean"],
+        &state.aggregate_functions()["avg"]
+    ));
+    assert_eq!(
+        query(&ctx, "SELECT mean(a) AS m FROM (VALUES (1), (2)) t(a)")
+            .await
+            .unwrap(),
+        table(&["+-----+", "| m   |", "+-----+", "| 1.5 |", "+-----+"])
     );
 }
