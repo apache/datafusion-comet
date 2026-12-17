@@ -908,6 +908,13 @@ under the License.
     </profile>
 
     <profile>
+      <id>lance</id>
+      <modules>
+        <module>contrib/lance/spark</module>
+      </modules>
+    </profile>
+
+    <profile>
       <id>scala-2.12</id>
       <properties>
         <scala.version>2.12.18</scala.version>
