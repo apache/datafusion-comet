@@ -931,9 +931,21 @@ casts involving arrays, structs, and maps.</p>
 <section id="ansi-mode-support">
 <h2>ANSI Mode Support<a class="headerlink" href="#ansi-mode-support" title="Link to this heading">#</a></h2>
 <p>Enabling ANSI mode does not by itself make a cast fall back to Spark or require
-<code class="docutils literal notranslate"><span class="pre">spark.comet.expression.Cast.allowIncompatible=true</span></code>: every cast that Spark permits in ANSI mode has the same support
+<code class="docutils literal notranslate"><span class="pre">spark.comet.expression.Cast.allowIncompatible=true</span></code>: with the decimal exception below, every cast that Spark permits in ANSI mode has the same support
 level as in legacy mode. See the <a class="reference internal" href="#ansi-mode">ANSI Mode</a> table below for per-pair support, and the
 <a class="reference internal" href="../../../expressions.html"><span class="std std-doc">Comet Supported Expressions Guide</span></a> for more information on the <code class="docutils literal notranslate"><span class="pre">allowIncompatible</span></code> setting.</p>
+<p>On every Spark version Comet currently supports (before SPARK-60843), ANSI and <code class="docutils literal notranslate"><span class="pre">TRY_CAST</span></code> casts
+from <code class="docutils literal notranslate"><span class="pre">DECIMAL(p,</span> <span class="pre">s)</span></code> to <code class="docutils literal notranslate"><span class="pre">TINYINT</span></code>, <code class="docutils literal notranslate"><span class="pre">SMALLINT</span></code>, or <code class="docutils literal notranslate"><span class="pre">INT</span></code> with <code class="docutils literal notranslate"><span class="pre">p</span> <span class="pre">&gt;=</span> <span class="pre">17</span></code> and scale at least 14
+(<code class="docutils literal notranslate"><span class="pre">TINYINT</span></code>), 12 (<code class="docutils literal notranslate"><span class="pre">SMALLINT</span></code>), or 7 (<code class="docutils literal notranslate"><span class="pre">INT</span></code>) are marked <strong>Incompatible</strong> because Spark converts
+<code class="docutils literal notranslate"><span class="pre">BigDecimal</span></code>-backed decimals through <code class="docutils literal notranslate"><span class="pre">DOUBLE</span></code> before range-checking and narrowing, whereas Comet’s
+Rust cast truncates the exact decimal. The generated tables below sample <code class="docutils literal notranslate"><span class="pre">DECIMAL(10,2)</span></code>, so they
+do not show this exception. By default, Comet routes these casts through Spark’s own code-generated
+cast inside the Comet pipeline; when a decimal crosses an operator boundary in Arrow, Comet
+reconstructs <code class="docutils literal notranslate"><span class="pre">p</span> <span class="pre">&lt;=</span> <span class="pre">18</span></code> decimals as unscaled longs and <code class="docutils literal notranslate"><span class="pre">p</span> <span class="pre">&gt;</span> <span class="pre">18</span></code> decimals as <code class="docutils literal notranslate"><span class="pre">BigDecimal</span></code>, which can
+still differ from Spark when the decimal comes from another operator, such as <code class="docutils literal notranslate"><span class="pre">avg</span></code> in an aggregate
+(<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/7930">#7930</a>). Legacy casts, <code class="docutils literal notranslate"><span class="pre">BIGINT</span></code> casts, and
+lower-precision or lower-scale non-negative-scale decimals run in Rust. Comet chooses the behavior
+by the Spark version number, switching to the Rust cast on releases that include SPARK-60843.</p>
 </section>
 <section id="whitespace-trimming-in-casts-from-string">
 <h2>Whitespace Trimming in Casts from String<a class="headerlink" href="#whitespace-trimming-in-casts-from-string" title="Link to this heading">#</a></h2>
