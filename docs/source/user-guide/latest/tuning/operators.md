@@ -83,12 +83,14 @@ its right side or a join with a `MERGE` hint, and the join above is not one Spar
 than `MERGE`. Only projects and filters may stand between the two, the join above must use the same keys in the same
 order, all taken from one side of the join below whose order Spark keeps (either side of an inner join, the left side of
 a left outer, left semi or left anti join or of the join Spark plans for `EXISTS` under `OR`, the right side of a right
-outer join), and Comet's `SortMergeJoin` must
-support the key types of the join below. Spark then sorts the inputs of the join below rather than its output, which
-costs less when the join emits more rows than it reads, and more when it emits far fewer. Extended explain shows `Cannot
-rewrite SortMergeJoin to HashJoin: a sort-merge join above reads its order` for such a join. A join whose sorted output
-another operator reads, such as a window partitioned by the join key, is still converted, and Spark sorts the join's
-output for that operator.
+outer join). Spark then sorts the inputs of the join below rather than its output, which costs less when the join
+emits more rows than it reads. A selective join emits fewer rows than it reads, so keeping it as a `SortMergeJoin`
+sorts more rows than converting it would. Extended explain shows `Cannot rewrite SortMergeJoin to HashJoin: a
+sort-merge join above reads its order` for such a join. The join below is still converted, with a sort above it, in
+these cases, where its `SortMergeJoin` would run in Spark: on key types that Comet's `SortMergeJoin` does not support,
+such as structs, when `spark.comet.exec.sortMergeJoin.enabled=false`, and when the join has a condition beyond its keys
+and `spark.comet.exec.sortMergeJoinWithJoinFilter.enabled=false`. A join whose sorted output another operator reads, such
+as a window partitioned by the join key, is also converted, and Spark sorts the join's output for that operator.
 
 ### Left-semi sort-merge joins
 

@@ -166,14 +166,16 @@ case class CometShuffledHashJoinStrategy(session: SparkSession)
 
   /**
    * Whether `keys` are the keys of one side of `join` whose order a sort-merge join for it
-   * reports, following SortMergeJoinExec.outputOrdering, and Comet's sort-merge join takes their
-   * types. A Spark sort-merge join costs more than a Comet hash join and a sort. Keys taken from
+   * reports, following SortMergeJoinExec.outputOrdering, and Comet's sort-merge join takes the
+   * join. A Spark sort-merge join costs more than a Comet hash join and a sort. Keys taken from
    * both sides of an inner join meet the ordering but not the partitioning.
    */
   private def isSortedBy(join: Join, keys: Seq[Expression]): Boolean = join match {
-    case ExtractEquiJoinKeys(joinType, leftKeys, rightKeys, _, _, _, _, _)
-        if (leftKeys ++ rightKeys).forall(key =>
-          CometSortMergeJoinExec.supportedSortMergeJoinEqualType(key.dataType)) =>
+    case ExtractEquiJoinKeys(joinType, leftKeys, rightKeys, condition, _, _, _, _)
+        if CometSortMergeJoinExec.supportsKeysAndCondition(
+          leftKeys ++ rightKeys,
+          condition,
+          sqlConf) =>
       val sortedSides: Seq[Seq[Expression]] = joinType match {
         case _: InnerLike => Seq(leftKeys, rightKeys)
         case LeftOuter | LeftSemi | LeftAnti | _: ExistenceJoin => Seq(leftKeys)

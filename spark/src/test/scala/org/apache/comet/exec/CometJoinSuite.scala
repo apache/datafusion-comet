@@ -47,7 +47,8 @@ import org.apache.spark.sql.execution.aggregate.SortAggregateExec
 import org.apache.spark.sql.execution.datasources.SchemaColumnConvertNotSupportedException
 import org.apache.spark.sql.execution.exchange.{ReusedExchangeExec, ShuffleExchangeExec, ShuffleExchangeLike}
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNestedLoopJoinExec, ShuffledHashJoinExec, SortMergeJoinExec}
-import org.apache.spark.sql.functions.{array, count, lit, struct, sum}
+import org.apache.spark.sql.expressions.Window
+import org.apache.spark.sql.functions.{array, broadcast, count, lit, struct, sum}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, DoubleType, IntegerType, LongType, MetadataBuilder, StructField, StructType}
 
@@ -1339,9 +1340,9 @@ class CometJoinSuite extends CometTestBase {
     withChainedJoinTables(midRows = 3000, midKeys = 100)(f)
   }
 
-  // Whether a hash join is reachable without leaving the stage.
+  // Whether a hash join, in Comet or in Spark, is reachable without leaving the stage.
   private def reachesHashJoinInStage(plan: SparkPlan): Boolean = plan match {
-    case _: CometHashJoinExec => true
+    case _: CometHashJoinExec | _: ShuffledHashJoinExec => true
     case _: ShuffleExchangeLike | _: QueryStageExec => false
     case p => p.children.exists(reachesHashJoinInStage)
   }
@@ -1367,11 +1368,19 @@ class CometJoinSuite extends CometTestBase {
     assertKeptWithInfo(cometPlan, orderReadReason)
   }
 
-  // Checks the answer, then that the kept join reads a hash join below it.
-  private def checkHashJoinBelow(query: String): Unit = {
+  // Checks that a sort in the stage of a hash join reads it.
+  private def assertSortAboveHashJoin(plan: SparkPlan): Unit = {
+    val sorts = collect(plan) { case s @ (_: SortExec | _: CometSortExec) => s }
+    assert(sorts.exists(_.children.exists(reachesHashJoinInStage)), plan)
+  }
+
+  // Checks the answer, then that the kept join reads a hash join below it, through a sort in the
+  // same stage when `isSortAbove`.
+  private def checkHashJoinBelow(query: String, isSortAbove: Boolean = false): Unit = {
     val (_, cometPlan) = checkSparkAnswer(query)
     assert(hashJoins(cometPlan).length == 1, cometPlan)
     assert(sortMergeJoins(cometPlan).length == 1, cometPlan)
+    if (isSortAbove) assertSortAboveHashJoin(cometPlan)
   }
 
   private val chainedJoinQuery = "SELECT big._1, big._2, small._2, mid._2 FROM big " +
@@ -1555,6 +1564,29 @@ class CometJoinSuite extends CometTestBase {
     }
   }
 
+  // Keeping the join below for the MERGE hinted join would leave a sort-merge join that falls
+  // back to Spark in place of a Comet hash join and a sort.
+  for ((name, conf, query) <- Seq(
+      (
+        "a join whose sort-merge join is disabled",
+        CometConf.COMET_EXEC_SORT_MERGE_JOIN_ENABLED.key -> "false",
+        "SELECT /*+ MERGE(mid) */ big._2, small._2, mid._2 FROM big " +
+          "JOIN small ON big._1 = small._1 LEFT JOIN mid ON big._1 = mid._1"),
+      (
+        "a join with a condition when sort-merge join filters are disabled",
+        CometConf.COMET_EXEC_SORT_MERGE_JOIN_WITH_JOIN_FILTER_ENABLED.key -> "false",
+        "SELECT /*+ MERGE(mid) */ big._2, small._2, mid._2 FROM big " +
+          "JOIN small ON big._1 = small._1 AND big._2 > small._2 " +
+          "LEFT JOIN mid ON big._1 = mid._1"))) {
+    test(s"forceShuffledHashJoin hash joins $name below a MERGE hinted join") {
+      withForcedShjTables(adaptive = false) {
+        withSQLConf(conf) {
+          checkHashJoinBelow(query, isSortAbove = true)
+        }
+      }
+    }
+  }
+
   // AQE plans the join with small as a broadcast join once the shuffle of small is under the
   // adaptive threshold, and nothing then reads the order of the join below.
   test("forceShuffledHashJoin hash joins below a join AQE turns into a broadcast join") {
@@ -1586,6 +1618,77 @@ class CometJoinSuite extends CometTestBase {
             "FROM big JOIN small ON big._1 = small._1")
         assert(collect(cometPlan) { case j: CometHashJoinExec => j }.nonEmpty, cometPlan)
         assert(collect(cometPlan) { case w: CometWindowExec => w }.nonEmpty, cometPlan)
+      }
+    }
+  }
+
+  // Comet's sort-merge join takes no struct keys, and its hash join does.
+  test("forceShuffledHashJoin keeps a hash join on struct keys whose order a window reads") {
+    withForcedShjTables(adaptive = false) {
+      val (_, cometPlan) = checkSparkAnswer(
+        "SELECT b.k, b.v, s.v, count(*) OVER (PARTITION BY b.k) FROM " +
+          "(SELECT named_struct('a', _1) AS k, _2 AS v FROM big) b JOIN " +
+          "(SELECT named_struct('a', _1) AS k, _2 AS v FROM small) s ON b.k = s.k")
+      assert(sortMergeJoins(cometPlan).isEmpty, cometPlan)
+      assert(collect(cometPlan) { case j: CometHashJoinExec => j }.nonEmpty, cometPlan)
+      assertSortAboveHashJoin(cometPlan)
+    }
+  }
+
+  // Comet runs a null-aware anti join in Spark when its streamed side is ordered. The NOT IN
+  // value reads both sides of the inner join, so the anti join stays above it.
+  test("forceShuffledHashJoin keeps a hash join below a null-aware anti join a window reads") {
+    withForcedShjTables(adaptive = false) {
+      val (_, cometPlan) = checkSparkAnswer(
+        "SELECT big._1, big._2, small._2, count(*) OVER (PARTITION BY big._1) " +
+          "FROM big JOIN small ON big._1 = small._1 " +
+          "WHERE big._2 + small._2 NOT IN (SELECT _2 FROM mid WHERE _2 % 7 = 0)")
+      val antiJoins = collect(cometPlan) {
+        case j: CometBroadcastHashJoinExec if j.isNullAwareAntiJoin => j
+      }
+      assert(antiJoins.nonEmpty, cometPlan)
+      assert(collect(cometPlan) { case j: CometHashJoinExec => j }.nonEmpty, cometPlan)
+      assertSortAboveHashJoin(cometPlan)
+    }
+  }
+
+  // #6898 keeps a nested loop join that reports an order in Spark, and with no shuffle between
+  // them the hash join above it stays in Spark too.
+  test("forceShuffledHashJoin keeps a hash join over a nested loop join") {
+    withForcedShjTables(adaptive = false) {
+      withParquetTable(Seq(0, 1).map(Tuple1(_)), "two") {
+        val cached = spark
+          .table("small")
+          .toDF("k", "w")
+          .repartition(2, $"k")
+          .sortWithinPartitions("k")
+          .cache()
+        try {
+          cached.count()
+          val nested = cached
+            .join(broadcast(spark.table("two")), $"w" % 2 <= $"_1")
+            .select($"k", $"w", $"_1".as("x"))
+          val df = spark
+            .table("big")
+            .toDF("k2", "v")
+            .join(nested, $"k2" === $"k")
+            .withColumn("c", count(lit(1)).over(Window.partitionBy("k2")))
+            // The cached sort makes checkSparkAnswer compare rows in order, so give one.
+            .orderBy("v", "x")
+          val (_, cometPlan) = checkSparkAnswer(df)
+          assert(
+            collect(cometPlan) { case j: BroadcastNestedLoopJoinExec => j }.length == 1,
+            cometPlan)
+          assert(
+            collect(cometPlan) { case j: CometBroadcastNestedLoopJoinExec => j }.isEmpty,
+            cometPlan)
+          assert(collect(cometPlan) { case j: ShuffledHashJoinExec => j }.length == 1, cometPlan)
+          assert(collect(cometPlan) { case j: CometHashJoinExec => j }.isEmpty, cometPlan)
+          assert(sortMergeJoins(cometPlan).isEmpty, cometPlan)
+          assertSortAboveHashJoin(cometPlan)
+        } finally {
+          cached.unpersist()
+        }
       }
     }
   }
