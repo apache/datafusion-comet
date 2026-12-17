@@ -188,20 +188,12 @@ mod tests {
                 MemoryConsumer::new("ExternalSorterMerge[0]"),
             ));
             let hold = merge.hold_releases();
-            let (acquired, released) = (fake.acquired().len(), fake.released().len());
+            let spark_calls = || (fake.acquired(), fake.released());
+            let before = spark_calls();
 
             hold.hand_off(&sort, 60).unwrap();
             assert_eq!(hold.reclaim(&sort, 20).unwrap(), 20, "{name}");
-            assert_eq!(
-                fake.acquired().split_off(acquired),
-                Vec::<usize>::new(),
-                "{name}"
-            );
-            assert_eq!(
-                fake.released().split_off(released),
-                Vec::<usize>::new(),
-                "{name}"
-            );
+            assert_eq!(spark_calls(), before, "{name}");
             assert_eq!(
                 (sort.size(), pool.reserved(), fake.held()),
                 (60, 100, 100),

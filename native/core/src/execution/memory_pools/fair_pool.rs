@@ -114,9 +114,12 @@ impl CometFairPoolState {
             .expect("reservation's consumer is not registered with the pool")
     }
 
-    /// Adds `additional` bytes to what `reservation`'s consumer holds, counting a consumer that
-    /// can spill in `num_spill` once it becomes active.
+    /// Adds `additional` bytes to what `reservation`'s consumer holds, and to `unspillable` if it
+    /// cannot spill. Counts a consumer that can spill in `num_spill` once it becomes active.
     fn add_to_consumer(&mut self, reservation: &MemoryReservation, additional: usize) {
+        if !reservation.consumer().can_spill() {
+            self.unspillable = self.unspillable.saturating_add(additional);
+        }
         let consumer = self.consumer(reservation);
         let was_active = consumer.active();
         let starts = consumer.low_water.is_none();
@@ -131,9 +134,12 @@ impl CometFairPoolState {
     }
 
     /// Takes `subtractive` bytes off what `reservation`'s consumer holds, which must be at least
-    /// that much, and stops counting a consumer that can spill in `num_spill` once it is no
-    /// longer active.
+    /// that much, and off `unspillable` if it cannot spill. Stops counting a consumer that can
+    /// spill in `num_spill` once it is no longer active.
     fn subtract_from_consumer(&mut self, reservation: &MemoryReservation, subtractive: usize) {
+        if !reservation.consumer().can_spill() {
+            self.unspillable = self.unspillable.saturating_sub(subtractive);
+        }
         let consumer = self.consumer(reservation);
         let was_active = consumer.active();
         consumer.used -= subtractive;
@@ -301,9 +307,6 @@ impl MemoryPool for CometFairMemoryPool {
         let mut state = self.state.lock();
         self.spark.acquire(additional);
         state.used = state.used.saturating_add(additional);
-        if !reservation.consumer().can_spill() {
-            state.unspillable = state.unspillable.saturating_add(additional);
-        }
         state.add_to_consumer(reservation, additional);
     }
 
@@ -320,9 +323,6 @@ impl MemoryPool for CometFairMemoryPool {
                 .release(subtractive)
                 .unwrap_or_else(|_| panic!("Failed to release {subtractive} bytes"));
             state.used = state.used.checked_sub(subtractive).unwrap();
-            if !reservation.consumer().can_spill() {
-                state.unspillable = state.unspillable.saturating_sub(subtractive);
-            }
             state.subtract_from_consumer(reservation, subtractive);
         }
     }
@@ -334,7 +334,6 @@ impl MemoryPool for CometFairMemoryPool {
     ) -> Result<(), DataFusionError> {
         if additional > 0 {
             let mut state = self.state.lock();
-            let can_spill = reservation.consumer().can_spill();
             let used = state.used;
             if limited_to_its_share(reservation.consumer()) {
                 let (task_share, tasks) = self.task_share();
@@ -388,9 +387,6 @@ impl MemoryPool for CometFairMemoryPool {
                 .used
                 .checked_add(additional)
                 .expect("overflow in checked_add");
-            if !can_spill {
-                state.unspillable += additional;
-            }
             state.add_to_consumer(reservation, additional);
         }
         Ok(())
@@ -411,11 +407,6 @@ impl MemoryPool for CometFairMemoryPool {
         }
         state.subtract_from_consumer(from, bytes);
         state.add_to_consumer(to, bytes);
-        match (from.consumer().can_spill(), to.consumer().can_spill()) {
-            (true, false) => state.unspillable = state.unspillable.saturating_add(bytes),
-            (false, true) => state.unspillable = state.unspillable.saturating_sub(bytes),
-            _ => {}
-        }
     }
 
     fn reserved(&self) -> usize {

@@ -202,7 +202,8 @@ For example, see: [log4rs.yaml](https://github.com/apache/datafusion-comet/blob/
 
 ### Debugging Memory Reservations
 
-Set `spark.comet.debug.memory=true` to log all calls that grow or shrink memory reservations.
+Set `spark.comet.debug.memory=true` to log all calls that grow or shrink memory reservations, or
+move memory between them.
 
 Example log output:
 
