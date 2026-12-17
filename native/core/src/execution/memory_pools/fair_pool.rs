@@ -114,9 +114,12 @@ impl CometFairPoolState {
             .expect("reservation's consumer is not registered with the pool")
     }
 
-    /// Adds `additional` bytes to what `reservation`'s consumer holds, counting a consumer that
-    /// can spill in `num_spill` once it becomes active.
+    /// Adds `additional` bytes to what `reservation`'s consumer holds, and to `unspillable` if it
+    /// cannot spill. Counts a consumer that can spill in `num_spill` once it becomes active.
     fn add_to_consumer(&mut self, reservation: &MemoryReservation, additional: usize) {
+        if !reservation.consumer().can_spill() {
+            self.unspillable = self.unspillable.saturating_add(additional);
+        }
         let consumer = self.consumer(reservation);
         let was_active = consumer.active();
         let starts = consumer.low_water.is_none();
@@ -131,9 +134,12 @@ impl CometFairPoolState {
     }
 
     /// Takes `subtractive` bytes off what `reservation`'s consumer holds, which must be at least
-    /// that much, and stops counting a consumer that can spill in `num_spill` once it is no
-    /// longer active.
+    /// that much, and off `unspillable` if it cannot spill. Stops counting a consumer that can
+    /// spill in `num_spill` once it is no longer active.
     fn subtract_from_consumer(&mut self, reservation: &MemoryReservation, subtractive: usize) {
+        if !reservation.consumer().can_spill() {
+            self.unspillable = self.unspillable.saturating_sub(subtractive);
+        }
         let consumer = self.consumer(reservation);
         let was_active = consumer.active();
         consumer.used -= subtractive;
@@ -301,9 +307,6 @@ impl MemoryPool for CometFairMemoryPool {
         let mut state = self.state.lock();
         self.spark.acquire(additional);
         state.used = state.used.saturating_add(additional);
-        if !reservation.consumer().can_spill() {
-            state.unspillable = state.unspillable.saturating_add(additional);
-        }
         state.add_to_consumer(reservation, additional);
     }
 
@@ -320,9 +323,6 @@ impl MemoryPool for CometFairMemoryPool {
                 .release(subtractive)
                 .unwrap_or_else(|_| panic!("Failed to release {subtractive} bytes"));
             state.used = state.used.checked_sub(subtractive).unwrap();
-            if !reservation.consumer().can_spill() {
-                state.unspillable = state.unspillable.saturating_sub(subtractive);
-            }
             state.subtract_from_consumer(reservation, subtractive);
         }
     }
@@ -334,7 +334,6 @@ impl MemoryPool for CometFairMemoryPool {
     ) -> Result<(), DataFusionError> {
         if additional > 0 {
             let mut state = self.state.lock();
-            let can_spill = reservation.consumer().can_spill();
             let used = state.used;
             if limited_to_its_share(reservation.consumer()) {
                 let (task_share, tasks) = self.task_share();
@@ -388,12 +387,26 @@ impl MemoryPool for CometFairMemoryPool {
                 .used
                 .checked_add(additional)
                 .expect("overflow in checked_add");
-            if !can_spill {
-                state.unspillable += additional;
-            }
             state.add_to_consumer(reservation, additional);
         }
         Ok(())
+    }
+
+    /// Moves bytes the task holds from one consumer to another, without calling Spark. Bytes that
+    /// move to a consumer that cannot spill come out of the shares, as if it had reserved them.
+    fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let mut state = self.state.lock();
+        let from_used = state.consumer(from).used;
+        if from_used < bytes {
+            panic!(
+                "Failed to move {bytes} bytes where only {from_used} bytes tracked for the consumer"
+            )
+        }
+        state.subtract_from_consumer(from, bytes);
+        state.add_to_consumer(to, bytes);
     }
 
     fn reserved(&self) -> usize {
@@ -414,7 +427,7 @@ mod tests {
     use arrow::record_batch::RecordBatch;
     use datafusion::common::Result as DFResult;
     use datafusion::datasource::memory::MemorySourceConfig;
-    use datafusion::execution::memory_pool::UnboundedMemoryPool;
+    use datafusion::execution::memory_pool::{MergeMemoryPool, UnboundedMemoryPool};
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::execution::TaskContext;
     use datafusion::functions_aggregate::count::count_udaf;
@@ -659,6 +672,38 @@ mod tests {
         // The two sorts share the 60 bytes left.
         sort.try_grow(30).unwrap();
         assert!(sort.try_grow(1).is_err());
+    }
+
+    /// DataFusion's sort moves the memory of each sorted batch to the merge of its runs, which
+    /// cannot spill, and takes some back for the batch that made it spill
+    /// (apache/datafusion#28298).
+    #[test]
+    fn memory_moved_to_a_consumer_that_cannot_spill_comes_out_of_the_shares() {
+        let fake = FakeSpark::with(usize::MAX);
+        let pool = pool(&fake, 120);
+        let sort = spillable("ExternalSorter[0]", &pool);
+        let other_sort = spillable("ExternalSorter[1]", &pool);
+        hold(&other_sort, 10);
+        hold(&sort, 50);
+        let merge = Arc::new(MergeMemoryPool::new(
+            Arc::clone(&pool),
+            MemoryConsumer::new("ExternalSorterMerge[0]"),
+        ));
+        let releases = merge.hold_releases();
+
+        // The merge holds 40 of the sort's 50 bytes, which leaves the two sorts 40 bytes each.
+        releases.hand_off(&sort, 40).unwrap();
+        let more = sort.new_empty();
+        more.try_grow(30).unwrap();
+        assert!(more.try_grow(1).is_err());
+        more.free();
+
+        // Taking 20 bytes back leaves the sorts 50 bytes each.
+        assert_eq!(releases.reclaim(&sort, 20).unwrap(), 20);
+        more.try_grow(20).unwrap();
+        assert!(more.try_grow(1).is_err());
+        assert_eq!(pool.reserved(), 80);
+        assert_eq!(fake.held(), 80);
     }
 
     #[test]

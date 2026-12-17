@@ -118,6 +118,11 @@ impl MemoryPool for PlanMemoryPool {
         result
     }
 
+    /// Both reservations reserve through this pool, so what the plan holds stays the same.
+    fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usize) {
+        self.inner.transfer(from, to, bytes);
+    }
+
     fn reserved(&self) -> usize {
         self.inner.reserved()
     }

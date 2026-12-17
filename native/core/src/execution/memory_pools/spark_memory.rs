@@ -194,12 +194,13 @@ pub(super) mod fake {
     use crate::errors::CometError;
     use parking_lot::Mutex;
 
-    /// Grants up to `limit` bytes in total and records every release. Panics if it is handed
-    /// back more than it granted, which is the guarantee the pools must keep.
+    /// Grants up to `limit` bytes in total and records every acquire and release. Panics if it is
+    /// handed back more than it granted, which is the guarantee the pools must keep.
     #[derive(Default)]
     pub(in crate::execution::memory_pools) struct FakeSpark {
         limit: Mutex<usize>,
         held: Mutex<usize>,
+        acquired: Mutex<Vec<usize>>,
         released: Mutex<Vec<usize>>,
         fail: bool,
         during_acquire: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -238,6 +239,11 @@ pub(super) mod fake {
             *self.held.lock()
         }
 
+        /// What each acquire asked for, whatever Spark granted.
+        pub(in crate::execution::memory_pools) fn acquired(&self) -> Vec<usize> {
+            self.acquired.lock().clone()
+        }
+
         pub(in crate::execution::memory_pools) fn released(&self) -> Vec<usize> {
             self.released.lock().clone()
         }
@@ -254,6 +260,7 @@ pub(super) mod fake {
             if let Some(f) = during {
                 f();
             }
+            self.acquired.lock().push(size);
             if self.fail {
                 return Err(CometError::Internal("jni".to_string()));
             }

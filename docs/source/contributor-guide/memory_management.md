@@ -533,6 +533,10 @@ Rust-implemented operators reserve through DataFusion's `MemoryConsumer` / `Memo
   such as a spilled batch read back from disk. The Comet pools record it even when Spark grants
   less, as overcommit (see [The unified pools](#the-unified-pools)).
 - `shrink(n)` returns bytes to the pool.
+- `transfer(from, to, n)` moves bytes between the reservations of two consumers, such as when a
+  `MergeMemoryPool` takes over what a producer hands off. The task's total does not change, so the
+  Comet pools make no call to Spark. `CometFairMemoryPool` counts bytes that move to a consumer
+  that cannot spill against the shares, as if that consumer had reserved them.
 
 An operator that never calls `try_grow` is invisible to the pool no matter how much memory it uses.
 
@@ -789,7 +793,7 @@ much they matter:
 
 | Tool                                                                                                    | What it gives you                                                                                              |
 | ------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `spark.comet.debug.memory=true`                                                                         | `LoggingMemoryPool` logs every register/grow/shrink with the consumer name                                     |
+| `spark.comet.debug.memory=true`                                                                         | `LoggingMemoryPool` logs every register/grow/shrink/transfer with the consumer name                            |
 | `spark.comet.explain.native.enabled=true`                                                               | Native plan with per-operator metrics, including spill counts                                                  |
 | [Memory usage log](../user-guide/latest/tuning/memory.md#sizing-the-overhead-from-the-memory-usage-log) | Executor-wide native allocation vs pool reservations, and JVM Arrow memory, logged every 10 seconds by default |
 | [Tracing](tracing.md#analyzing-memory-usage)                                                            | `native_allocated` vs `comet_memory_reserved_total` per event; the accounting gap over time                    |

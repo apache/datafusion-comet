@@ -160,7 +160,51 @@ pub(crate) fn create_memory_pool_with_fake_spark(
 mod tests {
     use super::testing::spillable;
     use super::*;
-    use datafusion::execution::memory_pool::MemoryConsumer;
+    use datafusion::execution::memory_pool::{MemoryConsumer, MergeMemoryPool};
+
+    /// DataFusion's sort moves the memory of each sorted batch to the merge of its runs, and keeps
+    /// memory for the batch that made it spill, with `MemoryPool::transfer`
+    /// (apache/datafusion#28298). The task already holds those bytes, so moving them must neither
+    /// ask Spark for them again nor give them back.
+    #[test]
+    fn moving_memory_between_consumers_makes_no_call_to_spark() {
+        for (name, task_attempt_id, pool_type) in [
+            ("greedy_unified", -3004, MemoryPoolType::GreedyUnified),
+            ("fair_unified", -3005, MemoryPoolType::FairUnified),
+        ] {
+            let fake = spark_memory::fake::FakeSpark::with(1000);
+            let config = MemoryPoolConfig::new(pool_type, 1000);
+            let pool = create_pool(&config, task_attempt_id, &RunningTasks::default(), || {
+                fake.memory()
+            });
+            // The wrappers that `createPlan` adds, with memory pool logging on.
+            let pool: Arc<dyn MemoryPool> = Arc::new(PlanMemoryPool::new(Arc::new(
+                logging_pool::LoggingMemoryPool::new(0, pool),
+            )));
+            let sort = spillable("ExternalSorter[0]", &pool);
+            sort.try_grow(100).unwrap();
+            let merge = Arc::new(MergeMemoryPool::new(
+                Arc::clone(&pool),
+                MemoryConsumer::new("ExternalSorterMerge[0]"),
+            ));
+            let hold = merge.hold_releases();
+            let spark_calls = || (fake.acquired(), fake.released());
+            let before = spark_calls();
+
+            hold.hand_off(&sort, 60).unwrap();
+            assert_eq!(hold.reclaim(&sort, 20).unwrap(), 20, "{name}");
+            assert_eq!(spark_calls(), before, "{name}");
+            assert_eq!(
+                (sort.size(), pool.reserved(), fake.held()),
+                (60, 100, 100),
+                "{name}"
+            );
+
+            // Once the hold ends, the merge gives Spark back the 40 bytes that it kept.
+            drop(hold);
+            assert_eq!((pool.reserved(), fake.held()), (60, 60), "{name}");
+        }
+    }
 
     #[test]
     fn overcommit_is_read_through_the_wrappers_of_each_pool_type() {

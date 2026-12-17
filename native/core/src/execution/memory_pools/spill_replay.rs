@@ -201,6 +201,14 @@ impl MemoryPool for SpillReplayPool {
         Ok(())
     }
 
+    fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usize) {
+        self.inner.transfer(from, to, bytes);
+        self.track(from, |tracked| {
+            tracked.used = tracked.used.saturating_sub(bytes)
+        });
+        self.track(to, |tracked| tracked.add(bytes));
+    }
+
     fn reserved(&self) -> usize {
         self.inner.reserved()
     }
@@ -235,7 +243,7 @@ mod tests {
     use super::super::testing::{hold, spillable};
     use super::super::{create_pool, overcommit, MemoryPoolConfig, MemoryPoolType, RunningTasks};
     use super::*;
-    use datafusion::execution::memory_pool::UnboundedMemoryPool;
+    use datafusion::execution::memory_pool::{MergeMemoryPool, UnboundedMemoryPool};
 
     /// A pool of each type for a task that runs alone, built the way `createPlan` builds it and
     /// connected to a fake Spark that grants at most 100 bytes. The fair pool's own limits are far
@@ -470,6 +478,28 @@ mod tests {
         drop(replay);
         drop(merge);
         assert!(pool.final_aggregates.lock().is_empty());
+    }
+
+    #[test]
+    fn memory_moved_to_or_from_a_final_aggregate_is_tracked() {
+        let pool = Arc::new(SpillReplayPool::new(
+            -3023,
+            Arc::new(UnboundedMemoryPool::default()),
+        ));
+        let dyn_pool: Arc<dyn MemoryPool> = Arc::clone(&pool) as _;
+        let aggregate = MemoryConsumer::new("FinalHashAggregateStream[0]").register(&dyn_pool);
+        aggregate.grow(50);
+        let merge = Arc::new(MergeMemoryPool::new(
+            Arc::clone(&dyn_pool),
+            MemoryConsumer::new("ExternalSorterMerge[0]"),
+        ));
+        let releases = merge.hold_releases();
+        let used = || pool.final_aggregates.lock()[&aggregate.consumer().id()].used;
+
+        releases.hand_off(&aggregate, 20).unwrap();
+        assert_eq!(used(), 30);
+        assert_eq!(releases.reclaim(&aggregate, 15).unwrap(), 15);
+        assert_eq!(used(), 45);
     }
 
     #[test]
