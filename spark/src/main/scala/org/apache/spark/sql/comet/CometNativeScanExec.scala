@@ -182,32 +182,51 @@ case class CometNativeScanExec(
     // (DataSourceScanExec.scala), which resolves ScalarSubquery -> Literal at execution time.
     val commonBytes = {
       val base = nativeOp.getNativeScan.getCommon
-      val scalarSubqueryFilters = dataFilters
-        .filter(_.exists(_.isInstanceOf[ExecScalarSubquery]))
-      scalarSubqueryFilters.foreach { f =>
-        f.foreach {
-          case s: ExecScalarSubquery =>
-            s.updateResult()
-          case _ =>
-        }
-      }
-      val resolvedFilters = scalarSubqueryFilters
-        .map(_.transform { case s: ExecScalarSubquery =>
-          Literal.create(s.eval(null), s.dataType)
-        })
-      if (resolvedFilters.nonEmpty) {
-        val commonBuilder = base.toBuilder
-        commonBuilder.setHasDataFilters(true)
-        for (filter <- resolvedFilters) {
-          exprToProto(filter, output) match {
-            case Some(proto) => commonBuilder.addDataFilters(proto)
+      val pushDown = relation.sparkSession.sessionState.conf.parquetFilterPushDown
+      val resolvedFilters = if (pushDown) {
+        val scalarSubqueryFilters = dataFilters
+          .filter(_.exists(_.isInstanceOf[ExecScalarSubquery]))
+        scalarSubqueryFilters.foreach { f =>
+          f.foreach {
+            case s: ExecScalarSubquery =>
+              s.updateResult()
             case _ =>
-              logWarning(s"Could not serialize resolved scalar subquery filter: $filter")
           }
         }
-        commonBuilder.build().toByteArray
+        scalarSubqueryFilters
+          .map(_.transform { case s: ExecScalarSubquery =>
+            Literal.create(s.eval(null), s.dataType)
+          })
       } else {
-        base.toByteArray
+        Seq.empty
+      }
+      if (!pushDown) {
+        if (base.getHasDataFilters || base.getDataFiltersCount > 0) {
+          base.toBuilder.clearDataFilters().setHasDataFilters(false).build().toByteArray
+        } else {
+          base.toByteArray
+        }
+      } else {
+        val addedFilters =
+          if (!base.getHasDataFilters && base.getDataFiltersCount == 0) {
+            scan.supportedDataFilters ++ resolvedFilters
+          } else {
+            resolvedFilters
+          }
+        if (addedFilters.nonEmpty) {
+          val commonBuilder = base.toBuilder
+          commonBuilder.setHasDataFilters(true)
+          for (filter <- addedFilters) {
+            exprToProto(filter, output) match {
+              case Some(proto) => commonBuilder.addDataFilters(proto)
+              case _ =>
+                logWarning(s"Could not serialize data filter: $filter")
+            }
+          }
+          commonBuilder.build().toByteArray
+        } else {
+          base.toByteArray
+        }
       }
     }
 

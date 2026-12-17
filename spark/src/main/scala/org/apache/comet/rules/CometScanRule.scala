@@ -1384,10 +1384,11 @@ case class CometScanRule(session: SparkSession)
 
   private def isSchemaSupported(scanExec: FileSourceScanExec, r: HadoopFsRelation): Boolean = {
     val fallbackReasons = new ListBuffer[String]()
-    val typeChecker = CometScanTypeChecker()
+    val relationConf = r.sparkSession.sessionState.conf
+    val typeChecker = CometScanTypeChecker(relationConf)
     // Admit Variant only at a required root in ordinary Parquet. Recursive and Iceberg type
     // checks continue to use CometScanTypeChecker's stricter support rules.
-    val requiredSchemaChecker = new CometScanTypeChecker {
+    val requiredSchemaChecker = new CometScanTypeChecker(relationConf) {
       override def isTypeSupported(
           dt: DataType,
           name: String,
@@ -1415,7 +1416,8 @@ case class CometScanRule(session: SparkSession)
   }
 }
 
-case class CometScanTypeChecker() extends DataTypeSupport with CometTypeShim {
+case class CometScanTypeChecker(conf: SQLConf) extends DataTypeSupport with CometTypeShim {
+  def this() = this(SQLConf.get)
 
   /**
    * `isTypeSupported` only ever sees a field's *data type*, so nothing there can compare two
@@ -1474,9 +1476,13 @@ case class CometScanTypeChecker() extends DataTypeSupport with CometTypeShim {
     }
   }
 
-  /** True when the session resolves Parquet fields by id and `fields` repeat one. */
+  /** True when `conf` resolves Parquet fields by id and `fields` repeat one. */
   private def duplicateFieldIds(fields: Array[StructField]): Boolean =
-    readFieldId(SQLConf.get) && DataTypeSupport.hasDuplicateFieldIds(fields)
+    readFieldId(conf) && DataTypeSupport.hasDuplicateFieldIds(fields)
+}
+
+object CometScanTypeChecker {
+  def apply(): CometScanTypeChecker = new CometScanTypeChecker(SQLConf.get)
 }
 
 object CometScanRule extends Logging {
