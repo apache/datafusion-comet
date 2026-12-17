@@ -397,6 +397,11 @@ With `spark.comet.write.parquet.enabled=true`:
 
 ### Differences that are not Comet bugs
 
+- **Small decimals stored as `INT64` with dictionary encoding.** When you read a
+  `DECIMAL(9,2)` stored this way as `DECIMAL(10,2)`, Spark's vectorized reader can fail with
+  `UnsupportedOperationException` from `PlainLongDictionary`. Comet and Spark's parquet-mr
+  reader return the widened values. Spark's own writer uses `INT32` or `FIXED_LEN_BYTE_ARRAY`
+  for `DECIMAL(9,2)`.
 - **Field-id reads where one file column matches a field by id and a sibling by name.** With
   `spark.sql.parquet.fieldId.read.enabled=true`, when both siblings are requested and their types
   are compatible with the file column, Comet's native reader gives the value to the id match and
