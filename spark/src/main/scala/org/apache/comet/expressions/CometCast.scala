@@ -52,6 +52,15 @@ object CometCast
   private[comet] val negativeScaleDecimalToIntegralReason: String =
     "Cast from a negative-scale decimal to an integral type is not supported"
 
+  // Before SPARK-60843 (Spark 4.5+), Spark's Decimal.roundToNumeric converts expanded decimals
+  // through DOUBLE for ANSI and TRY casts to TINYINT, SMALLINT, and INT, which can round up to
+  // a neighboring integer or overflow. Arrow Decimal128 does not carry Spark's compact-vs-expanded
+  // distinction, so route potentially affected types through the JVM codegen dispatcher by default.
+  private[comet] val decimalToIntegralDoubleRoundingReason: String =
+    "ANSI and TRY casts from high-precision/high-scale DECIMAL to TINYINT, SMALLINT, or INT " +
+      "can round through DOUBLE in Spark prior to 4.5 (SPARK-60843), whereas the Rust cast " +
+      "truncates the exact decimal (https://github.com/apache/datafusion-comet/issues/7866)"
+
   // `cast_decimal_to_timestamp` scale-aligns through 10^|scale| and overflows the same way.
   private[comet] val negativeScaleDecimalToTimestampReason: String =
     "Cast from a negative-scale decimal to TimestampType is not supported"
@@ -297,7 +306,7 @@ object CometCast
       case (DataTypes.TimestampType, _) =>
         canCastFromTimestamp(toType)
       case (d: DecimalType, _) =>
-        canCastFromDecimal(d, toType)
+        canCastFromDecimal(d, toType, evalMode)
       case (DataTypes.BooleanType, _) =>
         canCastFromBoolean(toType, evalMode)
       case (DataTypes.ByteType, _) =>
@@ -532,7 +541,31 @@ object CometCast
     case _ => unsupported(DataTypes.DoubleType, toType)
   }
 
-  private def canCastFromDecimal(fromType: DecimalType, toType: DataType): SupportLevel =
+  /**
+   * Whether converting an expanded `DECIMAL(p, s)` (with `s >= 0`) to `DOUBLE` can round a
+   * fractional value to a neighboring integer when casting to `TINYINT`, `SMALLINT`, or `INT`.
+   * This holds iff `p >= 17` and `s` meets the target type's minimum scale: half a `DOUBLE` ulp
+   * below `|minValue| + 1` is `2^-46` (TINYINT, scale >= 14), `2^-38` (SMALLINT, scale >= 12),
+   * and `2^-22` (INT, scale >= 7). For `p <= 16`, every representable value is separated from
+   * every integer by more than half a `DOUBLE` ulp.
+   */
+  private def decimalToIntegralMayRoundThroughDouble(
+      fromType: DecimalType,
+      toType: DataType): Boolean = {
+    val minScale = toType match {
+      case DataTypes.ByteType => 14
+      case DataTypes.ShortType => 12
+      case DataTypes.IntegerType => 7
+      case _ => Int.MaxValue
+    }
+    fromType.precision >= 17 && fromType.scale >= minScale
+  }
+
+  private[comet] def canCastFromDecimal(
+      fromType: DecimalType,
+      toType: DataType,
+      evalMode: CometEvalMode.Value,
+      sparkVersion: String = SPARK_VERSION): SupportLevel =
     toType match {
       // The integral and timestamp kernels scale-align through a power of ten that overflows for
       // a negative scale. Matching each target group once keeps the scale check next to the list
@@ -541,6 +574,10 @@ object CometCast
           DataTypes.LongType =>
         if (fromType.scale < 0) {
           Unsupported(Some(negativeScaleDecimalToIntegralReason))
+        } else if (evalMode != CometEvalMode.LEGACY &&
+          !SparkFixes.truncatesDecimalToIntegralExactly(sparkVersion) &&
+          decimalToIntegralMayRoundThroughDouble(fromType, toType)) {
+          Incompatible(Some(decimalToIntegralDoubleRoundingReason))
         } else {
           Compatible()
         }

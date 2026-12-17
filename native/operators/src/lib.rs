@@ -25,6 +25,7 @@
 // The lint makes easier for code reader/reviewer separate references clones from more heavyweight ones
 #![deny(clippy::clone_on_ref_ptr)]
 
+mod batch_split;
 mod expand;
 mod explode;
 mod filter;
@@ -34,7 +35,10 @@ mod projection;
 mod range;
 mod rank_limit;
 mod sample;
+mod sort_input_coalesce;
+mod spilling_hash_join;
 
+pub use batch_split::BatchSplitExec;
 pub use expand::ExpandExec;
 pub use explode::ExplodeExec;
 pub use filter::CometFilterExec;
@@ -43,3 +47,5 @@ pub use projection::CometProjectionExec;
 pub use range::{range_exec, range_sort_expr};
 pub use rank_limit::{PartitionedRankLimitExec, WindowFnKind};
 pub use sample::SampleExec;
+pub use sort_input_coalesce::SortInputCoalesceExec;
+pub use spilling_hash_join::{SortMergeFallback, SpillingHashJoinConfig, SpillingHashJoinExec};
