@@ -48,6 +48,8 @@ mod iceberg_write;
 pub use iceberg_write::IcebergWriteExec;
 mod merge_rows;
 pub use merge_rows::{MergeActionContext, MergeInstructionExec, MergeRowsExec};
+mod null_padded_input;
+pub(crate) use null_padded_input::NullPaddedInputExec;
 mod parquet_writer;
 pub use parquet_writer::{ParquetCompression, ParquetWriterExec};
 mod csv_scan;

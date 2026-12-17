@@ -62,7 +62,8 @@ use crate::{
     errors::CometError,
     execution::{
         operators::{
-            DynamicFilterJoinExec, ExecutionError, ScanExec, ShuffleScanExec, SortedInputExec,
+            DynamicFilterJoinExec, ExecutionError, NullPaddedInputExec, ScanExec, ShuffleScanExec,
+            SortedInputExec,
         },
         spark_plan::SparkPlan,
     },
@@ -132,6 +133,8 @@ impl OperatorBuilder for HashJoinBuilder {
             };
             *probe = planner.with_declared_order(Arc::clone(probe), &join.streamed_sort_orders)?;
         }
+        let (left, right) =
+            NullPaddedInputExec::wrap_padded_sides(join_params.join_type, left, right);
 
         // Null-aware anti-join must run in CollectLeft mode. In Partitioned mode
         // each partition only sees per-partition null/emptiness state, which can
@@ -338,8 +341,11 @@ impl OperatorBuilder for SortMergeJoinBuilder {
         } else {
             None
         };
-        let left = Arc::clone(&join_params.left.native_plan);
-        let right = Arc::clone(&join_params.right.native_plan);
+        let (left, right) = NullPaddedInputExec::wrap_padded_sides(
+            join_params.join_type,
+            Arc::clone(&join_params.left.native_plan),
+            Arc::clone(&join_params.right.native_plan),
+        );
 
         let left_schema = left.schema();
         let right_schema = right.schema();
