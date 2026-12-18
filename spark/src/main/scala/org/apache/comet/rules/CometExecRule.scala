@@ -19,7 +19,6 @@
 
 package org.apache.comet.rules
 
-import java.util.{Collections, IdentityHashMap}
 import java.util.concurrent.ConcurrentHashMap
 
 import scala.annotation.tailrec
@@ -31,7 +30,6 @@ import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Expression, 
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateMode, Final, Partial, PartialMerge}
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
-import org.apache.spark.sql.catalyst.plans.physical.BroadcastMode
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION
@@ -1092,155 +1090,148 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
     case other => other
   }
 
-  private def withoutBroadcastCodegen(plan: SparkPlan): SparkPlan = plan.transformUp {
-    case WholeStageCodegenExec(child) => child
-    case InputAdapter(child) => child
-  }
-
-  private type BroadcastReuseKey = (Seq[ExprId], BroadcastMode)
-
-  private def broadcastReuseKey(exchange: BroadcastExchangeLike): Option[BroadcastReuseKey] =
-    exchange match {
-      case e: CometBroadcastExchangeExec => Some((e.output.map(_.exprId), e.mode.canonicalized))
-      case e: BroadcastExchangeExec => Some((e.output.map(_.exprId), e.mode.canonicalized))
-      case _ => None
-    }
-
-  private def convertSubqueryBroadcasts(
-      planWithPlaceholders: SparkPlan,
-      finalPlan: SparkPlan,
-      finishConversion: SparkPlan => SparkPlan): SparkPlan = {
-    if (!conf.exchangeReuseEnabled || !planWithPlaceholders.containsPattern(PLAN_EXPRESSION)) {
-      return planWithPlaceholders
-    }
-
-    val broadcasts = finalPlan.collect { case exchange: BroadcastExchangeLike => exchange }
-    if (!broadcasts.exists(_.isInstanceOf[CometBroadcastExchangeExec])) {
-      return planWithPlaceholders
-    }
-
-    def index(exchanges: Seq[BroadcastExchangeLike])
-        : Map[BroadcastReuseKey, Seq[BroadcastExchangeLike]] =
-      exchanges
-        .flatMap(e => broadcastReuseKey(e).map(key => (key, e)))
-        .groupBy(_._1)
-        .map { case (key, entries) => (key, entries.map(_._2)) }
-
-    val candidates = index(broadcasts)
-    // CometScanWrapper is a leaf. Its hidden scan is outside this rewrite.
-    lazy val pendingBuilds = index(planWithPlaceholders.collect {
-      case e: BroadcastExchangeLike if e.child.containsPattern(PLAN_EXPRESSION) => e
-    })
-    val resolving =
-      Collections.newSetFromMap(new IdentityHashMap[BroadcastExchangeLike, java.lang.Boolean]())
-    val resolvedBuilds = new IdentityHashMap[BroadcastExchangeLike, SparkPlan]()
-
-    def originalBuilds(exchange: BroadcastExchangeLike): Seq[BroadcastExchangeLike] = {
-      val pending = broadcastReuseKey(exchange).flatMap(pendingBuilds.get).getOrElse(Nil)
-      pending.find(_ eq exchange).map(Seq(_)).getOrElse {
-        pending.filter { p =>
-          (p, exchange) match {
-            case (original: CometBroadcastExchangeExec, e: CometBroadcastExchangeExec) =>
-              (original.originalPlan eq e.originalPlan) &&
-              finishConversion(original.child).sameResult(e.child)
-            case (original: BroadcastExchangeExec, e: BroadcastExchangeExec) =>
-              finishConversion(original.child).sameResult(e.child)
+  private def comparableSparkBroadcastBuild(build: SparkPlan): Option[SparkPlan] = {
+    // These builds may change during the remaining conversion or cleanup. Their current
+    // canonical form cannot rule out a Spark exchange match.
+    if (build.containsPattern(PLAN_EXPRESSION) || build.exists {
+        case CometSinkPlaceHolder(_, _, _: CometBroadcastExchangeExec) => false
+        case _: CometSinkPlaceHolder | _: QueryStageExec => true
+        case exchange: Exchange =>
+          exchange.child.exists {
+            case _: CometSinkPlaceHolder | _: CometScanWrapper | _: CometSparkToColumnarExec |
+                _: WholeStageCodegenExec | _: InputAdapter | _: ColumnarToRowExec |
+                _: RowToColumnarExec | _: CometColumnarToRowExec | _: AdaptiveSparkPlanExec |
+                _: ReusedExchangeExec | _: QueryStageExec =>
+              true
             case _ => false
           }
+        case CometScanWrapper(_, bridge: CometSparkToColumnarExec) =>
+          bridge.child.containsPattern(PLAN_EXPRESSION)
+        case _: CometScanWrapper => true
+        case _ => false
+      }) {
+      None
+    } else {
+      def comparableBridge(bridge: CometSparkToColumnarExec): CometSparkToColumnarExec = {
+        // The separately prepared DPP build has already inserted codegen at the bridge input.
+        val input = bridge.child match {
+          case WholeStageCodegenExec(child) => child
+          case other => other
         }
+        bridge.copy(child = input)
       }
-    }
 
-    def resolveBuild(exchange: BroadcastExchangeLike): Option[SparkPlan] = {
-      if (!exchange.child.containsPattern(PLAN_EXPRESSION)) return Some(exchange.child)
-      val cached = resolvedBuilds.get(exchange)
-      if (cached != null) return Some(cached)
-      if (!resolving.add(exchange)) return None
-
-      val result =
-        try {
-          originalBuilds(exchange) match {
-            case Seq(original) =>
-              val (rewritten, complete) = rewrite(original.child)
-              if (!complete) {
-                None
-              } else if (rewritten eq original.child) {
-                Some(exchange.child)
-              } else {
-                Some(finishConversion(rewritten))
-              }
-            case Nil => Some(exchange.child)
-            case _ => None
-          }
-        } finally {
-          val _ = resolving.remove(exchange)
-        }
-      result.foreach { child =>
-        val _ = resolvedBuilds.put(exchange, child)
+      def comparable(plan: SparkPlan): SparkPlan = plan match {
+        // Expose a stable broadcast without copying the exchange or rewriting its input.
+        case CometSinkPlaceHolder(_, _, exchange: CometBroadcastExchangeExec) => exchange
+        case exchange: Exchange => exchange
+        case CometScanWrapper(_, bridge: CometSparkToColumnarExec) => comparableBridge(bridge)
+        case bridge: CometSparkToColumnarExec => comparableBridge(bridge)
+        case other => other.mapChildren(comparable)
       }
-      result
+      Some(comparable(build))
     }
-
-    def rewrite(plan: SparkPlan): (SparkPlan, Boolean) = {
-      var complete = true
-      val rewritten = plan.transformUpWithPruning(_.containsPattern(PLAN_EXPRESSION)) {
-        case node =>
-          node.transformExpressionsUp {
-            case inSub @ InSubqueryExec(_, sub: SubqueryBroadcastExec, _, _, _, _) =>
-              rewriteInSubqueryPlan(inSub, sub, candidates, resolveBuild).getOrElse {
-                complete = false
-                inSub
-              }
-          }
-      }
-      (rewritten, complete)
-    }
-
-    rewrite(planWithPlaceholders)._1
   }
 
-  private def rewriteInSubqueryPlan(
-      inSub: InSubqueryExec,
-      sub: SubqueryBroadcastExec,
-      candidates: Map[BroadcastReuseKey, Seq[BroadcastExchangeLike]],
-      resolveBuild: BroadcastExchangeLike => Option[SparkPlan]): Option[Expression] =
-    sub.child match {
-      case b: BroadcastExchangeExec =>
-        val build = stripBroadcastRowTransition(b.child)
-        if (!build.isInstanceOf[CometNativeExec]) return Some(inSub)
-
-        // Broadcast mode carries the bound keys. Comet exchange equality omits it.
-        val key = (b.output.map(_.exprId), b.mode.canonicalized)
-        val available = candidates.getOrElse(key, Nil).map { exchange =>
-          resolveBuild(exchange).map(child => (exchange, child))
-        }
-        if (available.exists(_.isEmpty)) return None
-        // Spark has already inserted codegen stages in the subquery, including under bridges.
-        lazy val comparableBuild = withoutBroadcastCodegen(build)
-        val matching = available.flatten.collect {
-          case (exchange: CometBroadcastExchangeExec, child)
-              if withoutBroadcastCodegen(child).sameResult(comparableBuild) =>
-            exchange
-          case (exchange: BroadcastExchangeExec, child)
-              if withoutBroadcastCodegen(stripBroadcastRowTransition(child))
-                .sameResult(comparableBuild) =>
-            exchange
-        }
-        // A Spark join using the same build can still reuse the original subquery.
-        if (matching.nonEmpty && matching.forall(_.isInstanceOf[CometBroadcastExchangeExec])) {
-          val exchange = CometBroadcastExchangeExec(b, b.output, b.mode, build)
-          Some(
-            inSub.withNewPlan(
-              CometSubqueryBroadcastExec(
-                sub.name,
-                getSubqueryBroadcastExecIndices(sub),
-                sub.buildKeys,
-                exchange)))
-        } else {
-          Some(inSub)
-        }
-      case _ => Some(inSub)
+  @tailrec
+  private def haveDifferentBroadcastBuildShape(left: SparkPlan, right: SparkPlan): Boolean =
+    (left, right) match {
+      // Cleanup removes sinks, so their arity cannot distinguish the finished builds.
+      case (_: CometSinkPlaceHolder, _) | (_, _: CometSinkPlaceHolder) => false
+      case (leftUnary: CometUnaryExec, rightUnary: CometUnaryExec)
+          if leftUnary.getClass == rightUnary.getClass =>
+        haveDifferentBroadcastBuildShape(leftUnary.child, rightUnary.child)
+      case (_: CometUnaryExec, _: CometBinaryExec) | (_: CometBinaryExec, _: CometUnaryExec) =>
+        true
+      case _ => false
     }
+
+  private def mayReuseSparkBroadcast(
+      subqueryExchange: BroadcastExchangeExec,
+      subqueryBuild: SparkPlan,
+      sparkBuilds: Seq[SparkPlan]): Boolean = {
+    val mode = subqueryExchange.mode.canonicalized
+    lazy val comparableSubquery = comparableSparkBroadcastBuild(subqueryBuild)
+    sparkBuilds.exists {
+      case exchange: BroadcastExchangeExec =>
+        if (exchange.mode.canonicalized != mode) {
+          false
+        } else {
+          val joinBuild = stripBroadcastRowTransition(exchange.child)
+          !haveDifferentBroadcastBuildShape(subqueryBuild, joinBuild) &&
+          // Keep Spark when either build cannot yet be compared.
+          comparableSubquery.forall { subquery =>
+            comparableSparkBroadcastBuild(joinBuild).forall(_.sameResult(subquery))
+          }
+        }
+      case _ => true
+    }
+  }
+
+  private def convertSubqueryBroadcasts(plan: SparkPlan): SparkPlan = {
+    if (!conf.exchangeReuseEnabled || !plan.containsPattern(PLAN_EXPRESSION)) {
+      return plan
+    }
+
+    def keyIds(keys: Seq[Expression]): Set[ExprId] =
+      keys.flatMap(_.references.map(_.exprId)).toSet
+
+    def buildKeyIds(
+        side: BuildSide,
+        leftKeys: Seq[Expression],
+        rightKeys: Seq[Expression]): Set[ExprId] = side match {
+      case BuildLeft => keyIds(leftKeys)
+      case BuildRight => keyIds(rightKeys)
+    }
+
+    val sparkJoins = ListBuffer.empty[BroadcastHashJoinExec]
+    val cometKeys = Set.newBuilder[Set[ExprId]]
+    var hasCometBroadcast = false
+    plan.foreach {
+      case join: BroadcastHashJoinExec =>
+        val _ = sparkJoins += join
+      case join: CometBroadcastHashJoinExec =>
+        val _ = cometKeys += buildKeyIds(join.buildSide, join.leftKeys, join.rightKeys)
+      case _: CometBroadcastExchangeExec => hasCometBroadcast = true
+      case _ =>
+    }
+    if (!hasCometBroadcast) return plan
+
+    val sparkKeys = sparkJoins.iterator
+      .map(join => buildKeyIds(join.buildSide, join.leftKeys, join.rightKeys))
+      .toSet
+    val allCometKeys = cometKeys.result()
+    val sparkBuilds = sparkJoins.toList.map { join =>
+      val build = if (join.buildSide == BuildLeft) join.left else join.right
+      build match {
+        case ReusedExchangeExec(_, exchange: BroadcastExchangeExec) => exchange
+        case other => other
+      }
+    }
+
+    // CometScanWrapper is a leaf. Its hidden scan is outside this rewrite.
+    plan.transformUpWithPruning(_.containsPattern(PLAN_EXPRESSION)) { case node =>
+      node.transformExpressionsUp {
+        case inSub @ InSubqueryExec(_, sub: SubqueryBroadcastExec, _, _, _, _) =>
+          val ids = keyIds(sub.buildKeys)
+          sub.child match {
+            case exchange: BroadcastExchangeExec if ids.nonEmpty && !sparkKeys.contains(ids) =>
+              stripBroadcastRowTransition(exchange.child) match {
+                case build: CometNativeExec
+                    if allCometKeys.contains(ids) ||
+                      !mayReuseSparkBroadcast(exchange, build, sparkBuilds) =>
+                  inSub.withNewPlan(CometSubqueryBroadcastExec(
+                    sub.name,
+                    getSubqueryBroadcastExecIndices(sub),
+                    sub.buildKeys,
+                    CometBroadcastExchangeExec(exchange, exchange.output, exchange.mode, build)))
+                case _ => inSub
+              }
+            case _ => inSub
+          }
+      }
+    }
+  }
 
   /**
    * A relation keeps the cache format it was stored in, since `spark.sql.cache.serializer` is
@@ -1416,18 +1407,10 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
       // Revert CometColumnarShuffle to Spark's ShuffleExchangeExec when both its parent and child
       // are non-Comet HashAggregate/ObjectHashAggregate operators that remained JVM after the main
       // transform pass. See https://github.com/apache/datafusion-comet/issues/4004.
-      def finishConversion(p: SparkPlan): SparkPlan = {
-        val cleaned = CometExecRule.removePlaceholders(p)
-        if (CometConf.COMET_SHUFFLE_REVERT_REDUNDANT_COLUMNAR_ENABLED.get()) {
-          revertRedundantColumnarShuffle(cleaned)
-        } else {
-          cleaned
-        }
+      newPlan = CometExecRule.removePlaceholders(convertSubqueryBroadcasts(newPlan))
+      if (CometConf.COMET_SHUFFLE_REVERT_REDUNDANT_COLUMNAR_ENABLED.get()) {
+        newPlan = revertRedundantColumnarShuffle(newPlan)
       }
-
-      val finished = finishConversion(newPlan)
-      val withPruning = convertSubqueryBroadcasts(newPlan, finished, finishConversion)
-      newPlan = if (withPruning eq newPlan) finished else finishConversion(withPruning)
 
       // Set up logical links
       newPlan = newPlan.transform {

@@ -1240,6 +1240,127 @@ class CometExecSuite extends CometTestBase {
     }
   }
 
+  test("non-AQE DPP: sort-merge branch reuses another branch's Comet broadcast") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      withDppBoundaryTables(orcProbe = true, rddDimension = false) {
+        val plan = checkDppBoundaryResult(
+          """SELECT /*+ MERGE(d1) */ f1.amount, f1.store_id FROM dpp_boundary_orc f1
+            |JOIN dpp_boundary_dim d1 ON f1.store_id = d1.store_id WHERE d1.country = '3'
+            |UNION ALL
+            |SELECT /*+ BROADCAST(d2) */ f2.amount, f2.store_id FROM dpp_boundary_fact f2
+            |JOIN dpp_boundary_dim d2 ON f2.amount % 10 = d2.store_id WHERE d2.country = '3'""".stripMargin,
+          3,
+          3)
+        assert(plan.exists(_.isInstanceOf[SortMergeJoinExec]), plan.treeString)
+        val scans = plan.collect {
+          case scan: FileSourceScanExec if scan.output.exists(_.name == "amount") => scan
+        }
+        val joins = plan.collect { case join: CometBroadcastHashJoinExec => join }
+        assert(scans.size == 1 && scans.head.metrics("numPartitions").value == 1, plan.treeString)
+        assert(joins.size == 1 && joins.head.buildSide == BuildRight, plan.treeString)
+        val build = dppExchangeOf(joins.head.right)
+        assert(build.isInstanceOf[CometBroadcastExchangeExec], plan.treeString)
+        val pruning = scans.head.partitionFilters.collect {
+          case DynamicPruningExpression(in: InSubqueryExec) => in.plan
+        }
+        assert(pruning.size == 1, plan.treeString)
+        assert(
+          dppExchangeOf(pruning.head.children.head) eq build,
+          s"The sort-merge branch built a separate pruning broadcast:\n$plan")
+        assert(build.metrics("numOutputRows").value == 1, plan.treeString)
+      }
+    }
+  }
+
+  test("non-AQE DPP: unrelated nested Spark join keeps Comet broadcast reuse") {
+    withSQLConf(
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "true",
+      SQLConf.DYNAMIC_PARTITION_PRUNING_REUSE_BROADCAST_ONLY.key -> "true",
+      SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
+      SQLConf.SUBQUERY_REUSE_ENABLED.key -> "true",
+      SQLConf.USE_V1_SOURCE_LIST.key -> "parquet,orc",
+      SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true") {
+      withDppBoundaryTables(orcProbe = true, rddDimension = false) {
+        withTempDir { dir =>
+          withTempView("nested_orc_probe", "nested_store_build", "nested_code_build") {
+            val probe = s"$dir/probe"
+            val stores = s"$dir/stores"
+            val codes = s"$dir/codes"
+            withSQLConf(CometConf.COMET_EXEC_ENABLED.key -> "false") {
+              spark
+                .range(100)
+                .selectExpr("cast(id as int) as amount", "cast(id % 10 as int) as store_id")
+                .write
+                .orc(probe)
+              spark
+                .range(10)
+                .selectExpr("cast(id as int) as store_id", "cast(id % 5 as int) as code")
+                .write
+                .parquet(stores)
+              spark
+                .range(5)
+                .selectExpr("cast(id as int) as code", "cast(id as string) as country")
+                .write
+                .orc(codes)
+            }
+            spark.read.orc(probe).createOrReplaceTempView("nested_orc_probe")
+            spark.read.parquet(stores).createOrReplaceTempView("nested_store_build")
+            spark.read.orc(codes).createOrReplaceTempView("nested_code_build")
+            val plan = checkDppBoundaryResult(
+              """SELECT /*+ MERGE(d1) */ f1.amount, f1.store_id FROM dpp_boundary_orc f1
+                |JOIN dpp_boundary_dim d1 ON f1.store_id = d1.store_id WHERE d1.country = '3'
+                |UNION ALL
+                |SELECT /*+ BROADCAST(d2) */ f2.amount, f2.store_id FROM dpp_boundary_fact f2
+                |JOIN dpp_boundary_dim d2 ON f2.amount % 10 = d2.store_id WHERE d2.country = '3'
+                |UNION ALL
+                |SELECT /*+ BROADCAST(d3) */ f3.amount, f3.store_id FROM nested_orc_probe f3
+                |JOIN (
+                |  SELECT /*+ BROADCAST(c) */ d.store_id FROM nested_store_build d
+                |  JOIN nested_code_build c ON d.code = c.code WHERE c.country = '3'
+                |) d3 ON f3.store_id = d3.store_id""".stripMargin,
+              3,
+              3,
+              3,
+              8)
+            assert(plan.exists(_.isInstanceOf[SortMergeJoinExec]), plan.treeString)
+            val sparkJoins = plan.collect { case join: BroadcastHashJoinExec => join }
+            assert(
+              sparkJoins.size == 1 && sparkJoins.head.buildSide == BuildRight,
+              plan.treeString)
+            assert(
+              dppExchangeOf(sparkJoins.head.right)
+                .exists(_.isInstanceOf[CometBroadcastHashJoinExec]),
+              plan.treeString)
+            val cometJoins = plan.collect {
+              case join: CometBroadcastHashJoinExec
+                  if join.right.output.map(_.name) == Seq("store_id") =>
+                join
+            }
+            assert(
+              cometJoins.size == 1 && cometJoins.head.buildSide == BuildRight,
+              plan.treeString)
+            val build = dppExchangeOf(cometJoins.head.right)
+            assert(build.isInstanceOf[CometBroadcastExchangeExec], plan.treeString)
+            val scans = plan.collect {
+              case scan: FileSourceScanExec if scan.relation.partitionSchema.nonEmpty => scan
+            }
+            assert(
+              scans.size == 1 && scans.head.metrics("numPartitions").value == 1,
+              plan.treeString)
+            val pruning = scans.head.partitionFilters.collect {
+              case DynamicPruningExpression(in: InSubqueryExec) => in.plan
+            }
+            assert(pruning.size == 1, plan.treeString)
+            assert(
+              dppExchangeOf(pruning.head.children.head) eq build,
+              s"The sort-merge branch built a separate pruning broadcast:\n$plan")
+          }
+        }
+      }
+    }
+  }
+
   test("non-AQE DPP: nested Comet join shares the outer broadcast") {
     withNestedDppTables {
       val plan = checkDppBoundaryResult(
@@ -1676,9 +1797,7 @@ class CometExecSuite extends CometTestBase {
     }
   }
 
-  // Both outer (CometNativeScanExec) and inner (CometScanExec) partition filters must
-  // be resolved. Correct results prove both filter sets were converted.
-  test("AQE DPP: resolves both outer and inner partition filters") {
+  test("AQE DPP: resolves native scan partition filters") {
     withTempDir { dir =>
       val path = s"${dir.getAbsolutePath}/data"
       withSQLConf(CometConf.COMET_EXEC_ENABLED.key -> "false") {
