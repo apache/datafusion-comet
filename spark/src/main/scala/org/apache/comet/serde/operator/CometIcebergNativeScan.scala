@@ -920,35 +920,22 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
       icebergExpr,
       output.map(attr => attr.name -> attr).toMap,
       pageIndexUnsupportedColumns,
-      underNot = false,
-      parentIsAnd = false)
+      underNot = false)
 
   /**
    * `underNot` is true beneath a NOT. The native side pushes that NOT down to the leaves, so a
    * leaf whose negation the native reader evaluates differently from Spark is declined.
-   * `parentIsAnd` is true for the child of an AND, whose `attributes` already reflect the
-   * `NOT_NULL` conjuncts of the whole chain.
    */
   private def icebergExprToProto(
       icebergExpr: Any,
       attributes: Map[String, Attribute],
       pageIndexUnsupportedColumns: Set[String],
-      underNot: Boolean,
-      parentIsAnd: Boolean): Option[OperatorOuterClass.IcebergPredicate] = {
+      underNot: Boolean): Option[OperatorOuterClass.IcebergPredicate] = {
     val exprClass = icebergExpr.getClass
     def call(method: String): Any =
       IcebergReflection.getMethod(exprClass, method).invoke(icebergExpr)
-    def convertChild(
-        child: Any,
-        underNot: Boolean,
-        childAttributes: Map[String, Attribute],
-        parentIsAnd: Boolean) =
-      icebergExprToProto(
-        child,
-        childAttributes,
-        pageIndexUnsupportedColumns,
-        underNot,
-        parentIsAnd)
+    def convertChild(child: Any, underNot: Boolean, childAttributes: Map[String, Attribute]) =
+      icebergExprToProto(child, childAttributes, pageIndexUnsupportedColumns, underNot)
 
     if (exprClass.getName.endsWith(Constants.ExpressionTypes.UNBOUND_PREDICATE)) {
       val operation = call("op").toString
@@ -998,37 +985,33 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
       // A row whose column is NULL fails a conjunct `NOT_NULL(column)`, so the whole AND is
       // false in Spark and the native reader alike. The other conjuncts can then treat the column
       // as non-nullable. Spark infers that conjunct for the columns a filter compares, so it keeps
-      // `c = false`, which Spark rewrites to `NOT c`, pushable on a nullable boolean. The root of
-      // an AND chain collects the `NOT_NULL` columns of the whole chain, which child ANDs reuse.
-      val nonNullAttributes =
-        if (parentIsAnd) {
-          attributes
-        } else {
-          attributes ++ notNullColumns(icebergExpr).flatMap { name =>
-            attributes.get(name).map(attribute => name -> attribute.withNullability(false))
-          }
-        }
-      val left = convertChild(call("left"), underNot, nonNullAttributes, parentIsAnd = true)
-      val right = convertChild(call("right"), underNot, nonNullAttributes, parentIsAnd = true)
-      (left, right) match {
-        // Push the residual only if it converts whole. Dropping a conjunct is safe in positive
-        // position but strengthens the predicate under a NOT (De Morgan), which would wrongly
-        // prune, and tracking polarity across arbitrary nesting is error prone. So an
-        // unconvertible conjunct elides the whole residual; the post-scan CometFilter is exact.
-        case (Some(l), Some(r)) => Some(logicalPredicate(isAnd = true, l, r))
-        case _ => None
+      // `c = false`, which Spark rewrites to `NOT c`, pushable on a nullable boolean. This
+      // collects the `NOT_NULL` columns of the whole chain once, for every conjunct of it.
+      val operands = chainOperands(icebergExpr, Constants.ExpressionTypes.AND)
+      val nonNullAttributes = attributes ++ notNullColumns(operands).flatMap { name =>
+        attributes.get(name).map(attribute => name -> attribute.withNullability(false))
+      }
+      val conjuncts = operands.map(convertChild(_, underNot, nonNullAttributes))
+      // Push the residual only if it converts whole. Dropping a conjunct is safe in positive
+      // position but strengthens the predicate under a NOT (De Morgan), which would wrongly
+      // prune, and tracking polarity across arbitrary nesting is error prone. So an
+      // unconvertible conjunct elides the whole residual; the post-scan CometFilter is exact.
+      if (conjuncts.forall(_.isDefined)) {
+        Some(shallowestPredicate(isAnd = true, conjuncts.flatten))
+      } else {
+        None
       }
     } else if (exprClass.getName.endsWith(Constants.ExpressionTypes.OR)) {
-      val left = convertChild(call("left"), underNot, attributes, parentIsAnd = false)
-      val right = convertChild(call("right"), underNot, attributes, parentIsAnd = false)
-      // Dropping a disjunct would strengthen the predicate and wrongly prune, so require both.
-      (left, right) match {
-        case (Some(l), Some(r)) => Some(logicalPredicate(isAnd = false, l, r))
-        case _ => None
+      val disjuncts = chainOperands(icebergExpr, Constants.ExpressionTypes.OR)
+        .map(convertChild(_, underNot, attributes))
+      // Dropping a disjunct would strengthen the predicate and wrongly prune, so require all.
+      if (disjuncts.forall(_.isDefined)) {
+        Some(shallowestPredicate(isAnd = false, disjuncts.flatten))
+      } else {
+        None
       }
     } else if (exprClass.getName.endsWith(Constants.ExpressionTypes.NOT)) {
-      convertChild(call("child"), underNot = true, attributes, parentIsAnd = false)
-        .map(notPredicate)
+      convertChild(call("child"), underNot = true, attributes).map(notPredicate)
     } else {
       // Anything else, such as Expressions.alwaysTrue or alwaysFalse, or a node type a future
       // Iceberg introduces, carries no pushdown this serde can express.
@@ -1051,25 +1034,22 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
       None
     }
 
-  /**
-   * `columns` plus those that a `NOT_NULL` conjunct of this AND chain checks by bare reference.
-   */
-  private def notNullColumns(icebergExpr: Any, columns: Set[String] = Set.empty): Set[String] = {
+  /** The columns that a `NOT_NULL` conjunct among `conjuncts` checks by bare reference. */
+  private def notNullColumns(conjuncts: Seq[Any]): Set[String] = {
     import Constants.Operations._
-    val exprClass = icebergExpr.getClass
-    def call(method: String): Any =
-      IcebergReflection.getMethod(exprClass, method).invoke(icebergExpr)
-    if (exprClass.getName.endsWith(Constants.ExpressionTypes.AND)) {
-      val left = notNullColumns(call("left"), columns)
-      notNullColumns(call("right"), left)
-    } else if (exprClass.getName.endsWith(Constants.ExpressionTypes.UNBOUND_PREDICATE)) {
-      call("op").toString match {
-        case IS_NOT_NULL | NOT_NULL => referencedColumn(call("term")).fold(columns)(columns + _)
-        case _ => columns
+    conjuncts.flatMap { conjunct =>
+      val exprClass = conjunct.getClass
+      def call(method: String): Any =
+        IcebergReflection.getMethod(exprClass, method).invoke(conjunct)
+      if (exprClass.getName.endsWith(Constants.ExpressionTypes.UNBOUND_PREDICATE)) {
+        call("op").toString match {
+          case IS_NOT_NULL | NOT_NULL => referencedColumn(call("term"))
+          case _ => None
+        }
+      } else {
+        None
       }
-    } else {
-      columns
-    }
+    }.toSet
   }
 
   /**
@@ -1169,6 +1149,74 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
   private def notPredicate(
       child: OperatorOuterClass.IcebergPredicate): OperatorOuterClass.IcebergPredicate =
     OperatorOuterClass.IcebergPredicate.newBuilder().setNot(child).build()
+
+  /**
+   * The operands of a chain of nested `nodeType` nodes, AND or OR, from left to right. Iceberg
+   * nests a chain as deep as it is long, so this walks it with a work stack, not by recursion.
+   */
+  private def chainOperands(icebergExpr: Any, nodeType: String): Seq[Any] = {
+    val operands = mutable.ArrayBuffer[Any]()
+    var stack: List[Any] = icebergExpr :: Nil
+    while (stack.nonEmpty) {
+      val current = stack.head
+      stack = stack.tail
+      val exprClass = current.getClass
+      if (exprClass.getName.endsWith(nodeType)) {
+        def call(method: String): Any =
+          IcebergReflection.getMethod(exprClass, method).invoke(current)
+        stack = call("left") :: call("right") :: stack
+      } else {
+        operands += current
+      }
+    }
+    operands.toSeq
+  }
+
+  /**
+   * Builds an AND or OR tree with the least protobuf nesting. Each AND or OR adds two messages,
+   * so a left-deep chain of about 50 predicates can exceed protobuf's limit of 100. Joining the
+   * two shallowest operands first keeps the result no deeper than the original tree, even when
+   * the operands have different depths.
+   */
+  private def shallowestPredicate(
+      isAnd: Boolean,
+      predicates: Seq[OperatorOuterClass.IcebergPredicate])
+      : OperatorOuterClass.IcebergPredicate = {
+    // (nested messages, position of the leftmost operand, predicate), shallowest then leftmost.
+    type Entry = (Int, Int, OperatorOuterClass.IcebergPredicate)
+    val queue = mutable.PriorityQueue.empty[Entry](
+      Ordering.by[Entry, (Int, Int)](entry => (entry._1, entry._2)).reverse)
+    predicates.zipWithIndex.foreach { case (predicate, position) =>
+      queue.enqueue((nestedMessages(predicate), position, predicate))
+    }
+    while (queue.size > 1) {
+      val first = queue.dequeue()
+      val second = queue.dequeue()
+      val (left, right) = if (first._2 < second._2) (first, second) else (second, first)
+      queue.enqueue(
+        (math.max(left._1, right._1) + 2, left._2, logicalPredicate(isAnd, left._3, right._3)))
+    }
+    queue.dequeue()._3
+  }
+
+  /** How many messages `predicate` nests below itself. */
+  private def nestedMessages(predicate: OperatorOuterClass.IcebergPredicate): Int =
+    if (predicate.hasAnd) {
+      2 + math.max(
+        nestedMessages(predicate.getAnd.getLeft),
+        nestedMessages(predicate.getAnd.getRight))
+    } else if (predicate.hasOr) {
+      2 + math.max(
+        nestedMessages(predicate.getOr.getLeft),
+        nestedMessages(predicate.getOr.getRight))
+    } else if (predicate.hasNot) {
+      1 + nestedMessages(predicate.getNot)
+    } else if (predicate.hasUnary) {
+      1
+    } else {
+      // A comparison or an IN list holds its literals in one more message.
+      2
+    }
 
   /** Extracts the raw Java value from an Iceberg Literal via reflection. */
   private def icebergLiteralValue(icebergLiteral: Any): Any = {

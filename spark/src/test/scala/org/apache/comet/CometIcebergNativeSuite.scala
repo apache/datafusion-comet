@@ -592,6 +592,36 @@ class CometIcebergNativeSuite
     }
   }
 
+  test("filter pushdown - a long AND chain does not fail the scan") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+
+    withHadoopCatalog("test_cat") {
+      withSQLConf(
+        CometConf.COMET_ENABLED.key -> "true",
+        CometConf.COMET_EXEC_ENABLED.key -> "true",
+        CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "true") {
+        val table = "test_cat.db.long_chain_test"
+        val columns = (1 to 32).map(i => s"c$i")
+        spark.sql(
+          s"CREATE TABLE $table (${columns.map(_ + " INT").mkString(", ")}) USING iceberg")
+        try {
+          spark.sql(s"INSERT INTO $table VALUES (${columns.map(_ => "1").mkString(", ")})")
+          // Spark adds an IS NOT NULL per column, and Iceberg nests the 64 conjuncts left-deep.
+          val (_, cometPlan) = checkSparkAnswer(
+            s"SELECT c1 FROM $table WHERE ${columns.map(_ + " > 0").mkString(" AND ")}")
+          val scans = collectIcebergNativeScans(cometPlan)
+          assert(scans.length == 1, s"$cometPlan")
+          // Planning commonData leaks manifest streams on Iceberg versions before 1.8.0.
+          if (icebergVersionAtLeast(1, 8)) {
+            assert(distinctResiduals(scans.head).size == 1)
+          }
+        } finally {
+          spark.sql(s"DROP TABLE $table")
+        }
+      }
+    }
+  }
+
   test("filter pushdown - IN list") {
     assume(icebergAvailable, "Iceberg not available in classpath")
 
