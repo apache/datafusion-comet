@@ -1536,15 +1536,22 @@ class CometJoinSuite extends CometTestBase {
   }
 
   // Comet runs a null-aware anti join in Spark when its streamed side is ordered. The NOT IN
-  // value reads both sides of the inner join, so the anti join stays above it. Since Spark 4.2
-  // (SPARK-36082), a null-aware anti join is planned only for a right side under the broadcast
-  // threshold. The 2000 byte threshold sits between excluded (about 1300 bytes) and small
-  // (about 3300 bytes), so only the NOT IN side is broadcast and the inner join stays a forced
-  // hash join.
+  // value reads both sides of the inner join, so the anti join stays above it. Spark 4.2.0
+  // (SPARK-36082) plans a null-aware anti join only for a right side under the broadcast
+  // threshold, and 4.2.1 lifts that limit by default. The threshold is taken halfway between the
+  // size estimates for excluded and small, so only the NOT IN side is broadcast and the inner
+  // join stays a forced hash join.
   test("forceShuffledHashJoin keeps a hash join below a null-aware anti join a window reads") {
     withWindowOverJoinConf {
       withParquetTable(Seq(0, 77, 133).map(Tuple1(_)), "excluded") {
-        withSQLConf(SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "2000") {
+        def sizeOf(t: String) = spark.table(t).queryExecution.optimizedPlan.stats.sizeInBytes
+        val excludedSize = sizeOf("excluded")
+        val smallSize = sizeOf("small")
+        assert(
+          excludedSize < smallSize,
+          s"excluded ($excludedSize bytes) is not smaller than small ($smallSize bytes)")
+        val threshold = (excludedSize + smallSize) / 2
+        withSQLConf(SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> threshold.toString) {
           val (_, cometPlan) = checkSparkAnswer(
             "SELECT big._1, big._2, small._2, count(*) OVER (PARTITION BY big._1) " +
               "FROM big JOIN small ON big._1 = small._1 " +
