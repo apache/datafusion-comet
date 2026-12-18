@@ -1632,15 +1632,18 @@ mod tests {
         assert_eq!(stub.outstanding(), 0);
     }
 
-    #[test]
-    fn a_try_grow_queues_behind_an_in_flight_acquire_and_is_checked_after_it() {
+    fn a_try_grow_queues_behind_an_in_flight_acquire_and_is_checked_after_it(infallible: bool) {
         let stub = Arc::new(StubTaskMemory::new(GIB));
         let pool = pool_with(&stub, 100);
         let grower = MemoryConsumer::new("grower").register(&pool);
 
         stub.acquire_gate.arm();
         let grower_thread = thread::spawn(move || {
-            grower.try_grow(60).unwrap();
+            if infallible {
+                grower.grow(60);
+            } else {
+                grower.try_grow(60).unwrap();
+            }
             grower
         });
         stub.acquire_gate.wait_entered("grower acquire");
@@ -1674,6 +1677,16 @@ mod tests {
         drop(other);
         drop(pool);
         assert_eq!(stub.outstanding(), 0);
+    }
+
+    #[test]
+    fn a_try_grow_queues_behind_an_in_flight_try_grow_and_is_checked_after_it() {
+        a_try_grow_queues_behind_an_in_flight_acquire_and_is_checked_after_it(false);
+    }
+
+    #[test]
+    fn a_try_grow_queues_behind_an_in_flight_grow_and_is_checked_after_it() {
+        a_try_grow_queues_behind_an_in_flight_acquire_and_is_checked_after_it(true);
     }
 
     /// One worker, so the second task can only run if the waiting try_grow gave it up.
