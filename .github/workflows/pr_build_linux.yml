@@ -783,6 +783,12 @@ jobs:
         run: |
           dev/ci/mvn-retry.sh ./mvnw -B -Prelease install -DskipTests
 
+      # The save below writes the entry every test job restores, and a build
+      # with -DskipTests never loads the providers those test phases need.
+      - name: Resolve the Surefire and Failsafe JUnit 4 providers
+        if: ${{ github.ref == 'refs/heads/main' && steps.maven-cache.outputs.cache-hit != 'true' }}
+        run: dev/ci/resolve-test-providers.sh
+
       - name: Generate TPC-H data (SF=1)
         if: steps.cache-tpch.outputs.cache-hit != 'true'
         run: |
@@ -857,6 +863,12 @@ jobs:
       - name: Build project
         run: |
           dev/ci/mvn-retry.sh ./mvnw -B -Prelease install -DskipTests
+
+      # The save below writes the entry every test job restores, and a build
+      # with -DskipTests never loads the providers those test phases need.
+      - name: Resolve the Surefire and Failsafe JUnit 4 providers
+        if: ${{ github.ref == 'refs/heads/main' && steps.maven-cache.outputs.cache-hit != 'true' }}
+        run: dev/ci/resolve-test-providers.sh
 
       - name: Checkout tpcds-kit
         if: steps.cache-tpcds.outputs.cache-hit != 'true'
