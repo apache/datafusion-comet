@@ -341,21 +341,41 @@ indices by the join keys instead, and the sort-merge join reads the rows in that
 is what the inner join's hash table, which it drops, had reserved. The `SortExec` of the probe side fails rather
 than spills if it cannot reserve its merge memory (`sort_spill_reservation_bytes`) and its first batch, so before it
 switches the handoff reserves what the index sort needs beyond the table, that merge memory, and what the sort
-reserves for the probe batch it switches before, and releases it as the sort-merge join starts. The sort reserves
-a batch's memory plus its size with each column sliced on its own, which counts a buffer that columns share once
-for each column, and the handoff sizes the batch the same way. Without that memory the join carries on as
-a hash join, and tries again at the next batch. After a switch, a spilled pair that follows is joined the same way,
-with its build side read back as one batch and its indices sorted, when the pool grants its build side, the index
-sort, the start of the probe side's sort and the probe file's read-ahead. A pair it does not is joined as a hash
-join, which can split it or join it in chunks.
+reserves for the probe batch it switches before. The sort reserves a batch's memory plus its size with each column
+sliced on its own, which counts a buffer that columns share once for each column, and the handoff sizes the batch
+the same way. Without that memory the join carries on as a hash join, and tries again at the next batch.
+
+The sort reserves for consumers of its own, so the pool can refuse it what it granted the join. Under
+`fair_unified`, the sort's merge memory cannot spill, and the sort's first batch is limited to a share of what that
+leaves, which it splits with the join's consumer. So the operator releases the merge memory and the first batch's
+share of what the handoff reserved, and starts the sort on that batch: the sort reads the batch, reserves for it,
+and then waits for the rest of the probe input. The sort starts only once the inner join has ended its output,
+because a `HashJoinExec` emits the rows it still holds when its probe input ends. A sort above the join reserves
+for those rows, and the probe sort's merge memory would shrink that sort's share before it holds a batch it could
+spill. If the pool refuses the probe sort, the operator drops it, releases the rest of what the handoff reserved,
+and a hash join over the same build batch, in the memory the inner join was granted, joins the rest of the probe
+input from that batch on, without trying again. It builds the hash table again, which costs less than the quarter
+of the probe time that the switch waits for. The handoff reserved the sort's start itself before handing it over,
+so a refusal of the task's total stops there, and the join tries again at its next batch. A refusal that reaches
+the sort comes
+from its share: under `fair_unified`, what the consumers that cannot spill leave, divided among the consumers that
+can, which include the join's own consumer for as long as the join runs. The sort gets about half of that, the
+share does not grow while the join carries on, and each try asks Spark for memory and gives it back. So under
+`fair_unified` a join whose first probe batch needs more than the sort's share stays a hash join, where it would
+otherwise switch and then fail in the sort.
+
+After a switch, a spilled pair that follows is joined the same way, with its build side read back as one batch and
+its indices sorted, when the pool grants its build side, the index sort, the start of the probe side's sort and the
+probe file's read-ahead, and the probe side's sort then gets its start. A pair it does not is joined as a hash join,
+which can split it or join it in chunks.
 
 A join that has switched takes on limits that its hash join did not have:
 
-- What the handoff reserves covers the probe sort's first batch. A later probe batch much larger than that one can
-  fail the sort where the hash join would have completed.
-- Under `fair_unified`, what the handoff reserved goes back to the pool as the sort-merge join starts, and the
-  sort's two consumers then reserve their own. Their shares of the task's share can be smaller than what was
-  admitted, so the sort can still fail after a successful admission.
+- What the handoff reserves covers the probe sort's first batch. When the pool refuses a later probe batch, the sort
+  spills what it holds and asks for that batch alone, and reserves its merge memory again after the spill. It fails
+  if either is refused, where the hash join would have completed. That happens for a batch much larger than the
+  first, and also for one no larger when the sort's share shrinks after it starts, for example when another
+  consumer that can spill becomes active.
 - `SortMergeJoinExec` gathers every candidate pair's columns before it evaluates the residual filter, where
   `HashJoinExec` evaluates the filter first. A key with many matches and a wide variable-length or nested column
   can then overflow Arrow's 32-bit offsets, even when the filter rejects every match. Every filtered sort-merge
@@ -558,8 +578,7 @@ can spill to a share of the task's share ([#7096], [#7630]). In summary:
    leaves a sort that has not started its own share, so measure q21 again. The join could also keep resident only
    part of what the pool grants when its probe side has operators in the same native plan that need memory.
 2. **Extend the sort-merge fallback.** Give the fallback's sorts metrics of their own, see [Metrics](#metrics).
-   Hand the memory the handoff admits to the sorts rather than back to the pool, or keep the hash table until they
-   have their reservations, see [Sort-merge fallback](#sort-merge-fallback). Evaluate the residual filter before
+   Evaluate the residual filter before
    gathering payload columns, or leave joins at risk of offset overflow as hash joins: Comet's own sort-merge join
    ([#7895]) is the natural place for the first.
    Switch the other join types at a spilled pair's boundary. The 20 ns threshold was set on a CPU with a large
