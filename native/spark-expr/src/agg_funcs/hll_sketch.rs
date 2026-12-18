@@ -37,10 +37,91 @@ use datafusion::error::DataFusionError;
 use datasketches::hash::value::raw_bytes;
 use datasketches::hll::{HllSketch, HllType, HllUnion};
 
+const MODE: usize = 7;
+const CUR_MODE_MASK: u8 = 0x3;
+const CUR_MODE_HLL: u8 = 2;
+const CUR_MIN: usize = 6;
+const NUM_AT_CUR_MIN: usize = 32;
+const REGISTERS: usize = 40;
+
+/// The curMin and numAtCurMin that DataSketches-Java would write for an HLL_8 register image. The
+/// crate always writes 0 and the number of zero registers, and does not keep them on deserialize.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CurMin {
+    /// 0 and the number of zero registers.
+    Zeros,
+    /// Set by an earlier rebuild while no register was zero, possibly by the engine that wrote the
+    /// input. Java's coupon updates only count registers leaving zero, so later updates leave it
+    /// unchanged even if they raise the minimum.
+    Fixed { cur_min: u8, num_at_cur_min: u32 },
+    /// A union merged one register image into another, so Java recomputes both from the registers
+    /// when the result is taken.
+    Rebuild,
+}
+
+impl CurMin {
+    fn from_registers(registers: &[u8]) -> Self {
+        let cur_min = registers.iter().copied().min().unwrap_or(0);
+        if cur_min == 0 {
+            return Self::Zeros;
+        }
+        let num_at_cur_min = registers.iter().filter(|&&r| r == cur_min).count() as u32;
+        Self::Fixed {
+            cur_min,
+            num_at_cur_min,
+        }
+    }
+
+    /// A union that copies an HLL_4 or HLL_6 sketch converts it to HLL_8, which counts zero
+    /// registers afresh, so only an HLL_8 image carries its header over.
+    fn from_image(bytes: &[u8]) -> Self {
+        const TGT_HLL8: u8 = 2;
+        let mode = bytes[MODE];
+        if mode & CUR_MODE_MASK != CUR_MODE_HLL || (mode >> 2) & 0x3 != TGT_HLL8 {
+            return Self::Zeros;
+        }
+        match bytes[CUR_MIN] {
+            0 => Self::Zeros,
+            cur_min => Self::Fixed {
+                cur_min,
+                num_at_cur_min: u32::from_le_bytes(
+                    bytes[NUM_AT_CUR_MIN..NUM_AT_CUR_MIN + 4]
+                        .try_into()
+                        .unwrap(),
+                ),
+            },
+        }
+    }
+
+    /// Writes Java's values into an HLL_8 image the crate serialized.
+    fn apply(self, bytes: &mut [u8]) {
+        if bytes.len() <= REGISTERS || bytes[MODE] & CUR_MODE_MASK != CUR_MODE_HLL {
+            return;
+        }
+        let resolved = match self {
+            Self::Rebuild => Self::from_registers(&bytes[REGISTERS..]),
+            other => other,
+        };
+        if let Self::Fixed {
+            cur_min,
+            num_at_cur_min,
+        } = resolved
+        {
+            bytes[CUR_MIN] = cur_min;
+            bytes[NUM_AT_CUR_MIN..NUM_AT_CUR_MIN + 4]
+                .copy_from_slice(&num_at_cur_min.to_le_bytes());
+        }
+    }
+}
+
 /// A DataSketches HLL_8 sketch configured to match Spark's `HllSketchAgg`.
 #[derive(Debug)]
 pub struct SparkHllSketch {
     inner: HllSketch,
+    /// Whether the sketch was read from an image in HLL mode. Only needed for HLL_4 and HLL_6
+    /// input, whose register array size can't be told apart from a coupon set's.
+    hll_image: bool,
+    cur_min: CurMin,
 }
 
 impl SparkHllSketch {
@@ -48,6 +129,8 @@ impl SparkHllSketch {
     pub fn new(lg_config_k: u8) -> Self {
         Self {
             inner: HllSketch::new(lg_config_k, HllType::Hll8).expect("lgConfigK is in [4, 21]"),
+            hll_image: false,
+            cur_min: CurMin::Zeros,
         }
     }
 
@@ -72,14 +155,29 @@ impl SparkHllSketch {
     /// Serialize to DataSketches bytes (compact for List/Set modes, full for HLL
     /// array modes). Readable by Spark's `hll_sketch_estimate` / `hll_union_agg`.
     pub fn to_sketch_bytes(&self) -> Vec<u8> {
-        spark_layout(self.inner.serialize())
+        let mut bytes = spark_layout(self.inner.serialize());
+        self.cur_min.apply(&mut bytes);
+        bytes
     }
 
     /// Deserialize a DataSketches sketch (either compact or updatable form).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, DataFusionError> {
         let inner = HllSketch::deserialize(bytes)
             .map_err(|e| DataFusionError::Execution(format!("invalid HLL sketch bytes: {e}")))?;
-        Ok(Self { inner })
+        // A successful deserialize has read the whole preamble.
+        Ok(Self {
+            inner,
+            hll_image: bytes[MODE] & CUR_MODE_MASK == CUR_MODE_HLL,
+            cur_min: CurMin::from_image(bytes),
+        })
+    }
+
+    /// Whether the sketch holds the register array rather than coupons.
+    fn holds_registers(&self) -> bool {
+        // An HLL_8 register array takes 2^lgConfigK bytes, and a coupon set at most half that.
+        self.hll_image
+            || (self.inner.target_type() == HllType::Hll8
+                && self.inner.estimated_size() == 1 << self.lg_config_k())
     }
 
     /// The configured `lgConfigK`.
@@ -103,14 +201,9 @@ impl SparkHllSketch {
 /// Among register images, DataSketches-Java sets the COMPACT flag only on HLL_4. An HLL_6 or HLL_8
 /// register array has the same layout either way, so the flag is cleared to match Spark's. HLL_4
 /// keeps it because it marks the auxiliary exceptions as stored compactly.
-/// The curMin and numAtCurMin header fields of a union result can still differ from Java's
-/// (<https://github.com/apache/datafusion-comet/issues/8004>).
 fn spark_layout(mut bytes: Vec<u8>) -> Vec<u8> {
     const FLAGS: usize = 5;
     const COMPACT_FLAG: u8 = 0x08;
-    const MODE: usize = 7;
-    const CUR_MODE_MASK: u8 = 0x3;
-    const CUR_MODE_HLL: u8 = 2;
     const TGT_HLL4: u8 = 0;
     if bytes.len() > MODE {
         let mode = bytes[MODE];
@@ -125,6 +218,7 @@ fn spark_layout(mut bytes: Vec<u8>) -> Vec<u8> {
 #[derive(Debug)]
 pub struct SparkHllUnion {
     inner: HllUnion,
+    cur_min: CurMin,
 }
 
 impl SparkHllUnion {
@@ -132,6 +226,7 @@ impl SparkHllUnion {
     pub fn new(lg_max_k: u8) -> Self {
         Self {
             inner: HllUnion::new(lg_max_k).expect("lgMaxK is in [4, 21]"),
+            cur_min: CurMin::Zeros,
         }
     }
 
@@ -143,12 +238,41 @@ impl SparkHllUnion {
     /// Merge a sketch into the union without querying it. Querying after each dense merge would
     /// rebuild the register cache, which apache/datasketches-rust#317 defers until it is needed.
     pub fn merge(&mut self, sketch: &SparkHllSketch) {
+        if !sketch.inner.is_empty() {
+            // Follows `Union.unionImpl` in DataSketches-Java.
+            self.cur_min = match (sketch.holds_registers(), self.holds_registers()) {
+                (true, true) => CurMin::Rebuild,
+                (true, false) if sketch.lg_config_k() > self.lg_max_k() => CurMin::Zeros,
+                (true, false) => sketch.cur_min,
+                (false, true) => self.cur_min,
+                (false, false) => CurMin::Zeros,
+            };
+        }
         self.inner.update(&sketch.inner);
+    }
+
+    /// Merges a sketch the way Spark's `HllSketchAgg.merge` does, which takes the union's result
+    /// after every row. Taking it settles a pending rebuild, which only differs from settling it
+    /// later if coupons are merged in between, so only that case pays for reading the registers.
+    pub fn merge_into_result(&mut self, sketch: &SparkHllSketch) {
+        if self.cur_min == CurMin::Rebuild && !sketch.inner.is_empty() && !sketch.holds_registers()
+        {
+            let bytes = self.inner.to_sketch(HllType::Hll8).serialize();
+            self.cur_min = CurMin::from_registers(&bytes[REGISTERS..]);
+        }
+        self.merge(sketch);
+    }
+
+    /// The gadget is always HLL_8; see `SparkHllSketch::holds_registers`.
+    fn holds_registers(&self) -> bool {
+        !self.inner.is_empty() && self.inner.estimated_size() == 1 << self.inner.lg_config_k()
     }
 
     /// The union result as an HLL_8 sketch's serialized bytes.
     pub fn to_sketch_bytes(&self) -> Vec<u8> {
-        spark_layout(self.inner.to_sketch(HllType::Hll8).serialize())
+        let mut bytes = spark_layout(self.inner.to_sketch(HllType::Hll8).serialize());
+        self.cur_min.apply(&mut bytes);
+        bytes
     }
 
     /// Heap bytes the union's gadget currently holds, for accumulator `size()`. See
@@ -327,6 +451,67 @@ mod tests {
             101148.48322141083,
             203363.1420443808,
         );
+    }
+
+    /// Fixtures from DataSketches-Java 6.2.0 at lgConfigK 4. Partials over the even and the odd
+    /// values of `0..1000` leave no register empty, and three registers hold the minimum, 5. The
+    /// partial over `1006..1009` raises one of them.
+    fn partials_raising_a_minimum_register() -> [SparkHllSketch; 3] {
+        [(0, 2), (1, 2), (1006, 1)].map(|(start, step)| {
+            let mut sketch = SparkHllSketch::new(4);
+            let end = if step == 2 { 1000 } else { start + 3 };
+            for v in (start..end).step_by(step) {
+                sketch.update_i64(v);
+            }
+            SparkHllSketch::from_bytes(&sketch.to_sketch_bytes()).unwrap()
+        })
+    }
+
+    fn cur_min(bytes: &[u8]) -> (u8, u32) {
+        (
+            bytes[6],
+            u32::from_le_bytes(bytes[32..36].try_into().unwrap()),
+        )
+    }
+
+    /// Java recomputes curMin and numAtCurMin when a union merges two register arrays, and later
+    /// coupon updates leave them alone. Past the dense merge only the header is compared: Java also
+    /// adds coupon updates to the HIP accumulator of an out-of-order sketch, which the crate does
+    /// not, and neither reads it.
+    #[test]
+    fn union_results_write_javas_cur_min() {
+        let dense = include_bytes!("testdata/hll8_union_dense_lgk4.bin");
+        let per_row_java = include_bytes!("testdata/hll8_sketch_agg_dense_dense_list_lgk4.bin");
+        let one_union_java = include_bytes!("testdata/hll8_union_dense_dense_list_lgk4.bin");
+        assert_eq!(cur_min(dense), (5, 3));
+        assert_eq!(cur_min(per_row_java), (5, 3));
+        assert_eq!(cur_min(one_union_java), (5, 2));
+        let [evens, odds, tail] = partials_raising_a_minimum_register();
+
+        // Spark's HllSketchAgg takes the union's result after every merged partial.
+        let mut per_row = SparkHllUnion::new(4);
+        per_row.merge_into_result(&evens);
+        per_row.merge_into_result(&odds);
+        assert_eq!(per_row.to_sketch_bytes(), dense.to_vec());
+        per_row.merge_into_result(&tail);
+        assert_eq!(cur_min(&per_row.to_sketch_bytes()), cur_min(per_row_java));
+
+        // HllUnionAgg keeps one union, which recomputes them only when its result is taken.
+        let mut one_union = SparkHllUnion::new(4);
+        for sketch in [&evens, &odds, &tail] {
+            one_union.merge(sketch);
+        }
+        assert_eq!(
+            cur_min(&one_union.to_sketch_bytes()),
+            cur_min(one_union_java)
+        );
+
+        // A union that starts from a sketch read back from Java's bytes keeps its header.
+        let mut copied = SparkHllUnion::new(4);
+        copied.merge(&SparkHllSketch::from_bytes(dense).unwrap());
+        copied.merge(&tail);
+        let carried = include_bytes!("testdata/hll8_union_carried_lgk4.bin");
+        assert_eq!(cur_min(&copied.to_sketch_bytes()), cur_min(carried));
     }
 
     /// Ordinary HLL_4 input, Java's default target type, with no exceptions at all.
