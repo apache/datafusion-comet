@@ -17,7 +17,8 @@
 
 //! Spark's `Catalog` API on the session's DataFusion catalogs. Spark's databases are DataFusion's
 //! schemas. Views are reported as Spark's temporary views, the other tables as external tables.
-//! Nothing is cached, so the caching calls do nothing.
+//! Nothing is cached, so the caching calls do nothing. Refreshing a table or a path forgets the
+//! file listings the session cached.
 
 use std::sync::Arc;
 
@@ -419,9 +420,11 @@ impl Planner {
             CatType::CacheTable(_)
             | CatType::UncacheTable(_)
             | CatType::ClearCache(_)
-            | CatType::RefreshTable(_)
-            | CatType::RefreshByPath(_)
             | CatType::RecoverPartitions(_) => Ok(nothing()),
+            CatType::RefreshTable(_) | CatType::RefreshByPath(_) => {
+                super::write::clear_file_caches(&self.ctx);
+                Ok(nothing())
+            }
             CatType::CreateTable(t) => {
                 self.create_table(
                     &t.table_name,

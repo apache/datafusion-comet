@@ -28,6 +28,7 @@ mod service;
 mod show;
 mod subquery;
 mod types;
+mod write;
 
 #[allow(clippy::all, missing_docs, rustdoc::all)]
 pub mod proto {

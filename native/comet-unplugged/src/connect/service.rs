@@ -49,6 +49,7 @@ use super::proto::spark_connect_service_server::{SparkConnectService, SparkConne
 use super::proto::*;
 use super::show::show_string;
 use super::types::{client_schema, spark_schema, to_client_batch, tree_string};
+use super::write;
 use crate::dialect::plan_sql;
 
 /// The Spark version reported to clients: the one whose Spark Connect protocol this implements.
@@ -326,6 +327,38 @@ impl SparkConnectServer {
                     ctx.deregister_table(view.name.as_str())?;
                 }
                 ctx.register_table(view.name.as_str(), Arc::new(ViewTable::new(plan, None)))?;
+                Ok(Output {
+                    responses: vec![],
+                    stream: None,
+                })
+            }
+            Some(CommandType::WriteOperation(w)) => {
+                let warehouse = write::warehouse_dir(
+                    session
+                        .conf
+                        .lock()
+                        .unwrap()
+                        .get(ctx, "spark.sql.warehouse.dir"),
+                );
+                let written = Planner::new(ctx).write(&w, &warehouse).await;
+                write::clear_file_caches(ctx);
+                written?;
+                Ok(Output {
+                    responses: vec![],
+                    stream: None,
+                })
+            }
+            Some(CommandType::WriteOperationV2(w)) => {
+                let warehouse = write::warehouse_dir(
+                    session
+                        .conf
+                        .lock()
+                        .unwrap()
+                        .get(ctx, "spark.sql.warehouse.dir"),
+                );
+                let written = Planner::new(ctx).write_v2(&w, &warehouse).await;
+                write::clear_file_caches(ctx);
+                written?;
                 Ok(Output {
                     responses: vec![],
                     stream: None,

@@ -19,6 +19,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use comet_unplugged::dialect::plan_sql;
 use comet_unplugged::{spark_session_config, spark_session_state};
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::error::Result;
@@ -174,4 +175,60 @@ async fn mean_is_spark_avg() {
             .unwrap(),
         table(&["+-----+", "| m   |", "+-----+", "| 1.5 |", "+-----+"])
     );
+}
+
+#[tokio::test]
+async fn generators_and_range_are_table_functions() {
+    let ctx = context();
+    assert_eq!(
+        query(&ctx, "SELECT * FROM posexplode_outer(array(10, 20))")
+            .await
+            .unwrap(),
+        table(&[
+            "+-----+-----+",
+            "| pos | col |",
+            "+-----+-----+",
+            "| 0   | 10  |",
+            "| 1   | 20  |",
+            "+-----+-----+",
+        ])
+    );
+    assert_eq!(
+        query(&ctx, "SELECT * FROM stack(2, 1, 'a', 2, 'b')")
+            .await
+            .unwrap(),
+        table(&[
+            "+------+------+",
+            "| col0 | col1 |",
+            "+------+------+",
+            "| 1    | a    |",
+            "| 2    | b    |",
+            "+------+------+",
+        ])
+    );
+    assert_eq!(
+        query(&ctx, "SELECT * FROM range(5, 0, -2)").await.unwrap(),
+        table(&["+----+", "| id |", "+----+", "| 5  |", "| 3  |", "| 1  |", "+----+"])
+    );
+}
+
+#[tokio::test]
+async fn spark_sql_gets_spark_literal_types_and_names() {
+    let ctx = context();
+    let plan = plan_sql(
+        &ctx.state(),
+        "SELECT 1, 1 + 2L, struct(1) AS s, map('k', 1) AS m",
+    )
+    .await
+    .unwrap();
+    let schema = plan.schema().as_arrow().clone();
+    let fields: Vec<String> = schema
+        .fields()
+        .iter()
+        .map(|f| format!("{}: {}", f.name(), f.data_type()))
+        .collect();
+    assert_eq!(fields[0], "1: Int32");
+    assert_eq!(fields[1], "(1 + 2): Int64");
+    assert!(fields[2].contains("col1"), "{}", fields[2]);
+    assert!(fields[3].starts_with("m: Map"), "{}", fields[3]);
 }

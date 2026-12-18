@@ -408,23 +408,28 @@ impl Planner {
                 .map(|(_, v)| v.as_str())
         };
         let paths = ds.paths.clone();
+        let partitions = match paths.as_slice() {
+            [path] => partition_columns(path),
+            _ => vec![],
+        };
         let df = match ds.format.as_deref().unwrap_or("parquet") {
             "parquet" => {
-                self.ctx
-                    .read_parquet(paths, ParquetReadOptions::default())
-                    .await?
+                let opts = ParquetReadOptions::default().table_partition_cols(partitions);
+                self.ctx.read_parquet(paths, opts).await?
             }
             "csv" => {
                 let delimiter = option("sep").or(option("delimiter")).unwrap_or(",");
                 let opts = CsvReadOptions::new()
                     .has_header(option("header") == Some("true"))
                     .delimiter(*delimiter.as_bytes().first().unwrap_or(&b','))
-                    .file_extension("");
+                    .file_extension("")
+                    .table_partition_cols(partitions);
                 self.ctx.read_csv(paths, opts).await?
             }
             "json" => {
                 let opts = JsonReadOptions {
                     file_extension: "",
+                    table_partition_cols: partitions,
                     ..Default::default()
                 };
                 self.ctx.read_json(paths, opts).await?
@@ -1144,6 +1149,59 @@ fn literal(l: &pe::Literal) -> Result<ScalarValue> {
         }
         other => return not_impl(format!("literal {other:?}")),
     })
+}
+
+/// The partition columns of the files under the local directory `path`, from the `key=value`
+/// directories in it, as Spark discovers them: a column whose values are all integers is an `INT`
+/// or a `BIGINT`, any other a `STRING`.
+fn partition_columns(path: &str) -> Vec<(String, DataType)> {
+    let root = std::path::PathBuf::from(path.strip_prefix("file://").unwrap_or(path));
+    let mut columns: Vec<(String, Vec<String>)> = vec![];
+    let mut level = vec![root];
+    loop {
+        let mut key: Option<String> = None;
+        let mut values = vec![];
+        let mut next = vec![];
+        for dir in &level {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return vec![];
+            };
+            for entry in entries.flatten() {
+                if !entry.path().is_dir() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                let Some((k, v)) = name.split_once('=') else {
+                    continue;
+                };
+                if key.as_deref().is_some_and(|key| key != k) {
+                    return vec![];
+                }
+                key = Some(k.to_string());
+                values.push(v.to_string());
+                next.push(entry.path());
+            }
+        }
+        match key {
+            Some(k) => columns.push((k, values)),
+            None => break,
+        }
+        level = next;
+    }
+    columns
+        .into_iter()
+        .map(|(k, values)| {
+            let present = values.iter().filter(|v| *v != "__HIVE_DEFAULT_PARTITION__");
+            let t = if present.clone().all(|v| v.parse::<i32>().is_ok()) {
+                DataType::Int32
+            } else if present.clone().all(|v| v.parse::<i64>().is_ok()) {
+                DataType::Int64
+            } else {
+                DataType::Utf8
+            };
+            (k, t)
+        })
+        .collect()
 }
 
 /// The name Spark gives the output column of an unaliased expression.

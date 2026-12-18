@@ -569,3 +569,126 @@ async fn explodes_arrays_and_maps() {
         assert_eq!(rows.join("|"), expected, "{names}");
     }
 }
+
+async fn command(
+    client: &mut SparkConnectServiceClient<Channel>,
+    command_type: command::CommandType,
+) -> Result<(), tonic::Status> {
+    let request = ExecutePlanRequest {
+        session_id: SESSION.into(),
+        plan: Some(Plan {
+            op_type: Some(plan::OpType::Command(Command {
+                command_type: Some(command_type),
+            })),
+        }),
+        ..Default::default()
+    };
+    let mut stream = client.execute_plan(request).await?.into_inner();
+    while stream.message().await?.is_some() {}
+    Ok(())
+}
+
+fn with_plan_id(mut r: Relation, id: i64) -> Relation {
+    r.common = Some(RelationCommon {
+        plan_id: Some(id),
+        ..Default::default()
+    });
+    r
+}
+
+#[tokio::test]
+async fn writes_and_reads_back_files() {
+    use write_operation::{SaveMode, SaveType};
+    let mut client = client().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out").to_string_lossy().to_string();
+    let write = |mode: SaveMode| {
+        command::CommandType::WriteOperation(WriteOperation {
+            input: Some(sql("SELECT * FROM (VALUES (1, 'a'), (2, 'b')) t(id, v)")),
+            source: Some("parquet".into()),
+            save_type: Some(SaveType::Path(path.clone())),
+            mode: mode as i32,
+            partitioning_columns: vec!["v".into()],
+            ..Default::default()
+        })
+    };
+    command(&mut client, write(SaveMode::ErrorIfExists))
+        .await
+        .unwrap();
+    let again = command(&mut client, write(SaveMode::ErrorIfExists)).await;
+    assert!(
+        again.unwrap_err().message().contains("PATH_ALREADY_EXISTS"),
+        "a second write to the path fails"
+    );
+    command(&mut client, write(SaveMode::Append)).await.unwrap();
+    let read = rel(RelType::Read(Read {
+        read_type: Some(read::ReadType::DataSource(read::DataSource {
+            format: Some("parquet".into()),
+            paths: vec![path.clone()],
+            ..Default::default()
+        })),
+        ..Default::default()
+    }));
+    let counted = rel(RelType::Aggregate(Box::new(Aggregate {
+        input: Some(Box::new(read)),
+        group_type: aggregate::GroupType::Groupby as i32,
+        grouping_expressions: vec![col("v")],
+        aggregate_expressions: vec![call("count", vec![col("id")])],
+        ..Default::default()
+    })));
+    let sorted = rel(RelType::Sort(Box::new(Sort {
+        input: Some(Box::new(counted)),
+        order: vec![ascending(col("v"))],
+        is_global: Some(true),
+    })));
+    assert_eq!(
+        pretty(&execute(&mut client, sorted).await.unwrap()),
+        [
+            "+---+-----------+",
+            "| v | count(id) |",
+            "+---+-----------+",
+            "| a | 2         |",
+            "| b | 2         |",
+            "+---+-----------+",
+        ]
+        .join("\n")
+    );
+}
+
+#[tokio::test]
+async fn runs_correlated_subqueries() {
+    use subquery_expression::SubqueryType;
+    let mut client = client().await;
+    // t1.where(t2.where(col("t1.c1") == col("t2.c1")).exists())
+    let t1 = sql("VALUES (0, 1), (1, 2) AS t1(c1, c2)");
+    let t2 = with_plan_id(sql("VALUES (0, 2), (0, 3) AS t2(c1, c2)"), 7);
+    let correlated = rel(RelType::Filter(Box::new(Filter {
+        input: Some(Box::new(t2)),
+        condition: Some(call("==", vec![col("t1.c1"), col("t2.c1")])),
+    })));
+    let correlated = with_plan_id(correlated, 8);
+    let exists = expr(ExprType::SubqueryExpression(SubqueryExpression {
+        plan_id: 8,
+        subquery_type: SubqueryType::Exists as i32,
+        ..Default::default()
+    }));
+    let root = rel(RelType::Filter(Box::new(Filter {
+        input: Some(Box::new(t1)),
+        condition: Some(exists),
+    })));
+    let plan = rel(RelType::WithRelations(Box::new(WithRelations {
+        root: Some(Box::new(root)),
+        references: vec![correlated],
+    })));
+    assert_eq!(
+        pretty(&execute(&mut client, plan).await.unwrap()),
+        [
+            "+----+----+",
+            "| c1 | c2 |",
+            "+----+----+",
+            "| 0  | 1  |",
+            "+----+----+",
+        ]
+        .join("\n")
+    );
+}
