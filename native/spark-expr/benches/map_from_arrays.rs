@@ -15,13 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use arrow::array::builder::{ListBuilder, StringBuilder};
+use arrow::array::builder::{Float64Builder, ListBuilder, StringBuilder};
 use arrow::array::ArrayRef;
 use arrow::datatypes::Field;
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use datafusion::common::config::ConfigOptions;
-use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl};
-use datafusion_comet_spark_expr::SparkMapFromArrays;
+use datafusion::common::ScalarValue;
+use datafusion::execution::FunctionRegistry;
+use datafusion::logical_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl};
+use datafusion::prelude::SessionContext;
+use datafusion_comet_spark_expr::{register_all_comet_functions, SparkMapFromArrays};
 use std::hint::black_box;
 use std::sync::Arc;
 
@@ -71,5 +74,56 @@ fn criterion_benchmark(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, criterion_benchmark);
+fn benchmark_float_keys(c: &mut Criterion) {
+    const ENTRIES: usize = 8;
+
+    let mut keys = ListBuilder::new(Float64Builder::new());
+    for row in 0..BATCH_SIZE {
+        for entry in 0..ENTRIES {
+            keys.values().append_value((row * ENTRIES + entry) as f64);
+        }
+        keys.append(true);
+    }
+    let normalize = ScalarValue::Boolean(Some(true));
+    let last_win = ScalarValue::Boolean(Some(false));
+    let args = vec![
+        ColumnarValue::Array(Arc::new(keys.finish())),
+        ColumnarValue::Array(string_list(ENTRIES, "v")),
+        ColumnarValue::Scalar(normalize.clone()),
+        ColumnarValue::Scalar(last_win.clone()),
+    ];
+    let arg_fields: Vec<_> = args
+        .iter()
+        .zip(["keys", "values", "normalize", "last_win"])
+        .map(|(arg, name)| Arc::new(Field::new(name, arg.data_type(), false)))
+        .collect();
+    let mut ctx = SessionContext::new();
+    register_all_comet_functions(&mut ctx).unwrap();
+    let udf = ctx.udf("spark_float_map").unwrap();
+    let return_field = udf
+        .inner()
+        .return_field_from_args(ReturnFieldArgs {
+            arg_fields: &arg_fields,
+            scalar_arguments: &[None, None, Some(&normalize), Some(&last_win)],
+        })
+        .unwrap();
+    let config_options = Arc::new(ConfigOptions::default());
+
+    c.bench_function("map_from_arrays/float64_keys/8", |b| {
+        b.iter(|| {
+            black_box(
+                udf.invoke_with_args(ScalarFunctionArgs {
+                    args: args.clone(),
+                    arg_fields: arg_fields.clone(),
+                    number_rows: BATCH_SIZE,
+                    return_field: Arc::clone(&return_field),
+                    config_options: Arc::clone(&config_options),
+                })
+                .unwrap(),
+            )
+        });
+    });
+}
+
+criterion_group!(benches, criterion_benchmark, benchmark_float_keys);
 criterion_main!(benches);

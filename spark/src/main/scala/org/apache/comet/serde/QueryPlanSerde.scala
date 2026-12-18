@@ -1682,7 +1682,7 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
    * each inline the same pattern match. Returning the matched handler lets the `Incompatible` arm
    * reach `nativeOptInConfigKeyOverride` without re-pattern-matching the same value.
    */
-  private def dispatchIfFallback(
+  private[serde] def dispatchIfFallback(
       handler: CometExpressionSerde[_],
       expr: Expression,
       inputs: Seq[Attribute],
