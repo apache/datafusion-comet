@@ -92,8 +92,9 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
   // explains why `oss` is read-only and `memory` write-only. Lazy so constructing the serde does
   // not touch the native library. `gs` is additionally gated on the resolved FileIO below.
   private lazy val SupportedStorageSchemes: Set[String] = IcebergStorageSchemes.write
-  // Supported schemes whose native backend is local and needs no host. Every other supported
-  // scheme reads its bucket from the URL host (`requireSupportedStorageScheme`).
+  // Supported schemes whose native backend is local and needs no host; `file` must not have one.
+  // Every other supported scheme reads its bucket from the URL host
+  // (`requireSupportedStorageScheme`).
   private val LocalStorageSchemes: Set[String] = Set("file", "memory")
   private val S3StorageSchemes: Set[String] = Set("s3", "s3a")
   private val MaxSupportedFormatVersion = 3
@@ -858,6 +859,10 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
           Some(s"unsupported storage scheme: $scheme")
         } else if (!LocalStorageSchemes.contains(scheme) && !hasBucketAuthority(location)) {
           Some(s"$scheme data location has no bucket in its authority: $location")
+        } else if (scheme == "file" && hasBucketAuthority(location)) {
+          // iceberg-rust's LocalFs strips only `file:/`, so `file://localhost/t` would write to
+          // `/localhost/t`, a location Hadoop rejects and the commit cannot read back.
+          Some(s"file data location has an authority the native writer cannot honor: $location")
         } else {
           None
         }
