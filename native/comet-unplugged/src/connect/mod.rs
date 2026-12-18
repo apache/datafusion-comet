@@ -23,6 +23,7 @@ mod config;
 mod ddl;
 mod error;
 mod plan;
+mod select;
 mod service;
 mod show;
 mod types;

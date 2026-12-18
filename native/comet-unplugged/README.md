@@ -91,12 +91,15 @@ It is a proof of concept. It supports `spark.sql`, reading Parquet, CSV and JSON
 `createDataFrame`, schemas given as DDL strings, temporary views, and the common DataFrame
 operations: `select`, `filter`, `withColumn`, `groupBy` with `agg`, `rollup` and `cube`, `join`,
 `union`, `intersect`, `subtract`, `distinct`, `dropDuplicates`, `orderBy`, `limit`, `show`,
-`printSchema`, `explain` and `spark.conf`. `spark.catalog` lists and looks up databases, tables,
-columns and functions, drops temporary views, and creates a table from a path. Its caching calls do
-nothing. It does not support:
+`printSchema`, `explain` and `spark.conf`. It supports window functions, and the generators
+`explode`, `posexplode`, `inline` and their `_outer` forms in `select` and `spark.tvf`.
+`spark.catalog` lists and looks up databases, tables, columns and functions, drops temporary views,
+and creates a table from a path. Its caching calls do nothing. It does not support:
 
 - Python UDFs, pandas UDFs, `mapInPandas` and `applyInPandas`.
-- Window functions, `pivot`, writes (`df.write`, `saveAsTable`), streaming, ML and artifacts.
+- `pivot`, writes (`df.write`, `saveAsTable`), streaming, ML and artifacts.
+- Generators in SQL (`SELECT * FROM explode(...)`, `LATERAL VIEW`). DataFusion's `unnest` works.
+- `avg` over a sliding window frame, which datafusion-spark's `avg` does not support yet.
 - Reattaching to an operation after the connection breaks.
 
 Results are computed by DataFusion, so column types can differ from Spark's: `SELECT 1` is a `long`,

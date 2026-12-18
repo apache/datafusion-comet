@@ -34,11 +34,8 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::SessionState;
 use datafusion::functions::core::expr_fn::{coalesce, get_field};
 use datafusion::functions_nested::expr_fn::array_element;
-use datafusion::logical_expr::expr::{
-    AggregateFunction, AggregateFunctionParams, ScalarFunction, WildcardOptions,
-};
+use datafusion::logical_expr::expr::{AggregateFunction, AggregateFunctionParams, ScalarFunction};
 use datafusion::logical_expr::planner::{PlannerResult, RawBinaryExpr};
-use datafusion::logical_expr::select_expr::SelectExpr;
 use datafusion::logical_expr::{
     binary_expr, cast, lit, try_cast, Aggregate, Case, EmptyRelation, Expr, GroupingSet, Like,
     LogicalPlan, LogicalPlanBuilder, Operator, SortExpr,
@@ -52,6 +49,7 @@ use super::ddl::parse_schema;
 use super::proto::expression::{self as pe, ExprType};
 use super::proto::relation::RelType;
 use super::proto::{self, Expression, Relation};
+use super::select::Item;
 use super::types::{arrow_type, parse_type_string};
 
 pub struct Planner {
@@ -161,11 +159,11 @@ impl Planner {
                     None => LogicalPlanBuilder::empty(true).build()?,
                 };
                 let schema = Arc::clone(input.schema());
-                let mut exprs: Vec<SelectExpr> = vec![];
+                let mut items = vec![];
                 for e in &p.expressions {
-                    exprs.push(self.select_expr(e, &schema)?);
+                    items.extend(self.select_items(e, &schema)?);
                 }
-                LogicalPlanBuilder::from(input).project(exprs)?.build()
+                self.select(input, items)
             }
             RelType::Filter(f) => {
                 let input = self.relation(required(&f.input, "filter input")?).await?;
@@ -266,9 +264,8 @@ impl Planner {
                         None => exprs.push((name.clone(), e)),
                     }
                 }
-                LogicalPlanBuilder::from(input)
-                    .project(exprs.into_iter().map(|(_, e)| e))?
-                    .build()
+                let items = exprs.into_iter().map(|(_, e)| Item::Expr(e)).collect();
+                self.select(input, items)
             }
             RelType::WithColumnsRenamed(w) => {
                 let input = self.relation(required(&w.input, "rename input")?).await?;
@@ -335,6 +332,10 @@ impl Planner {
                 LogicalPlanBuilder::from(input)
                     .distinct_on(on, select, None)?
                     .build()
+            }
+            RelType::UnresolvedTableValuedFunction(f) => {
+                let plan = self.table_function(f).await?;
+                self.leaf(plan)
             }
             RelType::Catalog(c) => {
                 let plan = self.catalog(c).await?;
@@ -546,24 +547,8 @@ impl Planner {
         LogicalPlanBuilder::from(plan).project(exprs)?.build()
     }
 
-    fn select_expr(&self, e: &Expression, schema: &DFSchema) -> Result<SelectExpr> {
-        if let Some(ExprType::UnresolvedStar(star)) = &e.expr_type {
-            return Ok(match star.unparsed_target.as_deref() {
-                None => SelectExpr::Wildcard(WildcardOptions::default()),
-                Some(target) => {
-                    let qualifier = target.strip_suffix(".*").unwrap_or(target);
-                    SelectExpr::QualifiedWildcard(
-                        self.qualifier(qualifier, schema)?,
-                        WildcardOptions::default(),
-                    )
-                }
-            });
-        }
-        Ok(SelectExpr::Expression(self.named_expr(e, schema)?))
-    }
-
     /// Finds the qualifier `name` names in `schema`, ignoring case.
-    fn qualifier(&self, name: &str, schema: &DFSchema) -> Result<TableReference> {
+    pub(super) fn qualifier(&self, name: &str, schema: &DFSchema) -> Result<TableReference> {
         schema
             .iter()
             .filter_map(|(q, _)| q)
@@ -573,7 +558,7 @@ impl Planner {
     }
 
     /// An expression named the way Spark names its output column.
-    fn named_expr(&self, e: &Expression, schema: &DFSchema) -> Result<Expr> {
+    pub(super) fn named_expr(&self, e: &Expression, schema: &DFSchema) -> Result<Expr> {
         let expr = self.expr(e, schema)?;
         Ok(match expr {
             Expr::Column(_) | Expr::Alias(_) => expr,
@@ -581,7 +566,7 @@ impl Planner {
         })
     }
 
-    fn sort_order(&self, o: &pe::SortOrder, schema: &DFSchema) -> Result<SortExpr> {
+    pub(super) fn sort_order(&self, o: &pe::SortOrder, schema: &DFSchema) -> Result<SortExpr> {
         use pe::sort_order::{NullOrdering, SortDirection};
         let e = self.expr(required(&o.child, "sort expression")?, schema)?;
         let asc = SortDirection::try_from(o.direction) != Ok(SortDirection::Descending);
@@ -645,6 +630,7 @@ impl Planner {
                 }
             }
             ExprType::UnresolvedStar(_) => not_impl("* outside a select or count"),
+            ExprType::Window(w) => self.window(w, schema),
             other => not_impl(format!("expression {}", expr_type_name(other))),
         }
     }
@@ -702,6 +688,27 @@ impl Planner {
                 vec![],
                 None,
             )));
+        }
+        if lower == "struct" {
+            // Spark names a field after its alias or column, else `col{n}`.
+            let mut named = vec![];
+            for (i, a) in args.iter().enumerate() {
+                let field = match &a.expr_type {
+                    Some(ExprType::Alias(_)) | Some(ExprType::UnresolvedAttribute(_)) => {
+                        spark_name(a)
+                    }
+                    _ => format!("col{}", i + 1),
+                };
+                named.push(lit(field));
+                named.push(self.expr(a, schema)?);
+            }
+            let f = self
+                .state
+                .scalar_functions()
+                .get("named_struct")
+                .cloned()
+                .ok_or_else(|| DataFusionError::Plan("no named_struct function".into()))?;
+            return Ok(Expr::ScalarFunction(ScalarFunction::new_udf(f, named)));
         }
         let args = args
             .iter()
@@ -1064,8 +1071,92 @@ pub fn spark_name(e: &Expression) -> String {
             let key = x.extraction.as_deref().map(spark_name).unwrap_or_default();
             format!("{child}[{key}]")
         }
+        ExprType::Window(w) => window_name(w),
         _ => "col".into(),
     }
+}
+
+/// Spark's name for a window expression, such as
+/// `rank() OVER (PARTITION BY k ORDER BY v ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)`.
+fn window_name(w: &pe::Window) -> String {
+    use pe::window::window_frame::{frame_boundary::Boundary, FrameBoundary, FrameType};
+    let function = w
+        .window_function
+        .as_deref()
+        .map(spark_name)
+        .unwrap_or_default();
+    let mut spec = vec![];
+    if !w.partition_spec.is_empty() {
+        let keys: Vec<String> = w.partition_spec.iter().map(spark_name).collect();
+        spec.push(format!("PARTITION BY {}", keys.join(", ")));
+    }
+    if !w.order_spec.is_empty() {
+        let keys: Vec<String> = w.order_spec.iter().map(sort_order_name).collect();
+        spec.push(format!("ORDER BY {}", keys.join(", ")));
+    }
+    let bound = |b: Option<&FrameBoundary>, lower: bool| match b.and_then(|b| b.boundary.as_ref()) {
+        Some(Boundary::CurrentRow(_)) => "CURRENT ROW".to_string(),
+        Some(Boundary::Value(v)) => {
+            let n = spark_name(v);
+            match n.strip_prefix('-') {
+                Some(abs) => format!("{abs} PRECEDING"),
+                None if n == "0" => "CURRENT ROW".into(),
+                None => format!("{n} FOLLOWING"),
+            }
+        }
+        _ if lower => "UNBOUNDED PRECEDING".into(),
+        _ => "UNBOUNDED FOLLOWING".into(),
+    };
+    let frame = match &w.frame_spec {
+        Some(f) => {
+            let units = if FrameType::try_from(f.frame_type) == Ok(FrameType::Row) {
+                "ROWS"
+            } else {
+                "RANGE"
+            };
+            format!(
+                "{units} BETWEEN {} AND {}",
+                bound(f.lower.as_deref(), true),
+                bound(f.upper.as_deref(), false)
+            )
+        }
+        None if w.order_spec.is_empty() => {
+            "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING".into()
+        }
+        None => {
+            let ranking = function.starts_with("row_number(")
+                || function.starts_with("rank(")
+                || function.starts_with("dense_rank(")
+                || function.starts_with("percent_rank(")
+                || function.starts_with("cume_dist(")
+                || function.starts_with("ntile(")
+                || function.starts_with("lag(")
+                || function.starts_with("lead(");
+            if ranking {
+                "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW".into()
+            } else {
+                "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW".into()
+            }
+        }
+    };
+    spec.push(frame);
+    format!("{function} OVER ({})", spec.join(" "))
+}
+
+fn sort_order_name(o: &pe::SortOrder) -> String {
+    use pe::sort_order::{NullOrdering, SortDirection};
+    let child = o.child.as_deref().map(spark_name).unwrap_or_default();
+    let descending = SortDirection::try_from(o.direction) == Ok(SortDirection::Descending);
+    let nulls_first = match NullOrdering::try_from(o.null_ordering) {
+        Ok(NullOrdering::SortNullsFirst) => true,
+        Ok(NullOrdering::SortNullsLast) => false,
+        _ => !descending,
+    };
+    format!(
+        "{child} {} NULLS {}",
+        if descending { "DESC" } else { "ASC" },
+        if nulls_first { "FIRST" } else { "LAST" }
+    )
 }
 
 fn function_name(name: &str, args: &[Expression], distinct: bool) -> String {

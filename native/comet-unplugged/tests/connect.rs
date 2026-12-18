@@ -430,3 +430,142 @@ async fn lists_and_drops_temporary_views() {
     .unwrap();
     assert!(pretty(&exists).contains("| false "), "{}", pretty(&exists));
 }
+
+fn project(input: Relation, expressions: Vec<Expression>) -> Relation {
+    rel(RelType::Project(Box::new(Project {
+        input: Some(Box::new(input)),
+        expressions,
+    })))
+}
+
+fn int(v: i32) -> Expression {
+    expr(ExprType::Literal(pe::Literal {
+        literal_type: Some(LiteralType::Integer(v)),
+        ..Default::default()
+    }))
+}
+
+fn ascending(e: Expression) -> pe::SortOrder {
+    pe::SortOrder {
+        child: Some(Box::new(e)),
+        direction: pe::sort_order::SortDirection::Ascending as i32,
+        null_ordering: pe::sort_order::NullOrdering::SortNullsFirst as i32,
+    }
+}
+
+#[tokio::test]
+async fn runs_window_functions() {
+    use pe::window::{window_frame, WindowFrame};
+    let mut client = client().await;
+    let input = sql("SELECT * FROM (VALUES ('a', 1), ('b', 2), ('a', 3)) t(k, v)");
+    let bound = |n: i32| {
+        Some(Box::new(window_frame::FrameBoundary {
+            boundary: Some(window_frame::frame_boundary::Boundary::Value(Box::new(
+                int(n),
+            ))),
+        }))
+    };
+    // row_number().over(Window.partitionBy("k").orderBy("v")), and
+    // sum("v").over(Window.orderBy("v").rangeBetween(-1, 1)) over an INT column
+    let row_number = expr(ExprType::Window(Box::new(pe::Window {
+        window_function: Some(Box::new(call("row_number", vec![]))),
+        partition_spec: vec![col("k")],
+        order_spec: vec![ascending(col("v"))],
+        frame_spec: None,
+    })));
+    let sliding = expr(ExprType::Window(Box::new(pe::Window {
+        window_function: Some(Box::new(call("sum", vec![col("v")]))),
+        partition_spec: vec![],
+        order_spec: vec![ascending(col("v"))],
+        frame_spec: Some(Box::new(WindowFrame {
+            frame_type: window_frame::FrameType::Range as i32,
+            lower: bound(-1),
+            upper: bound(1),
+        })),
+    })));
+    let plan = rel(RelType::Sort(Box::new(Sort {
+        input: Some(Box::new(project(
+            input,
+            vec![col("v"), row_number, sliding],
+        ))),
+        order: vec![ascending(col("v"))],
+        is_global: Some(true),
+    })));
+    let responses = execute(&mut client, plan).await.unwrap();
+    let schema = batches(&responses)[0].schema();
+    assert_eq!(
+        schema.field(1).name(),
+        "row_number() OVER (PARTITION BY k ORDER BY v ASC NULLS FIRST ROWS BETWEEN UNBOUNDED \
+         PRECEDING AND CURRENT ROW)"
+    );
+    assert_eq!(
+        schema.field(2).name(),
+        "sum(v) OVER (ORDER BY v ASC NULLS FIRST RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING)"
+    );
+    let rows: Vec<String> = pretty(&responses)
+        .lines()
+        .skip(3)
+        .filter(|l| l.starts_with("| "))
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    assert_eq!(rows, ["| 1 | 1 | 3 |", "| 2 | 1 | 6 |", "| 3 | 2 | 5 |"]);
+}
+
+#[tokio::test]
+async fn explodes_arrays_and_maps() {
+    let mut client = client().await;
+    let input = sql(
+        "SELECT * FROM (VALUES (1, [10, 20], map('x', 1)), (2, [], map('y', 2)), (3, NULL, NULL)) \
+         t(id, xs, m)",
+    );
+    let alias = |e: Expression, names: &[&str]| {
+        expr(ExprType::Alias(Box::new(pe::Alias {
+            expr: Some(Box::new(e)),
+            name: names.iter().map(|n| n.to_string()).collect(),
+            metadata: None,
+        })))
+    };
+    let cases = [
+        (
+            call("posexplode", vec![col("xs")]),
+            "pos,col",
+            "1 0 10|1 1 20",
+        ),
+        (
+            alias(call("explode_outer", vec![col("xs")]), &["x"]),
+            "x",
+            "1 10|1 20|2|3",
+        ),
+        (call("explode", vec![col("m")]), "key,value", "1 x 1|2 y 2"),
+    ];
+    for (generator, names, expected) in cases {
+        let plan = rel(RelType::Sort(Box::new(Sort {
+            input: Some(Box::new(project(input.clone(), vec![col("id"), generator]))),
+            order: vec![ascending(col("id"))],
+            is_global: Some(true),
+        })));
+        let responses = execute(&mut client, plan).await.unwrap();
+        let schema = batches(&responses)[0].schema();
+        let got: Vec<&str> = schema
+            .fields()
+            .iter()
+            .skip(1)
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(got.join(","), names);
+        let rows: Vec<String> = pretty(&responses)
+            .lines()
+            .skip(3)
+            .filter(|l| l.starts_with("| "))
+            .map(|l| {
+                l.split('|')
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        // Nulls print as empty cells, which are dropped here.
+        assert_eq!(rows.join("|"), expected, "{names}");
+    }
+}
