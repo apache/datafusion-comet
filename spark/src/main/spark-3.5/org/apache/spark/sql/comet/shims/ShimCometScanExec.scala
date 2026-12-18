@@ -140,3 +140,8 @@ trait ShimCometScanExec {
     dataFilters.flatMap(DataSourceStrategy.translateFilter(_, supportNestedPredicatePushdown))
   }
 }
+
+private[comet] object ShimCometScanExec {
+  def filePaths(scan: FileSourceScanExec): Seq[Path] =
+    scan.selectedPartitions.iterator.flatMap(_.files).map(_.getPath).toVector
+}
