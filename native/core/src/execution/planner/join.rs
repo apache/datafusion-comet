@@ -64,6 +64,7 @@ use crate::{
     execution::{
         operators::{
             DynamicFilterJoinExec, ExecutionError, ScanExec, ShuffleScanExec, SortedInputExec,
+            UnorderedInputExec,
         },
         spark_plan::SparkPlan,
     },
@@ -132,6 +133,26 @@ impl OperatorBuilder for HashJoinBuilder {
                 &mut left
             };
             *probe = planner.with_declared_order(Arc::clone(probe), &join.streamed_sort_orders)?;
+        }
+
+        // DataFusion reports an inner or right join as ordered by the probe order followed by
+        // the build order, which ties on the probe order break; see `UnorderedInputExec`. The
+        // join is swapped below when Spark builds on the right, unless it is null-aware.
+        let swapped = join.build_side != BuildSide::BuildLeft as i32 && !join.null_aware_anti_join;
+        let planned_type = if swapped {
+            join_params.join_type.swap()
+        } else {
+            join_params.join_type
+        };
+        if matches!(planned_type, DFJoinType::Inner | DFJoinType::Right) {
+            let build = if join.build_side == BuildSide::BuildLeft as i32 {
+                &mut left
+            } else {
+                &mut right
+            };
+            if build.output_ordering().is_some() {
+                *build = Arc::new(UnorderedInputExec::new(Arc::clone(build)));
+            }
         }
 
         // Null-aware anti-join must run in CollectLeft mode. In Partitioned mode
@@ -587,8 +608,9 @@ impl PhysicalPlanner {
     /// keeps it natively and says so, and a Comet leaf that reports one is a source this walk
     /// knows or declares its order itself, as the native range does. One that does not lands
     /// here with `plan` unchanged, and the join then moves its unmatched rows after Spark has
-    /// dropped the sort above it, or the window rejects its input. Nothing here can fall back at
-    /// that point, so the invariant is kept at the operator: see "Adding a New Operator" in the
+    /// dropped the sort above it, or the window sorts its input by its own keys only, which
+    /// loses any longer order Spark relies on above it. Nothing here can fall back at that
+    /// point, so the invariant is kept at the operator: see "Adding a New Operator" in the
     /// contributor guide.
     pub(super) fn with_declared_order(
         &self,
