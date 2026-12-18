@@ -59,6 +59,15 @@ pub struct Planner {
     /// The schema of each relation the client gave a `plan_id`, to resolve its columns by.
     plans: HashMap<i64, DFSchemaRef>,
     next_alias: usize,
+    /// The plans of the enclosing `WithRelations`, by plan id.
+    pub(super) references: HashMap<i64, Relation>,
+    /// The planned subqueries, by the plan id of their relation.
+    pub(super) subqueries: HashMap<i64, LogicalPlan>,
+    /// The schemas of the queries around the one being planned, innermost last.
+    pub(super) outer: Vec<DFSchemaRef>,
+    /// The table names that a leaf's own alias hid, such as `t` of `VALUES ... AS t(a)`, with
+    /// that alias, so that `t.a` still resolves.
+    hidden_names: HashMap<String, String>,
 }
 
 fn not_impl<T>(what: impl Into<String>) -> Result<T> {
@@ -72,7 +81,7 @@ fn plan_err<T>(msg: impl Into<String>) -> Result<T> {
     Err(DataFusionError::Plan(msg.into()))
 }
 
-fn required<'a, T>(v: &'a Option<T>, what: &str) -> Result<&'a T> {
+pub(super) fn required<'a, T>(v: &'a Option<T>, what: &str) -> Result<&'a T> {
     v.as_ref()
         .ok_or_else(|| DataFusionError::Plan(format!("missing {what}")))
 }
@@ -84,6 +93,10 @@ impl Planner {
             state: ctx.state(),
             plans: HashMap::new(),
             next_alias: 0,
+            references: HashMap::new(),
+            subqueries: HashMap::new(),
+            outer: vec![],
+            hidden_names: HashMap::new(),
         }
     }
 
@@ -101,9 +114,21 @@ impl Planner {
     /// Leaves get a qualifier of their own, so the columns of two leaves never clash in a join.
     fn leaf(&mut self, plan: LogicalPlan) -> Result<LogicalPlan> {
         self.next_alias += 1;
-        LogicalPlanBuilder::from(plan)
-            .alias(format!("__r{}", self.next_alias))?
-            .build()
+        let alias = format!("__r{}", self.next_alias);
+        let hidden = {
+            let mut qualifiers = plan
+                .schema()
+                .iter()
+                .filter_map(|(q, _)| q.map(|q| q.table().to_string()));
+            qualifiers
+                .next()
+                .filter(|first| !first.starts_with("__r") && qualifiers.all(|q| q == *first))
+        };
+        if let Some(name) = hidden {
+            self.hidden_names
+                .insert(name.to_ascii_lowercase(), alias.clone());
+        }
+        LogicalPlanBuilder::from(plan).alias(alias)?.build()
     }
 
     async fn relation_inner(&mut self, rel: &Relation) -> Result<LogicalPlan> {
@@ -160,6 +185,7 @@ impl Planner {
                     None => LogicalPlanBuilder::empty(true).build()?,
                 };
                 let schema = Arc::clone(input.schema());
+                self.prepare_subqueries(&p.expressions, &schema).await?;
                 let mut items = vec![];
                 for e in &p.expressions {
                     items.extend(self.select_items(e, &schema)?);
@@ -168,8 +194,9 @@ impl Planner {
             }
             RelType::Filter(f) => {
                 let input = self.relation(required(&f.input, "filter input")?).await?;
-                let cond =
-                    self.expr(required(&f.condition, "filter condition")?, input.schema())?;
+                let condition = required(&f.condition, "filter condition")?;
+                self.prepare_subqueries([condition], input.schema()).await?;
+                let cond = self.expr(condition, input.schema())?;
                 LogicalPlanBuilder::from(input).filter(cond)?.build()
             }
             RelType::Limit(l) => {
@@ -186,6 +213,8 @@ impl Planner {
             }
             RelType::Sort(s) => {
                 let input = self.relation(required(&s.input, "sort input")?).await?;
+                let keys = s.order.iter().filter_map(|o| o.child.as_deref());
+                self.prepare_subqueries(keys, input.schema()).await?;
                 let order = s
                     .order
                     .iter()
@@ -248,6 +277,8 @@ impl Planner {
                     .relation(required(&w.input, "withColumns input")?)
                     .await?;
                 let schema = Arc::clone(input.schema());
+                let exprs = w.aliases.iter().filter_map(|a| a.expr.as_deref());
+                self.prepare_subqueries(exprs, &schema).await?;
                 let mut exprs: Vec<(String, Expr)> = schema
                     .columns()
                     .into_iter()
@@ -296,6 +327,7 @@ impl Planner {
             RelType::Drop(d) => {
                 let input = self.relation(required(&d.input, "drop input")?).await?;
                 let schema = Arc::clone(input.schema());
+                self.prepare_subqueries(&d.columns, &schema).await?;
                 let mut dropped: Vec<Column> = vec![];
                 for e in &d.columns {
                     if let Expr::Column(c) = self.expr(e, &schema)? {
@@ -342,6 +374,16 @@ impl Planner {
                 let plan = self.catalog(c).await?;
                 self.leaf(plan)
             }
+            RelType::WithRelations(w) => {
+                for r in &w.references {
+                    if let Some(id) = r.common.as_ref().and_then(|c| c.plan_id) {
+                        self.references.insert(id, r.clone());
+                    }
+                }
+                self.relation(required(&w.root, "WithRelations root")?)
+                    .await
+            }
+            RelType::LateralJoin(j) => self.lateral_join(j).await,
             RelType::Hint(h) => self.relation(required(&h.input, "hint input")?).await,
             RelType::Repartition(r) => {
                 self.relation(required(&r.input, "repartition input")?)
@@ -436,6 +478,11 @@ impl Planner {
             .relation(required(&a.input, "aggregate input")?)
             .await?;
         let schema = Arc::clone(input.schema());
+        let exprs = a
+            .grouping_expressions
+            .iter()
+            .chain(&a.aggregate_expressions);
+        self.prepare_subqueries(exprs, &schema).await?;
         let groups = a
             .grouping_expressions
             .iter()
@@ -492,7 +539,8 @@ impl Planner {
         let Some(cond) = &j.join_condition else {
             return LogicalPlanBuilder::from(left).cross_join(right)?.build();
         };
-        let schema = left.schema().join(right.schema())?;
+        let schema = Arc::new(left.schema().join(right.schema())?);
+        self.prepare_subqueries([cond], &schema).await?;
         let cond = self.expr(cond, &schema)?;
         LogicalPlanBuilder::from(left)
             .join_on(right, join_type, vec![cond])?
@@ -632,6 +680,7 @@ impl Planner {
             }
             ExprType::UnresolvedStar(_) => not_impl("* outside a select or count"),
             ExprType::Window(w) => self.window(w, schema),
+            ExprType::SubqueryExpression(s) => self.subquery(s, schema),
             other => not_impl(format!("expression {}", expr_type_name(other))),
         }
     }
@@ -645,17 +694,46 @@ impl Planner {
         {
             return Ok(Expr::Column(c));
         }
-        match find_column(schema, &parts) {
+        let found = find_column(schema, &parts).or_else(|e| {
+            self.unhidden(&parts)
+                .and_then(|p| find_column(schema, &p).ok())
+                .ok_or(e)
+        });
+        match found {
             Ok(c) => Ok(Expr::Column(c)),
             // `s.x` where `s` is a struct column.
             Err(e) if parts.len() > 1 => match find_column(schema, &parts[..1]) {
                 Ok(c) => Ok(parts[1..]
                     .iter()
                     .fold(Expr::Column(c), |acc, f| get_field(acc, f.as_str()))),
-                Err(_) => Err(e),
+                Err(_) => self.outer_reference(&parts).ok_or(e),
             },
-            Err(e) => Err(e),
+            Err(e) => self.outer_reference(&parts).ok_or(e),
         }
+    }
+
+    /// `parts` with a table name that a leaf's alias hid replaced by that alias.
+    fn unhidden(&self, parts: &[String]) -> Option<Vec<String>> {
+        let [table, rest @ ..] = parts else {
+            return None;
+        };
+        if rest.is_empty() {
+            return None;
+        }
+        let alias = self.hidden_names.get(&table.to_ascii_lowercase())?;
+        Some([vec![alias.clone()], rest.to_vec()].concat())
+    }
+
+    /// The column `parts` names in the innermost query around this one that has it.
+    fn outer_reference(&self, parts: &[String]) -> Option<Expr> {
+        let unhidden = self.unhidden(parts);
+        self.outer.iter().rev().find_map(|schema| {
+            let c = find_column(schema, parts)
+                .ok()
+                .or_else(|| find_column(schema, unhidden.as_deref()?).ok())?;
+            let (_, field) = schema.qualified_field_from_column(&c).ok()?;
+            Some(Expr::OuterReferenceColumn(Arc::clone(field), c))
+        })
     }
 
     fn column(&self, name: &str, plan_id: Option<i64>, schema: &DFSchema) -> Result<Column> {
@@ -688,6 +766,44 @@ impl Planner {
                 None,
                 vec![],
                 None,
+            )));
+        }
+        if (lower == "map" || lower == "create_map") && args.len().is_multiple_of(2) {
+            // Spark's `map(k1, v1, k2, v2)`; DataFusion's `map` takes an array of keys and one
+            // of values.
+            let mut keys = vec![];
+            let mut values = vec![];
+            for (i, a) in args.iter().enumerate() {
+                let e = self.expr(a, schema)?;
+                if i % 2 == 0 {
+                    keys.push(e);
+                } else {
+                    values.push(e);
+                }
+            }
+            let f = |name: &str| {
+                self.state
+                    .scalar_functions()
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| DataFusionError::Plan(format!("no {name} function")))
+            };
+            // An empty map is a `map<string,string>`.
+            let array = |items: Vec<Expr>| -> Result<Expr> {
+                Ok(if items.is_empty() {
+                    lit(ScalarValue::List(ScalarValue::new_list(
+                        &[],
+                        &DataType::Utf8,
+                        true,
+                    )))
+                } else {
+                    Expr::ScalarFunction(ScalarFunction::new_udf(f("make_array")?, items))
+                })
+            };
+            let (keys, values) = (array(keys)?, array(values)?);
+            return Ok(Expr::ScalarFunction(ScalarFunction::new_udf(
+                f("map")?,
+                vec![keys, values],
             )));
         }
         if lower == "struct" {
@@ -1073,6 +1189,17 @@ pub fn spark_name(e: &Expression) -> String {
             format!("{child}[{key}]")
         }
         ExprType::Window(w) => window_name(w),
+        ExprType::SubqueryExpression(s) => {
+            use super::proto::subquery_expression::SubqueryType;
+            match SubqueryType::try_from(s.subquery_type) {
+                Ok(SubqueryType::Exists) => "exists()".into(),
+                Ok(SubqueryType::In) => {
+                    let values: Vec<String> = s.in_subquery_values.iter().map(spark_name).collect();
+                    format!("({} IN (listquery()))", values.join(", "))
+                }
+                _ => "scalarsubquery()".into(),
+            }
+        }
         _ => "col".into(),
     }
 }

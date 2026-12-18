@@ -26,6 +26,7 @@ mod plan;
 mod select;
 mod service;
 mod show;
+mod subquery;
 mod types;
 
 #[allow(clippy::all, missing_docs, rustdoc::all)]

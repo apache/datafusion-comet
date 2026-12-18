@@ -19,15 +19,14 @@
 //! `_outer` forms) and window functions.
 
 use datafusion::arrow::datatypes::DataType;
-use datafusion::common::{Column, DFSchema, ScalarValue, UnnestOptions};
+use datafusion::common::{Column, DFSchema, ScalarValue};
 use datafusion::error::{DataFusionError, Result};
-use datafusion::functions::core::expr_fn::get_field;
 use datafusion::logical_expr::expr::{
-    ScalarFunction, WindowFunction, WindowFunctionDefinition, WindowFunctionParams,
+    WindowFunction, WindowFunctionDefinition, WindowFunctionParams,
 };
 use datafusion::logical_expr::{
-    cast, lit, Case, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, WindowFrame,
-    WindowFrameBound, WindowFrameUnits,
+    lit, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, WindowFrame, WindowFrameBound,
+    WindowFrameUnits,
 };
 use datafusion::prelude::DataFrame;
 
@@ -36,22 +35,12 @@ use super::proto::expression::window::window_frame::{frame_boundary::Boundary, F
 use super::proto::expression::{self as pe, ExprType};
 use super::proto::Expression;
 
-const GENERATED: &str = "__generated";
-const POSITION: &str = "__generated_pos";
+use crate::generate::{Generator, GENERATORS};
 
 /// One item of a select list.
 pub(super) enum Item {
     Expr(Expr),
     Generator(Generator),
-}
-
-pub(super) struct Generator {
-    function: String,
-    with_position: bool,
-    outer: bool,
-    arg: Expr,
-    /// The names an alias gave the generated columns, if any.
-    names: Vec<String>,
 }
 
 fn plan_err<T>(msg: impl Into<String>) -> Result<T> {
@@ -71,23 +60,23 @@ impl Planner {
         let Some(ExprType::UnresolvedFunction(f)) = &inner.expr_type else {
             return Ok(None);
         };
-        let function = f.function_name.to_ascii_lowercase();
-        let (with_position, outer) = match function.as_str() {
-            "explode" | "inline" => (false, false),
-            "explode_outer" | "inline_outer" => (false, true),
-            "posexplode" => (true, false),
-            "posexplode_outer" => (true, true),
-            _ => return Ok(None),
-        };
-        let [arg] = f.arguments.as_slice() else {
-            return plan_err(format!("{function} takes one argument"));
-        };
-        Ok(Some(Generator {
-            function,
-            with_position,
-            outer,
-            arg: self.expr(arg, schema)?,
-            names,
+        if !GENERATORS.contains(&f.function_name.to_ascii_lowercase().as_str()) {
+            return Ok(None);
+        }
+        let args = f
+            .arguments
+            .iter()
+            .map(|a| self.expr(a, schema))
+            .collect::<Result<Vec<_>>>()?;
+        let generator = Generator::try_new(
+            &f.function_name,
+            args,
+            schema,
+            self.state.scalar_functions(),
+        )?;
+        Ok(generator.map(|mut g| {
+            g.names = names;
+            g
         }))
     }
 
@@ -197,119 +186,14 @@ impl Planner {
             .into_unoptimized_plan())
     }
 
-    fn scalar(&self, name: &str, args: Vec<Expr>) -> Result<Expr> {
-        let f = self
-            .state
-            .scalar_functions()
-            .get(name)
-            .ok_or_else(|| DataFusionError::Plan(format!("no function {name}")))?;
-        Ok(Expr::ScalarFunction(ScalarFunction::new_udf(
-            f.clone(),
-            args,
-        )))
-    }
-
-    /// Unnests the array or map of the one generator in `items`, and returns the expressions of
-    /// `items` over the unnested rows.
+    /// Unnests the rows of the one generator in `items`, and returns the expressions of `items`
+    /// over the unnested rows.
     fn unnest(&self, input: LogicalPlan, items: Vec<Item>) -> Result<(LogicalPlan, Vec<Expr>)> {
-        let schema = input.schema().clone();
         let Some(Item::Generator(g)) = items.iter().find(|i| matches!(i, Item::Generator(_)))
         else {
             unreachable!("unnest is called with a generator");
         };
-        let arg_type = g.arg.get_type(&schema)?;
-        let (list, element) = match &arg_type {
-            DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => {
-                (g.arg.clone(), f.data_type().clone())
-            }
-            DataType::Map(entries, _) if !g.function.starts_with("inline") => (
-                self.scalar("map_entries", vec![g.arg.clone()])?,
-                entries.data_type().clone(),
-            ),
-            other => {
-                return plan_err(format!(
-                    "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve {}: the argument \
-                     must be an array or a map, not {other}",
-                    g.function
-                ))
-            }
-        };
-        let size = cast(
-            self.scalar("cardinality", vec![list.clone()])?,
-            DataType::Int64,
-        );
-        // Unnesting keeps a row for a NULL list, but none for an empty one, where Spark's outer
-        // generators keep a row of NULLs.
-        let list = if g.outer {
-            Expr::Case(Case::new(
-                None,
-                vec![(Box::new(size.clone().gt(lit(0i64))), Box::new(list))],
-                Some(Box::new(lit(ScalarValue::try_from(&arg_type_of_list(
-                    &element,
-                ))?))),
-            ))
-        } else {
-            list
-        };
-        let mut pre: Vec<Expr> = schema.columns().into_iter().map(Expr::Column).collect();
-        pre.push(list.alias(GENERATED));
-        let mut unnested = vec![Column::from_name(GENERATED)];
-        if g.with_position {
-            pre.push(self.scalar("range", vec![lit(0i64), size])?.alias(POSITION));
-            unnested.push(Column::from_name(POSITION));
-        }
-        let plan = LogicalPlanBuilder::from(input)
-            .project(pre)?
-            .unnest_columns_with_options(
-                unnested,
-                UnnestOptions::new().with_preserve_nulls(g.outer),
-            )?
-            .build()?;
-
-        let value = Expr::Column(Column::from_name(GENERATED));
-        let mut outputs: Vec<(String, Expr)> = vec![];
-        if g.with_position {
-            outputs.push((
-                "pos".into(),
-                cast(Expr::Column(Column::from_name(POSITION)), DataType::Int32),
-            ));
-        }
-        match (&element, g.function.starts_with("inline")) {
-            (DataType::Struct(fields), true) => {
-                for f in fields {
-                    outputs.push((
-                        f.name().clone(),
-                        get_field(value.clone(), f.name().as_str()),
-                    ));
-                }
-            }
-            (_, true) => {
-                return plan_err(format!(
-                    "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve {}: the argument \
-                     must be an array of structs",
-                    g.function
-                ))
-            }
-            (_, false) if matches!(arg_type, DataType::Map(..)) => {
-                outputs.push(("key".into(), get_field(value.clone(), "key")));
-                outputs.push(("value".into(), get_field(value, "value")));
-            }
-            _ => outputs.push(("col".into(), value)),
-        }
-        if !g.names.is_empty() {
-            if g.names.len() != outputs.len() {
-                return plan_err(format!(
-                    "[UDTF_ALIAS_NUMBER_MISMATCH] {} returns {} columns, but the alias names {}",
-                    g.function,
-                    outputs.len(),
-                    g.names.len()
-                ));
-            }
-            for (o, n) in outputs.iter_mut().zip(&g.names) {
-                o.0 = n.clone();
-            }
-        }
-
+        let (plan, outputs) = g.unnest(input, self.state.scalar_functions())?;
         let mut exprs = vec![];
         for item in items {
             match item {
@@ -397,11 +281,6 @@ impl Planner {
             },
         }))
     }
-}
-
-/// The type of a list of `element`, for a typed NULL of it.
-fn arg_type_of_list(element: &DataType) -> DataType {
-    DataType::new_list(element.clone(), true)
 }
 
 fn window_frame(

@@ -29,7 +29,9 @@
 
 pub mod connect;
 pub mod dialect;
+pub mod generate;
 pub mod logging;
+pub mod rewrite;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -59,7 +61,8 @@ pub fn spark_session_config() -> SessionConfig {
 }
 
 /// Ballista's session state with S3 support, with the Spark functions and expression planner of
-/// datafusion-spark in place of DataFusion's functions of the same names.
+/// datafusion-spark in place of DataFusion's functions of the same names, and Spark's generators
+/// as table functions.
 ///
 /// `config` must come from [`spark_session_config`], possibly with settings changed: a config
 /// without the `spark.*` options would silently use their defaults.
@@ -68,7 +71,11 @@ pub fn spark_session_state(config: SessionConfig) -> Result<SessionState> {
     let state = SessionStateBuilder::new_from_existing(state)
         .with_spark_features()
         .build();
-    Ok(without_shadowed_functions(state))
+    let mut state = without_shadowed_functions(state);
+    for (name, f) in generate::generator_table_functions() {
+        state.register_udtf(&name, f);
+    }
+    Ok(state)
 }
 
 /// Drops each DataFusion function that a Spark function took a name or alias from, such as
@@ -148,6 +155,7 @@ fn with_spark_functions(ctx: SessionContext) -> Result<SessionContext> {
         .with_scalar_functions(spark.scalar_functions().values().cloned().collect())
         .with_aggregate_functions(spark.aggregate_functions().values().cloned().collect())
         .with_window_functions(spark.window_functions().values().cloned().collect())
+        .with_table_functions(spark.table_functions().clone())
         .build();
     Ok(SessionContext::new_with_state(state))
 }

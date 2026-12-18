@@ -89,13 +89,28 @@ fn client_field(f: &FieldRef, name: &str, time_zone: &str) -> FieldRef {
 }
 
 pub fn client_schema(schema: &Schema, time_zone: &str) -> SchemaRef {
-    Arc::new(Schema::new(
-        schema
-            .fields()
-            .iter()
-            .map(|f| client_field(f, f.name(), time_zone))
-            .collect::<Vec<_>>(),
-    ))
+    let mut seen: Vec<&str> = vec![];
+    let mut fields = vec![];
+    for f in schema.fields() {
+        let name = spark_column_name(f.name(), &seen);
+        fields.push(client_field(f, name, time_zone));
+        seen.push(f.name());
+    }
+    Arc::new(Schema::new(fields))
+}
+
+/// `name` without the `:1`, `:2`, ... that DataFusion adds to a repeated column name in a
+/// subquery, such as the second `c` of `SELECT * FROM t, LATERAL (SELECT c FROM u)`. Spark keeps
+/// repeated names. `before` are the names of the columns before it.
+fn spark_column_name<'a>(name: &'a str, before: &[&str]) -> &'a str {
+    match name.rsplit_once(':') {
+        Some((base, n))
+            if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && before.contains(&base) =>
+        {
+            base
+        }
+        _ => name,
+    }
 }
 
 /// Casts `batch` to `schema`, which [`client_schema`] made from the batch's schema.
@@ -295,9 +310,14 @@ pub fn parse_type_string(s: &str) -> Result<DataType> {
                     return Ok(DataType::Decimal128(p as u8, s as i8));
                 }
             }
-            return Err(DataFusionError::NotImplemented(format!(
-                "Spark type string {s:?}"
-            )));
+            // Nested types, such as `array<struct<a:int>>`.
+            let parsed = super::ddl::parse_ddl(s)?;
+            if matches!(parsed.kind, Some(Kind::Unparsed(_))) {
+                return Err(DataFusionError::NotImplemented(format!(
+                    "Spark type string {s:?}"
+                )));
+            }
+            return arrow_type(&parsed);
         }
     })
 }

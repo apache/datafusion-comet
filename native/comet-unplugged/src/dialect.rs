@@ -19,6 +19,8 @@
 //!
 //! - `VALUES (...), (...) AS t(a, b)` as a statement, which is read as
 //!   `SELECT * FROM (VALUES (...), (...)) AS t(a, b)`.
+//!
+//! [`parse_sql`] also applies the rewrites of [`crate::rewrite`] to what it parses with it.
 
 use std::collections::VecDeque;
 
@@ -162,11 +164,19 @@ fn dialect(options: &ConfigOptions) -> Result<Box<dyn Dialect>> {
 pub fn parse_sql(state: &SessionState, sql: &str) -> Result<VecDeque<DFStatement>> {
     let options = state.config().options();
     let dialect = dialect(options)?;
-    DFParserBuilder::new(sql)
+    let mut statements = DFParserBuilder::new(sql)
         .with_dialect(dialect.as_ref())
         .with_recursion_limit(options.sql_parser.recursion_limit.get())
         .build()?
-        .parse_statements()
+        .parse_statements()?;
+    if dialect.is::<CometSparkDialect>() {
+        for statement in statements.iter_mut() {
+            if let DFStatement::Statement(s) = statement {
+                crate::rewrite::spark_semantics(s);
+            }
+        }
+    }
+    Ok(statements)
 }
 
 /// Plans the one statement in `sql`, as [`SessionState::create_logical_plan`] does but with
