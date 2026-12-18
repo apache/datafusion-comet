@@ -424,11 +424,11 @@ Spark uses for code generation. Enabled by default via
 
 | Function | Status | Implementation | Notes |
 | --- | --- | --- | --- |
-| `%` | ✅ | Native |  |
+| `%` | ✅ | Native | With a nondeterministic dividend, the operator falls back to Spark if both operands may fail or Comet cannot safely skip a shared subexpression |
 | `*` | ✅ | Native | YearMonth and DayTime interval multiplication routes through the JVM codegen dispatcher; Calendar interval multiplication falls back |
 | `+` | ✅ | Native |  |
 | `-` | ✅ | Native |  |
-| `/` | ✅ | Native | DayTime interval division routes through the JVM codegen dispatcher; YearMonth and Calendar interval division fall back |
+| `/` | ✅ | Native | DayTime interval division routes through the JVM codegen dispatcher; YearMonth and Calendar interval division fall back. With a nondeterministic dividend, the operator falls back to Spark if both operands may fail or Comet cannot safely skip a shared subexpression |
 | `abs` | ✅ | Hybrid | Interval types route through the JVM codegen dispatcher; numeric types run in Rust |
 | `acos` | ✅ | Native |  |
 | `acosh` | ✅ | Native |  |
@@ -448,7 +448,7 @@ Spark uses for code generation. Enabled by default via
 | `cot` | ✅ | Native |  |
 | `csc` | ✅ | Native |  |
 | `degrees` | ✅ | Native |  |
-| `div` | ✅ | Native |  |
+| `div` | ✅ | Native | With a nondeterministic dividend, the operator falls back to Spark if both operands may fail or Comet cannot safely skip a shared subexpression |
 | `e` | ✅ | — | Folds to a literal (like `pi`) |
 | `exp` | ✅ | Native |  |
 | `expm1` | ✅ | Native |  |
