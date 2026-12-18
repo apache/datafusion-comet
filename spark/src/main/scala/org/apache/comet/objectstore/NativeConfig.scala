@@ -23,6 +23,8 @@ import java.net.URI
 import java.util.Locale
 import java.util.regex.Pattern
 
+import scala.util.Try
+
 import org.apache.commons.lang3.StringUtils
 import org.apache.hadoop.conf.Configuration
 import org.apache.spark.sql.comet.util.Utils
@@ -151,6 +153,102 @@ object NativeConfig {
   /** `scheme://[user@]host[:port]` of `uri`, for messages: no password, path or query. */
   private[comet] def displayAuthority(uri: URI): String =
     s"${lowerScheme(uri).getOrElse("file")}://${authorityWithoutPassword(uri)}"
+
+  /**
+   * `uri` for a message that names a path: no password, query or fragment (where a SAS token or a
+   * signature would be). Other user info shows as `***@`, except an ABFS user, which is the
+   * container. The raw path keeps its percent encoding, and a URI with no user info keeps its own
+   * spelling (`file:/p` and `file:///p` stay apart). A `?` that Hadoop's `Path` encoded as `%3F`
+   * is part of the path and stays. An opaque URI shows only its scheme. An `@` after the
+   * authority may be the end of user info whose `/`, `?` or `#` ended the authority early, so
+   * such a URI shows as `scheme://<unparseable>`, as does a real path, query or fragment with an
+   * `@`, which cannot be told apart from one.
+   */
+  private[comet] def displayPath(uri: URI): String = {
+    val rawAuthority = Option(uri.getRawAuthority).getOrElse("")
+    val at = rawAuthority.lastIndexOf('@')
+    val afterAuthority =
+      Seq(uri.getRawPath, uri.getRawQuery, uri.getRawFragment).flatMap(Option(_))
+    if (uri.isOpaque) {
+      s"${uri.getScheme}:"
+    } else if (afterAuthority.exists(_.contains('@'))) {
+      lowerScheme(uri).fold("<unparseable>")(scheme => s"$scheme://<unparseable>")
+    } else if (at < 0) {
+      val shown = uri.toString
+      val end = shown.indexWhere(c => c == '?' || c == '#')
+      if (end < 0) shown else shown.substring(0, end)
+    } else {
+      val scheme = Option(uri.getScheme).map(_ + ":").getOrElse("")
+      val authority =
+        if (isAbfs(uri)) authorityWithoutPassword(uri)
+        else s"***@${rawAuthority.substring(at + 1)}"
+      s"$scheme//$authority${Option(uri.getRawPath).getOrElse("")}"
+    }
+  }
+
+  private val uriScheme = Pattern.compile("[A-Za-z][A-Za-z0-9+.-]*")
+
+  /**
+   * [[displayPath]] of a location held as a string, such as an Iceberg data location. A location
+   * that `URI` cannot parse shows as `scheme://<unparseable>`, or as `<unparseable>` when it has
+   * no `scheme://` prefix, such as `file:/a b` or a plain path.
+   */
+  private[apache] def displayLocation(location: String): String =
+    Try(new URI(location)).map(displayPath).getOrElse {
+      val scheme = location.take(math.max(location.indexOf("://"), 0))
+      if (uriScheme.matcher(scheme).matches()) {
+        s"${scheme.toLowerCase(Locale.ROOT)}://<unparseable>"
+      } else {
+        "<unparseable>"
+      }
+    }
+
+  private def isSchemeChar(c: Char): Boolean =
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+      c == '+' || c == '.' || c == '-'
+
+  // The characters that end a location in free text: whitespace as `\s` matches it, and quotes.
+  private val locationEnds = " \t\n\u000B\f\r\"'`"
+
+  /**
+   * `text` with each `scheme://` location in it shown by [[displayLocation]], for an exception
+   * message that may quote one. A location runs to the next whitespace or quote, so a `)`, `,` or
+   * `:` after it stays in its path, and one in its user info does not end it early. Null gives
+   * null.
+   *
+   * A location holding unencoded whitespace or a quote is cut there, and the rest of it is not
+   * redacted. Text without `scheme://`, such as Hadoop's `Relative path in absolute URI: ...`,
+   * passes through, and credentials in `;` parameters are not recognized.
+   */
+  private[apache] def redactLocations(text: String): String = {
+    var separator = if (text == null) -1 else text.indexOf("://")
+    if (separator < 0) {
+      text
+    } else {
+      // Linear: `:` and `/` are not scheme characters, so a scan back stops at the `://` before
+      // it, and never goes back past a location already shown.
+      val shown = new java.lang.StringBuilder()
+      var copied = 0
+      while (separator >= 0) {
+        var start = separator
+        while (start > copied && isSchemeChar(text.charAt(start - 1))) start -= 1
+        while (start < separator && !text.charAt(start).isLetter) start += 1
+        if (start == separator) {
+          separator = text.indexOf("://", separator + 1)
+        } else {
+          var end = separator + 3
+          while (end < text.length && locationEnds.indexOf(text.charAt(end).toInt) < 0) end += 1
+          // A bare `scheme://` names no location, so it stays as written.
+          if (end > separator + 3) {
+            shown.append(text, copied, start).append(displayLocation(text.substring(start, end)))
+            copied = end
+          }
+          separator = text.indexOf("://", end)
+        }
+      }
+      shown.append(text, copied, text.length).toString
+    }
+  }
 
   /**
    * The schemes native reads through libhdfs: the `fs.comet.libhdfs.schemes` list, or only `hdfs`
