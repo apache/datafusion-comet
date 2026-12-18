@@ -39,8 +39,8 @@ use arrow::array::{
 use arrow::compute::cast;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::physical_plan::metrics::Time;
+use datafusion_comet_jni_bridge::bindings::sys::{jint, jlong};
 use datafusion_comet_jni_bridge::errors::CometError;
-use jni::sys::{jint, jlong};
 use std::{
     fs::{File, OpenOptions},
     io::{Cursor, Write},

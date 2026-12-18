@@ -24,9 +24,12 @@ endef
 # Build optional Comet native features (like hdfs-opendal e.g)
 ifneq (,$(findstring java25-ffm,$(PROFILES)))
 comma := ,
-override COMET_FEATURES := $(if $(COMET_FEATURES),$(COMET_FEATURES)$(comma))ffm-execute-plan
+# The Java 25 build has no JNI backend or libhdfs. Select the core package to avoid
+# unifying its features with the legacy bridge workspace member.
+COMET_BINDING_ARGS := -p datafusion-comet --no-default-features
+override COMET_FEATURES := $(if $(COMET_FEATURES),$(COMET_FEATURES)$(comma))java25-ffm
 endif
-FEATURES_ARG := $(shell ! [ -z $(COMET_FEATURES) ] && echo '--features=$(COMET_FEATURES)')
+FEATURES_ARG := $(COMET_BINDING_ARGS) $(shell ! [ -z $(COMET_FEATURES) ] && echo '--features=$(COMET_FEATURES)')
 
 # JVM max heap for the benchmark targets. Lower this when benchmarking on a
 # machine with less memory, for example BENCH_HEAP=8g on a 16 GiB instance.

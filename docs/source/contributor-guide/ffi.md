@@ -242,44 +242,56 @@ A [local execution](local-execution.md) query takes the same path through `Local
 `prepare_output`, and so with `move_to_spark`, and returns `-2` while none is ready yet, so that the task can check
 whether it was killed between pulls.
 
-### Optional Java 25 batch binding
+### Java 25 bindings
 
-The experimental Java 25 binding uses the Foreign Function and Memory API (FFM) for batch requests from
-`CometExecIterator`. `FfmBatchBinding` resolves `comet_execute_plan_v1` in the library
-that created the plan. Each iterator reuses one table of Arrow struct addresses.
-The JNI and FFM bindings share the Rust functions that trace the call, execute the
-plan and export each column. Both import the result through
-`NativeUtil.getNextBatchFromStructs`, including cleanup on a partial export.
+The default build uses JNI. The optional `java25-ffm` profile selects Java 25's Foreign
+Function and Memory API (FFM) for both directions of the Comet boundary at build time.
+Build the JAR and native library together. Replace the previous Comet JAR on both the
+driver and executors. A second copy earlier on the classpath can load the old bindings.
 
-Plan creation and release, JVM callbacks, Arrow Java import and local execution
-still use JNI. If a batch request fails, the plan holds the error until
-`FfmBatchBinding.raiseError` passes it to the usual JVM exception handler or the plan
-closes. The iterator never retries a failed request through another binding.
+- `BatchBinding` calls `comet_execute_plan_v1` with a reusable table of Arrow addresses.
+  The plan owns a failed pull's error until the iterator raises it or closes the plan.
+- `FfmDowncalls` resolves the other entry points, including plan creation and release,
+  local execution, shuffle and UDFs. Each call gets an error slot and borrows its
+  object arguments. Rust retains separate handles for objects it needs after return.
+- `FfmCallbacks` registers a process-lived upcall stub with `comet_register_callbacks_v1`.
+  Rust workers use it for JVM access, including input, memory accounting and metrics.
+  Java owns the referenced objects. Rust releases temporary handles when a call ends
+  and transfers a returned object or exception to the caller.
+- `CometCData` implements Arrow C Data release and stream callbacks through FFM.
+  The Java class named `org.apache.arrow.c.jni.JniWrapper` preserves Arrow's binary
+  interface. This profile excludes Arrow’s JNI loader and native libraries.
 
-| Build                     | Cargo flags for `datafusion-comet`                                              | Maven profiles           | Batch request                    |
-| ------------------------- | ------------------------------------------------------------------------------- | ------------------------ | -------------------------------- |
-| Default                   | None                                                                            | `-Pspark-4.3`            | JNI                              |
-| Both bindings             | `--features ffm-execute-plan`                                                   | `-Pspark-4.3,java25-ffm` | JNI by default, FFM when enabled |
-| Omit the JNI batch symbol | `--no-default-features --features hdfs-opendal,delta,jemalloc,ffm-execute-plan` | `-Pspark-4.3,java25-ffm` | FFM required                     |
+The FFM build excludes `libhdfs`, which calls JNI. Scans that require it fall back to
+Spark. Native Parquet writes can use the Hadoop output stream. Spark, Hadoop and
+other dependencies can still load their own JNI libraries.
 
-To enable FFM, use JDK 25 and pass
-`--enable-native-access=ALL-UNNAMED -Dcomet.exec.ffm.enabled=true` to the driver
-and executor JVMs. Start from a clean Maven build when changing profiles.
-To verify that the batch request works without the JNI symbol, run these commands
-from the repository root. The format check runs separately under JDK 17 because
-the bundled Java formatter uses compiler APIs that changed in JDK 25.
+Use a 64-bit JDK 25 and `--enable-native-access=ALL-UNNAMED` on the driver and executors.
+To test this profile from the repository root, run
 
 ```shell
-(cd native && cargo build --locked -p datafusion-comet --no-default-features \
-  --features hdfs-opendal,delta,jemalloc,ffm-execute-plan)
-JAVA_TOOL_OPTIONS='--enable-native-access=ALL-UNNAMED -Dcomet.exec.ffm.enabled=true' \
-  ./mvnw -Pspark-4.3,java25-ffm clean test -Dspotless.check.skip=true -Dtest=none \
-  -Dsuites='org.apache.comet.exec.CometRangeExecSuite boundaries,org.apache.spark.CometExecIteratorLifecycleSuite prefetched batch'
+make core PROFILES=-Pspark-4.3,java25-ffm
+JAVA_TOOL_OPTIONS='--enable-native-access=ALL-UNNAMED' \
+  ./mvnw -Pspark-4.3,java25-ffm clean test -Dspotless.check.skip=true \
+  -Dtest=org.apache.comet.FfmCallbacksTest,org.apache.comet.FfmDowncallsTest \
+  -Dsurefire.failIfNoSpecifiedTests=false \
+  -Dsuites='org.apache.comet.vector.CometCDataSuite,org.apache.spark.CometExecIteratorLifecycleSuite'
 ```
 
-The tests check ordered output across multiple batches and release of a batch
-that the consumer never took. To check formatting, switch to JDK 17 and run
-`./mvnw -Pspark-4.3,java25-ffm spotless:check`.
+To build the Rust library directly, run the following from `native/`. Limiting the
+build to the core package prevents Cargo from enabling the default JNI features
+of other workspace members.
+
+```shell
+cargo build -p datafusion-comet --no-default-features --features java25-ffm
+```
+
+When disabling all default features for a smaller JNI build, select
+`--no-default-features --features jni-api`. A build without a binding fails at
+compile time.
+
+The bundled formatter uses compiler APIs that changed in JDK 25.
+Run `./mvnw -Pspark-4.3,java25-ffm spotless:check` with JDK 17.
 
 ### Array Offsets
 

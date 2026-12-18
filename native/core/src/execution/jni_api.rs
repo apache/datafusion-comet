@@ -48,6 +48,16 @@ use crate::{
 };
 use std::collections::HashSet;
 
+use crate::jvm_bridge::bindings::objects::JByteBuffer;
+use crate::jvm_bridge::bindings::sys::{jlongArray, JNI_FALSE};
+use crate::jvm_bridge::bindings::{
+    objects::{
+        Global, JByteArray, JClass, JIntArray, JLongArray, JObject, JObjectArray, JString,
+        ReleaseMode,
+    },
+    sys::{jboolean, jdouble, jint, jlong},
+    Env, EnvUnowned,
+};
 use arrow::array::{Array, RecordBatch};
 use arrow::datatypes::DataType as ArrowDataType;
 use datafusion::common::{DataFusionError, Result as DataFusionResult};
@@ -99,16 +109,6 @@ use datafusion_spark::function::url::url_decode::UrlDecode as SparkUrlDecode;
 use datafusion_spark::function::url::url_encode::UrlEncode as SparkUrlEncode;
 use futures::stream::{Stream, StreamExt};
 use futures::FutureExt;
-use jni::objects::JByteBuffer;
-use jni::sys::{jlongArray, JNI_FALSE};
-use jni::{
-    objects::{
-        Global, JByteArray, JClass, JIntArray, JLongArray, JObject, JObjectArray, JString,
-        ReleaseMode,
-    },
-    sys::{jboolean, jdouble, jint, jlong},
-    Env, EnvUnowned,
-};
 use parking_lot::Mutex;
 use prost::Message;
 use std::collections::HashMap;
@@ -389,10 +389,12 @@ fn build_runtime(default_worker_threads: Option<usize>) -> Runtime {
     if let Some(n) = parse_usize_env_var("COMET_MAX_BLOCKING_THREADS") {
         builder.max_blocking_threads(n);
     }
+    #[cfg(feature = "jni-api")]
+    builder
+        .on_thread_start(attach_thread_as_daemon)
+        .on_thread_stop(detach_thread);
     builder
         .enable_all()
-        .on_thread_start(attach_thread_as_daemon)
-        .on_thread_stop(detach_thread)
         .build()
         .expect("Failed to create Tokio runtime")
 }
@@ -405,6 +407,7 @@ fn build_runtime(default_worker_threads: Option<usize>) -> Runtime {
 /// and [`release_runtime`]. An application that returns from `main` without calling
 /// `SparkContext.stop()` would therefore never exit. Daemon threads are not waited for, and
 /// jni-rs reuses an existing attachment rather than attaching again.
+#[cfg(feature = "jni-api")]
 fn attach_thread_as_daemon() {
     let Some(vm) = crate::JAVA_VM.get() else {
         return;
@@ -415,13 +418,14 @@ fn attach_thread_as_daemon() {
     // attach args select the default JNI version, thread name and thread group.
     let rc =
         unsafe { ((**vm).v1_4.AttachCurrentThreadAsDaemon)(vm, &mut env, std::ptr::null_mut()) };
-    if rc != jni::sys::JNI_OK {
+    if rc != crate::jvm_bridge::bindings::sys::JNI_OK {
         warn!("Failed to attach tokio runtime thread to the JVM as a daemon thread: {rc}");
     }
 }
 
 /// Detaches a thread attached by [`attach_thread_as_daemon`] before it exits. jni-rs only
 /// detaches threads it attached itself.
+#[cfg(feature = "jni-api")]
 fn detach_thread() {
     let Some(vm) = crate::JAVA_VM.get() else {
         return;
@@ -537,7 +541,7 @@ fn collect_op_names<'a>(op: &'a Operator, names: &mut std::collections::BTreeSet
 
 /// Comet native execution context. Kept alive across JNI calls.
 pub(crate) struct ExecutionContext {
-    #[cfg(feature = "ffm-execute-plan")]
+    #[cfg(not(feature = "jni-api"))]
     ffm_error: Option<Box<CometError>>,
     /// The id of the execution context.
     pub id: i64,
@@ -610,7 +614,9 @@ pub(crate) struct ExecutionContext {
 /// Accept serialized query plan and return the address of the native query plan.
 /// # Safety
 /// This function is inherently unsafe since it deals with raw pointers passed from JNI.
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(not(feature = "jni-api"), export_name = "comet_Native_createPlan_v1")]
+#[allow(non_snake_case)]
 pub unsafe extern "system" fn Java_org_apache_comet_Native_createPlan(
     e: EnvUnowned,
     _class: JClass,
@@ -905,7 +911,7 @@ pub(crate) fn create_execution_context(
     };
 
     Ok(Box::new(ExecutionContext {
-        #[cfg(feature = "ffm-execute-plan")]
+        #[cfg(not(feature = "jni-api"))]
         ffm_error: None,
         id,
         spark_plan,
@@ -941,7 +947,12 @@ pub(crate) fn create_execution_context(
 ///
 /// Keeping callback registration separate preserves the existing `createPlan` JNI ABI for
 /// all local shuffle and non-shuffle callers.
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(
+    not(feature = "jni-api"),
+    export_name = "comet_Native_setShufflePartitionPusher_v1"
+)]
+#[allow(non_snake_case)]
 pub extern "system" fn Java_org_apache_comet_Native_setShufflePartitionPusher(
     e: EnvUnowned,
     _class: JClass,
@@ -1009,7 +1020,12 @@ fn register_before_execution<T: ?Sized>(
 ///
 /// Separate from `createPlan` for the same reason as `setShufflePartitionPusher`: only native
 /// writes the JVM creates the file for need it, so every other caller keeps the existing ABI.
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(
+    not(feature = "jni-api"),
+    export_name = "comet_Native_setOutputStream_v1"
+)]
+#[allow(non_snake_case)]
 pub extern "system" fn Java_org_apache_comet_Native_setOutputStream(
     e: EnvUnowned,
     _class: JClass,
@@ -1526,11 +1542,10 @@ impl BatchProducer {
     }
 }
 
-#[cfg(feature = "ffm-execute-plan")]
+#[cfg(not(feature = "jni-api"))]
 mod ffm;
 
-// Keep legacy --no-default-features builds on JNI unless they select the FFM replacement.
-#[cfg(any(feature = "jni-execute-plan", not(feature = "ffm-execute-plan")))]
+#[cfg(feature = "jni-api")]
 /// Accept serialized query plan and the addresses of Arrow Arrays from Spark,
 /// then execute the query. Return addresses of arrow vector.
 /// # Safety
@@ -1609,7 +1624,7 @@ type PublishMetrics<'a> = dyn FnMut(&ExecutionContext) -> CometResult<()> + 'a;
 /// Returns the plan's next output batch, or `None` once the plan has produced all of its output.
 /// The first call creates the plan's operators and starts its stream; a plan with no JVM input
 /// then runs on a Tokio task. Metrics are published through `publish_metrics` on the configured
-/// interval. Core of `Native.executePlan`; the JVM-fed scans call back into the JVM for their
+/// interval. Both batch bindings call this function. JVM-fed scans call back into the JVM for their
 /// input.
 fn execute_plan(
     exec_context: &mut ExecutionContext,
@@ -1705,7 +1720,9 @@ fn execute_plan(
     Ok(next)
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(not(feature = "jni-api"), export_name = "comet_Native_releasePlan_v1")]
+#[allow(non_snake_case)]
 /// Drop the native query plan object and context object.
 pub extern "system" fn Java_org_apache_comet_Native_releasePlan(
     e: EnvUnowned,
@@ -1885,7 +1902,12 @@ fn get_execution_context<'a>(id: i64) -> CometResult<&'a mut ExecutionContext> {
 ///
 /// The returned array holds `num_output_partitions + 1` offsets, the last being the total data
 /// file length.
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(
+    not(feature = "jni-api"),
+    export_name = "comet_Native_getShufflePartitionOffsets_v1"
+)]
+#[allow(non_snake_case)]
 pub extern "system" fn Java_org_apache_comet_Native_getShufflePartitionOffsets(
     e: EnvUnowned,
     _class: JClass,
@@ -1947,7 +1969,12 @@ fn shuffle_partition_offsets(
 /// Used by the bypass merge sort shuffle writer to write one partition's records to disk.
 /// # Safety
 /// This function is inherently unsafe since it deals with raw pointers passed from JNI.
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(
+    not(feature = "jni-api"),
+    export_name = "comet_Native_writeSortedFileNative_v1"
+)]
+#[allow(non_snake_case)]
 pub unsafe extern "system" fn Java_org_apache_comet_Native_writeSortedFileNative(
     e: EnvUnowned,
     _class: JClass,
@@ -1956,7 +1983,7 @@ pub unsafe extern "system" fn Java_org_apache_comet_Native_writeSortedFileNative
     serialized_datatypes: JObjectArray,
     file_path: JString,
     prefer_dictionary_ratio: jdouble,
-    batch_size: jlong,
+    batch_size: jint,
     checksum_enabled: jboolean,
     checksum_algo: jint,
     current_checksum: jlong,
@@ -2078,7 +2105,12 @@ fn jvm_shuffle_codec(name: &str, level: i32) -> CompressionCodec {
 /// Used by Comet shuffle external sorter to write every partition of one sorted spill to disk.
 /// # Safety
 /// This function is inherently unsafe since it deals with raw pointers passed from JNI.
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(
+    not(feature = "jni-api"),
+    export_name = "comet_Native_writeSortedPartitionsNative_v1"
+)]
+#[allow(non_snake_case)]
 pub unsafe extern "system" fn Java_org_apache_comet_Native_writeSortedPartitionsNative(
     e: EnvUnowned,
     _class: JClass,
@@ -2202,7 +2234,12 @@ unsafe fn write_sorted_partitions(
     )
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(
+    not(feature = "jni-api"),
+    export_name = "comet_Native_sortRowPartitionsNative_v1"
+)]
+#[allow(non_snake_case)]
 /// Used by Comet shuffle external sorter to sort in-memory row partition ids.
 pub extern "system" fn Java_org_apache_comet_Native_sortRowPartitionsNative(
     e: EnvUnowned,
@@ -2246,7 +2283,12 @@ pub extern "system" fn Java_org_apache_comet_Native_sortRowPartitionsNative(
     })
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(
+    not(feature = "jni-api"),
+    export_name = "comet_Native_decodeShuffleBlock_v1"
+)]
+#[allow(non_snake_case)]
 /// Used by Comet native shuffle reader
 /// # Safety
 /// This function is inherently unsafe since it deals with raw pointers passed from JNI.
@@ -2296,7 +2338,12 @@ fn shuffle_batch_ready_columns(coalescer: &DecodedBatchCoalescer) -> jint {
         .map_or(-1, |batch| batch.num_columns() as jint)
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(
+    not(feature = "jni-api"),
+    export_name = "comet_Native_createShuffleBatchCoalescer_v1"
+)]
+#[allow(non_snake_case)]
 pub extern "system" fn Java_org_apache_comet_Native_createShuffleBatchCoalescer(
     e: EnvUnowned,
     _class: JClass,
@@ -2308,7 +2355,12 @@ pub extern "system" fn Java_org_apache_comet_Native_createShuffleBatchCoalescer(
     })
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(
+    not(feature = "jni-api"),
+    export_name = "comet_Native_appendShuffleBatch_v1"
+)]
+#[allow(non_snake_case)]
 /// Decode and retain one local frame, returning ready columns or -1 for more input.
 /// # Safety
 /// The handle must be live and exclusively owned by this reader. On error, close the reader.
@@ -2334,7 +2386,12 @@ pub unsafe extern "system" fn Java_org_apache_comet_Native_appendShuffleBatch(
     })
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(
+    not(feature = "jni-api"),
+    export_name = "comet_Native_peekShuffleBatch_v1"
+)]
+#[allow(non_snake_case)]
 /// Report ready output, flushing the pending group at EOF.
 /// # Safety
 /// The handle must be live and exclusively owned by this reader.
@@ -2358,7 +2415,12 @@ pub unsafe extern "system" fn Java_org_apache_comet_Native_peekShuffleBatch(
     })
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(
+    not(feature = "jni-api"),
+    export_name = "comet_Native_takeShuffleBatch_v1"
+)]
+#[allow(non_snake_case)]
 /// Transfer one ready output using the ordinary export path, including offset repair.
 /// # Safety
 /// The handle and Arrow FFI output addresses must be live and exclusively owned by this reader.
@@ -2381,7 +2443,12 @@ pub unsafe extern "system" fn Java_org_apache_comet_Native_takeShuffleBatch(
     })
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(
+    not(feature = "jni-api"),
+    export_name = "comet_Native_closeShuffleBatchCoalescer_v1"
+)]
+#[allow(non_snake_case)]
 /// # Safety
 /// A nonzero handle must be live, must not be in use, and must be released exactly once.
 pub unsafe extern "system" fn Java_org_apache_comet_Native_closeShuffleBatchCoalescer(
@@ -2397,7 +2464,12 @@ pub unsafe extern "system" fn Java_org_apache_comet_Native_closeShuffleBatchCoal
     })
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(
+    not(feature = "jni-api"),
+    export_name = "comet_Native_createRemoteShuffleDecoder_v1"
+)]
+#[allow(non_snake_case)]
 /// Parse the expected schema once for a remote shuffle iterator.
 ///
 /// The iterator owns the returned decoder and releases it when the input is closed.
@@ -2431,7 +2503,12 @@ impl RemoteShuffleDecoder {
     }
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(
+    not(feature = "jni-api"),
+    export_name = "comet_Native_releaseRemoteShuffleDecoder_v1"
+)]
+#[allow(non_snake_case)]
 /// Release a remote shuffle iterator's decoder.
 ///
 /// # Safety
@@ -2450,7 +2527,12 @@ pub unsafe extern "system" fn Java_org_apache_comet_Native_releaseRemoteShuffleD
     })
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(
+    not(feature = "jni-api"),
+    export_name = "comet_Native_decodeShuffleBlockWithValidation_v1"
+)]
+#[allow(non_snake_case)]
 /// Decode a remote native shuffle block with Arrow array and logical type validation enabled.
 /// # Safety
 /// Buffer and output pointers must be valid. The decoder handle must have been returned by
@@ -2486,7 +2568,7 @@ pub unsafe extern "system" fn Java_org_apache_comet_Native_decodeShuffleBlockWit
 /// Borrows a codec header and IPC payload from a direct buffer.
 /// # Safety
 /// The buffer's backing memory must remain valid and unmodified for the borrow.
-unsafe fn shuffle_frame_bytes<'a>(
+pub(crate) unsafe fn shuffle_frame_bytes<'a>(
     env: &mut Env,
     byte_buffer: &'a JByteBuffer<'_>,
     length: jint,
@@ -2496,6 +2578,9 @@ unsafe fn shuffle_frame_bytes<'a>(
         return Err(CometError::Internal("Invalid shuffle frame bounds".into()));
     }
     let pointer = env.get_direct_buffer_address(byte_buffer)?;
+    if pointer.is_null() {
+        return Err(CometError::Internal("Missing direct shuffle buffer".into()));
+    }
     Ok(unsafe { std::slice::from_raw_parts(pointer, length as usize) })
 }
 
@@ -2538,7 +2623,9 @@ unsafe fn decode_shuffle_block(
     export_batch(array_addrs, schema_addrs, batch, false)
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(not(feature = "jni-api"), export_name = "comet_Native_traceBegin_v1")]
+#[allow(non_snake_case)]
 /// # Safety
 /// This function is inherently unsafe since it deals with raw pointers passed from JNI.
 pub unsafe extern "system" fn Java_org_apache_comet_Native_traceBegin(
@@ -2553,7 +2640,9 @@ pub unsafe extern "system" fn Java_org_apache_comet_Native_traceBegin(
     })
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(not(feature = "jni-api"), export_name = "comet_Native_traceEnd_v1")]
+#[allow(non_snake_case)]
 /// # Safety
 /// This function is inherently unsafe since it deals with raw pointers passed from JNI.
 pub unsafe extern "system" fn Java_org_apache_comet_Native_traceEnd(
@@ -2568,7 +2657,12 @@ pub unsafe extern "system" fn Java_org_apache_comet_Native_traceEnd(
     })
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(
+    not(feature = "jni-api"),
+    export_name = "comet_Native_logMemoryUsage_v1"
+)]
+#[allow(non_snake_case)]
 /// # Safety
 /// This function is inherently unsafe since it deals with raw pointers passed from JNI.
 pub unsafe extern "system" fn Java_org_apache_comet_Native_logMemoryUsage(
@@ -2584,17 +2678,27 @@ pub unsafe extern "system" fn Java_org_apache_comet_Native_logMemoryUsage(
     })
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(
+    not(feature = "jni-api"),
+    export_name = "comet_Native_getRustThreadId_v1"
+)]
+#[allow(non_snake_case)]
 /// Returns the Rust thread ID for the current thread.
 /// This allows Java code to use Rust thread IDs in tracing metric names.
 pub extern "system" fn Java_org_apache_comet_Native_getRustThreadId(
-    _e: EnvUnowned,
+    e: EnvUnowned,
     _class: JClass,
 ) -> jlong {
-    get_thread_id() as jlong
+    try_unwrap_or_throw(&e, |_| Ok(get_thread_id() as jlong))
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(
+    not(feature = "jni-api"),
+    export_name = "comet_Native_getMemoryUsage_v1"
+)]
+#[allow(non_snake_case)]
 /// Returns the executor's memory usage for the periodic memory usage log, as
 /// `[native_allocated, pools_reserved, pools, plans]`; see [`MemoryUsage`]. Safe to call from any
 /// thread; see [`memory_usage`].
@@ -4334,10 +4438,10 @@ mod tests {
         })
     }
 
-    #[cfg(feature = "ffm-execute-plan")]
+    #[cfg(not(feature = "jni-api"))]
     use super::ffm::comet_execute_plan_v1;
 
-    #[cfg(feature = "ffm-execute-plan")]
+    #[cfg(not(feature = "jni-api"))]
     #[test]
     fn ffm_execute_plan_exports_batches_then_eof() {
         let _guard = serial();
@@ -4362,7 +4466,7 @@ mod tests {
         assert_eq!(values, (0..10).collect::<Vec<i64>>());
     }
 
-    #[cfg(feature = "ffm-execute-plan")]
+    #[cfg(not(feature = "jni-api"))]
     #[test]
     fn ffm_execute_plan_rejects_bad_slots_before_advancing() {
         let _guard = serial();
@@ -4392,7 +4496,7 @@ mod tests {
         release_plan(ctx, &mut |_| Ok(())).unwrap();
     }
 
-    #[cfg(feature = "ffm-execute-plan")]
+    #[cfg(not(feature = "jni-api"))]
     #[test]
     fn ffm_execute_plan_returns_panics_as_owned_errors() {
         let _guard = serial();

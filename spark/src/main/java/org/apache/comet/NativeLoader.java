@@ -37,8 +37,10 @@ import static org.apache.comet.Constants.LOG_CONF_NAME;
 import static org.apache.comet.Constants.LOG_CONF_PATH;
 import static org.apache.comet.Constants.LOG_LEVEL_ENV;
 
-/** Base class for JNI bindings. MUST be inherited by all classes that introduce JNI APIs. */
-public abstract class NativeBase {
+/** Shared native library lifecycle for both bindings. */
+final class NativeLoader {
+  private NativeLoader() {}
+
   static final String ARROW_UNSAFE_MEMORY_ACCESS = "arrow.enable_unsafe_memory_access";
   static final String ARROW_NULL_CHECK_FOR_GET = "arrow.enable_null_check_for_get";
 
@@ -46,27 +48,28 @@ public abstract class NativeBase {
   private static final String NATIVE_LIB_NAME = "comet";
 
   private static final String libraryToLoad = System.mapLibraryName(NATIVE_LIB_NAME);
-  private static boolean loaded = false;
+  static volatile boolean loaded;
   // The bundled libcomet this class loader unpacked and loaded, or null. Unlike `loaded`, never
   // reset: unpacking it again yields a new temporary file, which the JVM loads as a second
-  // library with its own uninitialized native state, and JNI methods can then bind to either copy.
+  // library with its own uninitialized native state, and methods can then bind to either copy.
   private static File bundledLibrary = null;
   private static volatile Throwable loadErr = null;
   private static final String searchPattern = "libcomet-";
   private static final AtomicBoolean released = new AtomicBoolean(false);
 
-  static {
+  static void initialize() {
     try {
       load();
     } catch (Throwable th) {
       LOG.warn("Failed to load comet library", th);
       // logging may not be initialized yet, so also write to stderr
       System.err.println("Failed to load comet library: " + th.getMessage());
+      loaded = false;
       loadErr = th;
     }
   }
 
-  public static synchronized boolean isLoaded() throws Throwable {
+  static boolean isLoaded() throws Throwable {
     if (loadErr != null) {
       throw loadErr;
     }
@@ -74,16 +77,16 @@ public abstract class NativeBase {
   }
 
   // Only for testing
-  static synchronized void setLoaded(boolean b) {
+  static void setLoaded(boolean b) {
     loaded = b;
   }
 
   // Only for testing
-  static synchronized File bundledLibrary() {
+  static File bundledLibrary() {
     return bundledLibrary;
   }
 
-  static synchronized void load() {
+  static void load() {
     if (loaded) {
       return;
     }
@@ -165,7 +168,7 @@ public abstract class NativeBase {
 
       LOG.info("Using {} for native library logging", logConfPath);
     }
-    init(logConfPath, logLevel);
+    NativeBase.init(logConfPath, logLevel);
   }
 
   /**
@@ -176,7 +179,8 @@ public abstract class NativeBase {
   private static void warnOnTzdataMismatch() {
     try {
       String warning =
-          tzdataMismatchWarning(getTzdataVersion(), ZoneRulesProvider.getVersions("UTC").lastKey());
+          tzdataMismatchWarning(
+              NativeBase.getTzdataVersion(), ZoneRulesProvider.getVersions("UTC").lastKey());
       if (warning != null) {
         LOG.warn(warning);
       }
@@ -308,126 +312,9 @@ public abstract class NativeBase {
     return "/" + packagePrefix + "/" + os.name + "/" + arch() + "/" + libraryToLoad;
   }
 
-  /**
-   * Initialize the native library through JNI.
-   *
-   * @param logConfPath location to the native log configuration file
-   */
-  static native void init(String logConfPath, String logLevel);
-
-  private static native boolean nativeSupportsPythonUdf();
-
-  /** Whether this native library was built with the in-process Python UDF feature. */
-  public static boolean supportsPythonUdf() {
-    if (!loaded) {
-      return false;
-    }
-    try {
-      return nativeSupportsPythonUdf();
-    } catch (UnsatisfiedLinkError ignored) {
-      return false;
+  static void releaseNative() throws Throwable {
+    if (NativeBase.isLoaded() && released.compareAndSet(false, true)) {
+      NativeBase.release();
     }
   }
-
-  private static native String nativePythonUdfVersion();
-
-  /**
-   * The {@code major.minor} version of the embedded Python interpreter that runs native Arrow UDFs,
-   * or an empty string when this native library lacks the in-process Python UDF feature.
-   */
-  public static String pythonUdfVersion() {
-    if (!supportsPythonUdf()) {
-      return "";
-    }
-    try {
-      return nativePythonUdfVersion();
-    } catch (UnsatisfiedLinkError ignored) {
-      return "";
-    }
-  }
-
-  /** Release native resources through JNI */
-  static native void release();
-
-  /** Release native resources */
-  public static void releaseNative() throws Throwable {
-    if (!isLoaded()) {
-      return;
-    }
-
-    if (released.compareAndSet(false, true)) {
-      release();
-    }
-  }
-
-  /**
-   * Check if a specific feature is enabled in the native library.
-   *
-   * @param featureName The name of the feature to check (e.g., "jemalloc", "hdfs-opendal")
-   * @return true if the feature is enabled, false otherwise
-   */
-  public static native boolean isFeatureEnabled(String featureName);
-
-  /**
-   * Check whether Comet's native object_store layer can open the given URL (i.e. the scan would be
-   * natively readable rather than failing at execution with "Unable to recognise URL"). This is the
-   * authoritative answer from object_store's own parser, so the JVM planner never has to hardcode
-   * (and drift from) the set of supported schemes.
-   *
-   * <p>The parser validates the path as well as the scheme, so a recognized scheme carrying a key
-   * object_store forbids (e.g. a directory name containing a newline) also returns false. Callers
-   * that want a path-independent answer must pass a synthetic scheme-only URL.
-   *
-   * @param url a fully-qualified URL to check (e.g. "s3://bucket/path")
-   * @return true if object_store can construct both a store and an object key for this URL
-   */
-  public static native boolean isObjectStoreSchemeSupported(String url);
-
-  /**
-   * The version of the IANA timezone database that native code uses, such as "2025b".
-   *
-   * @return the version compiled into libcomet
-   */
-  public static native String getTzdataVersion();
-
-  /**
-   * The comma-joined URL schemes the native Iceberg storage factory can open, for reads ({@code
-   * forWrite} false) or writes ({@code forWrite} true). This is the authoritative list the JVM
-   * Iceberg scan and write gates load, so the planner never hardcodes (and drifts from) the set the
-   * native factory actually builds. Opt-in S3-compliant alias schemes are not included; the JVM
-   * adds them from {@code fs.comet.s3Compliant.schemes}.
-   *
-   * @param forWrite true for the write path's schemes, false for the scan path's
-   * @return the supported schemes joined by commas, e.g. "file,memory,gs,s3,s3a"
-   */
-  public static native String icebergStorageSchemes(boolean forWrite);
-
-  /**
-   * For tests: builds the Iceberg {@code FileIO} a read of {@code referencePath} with these catalog
-   * properties uses, and keeps it in the native {@code FileIO} cache as a read would. Building it
-   * registers the configured S3 credential provider and makes no storage request.
-   *
-   * @param referencePath the table metadata file the read would open
-   * @param catalogName the catalog name, which is the provider's dispatch key
-   * @param keys the catalog property keys
-   * @param values the catalog property values, in the order of {@code keys}
-   */
-  public static native void loadIcebergFileIOForTesting(
-      String referencePath, String catalogName, String[] keys, String[] values);
-
-  /** For tests: drops every cached Iceberg {@code FileIO}, releasing the providers they hold. */
-  public static native void clearIcebergFileIOCacheForTesting();
-
-  /**
-   * Why the native scan cannot build its ABFS object store for {@code url} from the given object
-   * store options, or null when it can. This runs the store construction the scan itself runs, so
-   * the planner falls back on exactly the configurations native rejects rather than a copy of its
-   * rules. Building the store makes no request, and the message names option keys, never values.
-   *
-   * @param url an {@code abfs} or {@code abfss} URL naming the container and account
-   * @param keys the option keys, as produced by {@code AbfsAuthResolver.toOptions}
-   * @param values the option values, in the order of {@code keys}
-   * @return the reason the store cannot be built, or null
-   */
-  public static native String abfsStoreError(String url, String[] keys, String[] values);
 }

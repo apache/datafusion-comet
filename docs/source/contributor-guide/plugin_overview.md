@@ -174,7 +174,7 @@ shuffle is read as batches through `ScanExec`. The Parquet, Iceberg, CSV, and Te
 
 `CometNativeExec` creates a `CometExecIterator` and applies this iterator to the input RDD
 partitions. The iterator requests each Arrow batch through `Native.executePlan` by default or through the
-[optional Java 25 batch binding](ffi.md#optional-java-25-batch-binding). Both bindings import the result
+[optional Java 25 FFM bindings](ffi.md#java-25-bindings). Both bindings import the result
 into the JVM through the Arrow C Data Interface.
 
 ## Shuffle

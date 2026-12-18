@@ -17,9 +17,11 @@ specific language governing permissions and limitations
 under the License.
 -->
 
-# datafusion-comet-jni-bridge: JNI Bridge
+# datafusion-comet-jni-bridge: JVM bridge
 
-This crate provides the JNI interaction layer for Apache DataFusion Comet and is maintained as part of the
-[Apache DataFusion Comet] subproject.
+This crate connects [Apache DataFusion Comet] to the JVM. The default `jni-api`
+feature uses JNI. The Java 25 FFM profile disables that feature and uses opaque
+object handles and a registered upcall stub. See the [FFI guide](../../docs/source/contributor-guide/ffi.md#java-25-bindings)
+for build and test instructions.
 
 [Apache DataFusion Comet]: https://github.com/apache/datafusion-comet/

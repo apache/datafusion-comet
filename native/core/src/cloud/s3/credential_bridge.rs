@@ -20,13 +20,15 @@
 //! (Iceberg via `opendal`). See `docs/source/contributor-guide/s3-credential-provider-design.md`.
 
 use crate::execution::operators::ExecutionError;
+use crate::jvm_bridge::bindings::objects::{
+    Global, JFieldID, JObject, JObjectArray, JString, JValue,
+};
+use crate::jvm_bridge::bindings::signature::{Primitive, ReturnType};
+use crate::jvm_bridge::bindings::strings::JNIString;
+use crate::jvm_bridge::bindings::sys::jint;
 use crate::jvm_bridge::{jni_new_global_ref, jni_static_call, JVMClasses};
 use async_trait::async_trait;
 use iceberg_storage_opendal::AwsCredential as IcebergAwsCredential;
-use jni::objects::{Global, JFieldID, JObject, JObjectArray, JString, JValue};
-use jni::signature::{Primitive, ReturnType};
-use jni::strings::JNIString;
-use jni::sys::jint;
 use log::warn;
 use object_store::aws::AwsCredential;
 use object_store::CredentialProvider;
@@ -492,7 +494,7 @@ fn ensure_initialized(
 /// Construct a `java.util.HashMap<String,String>` and populate it. Called once per bridge at
 /// construction, so per-call HashMap/put cost stays off the hot path.
 fn build_java_string_map<'a>(
-    env: &mut jni::Env<'a>,
+    env: &mut crate::jvm_bridge::bindings::Env<'a>,
     map: &HashMap<String, String>,
 ) -> Result<JObject<'a>, ExecutionError> {
     let hashmap_class = env
@@ -501,15 +503,17 @@ fn build_java_string_map<'a>(
     let ctor = env
         .get_method_id(
             &hashmap_class,
-            jni::jni_str!("<init>"),
-            jni::jni_sig!("(I)V"),
+            crate::jvm_bridge::bindings::jni_str!("<init>"),
+            crate::jvm_bridge::bindings::jni_sig!("(I)V"),
         )
         .map_err(|e| ExecutionError::GeneralError(format!("HashMap.<init>(I): {e}")))?;
     let put = env
         .get_method_id(
             &hashmap_class,
-            jni::jni_str!("put"),
-            jni::jni_sig!("(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"),
+            crate::jvm_bridge::bindings::jni_str!("put"),
+            crate::jvm_bridge::bindings::jni_sig!(
+                "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"
+            ),
         )
         .map_err(|e| ExecutionError::GeneralError(format!("HashMap.put: {e}")))?;
     let initial_capacity = JValue::Int(map.len() as jint);
@@ -633,7 +637,7 @@ fn unknown_expiry(mode: AccessMode) -> Duration {
 }
 
 fn read_required_string(
-    env: &mut jni::Env,
+    env: &mut crate::jvm_bridge::bindings::Env,
     instance: &JObject,
     field: JFieldID,
     name: &str,
@@ -643,7 +647,7 @@ fn read_required_string(
 }
 
 fn read_optional_string(
-    env: &mut jni::Env,
+    env: &mut crate::jvm_bridge::bindings::Env,
     instance: &JObject,
     field: JFieldID,
 ) -> Result<Option<String>, ExecutionError> {

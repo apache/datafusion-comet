@@ -110,8 +110,6 @@ class CometExecIterator(
   private val memoryMXBean = ManagementFactory.getMemoryMXBean
   private val nativeLib = new Native()
   private val nativeUtil = new NativeUtil()
-  // Choose once per iterator. Retrying a failed batch through JNI could advance the plan twice.
-  private val useFfm = java.lang.Boolean.getBoolean("comet.exec.ffm.enabled")
   private var binding: BatchBinding = _
   private val taskAttemptId = TaskContext.get().taskAttemptId()
   private val taskCPUs = TaskContext.get().cpus().toLong
@@ -264,25 +262,13 @@ class CometExecIterator(
       val result = withTrace(
         s"getNextBatch[JVM] stage=${ctx.stageId()}",
         tracingEnabled, {
-          if (useFfm) {
-            if (binding == null) {
-              binding = BatchBinding.open(numOutputCols)
-            }
-            nativeUtil.getNextBatchFromStructs(
-              numOutputCols,
-              (arrays, schemas) =>
-                binding.execute(ctx.stageId(), partitionIndex, plan, arrays, schemas))
-          } else {
-            nativeUtil.getNextBatch(
-              numOutputCols,
-              (arrayAddrs, schemaAddrs) =>
-                nativeLib.executePlan(
-                  ctx.stageId(),
-                  partitionIndex,
-                  plan,
-                  arrayAddrs,
-                  schemaAddrs))
+          if (binding == null) {
+            binding = new BatchBinding(nativeLib, numOutputCols)
           }
+          nativeUtil.getNextBatchFromStructs(
+            numOutputCols,
+            (arrays, schemas) =>
+              binding.execute(ctx.stageId(), partitionIndex, plan, arrays, schemas))
         })
 
       if (tracingEnabled) {

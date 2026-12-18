@@ -15,10 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use jni::{
+use crate::bindings::{
     errors::Result as JniResult,
     objects::{JClass, JMethodID},
-    signature::RuntimeMethodSignature,
     signature::{Primitive, ReturnType},
     strings::JNIString,
     Env,
@@ -41,26 +40,24 @@ impl<'a> CometMetricNode<'a> {
 
     pub fn new(env: &mut Env<'a>) -> JniResult<CometMetricNode<'a>> {
         let class = env.find_class(JNIString::new(Self::JVM_CLASS))?;
-        let get_child_node_sig =
-            RuntimeMethodSignature::from_str(format!("(I)L{};", Self::JVM_CLASS))?;
 
         Ok(CometMetricNode {
             method_get_child_node: env.get_method_id(
                 JNIString::new(Self::JVM_CLASS),
-                jni::jni_str!("getChildNode"),
-                get_child_node_sig.method_signature(),
+                crate::bindings::jni_str!("getChildNode"),
+                crate::bindings::jni_sig!("(I)Lorg/apache/spark/sql/comet/CometMetricNode;"),
             )?,
             method_get_child_node_ret: ReturnType::Object,
             method_set: env.get_method_id(
                 JNIString::new(Self::JVM_CLASS),
-                jni::jni_str!("set"),
-                jni::jni_sig!("(Ljava/lang/String;J)V"),
+                crate::bindings::jni_str!("set"),
+                crate::bindings::jni_sig!("(Ljava/lang/String;J)V"),
             )?,
             method_set_ret: ReturnType::Primitive(Primitive::Void),
             method_set_all_from_bytes: env.get_method_id(
                 JNIString::new(Self::JVM_CLASS),
-                jni::jni_str!("set_all_from_bytes"),
-                jni::jni_sig!("([B)V"),
+                crate::bindings::jni_str!("set_all_from_bytes"),
+                crate::bindings::jni_sig!("([B)V"),
             )?,
             method_set_all_from_bytes_ret: ReturnType::Primitive(Primitive::Void),
             class,

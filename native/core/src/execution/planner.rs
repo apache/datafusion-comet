@@ -105,6 +105,7 @@ use datafusion::physical_expr::expressions::Literal;
 use datafusion::physical_expr::LexOrdering;
 use literal::literal_to_scalar;
 
+use crate::jvm_bridge::bindings::objects::{Global, JObject};
 use crate::parquet::parquet_exec::init_datasource_exec;
 use arrow::array::{
     Array, ArrayRef, BinaryBuilder, BooleanArray, Date32Array, Decimal128Array, Float32Array,
@@ -129,7 +130,6 @@ use datafusion_comet_spark_expr::{
     UnboundColumn, WideDecimalBinaryExpr, WideDecimalOp,
 };
 use itertools::Itertools;
-use jni::objects::{Global, JObject};
 use log::warn;
 use num::{BigInt, ToPrimitive};
 use object_store::path::Path;

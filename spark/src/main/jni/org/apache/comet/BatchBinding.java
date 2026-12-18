@@ -22,24 +22,24 @@ package org.apache.comet;
 import org.apache.arrow.c.ArrowArray;
 import org.apache.arrow.c.ArrowSchema;
 
-/** Optional transport for one plan's batch calls. The iterator still owns the plan and output. */
-interface BatchBinding extends AutoCloseable {
-  static BatchBinding open(int columns) {
-    if (Runtime.version().feature() < 25) {
-      throw new IllegalStateException("The Comet FFM binding requires Java 25 or later");
-    }
-    try {
-      return Class.forName("org.apache.comet.FfmBatchBinding")
-          .asSubclass(BatchBinding.class)
-          .getDeclaredConstructor(int.class)
-          .newInstance(columns);
-    } catch (ReflectiveOperationException e) {
-      throw new IllegalStateException("Build Comet with -Pjava25-ffm to use the FFM binding", e);
-    }
+/** The default build passes the struct addresses through JNI. */
+final class BatchBinding implements AutoCloseable {
+  private final Native nativeLib;
+
+  BatchBinding(Native nativeLib, int columns) {
+    this.nativeLib = nativeLib;
   }
 
-  long execute(int stage, int partition, long plan, ArrowArray[] arrays, ArrowSchema[] schemas);
+  long execute(int stage, int partition, long plan, ArrowArray[] data, ArrowSchema[] types) {
+    long[] arrays = new long[data.length];
+    long[] schemas = new long[types.length];
+    for (int i = 0; i < data.length; i++) {
+      arrays[i] = data[i].memoryAddress();
+      schemas[i] = types[i].memoryAddress();
+    }
+    return nativeLib.executePlan(stage, partition, plan, arrays, schemas);
+  }
 
   @Override
-  void close();
+  public void close() {}
 }

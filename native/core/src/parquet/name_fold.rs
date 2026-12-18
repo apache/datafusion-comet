@@ -25,10 +25,10 @@
 //! stops those copies from drifting apart, which is the drift that produced #5495 in the first
 //! place.
 
+use crate::jvm_bridge::bindings::objects::JString;
 use crate::jvm_bridge::{JVMClasses, StringWrapper};
 use arrow::datatypes::SchemaRef;
 use datafusion::common::{DataFusionError, Result as DataFusionResult};
-use jni::objects::JString;
 use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
 

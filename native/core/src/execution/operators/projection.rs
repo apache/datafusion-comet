@@ -19,12 +19,12 @@
 
 use std::sync::Arc;
 
+use crate::jvm_bridge::bindings::objects::{Global, JObject};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
 use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion_comet_proto::spark_operator::Operator;
-use jni::objects::{Global, JObject};
 
 use crate::{
     execution::{
