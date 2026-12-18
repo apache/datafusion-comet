@@ -32,14 +32,14 @@ The following cases are not supported by Comet and always fall back to Spark, re
 The following incompatibilities cause `HllSketchEstimate` to fall back to Spark by default. Set `spark.comet.expression.HllSketchEstimate.allowIncompatible=true` to enable Comet acceleration despite these differences.
 
 - Comet uses a Rust DataSketches port; HLL estimates may differ slightly from Spark.
-- Errors surface as plain Comet execution errors rather than Spark's SparkRuntimeException with condition HLL_INVALID_INPUT_SKETCH_BUFFER (sqlState 22000), so the message and error class differ even though both engines fail.
+- Errors surface as plain Comet execution errors rather than Spark's SparkRuntimeException with condition HLL_INVALID_INPUT_SKETCH_BUFFER (sqlState 22000), so the message and error class differ when both engines fail. Comet may also reject a malformed sketch that Spark reads, such as an HLL_8 image with a register above 63 or a nonzero auxiliary count.
 
 ## HllUnion
 
 The following incompatibilities cause `HllUnion` to fall back to Spark by default. Set `spark.comet.expression.HllUnion.allowIncompatible=true` to enable Comet acceleration despite these differences.
 
 - Comet uses a Rust DataSketches port; HLL sketch bytes and estimates may differ slightly from Spark.
-- Errors surface as plain Comet execution errors rather than Spark's SparkRuntimeException with condition HLL_UNION_DIFFERENT_LG_K / HLL_INVALID_INPUT_SKETCH_BUFFER (sqlState 22000), so the message and error class differ even though both engines fail.
+- Errors surface as plain Comet execution errors rather than Spark's SparkRuntimeException with condition HLL_UNION_DIFFERENT_LG_K / HLL_INVALID_INPUT_SKETCH_BUFFER (sqlState 22000), so the message and error class differ when both engines fail. Comet may also reject a malformed sketch that Spark reads, such as an HLL_8 image with a register above 63 or a nonzero auxiliary count.
 
 The following cases are not supported by Comet and always fall back to Spark, regardless of any `allowIncompatible` setting:
 
