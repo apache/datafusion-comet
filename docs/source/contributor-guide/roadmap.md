@@ -24,18 +24,16 @@ helpful to have a roadmap for some of the major items that require coordination 
 
 ## Window Expressions
 
-Comet runs window operators by default (`spark.comet.exec.window.enabled`). The ranking functions (`rank`,
-`dense_rank`, `row_number`, `percent_rank`, `cume_dist`, `ntile`), value functions (`lag`, `lead`, `nth_value`,
-`first_value`, `last_value`), and the `count`, `min`, `max`, `sum`, and `avg` aggregates are accelerated.
-Remaining work is to close the gaps that still fall back to Spark: statistical aggregates (`stddev`, `variance`,
-`corr`, `covar`) and `collect_list` / `collect_set` as window functions ([#4766]), `RANGE` frames with explicit
-decimal offsets ([#4834]), `first_value` / `last_value` on `RANGE` frames with a literal offset ([#4835]), and
-non-literal `lag` / `lead` default values ([#4268]). See the
+Comet runs window operators by default (`spark.comet.exec.window.enabled`). The ranking functions (`rank`, `dense_rank`,
+`row_number`, `percent_rank`, `cume_dist`, `ntile`), value functions (`lag`, `lead`, `nth_value`, `first_value`,
+`last_value`), and the `count`, `min`, `max`, `sum`, and `avg` aggregates are accelerated. Remaining work is to close
+the gaps that still fall back to Spark: statistical aggregates (`stddev`, `variance`, `corr`, `covar`) as window
+functions, `RANGE` frames with explicit decimal offsets ([#4834]), `first_value` / `last_value` on `RANGE` frames with a
+literal offset ([#4835]), and non-literal `lag` / `lead` default values ([#4268]). See the
 [window function compatibility guide](../user-guide/latest/compatibility/operators.md) for the complete list of
 supported functions, frames, and fallback cases.
 
 [#4268]: https://github.com/apache/datafusion-comet/issues/4268
-[#4766]: https://github.com/apache/datafusion-comet/issues/4766
 [#4834]: https://github.com/apache/datafusion-comet/issues/4834
 [#4835]: https://github.com/apache/datafusion-comet/issues/4835
 
@@ -56,21 +54,24 @@ Spark-compatible.
 Beyond lambda bodies, a number of built-in Spark scalar expressions (some regular expression, JSON, and datetime
 functions, for example) route through the same JVM codegen-dispatch bridge by default, either because their native
 DataFusion or `datafusion-spark` implementation has known semantic differences from Spark, or because no native
-implementation exists yet. The [expression reference] records which expressions are codegen-dispatched today. The
-bridge covers only scalar expressions, so an aggregate function with no Spark-compatible native implementation falls
-back to Spark instead. We're exploring closing these gaps so that more expressions run in Rust by default, which
-would remove JVM round-trips beyond those the lambda work above addresses.
+implementation exists yet. The [expression reference] records which expressions are codegen-dispatched today. The bridge
+covers only scalar expressions, so an aggregate function with no Spark-compatible native implementation falls back to
+Spark instead. The goal is for as many Spark built-in expressions as possible to run in Rust by default, with results
+identical to Spark, which removes JVM round-trips beyond those the lambda work above addresses. The priority order and
+progress are tracked in [#7300].
 
 [expression reference]: ../user-guide/latest/expressions.md
+[#7300]: https://github.com/apache/datafusion-comet/issues/7300
 
 ## Iceberg Table Format V3 Support
 
 Comet's native Iceberg scans read V3 tables, including encrypted tables ([#4991]) and tables with deletion vectors
-([#5853]). We want to add the remaining V3 features so that these scans don't fall back to Spark: row lineage
-metadata columns, column default values, and the new V3 types (`variant`, `geometry`, `geography`, and `unknown`).
-The work is tracked in [#3376], and upstream `iceberg-rust` support in [iceberg-rust #2411]. Native Iceberg scans
-read HDFS-backed tables through iceberg-rust's experimental `hdfs-native` backend, but fall back to Spark on clusters
-with Kerberos, because that backend cannot authenticate with delegation tokens yet.
+([#5853]). We want to add the remaining V3 features so that these scans don't fall back to Spark: column default values
+and the new V3 types (`variant`, `geometry`, `geography`, and `unknown`). Native Iceberg writes also fall back for
+writes that carry row lineage columns. The work is tracked in [#3376], and upstream `iceberg-rust` support in
+[iceberg-rust #2411]. Native Iceberg scans read HDFS-backed tables through iceberg-rust's experimental `hdfs-native`
+backend, but fall back to Spark on clusters with Kerberos, because that backend cannot authenticate with delegation
+tokens yet.
 
 [#3376]: https://github.com/apache/datafusion-comet/issues/3376
 [#4991]: https://github.com/apache/datafusion-comet/pull/4991
@@ -79,23 +80,30 @@ with Kerberos, because that backend cannot authenticate with delegation tokens y
 
 ## TPC-H and TPC-DS Performance
 
-Comet already delivers substantial speedups over vanilla Spark on TPC-H and TPC-DS; we publish per-query
-results for [TPC-DS] with each release. An independent [AWS Labs benchmark] comparing Comet 0.16.0 with
-Gluten 1.6.0 on a 3TB TPC-DS workload found that the two accelerators deliver similar overall performance. Increasing
-the speedup further and closing the remaining per-query gaps is an ongoing focus, tracked under [#2004] (TPC-H) and
-[#2551] (TPC-DS).
+We publish per-query [TPC-DS] results with each release. In the 1.2.0 results, Comet ran all 103 queries 2.0x faster
+than Spark. Increasing the speedup further and closing the remaining per-query gaps is an ongoing focus, tracked under
+[#2004] (TPC-H) and [#2551] (TPC-DS). At larger scale, [#7864] tracks closing the gap with the fastest Spark
+accelerators on 10 TB TPC-DS runs, covering plans, joins, memory, and scan tasks.
 
 [TPC-DS]: benchmark-results/tpc-ds.md
-[AWS Labs benchmark]: https://awslabs.github.io/data-on-eks/docs/benchmarks/spark-gluten-velox-comet-benchmark
 [#2004]: https://github.com/apache/datafusion-comet/issues/2004
 [#2551]: https://github.com/apache/datafusion-comet/issues/2551
+[#7864]: https://github.com/apache/datafusion-comet/issues/7864
+
+## Native Scan I/O on Object Stores
+
+Native Parquet, Delta, and Iceberg scans can spend much of their time waiting on storage such as S3. [#7859] tracks
+measuring that wait and then reducing it, for example by reading the next row group ahead while the current one is
+decoded. Each change is measured on its own against TPC-DS in S3, so that its effect can be attributed.
+
+[#7859]: https://github.com/apache/datafusion-comet/issues/7859
 
 ## Upstream Work in DataFusion
 
-A growing number of Spark-compatible expressions live in the `datafusion-spark` crate in the core DataFusion
-repository. Comet is migrating its expression implementations to that crate so that they can be shared by other
-DataFusion-based projects, and has wired up nearly every function that crate provides ([#4150]). Improvements to
-core DataFusion operators (joins, aggregates, window) made in support of Comet also benefit the wider ecosystem.
+A growing number of Spark-compatible expressions live in the `datafusion-spark` crate in the core DataFusion repository.
+Comet is migrating its expression implementations to that crate so that they can be shared by other DataFusion-based
+projects, and has wired up the functions that crate provides ([#4150]). Improvements to core DataFusion operators
+(joins, aggregates, window) made in support of Comet also benefit the wider ecosystem.
 
 [#4150]: https://github.com/apache/datafusion-comet/issues/4150
 
@@ -111,16 +119,19 @@ joins with hash joins by default. A design for spilling in DataFusion's `HashJoi
 [#2545]: https://github.com/apache/datafusion-comet/issues/2545
 [datafusion #24768]: https://github.com/apache/datafusion/issues/24768
 
-## Java/Scala UDF Support
+## UDF Support
 
-Spark users frequently define custom UDFs in Java or Scala. Comet now dispatches scalar `ScalaUDF` expressions
-through a JVM codegen bridge (`CometScalaUDF`) instead of always falling back to Spark. Aggregate UDFs, table
-UDFs/generators, Hive `GenericUDF`/`SimpleUDF`, and Python UDFs other than `mapInArrow` and `mapInPandas` still fall
-back to Spark entirely; Comet's support for those two Python APIs is experimental and disabled by default ([#4234]).
-Extending the codegen-dispatch approach to cover these remaining categories will reduce fallbacks further and
-allow more queries to run end-to-end in Comet.
+Comet dispatches scalar `ScalaUDF` expressions, from Scala or Java, through a JVM codegen bridge (`CometScalaUDF`)
+instead of falling back to Spark. Comet also has experimental support, disabled by default, for three other kinds of
+UDF: the `mapInArrow` and `mapInPandas` Python APIs ([#4234]), Spark 4.1+ scalar `@arrow_udf` Python functions run in
+Rust through PyO3 ([#6130]), and scalar UDFs written in Rust and loaded from a shared library ([#4459]). Aggregate UDFs,
+table UDFs and generators, Hive `GenericUDF` and `SimpleUDF`, and Python `@udf` and `@pandas_udf` functions still fall
+back to Spark. Covering these remaining categories will reduce fallbacks further and allow more queries to run end to
+end in Comet.
 
 [#4234]: https://github.com/apache/datafusion-comet/pull/4234
+[#4459]: https://github.com/apache/datafusion-comet/pull/4459
+[#6130]: https://github.com/apache/datafusion-comet/pull/6130
 
 ## Memory Management Improvements
 
@@ -138,14 +149,14 @@ enabled by default ([#1625]).
 
 ## Iceberg Table Writes
 
-Comet can write Iceberg tables in Rust, controlled by one setting, `spark.comet.write.iceberg.enabled`, which is
-off by default. Comet splits Spark's Iceberg V2 write operator into separate writer and committer operators, so the
-query feeding the write becomes visible to AQE and to Comet's columnar rules ([#4658]), and delegates each task's
-Parquet write to `iceberg-rust` when the write passes an eligibility check ([#5361]); writes that don't pass keep
-Iceberg Java's writer. Merge-on-read writes keep Spark's write operator until the native writer can write them
-([#6240]). The remaining work toward the original goal of [#4322], an ETL job that runs end to end in native code,
-is tracked in [#5649]: correctness fixes, failure handling that matches Iceberg Java, broader coverage, and enabling
-the setting by default ([#5644]). See [Iceberg Writes](iceberg-writes.md) for how the write path works.
+Comet can write Iceberg tables in Rust, controlled by one setting, `spark.comet.write.iceberg.enabled`, which is off by
+default. Comet splits Spark's Iceberg V2 write operator into separate writer and committer operators, so the query
+feeding the write becomes visible to AQE and to Comet's columnar rules ([#4658]), and delegates each task's Parquet
+write to `iceberg-rust` when the write passes an eligibility check ([#5361]); writes that don't pass keep Iceberg Java's
+writer. Merge-on-read writes keep Spark's write operator until the native writer can write them ([#6240]). The remaining
+work toward the original goal of [#4322], an ETL job that runs end to end in native code, is tracked in [#5649]:
+correctness fixes, failure handling that matches Iceberg Java, broader coverage, and enabling the setting by default
+([#5644], planned for 1.3.0 in [#7293]). See [Iceberg Writes](iceberg-writes.md) for how the write path works.
 
 [#4322]: https://github.com/apache/datafusion-comet/issues/4322
 [#4658]: https://github.com/apache/datafusion-comet/pull/4658
@@ -153,22 +164,45 @@ the setting by default ([#5644]). See [Iceberg Writes](iceberg-writes.md) for ho
 [#5644]: https://github.com/apache/datafusion-comet/issues/5644
 [#5649]: https://github.com/apache/datafusion-comet/issues/5649
 [#6240]: https://github.com/apache/datafusion-comet/issues/6240
+[#7293]: https://github.com/apache/datafusion-comet/issues/7293
 
 ## Delta Lake Support
 
-Comet currently supports Spark's built-in file formats and Iceberg, but not Delta Lake ([#174]). The plugin boundary
-for an out-of-tree Delta module has landed in inert, gated slices ([#4700], [#4952]), and two read paths build on
-it. In the first, which is in review, delta-spark plans the scan and Comet's native Parquet reader executes it,
-applying deletion vectors inside the scan; it ships as an opt-in contrib module ([#5365]). The second, still a
-draft, is a full native Delta scan built on `delta-kernel-rs` ([#4366]). [#5411] proposes converging the two into
-one plugin, with the Parquet path as the default and the kernel path covering what it can't express yet, such as
-change data feed. Generalizing Comet's scan-side APIs so that Delta and other non-Iceberg data sources can plug in
-more easily is tracked as a Table Provider API abstraction ([#4706]).
+Comet can run DSv1 Delta Lake scans through its native Parquet reader, applying deletion vectors inside the scan
+([#5365]). delta-spark plans the scan, and the support ships as an opt-in contrib module that no release publishes yet.
+See [Delta Lake](../user-guide/latest/delta.md). It builds on the plugin boundary for out-of-tree scan modules ([#4700],
+[#4952]). A full native Delta scan built on `delta-kernel-rs` ([#4366]) was closed without being merged. Generalizing
+Comet's scan-side APIs so that Delta and other data sources can plug in more easily is tracked as a Table Provider API
+abstraction ([#4706]).
 
-[#174]: https://github.com/apache/datafusion-comet/issues/174
 [#4366]: https://github.com/apache/datafusion-comet/pull/4366
 [#4700]: https://github.com/apache/datafusion-comet/pull/4700
 [#4706]: https://github.com/apache/datafusion-comet/issues/4706
 [#4952]: https://github.com/apache/datafusion-comet/pull/4952
 [#5365]: https://github.com/apache/datafusion-comet/pull/5365
-[#5411]: https://github.com/apache/datafusion-comet/issues/5411
+
+## Lance and Vortex Scans
+
+Lance and Vortex scans run through their own Spark readers today. Native Lance reads ([#4632]) and native Vortex reads
+([#6070]) are proposed as contrib modules, following the same pattern as Delta: the format's Spark connector plans the
+scan, and a Rust reader in the contrib module produces Arrow batches for the Comet operators above it. A Lance build
+gate has landed ([#5728]).
+
+[#4632]: https://github.com/apache/datafusion-comet/issues/4632
+[#5728]: https://github.com/apache/datafusion-comet/pull/5728
+[#6070]: https://github.com/apache/datafusion-comet/issues/6070
+
+## Variant Support
+
+Comet's native Parquet scan can read top-level `variant` columns as whole values. [#5438] tracks extending `variant`
+support across scans, expressions, and the transfer of `variant` values between the JVM and Rust, including faster
+whole-value reads and Rust implementations of the `variant` expressions.
+
+[#5438]: https://github.com/apache/datafusion-comet/issues/5438
+
+## Spark 4.3 Support
+
+Spark 4.3.0 has been released. [#7519] tracks adding support for it in stages: the build profile and shims, Comet's own
+test suites, Spark's SQL tests, and finally promotion from experimental to supported.
+
+[#7519]: https://github.com/apache/datafusion-comet/issues/7519
