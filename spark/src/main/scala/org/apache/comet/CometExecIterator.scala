@@ -367,6 +367,9 @@ class CometExecIterator(
           currentBatch = null
         }
       }
+      // hasNext may have imported another batch that next() never handed to the consumer.
+      nextBatch.foreach(batch => attempt(batch.close()))
+      nextBatch = None
       attempt(nativeUtil.close())
       shuffleBlockIterators.values.foreach(it => attempt(it.close()))
 
