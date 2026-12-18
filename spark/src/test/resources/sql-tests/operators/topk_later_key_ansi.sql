@@ -226,6 +226,25 @@ SELECT a, dt FROM topk_types ORDER BY a, date_add(dt, 1) LIMIT 3
 query
 SELECT a, s FROM topk_types ORDER BY a, lpad(s, 5) LIMIT 3
 
+-- Calendar DAY extraction and INTERVAL DAY casts can overflow in every mode. No two rows tie
+-- on n, so Spark never evaluates the later key.
+statement
+CREATE TABLE topk_interval_extract(n int) USING parquet
+
+statement
+INSERT INTO topk_interval_extract SELECT /*+ REPARTITION(1) */ * FROM VALUES
+  (106751992), (1) AS t(n)
+
+query expect_fallback(can fail on rows that Spark's ordering skips)
+SELECT n FROM topk_interval_extract
+ORDER BY n, extract(DAY FROM make_interval(0, 0, 0, 2147483647, n))
+LIMIT 1
+
+query expect_fallback(can fail on rows that Spark's ordering skips)
+SELECT n FROM topk_interval_extract
+ORDER BY n, extract(DAY FROM CAST(n AS INTERVAL DAY))
+LIMIT 1
+
 -- Spark adds casts to and from a timestamp quietly, and with ANSI off they give NULL rather
 -- than raise, so these keys stay in Comet
 query
