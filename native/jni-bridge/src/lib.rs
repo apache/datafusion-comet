@@ -15,32 +15,40 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! JNI bridge for Apache DataFusion Comet.
+//! JVM bridge shared by Comet's Rust crates.
 //!
-//! This crate provides the JNI interaction layer used across Comet's native Rust crates.
+//! The standard build uses jni-rs. The Java 25 build uses the same Rust call sites
+//! with opaque handle IDs and a JDK upcall stub. It never receives a JNIEnv.
 
 #![allow(clippy::result_large_err)]
 
-use jni::objects::JClass;
-use jni::{
+use crate::bindings::objects::JClass;
+use crate::bindings::{
     errors::Error,
     objects::{JMethodID, JObject, JString, JThrowable, JValueOwned},
     signature::ReturnType,
-    Env, JavaVM, DEFAULT_LOCAL_FRAME_CAPACITY,
+    Env, JavaVM,
 };
 use once_cell::sync::OnceCell;
 
 use errors::{CometError, CometResult};
 
 pub mod errors;
+#[cfg(feature = "jni-api")]
+pub use jni as bindings;
+#[cfg(not(feature = "jni-api"))]
+#[path = "ffm/mod.rs"]
+pub mod bindings;
 
+#[cfg(feature = "jni-api")]
 enum LocalFrameError<E> {
     Closure(E),
-    Jni(jni::errors::Error),
+    Jni(crate::bindings::errors::Error),
 }
 
-impl<E> From<jni::errors::Error> for LocalFrameError<E> {
-    fn from(source: jni::errors::Error) -> Self {
+#[cfg(feature = "jni-api")]
+impl<E> From<crate::bindings::errors::Error> for LocalFrameError<E> {
+    fn from(source: crate::bindings::errors::Error) -> Self {
         Self::Jni(source)
     }
 }
@@ -63,7 +71,7 @@ macro_rules! jni_map_error {
 #[macro_export]
 macro_rules! jvalues {
     ($($args:expr,)* $(,)?) => {{
-        &[$(jni::objects::JValue::from($args).as_jni()),*] as &[jni::sys::jvalue]
+        &[$( $crate::bindings::objects::JValue::from($args).as_jni()),*] as &[$crate::bindings::sys::jvalue]
     }}
 }
 
@@ -265,40 +273,44 @@ impl JVMClasses<'_> {
             // `Env` except for creating the global references of the classes.
             let env = unsafe { std::mem::transmute::<&mut Env, &'static mut Env>(env) };
 
-            let java_lang_object = env.find_class(jni::jni_str!("java/lang/Object")).unwrap();
+            let java_lang_object = env
+                .find_class(crate::bindings::jni_str!("java/lang/Object"))
+                .unwrap();
             let object_get_class_method = env
                 .get_method_id(
                     &java_lang_object,
-                    jni::jni_str!("getClass"),
-                    jni::jni_sig!("()Ljava/lang/Class;"),
+                    crate::bindings::jni_str!("getClass"),
+                    crate::bindings::jni_sig!("()Ljava/lang/Class;"),
                 )
                 .unwrap();
 
-            let java_lang_class = env.find_class(jni::jni_str!("java/lang/Class")).unwrap();
+            let java_lang_class = env
+                .find_class(crate::bindings::jni_str!("java/lang/Class"))
+                .unwrap();
             let class_get_name_method = env
                 .get_method_id(
                     &java_lang_class,
-                    jni::jni_str!("getName"),
-                    jni::jni_sig!("()Ljava/lang/String;"),
+                    crate::bindings::jni_str!("getName"),
+                    crate::bindings::jni_sig!("()Ljava/lang/String;"),
                 )
                 .unwrap();
 
             let java_lang_throwable = env
-                .find_class(jni::jni_str!("java/lang/Throwable"))
+                .find_class(crate::bindings::jni_str!("java/lang/Throwable"))
                 .unwrap();
             let throwable_get_message_method = env
                 .get_method_id(
                     &java_lang_throwable,
-                    jni::jni_str!("getMessage"),
-                    jni::jni_sig!("()Ljava/lang/String;"),
+                    crate::bindings::jni_str!("getMessage"),
+                    crate::bindings::jni_sig!("()Ljava/lang/String;"),
                 )
                 .unwrap();
 
             let throwable_get_cause_method = env
                 .get_method_id(
                     &java_lang_throwable,
-                    jni::jni_str!("getCause"),
-                    jni::jni_sig!("()Ljava/lang/Throwable;"),
+                    crate::bindings::jni_str!("getCause"),
+                    crate::bindings::jni_sig!("()Ljava/lang/Throwable;"),
                 )
                 .unwrap();
 
@@ -346,7 +358,7 @@ impl JVMClasses<'_> {
     /// Callers must return only Rust values (e.g. `Vec`, `ArrayRef`, scalars);
     /// returning a raw JNI local reference will produce a dangling reference
     /// after the frame is popped. Panic safety is guaranteed by
-    /// `jni::Env::with_local_frame`, which pops the frame even on unwinding.
+    /// `crate::bindings::Env::with_local_frame`, which pops the frame even on unwinding.
     pub fn with_env<T, E, F>(f: F) -> Result<T, E>
     where
         F: FnOnce(&mut Env) -> Result<T, E>,
@@ -359,15 +371,18 @@ impl JVMClasses<'_> {
                 "JVMClasses::with_env: there is no JVM in this process".to_string(),
             ))
         })?;
+        #[cfg(not(feature = "jni-api"))]
+        return f(&mut java_vm.frame());
+        #[cfg(feature = "jni-api")]
         unsafe {
-            let mut scope = jni::ScopeToken::default();
+            let mut scope = crate::bindings::ScopeToken::default();
             let mut guard = java_vm
                 .attach_current_thread_guard(Default::default, &mut scope)
                 .map_err(CometError::from)
                 .map_err(E::from)?;
             guard
                 .borrow_env_mut()
-                .with_local_frame(DEFAULT_LOCAL_FRAME_CAPACITY, |env| {
+                .with_local_frame(crate::bindings::DEFAULT_LOCAL_FRAME_CAPACITY, |env| {
                     f(env).map_err(LocalFrameError::Closure)
                 })
                 .map_err(|err| match err {
@@ -431,7 +446,13 @@ fn get_throwable_message(
     env: &mut Env,
     jvm_classes: &JVMClasses,
     throwable: &JThrowable,
+    depth: usize,
 ) -> CometResult<String> {
+    // Throwable causes may form a cycle. Bound diagnostic rendering on worker
+    // threads and keep the original throwable for the error handoff.
+    if depth == 16 {
+        return Ok("[cause chain truncated]".to_owned());
+    }
     unsafe {
         let message: JString = env
             .call_method_unchecked(
@@ -460,7 +481,7 @@ fn get_throwable_message(
 
         if !cause.is_null() {
             let cause_class_name = get_throwable_class_name(env, jvm_classes, &cause)?;
-            let cause_message = get_throwable_message(env, jvm_classes, &cause)?;
+            let cause_message = get_throwable_message(env, jvm_classes, &cause, depth + 1)?;
             Ok(format!(
                 "{message_str}\nCaused by: {cause_class_name}: {cause_message}"
             ))
@@ -477,7 +498,7 @@ fn get_throwable_message(
 pub fn convert_exception(env: &mut Env, throwable: &JThrowable) -> CometResult<CometError> {
     let cache = JVMClasses::get();
     let exception_class_name_str = get_throwable_class_name(env, cache, throwable)?;
-    let message_str = get_throwable_message(env, cache, throwable)?;
+    let message_str = get_throwable_message(env, cache, throwable, 0)?;
 
     Ok(CometError::JavaException {
         class: exception_class_name_str,

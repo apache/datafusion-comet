@@ -20,7 +20,7 @@ use std::sync::{
     Arc,
 };
 
-use jni::objects::{Global, JObject};
+use crate::jvm_bridge::bindings::objects::{Global, JObject};
 use log::warn;
 
 use crate::{errors::CometResult, jvm_bridge::JVMClasses};

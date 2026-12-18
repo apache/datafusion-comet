@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use jni::{
+use crate::bindings::{
     errors::Result as JniResult,
     objects::{JClass, JMethodID},
     signature::{Primitive, ReturnType},
@@ -46,13 +46,13 @@ impl<'a> CometTaskMemoryManager<'a> {
             class,
             method_acquire_memory: env.get_method_id(
                 JNIString::new(Self::JVM_CLASS),
-                jni::jni_str!("acquireMemory"),
-                jni::jni_sig!("(J)J"),
+                crate::bindings::jni_str!("acquireMemory"),
+                crate::bindings::jni_sig!("(J)J"),
             )?,
             method_release_memory: env.get_method_id(
                 JNIString::new(Self::JVM_CLASS),
-                jni::jni_str!("releaseMemory"),
-                jni::jni_sig!("(J)V"),
+                crate::bindings::jni_str!("releaseMemory"),
+                crate::bindings::jni_sig!("(J)V"),
             )?,
             method_acquire_memory_ret: ReturnType::Primitive(Primitive::Long),
             method_release_memory_ret: ReturnType::Primitive(Primitive::Void),

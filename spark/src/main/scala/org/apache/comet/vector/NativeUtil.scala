@@ -189,14 +189,19 @@ class NativeUtil extends AutoCloseable {
    */
   def getNextBatch(
       numOutputCols: Int,
-      func: (Array[Long], Array[Long]) => Long): Option[ColumnarBatch] = {
+      func: (Array[Long], Array[Long]) => Long): Option[ColumnarBatch] =
+    getNextBatchFromStructs(
+      numOutputCols,
+      (arrays, schemas) => func(arrays.map(_.memoryAddress()), schemas.map(_.memoryAddress())))
+
+  private[comet] def getNextBatchFromStructs(
+      numOutputCols: Int,
+      func: (Array[ArrowArray], Array[ArrowSchema]) => Long): Option[ColumnarBatch] = {
     val (arrays, schemas) = allocateArrowStructs(numOutputCols)
 
     val result =
       try {
-        val arrayAddrs = arrays.map(_.memoryAddress())
-        val schemaAddrs = schemas.map(_.memoryAddress())
-        func(arrayAddrs, schemaAddrs)
+        func(arrays, schemas)
       } catch {
         case failure: Throwable =>
           // Native may have populated some fields before failing. Their C release callbacks own

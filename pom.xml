@@ -1290,7 +1290,10 @@ under the License.
             <java>
               <includes>
                 <include>src/main/java/**/*.java</include>
+                <include>src/main/java25/**/*.java</include>
+                <include>src/main/jni/**/*.java</include>
                 <include>src/test/java/**/*.java</include>
+                <include>src/test/java25/**/*.java</include>
                 <!-- Include spark shim sources; spotless's Java default only covers
                      src/main/java and src/test/java, so build-helper-added dirs are missed. -->
                 <include>src/main/spark-*/**/*.java</include>
@@ -1309,6 +1312,8 @@ under the License.
             <scala>
               <includes>
                 <include>src/main/scala/**/*.scala</include>
+                <include>src/main/java25/**/*.scala</include>
+                <include>src/main/jni/**/*.scala</include>
                 <include>src/test/scala/**/*.scala</include>
                 <include>src/test/celeborn-reflection-compatibility/**/*.scala</include>
                 <!-- Include spark shim sources -->

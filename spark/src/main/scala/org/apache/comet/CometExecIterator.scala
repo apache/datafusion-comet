@@ -110,6 +110,7 @@ class CometExecIterator(
   private val memoryMXBean = ManagementFactory.getMemoryMXBean
   private val nativeLib = new Native()
   private val nativeUtil = new NativeUtil()
+  private var binding: BatchBinding = _
   private val taskAttemptId = TaskContext.get().taskAttemptId()
   private val taskCPUs = TaskContext.get().cpus().toLong
   private val taskMemory = CometExecIterator.taskMemory(TaskContext.get(), id)
@@ -261,11 +262,13 @@ class CometExecIterator(
       val result = withTrace(
         s"getNextBatch[JVM] stage=${ctx.stageId()}",
         tracingEnabled, {
-          nativeUtil.getNextBatch(
+          if (binding == null) {
+            binding = new BatchBinding(nativeLib, numOutputCols)
+          }
+          nativeUtil.getNextBatchFromStructs(
             numOutputCols,
-            (arrayAddrs, schemaAddrs) => {
-              nativeLib.executePlan(ctx.stageId(), partitionIndex, plan, arrayAddrs, schemaAddrs)
-            })
+            (arrays, schemas) =>
+              binding.execute(ctx.stageId(), partitionIndex, plan, arrays, schemas))
         })
 
       if (tracingEnabled) {
@@ -367,6 +370,10 @@ class CometExecIterator(
           currentBatch = null
         }
       }
+      // hasNext may have imported another batch that next() never handed to the consumer.
+      nextBatch.foreach(batch => attempt(batch.close()))
+      nextBatch = None
+      if (binding != null) attempt(binding.close())
       attempt(nativeUtil.close())
       shuffleBlockIterators.values.foreach(it => attempt(it.close()))
 

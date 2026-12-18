@@ -15,11 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::bindings::objects::{Global, JMethodID, JObject, JValue};
+use crate::bindings::signature::{Primitive, ReturnType};
+use crate::bindings::Env;
 use crate::{check_exception, errors::CometError, JVMClasses};
 use datafusion::common::{DataFusionError, Result};
-use jni::objects::{Global, JMethodID, JObject, JValue};
-use jni::signature::{Primitive, ReturnType};
-use jni::Env;
 
 /// OpenJDK's conservative soft array limit; actual JVM limits can vary.
 const MAX_JVM_ARRAY_LENGTH: i32 = i32::MAX - 8;
@@ -88,29 +88,29 @@ impl JavaShufflePartitionPusher {
         let push_method = env
             .get_method_id(
                 &callback_class,
-                jni::jni_str!("pushPartitionData"),
-                jni::jni_sig!("(I[BI)V"),
+                crate::bindings::jni_str!("pushPartitionData"),
+                crate::bindings::jni_sig!("(I[BI)V"),
             )
             .map_err(CometError::from)?;
         let reserve_method = env
             .get_method_id(
                 &callback_class,
-                jni::jni_str!("reservePartitionData"),
-                jni::jni_sig!("(I)V"),
+                crate::bindings::jni_str!("reservePartitionData"),
+                crate::bindings::jni_sig!("(I)V"),
             )
             .map_err(CometError::from)?;
         let release_method = env
             .get_method_id(
                 &callback_class,
-                jni::jni_str!("releasePartitionDataReservation"),
-                jni::jni_sig!("()V"),
+                crate::bindings::jni_str!("releasePartitionDataReservation"),
+                crate::bindings::jni_sig!("()V"),
             )
             .map_err(CometError::from)?;
         let max_frame_method = env
             .get_method_id(
                 &callback_class,
-                jni::jni_str!("maxFrameBytes"),
-                jni::jni_sig!("()I"),
+                crate::bindings::jni_str!("maxFrameBytes"),
+                crate::bindings::jni_sig!("()I"),
             )
             .map_err(CometError::from)?;
         // SAFETY: the cached ID was resolved on this callback class with a no-argument int ABI.
@@ -137,8 +137,8 @@ impl JavaShufflePartitionPusher {
         let max_reservation_method = env
             .get_method_id(
                 &callback_class,
-                jni::jni_str!("maxReservationBytes"),
-                jni::jni_sig!("()I"),
+                crate::bindings::jni_str!("maxReservationBytes"),
+                crate::bindings::jni_sig!("()I"),
             )
             .map_err(CometError::from)?;
         // SAFETY: the ID was resolved on this callback class with a no-argument int ABI.

@@ -21,6 +21,7 @@
 
 use std::sync::Arc;
 
+use crate::jvm_bridge::bindings::objects::{Global, JObject};
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion::{
     common::{NullHandling, UnnestOptions},
@@ -30,7 +31,6 @@ use datafusion::{
 use datafusion_comet_operators::{BatchSplitExec, ExplodeExec};
 use datafusion_comet_proto::spark_operator::Operator;
 use datafusion_comet_spark_expr::ListPositionsExpr;
-use jni::objects::{Global, JObject};
 
 use super::{operator_registry::OperatorBuilder, PhysicalPlanner, PlanCreationResult};
 use crate::{

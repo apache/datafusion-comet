@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use jni::{
+use crate::bindings::{
     errors::Result as JniResult,
     objects::{JClass, JStaticMethodID},
     signature::{Primitive, ReturnType},
@@ -40,8 +40,8 @@ impl<'a> CometUdfBridge<'a> {
         Ok(CometUdfBridge {
             method_evaluate: env.get_static_method_id(
                 JNIString::new(Self::JVM_CLASS),
-                jni::jni_str!("evaluate"),
-                jni::jni_sig!(
+                crate::bindings::jni_str!("evaluate"),
+                crate::bindings::jni_sig!(
                     "(Ljava/lang/String;[J[JJJIIJLorg/apache/spark/TaskContext;Ljava/lang/ClassLoader;)V"
                 ),
             )?,

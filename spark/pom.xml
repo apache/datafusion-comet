@@ -36,6 +36,7 @@ under the License.
   <properties>
     <!-- The only published module: the parent pom skips deploying every module -->
     <maven.deploy.skip>false</maven.deploy.skip>
+    <native.binding.src>jni</native.binding.src>
   </properties>
 
   <dependencies>
@@ -287,6 +288,38 @@ under the License.
   </dependencies>
 
   <profiles>
+    <profile>
+      <id>java25-ffm</id>
+      <properties>
+        <native.binding.src>java25</native.binding.src>
+      </properties>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-shade-plugin</artifactId>
+            <executions>
+              <execution>
+                <id>shade-comet</id>
+                <configuration>
+                  <filters combine.children="append">
+                    <!-- Keep Comet's FFM implementation of the Arrow C Data wrapper. -->
+                    <filter>
+                      <artifact>org.apache.arrow:arrow-c-data</artifact>
+                      <excludes>
+                        <exclude>org/apache/arrow/c/jni/JniWrapper.*</exclude>
+                        <exclude>org/apache/arrow/c/jni/JniLoader.*</exclude>
+                        <exclude>arrow_cdata_jni/**</exclude>
+                      </excludes>
+                    </filter>
+                  </filters>
+                </configuration>
+              </execution>
+            </executions>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
     <profile>
       <!-- Only the contrib build needs the test-jar: contrib/delta-spark reuses CometTestBase
            and the shared test utilities in its suites. Binding it here keeps the jar out of
@@ -750,6 +783,7 @@ under the License.
         <artifactId>maven-shade-plugin</artifactId>
         <executions>
           <execution>
+            <id>shade-comet</id>
             <phase>package</phase>
             <goals>
               <goal>shade</goal>
@@ -897,6 +931,7 @@ under the License.
             </goals>
             <configuration>
               <sources>
+                <source>src/test/${native.binding.src}</source>
                 <source>src/test/${shims.majorVerSrc}</source>
                 <source>src/test/${shims.minorPlusVerSrc}</source>
                 <source>src/test/${shims.spark42PlusVerSrc}</source>
@@ -912,6 +947,7 @@ under the License.
             </goals>
             <configuration>
               <sources>
+                <source>src/main/${native.binding.src}</source>
                 <source>src/main/${shims.majorVerSrc}</source>
                 <source>src/main/${shims.minorPlusVerSrc}</source>
                 <source>src/main/${shims.spark42PlusVerSrc}</source>

@@ -91,7 +91,7 @@ To build Comet with the system allocator instead, turn off the default Cargo fea
 others when you build the native library:
 
 ```console
-cd native && cargo build --release --no-default-features --features hdfs-opendal,delta && cd ..
+cd native && cargo build --release --no-default-features --features jni-api,hdfs-opendal,delta && cd ..
 ./mvnw install -Prelease -DskipTests -Pspark-4.1
 ```
 

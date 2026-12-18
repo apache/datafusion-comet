@@ -27,7 +27,7 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import scala.reflect.ClassTag
 
 import org.apache.arrow.c.ArrowArrayStream
-import org.apache.arrow.memory.RootAllocator
+import org.apache.arrow.memory.{ArrowBuf, RootAllocator}
 import org.apache.arrow.vector.{BigIntVector, VarCharVector}
 import org.apache.arrow.vector.ipc.ArrowReader
 import org.apache.arrow.vector.types.pojo.{ArrowType, Field, Schema}
@@ -941,6 +941,46 @@ class CometExecIteratorLifecycleSuite extends CometTestBase {
 
   private def limitPlanBytes: Array[Byte] =
     CometExecUtils.getLimitNativePlan(Seq(PrettyAttribute("test", LongType)), 100).get.toByteArray
+
+  test("close releases a prefetched batch when the consumer stops after hasNext") {
+    withTaskContext(4900000L) {
+      // LIMIT passes through this buffer. Once the plan releases the input, only an unclosed
+      // output batch could keep it live. Check this buffer rather than a process-wide allocator.
+      var data: ArrowBuf = null
+      val input = CometArrowStream
+        .stream(
+          "prefetched-batch",
+          allocator =>
+            new ArrowReader(allocator) {
+              override protected def readSchema(): Schema =
+                new Schema(java.util.Collections
+                  .singletonList(Field.nullable("test", new ArrowType.Int(64, true))))
+
+              override def loadNextBatch(): Boolean = {
+                if (data != null) return false
+                val root = getVectorSchemaRoot
+                val vector = root.getVector(0).asInstanceOf[BigIntVector]
+                vector.allocateNew(1)
+                vector.set(0, 42L)
+                root.setRowCount(1)
+                data = vector.getDataBuffer
+                true
+              }
+
+              override def bytesRead(): Long = 0L
+              override protected def closeReadSource(): Unit = ()
+            })
+        .next()
+      val iter = iteratorOver(input, limitPlanBytes)
+      try {
+        assert(iter.hasNext)
+        assert(data != null && data.refCnt() > 0)
+      } finally {
+        iter.close()
+      }
+      assert(data.refCnt() == 0, "close left the prefetched output buffer live")
+    }
+  }
 
   test("an input stream native took is released once, when its plan is released") {
     withTaskContext(4600000L) {

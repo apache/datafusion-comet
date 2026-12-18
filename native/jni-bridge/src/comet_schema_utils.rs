@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use jni::{
+use crate::bindings::{
     errors::Result as JniResult,
     objects::{Global, JClass, JStaticMethodID},
     signature::ReturnType,
@@ -51,8 +51,8 @@ impl CometSchemaUtils {
             class,
             method_to_lower_case_root: env.get_static_method_id(
                 JNIString::new(Self::JVM_CLASS),
-                jni::jni_str!("toLowerCaseRoot"),
-                jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/String;"),
+                crate::bindings::jni_str!("toLowerCaseRoot"),
+                crate::bindings::jni_sig!("(Ljava/lang/String;)Ljava/lang/String;"),
             )?,
             method_to_lower_case_root_ret: ReturnType::Object,
         })

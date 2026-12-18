@@ -20,11 +20,11 @@
 
 use std::sync::Arc;
 
+use crate::jvm_bridge::bindings::objects::{Global, JObject};
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion_comet_operators::ExpandExec;
 use datafusion_comet_proto::spark_operator::{self, Operator};
-use jni::objects::{Global, JObject};
 
 use super::{operator_registry::OperatorBuilder, PhysicalPlanner, PlanCreationResult};
 use crate::{

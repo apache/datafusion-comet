@@ -15,8 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use jni::signature::Primitive;
-use jni::{
+use crate::bindings::signature::Primitive;
+use crate::bindings::{
     errors::Result as JniResult,
     objects::{JClass, JMethodID},
     signature::ReturnType,
@@ -52,38 +52,38 @@ impl<'a> CometShuffleBlockIterator<'a> {
             class,
             method_has_next: env.get_method_id(
                 JNIString::new(Self::JVM_CLASS),
-                jni::jni_str!("hasNext"),
-                jni::jni_sig!("()I"),
+                crate::bindings::jni_str!("hasNext"),
+                crate::bindings::jni_sig!("()I"),
             )?,
             method_has_next_ret: ReturnType::Primitive(Primitive::Int),
             method_get_buffer: env.get_method_id(
                 JNIString::new(Self::JVM_CLASS),
-                jni::jni_str!("getBuffer"),
-                jni::jni_sig!("()Ljava/nio/ByteBuffer;"),
+                crate::bindings::jni_str!("getBuffer"),
+                crate::bindings::jni_sig!("()Ljava/nio/ByteBuffer;"),
             )?,
             method_get_buffer_ret: ReturnType::Object,
             method_get_current_block_length: env.get_method_id(
                 JNIString::new(Self::JVM_CLASS),
-                jni::jni_str!("getCurrentBlockLength"),
-                jni::jni_sig!("()I"),
+                crate::bindings::jni_str!("getCurrentBlockLength"),
+                crate::bindings::jni_sig!("()I"),
             )?,
             method_get_current_block_length_ret: ReturnType::Primitive(Primitive::Int),
             method_on_decode_failure: env.get_method_id(
                 JNIString::new(Self::JVM_CLASS),
-                jni::jni_str!("onDecodeFailure"),
-                jni::jni_sig!("(Ljava/lang/String;)V"),
+                crate::bindings::jni_str!("onDecodeFailure"),
+                crate::bindings::jni_sig!("(Ljava/lang/String;)V"),
             )?,
             method_on_decode_failure_ret: ReturnType::Primitive(Primitive::Void),
             method_requires_validation: env.get_method_id(
                 JNIString::new(Self::JVM_CLASS),
-                jni::jni_str!("requiresValidation"),
-                jni::jni_sig!("()Z"),
+                crate::bindings::jni_str!("requiresValidation"),
+                crate::bindings::jni_sig!("()Z"),
             )?,
             method_requires_validation_ret: ReturnType::Primitive(Primitive::Boolean),
             method_inc_records_read: env.get_method_id(
                 JNIString::new(Self::JVM_CLASS),
-                jni::jni_str!("incRecordsRead"),
-                jni::jni_sig!("(J)V"),
+                crate::bindings::jni_str!("incRecordsRead"),
+                crate::bindings::jni_sig!("(J)V"),
             )?,
             method_inc_records_read_ret: ReturnType::Primitive(Primitive::Void),
         })

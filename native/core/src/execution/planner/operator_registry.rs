@@ -22,8 +22,8 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+use crate::jvm_bridge::bindings::objects::{Global, JObject};
 use datafusion_comet_proto::spark_operator::Operator;
-use jni::objects::{Global, JObject};
 
 use super::{PhysicalPlanner, PlanCreationResult};
 use crate::execution::operators::ExecutionError;

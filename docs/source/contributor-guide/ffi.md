@@ -198,15 +198,15 @@ When the JVM needs results from a native plan:
          │ produces RecordBatch
          ▼
 ┌─────────────────┐
-│ prepare_output  │ ── fills one ArrowArray/ArrowSchema pair per column
+│  export_batch   │ ── fills one ArrowArray/ArrowSchema pair per column
 │     (Rust)      │
 └────────┬────────┘
          │ Arrow C Data Interface
          │ (structs allocated by the JVM, filled by the Rust side)
          ▼
 ┌─────────────────┐
-│   NativeUtil    │ ◄─── CometExecIterator calls Native.executePlan
-│  (Scala side)   │      once per batch
+│   NativeUtil    │ ◄─── CometExecIterator requests the next batch
+│  (Scala side)   │      through JNI (default) or Java 25 FFM
 └────────┬────────┘
          │ ColumnarBatch of CometVectors
          ▼
@@ -218,7 +218,7 @@ When the JVM needs results from a native plan:
 
 ### Transfer Process
 
-`CometExecIterator.hasNext` fetches each batch through `NativeUtil.getNextBatch`, with one JNI call per batch:
+By default, `CometExecIterator.hasNext` fetches each batch through `NativeUtil.getNextBatch` with one JNI call.
 
 1. `NativeUtil.getNextBatch` allocates one empty `ArrowArray`/`ArrowSchema` pair per output column from
    `CometArrowAllocator` and passes their memory addresses to
@@ -241,6 +241,54 @@ A [local execution](local-execution.md) query takes the same path through `Local
 `NativeLocal.nextBatch` in place of `Native.executePlan`. `nextBatch` exports the next batch of the query with the same
 `prepare_output`, and so with `move_to_spark`, and returns `-2` while none is ready yet, so that the task can check
 whether it was killed between pulls.
+
+### Java 25 bindings
+
+The default build uses JNI. The optional `java25-ffm` profile selects Java 25's Foreign
+Function and Memory API (FFM) for both directions of the Comet boundary at build time.
+Build the JAR and native library together. Replace the previous Comet JAR on both the
+driver and executors. A second copy earlier on the classpath can load the old bindings.
+
+- `BatchBinding` calls `comet_execute_plan_v1` with a reusable table of Arrow addresses.
+  The plan owns a failed pull's error until the iterator raises it or closes the plan.
+- `FfmDowncalls` resolves the other entry points, including plan creation and release,
+  local execution, shuffle and UDFs. Each call gets an error slot and borrows its
+  object arguments. Rust retains separate handles for objects it needs after return.
+- `FfmCallbacks` registers a process-lived upcall stub with `comet_register_callbacks_v1`.
+  Rust workers use it for JVM access, including input, memory accounting and metrics.
+  Java owns the referenced objects. Rust releases temporary handles when a call ends
+  and transfers a returned object or exception to the caller.
+- `CometCData` implements Arrow C Data release and stream callbacks through FFM.
+  The Java class named `org.apache.arrow.c.jni.JniWrapper` preserves Arrow's binary
+  interface. This profile excludes Arrow’s JNI loader and native libraries.
+- HDFS still uses Hadoop’s `libhdfs` client, which calls Java through JNI internally.
+
+Use a 64-bit JDK 25 and `--enable-native-access=ALL-UNNAMED` on the driver and executors.
+To test this profile from the repository root, run
+
+```shell
+make core PROFILES=-Pspark-4.3,java25-ffm
+JAVA_TOOL_OPTIONS='--enable-native-access=ALL-UNNAMED' \
+  ./mvnw -Pspark-4.3,java25-ffm clean test -Dspotless.check.skip=true \
+  -Dtest=org.apache.comet.FfmCallbacksTest,org.apache.comet.FfmDowncallsTest \
+  -Dsurefire.failIfNoSpecifiedTests=false \
+  -Dsuites='org.apache.comet.vector.CometCDataSuite,org.apache.spark.CometExecIteratorLifecycleSuite'
+```
+
+To build the Rust library directly, run the following from `native/`. Limiting the
+build to the core package prevents Cargo from enabling the default JNI features
+of other workspace members.
+
+```shell
+cargo build -p datafusion-comet --no-default-features --features java25-ffm
+```
+
+When disabling all default features for a smaller JNI build, select
+`--no-default-features --features jni-api`. A build without a binding fails at
+compile time.
+
+The bundled formatter uses compiler APIs that changed in JDK 25.
+Run `./mvnw -Pspark-4.3,java25-ffm spotless:check` with JDK 17.
 
 ### Array Offsets
 

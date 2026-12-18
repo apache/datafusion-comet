@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::jvm_bridge::bindings::objects::{Global, JByteBuffer, JObject};
 use crate::{
     errors::CometError,
     execution::{
@@ -39,7 +40,6 @@ use datafusion::{
 };
 use datafusion_comet_common::cast_and_stamp_schema;
 use futures::{task::AtomicWaker, Stream};
-use jni::objects::{Global, JByteBuffer, JObject};
 use std::{
     pin::Pin,
     sync::{
@@ -207,9 +207,11 @@ impl ShuffleScanExec {
             };
 
             let byte_buffer = unsafe { JByteBuffer::from_raw(env, buffer.into_raw()) };
-            let raw_pointer = env.get_direct_buffer_address(&byte_buffer)?;
-            let length = block_length as usize;
-            let slice: &[u8] = unsafe { std::slice::from_raw_parts(raw_pointer, length) };
+            // The JVM iterator owns the direct buffer until its next call. Validate
+            // the callback length against that buffer before creating a Rust slice.
+            let slice = unsafe {
+                crate::execution::jni_api::shuffle_frame_bytes(env, &byte_buffer, block_length)?
+            };
 
             // Decode the compressed IPC data
             let mut timer = decode_time.timer();

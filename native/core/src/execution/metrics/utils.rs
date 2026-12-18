@@ -17,9 +17,9 @@
 
 use crate::errors::CometError;
 use crate::execution::spark_plan::SparkPlan;
+use crate::jvm_bridge::bindings::{objects::JObject, Env};
 use datafusion::physical_plan::metrics::MetricValue;
 use datafusion_comet_proto::spark_metric::NativeMetricNode;
-use jni::{objects::JObject, Env};
 use prost::Message;
 use std::collections::HashMap;
 use std::sync::Arc;

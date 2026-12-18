@@ -21,11 +21,11 @@ use datafusion::common::{internal_err, ScalarValue};
 use datafusion::logical_expr::ColumnarValue;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion_comet_common::bytes_to_i128;
-use datafusion_comet_jni_bridge::{jni_static_call, BinaryWrapper, JVMClasses, StringWrapper};
-use jni::{
+use datafusion_comet_jni_bridge::bindings::{
     objects::{JByteArray, JString},
     sys::{jboolean, jbyte, jint, jlong, jshort},
 };
+use datafusion_comet_jni_bridge::{jni_static_call, BinaryWrapper, JVMClasses, StringWrapper};
 use std::{
     fmt::{Display, Formatter},
     hash::Hash,

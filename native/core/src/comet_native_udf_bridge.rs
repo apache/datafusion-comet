@@ -22,9 +22,9 @@ use crate::errors::{try_unwrap_or_throw, CometError, CometResult};
 use crate::execution::c_udf::cache::get_or_load;
 use crate::execution::c_udf::loader::LoaderError;
 use crate::execution::c_udf::policy::NativeUdfPolicy;
-use jni::objects::{JClass, JString};
-use jni::sys::jboolean;
-use jni::EnvUnowned;
+use crate::jvm_bridge::bindings::objects::{JClass, JString};
+use crate::jvm_bridge::bindings::sys::jboolean;
+use crate::jvm_bridge::bindings::EnvUnowned;
 
 /// Validate that `library_path` loads and exposes a UDF named
 /// `expected_name`, once `enabled` and `allowed_paths` (the driver's
@@ -35,7 +35,12 @@ use jni::EnvUnowned;
 /// comes from the `CometNativeUDF.register` call itself, and a return type
 /// cannot be reported from here anyway without argument types to resolve
 /// it against.
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(
+    not(feature = "jni-api"),
+    export_name = "comet_CometNativeUdfBridge_validateLibrary_v1"
+)]
+#[allow(non_snake_case)]
 pub extern "system" fn Java_org_apache_comet_udf_CometNativeUdfBridge_validateLibrary(
     e: EnvUnowned,
     _class: JClass,
