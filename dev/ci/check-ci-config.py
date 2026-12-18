@@ -133,6 +133,7 @@ BUILD_JOBS = {
     "iceberg_1_9",
     "iceberg_1_10",
     "iceberg_1_11",
+    "iceberg_1_12",
 }
 
 # The two contrib/UDF gates also run ./mvnw, but consume no shared artifact.
@@ -225,6 +226,7 @@ ROUTING_CASES = [
             "iceberg_1_9",
             "iceberg_1_10",
             "iceberg_1_11",
+            "iceberg_1_12",
             "spark_4_2",
         },
     ),
@@ -245,6 +247,7 @@ ROUTING_CASES = [
             "iceberg_1_9",
             "iceberg_1_10",
             "iceberg_1_11",
+            "iceberg_1_12",
             "pyarrow_udf",
             "spark_4_2",
         },
@@ -266,6 +269,7 @@ ROUTING_CASES = [
             "iceberg_1_9",
             "iceberg_1_10",
             "iceberg_1_11",
+            "iceberg_1_12",
         },
     ),
     (
@@ -284,6 +288,7 @@ ROUTING_CASES = [
             "iceberg_1_9",
             "iceberg_1_10",
             "iceberg_1_11",
+            "iceberg_1_12",
         },
     ),
 ]
@@ -317,6 +322,7 @@ NIGHTLY_TIER = {
     "spark_4_2",
     "iceberg_1_9",
     "iceberg_1_10",
+    "iceberg_1_12",
     "delta_3_5",
     "delta_4_0",
     "delta_4_1",
@@ -324,7 +330,7 @@ NIGHTLY_TIER = {
 }
 # One label opts a pull request into every nightly Iceberg version. Iceberg
 # 1.11 is in the PR tier, so it needs no label.
-ICEBERG_OPT_IN = {"iceberg_1_9", "iceberg_1_10"}
+ICEBERG_OPT_IN = {"iceberg_1_9", "iceberg_1_10", "iceberg_1_12"}
 # Likewise one label for every Delta profile.
 DELTA_OPT_IN = {"delta_3_5", "delta_4_0", "delta_4_1"}
 ALL_JOBS = QUEUE_TIER | NIGHTLY_TIER | {"docs"}
