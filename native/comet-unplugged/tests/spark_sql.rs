@@ -232,3 +232,43 @@ async fn spark_sql_gets_spark_literal_types_and_names() {
     assert!(fields[2].contains("col1"), "{}", fields[2]);
     assert!(fields[3].starts_with("m: Map"), "{}", fields[3]);
 }
+
+#[tokio::test]
+async fn seeded_random_functions_repeat() {
+    let ctx = context();
+    let sql = "SELECT rand(7) AS r, randn(7) AS n FROM range(0, 5)";
+    let first = query(&ctx, sql).await.unwrap();
+    assert_eq!(first, query(&ctx, sql).await.unwrap());
+    let batches = ctx
+        .sql("SELECT min(rand(3)) >= 0 AND max(rand(3)) < 1 AS ok FROM range(0, 1000)")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        pretty_format_batches(&batches).unwrap().to_string(),
+        table(&["+------+", "| ok   |", "+------+", "| true |", "+------+"])
+    );
+}
+
+#[tokio::test]
+async fn assert_true_and_raise_error_raise_user_errors() {
+    let ctx = context();
+    assert_eq!(
+        query(&ctx, "SELECT assert_true(id < 3, 'big') AS v FROM range(0, 3)")
+            .await
+            .unwrap(),
+        table(&["+---+", "| v |", "+---+", "|   |", "|   |", "|   |", "+---+"])
+    );
+    let failed = query(&ctx, "SELECT assert_true(id < 2, 'too big') FROM range(0, 3)")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(failed.contains("[USER_RAISED_EXCEPTION] too big"), "{failed}");
+    let raised = query(&ctx, "SELECT raise_error('boom')")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(raised.contains("[USER_RAISED_EXCEPTION] boom"), "{raised}");
+}

@@ -26,6 +26,7 @@ mod plan;
 mod select;
 mod service;
 mod show;
+mod stat;
 mod subquery;
 mod types;
 mod write;

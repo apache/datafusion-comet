@@ -29,6 +29,7 @@
 
 pub mod connect;
 pub mod dialect;
+pub mod functions;
 pub mod generate;
 pub mod logging;
 pub mod rewrite;
@@ -72,6 +73,9 @@ pub fn spark_session_state(config: SessionConfig) -> Result<SessionState> {
         .with_spark_features()
         .build();
     let mut state = without_shadowed_functions(state);
+    for f in functions::spark_extra_functions() {
+        datafusion::execution::FunctionRegistry::register_udf(&mut state, f)?;
+    }
     for (name, f) in generate::generator_table_functions() {
         state.register_udtf(&name, f);
     }

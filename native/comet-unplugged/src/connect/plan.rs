@@ -34,7 +34,9 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::SessionState;
 use datafusion::functions::core::expr_fn::{coalesce, get_field};
 use datafusion::functions_nested::expr_fn::array_element;
-use datafusion::logical_expr::expr::{AggregateFunction, AggregateFunctionParams, ScalarFunction};
+use datafusion::logical_expr::expr::{
+    AggregateFunction, AggregateFunctionParams, NullTreatment, ScalarFunction,
+};
 use datafusion::logical_expr::planner::{PlannerResult, RawBinaryExpr};
 use datafusion::logical_expr::{
     binary_expr, cast, lit, try_cast, Aggregate, Case, EmptyRelation, Expr, GroupingSet, Like,
@@ -393,14 +395,30 @@ impl Planner {
                 self.relation(required(&r.input, "repartition input")?)
                     .await
             }
+            RelType::Sample(s) => self.sample(s).await,
+            RelType::Unpivot(u) => self.unpivot(u).await,
+            RelType::ToSchema(t) => self.conform_to_schema(t).await,
+            RelType::Cov(c) => {
+                self.stat_pair(&c.input, &c.col1, &c.col2, "covar_samp")
+                    .await
+            }
+            RelType::Corr(c) => {
+                if c.method.as_deref().is_some_and(|m| m != "pearson") {
+                    return not_impl("correlation methods other than pearson");
+                }
+                self.stat_pair(&c.input, &c.col1, &c.col2, "corr").await
+            }
+            RelType::ApproxQuantile(q) => self.approx_quantile(q).await,
+            RelType::Crosstab(c) => self.crosstab(c).await,
             other => not_impl(format!("relation {}", rel_type_name(other))),
         }
     }
 
     async fn data_source(&self, ds: &proto::read::DataSource) -> Result<LogicalPlan> {
-        if ds.schema.as_deref().is_some_and(|s| !s.is_empty()) {
-            return not_impl("a user-specified schema on read");
-        }
+        let schema = match ds.schema.as_deref().filter(|s| !s.is_empty()) {
+            Some(s) => Some(struct_schema(&super::ddl::parse_schema(s)?)?),
+            None => None,
+        };
         let option = |key: &str| {
             ds.options
                 .iter()
@@ -412,9 +430,21 @@ impl Planner {
             [path] => partition_columns(path),
             _ => vec![],
         };
-        let df = match ds.format.as_deref().unwrap_or("parquet") {
+        let format = match ds.format.as_deref() {
+            Some(f) => f.to_string(),
+            None => super::config::SparkSettings::get(&self.state, "spark.sql.sources.default")
+                .unwrap_or_else(|| "parquet".into()),
+        };
+        // Spark also takes a source's class or package name, such as `org.apache.spark.sql.json`.
+        let format = format
+            .rsplit('.')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let df = match format.as_str() {
             "parquet" => {
-                let opts = ParquetReadOptions::default().table_partition_cols(partitions);
+                let mut opts = ParquetReadOptions::default().table_partition_cols(partitions);
+                opts.schema = schema.as_ref();
                 self.ctx.read_parquet(paths, opts).await?
             }
             "csv" => {
@@ -424,12 +454,17 @@ impl Planner {
                     .delimiter(*delimiter.as_bytes().first().unwrap_or(&b','))
                     .file_extension("")
                     .table_partition_cols(partitions);
+                let opts = match &schema {
+                    Some(s) => opts.schema(s),
+                    None => opts,
+                };
                 self.ctx.read_csv(paths, opts).await?
             }
             "json" => {
                 let opts = JsonReadOptions {
                     file_extension: "",
                     table_partition_cols: partitions,
+                    schema: schema.as_ref(),
                     ..Default::default()
                 };
                 self.ctx.read_json(paths, opts).await?
@@ -832,10 +867,13 @@ impl Planner {
                 .ok_or_else(|| DataFusionError::Plan("no named_struct function".into()))?;
             return Ok(Expr::ScalarFunction(ScalarFunction::new_udf(f, named)));
         }
-        let args = args
+        let message = (lower == "assert_true" && args.len() == 1)
+            .then(|| lit(format!("'{}' is not true!", spark_name(&args[0]))));
+        let mut args = args
             .iter()
             .map(|a| self.expr(a, schema))
             .collect::<Result<Vec<_>>>()?;
+        args.extend(message);
 
         if let Some((op, sql_op)) = binary_operator(&lower) {
             let [l, r] = <[Expr; 2]>::try_from(args)
@@ -861,6 +899,43 @@ impl Planner {
                 return Ok(binary_expr(l, op, r));
             }
             "not" | "!" => return Ok(Expr::Not(Box::new(one(&mut args)?))),
+            "~" => return self.function_call("bitwise_not", args),
+            "current_user" | "user" | "session_user" => {
+                let user = std::env::var("USER").unwrap_or_else(|_| "spark".into());
+                return Ok(lit(user));
+            }
+            "assert_true" | "raise_error" => {
+                let message = args.pop().map(|m| cast(m, DataType::Utf8));
+                args.extend(message);
+                return self.function_call(&lower, args);
+            }
+            "approx_count_distinct" => {
+                args.truncate(1);
+                return self.aggregate_call("approx_distinct", args, distinct, None);
+            }
+            "startswith" => return self.function_call("starts_with", args),
+            "endswith" => return self.function_call("ends_with", args),
+            "listagg" | "string_agg" => {
+                if args.len() == 1 {
+                    args.push(lit(""));
+                }
+                return self.aggregate_call("string_agg", args, distinct, None);
+            }
+            "first" | "last" | "first_value" | "last_value" => {
+                let ignore_nulls = match args.get(1) {
+                    Some(Expr::Literal(ScalarValue::Boolean(Some(b)), _)) => *b,
+                    Some(_) => return plan_err(format!("{name} takes a constant ignoreNulls")),
+                    None => false,
+                };
+                args.truncate(1);
+                let f = if lower.starts_with("first") {
+                    "first_value"
+                } else {
+                    "last_value"
+                };
+                let nulls = ignore_nulls.then_some(NullTreatment::IgnoreNulls);
+                return self.aggregate_call(f, args, distinct, nulls);
+            }
             "negative" => return Ok(Expr::Negative(Box::new(one(&mut args)?))),
             "-" if args.len() == 1 => return Ok(Expr::Negative(Box::new(one(&mut args)?))),
             "isnull" => return Ok(one(&mut args)?.is_null()),
@@ -914,6 +989,41 @@ impl Planner {
             )));
         }
         not_impl(format!("function {name}"))
+    }
+
+    pub(super) fn function_call(&self, name: &str, args: Vec<Expr>) -> Result<Expr> {
+        let f = self
+            .state
+            .scalar_functions()
+            .get(name)
+            .cloned()
+            .ok_or_else(|| DataFusionError::Plan(format!("no {name} function")))?;
+        Ok(Expr::ScalarFunction(ScalarFunction::new_udf(f, args)))
+    }
+
+    fn aggregate_call(
+        &self,
+        name: &str,
+        args: Vec<Expr>,
+        distinct: bool,
+        null_treatment: Option<NullTreatment>,
+    ) -> Result<Expr> {
+        let func = self
+            .state
+            .aggregate_functions()
+            .get(name)
+            .cloned()
+            .ok_or_else(|| DataFusionError::Plan(format!("no {name} function")))?;
+        Ok(Expr::AggregateFunction(AggregateFunction {
+            func,
+            params: AggregateFunctionParams {
+                args,
+                distinct,
+                filter: None,
+                order_by: vec![],
+                null_treatment,
+            },
+        }))
     }
 
     /// Plans a binary operator the way the session plans it in SQL, so that `/` is Spark's
@@ -1030,6 +1140,9 @@ fn binary_operator(name: &str) -> Option<(Operator, BinaryOperator)> {
         "*" => (Operator::Multiply, BinaryOperator::Multiply),
         "/" => (Operator::Divide, BinaryOperator::Divide),
         "%" => (Operator::Modulo, BinaryOperator::Modulo),
+        "&" => (Operator::BitwiseAnd, BinaryOperator::BitwiseAnd),
+        "|" => (Operator::BitwiseOr, BinaryOperator::BitwiseOr),
+        "^" => (Operator::BitwiseXor, BinaryOperator::BitwiseXor),
         _ => return None,
     })
 }
@@ -1359,6 +1472,7 @@ fn function_name(name: &str, args: &[Expression], distinct: bool) -> String {
         (_, [l, r]) if symbol.is_some() => format!("({l} {} {r})", symbol.unwrap()),
         ("not" | "!", [x]) => format!("(NOT {x})"),
         ("negative" | "-", [x]) => format!("(- {x})"),
+        ("~", [x]) => format!("~{x}"),
         ("isnull", [x]) => format!("({x} IS NULL)"),
         ("isnotnull", [x]) => format!("({x} IS NOT NULL)"),
         ("in", [x, rest @ ..]) => format!("({x} IN ({}))", rest.join(", ")),

@@ -80,6 +80,37 @@ pub fn spark_status(classes: &[&str], error_class: Option<&str>, message: String
 
 pub fn to_status(e: DataFusionError) -> Status {
     let message = e.to_string();
+    if message.contains(crate::functions::USER_RAISED_EXCEPTION) {
+        return spark_status(
+            &[
+                "org.apache.spark.SparkRuntimeException",
+                "org.apache.spark.SparkException",
+            ],
+            Some("USER_RAISED_EXCEPTION"),
+            message,
+        );
+    }
+    // Ballista sends an executor's error to the client as text.
+    if message.contains("ArrowError(DivideByZero)") {
+        return spark_status(
+            &[
+                "org.apache.spark.SparkArithmeticException",
+                "java.lang.ArithmeticException",
+            ],
+            None,
+            message,
+        );
+    }
+    if message.contains("requirement failed:") {
+        return spark_status(
+            &[
+                "java.lang.IllegalArgumentException",
+                "java.lang.RuntimeException",
+            ],
+            None,
+            message,
+        );
+    }
     let classes: &[&str] = match e.find_root() {
         DataFusionError::SQL(..) => &[
             "org.apache.spark.sql.catalyst.parser.ParseException",

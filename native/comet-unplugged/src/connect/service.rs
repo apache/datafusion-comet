@@ -608,7 +608,7 @@ impl SparkConnectService for SparkConnectServer {
                 .collect(),
             ConfigOp::Unset(u) => {
                 for k in u.keys {
-                    conf.unset(&k);
+                    conf.unset(ctx, &k);
                 }
                 vec![]
             }

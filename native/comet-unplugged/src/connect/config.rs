@@ -24,6 +24,7 @@ use datafusion::prelude::SessionContext;
 /// Spark's defaults for the settings Spark Connect clients read.
 const DEFAULTS: &[(&str, &str)] = &[
     ("spark.sql.session.timeZone", "UTC"),
+    ("spark.sql.sources.default", "parquet"),
     ("spark.sql.ansi.enabled", "true"),
     ("spark.sql.timestampType", "TIMESTAMP_LTZ"),
     // Above this size, clients upload a local relation as an artifact, which this server does
@@ -77,6 +78,27 @@ const DATAFUSION_KEYS: &[(&str, &str)] = &[
     ),
 ];
 
+/// The Spark settings of a session that DataFusion has no equivalent of, kept with the session's
+/// DataFusion settings so that planning can read them.
+#[derive(Debug, Default)]
+pub struct SparkSettings(pub BTreeMap<String, String>);
+
+impl SparkSettings {
+    /// The value of `key` in the session of `state`, or its default.
+    pub fn get(state: &datafusion::execution::SessionState, key: &str) -> Option<String> {
+        state
+            .config()
+            .get_extension::<SparkSettings>()
+            .and_then(|s| s.0.get(key).cloned())
+            .or_else(|| {
+                DEFAULTS
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| v.to_string())
+            })
+    }
+}
+
 #[derive(Default)]
 pub struct SessionConf {
     values: BTreeMap<String, String>,
@@ -118,11 +140,21 @@ impl SessionConf {
             }
         }
         self.values.insert(key.to_string(), value.to_string());
+        self.publish(ctx);
         Ok(())
     }
 
-    pub fn unset(&mut self, key: &str) {
+    pub fn unset(&mut self, ctx: &SessionContext, key: &str) {
         self.values.remove(key);
+        self.publish(ctx);
+    }
+
+    fn publish(&self, ctx: &SessionContext) {
+        let settings = SparkSettings(self.values.clone());
+        ctx.state_ref()
+            .write()
+            .config_mut()
+            .set_extension(std::sync::Arc::new(settings));
     }
 
     pub fn all(&self, ctx: &SessionContext, prefix: Option<&str>) -> Vec<(String, String)> {
