@@ -174,6 +174,7 @@ case class EliminateRedundantTransitions(session: SparkSession)
             _,
             _,
             CometColumnarShuffle,
+            _,
             _) =>
         s.withNewChildren(Seq(child))
     }

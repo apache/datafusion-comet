@@ -805,6 +805,37 @@ object CometConf extends ShimCometConf {
       .booleanConf
       .createWithDefault(false)
 
+  val COMET_EXEC_AGGREGATE_HIERARCHICAL_ROLLUP_ORDERED_LIMIT_ENABLED: ConfigEntry[Boolean] =
+    conf(s"$COMET_EXEC_CONFIG_PREFIX.aggregate.hierarchicalRollup.orderedLimit.enabled")
+      .category(CATEGORY_EXEC)
+      .doc(
+        "Allow a hierarchical rollup to skip groups once a task finds enough distinct " +
+          "groups with a null first key to fill a NULLS FIRST limit. Requires hierarchical " +
+          s"rollup, native shuffle and a limit of at most 4096. $TUNING_GUIDE.")
+      .booleanConf
+      .createWithDefault(false)
+
+  val COMET_EXEC_AGGREGATE_HIERARCHICAL_ROLLUP_ENABLED: ConfigEntry[Boolean] =
+    conf(s"$COMET_EXEC_CONFIG_PREFIX.aggregate.hierarchicalRollup.enabled")
+      .category(CATEGORY_EXEC)
+      .doc(
+        "Experimental opt-in for partial decimal SUM over nested grouping sets feeding a " +
+          "Comet native shuffle. Compute subtotals from finer groups when the driver can " +
+          "prove that regrouping cannot overflow. This can add planning work to inspect " +
+          "broadcast keys and file metadata. Unsupported inputs keep the ordinary aggregate.")
+      .booleanConf
+      .createWithDefault(false)
+
+  val COMET_EXEC_AGGREGATE_ROLLUP_DEFER_STRINGS: ConfigEntry[Boolean] =
+    conf(s"$COMET_EXEC_CONFIG_PREFIX.aggregate.hierarchicalRollup.deferStrings.enabled")
+      .category(CATEGORY_EXEC)
+      .doc(
+        "Experimental opt-in for ordered hierarchical rollups over eligible inner hash joins. " +
+          "Carry string keys from the build side as Arrow dictionary indices and decode them " +
+          "before grouping. Encoding may cost more than it saves when few rows are pruned.")
+      .booleanConf
+      .createWithDefault(false)
+
   val COMET_EXEC_AGGREGATE_DYNAMIC_FILTER_ENABLED: ConfigEntry[Boolean] =
     conf(s"$COMET_EXEC_CONFIG_PREFIX.aggregate.dynamicFilter.enabled")
       .category(CATEGORY_EXEC)

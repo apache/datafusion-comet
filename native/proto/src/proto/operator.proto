@@ -968,6 +968,12 @@ message HashAggregate {
   bool ordered_by_grouping_keys = 9;
   // Attach this partial MIN/MAX execution's live bound to an eligible native reader.
   bool dynamic_filter_enabled = 10;
+  // The driver proved that every subset of every decimal SUM fits across all maps.
+  bool rollup_sum_safe = 12;
+  // Certified NULLS FIRST limit for this specific rollup consumer. Zero disables pruning.
+  uint32 rollup_prune_limit = 13;
+  // Allow build strings to remain encoded until the ordered rollup selects its detail rows.
+  bool rollup_defer_strings = 14;
 }
 
 message Limit {
