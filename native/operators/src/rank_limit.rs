@@ -26,6 +26,9 @@
 //! ROW_NUMBER without PARTITION BY is served by a plain `LocalLimitExec` in the
 //! planner and never reaches this operator.
 
+mod candidates;
+pub use candidates::RankCandidatesExec;
+
 use std::fmt::Formatter;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -509,7 +512,9 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::physical_expr::expressions::Column;
-    use datafusion::physical_plan::collect;
+    use datafusion::physical_plan::{
+        collect, sorts::sort::SortExec, ChildrenPropertiesMode, ReplaceChildrenOptions,
+    };
     use datafusion::prelude::SessionContext;
 
     fn schema() -> SchemaRef {
@@ -565,6 +570,93 @@ mod tests {
             }
         }
         out
+    }
+
+    fn sorted_input(batches: Vec<RecordBatch>) -> Arc<dyn ExecutionPlan> {
+        let (p, o) = keys();
+        let input = MemorySourceConfig::try_new_exec(&[batches], schema(), None).unwrap();
+        Arc::new(SortExec::new(full_ordering(&p, &o).unwrap(), input))
+    }
+
+    #[test]
+    fn candidate_filter_needs_a_matching_unlimited_rank_sort() {
+        let (p, mut o) = keys();
+        let sort = sorted_input(vec![batch(vec![1, 1], vec![2, 1])]);
+        let eligible = |s, order: &[PhysicalSortExpr], kind| {
+            RankCandidatesExec::try_new(s, &p, order, 1, kind).is_some()
+        };
+        assert!(eligible(&sort, &o, WindowFnKind::Rank));
+        assert!(!eligible(&sort, &o, WindowFnKind::DenseRank));
+        assert!(!eligible(&sort, &o, WindowFnKind::RowNumber));
+        assert!(!eligible(sort.children()[0], &o, WindowFnKind::Rank));
+        let limited: Arc<dyn ExecutionPlan> =
+            Arc::new(sort.downcast_ref::<SortExec>().unwrap().with_fetch(Some(1)));
+        assert!(!eligible(&limited, &o, WindowFnKind::Rank));
+        o[0].options.nulls_first = !o[0].options.nulls_first;
+        assert!(!eligible(&sort, &o, WindowFnKind::Rank));
+    }
+
+    #[tokio::test]
+    async fn rank_candidates_preserve_boundary_ties_across_batches() {
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        let (p, o) = keys();
+        let sort = sorted_input(vec![
+            batch(vec![1, 2, 1, 2, 1, 2, 1, 2], vec![4, 3, 2, 3, 2, 7, 1, 3]),
+            RecordBatch::new_empty(schema()),
+            batch(vec![1, 2, 1, 2], vec![2, 1, 9, 8]),
+        ]);
+        let candidates: Arc<dyn ExecutionPlan> =
+            Arc::new(RankCandidatesExec::try_new(&sort, &p, &o, 2, WindowFnKind::Rank).unwrap());
+        let context = |bytes| {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(bytes));
+            let runtime = RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&pool))
+                .build()
+                .unwrap();
+            (
+                Arc::new(TaskContext::default().with_runtime(Arc::new(runtime))),
+                pool,
+            )
+        };
+        let (denied, pool) = context(1);
+        let untouched = collect(Arc::clone(&candidates), denied).await.unwrap();
+        assert_eq!(flatten(&untouched).len(), 12);
+        assert_eq!(pool.reserved(), 0);
+
+        // The filter and the external sort share this pool. A retained 10 MiB
+        // grant would block the sort's 10 MiB merge reservation.
+        let (ctx, pool) = context(16 << 20);
+        let mut stream = candidates.execute(0, Arc::clone(&ctx)).unwrap();
+        let first = stream.next().await.unwrap().unwrap();
+        assert_eq!(pool.reserved(), 0);
+        assert_eq!(
+            flatten(&[first]),
+            vec![(2, 3), (1, 2), (2, 3), (1, 2), (1, 1), (2, 3)]
+        );
+        drop(stream);
+        let sorted = sort
+            .replace_children(
+                vec![candidates],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep),
+            )
+            .unwrap();
+        let rank = PartitionedRankLimitExec::try_new(sorted, p, o, 2, WindowFnKind::Rank).unwrap();
+        let out = collect(Arc::new(rank), ctx).await.unwrap();
+        assert_eq!(
+            flatten(&out),
+            vec![
+                (1, 1),
+                (1, 2),
+                (1, 2),
+                (1, 2),
+                (2, 1),
+                (2, 3),
+                (2, 3),
+                (2, 3)
+            ]
+        );
+        assert_eq!(pool.reserved(), 0);
     }
 
     /// Batch 0 ends exactly on the last row of partition 1; batch 1 opens partition 2. Verifies
