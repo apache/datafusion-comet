@@ -23,7 +23,9 @@ use crate::partitioners::partitioned_batch_iterator::{
 use crate::partitioners::ShufflePartitioner;
 use crate::writers::PartitionWriter;
 use crate::{CometPartitioning, RoundRobinStrategy};
-use arrow::array::{Array, ArrayData, RecordBatch};
+use arrow::array::{make_array, Array, ArrayData, MutableArrayData, RecordBatch};
+use arrow::datatypes::DataType;
+use arrow_data::transform::Capacities;
 use datafusion::common::utils::proxy::VecAllocExt;
 use datafusion::common::{DataFusionError, HashSet};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
@@ -125,6 +127,8 @@ pub(crate) struct MultiPartitionShuffleRepartitioner<T: PartitionWriter> {
     /// allocation once rather than once per slice that references it. Cleared whenever the
     /// buffered batches drain (spill / shuffle_write). See `count_new_buffers`.
     pinned_buffers: HashSet<usize>,
+    /// Only these pins may be undone when replacing the incoming batch with a copy.
+    new_pins: Vec<usize>,
     /// Rows this task has placed so far, which is the ordinal positional round robin keys on.
     /// A `u64` because it counts a whole task's input, not one batch.
     row_seq: u64,
@@ -150,11 +154,21 @@ pub(crate) struct MultiPartitionShuffleRepartitioner<T: PartitionWriter> {
 ///
 /// Counting each distinct allocation once, keyed by start address, is the measure that tracks
 /// resident memory regardless of how arrays share or slice their buffers.
-fn count_new_buffers(batch: &RecordBatch, seen: &mut HashSet<usize>) -> usize {
-    fn visit(data: &ArrayData, seen: &mut HashSet<usize>, total: &mut usize) {
+fn count_new_buffers(
+    batch: &RecordBatch,
+    seen: &mut HashSet<usize>,
+    added: &mut Vec<usize>,
+) -> usize {
+    fn visit(
+        data: &ArrayData,
+        seen: &mut HashSet<usize>,
+        added: &mut Vec<usize>,
+        total: &mut usize,
+    ) {
         for buffer in data.buffers() {
             let address = buffer.data_ptr().as_ptr() as usize;
             if seen.insert(address) {
+                added.push(address);
                 *total += buffer.capacity();
             }
         }
@@ -162,16 +176,18 @@ fn count_new_buffers(batch: &RecordBatch, seen: &mut HashSet<usize>) -> usize {
             let inner = nulls.inner().inner();
             let address = inner.data_ptr().as_ptr() as usize;
             if seen.insert(address) {
+                added.push(address);
                 *total += inner.capacity();
             }
         }
         for child in data.child_data() {
-            visit(child, seen, total);
+            visit(child, seen, added, total);
         }
     }
+    added.clear();
     let mut total = 0;
     for column in batch.columns() {
-        visit(&column.to_data(), seen, &mut total);
+        visit(&column.to_data(), seen, added, &mut total);
     }
     total
 }
@@ -252,6 +268,7 @@ impl<T: PartitionWriter> MultiPartitionShuffleRepartitioner<T> {
             max_buffer_bytes,
             tracing_enabled,
             pinned_buffers: HashSet::new(),
+            new_pins: Vec::new(),
             row_seq: 0,
         })
     }
@@ -470,7 +487,8 @@ impl<T: PartitionWriter> MultiPartitionShuffleRepartitioner<T> {
         partition_row_indices: &[u32],
         partition_starts: &[u32],
     ) -> datafusion::common::Result<()> {
-        let (buffered_partition_idx, mut mem_growth) = self.buffer_input(input);
+        let buffered_partition_idx = self.buffered_batches.len() as u32;
+        let mut mem_growth = 0;
 
         let PartitionIndices::Rows(partition_indices) = &mut self.partition_indices else {
             return Err(DataFusionError::Internal(
@@ -503,7 +521,7 @@ impl<T: PartitionWriter> MultiPartitionShuffleRepartitioner<T> {
             mem_growth += after_size.saturating_sub(before_size);
         }
 
-        self.reserve_and_may_spill(mem_growth)
+        self.buffer_input(input, mem_growth)
     }
 
     /// Buffers `input` as the runs positional round robin splits it into, then advances the row
@@ -516,7 +534,8 @@ impl<T: PartitionWriter> MultiPartitionShuffleRepartitioner<T> {
         num_partitions: usize,
     ) -> datafusion::common::Result<()> {
         let num_rows = input.num_rows();
-        let (buffered_partition_idx, mut mem_growth) = self.buffer_input(input);
+        let buffered_partition_idx = self.buffered_batches.len() as u32;
+        let mut mem_growth = 0;
 
         let PartitionIndices::Runs(partition_runs) = &mut self.partition_indices else {
             return Err(DataFusionError::Internal(
@@ -547,37 +566,117 @@ impl<T: PartitionWriter> MultiPartitionShuffleRepartitioner<T> {
         // next one, so placement does not depend on where the reader put the batch boundary.
         self.row_seq += num_rows as u64;
 
-        self.reserve_and_may_spill(mem_growth)
+        self.buffer_input(input, mem_growth)
     }
 
-    /// Takes ownership of `input`, charging the reservation and the `data_size` metric for the
-    /// buffers it newly pins. Returns its index in `buffered_batches` and those bytes.
-    fn buffer_input(&mut self, input: RecordBatch) -> (u32, usize) {
-        // `count_new_buffers` dedups buffers shared across already-buffered batches.
-        let new_buffer_bytes = count_new_buffers(&input, &mut self.pinned_buffers);
-        self.metrics.data_size.add(new_buffer_bytes);
-        let buffered_partition_idx = self.buffered_batches.len() as u32;
+    fn buffer_input(
+        &mut self,
+        mut input: RecordBatch,
+        index_bytes: usize,
+    ) -> datafusion::common::Result<()> {
+        let mut bytes = count_new_buffers(&input, &mut self.pinned_buffers, &mut self.new_pins);
+        let mut unreserved = 0;
+        if self.reservation.try_grow(bytes + index_bytes).is_err() {
+            // A small slice can pin a parent too large to admit even in an empty writer.
+            // Spilling each such slice separately keeps recharging the same parent.
+            if let Some((copy, grant)) = self.compact_slice(&input, bytes, index_bytes) {
+                for address in self.new_pins.drain(..) {
+                    self.pinned_buffers.remove(&address);
+                }
+                input = copy;
+                bytes = count_new_buffers(&input, &mut self.pinned_buffers, &mut self.new_pins);
+                let actual = bytes + index_bytes;
+                if actual <= grant {
+                    self.reservation.shrink(grant - actual);
+                } else {
+                    unreserved = actual - grant;
+                }
+            } else {
+                unreserved = bytes + index_bytes;
+            }
+        }
+        self.new_pins.clear();
+        self.metrics.data_size.add(bytes);
         self.buffered_batches.push(input);
-        (buffered_partition_idx, new_buffer_bytes)
-    }
-
-    /// Grows the spill reservation by `mem_growth`, spilling if that is refused or if the fixed
-    /// buffer limit has been reached.
-    fn reserve_and_may_spill(&mut self, mem_growth: usize) -> datafusion::common::Result<()> {
-        // A rejected reservation does not include this batch's memory, even though the batch
-        // and its partition indices have already been buffered and must be counted as spilled.
-        let reservation_failed = self.reservation.try_grow(mem_growth).is_err();
-        // Checking after buffering lets the writer overshoot the limit by at most one batch,
-        // which is how the memory-pressure trigger already behaves.
-        if reservation_failed
+        if unreserved != 0
             || self
                 .max_buffer_bytes
                 .is_some_and(|limit| self.reservation.size() >= limit)
         {
-            self.spill(if reservation_failed { mem_growth } else { 0 })?;
+            self.spill(unreserved)?;
         }
-
         Ok(())
+    }
+
+    fn compact_slice(
+        &self,
+        input: &RecordBatch,
+        pinned: usize,
+        index_bytes: usize,
+    ) -> Option<(RecordBatch, usize)> {
+        let mut required = self.used().checked_add(index_bytes)?;
+        if pinned == 0 || self.max_buffer_bytes.is_some_and(|limit| required >= limit) {
+            return None;
+        }
+        let mut bound = 0usize;
+        let mut columns = Vec::with_capacity(input.num_columns());
+        for col in input.columns() {
+            let data = col.to_data();
+            let n = data.len();
+            let offset_width = match data.data_type() {
+                DataType::Utf8 | DataType::Binary => 4,
+                DataType::LargeUtf8 | DataType::LargeBinary => 8,
+                DataType::Boolean => 0,
+                t if t.is_primitive() => 0,
+                // Views, dictionaries and nested arrays can retain shared child allocations.
+                _ => return None,
+            };
+            let logical = data.get_slice_memory_size().ok()?;
+            // The grant includes padding that the copy may never use.
+            required = required.checked_add(logical)?;
+            if self.max_buffer_bytes.is_some_and(|limit| required >= limit) {
+                return None;
+            }
+            let capacity = if offset_width == 0 {
+                Capacities::Array(n)
+            } else {
+                // Supply the exact payload capacity to avoid growing the copy mid-flight.
+                let offsets = n.checked_add(1)?.checked_mul(offset_width)?;
+                let validity = if data.nulls().is_some() {
+                    n.div_ceil(8)
+                } else {
+                    0
+                };
+                // Arrow reserves n + 1 offsets after writing the initial zero.
+                Capacities::Binary(
+                    n.checked_add(1)?,
+                    Some(logical.checked_sub(offsets)?.checked_sub(validity)?),
+                )
+            };
+            // At most two value buffers plus validity, each rounded to 64 bytes.
+            bound = bound
+                .checked_add(logical)?
+                .checked_add(offset_width + 3 * 64)?;
+            if bound > pinned / 2 {
+                return None;
+            }
+            columns.push((data, capacity));
+        }
+        let grant = bound.checked_add(index_bytes)?;
+        self.reservation.try_grow(grant).ok()?;
+        let copy = (|| {
+            let mut arrays = Vec::with_capacity(columns.len());
+            for (data, capacity) in columns {
+                let mut out = MutableArrayData::with_capacities(vec![&data], false, capacity);
+                out.try_extend(0, 0, data.len()).ok()?;
+                arrays.push(make_array(out.freeze()));
+            }
+            RecordBatch::try_new(input.schema(), arrays).ok()
+        })();
+        if copy.is_none() {
+            self.reservation.shrink(grant);
+        }
+        Some((copy?, grant))
     }
 
     fn used(&self) -> usize {
@@ -985,6 +1084,138 @@ mod tests {
                 metrics_before_failure.3,
             )
         );
+    }
+
+    #[tokio::test]
+    async fn pressure_compacts_shared_slices_without_reusing_discarded_pins() {
+        use arrow::array::StringArray;
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+
+        let parent = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int64Array::from_iter_values(0..32768)) as ArrayRef,
+            ),
+            (
+                "s",
+                Arc::new(StringArray::from_iter(
+                    (0..32768).map(|i| (i % 3 != 0).then(|| &"variable"[..i % 9])),
+                )) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let input = parent.slice(31, 128);
+        for strategy in [
+            RoundRobinStrategy::HashAll {
+                max_hash_columns: 1,
+            },
+            RoundRobinStrategy::RowGroups {
+                start_partition: 0,
+                group_rows: 16,
+                max_hash_columns: 0,
+            },
+        ] {
+            let runtime = Arc::new(
+                RuntimeEnvBuilder::new()
+                    .with_memory_limit(16 * 1024, 1.0)
+                    .build()
+                    .unwrap(),
+            );
+            let mut writer = MultiPartitionShuffleRepartitioner::try_new(
+                0,
+                FailingPartitionWriter::default(),
+                CometPartitioning::RoundRobin(2, strategy),
+                ShufflePartitionerMetrics::new(&ExecutionPlanMetricsSet::new(), 0),
+                Arc::clone(&runtime),
+                64,
+                false,
+                None,
+            )
+            .unwrap();
+            writer.insert_batch(input.clone()).await.unwrap();
+            assert_eq!(writer.spill_count(), 0);
+            assert_eq!(
+                writer.buffered_batches,
+                vec![input.slice(0, 64), input.slice(64, 64)]
+            );
+            let copied: usize = writer
+                .buffered_batches
+                .iter()
+                .flat_map(|b| b.columns())
+                .map(|c| c.get_buffer_memory_size())
+                .sum();
+            assert_eq!(
+                writer.reservation.size(),
+                copied + writer.partition_indices.allocated_size()
+            );
+            assert!(copied < 16 * 1024);
+            writer.spill(0).unwrap();
+            assert_eq!(runtime.memory_pool.reserved(), 0);
+            assert!(writer.pinned_buffers.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn compact_aligned_offsets_unless_the_copy_must_spill() {
+        use arrow::array::{LargeBinaryArray, StringArray};
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+
+        let parent = RecordBatch::try_from_iter([
+            (
+                "s",
+                Arc::new(StringArray::from(vec!["x"; 32768])) as ArrayRef,
+            ),
+            (
+                "b",
+                Arc::new(LargeBinaryArray::from_iter(
+                    (0..32768).map(|i| (i % 3 != 0).then_some(&b"y"[..])),
+                )) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let input = parent.slice(17, 8191);
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(192 * 1024, 1.0)
+            .build()
+            .unwrap();
+        let mut writer = MultiPartitionShuffleRepartitioner::try_new(
+            0,
+            FailingPartitionWriter::default(),
+            CometPartitioning::RoundRobin(
+                2,
+                RoundRobinStrategy::HashAll {
+                    max_hash_columns: 1,
+                },
+            ),
+            ShufflePartitionerMetrics::new(&ExecutionPlanMetricsSet::new(), 0),
+            Arc::new(runtime),
+            8192,
+            false,
+            None,
+        )
+        .unwrap();
+        writer.insert_batch(input.clone()).await.unwrap();
+        assert_eq!(writer.spill_count(), 0);
+        assert_eq!(writer.buffered_batches, vec![input.clone()]);
+        let indices = writer.partition_indices.allocated_size();
+        let pinned = input
+            .columns()
+            .iter()
+            .map(|c| c.get_buffer_memory_size())
+            .sum::<usize>();
+        assert!(writer.used() < pinned);
+        writer.spill(0).unwrap();
+
+        // Indices alone, then indices plus the live values, force a spill.
+        for limit in [indices, indices + input.num_rows()] {
+            writer.max_buffer_bytes = Some(limit);
+            let before = writer.data_size();
+            let spills = writer.spill_count();
+            writer.insert_batch(input.clone()).await.unwrap();
+            assert_eq!(writer.spill_count(), spills + 1);
+            assert_eq!(writer.data_size() - before, pinned);
+            assert_eq!(writer.used(), 0);
+        }
     }
 
     #[tokio::test]
