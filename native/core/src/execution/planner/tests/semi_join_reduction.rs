@@ -23,7 +23,7 @@ use super::{
 };
 use crate::execution::spark_plan::SparkPlan;
 use arrow::array::{ArrayRef, Int32Array};
-use arrow::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
+use arrow::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
 use arrow::record_batch::{RecordBatch, RecordBatchIterator};
 use datafusion::{
     physical_expr::expressions::Column,
@@ -194,7 +194,7 @@ async fn assert_bypass_releases_ffi_batch(
     let batch = RecordBatch::try_new(scan.schema(), vec![Arc::new(a), Arc::clone(&b)]).unwrap();
     let reader = RecordBatchIterator::new([Ok(batch)], scan.schema());
     let stream = FFI_ArrowArrayStream::new(Box::new(reader));
-    let mut reader = ArrowArrayStreamReader::try_new(stream).unwrap();
+    let mut reader = RecordBatchStreamReader::try_new(stream).unwrap();
     let (_, columns, rows) = reader.next().unwrap().unwrap().into_parts();
     scan.set_input_batch(InputBatch::Batch(columns, rows));
     assert!(discarded.strong_count() > 1);
