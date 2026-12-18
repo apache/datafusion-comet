@@ -33,7 +33,7 @@ mod sequence;
 mod size;
 mod sort_array;
 
-pub use array_contains::SparkFloatArrayContains;
+pub use array_contains::{CometArrayContains, SparkFloatArrayContains};
 pub use array_extrema::SparkArrayExtrema;
 pub use array_insert::ArrayInsert;
 pub use array_position::SparkArrayPositionFunc;
