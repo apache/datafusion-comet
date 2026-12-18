@@ -766,6 +766,38 @@ object CometConf extends ShimCometConf {
       .booleanConf
       .createWithDefault(false)
 
+  val COMET_BROADCAST_PARALLEL_COALESCE_ENABLED: ConfigEntry[Boolean] =
+    conf(s"$COMET_EXEC_CONFIG_PREFIX.broadcastExchange.parallelCoalesce.enabled")
+      .category(CATEGORY_EXEC)
+      .doc(
+        "Allow four driver threads to combine Arrow IPC streams for large, fixed-width " +
+          "broadcast hash joins. This can shorten the build when many small batches reach " +
+          "the driver, but can increase executor memory and join time when the build arrives " +
+          "in several batches. At most one exchange per driver uses the threads at a time. " +
+          s"$TUNING_GUIDE.")
+      .booleanConf
+      .createWithDefault(false)
+
+  val COMET_BROADCAST_PARALLEL_COALESCE_MIN_INPUT_BATCHES: ConfigEntry[Int] =
+    conf(s"$COMET_EXEC_CONFIG_PREFIX.broadcastExchange.parallelCoalesce.minInputBatches")
+      .category(CATEGORY_EXEC)
+      .doc("Minimum number of input Arrow batches for parallel broadcast coalescing. " +
+        "Each of the four driver threads needs at least one batch.")
+      .intConf
+      .checkValue(_ >= 4, "Parallel broadcast coalescing requires at least four input batches")
+      .createWithDefault(16)
+
+  val COMET_BROADCAST_PARALLEL_COALESCE_MIN_DECODED_SIZE: ConfigEntry[Long] =
+    conf(s"$COMET_EXEC_CONFIG_PREFIX.broadcastExchange.parallelCoalesce.minDecodedSize")
+      .category(CATEGORY_EXEC)
+      .doc(
+        "Minimum estimated size of decoded values and null bitmaps for parallel broadcast " +
+          "coalescing. Use a byte count or a size such as 32m. Set to zero to skip this " +
+          "minimum. Driver and decoded memory checks still apply.")
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(_ >= 0, "The minimum decoded broadcast size must not be negative")
+      .createWithDefault(64L * 1024 * 1024)
+
   val COMET_FORCE_SHJ: ConfigEntry[Boolean] =
     conf(s"$COMET_EXEC_CONFIG_PREFIX.forceShuffledHashJoin")
       .withAlternative(s"$COMET_EXEC_CONFIG_PREFIX.replaceSortMergeJoin")

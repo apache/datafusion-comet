@@ -399,6 +399,11 @@ object Utils extends CometTypeShim with Logging {
    */
   private val MaxCoalescedValueBytes = 1L << 30
 
+  private[comet] case class CoalesceTarget(
+      rows: Int,
+      allocatorLimit: Long,
+      acceptSchema: Schema => Boolean)
+
   /**
    * Coalesces many small Arrow IPC batches into as few batches as Arrow can hold for
    * broadcasting, usually one.
@@ -425,14 +430,27 @@ object Utils extends CometTypeShim with Logging {
    */
   def coalesceBroadcastBatches(
       input: Iterator[ChunkedByteBuffer],
-      maxValueBytes: Long = MaxCoalescedValueBytes): (Array[ChunkedByteBuffer], Long, Long) = {
+      maxValueBytes: Long = MaxCoalescedValueBytes): (Array[ChunkedByteBuffer], Long, Long) =
+    coalesceGroup(input, None, maxValueBytes)
+
+  private[comet] def coalesceGroup(
+      input: Iterator[ChunkedByteBuffer],
+      target: Option[CoalesceTarget],
+      maxValueBytes: Long = MaxCoalescedValueBytes,
+      checkCancelled: () => Unit = () => (),
+      maxFixedWidthBytes: Int = Int.MaxValue): (Array[ChunkedByteBuffer], Long, Long) = {
+    // Arrow's VectorAppender computes the byte offset and copy length as signed Ints.
+    // Bit vectors have width zero, but their row count must still fit in an Int.
+    def tooWide(rows: Long, width: Int): Boolean =
+      rows * math.max(1, width) > maxFixedWidthBytes
+
     val buffers = input.filterNot(_.size == 0).toArray
     if (buffers.isEmpty) {
       return (Array.empty, 0L, 0L)
     }
 
     val allocator = org.apache.comet.CometArrowAllocator
-      .newChildAllocator("broadcast-coalesce", 0, Long.MaxValue)
+      .newChildAllocator("broadcast-coalesce", 0, target.fold(Long.MaxValue)(_.allocatorLimit))
     try {
       var schema: Schema = null
       var targetRoot: VectorSchemaRoot = null
@@ -475,6 +493,7 @@ object Utils extends CometTypeShim with Logging {
 
       try {
         for (bytes <- buffers) {
+          checkCancelled()
           val compressedInputStream =
             new DataInputStream(codec.compressedInputStream(bytes.toInputStream()))
           val reader =
@@ -497,15 +516,45 @@ object Utils extends CometTypeShim with Logging {
             }
             while (reader.loadNextBatch()) {
               val sourceRoot = reader.getVectorSchemaRoot
-              if (targetRows > 0 && exceedsValueBytes(targetRoot, sourceRoot, maxValueBytes)) {
+              if (targetRows > 0 && existsVectorPair(targetRoot, sourceRoot) {
+                  case (t: BaseVariableWidthVector, s: BaseVariableWidthVector) =>
+                    t.sizeOfValueBuffer.toLong + s.sizeOfValueBuffer > maxValueBytes
+                  case _ => false
+                }) {
                 writeTarget()
               }
               if (targetRoot == null) {
                 // Every coalesced batch takes the first one's schema, so a batch that does not
                 // match it still leaves the broadcast uncoalesced.
-                if (schema == null) schema = sourceRoot.getSchema
+                if (schema == null) {
+                  schema = sourceRoot.getSchema
+                  if (target.exists(t => !t.acceptSchema(schema))) {
+                    return (buffers, 0L, 0L)
+                  }
+                }
                 targetRoot = VectorSchemaRoot.create(schema, allocator)
-                targetRoot.allocateNew()
+                try {
+                  target.foreach { t =>
+                    targetRoot.getFieldVectors.asScala.foreach {
+                      case v: BaseFixedWidthVector if tooWide(t.rows, v.getTypeWidth) =>
+                        return (buffers, 0L, 0L)
+                      case v => v.setInitialCapacity(t.rows)
+                    }
+                  }
+                  targetRoot.allocateNew()
+                } catch {
+                  // Arrow checks its per-vector cap even before allocating the target.
+                  // Decline this group so the exchange retries with the original streams.
+                  case _: OversizedAllocationException if target.isDefined =>
+                    return (buffers, 0L, 0L)
+                }
+              }
+              if (existsVectorPair(targetRoot, sourceRoot) {
+                  case (t, s: BaseFixedWidthVector) =>
+                    tooWide(t.getValueCount.toLong + s.getValueCount, s.getTypeWidth)
+                  case _ => false
+                }) {
+                return (buffers, 0L, 0L)
               }
               try {
                 // Appending needs offsets that start at zero, which serializeBatches writes.
@@ -550,27 +599,16 @@ object Utils extends CometTypeShim with Logging {
     }
   }
 
-  /**
-   * Whether appending `source` to `target` would take a string or binary vector of `target`, at
-   * any depth, past `maxValueBytes` of values.
-   */
-  private def exceedsValueBytes(
-      target: VectorSchemaRoot,
-      source: VectorSchemaRoot,
-      maxValueBytes: Long): Boolean = {
-    def exceeds(t: FieldVector, s: FieldVector): Boolean = {
-      val valueBytes = (t, s) match {
-        case (tv: BaseVariableWidthVector, sv: BaseVariableWidthVector) =>
-          tv.sizeOfValueBuffer.toLong + sv.sizeOfValueBuffer
-        case _ => 0L
-      }
-      valueBytes > maxValueBytes ||
-      t.getChildrenFromFields.asScala.zip(s.getChildrenFromFields.asScala).exists {
-        case (tc, sc) => exceeds(tc, sc)
-      }
-    }
+  private def existsVectorPair(target: VectorSchemaRoot, source: VectorSchemaRoot)(
+      exceeds: (FieldVector, FieldVector) => Boolean): Boolean = {
+    def check(t: FieldVector, s: FieldVector): Boolean =
+      exceeds(t, s) || (!s.getChildrenFromFields.isEmpty &&
+        t.getChildrenFromFields.asScala.zip(s.getChildrenFromFields.asScala).exists {
+          case (tc, sc) => check(tc, sc)
+        })
+
     target.getFieldVectors.asScala.zip(source.getFieldVectors.asScala).exists { case (t, s) =>
-      exceeds(t, s)
+      check(t, s)
     }
   }
 

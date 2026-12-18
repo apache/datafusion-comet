@@ -68,6 +68,45 @@ selected shuffle partitions and row order. Large batches pass through without a 
 Reader buffers are outside Spark's execution memory pool. The contributor guide describes the
 [grouping limits and memory lifetime](../../../contributor-guide/memory_management.md).
 
+### Combining broadcast batches on the driver
+
+The experimental `spark.comet.exec.broadcastExchange.parallelCoalesce.enabled` setting lets
+four driver threads combine large hash broadcasts in parallel. It is disabled by default.
+It can help when the build time of a broadcast exchange is high and many small Arrow IPC
+streams reach the driver. It works independently of producer batching.
+
+The build can contain up to 64 columns of type `BOOLEAN`, `TINYINT`, `SMALLINT`, `INT`,
+`BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL`, `DATE`, `TIMESTAMP` or `TIMESTAMP_NTZ`. If any
+column has another type, Comet combines the batches on one thread.
+
+Both minimums below must be met. If many small batches take a long time to combine, try
+lowering the size minimum. The estimate includes decoded values and null bitmaps. For
+example, each Arrow decimal value takes 16 bytes regardless of its precision.
+
+| Setting                                                               | Default | Allowed values                                                       |
+| --------------------------------------------------------------------- | ------- | -------------------------------------------------------------------- |
+| `spark.comet.exec.broadcastExchange.parallelCoalesce.minInputBatches` | 16      | At least 4, one batch per thread                                     |
+| `spark.comet.exec.broadcastExchange.parallelCoalesce.minDecodedSize`  | 64 MiB  | A byte count or a size such as `32m`. Zero removes the size minimum. |
+
+Lowering either minimum leaves the memory checks in place. One exchange per driver can use
+the threads at a time. Comet checks available heap space and limits the workers' Arrow
+allocations and existing Arrow allocations together to half the estimated driver overhead.
+Codec buffers and other driver work can use additional memory.
+
+Comet uses `spark.driver.memoryOverhead` when set. Otherwise, for YARN and Kubernetes
+cluster drivers, Comet estimates the overhead from Spark's driver heap size, overhead factor
+and minimum. For other drivers, including client and local mode, Comet assumes 384 MiB.
+
+Check the number of parallel coalescing groups in the broadcast exchange metrics. Four means
+the driver produced four streams in input order. Zero means it used ordinary coalescing.
+
+Measure the whole join and executor memory before enabling this setting. With
+`spark.comet.exec.broadcastExchange.shareDecoded.enabled` on, tasks on an executor share
+the decoded batches. A hash join can use a single batch directly. With four batches, each
+concurrent join task copies the build columns into its own combined batch. For example,
+eight tasks joining on the same 96 MiB of build columns can use another 768 MiB for those
+copies. The driver memory check does not cover them.
+
 ### Columnar (JVM) Shuffle
 
 Comet Columnar shuffle is JVM-based and supports `HashPartitioning`, `RoundRobinPartitioning`, `RangePartitioning`, and
