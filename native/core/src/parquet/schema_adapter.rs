@@ -1134,7 +1134,7 @@ impl PhysicalExprAdapter for SparkPhysicalExprAdapter {
         let expr = self.restore_physical_names(expr)?;
 
         // Last, wrap column references to this file's date/timestamp columns per its resolved
-        // calendar-rebase policies (Delta arm only; see `datetime_rebase.rs`). Runs after every
+        // calendar-rebase policies (see `datetime_rebase.rs`). Runs after every
         // remap so the wrap keys on the FINAL physical column indices, and wraps the raw column
         // BENEATH any cast the adapters inserted, so casts see rebased (proleptic) values.
         match &self.rebase_policies {
