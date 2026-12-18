@@ -126,10 +126,25 @@ These residuals provide no row-group pruning in the native scan, nor do conjunct
 them; safe partial pruning is tracked in
 [#5883](https://github.com/apache/datafusion-comet/issues/5883).
 
+Some predicates are left to the filter above the scan because iceberg-rust would return
+different rows than Spark:
+
+- Range comparisons on `FLOAT` and `DOUBLE` columns, and comparisons with `0.0`, `-0.0` or NaN.
+- `NOT` over equality on a nullable column, as in `NOT (id <=> 1)`, unless it is ANDed with an
+  `IS NOT NULL` check on that column. Spark pushes `id != 1` as `NOT (id = 1)` and by default adds
+  that check itself, as it does for `b = false`, so both are still pushed. Inside an `OR` Spark
+  adds no such check, so `id != 1 OR id = 2` is left to the filter above the scan.
+
+Iceberg still skips data files by their column bounds for these predicates, but the native scan
+does not prune row groups for them or for conjunctions containing them. Restoring range pruning
+on `FLOAT` and `DOUBLE` columns is tracked in
+[#7588](https://github.com/apache/datafusion-comet/issues/7588).
+
 A data file can store a narrower type than its column: `INT` values in a `BIGINT` column or `FLOAT`
 values in a `DOUBLE` column written before a type promotion, or `TINYINT`, `SMALLINT`, or `FLOAT`
-values in a file added by `add_files`, `migrate`, `snapshot`, or the Java API. When a filter compares an `INT`, `BIGINT`, or `DOUBLE` column
-with a range, `IN`, or `!=` predicate, the native scan reads each data file's Parquet footer first.
+values in a file added by `add_files`, `migrate`, `snapshot`, or the Java API. When a pushed filter
+compares an `INT` or `BIGINT` column with a range, `IN`, or `!=` predicate, or a `DOUBLE` column
+with an `IN` or `!=` predicate, the native scan reads each data file's Parquet footer first.
 For a file that stores such a column with a narrower type, it does not push the filter into
 iceberg-rust, and the filter above the scan applies it
 ([#7138](https://github.com/apache/datafusion-comet/issues/7138)). Other files keep their row-group
@@ -292,11 +307,19 @@ The following scenarios will fall back to the JVM Iceberg reader:
 - Scans that read a struct, array, or map column from a table with
   `schema.name-mapping.default`, including tables imported with `snapshot`, `migrate`, or
   `add_files` ([#6790](https://github.com/apache/datafusion-comet/issues/6790)). The native reader
-  does not apply name mappings to nested fields. Queries that read only primitive columns can
-  still run in Comet. The fallback remains while the property is set, even if the data files
-  have since been rewritten with field IDs. Iceberg's nullness rules are separate from the
+  does not apply name mappings to nested fields. Queries that read only non-`TIMESTAMP` primitive
+  columns can still run in Comet. The fallback remains while the property is set, even if the data
+  files have since been rewritten with field IDs. Iceberg's nullness rules are separate from the
   Parquet legacy setting; [#6934](https://github.com/apache/datafusion-comet/issues/6934) tracks
   the reader update and review of this fallback
+- Scans that read a `TIMESTAMP` column from a table with `schema.name-mapping.default`
+  ([#7212](https://github.com/apache/datafusion-comet/issues/7212)). The native reader can drop
+  INT96 `TIMESTAMP` columns when projecting them alongside other columns through a name mapping,
+  returning NULLs instead of the stored values. Because the check runs at planning time, the
+  fallback applies whenever `schema.name-mapping.default` is set, regardless of whether the data
+  files encode timestamps as INT96 or `TIMESTAMP_MICROS`, and remains even after
+  `rewrite_data_files` rewrites the files. Queries that do not read `TIMESTAMP` columns can still
+  run in Comet (`TIMESTAMP_NTZ` is not affected)
 - Scans where no schema in the table's history gives a partition source or equality-delete key a
   name that the scan's other columns don't use (every task of a native scan must give such a
   column the same name)
@@ -1020,6 +1043,15 @@ Which entries apply depends on which of these features are enabled:
   metadata through reflection, it continues with an empty or partial result instead of falling
   back, which can resolve a column to a different field id
   ([#5257](https://github.com/apache/datafusion-comet/issues/5257)).
+- **INT96 `TIMESTAMP` columns in data files with embedded field ids and no name mapping.** When
+  the `TIMESTAMP` column in such a file is projected alongside another surviving column, the native
+  scan drops the `TIMESTAMP` column during field-id projection and can return NULL for an optional
+  column (or fail if the column is required and has no default). Comet does not detect this case
+  when planning the scan, so these scans do not fall back. The iceberg-rust revision Comet uses
+  lacks the [upstream fix](https://github.com/apache/iceberg-rust/pull/3632) for both this case and
+  the [name-mapping case](#current-limitations), and
+  [#7212](https://github.com/apache/datafusion-comet/issues/7212) tracks the iceberg-rust upgrade
+  for both.
 
 ### Writes that differ from Spark
 
