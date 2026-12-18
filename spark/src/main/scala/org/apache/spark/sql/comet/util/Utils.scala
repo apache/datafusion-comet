@@ -134,12 +134,25 @@ object Utils extends CometTypeShim with Logging {
       CalendarIntervalType
     case d: ArrowType.Duration if d.getUnit == TimeUnit.MICROSECOND => DayTimeIntervalType()
     case t: ArrowType.Time if t.getUnit == TimeUnit.NANOSECOND && t.getBitWidth == 64 =>
+      defaultTimeType.getOrElse(
+        throw new UnsupportedOperationException(s"Unsupported data type: ${dt.toString}"))
+    case _ => throw new UnsupportedOperationException(s"Unsupported data type: ${dt.toString}")
+  }
+
+  /**
+   * Default Spark 4.1+ `TimeType` (`TIME(6)`), resolved reflectively so this file compiles
+   * against Spark 3.5 and 4.0 where `TimeType` does not exist.
+   */
+  lazy val defaultTimeType: Option[DataType] = {
+    try {
       // scalastyle:off classforname
       val clazz = Class.forName("org.apache.spark.sql.types.TimeType$")
       // scalastyle:on classforname
       val module = clazz.getField("MODULE$").get(null)
-      clazz.getMethod("apply").invoke(module).asInstanceOf[DataType]
-    case _ => throw new UnsupportedOperationException(s"Unsupported data type: ${dt.toString}")
+      Some(clazz.getMethod("apply").invoke(module).asInstanceOf[DataType])
+    } catch {
+      case _: ClassNotFoundException => None
+    }
   }
 
   def fromArrowSchema(schema: Schema): StructType = {

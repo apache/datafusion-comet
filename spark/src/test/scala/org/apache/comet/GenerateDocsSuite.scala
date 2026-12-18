@@ -19,8 +19,13 @@
 
 package org.apache.comet
 
+import java.io.{BufferedOutputStream, ByteArrayOutputStream}
+import java.nio.charset.StandardCharsets
+
 import org.scalatest.funsuite.AnyFunSuite
 
+import org.apache.comet.CometSparkSessionExtensions.isSpark41Plus
+import org.apache.comet.expressions.CometEvalMode
 import org.apache.comet.serde.{CometMakeTimestamp, CometRLike, CometToUnixTimestamp, NativeOptInAvailable}
 
 class GenerateDocsSuite extends AnyFunSuite {
@@ -125,5 +130,45 @@ class GenerateDocsSuite extends AnyFunSuite {
     assert(
       markdown.contains(
         "The following cases are not supported by Comet and always fall back to Spark,"))
+  }
+
+  test("cast compatibility matrix reflects TimeType on Spark 4.1+") {
+    Seq(CometEvalMode.LEGACY, CometEvalMode.TRY, CometEvalMode.ANSI).foreach { mode =>
+      val baos = new ByteArrayOutputStream()
+      val out = new BufferedOutputStream(baos)
+      GenerateDocs.writeCastMatrixForMode(out, mode)
+      out.flush()
+      val markdown = baos.toString(StandardCharsets.UTF_8.name())
+      val tableRows = markdown.linesIterator.filter(_.startsWith("|")).toSeq
+      assert(tableRows.size > 2)
+
+      val headers = tableRows.head.split("\\|").map(_.trim).drop(2)
+      val dataRows = tableRows
+        .drop(2)
+        .map { row =>
+          val cells = row.split("\\|").map(_.trim).drop(1)
+          cells.head -> cells.tail
+        }
+        .toMap
+
+      if (isSpark41Plus) {
+        val timeIdx = headers.indexOf("time")
+        assert(timeIdx >= 0, s"Expected time column in $mode cast matrix")
+        val timeRow =
+          dataRows.getOrElse("time", fail(s"Expected time row in $mode cast matrix"))
+        assert(timeRow(timeIdx) == "-")
+
+        val stringIdx = headers.indexOf("string")
+        assert(stringIdx >= 0)
+        assert(timeRow(stringIdx) == "U")
+        assert(dataRows("string")(timeIdx) == "U")
+
+        assert(timeRow.forall(Set("-", "N/A", "U").contains))
+        assert(dataRows.values.forall(row => Set("-", "N/A", "U").contains(row(timeIdx))))
+      } else {
+        assert(!headers.contains("time"))
+        assert(!dataRows.contains("time"))
+      }
+    }
   }
 }
