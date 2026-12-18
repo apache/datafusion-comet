@@ -40,9 +40,19 @@ use datasketches::hll::{HllSketch, HllType, HllUnion};
 const MODE: usize = 7;
 const CUR_MODE_MASK: u8 = 0x3;
 const CUR_MODE_HLL: u8 = 2;
+const TGT_HLL4: u8 = 0;
+const TGT_HLL8: u8 = 2;
 const CUR_MIN: usize = 6;
 const NUM_AT_CUR_MIN: usize = 32;
 const REGISTERS: usize = 40;
+
+fn is_hll_image(bytes: &[u8]) -> bool {
+    bytes[MODE] & CUR_MODE_MASK == CUR_MODE_HLL
+}
+
+fn tgt_type(bytes: &[u8]) -> u8 {
+    (bytes[MODE] >> 2) & 0x3
+}
 
 /// The curMin and numAtCurMin that DataSketches-Java would write for an HLL_8 register image. The
 /// crate always writes 0 and the number of zero registers, and does not keep them on deserialize.
@@ -61,23 +71,27 @@ enum CurMin {
 
 impl CurMin {
     fn from_registers(registers: &[u8]) -> Self {
-        let cur_min = registers.iter().copied().min().unwrap_or(0);
-        if cur_min == 0 {
-            return Self::Zeros;
-        }
-        let num_at_cur_min = registers.iter().filter(|&&r| r == cur_min).count() as u32;
-        Self::Fixed {
-            cur_min,
-            num_at_cur_min,
+        let (cur_min, num_at_cur_min) =
+            registers
+                .iter()
+                .fold((u8::MAX, 0u32), |(min, count), &r| match r.cmp(&min) {
+                    std::cmp::Ordering::Less => (r, 1),
+                    std::cmp::Ordering::Equal => (min, count + 1),
+                    std::cmp::Ordering::Greater => (min, count),
+                });
+        match cur_min {
+            0 | u8::MAX => Self::Zeros,
+            cur_min => Self::Fixed {
+                cur_min,
+                num_at_cur_min,
+            },
         }
     }
 
     /// A union that copies an HLL_4 or HLL_6 sketch converts it to HLL_8, which counts zero
     /// registers afresh, so only an HLL_8 image carries its header over.
     fn from_image(bytes: &[u8]) -> Self {
-        const TGT_HLL8: u8 = 2;
-        let mode = bytes[MODE];
-        if mode & CUR_MODE_MASK != CUR_MODE_HLL || (mode >> 2) & 0x3 != TGT_HLL8 {
+        if !is_hll_image(bytes) || tgt_type(bytes) != TGT_HLL8 {
             return Self::Zeros;
         }
         match bytes[CUR_MIN] {
@@ -95,7 +109,7 @@ impl CurMin {
 
     /// Writes Java's values into an HLL_8 image the crate serialized.
     fn apply(self, bytes: &mut [u8]) {
-        if bytes.len() <= REGISTERS || bytes[MODE] & CUR_MODE_MASK != CUR_MODE_HLL {
+        if !is_hll_image(bytes) {
             return;
         }
         let resolved = match self {
@@ -167,7 +181,7 @@ impl SparkHllSketch {
         // A successful deserialize has read the whole preamble.
         Ok(Self {
             inner,
-            hll_image: bytes[MODE] & CUR_MODE_MASK == CUR_MODE_HLL,
+            hll_image: is_hll_image(bytes),
             cur_min: CurMin::from_image(bytes),
         })
     }
@@ -175,9 +189,7 @@ impl SparkHllSketch {
     /// Whether the sketch holds the register array rather than coupons.
     fn holds_registers(&self) -> bool {
         // An HLL_8 register array takes 2^lgConfigK bytes, and a coupon set at most half that.
-        self.hll_image
-            || (self.inner.target_type() == HllType::Hll8
-                && self.inner.estimated_size() == 1 << self.lg_config_k())
+        self.hll_image || self.inner.estimated_size() == 1 << self.lg_config_k()
     }
 
     /// The configured `lgConfigK`.
@@ -204,12 +216,8 @@ impl SparkHllSketch {
 fn spark_layout(mut bytes: Vec<u8>) -> Vec<u8> {
     const FLAGS: usize = 5;
     const COMPACT_FLAG: u8 = 0x08;
-    const TGT_HLL4: u8 = 0;
-    if bytes.len() > MODE {
-        let mode = bytes[MODE];
-        if mode & CUR_MODE_MASK == CUR_MODE_HLL && (mode >> 2) & 0x3 != TGT_HLL4 {
-            bytes[FLAGS] &= !COMPACT_FLAG;
-        }
+    if is_hll_image(&bytes) && tgt_type(&bytes) != TGT_HLL4 {
+        bytes[FLAGS] &= !COMPACT_FLAG;
     }
     bytes
 }
@@ -457,10 +465,14 @@ mod tests {
     /// values of `0..1000` leave no register empty, and three registers hold the minimum, 5. The
     /// partial over `1006..1009` raises one of them.
     fn partials_raising_a_minimum_register() -> [SparkHllSketch; 3] {
-        [(0, 2), (1, 2), (1006, 1)].map(|(start, step)| {
+        [
+            (0..1000).step_by(2),
+            (1..1000).step_by(2),
+            (1006..1009).step_by(1),
+        ]
+        .map(|values| {
             let mut sketch = SparkHllSketch::new(4);
-            let end = if step == 2 { 1000 } else { start + 3 };
-            for v in (start..end).step_by(step) {
+            for v in values {
                 sketch.update_i64(v);
             }
             SparkHllSketch::from_bytes(&sketch.to_sketch_bytes()).unwrap()
@@ -468,9 +480,10 @@ mod tests {
     }
 
     fn cur_min(bytes: &[u8]) -> (u8, u32) {
+        let num_at_cur_min = &bytes[NUM_AT_CUR_MIN..NUM_AT_CUR_MIN + 4];
         (
-            bytes[6],
-            u32::from_le_bytes(bytes[32..36].try_into().unwrap()),
+            bytes[CUR_MIN],
+            u32::from_le_bytes(num_at_cur_min.try_into().unwrap()),
         )
     }
 
@@ -506,12 +519,12 @@ mod tests {
             cur_min(one_union_java)
         );
 
-        // A union that starts from a sketch read back from Java's bytes keeps its header.
+        // A union that starts from a sketch read back from Java's bytes keeps its header, so Java's
+        // hll_union of the dense result and the tail matches the per-row result.
         let mut copied = SparkHllUnion::new(4);
         copied.merge(&SparkHllSketch::from_bytes(dense).unwrap());
         copied.merge(&tail);
-        let carried = include_bytes!("testdata/hll8_union_carried_lgk4.bin");
-        assert_eq!(cur_min(&copied.to_sketch_bytes()), cur_min(carried));
+        assert_eq!(cur_min(&copied.to_sketch_bytes()), cur_min(per_row_java));
     }
 
     /// Ordinary HLL_4 input, Java's default target type, with no exceptions at all.
@@ -535,8 +548,7 @@ mod tests {
         const LG_K: usize = 3;
         const LG_ARR: usize = 4;
         // The low two bits of the mode byte are the current mode: 0 LIST, 1 SET, 2 HLL.
-        const MODE: usize = 7;
-        match bytes[MODE] & 0x3 {
+        match bytes[MODE] & CUR_MODE_MASK {
             0 => 0,
             1 => 4 << bytes[LG_ARR],
             _ => 1 << bytes[LG_K],
