@@ -41,6 +41,7 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.util.collection._
 
 import org.apache.comet.objectstore.NativeConfig
+import org.apache.comet.serde.CometAssertNotNull
 
 /**
  * Comet physical scan node for DataSource V1. This node is created by CometScanRule as a planning
@@ -146,12 +147,14 @@ case class CometScanExec(
 
   /**
    * Returns the data filters that are supported for this scan. Excludes dynamic pruning filters
-   * (subqueries) and null checks on array columns (see [[isNullCheckOnArrayColumn]]).
+   * (subqueries), null checks on array columns (see [[isNullCheckOnArrayColumn]]), and filters
+   * holding `AssertNotNull`, which Spark checks only on the rows the filter above reaches.
    */
   lazy val supportedDataFilters: Seq[Expression] = {
     dataFilters
       .filterNot(isDynamicPruningFilter)
       .filterNot(isNullCheckOnArrayColumn)
+      .filterNot(f => CometAssertNotNull.containsCheck(Seq(f)))
   }
 
   /**

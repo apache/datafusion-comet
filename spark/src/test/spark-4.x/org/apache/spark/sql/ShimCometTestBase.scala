@@ -22,7 +22,7 @@ package org.apache.spark.sql
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.catalyst.expressions.{Expression, MakeDecimal}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
-import org.apache.spark.sql.classic.{Dataset, ExpressionColumnNode, SparkSession}
+import org.apache.spark.sql.classic.{ColumnConversions, Dataset, ExpressionColumnNode, SparkSession}
 
 trait ShimCometTestBase {
   type SparkSessionType = SparkSession
@@ -43,6 +43,8 @@ trait ShimCometTestBase {
   def getColumnFromExpression(expr: Expression): Column = {
     new Column(ExpressionColumnNode.apply(expr))
   }
+
+  def columnExpression(column: Column): Expression = ColumnConversions.expression(column)
 
   def extractLogicalPlan(df: DataFrame): LogicalPlan = {
     df.queryExecution.analyzed
