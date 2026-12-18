@@ -220,6 +220,26 @@ class IcebergWriteProtoTranslationSuite extends AnyFunSuite {
     }
   }
 
+  // -- dictionary encoding ---------------------------------------------------
+
+  test("dictionary encoding defaults to true when parquet.enable.dictionary is unset") {
+    val settings = buildParquetSettings(Map.empty, TestCreatedBy)
+    assert(settings.getDictionaryEnabled)
+  }
+
+  test("parquet.enable.dictionary follows Java Boolean.parseBoolean semantics") {
+    Seq("true", "TRUE", "True").foreach { value =>
+      val settings =
+        buildParquetSettings(Map(Keys.ParquetEnableDictionary -> value), TestCreatedBy)
+      assert(settings.getDictionaryEnabled, s"value='$value' should enable dictionary encoding")
+    }
+    Seq("false", "FALSE", "False", " true ", "", "invalid", "yes").foreach { value =>
+      val settings =
+        buildParquetSettings(Map(Keys.ParquetEnableDictionary -> value), TestCreatedBy)
+      assert(!settings.getDictionaryEnabled, s"value='$value' should disable dictionary encoding")
+    }
+  }
+
   // -- metrics modes are not translated --------------------------------------
 
   test("metrics-mode properties do not shape the parquet settings") {

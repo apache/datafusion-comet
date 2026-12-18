@@ -2330,6 +2330,7 @@ fn build_writer_properties(settings: &IcebergParquetWriteSettings) -> DFResult<W
         .set_data_page_size_limit(settings.page_size_bytes as usize)
         .set_dictionary_page_size_limit(settings.dict_size_bytes as usize)
         .set_data_page_row_count_limit(settings.page_row_limit as usize)
+        .set_dictionary_enabled(settings.dictionary_enabled.unwrap_or(true))
         .set_statistics_enabled(EnabledStatistics::Page)
         .set_statistics_truncate_length(None)
         .build())
@@ -2502,6 +2503,7 @@ mod tests {
             dict_size_bytes: 2 * 1024 * 1024,
             page_row_limit: 20_000,
             created_by: "Apache Iceberg (Comet test)".to_string(),
+            dictionary_enabled: None,
         }
     }
 
@@ -2579,6 +2581,16 @@ mod tests {
         settings.created_by = "Apache Iceberg 1.7.1 (Comet 0.16.0)".to_string();
         let props = build_writer_properties(&settings).unwrap();
         assert_eq!(props.created_by(), "Apache Iceberg 1.7.1 (Comet 0.16.0)");
+    }
+
+    #[test]
+    fn translates_dictionary_enabled_setting() {
+        for (setting, expected) in [(None, true), (Some(true), true), (Some(false), false)] {
+            let mut settings = base_settings();
+            settings.dictionary_enabled = setting;
+            let props = build_writer_properties(&settings).unwrap();
+            assert_eq!(props.dictionary_enabled(&"c".into()), expected);
+        }
     }
 
     #[test]
@@ -3056,6 +3068,7 @@ mod tests {
                 dict_size_bytes: 2 * 1024 * 1024,
                 page_row_limit: 20_000,
                 created_by: "Apache Iceberg (Comet integration test)".to_string(),
+                dictionary_enabled: None,
             };
             Arc::new(IcebergWriteCommon {
                 catalog_properties: HashMap::new(),
@@ -3178,6 +3191,90 @@ mod tests {
                 .file_path()
                 .contains(temp_dir.path().to_str().unwrap()));
             assert!(data_files[0].file_path().ends_with(".parquet"));
+        }
+
+        #[tokio::test]
+        async fn write_task_with_dictionary_disabled_writes_no_dictionary_pages() {
+            use parquet::basic::Encoding;
+            use parquet::file::reader::{FileReader, SerializedFileReader};
+
+            let schema = iceberg_user_schema();
+            let unpart_spec = PartitionSpec::builder(Arc::new(schema.clone()))
+                .build()
+                .unwrap();
+            let part_spec = identity_region_spec(&schema);
+            let repetitive = || {
+                let ids: Vec<i32> = (0..500).map(|i| i % 5).collect();
+                let regions: Vec<&str> = (0..500)
+                    .map(|i| if i < 250 { "eu" } else { "us" })
+                    .collect();
+                vec![batch(&ids, &regions)]
+            };
+
+            for (spec, mode) in [
+                (
+                    unpart_spec,
+                    ProtoIcebergWriterMode::IcebergWriterUnpartitioned,
+                ),
+                (
+                    part_spec.clone(),
+                    ProtoIcebergWriterMode::IcebergWriterClustered,
+                ),
+                (part_spec, ProtoIcebergWriterMode::IcebergWriterFanout),
+            ] {
+                let temp_dir = TempDir::new().unwrap();
+                let data_location = format!("file://{}", temp_dir.path().display());
+                let mut proto_common = (*common(
+                    data_location,
+                    serde_json::to_string(&spec).unwrap(),
+                    serde_json::to_string(&schema).unwrap(),
+                    mode,
+                ))
+                .clone();
+                proto_common
+                    .parquet_settings
+                    .as_mut()
+                    .unwrap()
+                    .dictionary_enabled = Some(false);
+                let writer_properties =
+                    build_writer_properties(proto_common.parquet_settings.as_ref().unwrap())
+                        .unwrap();
+
+                let data_files = run_with_properties(
+                    Arc::new(proto_common),
+                    schema.clone(),
+                    spec,
+                    mode,
+                    repetitive(),
+                    writer_properties,
+                )
+                .await
+                .unwrap();
+
+                assert!(!data_files.is_empty());
+                for df in &data_files {
+                    let path = df.file_path().strip_prefix("file://").unwrap();
+                    let file = std::fs::File::open(path).unwrap();
+                    let reader = SerializedFileReader::new(file).unwrap();
+                    for rg in reader.metadata().row_groups() {
+                        for col in rg.columns() {
+                            assert!(
+                                col.dictionary_page_offset().is_none(),
+                                "unexpected dictionary page for {:?} in {path}",
+                                col.column_path()
+                            );
+                            assert!(
+                                !col.encodings().any(|e| matches!(
+                                    e,
+                                    Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
+                                )),
+                                "unexpected dictionary encoding for {:?} in {path}",
+                                col.column_path()
+                            );
+                        }
+                    }
+                }
+            }
         }
 
         // Manifest encoding and output-batch construction run after the writer has closed and can

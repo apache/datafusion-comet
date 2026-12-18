@@ -582,13 +582,16 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
     }
   }
 
-  test("fall-back: parquet.enable.dictionary set") {
+  test("Compatible when parquet.enable.dictionary is set as a table property") {
     withDetectionCatalog { _ =>
-      createTable(
-        "enable_dict",
-        partitionSpec = "",
-        properties = Some("'parquet.enable.dictionary'='false'"))
-      assertUnsupportedContains("enable_dict", "parquet.enable.dictionary")
+      Seq("false", "true", "FALSE", "invalid").zipWithIndex.foreach { case (value, i) =>
+        val table = s"enable_dict_$i"
+        createTable(
+          table,
+          partitionSpec = "",
+          properties = Some(s"'parquet.enable.dictionary'='$value'"))
+        assertSupportLevelIs[Compatible](table)
+      }
     }
   }
 
