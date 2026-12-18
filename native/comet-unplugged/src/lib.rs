@@ -28,6 +28,7 @@
 //! [datafusion-spark]: https://github.com/apache/datafusion-spark
 
 pub mod connect;
+pub mod dialect;
 pub mod logging;
 
 use std::collections::HashMap;

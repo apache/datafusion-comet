@@ -20,11 +20,10 @@
 use std::path::PathBuf;
 
 use clap::Parser;
+use comet_unplugged::dialect::parse_sql;
 use datafusion::arrow::util::pretty::print_batches;
-use datafusion::error::{DataFusionError, Result};
+use datafusion::error::Result;
 use datafusion::prelude::SessionContext;
-use datafusion::sql::parser::DFParserBuilder;
-use datafusion::sql::sqlparser::dialect::dialect_from_str;
 use tokio::io::AsyncReadExt;
 
 /// Statements come from `--command` and `--file` in that order, or from stdin without either.
@@ -69,16 +68,7 @@ async fn main() -> Result<()> {
 }
 
 async fn run_script(ctx: &SessionContext, sql: &str) -> Result<()> {
-    let state = ctx.state();
-    let options = state.config().options();
-    let dialect = &options.sql_parser.dialect;
-    let dialect = dialect_from_str(dialect)
-        .ok_or_else(|| DataFusionError::Plan(format!("Unsupported SQL dialect: {dialect}")))?;
-    let statements = DFParserBuilder::new(sql)
-        .with_dialect(dialect.as_ref())
-        .with_recursion_limit(options.sql_parser.recursion_limit.get())
-        .build()?
-        .parse_statements()?;
+    let statements = parse_sql(&ctx.state(), sql)?;
     for statement in statements {
         // Each statement is planned against the session as the ones before it left it.
         let plan = ctx.state().statement_to_plan(statement).await?;

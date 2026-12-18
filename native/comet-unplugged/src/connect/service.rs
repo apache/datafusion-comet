@@ -49,6 +49,7 @@ use super::proto::spark_connect_service_server::{SparkConnectService, SparkConne
 use super::proto::*;
 use super::show::show_string;
 use super::types::{client_schema, spark_schema, to_client_batch, tree_string};
+use crate::dialect::plan_sql;
 
 /// The Spark version reported to clients: the one whose Spark Connect protocol this implements.
 const SPARK_VERSION: &str = "4.1.1";
@@ -267,7 +268,7 @@ impl SparkConnectServer {
                     Some(RelType::Sql(s)) => s.query.clone(),
                     _ => sql.sql.clone(),
                 };
-                let plan = ctx.state().create_logical_plan(&text).await?;
+                let plan = plan_sql(&ctx.state(), &text).await?;
                 let relation = if is_command(&plan) {
                     // Spark runs commands eagerly, and returns their result as a local relation.
                     let df = ctx.execute_logical_plan(plan).await?;

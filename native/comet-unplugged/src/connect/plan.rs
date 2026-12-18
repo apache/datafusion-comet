@@ -51,6 +51,7 @@ use super::proto::relation::RelType;
 use super::proto::{self, Expression, Relation};
 use super::select::Item;
 use super::types::{arrow_type, parse_type_string};
+use crate::dialect::plan_sql;
 
 pub struct Planner {
     pub(super) ctx: SessionContext,
@@ -119,7 +120,7 @@ impl Planner {
                 {
                     return not_impl("SQL parameters");
                 }
-                let plan = self.state.create_logical_plan(&sql.query).await?;
+                let plan = plan_sql(&self.state, &sql.query).await?;
                 self.leaf(plan)
             }
             RelType::Read(read) => {

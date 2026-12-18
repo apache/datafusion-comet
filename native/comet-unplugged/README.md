@@ -85,7 +85,8 @@ spark.read.parquet("/data/t").groupBy("a").count().show()
 
 The pure client package, `pyspark-client`, is enough: it needs no JVM. `tests/pyspark/smoke.py`
 runs a set of DataFrame and SQL operations against a server, and `tests/pyspark/parity.sh` runs
-PySpark's own Spark Connect test suites against one.
+PySpark's own Spark Connect test suites against one. The suites of PySpark 4.1 need pandas 2: some
+of their helpers do not import with pandas 3.
 
 It is a proof of concept. It supports `spark.sql`, reading Parquet, CSV and JSON files and tables,
 `createDataFrame`, schemas given as DDL strings, temporary views, and the common DataFrame

@@ -15,10 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Summarizes the JUnit results of parity.sh: summarize.py <output-dir> [<number of causes>]
-
-Tests that fail to import a JVM-only part of PySpark are counted apart, as not runnable.
-"""
+"""Summarizes the JUnit results of parity.sh: summarize.py <output-dir> [<number of causes>]"""
 
 import collections
 import glob
@@ -53,9 +50,6 @@ def main(out_dir, num_causes):
                 counts["passed"] += 1
             else:
                 message = first_line(failure)
-                if message.startswith("ImportError"):
-                    counts["jvm"] += 1
-                    continue
                 counts["failed"] += 1
                 # Group messages that differ only in names and numbers.
                 cause = re.sub(r"`[^`]*`|'[^']*'|\"[^\"]*\"|\d+", "_", message)[:140]
@@ -66,13 +60,13 @@ def main(out_dir, num_causes):
 
     run = total["passed"] + total["failed"]
     print(
-        f"passed {total['passed']}, failed {total['failed']}, skipped {total['skipped']}, "
-        f"not runnable without a JVM {total['jvm']}: {total['passed'] / max(run, 1):.1%} pass"
+        f"passed {total['passed']}, failed {total['failed']}, skipped {total['skipped']}: "
+        f"{total['passed'] / max(run, 1):.1%} pass"
     )
     for suite, c in per_suite.items():
         print(
             f"  {suite:24s} {c['passed']:4d} pass {c['failed']:4d} fail "
-            f"{c['skipped']:4d} skip {c['jvm']:4d} jvm"
+            f"{c['skipped']:4d} skip"
         )
     print("\nTop failure causes:")
     for cause, n in causes.most_common(num_causes):
