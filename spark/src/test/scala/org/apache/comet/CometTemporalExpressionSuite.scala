@@ -262,7 +262,8 @@ class CometTemporalExpressionSuite extends CometTestBase with AdaptiveSparkPlanH
       "+08:00:00" -> Some("+08:00"),
       "GMT+8" -> Some("+08:00"),
       "UTC+08:00" -> Some("+08:00"),
-      "EST" -> Some("-05:00"),
+      // EST is a fixed offset on JDK 17 and a region on JDK 25. Match Spark's JDK.
+      "EST" -> Some(java.time.ZoneId.SHORT_IDS.get("EST")),
       "PST" -> Some("America/Los_Angeles"),
       "IST" -> Some("Asia/Kolkata"),
       "America/Los_Angeles" -> Some("America/Los_Angeles"),
