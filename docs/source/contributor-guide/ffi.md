@@ -261,10 +261,7 @@ driver and executors. A second copy earlier on the classpath can load the old bi
 - `CometCData` implements Arrow C Data release and stream callbacks through FFM.
   The Java class named `org.apache.arrow.c.jni.JniWrapper` preserves Arrow's binary
   interface. This profile excludes Arrow’s JNI loader and native libraries.
-
-The FFM build excludes `libhdfs`, which calls JNI. Scans that require it fall back to
-Spark. Native Parquet writes can use the Hadoop output stream. Spark, Hadoop and
-other dependencies can still load their own JNI libraries.
+- HDFS still uses Hadoop’s `libhdfs` client, which calls Java through JNI internally.
 
 Use a 64-bit JDK 25 and `--enable-native-access=ALL-UNNAMED` on the driver and executors.
 To test this profile from the repository root, run

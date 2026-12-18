@@ -55,6 +55,7 @@ pub unsafe extern "C" fn comet_register_callbacks_v1(callback: Option<Callback>)
 
 #[repr(i64)]
 enum Op {
+    Attach = 0,
     Release = 1,
     Retain,
     String,
@@ -72,6 +73,7 @@ enum Op {
     Member,
     Invoke,
     Exception,
+    CheckLibhdfsClasspath,
 }
 
 fn dispatch(op: Op, args: &[i64]) -> std::result::Result<i64, i64> {
@@ -91,6 +93,27 @@ fn dispatch(op: Op, args: &[i64]) -> std::result::Result<i64, i64> {
         Err(error)
     }
 }
+
+/// AIDEV-NOTE: An FFM upcall attaches the worker as a daemon before libhdfs
+/// can attach it as a non-daemon and block JVM shutdown.
+pub fn attach_thread_as_daemon() {
+    if let Err(error) = dispatch(Op::Attach, &[]) {
+        release(error);
+    }
+}
+
+/// The first upcall also attaches the short-lived libhdfs initializer as a daemon.
+pub fn check_libhdfs_classpath() -> std::io::Result<()> {
+    dispatch(Op::CheckLibhdfsClasspath, &[])
+        .map(|_| ())
+        .map_err(|error| {
+            release(error);
+            std::io::Error::other(
+                "libhdfs requires Hadoop and commons-lang3 on the JVM system classpath",
+            )
+        })
+}
+
 fn release(key: i64) {
     if key != 0 {
         // A destructor must not panic or replace a pending exception.

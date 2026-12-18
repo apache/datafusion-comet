@@ -279,10 +279,6 @@ object CometScanUtils {
       Some(
         s"$scanName of a bucketed table reads paths in object stores $keys, but reads each " +
           "table bucket through one store")
-    } else if (schemesByStore.keysIterator.exists(
-        _.isLibhdfs) && !NativeConfig.libhdfsAvailable) {
-      // The same check covers the roots and any selected files outside those roots.
-      Some(s"$scanName requires libhdfs, which is unavailable in this Comet build")
     } else {
       None
     }

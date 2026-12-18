@@ -514,14 +514,12 @@ object DeltaScanSupport {
    * never admitted here (see [[s3CompliantAliasSchemeReason]]), even though core admits it.
    */
   private[delta] def unsupportedSchemes(uris: Seq[URI], libhdfs: Set[String]): Set[String] = {
-    lazy val hasLibhdfs = NativeConfig.libhdfsAvailable
     uris
       .filter { uri =>
         val sch = uri.getScheme
         sch != null && {
           val sl = sch.toLowerCase(Locale.ROOT)
-          if (libhdfs.contains(sl)) !hasLibhdfs
-          else !CometScanRule.isNativelyReadableScheme(uri, Set.empty)
+          !libhdfs.contains(sl) && !CometScanRule.isNativelyReadableScheme(uri, Set.empty)
         }
       }
       .map(_.getScheme.toLowerCase(Locale.ROOT))

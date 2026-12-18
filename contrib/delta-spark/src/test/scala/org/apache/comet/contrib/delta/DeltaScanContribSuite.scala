@@ -276,7 +276,7 @@ class DeltaScanContribSuite extends CometDeltaTestBase {
           fakePath,
           Seq(bareKey -> "fake,hdfs"),
           Map.empty[String, String],
-          if (isFeatureEnabled("hdfs-opendal")) None else Some(unsupported)),
+          None),
         ("reader option", fakePath, Nil, Map(bareKey -> "fake,hdfs"), Some(readerOnly("fake"))),
         (
           "runtime SET of the spark.hadoop. key",
@@ -336,9 +336,7 @@ class DeltaScanContribSuite extends CometDeltaTestBase {
     val viewfsUri = new URI("viewfs://cluster/table")
     assert(!CometScanRule.isNativelyReadableScheme(viewfsUri, Set.empty))
 
-    assert(
-      DeltaScanSupport.unsupportedSchemes(Seq(viewfsUri), Set("viewfs")).isEmpty ==
-        isFeatureEnabled("hdfs-opendal"))
+    assert(DeltaScanSupport.unsupportedSchemes(Seq(viewfsUri), Set("viewfs")).isEmpty)
   }
 
   test(
@@ -661,8 +659,7 @@ class DeltaScanContribSuite extends CometDeltaTestBase {
     assert(!CometScanRule.isNativelyReadableScheme(viewfsUri, Set.empty))
 
     assert(
-      DeltaScanSupport.unsupportedSelectedSchemeReason(Seq(viewfsUri), Set("viewfs")).isEmpty ==
-        isFeatureEnabled("hdfs-opendal"))
+      DeltaScanSupport.unsupportedSelectedSchemeReason(Seq(viewfsUri), Set("viewfs")).isEmpty)
   }
 
   test("mergedObjectStoreOptions unions options across every authority without leaking schemes") {

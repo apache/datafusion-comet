@@ -236,6 +236,9 @@ public final class FfmCallbacks {
     // a zeroed error word and owns the returned failure handle, including on a worker thread.
     try {
       switch (Math.toIntExact(op)) {
+        case 0:
+          // Entering the upcall attaches the native worker as a daemon.
+          return 0;
         case 1:
           release(a);
           return 0;
@@ -279,6 +282,13 @@ public final class FfmCallbacks {
                       findClass(a, b).asSubclass(Throwable.class),
                       methodType(void.class, String.class))
                   .invoke(text(c, d)));
+        case 18:
+          // libhdfs can crash reporting a missing class before its JNI cache is initialized.
+          ClassLoader loader = ClassLoader.getSystemClassLoader();
+          Class.forName("org.apache.hadoop.conf.Configuration", false, loader);
+          Class.forName("org.apache.hadoop.hdfs.DistributedFileSystem", false, loader);
+          Class.forName("org.apache.commons.lang3.exception.ExceptionUtils", false, loader);
+          return 0;
         default:
           throw new IllegalArgumentException("Unknown Comet callback " + op);
       }

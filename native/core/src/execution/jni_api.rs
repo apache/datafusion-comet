@@ -393,6 +393,8 @@ fn build_runtime(default_worker_threads: Option<usize>) -> Runtime {
     builder
         .on_thread_start(attach_thread_as_daemon)
         .on_thread_stop(detach_thread);
+    #[cfg(feature = "java25-ffm")]
+    builder.on_thread_start(crate::jvm_bridge::bindings::attach_thread_as_daemon);
     builder
         .enable_all()
         .build()

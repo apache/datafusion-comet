@@ -130,9 +130,9 @@ opendal = { version = "0.58.1", features = ["services-memory"] }
 backtrace = ["datafusion/backtrace"]
 default = ["jni-api", "hdfs-opendal", "delta", "jemalloc"]
 jni-api = ["dep:jni", "datafusion-comet-jni-bridge/jni-api"]
-java25-ffm = ["delta", "jemalloc"]
+java25-ffm = ["hdfs-opendal", "delta", "jemalloc"]
 python-udf = ["dep:pyo3", "dep:libc"]
-hdfs-opendal = ["jni-api", "opendal/services-hdfs", "object_store_opendal", "hdfs-sys", "dep:hdrs"]
+hdfs-opendal = ["opendal/services-hdfs", "object_store_opendal", "hdfs-sys", "dep:hdrs"]
 jemalloc = ["tikv-jemallocator", "tikv-jemalloc-ctl"]
 # Native Delta Lake scan support for the JVM-planned path (contrib/delta-spark).
 # In the default set so trying the contrib needs only the jar and the config,

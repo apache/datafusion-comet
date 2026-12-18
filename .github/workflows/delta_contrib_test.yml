@@ -230,7 +230,7 @@ jobs:
           # The test binary links JNI; libjvm.so must be resolvable at load
           # time (same as .github/actions/rust-test).
           export LD_LIBRARY_PATH=${JAVA_HOME}/lib/server:${LD_LIBRARY_PATH}
-          cargo test -p datafusion-comet --no-default-features --features hdfs-opendal delta_scan
+          cargo test -p datafusion-comet --no-default-features --features jni-api,hdfs-opendal delta_scan
 
   # The contrib's dev tooling (benchmark and regression-harness scripts) is
   # Python; keep it import-clean on one supported interpreter.

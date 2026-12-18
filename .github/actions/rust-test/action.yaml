@@ -114,7 +114,7 @@ runs:
       run: |
         cd native
         export LD_LIBRARY_PATH=${JAVA_HOME}/lib/server:${LD_LIBRARY_PATH}
-        cargo clippy --color=never -p datafusion-comet --all-targets --no-default-features --features hdfs-opendal,delta -- -D warnings
-        RUST_BACKTRACE=1 cargo nextest run -p datafusion-comet --lib --no-default-features --features hdfs-opendal,delta alloc_accounting
+        cargo clippy --color=never -p datafusion-comet --all-targets --no-default-features --features jni-api,hdfs-opendal,delta -- -D warnings
+        RUST_BACKTRACE=1 cargo nextest run -p datafusion-comet --lib --no-default-features --features jni-api,hdfs-opendal,delta alloc_accounting
         cargo clippy --color=never -p datafusion-comet --all-targets --features mimalloc -- -D warnings
         RUST_BACKTRACE=1 cargo nextest run -p datafusion-comet --lib --features mimalloc alloc_accounting

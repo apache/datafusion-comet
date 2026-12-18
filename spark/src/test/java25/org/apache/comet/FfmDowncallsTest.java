@@ -23,6 +23,8 @@ import java.lang.foreign.SymbolLookup;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.nio.ByteBuffer;
+import java.nio.file.Path;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.Test;
 
@@ -70,6 +72,41 @@ public class FfmDowncallsTest {
       for (Method method : type.getDeclaredMethods()) {
         assertFalse(method.toString(), Modifier.isNative(method.getModifiers()));
       }
+    }
+  }
+
+  @Test
+  public void nativeHdfsScanExitsCleanly() throws Exception {
+    // Isolate libhdfs and let the child return from main. System.exit would mask stuck workers.
+    Process child =
+        new ProcessBuilder(
+                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "--enable-native-access=ALL-UNNAMED",
+                "--add-opens=java.base/java.nio=ALL-UNNAMED",
+                "-Djava.library.path=" + System.getProperty("java.library.path"),
+                "-cp",
+                System.getProperty("java.class.path"),
+                HdfsScan.class.getName())
+            .inheritIO()
+            .start();
+    try {
+      assertTrue("HDFS scan or JVM shutdown timed out", child.waitFor(90, TimeUnit.SECONDS));
+      assertEquals(0, child.exitValue());
+    } finally {
+      if (child.isAlive()) child.destroyForcibly();
+    }
+  }
+
+  public static class HdfsScan {
+    public static void main(String[] args) throws Throwable {
+      assertTrue(NativeBase.isLoaded());
+      // The suite normally skips builds without HDFS. FFM must run the native scan.
+      assertTrue(NativeBase.isFeatureEnabled("hdfs-opendal"));
+      assertTrue(
+          org.scalatest.tools.Runner.run(
+              new String[] {
+                "-e", "-s", "org.apache.comet.parquet.ParquetReadFromFakeHadoopFsSuite"
+              }));
     }
   }
 

@@ -24,8 +24,8 @@ endef
 # Build optional Comet native features (like hdfs-opendal e.g)
 ifneq (,$(findstring java25-ffm,$(PROFILES)))
 comma := ,
-# The Java 25 build has no JNI backend or libhdfs. Select the core package to avoid
-# unifying its features with the legacy bridge workspace member.
+# Select the core package so the bridge workspace member's default JNI binding
+# stays off. The HDFS client still uses libhdfs in both builds.
 COMET_BINDING_ARGS := -p datafusion-comet --no-default-features
 override COMET_FEATURES := $(if $(COMET_FEATURES),$(COMET_FEATURES)$(comma))java25-ffm
 endif

@@ -55,7 +55,7 @@ import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
 
 import org.apache.comet.CometConf
 import org.apache.comet.CometSparkSessionExtensions.isSpark40Plus
-import org.apache.comet.hadoop.fs.{FakeHdfsSchemeFileSystem, RecordingFileSystem}
+import org.apache.comet.hadoop.fs.RecordingFileSystem
 import org.apache.comet.rules.RevertNativeForTransitionHeavyStages
 import org.apache.comet.serde.operator.NativeWriteUtils
 import org.apache.comet.testing.{DataGenOptions, FuzzDataGenerator, SchemaGenOptions}
@@ -2067,26 +2067,6 @@ class CometParquetWriterSuite extends CometParquetWriterTestBase {
     }
   }
 
-  test("a native HDFS write uses the Hadoop stream without libhdfs") {
-    assume(!isFeatureEnabled("hdfs-opendal"), "requires a build without libhdfs")
-    withTempPath { dir =>
-      val output = new File(dir, "output").getAbsolutePath
-      val hdfsPath = FakeHdfsSchemeFileSystem.PREFIX + output
-      withSQLConf(
-        "fs.hdfs.impl" -> classOf[FakeHdfsSchemeFileSystem].getName,
-        "fs.hdfs.impl.disable.cache" -> "true") {
-        withNativeWriter {
-          val df = materializeAsCometSource(
-            spark.range(12).coalesce(1).toDF(),
-            new File(dir, "source").getAbsolutePath)
-          val plan = captureWritePlan(df.write.parquet(hdfsPath))
-          assertHasCometNativeWriteExec(plan)
-          checkAnswer(spark.read.parquet(output), df)
-        }
-      }
-    }
-  }
-
   test("a task file the native writer cannot create is created through Hadoop") {
     // The native writer creates only local and HDFS files. Every other file is created through
     // Hadoop's FileSystem API (see HadoopFileOutput) and the native writer only supplies the
@@ -2528,15 +2508,13 @@ class CometParquetWriterSuite extends CometParquetWriterTestBase {
         "fs.s3a.bucket.bucket.committer.name" -> "magic"))
 
     // Each task then decides by the path its committer returned: the magic committer's own files
-    // are created through S3A. The HDFS route depends on native libhdfs availability.
+    // are created through S3A, while local and HDFS files are created natively.
     assert(
       !NativeWriteUtils.nativeWriterCreatesFile(
         "s3a://bucket/warehouse/table/__magic_job-0001/job-0001/tasks/" +
           "attempt_0001_m_000000_0/__base/part-00000-0001-c000.snappy.parquet"))
     assert(NativeWriteUtils.nativeWriterCreatesFile("file:/tmp/table/part-00000.parquet"))
-    assert(
-      NativeWriteUtils.nativeWriterCreatesFile("hdfs://ns/table/part-00000.parquet") ==
-        isFeatureEnabled("hdfs-opendal"))
+    assert(NativeWriteUtils.nativeWriterCreatesFile("hdfs://ns/table/part-00000.parquet"))
   }
 
   test("a row group the pool cannot hold fails its task with a native out-of-memory error") {
