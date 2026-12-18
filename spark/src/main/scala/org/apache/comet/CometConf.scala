@@ -148,7 +148,7 @@ object CometConf extends ShimCometConf {
         "writer, and Iceberg commits every write. Merge-on-read writes keep Spark's operator. " +
         "When disabled, Spark plans its own V2 write operator.")
       .booleanConf
-      .createWithDefault(false)
+      .createWithDefault(true)
 
   val COMET_ICEBERG_DATA_FILE_CONCURRENCY_LIMIT: ConfigEntry[Int] =
     conf("spark.comet.scan.icebergNative.dataFileConcurrencyLimit")
