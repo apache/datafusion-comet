@@ -46,7 +46,6 @@ use arrow::datatypes::{
     DataType, Date32Type, Decimal128Type, Field, FieldRef, Float32Type, Float64Type, Int16Type,
     Int32Type, Int64Type, Int8Type, TimeUnit, TimestampMicrosecondType,
 };
-use datafusion::common::utils::SingleRowListArrayBuilder;
 use datafusion::common::{internal_err, not_impl_err, HashMap, Result, ScalarValue};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::Volatility::Immutable;
@@ -57,6 +56,8 @@ use datafusion::physical_expr::expressions::format_state_name;
 use std::fmt::Debug;
 use std::mem::size_of_val;
 use std::sync::Arc;
+
+use super::list_item;
 
 /// UDAF implementation of Spark's `PivotFirst`.
 ///
@@ -118,6 +119,22 @@ impl AggregateUDFImpl for SparkPivotFirst {
         ))))
     }
 
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        let [_, value] = arg_fields else {
+            return internal_err!(
+                "PivotFirst expects 2 inputs (pivot, value); got {}",
+                arg_fields.len()
+            );
+        };
+        let item = Field::new_list_field(self.value_type.clone(), true)
+            .with_metadata(value.metadata().clone());
+        Ok(Arc::new(Field::new(
+            self.name(),
+            DataType::List(Arc::new(item)),
+            true,
+        )))
+    }
+
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
         // One field per pivot slot, matching Spark's aggBufferAttributes so the shuffle
         // exchange sees the same schema catalyst declared. `format_state_name` is the same
@@ -133,9 +150,11 @@ impl AggregateUDFImpl for SparkPivotFirst {
             .collect())
     }
 
-    fn accumulator(&self, _acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+    fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+        let item = list_item(acc_args.return_field.data_type())?;
         Ok(Box::new(PivotFirstAccumulator {
-            groups: self.groups_accumulator()?,
+            groups: self.groups_accumulator(Arc::clone(&item))?,
+            item,
         }))
     }
 
@@ -147,41 +166,40 @@ impl AggregateUDFImpl for SparkPivotFirst {
 
     fn create_groups_accumulator(
         &self,
-        _args: AccumulatorArgs,
+        args: AccumulatorArgs,
     ) -> Result<Box<dyn GroupsAccumulator>> {
-        Ok(self.groups_accumulator()?)
+        Ok(self.groups_accumulator(list_item(args.return_field.data_type())?)?)
     }
 }
 
 impl SparkPivotFirst {
     /// The grouped accumulator, for any value type in Spark's `PivotFirst.supportsDataType`.
-    fn groups_accumulator(&self) -> Result<Box<dyn PivotFirstGroups>> {
+    fn groups_accumulator(&self, item: FieldRef) -> Result<Box<dyn PivotFirstGroups>> {
         let index = Arc::clone(&self.pivot_index);
         let num_slots = self.pivot_values.len();
-        let value_type = self.value_type.clone();
         Ok(match &self.value_type {
             // Booleans are stored as 0/1 bytes, so that one primitive implementation covers
             // every value type.
             DataType::Boolean | DataType::Int8 => Box::new(
-                PivotFirstGroupsAccumulator::<Int8Type>::new(value_type, index, num_slots),
+                PivotFirstGroupsAccumulator::<Int8Type>::new(item, index, num_slots),
             ),
             DataType::Int16 => Box::new(PivotFirstGroupsAccumulator::<Int16Type>::new(
-                value_type, index, num_slots,
+                item, index, num_slots,
             )),
             DataType::Int32 => Box::new(PivotFirstGroupsAccumulator::<Int32Type>::new(
-                value_type, index, num_slots,
+                item, index, num_slots,
             )),
             DataType::Int64 => Box::new(PivotFirstGroupsAccumulator::<Int64Type>::new(
-                value_type, index, num_slots,
+                item, index, num_slots,
             )),
             DataType::Float32 => Box::new(PivotFirstGroupsAccumulator::<Float32Type>::new(
-                value_type, index, num_slots,
+                item, index, num_slots,
             )),
             DataType::Float64 => Box::new(PivotFirstGroupsAccumulator::<Float64Type>::new(
-                value_type, index, num_slots,
+                item, index, num_slots,
             )),
             DataType::Decimal128(_, _) => Box::new(
-                PivotFirstGroupsAccumulator::<Decimal128Type>::new(value_type, index, num_slots),
+                PivotFirstGroupsAccumulator::<Decimal128Type>::new(item, index, num_slots),
             ),
             other => return internal_err!("PivotFirst does not support value type {other}"),
         })
@@ -386,8 +404,8 @@ where
 /// list as it is.
 #[derive(Debug)]
 struct PivotFirstGroupsAccumulator<T: ArrowPrimitiveType> {
-    /// The value type Spark declared. `T` stores it, as `Int8` for `Boolean`.
-    value_type: DataType,
+    /// The list item field the plan declared. `T` stores its type, as `Int8` for `Boolean`.
+    item: FieldRef,
     pivot_index: Arc<PivotIndex>,
     num_slots: usize,
     /// `values[group * num_slots + slot]`. Only the cells set in `is_set` hold a value.
@@ -397,9 +415,9 @@ struct PivotFirstGroupsAccumulator<T: ArrowPrimitiveType> {
 }
 
 impl<T: ArrowPrimitiveType> PivotFirstGroupsAccumulator<T> {
-    fn new(value_type: DataType, pivot_index: Arc<PivotIndex>, num_slots: usize) -> Self {
+    fn new(item: FieldRef, pivot_index: Arc<PivotIndex>, num_slots: usize) -> Self {
         Self {
-            value_type,
+            item,
             pivot_index,
             num_slots,
             values: Vec::new(),
@@ -423,7 +441,7 @@ impl<T: ArrowPrimitiveType> PivotFirstGroupsAccumulator<T> {
         values: &ArrayRef,
         writes: impl Iterator<Item = (usize, usize)>,
     ) -> Result<()> {
-        let values = if self.value_type == DataType::Boolean {
+        let values = if self.item.data_type() == &DataType::Boolean {
             cast(values, &DataType::Int8)?
         } else {
             Arc::clone(values)
@@ -431,7 +449,7 @@ impl<T: ArrowPrimitiveType> PivotFirstGroupsAccumulator<T> {
         let Some(values) = values.as_primitive_opt::<T>() else {
             return internal_err!(
                 "PivotFirst expected {} values, got {}",
-                self.value_type,
+                self.item.data_type(),
                 values.data_type()
             );
         };
@@ -465,10 +483,12 @@ impl<T: ArrowPrimitiveType> PivotFirstGroupsAccumulator<T> {
     /// Gives stored cells the declared value type: the precision and scale of a decimal, or
     /// booleans in place of their `Int8` storage.
     fn to_value_type(&self, cells: PrimitiveArray<T>) -> Result<ArrayRef> {
-        if self.value_type == DataType::Boolean {
+        if self.item.data_type() == &DataType::Boolean {
             Ok(cast(&cells, &DataType::Boolean)?)
         } else {
-            Ok(Arc::new(cells.with_data_type(self.value_type.clone())))
+            Ok(Arc::new(
+                cells.with_data_type(self.item.data_type().clone()),
+            ))
         }
     }
 }
@@ -535,7 +555,7 @@ impl<T: ArrowPrimitiveType> GroupsAccumulator for PivotFirstGroupsAccumulator<T>
         let cells = PrimitiveArray::new(values.into(), Some(NullBuffer::new(is_set)));
         let offsets =
             OffsetBuffer::<i32>::from_lengths(std::iter::repeat_n(self.num_slots, num_groups));
-        let field = Arc::new(Field::new_list_field(self.value_type.clone(), true));
+        let field = Arc::clone(&self.item);
         Ok(Arc::new(ListArray::try_new(
             field,
             offsets,
@@ -588,7 +608,7 @@ impl<T: ArrowPrimitiveType + Debug> PivotFirstGroups for PivotFirstGroupsAccumul
         let first = group * self.num_slots;
         let cells = first..first + self.num_slots;
         if cells.end > self.values.len() {
-            return Ok(new_null_array(&self.value_type, self.num_slots));
+            return Ok(new_null_array(self.item.data_type(), self.num_slots));
         }
         let is_set =
             BooleanBuffer::collect_bool(self.num_slots, |slot| self.is_set.get_bit(first + slot));
@@ -604,6 +624,7 @@ impl<T: ArrowPrimitiveType + Debug> PivotFirstGroups for PivotFirstGroupsAccumul
 #[derive(Debug)]
 struct PivotFirstAccumulator {
     groups: Box<dyn PivotFirstGroups>,
+    item: FieldRef,
 }
 
 impl Accumulator for PivotFirstAccumulator {
@@ -617,7 +638,12 @@ impl Accumulator for PivotFirstAccumulator {
         // Reads the slots rather than emitting them, because a window aggregate can evaluate
         // the same accumulator more than once.
         let slots = self.groups.group_slots(0)?;
-        Ok(SingleRowListArrayBuilder::new(slots).build_list_scalar())
+        Ok(ScalarValue::List(Arc::new(ListArray::try_new(
+            Arc::clone(&self.item),
+            OffsetBuffer::from_lengths([slots.len()]),
+            slots,
+            None,
+        )?)))
     }
 
     fn size(&self) -> usize {
@@ -647,6 +673,7 @@ mod tests {
     };
     use arrow::datatypes::Int32Type as DictKey;
     use arrow::datatypes::Schema;
+    use std::collections::HashMap;
 
     fn s(v: &str) -> ScalarValue {
         ScalarValue::Utf8(Some(v.to_string()))
@@ -666,10 +693,14 @@ mod tests {
         index(pivot_values).slots(&pivots).unwrap()
     }
 
-    /// `SparkPivotFirst` ignores the accumulator arguments, so any well-formed set will do.
-    fn args(schema: &Schema) -> AccumulatorArgs<'_> {
+    /// `SparkPivotFirst` reads only the return field from the accumulator arguments.
+    fn args<'a>(schema: &'a Schema, value_type: &DataType) -> AccumulatorArgs<'a> {
         AccumulatorArgs {
-            return_field: Arc::new(Field::new("pivot_first", DataType::Null, true)),
+            return_field: Arc::new(Field::new(
+                "pivot_first",
+                DataType::List(Arc::new(Field::new_list_field(value_type.clone(), true))),
+                true,
+            )),
             schema,
             expr_fields: &[],
             ignore_nulls: false,
@@ -685,17 +716,66 @@ mod tests {
         value_type: DataType,
         pivot_values: &[ScalarValue],
     ) -> Box<dyn GroupsAccumulator> {
-        SparkPivotFirst::try_new(value_type, pivot_values.to_vec())
+        SparkPivotFirst::try_new(value_type.clone(), pivot_values.to_vec())
             .unwrap()
-            .create_groups_accumulator(args(&Schema::empty()))
+            .create_groups_accumulator(args(&Schema::empty(), &value_type))
             .unwrap()
     }
 
     fn ungrouped_acc(value_type: DataType, pivot_values: &[ScalarValue]) -> Box<dyn Accumulator> {
-        SparkPivotFirst::try_new(value_type, pivot_values.to_vec())
+        SparkPivotFirst::try_new(value_type.clone(), pivot_values.to_vec())
             .unwrap()
-            .accumulator(args(&Schema::empty()))
+            .accumulator(args(&Schema::empty(), &value_type))
             .unwrap()
+    }
+
+    #[test]
+    fn return_field_keeps_value_metadata() -> Result<()> {
+        let tag = HashMap::from([("PARQUET:field_id".to_string(), "7".to_string())]);
+        let pivot = Arc::new(Field::new("p", DataType::Utf8, true));
+        let value = Arc::new(Field::new("v", DataType::Int32, true).with_metadata(tag.clone()));
+        let udf = SparkPivotFirst::try_new(DataType::Int32, vec![s("a"), s("b")])?;
+        let field = udf.return_field(&[pivot, value])?;
+        assert_eq!(field.name(), "pivot_first");
+        let DataType::List(item) = field.data_type() else {
+            panic!("expected a list, got {}", field.data_type());
+        };
+        assert_eq!(item.data_type(), &DataType::Int32);
+        assert!(item.is_nullable());
+        assert_eq!(item.metadata(), &tag);
+
+        let schema = Schema::empty();
+        let args = || AccumulatorArgs {
+            return_field: Arc::clone(&field),
+            schema: &schema,
+            expr_fields: &[],
+            ignore_nulls: false,
+            order_bys: &[],
+            is_reversed: false,
+            name: "pivot_first",
+            is_distinct: false,
+            exprs: &[],
+        };
+        let pivots: ArrayRef = Arc::new(StringArray::from(vec!["a", "b"]));
+        let values: ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
+        let mut grouped = udf.create_groups_accumulator(args())?;
+        grouped.update_batch(
+            &[Arc::clone(&pivots), Arc::clone(&values)],
+            &[0, 0],
+            None,
+            1,
+        )?;
+        assert_eq!(
+            grouped.evaluate(EmitTo::All)?.data_type(),
+            field.data_type()
+        );
+        let mut acc = udf.accumulator(args())?;
+        acc.update_batch(&[pivots, values])?;
+        let ScalarValue::List(list) = acc.evaluate()? else {
+            panic!("expected a list result");
+        };
+        assert_eq!(list.data_type(), field.data_type());
+        Ok(())
     }
 
     /// The lists `evaluate` returned, one `Vec` of slot values per group.
