@@ -34,6 +34,7 @@ use tonic::{Request, Response, Status, Streaming};
 use uuid::Uuid;
 
 use super::config::SessionConf;
+use super::ddl::parse_ddl;
 use super::error::{spark_status, to_status};
 use super::plan::Planner;
 use super::proto::analyze_plan_request::Analyze;
@@ -389,6 +390,9 @@ impl SparkConnectServer {
                 result: s.target_plan == s.other_plan,
             }),
             Analyze::SemanticHash(_) => ar::Result::SemanticHash(ar::SemanticHash { result: 0 }),
+            Analyze::DdlParse(d) => ar::Result::DdlParse(ar::DdlParse {
+                parsed: Some(parse_ddl(&d.ddl_string)?),
+            }),
             Analyze::Persist(_) => ar::Result::Persist(ar::Persist {}),
             Analyze::Unpersist(_) => ar::Result::Unpersist(ar::Unpersist {}),
             other => {

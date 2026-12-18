@@ -25,7 +25,9 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, TimeUnit};
+use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::compute::cast as arrow_cast;
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::arrow::ipc::reader::StreamReader;
 use datafusion::common::{Column, DFSchema, DFSchemaRef, JoinType, ScalarValue, TableReference};
 use datafusion::error::{DataFusionError, Result};
@@ -46,14 +48,15 @@ use datafusion::sql::sqlparser::ast::BinaryOperator;
 use futures::future::BoxFuture;
 use futures::FutureExt;
 
+use super::ddl::parse_schema;
 use super::proto::expression::{self as pe, ExprType};
 use super::proto::relation::RelType;
 use super::proto::{self, Expression, Relation};
 use super::types::{arrow_type, parse_type_string};
 
 pub struct Planner {
-    ctx: SessionContext,
-    state: SessionState,
+    pub(super) ctx: SessionContext,
+    pub(super) state: SessionState,
     /// The schema of each relation the client gave a `plan_id`, to resolve its columns by.
     plans: HashMap<i64, DFSchemaRef>,
     next_alias: usize,
@@ -333,6 +336,10 @@ impl Planner {
                     .distinct_on(on, select, None)?
                     .build()
             }
+            RelType::Catalog(c) => {
+                let plan = self.catalog(c).await?;
+                self.leaf(plan)
+            }
             RelType::Hint(h) => self.relation(required(&h.input, "hint input")?).await,
             RelType::Repartition(r) => {
                 self.relation(required(&r.input, "repartition input")?)
@@ -383,35 +390,42 @@ impl Planner {
         Ok(df.into_unoptimized_plan())
     }
 
-    /// The rows go into the plan as `VALUES`, which Ballista can send to its scheduler, where it
-    /// cannot send an in-memory table.
+    /// The relation's schema, given as DDL or JSON, names the columns and sets their types: the
+    /// client sends the data with Arrow types of its own choosing.
     fn local_relation(&self, local: &proto::LocalRelation) -> Result<LogicalPlan> {
-        let Some(data) = &local.data else {
-            return not_impl("a local relation without data");
+        let schema = match local.schema.as_deref().filter(|s| !s.is_empty()) {
+            Some(s) => Some(Arc::new(struct_schema(&parse_schema(s)?)?)),
+            None => None,
         };
-        let reader = StreamReader::try_new(Cursor::new(data.as_slice()), None)?;
-        let schema = reader.schema();
-        let df_schema = Arc::new(DFSchema::try_from(Arc::clone(&schema))?);
-        let mut rows: Vec<Vec<Expr>> = vec![];
-        for batch in reader {
-            let batch = batch?;
-            for row in 0..batch.num_rows() {
-                rows.push(
-                    batch
-                        .columns()
-                        .iter()
-                        .map(|c| Ok(lit(ScalarValue::try_from_array(c, row)?)))
-                        .collect::<Result<_>>()?,
-                );
+        let (data_schema, batches) = match &local.data {
+            Some(data) => {
+                let reader = StreamReader::try_new(Cursor::new(data.as_slice()), None)?;
+                let data_schema = reader.schema();
+                let batches = reader.collect::<std::result::Result<Vec<_>, _>>()?;
+                (data_schema, batches)
             }
-        }
-        if rows.is_empty() || schema.fields().is_empty() {
-            return Ok(LogicalPlan::EmptyRelation(EmptyRelation {
-                produce_one_row: false,
-                schema: df_schema,
-            }));
-        }
-        LogicalPlanBuilder::values_with_schema(rows, &df_schema)?.build()
+            None => match &schema {
+                Some(s) => (Arc::clone(s), vec![]),
+                None => return plan_err("a local relation without data or schema"),
+            },
+        };
+        let target = match schema {
+            Some(s) if s.fields().len() == data_schema.fields().len() => s,
+            _ => data_schema,
+        };
+        let batches = batches
+            .iter()
+            .map(|b| {
+                let columns = b
+                    .columns()
+                    .iter()
+                    .zip(target.fields())
+                    .map(|(c, f)| Ok(arrow_cast(c, f.data_type())?))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(RecordBatch::try_new(Arc::clone(&target), columns)?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        batches_plan(target, &batches)
     }
 
     async fn aggregate(&mut self, a: &proto::Aggregate) -> Result<LogicalPlan> {
@@ -795,6 +809,60 @@ impl Planner {
             }
         }
         Ok(binary_expr(raw.left, op, raw.right))
+    }
+}
+
+/// The rows of `batches` as `VALUES`, which Ballista can send to its scheduler, where it cannot
+/// send an in-memory table.
+pub(super) fn batches_plan(schema: SchemaRef, batches: &[RecordBatch]) -> Result<LogicalPlan> {
+    let df_schema = Arc::new(DFSchema::try_from(Arc::clone(&schema))?);
+    let mut rows: Vec<Vec<Expr>> = vec![];
+    for batch in batches {
+        for row in 0..batch.num_rows() {
+            rows.push(
+                batch
+                    .columns()
+                    .iter()
+                    .map(|c| Ok(lit(ScalarValue::try_from_array(c, row)?)))
+                    .collect::<Result<_>>()?,
+            );
+        }
+    }
+    if rows.is_empty() || schema.fields().is_empty() {
+        return Ok(LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: df_schema,
+        }));
+    }
+    let values = LogicalPlanBuilder::values_with_schema(rows, &df_schema)?.build()?;
+    // `VALUES` takes only the types from the schema, and names its columns `column1`, `column2`.
+    let names: Vec<Expr> = values
+        .schema()
+        .columns()
+        .into_iter()
+        .zip(schema.fields())
+        .map(|(c, f)| Expr::Column(c).alias(f.name()))
+        .collect();
+    LogicalPlanBuilder::from(values).project(names)?.build()
+}
+
+/// The schema of rows of Spark type `t`: its fields for a struct, else one column named `value`.
+pub(super) fn struct_schema(t: &proto::DataType) -> Result<Schema> {
+    use proto::data_type::Kind;
+    match &t.kind {
+        Some(Kind::Struct(s)) => Ok(Schema::new(
+            s.fields
+                .iter()
+                .map(|f| {
+                    Ok(Field::new(
+                        &f.name,
+                        arrow_type(f.data_type.as_ref().unwrap_or(&proto::DataType::default()))?,
+                        f.nullable,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?,
+        )),
+        _ => Ok(Schema::new(vec![Field::new("value", arrow_type(t)?, true)])),
     }
 }
 

@@ -907,6 +907,7 @@ dependencies = [
  "mimalloc",
  "prost",
  "prost-types",
+ "serde_json",
  "tempfile",
  "tokio",
  "tokio-stream",

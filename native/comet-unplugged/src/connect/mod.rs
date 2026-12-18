@@ -18,7 +18,9 @@
 //! A Spark Connect server: PySpark and the other Spark Connect clients run their queries on a
 //! Spark SQL session of this crate.
 
+mod catalog;
 mod config;
+mod ddl;
 mod error;
 mod plan;
 mod service;

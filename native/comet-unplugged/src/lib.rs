@@ -42,13 +42,16 @@ use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_spark::{SessionStateBuilderSpark, SparkOptions};
 
-/// Ballista's session config with S3 support, plus the Spark SQL dialect, the
-/// `spark.*` options of datafusion-spark, and Spark 4's defaults for null ordering and ANSI mode.
+/// Ballista's session config with S3 support, plus the Spark SQL dialect, Spark's default catalog
+/// and database names (`spark_catalog` and `default`), the `spark.*` options of datafusion-spark,
+/// and Spark 4's defaults for null ordering and ANSI mode.
 pub fn spark_session_config() -> SessionConfig {
     let mut config =
         session_config_with_s3_support().with_option_extension(SparkOptions::default());
     let options = config.options_mut();
     options.sql_parser.dialect = Dialect::Spark;
+    options.catalog.default_catalog = "spark_catalog".to_string();
+    options.catalog.default_schema = "default".to_string();
     options.sql_parser.default_null_ordering = "nulls_min".to_string();
     options.execution.enable_ansi_mode = true;
     config

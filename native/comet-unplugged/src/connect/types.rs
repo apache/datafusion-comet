@@ -302,6 +302,44 @@ pub fn parse_type_string(s: &str) -> Result<DataType> {
     })
 }
 
+/// Spark's `DataType.catalogString`, which `Catalog.listColumns` reports. `t` is a [`client_type`].
+pub fn catalog_string(t: &DataType) -> String {
+    match t {
+        DataType::Null => "void".into(),
+        DataType::Boolean => "boolean".into(),
+        DataType::Int8 => "tinyint".into(),
+        DataType::Int16 => "smallint".into(),
+        DataType::Int32 => "int".into(),
+        DataType::Int64 => "bigint".into(),
+        DataType::Float32 => "float".into(),
+        DataType::Float64 => "double".into(),
+        DataType::Decimal128(p, s) => format!("decimal({p},{s})"),
+        DataType::Utf8 => "string".into(),
+        DataType::Binary => "binary".into(),
+        DataType::Date32 => "date".into(),
+        DataType::Timestamp(_, Some(_)) => "timestamp".into(),
+        DataType::Timestamp(_, None) => "timestamp_ntz".into(),
+        DataType::List(f) => format!("array<{}>", catalog_string(f.data_type())),
+        DataType::Struct(fields) => format!(
+            "struct<{}>",
+            fields
+                .iter()
+                .map(|f| format!("{}:{}", f.name(), catalog_string(f.data_type())))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        DataType::Map(entries, _) => match entries.data_type() {
+            DataType::Struct(kv) => format!(
+                "map<{},{}>",
+                catalog_string(kv[0].data_type()),
+                catalog_string(kv[1].data_type())
+            ),
+            other => other.to_string(),
+        },
+        other => type_name(other),
+    }
+}
+
 /// Spark's `DataType.typeName`, which `printSchema` prints.
 fn type_name(t: &DataType) -> String {
     match t {

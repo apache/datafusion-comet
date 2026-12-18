@@ -84,17 +84,19 @@ spark.read.parquet("/data/t").groupBy("a").count().show()
 ```
 
 The pure client package, `pyspark-client`, is enough: it needs no JVM. `tests/pyspark/smoke.py`
-runs a set of DataFrame and SQL operations against a server.
+runs a set of DataFrame and SQL operations against a server, and `tests/pyspark/parity.sh` runs
+PySpark's own Spark Connect test suites against one.
 
 It is a proof of concept. It supports `spark.sql`, reading Parquet, CSV and JSON files and tables,
-`createDataFrame`, temporary views, and the common DataFrame operations: `select`, `filter`,
-`withColumn`, `groupBy` with `agg`, `rollup` and `cube`, `join`, `union`, `intersect`, `subtract`,
-`distinct`, `dropDuplicates`, `orderBy`, `limit`, `show`, `printSchema`, `explain` and
-`spark.conf`. It does not support:
+`createDataFrame`, schemas given as DDL strings, temporary views, and the common DataFrame
+operations: `select`, `filter`, `withColumn`, `groupBy` with `agg`, `rollup` and `cube`, `join`,
+`union`, `intersect`, `subtract`, `distinct`, `dropDuplicates`, `orderBy`, `limit`, `show`,
+`printSchema`, `explain` and `spark.conf`. `spark.catalog` lists and looks up databases, tables,
+columns and functions, drops temporary views, and creates a table from a path. Its caching calls do
+nothing. It does not support:
 
 - Python UDFs, pandas UDFs, `mapInPandas` and `applyInPandas`.
-- Window functions, `pivot`, writes (`df.write`, `saveAsTable`), streaming, the catalog API, ML and
-  artifacts.
+- Window functions, `pivot`, writes (`df.write`, `saveAsTable`), streaming, ML and artifacts.
 - Reattaching to an operation after the connection breaks.
 
 Results are computed by DataFusion, so column types can differ from Spark's: `SELECT 1` is a `long`,
