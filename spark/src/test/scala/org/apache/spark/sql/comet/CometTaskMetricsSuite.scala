@@ -847,6 +847,8 @@ class CometTaskMetricsSuite extends CometTestBase with AdaptiveSparkPlanHelper {
         CometConf.COMET_RESPECT_DATAFUSION_CONFIGS.key -> "true",
         "spark.comet.datafusion.execution.spill_compression" -> "zstd",
         "spark.comet.datafusion.execution.sort_spill_reservation_bytes" -> "65536",
+        // Spark 4.3 (SPARK-58099) strips local sorts directly below an ordering-destroying shuffle.
+        SQLConf.REMOVE_REDUNDANT_SORTS_ENABLED.key -> "false",
         SQLConf.SHUFFLE_PARTITIONS.key -> "4") {
         val shuffled = sql("SELECT * FROM tbl")
           .sortWithinPartitions($"_1".desc)

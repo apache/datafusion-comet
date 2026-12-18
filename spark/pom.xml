@@ -900,6 +900,8 @@ under the License.
                 <source>src/test/${shims.majorVerSrc}</source>
                 <source>src/test/${shims.minorPlusVerSrc}</source>
                 <source>src/test/${shims.spark42PlusVerSrc}</source>
+                <source>src/test/${shims.preSpark43VerSrc}</source>
+                <source>src/test/${shims.spark4Pre43VerSrc}</source>
                 <source>src/test/${shims.minorVerSrc}</source>
               </sources>
             </configuration>
@@ -915,6 +917,8 @@ under the License.
                 <source>src/main/${shims.majorVerSrc}</source>
                 <source>src/main/${shims.minorPlusVerSrc}</source>
                 <source>src/main/${shims.spark42PlusVerSrc}</source>
+                <source>src/main/${shims.preSpark43VerSrc}</source>
+                <source>src/main/${shims.spark4Pre43VerSrc}</source>
                 <source>src/main/${shims.minorVerSrc}</source>
               </sources>
             </configuration>

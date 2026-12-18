@@ -80,6 +80,22 @@ trait CometTypeShim {
   def isTimeType(dt: DataType): Boolean =
     dt.getClass.getSimpleName.startsWith("TimeType")
 
+  // Spark 4.3 introduced `TimestampNTZNanosType` and `TimestampLTZNanosType`, which Comet does
+  // not support natively. Match by simple name so `CometTypeShim` stays shared across `spark-4.x`.
+  def isTimestampNanosType(dt: DataType): Boolean = {
+    val name = dt.getClass.getSimpleName
+    name == "TimestampNTZNanosType" || name == "TimestampLTZNanosType"
+  }
+
+  def containsTimestampNanosType(dt: DataType): Boolean = dt match {
+    case dt if isTimestampNanosType(dt) => true
+    case StructType(fields) => fields.exists(field => containsTimestampNanosType(field.dataType))
+    case ArrayType(elementType, _) => containsTimestampNanosType(elementType)
+    case MapType(keyType, valueType, _) =>
+      containsTimestampNanosType(keyType) || containsTimestampNanosType(valueType)
+    case _ => false
+  }
+
   def isValidUtf8(s: UTF8String): Boolean = s.isValid
 
   def hasCollationSupport: Boolean = true

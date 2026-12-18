@@ -134,9 +134,10 @@ object CometCast
       // A cast whose child is a literal is folded by Spark at planning time via `cast.eval()`
       // (see `convert`), so the cast never executes natively and the result matches Spark by
       // definition. `CometLiteral` then validates the resulting literal's data type, except
-      // for `VariantType` which must be rejected here: the fold produces a `Literal[VariantType]`
-      // that no downstream Comet serde can serialize.
-      if (isVariantType(cast.child.dataType) || isVariantType(cast.dataType)) {
+      // for `VariantType` and nanosecond timestamp types which must be rejected here: the fold
+      // produces a literal that no downstream Comet serde can serialize.
+      if (isVariantType(cast.child.dataType) || isVariantType(cast.dataType) ||
+        containsTimestampNanosType(cast.dataType)) {
         return unsupported(cast.child.dataType, cast.dataType)
       }
       if (Try(cast.eval()).isFailure) {
@@ -242,7 +243,8 @@ object CometCast
     // dispatcher also cannot serialize `VariantType` in the data args or return type. The
     // version-shimmed `isVariantType` returns false on Spark 3.x. Reporting `Unsupported` lets the
     // `CodegenDispatchFallback` mixin try the dispatcher and then fall back to Spark cleanly.
-    if (isVariantType(fromType) || isVariantType(toType)) {
+    if (isVariantType(fromType) || isVariantType(toType) ||
+      containsTimestampNanosType(fromType) || containsTimestampNanosType(toType)) {
       return unsupported(fromType, toType)
     }
 
