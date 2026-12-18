@@ -1608,12 +1608,12 @@ object CometConf extends ShimCometConf {
     conf("spark.comet.scan.allowDisabledParquetVectorizedReader")
       .category(CATEGORY_SCAN)
       .doc(
-        "Whether to allow Comet's native scan to replace the Parquet scan when Spark's " +
-          s"${SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key} is set to false. By default " +
-          "(false), Comet falls back to Spark in that case, because Comet's native readers " +
-          "mirror Spark's vectorized reader semantics rather than Spark's parquet-mr " +
-          "(non-vectorized) semantics, which permit silent overflow / null-on-narrowing " +
-          s"that Comet has no equivalent for. $COMPAT_GUIDE.")
+        "Allow Comet's native scan when Spark uses parquet-mr. By default, Comet falls back " +
+          s"to Spark when ${SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key}=false or when " +
+          s"${SQLConf.PARQUET_VECTORIZED_READER_NESTED_COLUMN_ENABLED.key}=false and the " +
+          "Parquet projection includes both a nested column and a decimal, which can be " +
+          "inside that column. Comet follows Spark's vectorized reader, which rejects some " +
+          s"conversions that parquet-mr accepts. $COMPAT_GUIDE.")
       .booleanConf
       .createWithDefault(false)
 
