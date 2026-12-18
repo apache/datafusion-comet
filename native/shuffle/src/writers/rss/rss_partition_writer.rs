@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::batch_buffer::{BatchBuffer, Frame};
 use crate::codec_context::ShuffleCodecContext;
 use crate::metrics::ShufflePartitionerMetrics;
 use crate::writers::partition_writer::PartitionWriter;
@@ -26,9 +27,10 @@ use arrow::array::{
     UnionArray,
 };
 use arrow::buffer::OffsetBuffer;
-use arrow::datatypes::{DataType, Field, Int16Type, Int32Type, Int64Type};
+use arrow::datatypes::{DataType, Field, Int16Type, Int32Type, Int64Type, Schema};
 use arrow_select::dictionary::garbage_collect_any_dictionary;
 use datafusion::common::{DataFusionError, Result};
+use datafusion::execution::memory_pool::MemoryPool;
 use datafusion_comet_jni_bridge::errors::CometError;
 use datafusion_comet_jni_bridge::ShufflePartitionPusher;
 use std::io::{self, Cursor, Seek, SeekFrom, Write};
@@ -50,6 +52,7 @@ pub(crate) struct RssPartitionWriter {
     pusher: Arc<dyn ShufflePartitionPusher>,
     num_partitions: usize,
     max_frame_size: usize,
+    batch_buffer: Option<BatchBuffer>,
     /// One remote writer serves all of a task's partitions, so the context is task-scoped by
     /// construction. Only the Arrow IPC scratch persists between blocks; `write_rss_batch`
     /// frees the zstd workspace with each admitted encode.
@@ -94,11 +97,22 @@ impl RssPartitionWriter {
             pusher,
             num_partitions,
             max_frame_size,
+            batch_buffer: None,
             codec_context: ShuffleCodecContext::default(),
             next_partition_to_finish: 0,
             finished: false,
             failed: false,
         })
+    }
+
+    pub(crate) fn with_batch_buffer(
+        mut self,
+        schema: &Schema,
+        target_rows: usize,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> Self {
+        self.batch_buffer = BatchBuffer::new(schema, target_rows, self.max_frame_size, pool);
+        self
     }
 
     fn validate_writable_partition(&self, partition_id: usize) -> Result<i32> {
@@ -128,6 +142,17 @@ impl RssPartitionWriter {
         })
     }
 
+    /// Runs `f` and, if it fails, marks the writer failed and releases staged rows. Earlier frames
+    /// may already have been accepted remotely, so a partial map cannot be resumed or committed.
+    fn fail_on_error<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let result = f(self);
+        if result.is_err() {
+            self.failed = true;
+            self.batch_buffer = None;
+        }
+        result
+    }
+
     fn push_batches<I>(
         &mut self,
         partition_id: i32,
@@ -137,18 +162,40 @@ impl RssPartitionWriter {
     where
         I: Iterator<Item = Result<RecordBatch>>,
     {
-        let result = (|| {
-            for batch in batches.by_ref() {
-                self.push_batch_within_limit(partition_id, &batch?, metrics)?;
+        for batch in batches.by_ref() {
+            let batch = batch?;
+            if batch.num_rows() == 0 {
+                continue;
             }
-            Ok(())
-        })();
-        if result.is_err() {
-            // Earlier frames may have been accepted remotely; a partial map cannot be resumed or
-            // committed after its input, encoding, reservation, or callback fails.
-            self.failed = true;
+            match &mut self.batch_buffer {
+                Some(buffer) => {
+                    for frame in buffer.push(partition_id, batch)? {
+                        self.send(frame, metrics)?;
+                    }
+                }
+                None => self.push_batch_within_limit(partition_id, &batch, metrics)?,
+            }
         }
-        result
+        Ok(())
+    }
+
+    fn send_staged(
+        &mut self,
+        partition_id: i32,
+        metrics: &ShufflePartitionerMetrics,
+    ) -> Result<()> {
+        let staged = match &mut self.batch_buffer {
+            Some(buffer) => buffer.take(partition_id)?,
+            None => None,
+        };
+        match staged {
+            Some(frame) => self.send(frame, metrics),
+            None => Ok(()),
+        }
+    }
+
+    fn send(&mut self, frame: Frame, metrics: &ShufflePartitionerMetrics) -> Result<()> {
+        self.push_batch_within_limit(frame.partition_id, &frame.batch, metrics)
     }
 
     fn push_batch_within_limit(
@@ -1087,7 +1134,7 @@ impl PartitionWriter for RssPartitionWriter {
         I: Iterator<Item = Result<RecordBatch>>,
     {
         let jvm_partition_id = self.validate_writable_partition(partition_id)?;
-        self.push_batches(jvm_partition_id, batches, metrics)
+        self.fail_on_error(|writer| writer.push_batches(jvm_partition_id, batches, metrics))
     }
 
     fn finish_partition<I>(
@@ -1107,7 +1154,10 @@ impl PartitionWriter for RssPartitionWriter {
             )));
         }
 
-        self.push_batches(jvm_partition_id, batches, metrics)?;
+        self.fail_on_error(|writer| {
+            writer.push_batches(jvm_partition_id, batches, metrics)?;
+            writer.send_staged(jvm_partition_id, metrics)
+        })?;
         self.next_partition_to_finish += 1;
         Ok(())
     }
