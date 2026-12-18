@@ -256,16 +256,25 @@ async fn seeded_random_functions_repeat() {
 async fn assert_true_and_raise_error_raise_user_errors() {
     let ctx = context();
     assert_eq!(
-        query(&ctx, "SELECT assert_true(id < 3, 'big') AS v FROM range(0, 3)")
-            .await
-            .unwrap(),
+        query(
+            &ctx,
+            "SELECT assert_true(id < 3, 'big') AS v FROM range(0, 3)"
+        )
+        .await
+        .unwrap(),
         table(&["+---+", "| v |", "+---+", "|   |", "|   |", "|   |", "+---+"])
     );
-    let failed = query(&ctx, "SELECT assert_true(id < 2, 'too big') FROM range(0, 3)")
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(failed.contains("[USER_RAISED_EXCEPTION] too big"), "{failed}");
+    let failed = query(
+        &ctx,
+        "SELECT assert_true(id < 2, 'too big') FROM range(0, 3)",
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        failed.contains("[USER_RAISED_EXCEPTION] too big"),
+        "{failed}"
+    );
     let raised = query(&ctx, "SELECT raise_error('boom')")
         .await
         .unwrap_err()

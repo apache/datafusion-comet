@@ -70,4 +70,25 @@ async fn executors_run_spark_functions() {
         ]
         .join("\n")
     );
+    // datafusion-spark's base64 becomes a call of DataFusion's encode, which the executor must not
+    // take for Spark's encode, whose second argument is a charset.
+    let batches = ctx
+        .sql("SELECT base64(a) AS b, count(*) AS n FROM t GROUP BY base64(a) ORDER BY b")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        pretty_format_batches(&batches).unwrap().to_string(),
+        [
+            "+------+---+",
+            "| b    | n |",
+            "+------+---+",
+            "| eA== | 2 |",
+            "| eg== | 1 |",
+            "+------+---+",
+        ]
+        .join("\n")
+    );
 }

@@ -21,12 +21,12 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, Float64Array, NullArray};
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::cast::as_boolean_array;
 use datafusion::common::{exec_err, Result, ScalarValue};
 use datafusion::logical_expr::{
-    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature,
-    Volatility,
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    TypeSignature, Volatility,
 };
 
 /// The functions of this module.
@@ -36,6 +36,7 @@ pub fn spark_extra_functions() -> Vec<Arc<ScalarUDF>> {
         Arc::new(ScalarUDF::new_from_impl(Random::new(true))),
         Arc::new(ScalarUDF::new_from_impl(AssertTrue::new())),
         Arc::new(ScalarUDF::new_from_impl(RaiseError::new())),
+        Arc::new(ScalarUDF::new_from_impl(Base64::new())),
     ]
 }
 
@@ -227,5 +228,52 @@ impl ScalarUDFImpl for RaiseError {
         let messages = ColumnarValue::values_to_arrays(&args.args)?;
         let message = ScalarValue::try_from_array(&messages[0], 0)?;
         exec_err!("{USER_RAISED_EXCEPTION} {message}")
+    }
+}
+
+/// Spark's `base64`, as datafusion-spark's, but calling DataFusion's `encode` itself.
+/// datafusion-spark's `base64` simplifies to a call of `encode` by name, and Ballista sends a
+/// plan's functions by name: on an executor, `encode` is Spark's `encode`, which takes a charset.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Base64 {
+    spark: ScalarUDF,
+    encode: ScalarUDF,
+}
+
+impl Base64 {
+    fn new() -> Self {
+        Self {
+            spark: ScalarUDF::new_from_impl(
+                datafusion_spark::function::string::base64::SparkBase64::new(),
+            ),
+            encode: datafusion::functions::encoding::encode().as_ref().clone(),
+        }
+    }
+}
+
+impl ScalarUDFImpl for Base64 {
+    fn name(&self) -> &str {
+        "base64"
+    }
+
+    fn signature(&self) -> &Signature {
+        self.spark.signature()
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        self.spark.return_type(arg_types)
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs<'_>) -> Result<FieldRef> {
+        self.spark.return_field_from_args(args)
+    }
+
+    fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        args.args.push(ColumnarValue::Scalar(ScalarValue::Utf8(Some(
+            "base64pad".into(),
+        ))));
+        args.arg_fields
+            .push(Arc::new(Field::new("method", DataType::Utf8, false)));
+        self.encode.invoke_with_args(args)
     }
 }
