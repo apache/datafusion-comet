@@ -141,14 +141,14 @@ impl Planner {
                 self.leaf(plan)
             }
             RelType::Range(range) => {
-                let start = range.start.unwrap_or(0);
-                let step = if range.step == 0 { 1 } else { range.step };
-                // `range` the table function cannot be sent to a Ballista scheduler.
-                let sql = format!(
-                    "SELECT CAST(unnest(range({start}, {}, {step})) AS BIGINT) AS id",
-                    range.end
-                );
-                let plan = self.state.create_logical_plan(&sql).await?;
+                let plan = self
+                    .state
+                    .create_logical_plan(&range_sql(
+                        range.start.unwrap_or(0),
+                        range.end,
+                        range.step,
+                    ))
+                    .await?;
                 self.leaf(plan)
             }
             RelType::Project(p) => {
@@ -796,6 +796,27 @@ impl Planner {
         }
         Ok(binary_expr(raw.left, op, raw.right))
     }
+}
+
+/// `spark.range` as SQL. `range` the table function cannot be sent to a Ballista scheduler, and
+/// `unnest(range(...))` builds the whole list, so a large range is the cross join of two lists of
+/// about the square root of its length.
+fn range_sql(start: i64, end: i64, step: i64) -> String {
+    let step = if step == 0 { 1 } else { step };
+    let count =
+        ((end as i128 - start as i128) + step as i128 - step.signum() as i128) / step as i128;
+    let count = count.max(0) as i64;
+    if count <= 1_000_000 {
+        return format!("SELECT CAST(unnest(range({start}, {end}, {step})) AS BIGINT) AS id");
+    }
+    let inner = (count as f64).sqrt().ceil() as i64;
+    let outer = (count + inner - 1) / inner;
+    format!(
+        "SELECT CAST({start} + (a * {inner} + b) * {step} AS BIGINT) AS id \
+         FROM (SELECT unnest(range(0, {outer})) AS a) AS o \
+         CROSS JOIN (SELECT unnest(range(0, {inner})) AS b) AS i \
+         WHERE a * {inner} + b < {count}"
+    )
 }
 
 fn binary_operator(name: &str) -> Option<(Operator, BinaryOperator)> {
