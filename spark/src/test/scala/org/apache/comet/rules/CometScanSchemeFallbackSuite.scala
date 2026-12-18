@@ -63,14 +63,14 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
     val conf = super.sparkConf
     conf.set("spark.hadoop.fs.fake.impl", "org.apache.comet.hadoop.fs.FakeHDFSFileSystem")
     // Back the `hdfs` scheme with a local FS so we can exercise an `hdfs://` path without a live
-    // cluster. `hdfs` is natively readable by default, so this scan must be CLAIMED, not declined.
+    // cluster. Builds with and without libhdfs exercise the same planning path.
     conf.set("spark.hadoop.fs.hdfs.impl", "org.apache.comet.hadoop.fs.FakeHdfsSchemeFileSystem")
     conf.set("spark.hadoop.fs.defaultFS", FakeHDFSFileSystem.PREFIX)
     // Back `wasb` with a local FS so an Iceberg table can live under a `wasb://` warehouse. The
     // native Iceberg storage factory has no arm for it, so that scan must be DECLINED, not claimed.
     conf.set("spark.hadoop.fs.wasb.impl", classOf[FakeWasbSchemeFileSystem].getName)
     // Intentionally NOT setting CometConf.COMET_LIBHDFS_SCHEMES -- `fake` is not natively readable,
-    // and `hdfs` must still be claimed by default (mirrors the native `is_hdfs_scheme` default).
+    // and the default route for `hdfs` depends on the native library's libhdfs feature.
     conf
   }
 
@@ -362,19 +362,17 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
     }
   }
 
-  test("native scan claims hdfs:// when libhdfs.schemes is unset (native-default lockstep)") {
-    // Native `is_hdfs_scheme` treats `hdfs` as readable when `fs.comet.libhdfs.schemes` is unset,
-    // so the JVM gate must agree and CLAIM `hdfs://`. Guards the `hdfs` default of
-    // NativeConfig.resolveLibhdfsSchemes against the silent-fallback regression from #4525.
-    val transformed = applyScanRule(writeParquet(FakeHdfsSchemeFileSystem.PREFIX))
+  private lazy val hasLibhdfs = isFeatureEnabled("hdfs-opendal")
 
-    val cometScans = transformed.collect { case s: CometScanExec => s }
-    val sparkScans = transformed.collect { case s: FileSourceScanExec => s }
-    assert(
-      cometScans.size == 1,
-      "`hdfs://` is natively readable by default; Comet must claim the scan, " +
-        s"but it fell back to Spark:\n$transformed")
-    assert(sparkScans.isEmpty, s"expected no leftover Spark FileSourceScanExec:\n$transformed")
+  test("a default hdfs scan is claimed only when the native library supports libhdfs") {
+    val path = writeParquet(FakeHdfsSchemeFileSystem.PREFIX)
+    val transformed = applyScanRule(path)
+    assert(transformed.collect { case s: CometScanExec => s }.nonEmpty == hasLibhdfs)
+    assert(transformed.collect { case s: FileSourceScanExec => s }.isEmpty == hasLibhdfs)
+    if (!hasLibhdfs) {
+      val reasons = new ExtendedExplainInfo().getFallbackReasons(transformed)
+      assert(reasons.exists(_.contains("requires libhdfs")), reasons)
+    }
   }
 
   test("scheme gate claims a libhdfs scheme only when the session lists it") {
@@ -396,7 +394,7 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
         fakePath,
         Seq(bareKey -> "fake,hdfs"),
         Map.empty[String, String],
-        None),
+        if (hasLibhdfs) None else Some("requires libhdfs")),
       ("reader option", fakePath, Nil, Map(bareKey -> "fake,hdfs"), Some(readerOnly("fake"))),
       (
         "runtime SET of the spark.hadoop. key",
@@ -481,7 +479,7 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
     claimed
   }
 
-  test("parquet gate: a scan over two object stores of different schemes is claimed") {
+  test("a mixed Parquet scan requires every store to be available") {
     // The native scan forwards the object store options of every scheme it reads.
     val localPath = s"file://${fakeRootDir.getAbsolutePath}/mixed-local"
     val hdfsPath = s"${FakeHdfsSchemeFileSystem.PREFIX}${fakeRootDir.getAbsolutePath}/mixed-hdfs"
@@ -489,10 +487,8 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
     spark.range(5, 10).toDF("id").write.mode(SaveMode.Overwrite).parquet(hdfsPath)
 
     assert(claimedScans(spark.read.parquet(localPath)).size == 1)
-    assert(claimedScans(spark.read.parquet(hdfsPath)).size == 1)
-    assert(
-      claimedScans(spark.read.parquet(localPath, hdfsPath)).size == 1,
-      "a scan over file:// and hdfs:// stores must be claimed")
+    assert(claimedScans(spark.read.parquet(hdfsPath)).nonEmpty == hasLibhdfs)
+    assert(claimedScans(spark.read.parquet(localPath, hdfsPath)).nonEmpty == hasLibhdfs)
   }
 
   test("multiStoreFallbackReason: a store read through an alias, and a bucketed scan") {
@@ -515,7 +511,7 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
     // Several stores: packed per store, unless the scan is bucketed.
     assert(reason(bucketed = false, Seq("s3a://bucket-a/t", "s3a://bucket-b/t")).isEmpty)
     assert(reason(bucketed = false, Seq("gs://bucket-a/t", "gs://bucket-b/t")).isEmpty)
-    assert(reason(bucketed = false, Seq("hdfs://nn1/t", "hdfs://nn2/t")).isEmpty)
+    assert(reason(bucketed = false, Seq("hdfs://nn1/t", "hdfs://nn2/t")).isEmpty == hasLibhdfs)
     val bucketedS3 = reason(bucketed = true, Seq("s3a://bucket-a/t/p=1", "s3a://bucket-b/t/p=2"))
     assert(
       bucketedS3.contains(
@@ -525,14 +521,15 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
     assert(bucketedHdfs.exists(_.contains("hdfs://nn1 (libhdfs), hdfs://nn2 (libhdfs)")))
     // Stores of different schemes each get their own scheme's settings.
     assert(reason(bucketed = false, Seq("s3a://bucket-a/t", "gs://bucket-b/t")).isEmpty)
-    assert(reason(bucketed = false, Seq("s3a://bucket-a/t", "hdfs://nn1/t")).isEmpty)
-    assert(reason(bucketed = false, Seq("file:///tmp/t", "hdfs://nn1/t")).isEmpty)
+    assert(
+      reason(bucketed = false, Seq("s3a://bucket-a/t", "hdfs://nn1/t")).isEmpty == hasLibhdfs)
+    assert(reason(bucketed = false, Seq("file:///tmp/t", "hdfs://nn1/t")).isEmpty == hasLibhdfs)
     // s3 read through libhdfs and s3a read natively are two stores of one bucket.
     assert(
       reason(
         bucketed = false,
         Seq("s3://bucket-a/t", "s3a://bucket-a/u"),
-        libhdfs = Set("s3")).isEmpty)
+        libhdfs = Set("s3")).isEmpty == hasLibhdfs)
     // Alias paths in different buckets get each bucket's alias settings.
     val blob = Set("blob")
     assert(reason(bucketed = false, Seq("blob://bucket-a/t", "s3a://bucket-b/u"), blob).isEmpty)
@@ -585,7 +582,7 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
         bucketed = false,
         Seq("s3://bucket-a/t", "blob://bucket-a/u"),
         blob,
-        libhdfs = Set("s3")).isEmpty)
+        libhdfs = Set("s3")).isEmpty == hasLibhdfs)
     // A bucketed scan over stores of different schemes.
     assert(
       reason(bucketed = true, Seq("s3a://bucket-a/t", "gs://bucket-b/t")).contains(

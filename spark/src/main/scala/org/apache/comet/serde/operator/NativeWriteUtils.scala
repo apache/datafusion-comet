@@ -33,6 +33,7 @@ import org.apache.spark.sql.catalyst.util.CaseInsensitiveMap
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DateType, TimestampType}
 
+import org.apache.comet.objectstore.NativeConfig
 import org.apache.comet.serde.{OperatorOuterClass, SupportLevel}
 import org.apache.comet.serde.QueryPlanSerde.serializeDataType
 
@@ -194,20 +195,21 @@ object NativeWriteUtils {
     }
 
   /**
-   * Whether the native writer creates the file at `filePath` itself, which it does for local and
-   * HDFS files. Any other file is created through Hadoop's FileSystem API and the native writer
-   * only writes its bytes, see [[org.apache.comet.parquet.HadoopFileOutput]]. That is always
-   * correct, whatever the file system and whatever the committer expects of it, which is why this
-   * is decided per task on the path the commit protocol actually returned rather than at
-   * planning.
+   * Whether the native writer creates the file at `filePath` itself. It creates local files and,
+   * when libhdfs is available, HDFS files. Other files, including HDFS without libhdfs, are
+   * created through Hadoop's FileSystem API and the native writer only writes their bytes, see
+   * [[org.apache.comet.parquet.HadoopFileOutput]]. That is always correct, whatever the file
+   * system and whatever the committer expects of it, which is why this is decided per task on the
+   * path the commit protocol actually returned rather than at planning.
    */
   def nativeWriterCreatesFile(filePath: String): Boolean =
-    filePath.startsWith("file:") || filePath.startsWith("hdfs:")
+    filePath.startsWith("file:") ||
+      (filePath.startsWith("hdfs:") && NativeConfig.libhdfsAvailable)
 
   /**
    * A fallback reason when the native writer cannot write to `outputPath`'s file system, or
-   * `None` when it can. Local and HDFS files are created natively. The files of a write that
-   * S3A's magic committer commits are created through S3A and written natively (see
+   * `None` when it can. HDFS uses the JVM stream when libhdfs is unavailable. The files of a
+   * write that S3A's magic committer commits are created through S3A and written natively (see
    * [[org.apache.comet.parquet.HadoopFileOutput]]).
    *
    * That is a matter of scope, not of correctness: any file, including any other S3A file, could
@@ -222,7 +224,9 @@ object NativeWriteUtils {
       outputPath: String,
       commitProtocolClass: String,
       hadoopConf: => Configuration): Option[String] =
-    if (nativeWriterCreatesFile(outputPath) ||
+    // AIDEV-NOTE: Admission is independent of who creates an HDFS file. Both Spark write
+    // paths pick the JVM stream per task when libhdfs isn't part of the native build.
+    if (outputPath.startsWith("file:") || outputPath.startsWith("hdfs:") ||
       usesS3AMagicCommitter(outputPath, commitProtocolClass, hadoopConf)) {
       None
     } else {

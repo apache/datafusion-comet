@@ -23,13 +23,21 @@ import java.net.URI
 import java.util.Locale
 import java.util.regex.Pattern
 
+import scala.util.control.NonFatal
+
 import org.apache.commons.lang3.StringUtils
 import org.apache.hadoop.conf.Configuration
 import org.apache.spark.sql.comet.util.Utils
 
 import org.apache.comet.CometConf.{COMET_LIBHDFS_SCHEMES_KEY, COMET_S3_COMPLIANT_SCHEMES_KEY}
+import org.apache.comet.NativeBase
 
 object NativeConfig {
+
+  // AIDEV-NOTE: Probe only actual libhdfs routes. Iceberg has its own Rust HDFS client.
+  private[apache] def libhdfsAvailable: Boolean =
+    try NativeBase.isLoaded && NativeBase.isFeatureEnabled("hdfs-opendal")
+    catch { case NonFatal(_) | _: LinkageError => false }
 
   private val objectStoreConfigPrefixes = Map(
     // Amazon S3. Schemes listed in `COMET_S3_COMPLIANT_SCHEMES_KEY` reuse this same `fs.s3a.*`
