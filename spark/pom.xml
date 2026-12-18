@@ -288,6 +288,31 @@ under the License.
 
   <profiles>
     <profile>
+      <id>java25-ffm</id>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.codehaus.mojo</groupId>
+            <artifactId>build-helper-maven-plugin</artifactId>
+            <executions>
+              <execution>
+                <id>add-java25-ffm</id>
+                <phase>generate-sources</phase>
+                <goals>
+                  <goal>add-source</goal>
+                </goals>
+                <configuration>
+                  <sources>
+                    <source>src/main/java25</source>
+                  </sources>
+                </configuration>
+              </execution>
+            </executions>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
+    <profile>
       <!-- Only the contrib build needs the test-jar: contrib/delta-spark reuses CometTestBase
            and the shared test utilities in its suites. Binding it here keeps the jar out of
            every other profile's install and out of the release upload. -->

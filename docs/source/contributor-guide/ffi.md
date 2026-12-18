@@ -198,15 +198,15 @@ When the JVM needs results from a native plan:
          │ produces RecordBatch
          ▼
 ┌─────────────────┐
-│ prepare_output  │ ── fills one ArrowArray/ArrowSchema pair per column
+│  export_batch   │ ── fills one ArrowArray/ArrowSchema pair per column
 │     (Rust)      │
 └────────┬────────┘
          │ Arrow C Data Interface
          │ (structs allocated by the JVM, filled by the Rust side)
          ▼
 ┌─────────────────┐
-│   NativeUtil    │ ◄─── CometExecIterator calls Native.executePlan
-│  (Scala side)   │      once per batch
+│   NativeUtil    │ ◄─── CometExecIterator requests the next batch
+│  (Scala side)   │      through JNI (default) or Java 25 FFM
 └────────┬────────┘
          │ ColumnarBatch of CometVectors
          ▼
@@ -218,7 +218,7 @@ When the JVM needs results from a native plan:
 
 ### Transfer Process
 
-`CometExecIterator.hasNext` fetches each batch through `NativeUtil.getNextBatch`, with one JNI call per batch:
+By default, `CometExecIterator.hasNext` fetches each batch through `NativeUtil.getNextBatch` with one JNI call.
 
 1. `NativeUtil.getNextBatch` allocates one empty `ArrowArray`/`ArrowSchema` pair per output column from
    `CometArrowAllocator` and passes their memory addresses to
@@ -241,6 +241,45 @@ A [local execution](local-execution.md) query takes the same path through `Local
 `NativeLocal.nextBatch` in place of `Native.executePlan`. `nextBatch` exports the next batch of the query with the same
 `prepare_output`, and so with `move_to_spark`, and returns `-2` while none is ready yet, so that the task can check
 whether it was killed between pulls.
+
+### Optional Java 25 batch binding
+
+The experimental Java 25 binding uses the Foreign Function and Memory API (FFM) for batch requests from
+`CometExecIterator`. `FfmBatchBinding` resolves `comet_execute_plan_v1` in the library
+that created the plan. Each iterator reuses one table of Arrow struct addresses.
+The JNI and FFM bindings share the Rust functions that trace the call, execute the
+plan and export each column. Both import the result through
+`NativeUtil.getNextBatchFromStructs`, including cleanup on a partial export.
+
+Plan creation and release, JVM callbacks, Arrow Java import and local execution
+still use JNI. If a batch request fails, the plan holds the error until
+`FfmBatchBinding.raiseError` passes it to the usual JVM exception handler or the plan
+closes. The iterator never retries a failed request through another binding.
+
+| Build                     | Cargo flags for `datafusion-comet`                                              | Maven profiles           | Batch request                    |
+| ------------------------- | ------------------------------------------------------------------------------- | ------------------------ | -------------------------------- |
+| Default                   | None                                                                            | `-Pspark-4.3`            | JNI                              |
+| Both bindings             | `--features ffm-execute-plan`                                                   | `-Pspark-4.3,java25-ffm` | JNI by default, FFM when enabled |
+| Omit the JNI batch symbol | `--no-default-features --features hdfs-opendal,delta,jemalloc,ffm-execute-plan` | `-Pspark-4.3,java25-ffm` | FFM required                     |
+
+To enable FFM, use JDK 25 and pass
+`--enable-native-access=ALL-UNNAMED -Dcomet.exec.ffm.enabled=true` to the driver
+and executor JVMs. Start from a clean Maven build when changing profiles.
+To verify that the batch request works without the JNI symbol, run these commands
+from the repository root. The format check runs separately under JDK 17 because
+the bundled Java formatter uses compiler APIs that changed in JDK 25.
+
+```shell
+(cd native && cargo build --locked -p datafusion-comet --no-default-features \
+  --features hdfs-opendal,delta,jemalloc,ffm-execute-plan)
+JAVA_TOOL_OPTIONS='--enable-native-access=ALL-UNNAMED -Dcomet.exec.ffm.enabled=true' \
+  ./mvnw -Pspark-4.3,java25-ffm clean test -Dspotless.check.skip=true -Dtest=none \
+  -Dsuites='org.apache.comet.exec.CometRangeExecSuite boundaries,org.apache.spark.CometExecIteratorLifecycleSuite prefetched batch'
+```
+
+The tests check ordered output across multiple batches and release of a batch
+that the consumer never took. To check formatting, switch to JDK 17 and run
+`./mvnw -Pspark-4.3,java25-ffm spotless:check`.
 
 ### Array Offsets
 

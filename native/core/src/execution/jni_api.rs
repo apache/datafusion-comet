@@ -537,6 +537,8 @@ fn collect_op_names<'a>(op: &'a Operator, names: &mut std::collections::BTreeSet
 
 /// Comet native execution context. Kept alive across JNI calls.
 pub(crate) struct ExecutionContext {
+    #[cfg(feature = "ffm-execute-plan")]
+    ffm_error: Option<Box<CometError>>,
     /// The id of the execution context.
     pub id: i64,
     /// The deserialized Spark plan
@@ -903,6 +905,8 @@ pub(crate) fn create_execution_context(
     };
 
     Ok(Box::new(ExecutionContext {
+        #[cfg(feature = "ffm-execute-plan")]
+        ffm_error: None,
         id,
         spark_plan,
         partition_count,
@@ -1522,6 +1526,11 @@ impl BatchProducer {
     }
 }
 
+#[cfg(feature = "ffm-execute-plan")]
+mod ffm;
+
+// Keep legacy --no-default-features builds on JNI unless they select the FFM replacement.
+#[cfg(any(feature = "jni-execute-plan", not(feature = "ffm-execute-plan")))]
 /// Accept serialized query plan and the addresses of Arrow Arrays from Spark,
 /// then execute the query. Return addresses of arrow vector.
 /// # Safety
@@ -1540,18 +1549,7 @@ pub unsafe extern "system" fn Java_org_apache_comet_Native_executePlan(
         // Retrieve the query
         let exec_context = get_execution_context(exec_context)?;
 
-        let tracing_enabled = exec_context.tracing_enabled;
-        // Clone the label only when tracing is enabled. The clone is needed
-        // because the closure below mutably borrows exec_context.
-        let owned_label;
-        let tracing_label = if tracing_enabled {
-            owned_label = exec_context.tracing_event_name.clone();
-            owned_label.as_str()
-        } else {
-            ""
-        };
-
-        let result = with_trace(tracing_label, tracing_enabled, || {
+        with_execution_trace(exec_context, |exec_context| {
             let mut publish_metrics = |ctx: &ExecutionContext| update_metrics(env, ctx);
             match execute_plan(exec_context, stage_id, partition, &mut publish_metrics)? {
                 Some(batch) => prepare_output(
@@ -1563,27 +1561,45 @@ pub unsafe extern "system" fn Java_org_apache_comet_Native_executePlan(
                 ),
                 None => Ok(-1),
             }
-        });
-
-        if exec_context.tracing_enabled {
-            #[cfg(all(feature = "jemalloc", not(feature = "mimalloc")))]
-            log_jemalloc_usage();
-            log_native_allocated();
-            // Both totals come from one read of the registry, so the pair describes a single
-            // instant, and both are emitted next to the allocation counter above so a trace can
-            // compare them. The per-thread counter cannot be summed across threads to obtain the
-            // process-wide one: it reports a shared pool's full reservation once per referencing
-            // thread.
-            let totals = total_reserved(Some(exec_context.rust_thread_id));
-            log_memory_usage(
-                &exec_context.tracing_memory_metric_name,
-                totals.for_thread as u64,
-            );
-            log_memory_usage(POOL_TOTAL_METRIC, totals.across_threads as u64);
-        }
-
-        result
+        })
     })
+}
+
+fn with_execution_trace(
+    exec_context: &mut ExecutionContext,
+    execute: impl FnOnce(&mut ExecutionContext) -> CometResult<i64>,
+) -> CometResult<i64> {
+    let tracing_enabled = exec_context.tracing_enabled;
+    // Clone the label only when tracing is enabled. The clone is needed
+    // because the closure below mutably borrows exec_context.
+    let owned_label;
+    let tracing_label = if tracing_enabled {
+        owned_label = exec_context.tracing_event_name.clone();
+        owned_label.as_str()
+    } else {
+        ""
+    };
+
+    let result = with_trace(tracing_label, tracing_enabled, || execute(exec_context));
+
+    if exec_context.tracing_enabled {
+        #[cfg(all(feature = "jemalloc", not(feature = "mimalloc")))]
+        log_jemalloc_usage();
+        log_native_allocated();
+        // Both totals come from one read of the registry, so the pair describes a single
+        // instant, and both are emitted next to the allocation counter above so a trace can
+        // compare them. The per-thread counter cannot be summed across threads to obtain the
+        // process-wide one: it reports a shared pool's full reservation once per referencing
+        // thread.
+        let totals = total_reserved(Some(exec_context.rust_thread_id));
+        log_memory_usage(
+            &exec_context.tracing_memory_metric_name,
+            totals.for_thread as u64,
+        );
+        log_memory_usage(POOL_TOTAL_METRIC, totals.across_threads as u64);
+    }
+
+    result
 }
 
 /// Publishes a plan's metrics to the JVM. The plan entry points pass one that calls into the JVM
@@ -4316,6 +4332,84 @@ mod tests {
         create_execution_context(inputs, |config| {
             create_memory_pool_with_fake_spark(config, -6201, 1 << 30)
         })
+    }
+
+    #[cfg(feature = "ffm-execute-plan")]
+    use super::ffm::comet_execute_plan_v1;
+
+    #[cfg(feature = "ffm-execute-plan")]
+    #[test]
+    fn ffm_execute_plan_exports_batches_then_eof() {
+        let _guard = serial();
+        let mut ctx = create_test_plan(range_plan(10)).unwrap();
+        let handle = std::ptr::from_mut(ctx.as_mut()) as i64;
+        let mut values = Vec::new();
+        loop {
+            let mut array = FFI_ArrowArray::empty();
+            let mut schema = FFI_ArrowSchema::empty();
+            let array_addr = std::ptr::from_mut(&mut array) as i64;
+            let schema_addr = std::ptr::from_mut(&mut schema) as i64;
+            let rows = unsafe { comet_execute_plan_v1(0, 0, handle, &array_addr, &schema_addr, 1) };
+            if rows == -1 {
+                break;
+            }
+            let data = unsafe { from_ffi(array, &schema) }.unwrap();
+            let column = arrow::array::Int64Array::from(data);
+            assert_eq!(column.len(), rows as usize);
+            values.extend_from_slice(column.values());
+        }
+        release_plan(ctx, &mut |_| Ok(())).unwrap();
+        assert_eq!(values, (0..10).collect::<Vec<i64>>());
+    }
+
+    #[cfg(feature = "ffm-execute-plan")]
+    #[test]
+    fn ffm_execute_plan_rejects_bad_slots_before_advancing() {
+        let _guard = serial();
+        let mut ctx = create_test_plan(range_plan(3)).unwrap();
+        let handle = std::ptr::from_mut(ctx.as_mut()) as i64;
+        let null = std::ptr::null::<i64>();
+        let slot = 0_i64;
+        let misaligned = std::ptr::from_ref(&slot).wrapping_byte_add(1);
+        let bad_addr = misaligned as i64;
+        for (table, count, expected) in [
+            (null, -1, "column count"),
+            (null, 1, "address table"),
+            (misaligned, 1, "address table"),
+            (std::ptr::from_ref(&slot), 1, "Arrow address"),
+            (std::ptr::from_ref(&bad_addr), 1, "Arrow address"),
+        ] {
+            let status = unsafe { comet_execute_plan_v1(0, 0, handle, table, null, count) };
+            assert_eq!(status, -2);
+            let error = ctx.ffm_error.take().unwrap();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+
+        let status = unsafe { comet_execute_plan_v1(0, 0, 0, null, null, 0) };
+        assert_eq!(status, -3);
+        let rows = unsafe { comet_execute_plan_v1(0, 0, handle, null, null, 0) };
+        assert_eq!(rows, 3);
+        release_plan(ctx, &mut |_| Ok(())).unwrap();
+    }
+
+    #[cfg(feature = "ffm-execute-plan")]
+    #[test]
+    fn ffm_execute_plan_returns_panics_as_owned_errors() {
+        let _guard = serial();
+        let mut ctx = create_test_plan(range_plan(1)).unwrap();
+        execute_plan(&mut ctx, 0, 0, &mut |_| Ok(())).unwrap();
+        ctx.batch_producer.take().unwrap().stop().unwrap();
+        // Poll on the caller's thread so the panic reaches the FFM boundary.
+        ctx.stream = Some(plan_stream(futures::stream::poll_fn(|_| {
+            panic!("broken input")
+        })));
+        let handle = std::ptr::from_mut(ctx.as_mut()) as i64;
+        let null = std::ptr::null();
+        let rows = unsafe { comet_execute_plan_v1(0, 0, handle, null, null, 0) };
+        assert_eq!(rows, -2);
+        let error = ctx.ffm_error.take().unwrap();
+        assert!(matches!(*error, CometError::Panic { ref msg } if msg.contains("broken input")));
+        release_plan(ctx, &mut |_| Ok(())).unwrap();
     }
 
     #[test]

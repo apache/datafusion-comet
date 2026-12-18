@@ -127,7 +127,9 @@ opendal = { version = "0.58.1", features = ["services-memory"] }
 
 [features]
 backtrace = ["datafusion/backtrace"]
-default = ["hdfs-opendal", "delta", "jemalloc"]
+default = ["hdfs-opendal", "delta", "jemalloc", "jni-execute-plan"]
+jni-execute-plan = []
+ffm-execute-plan = []
 python-udf = ["dep:pyo3", "dep:libc"]
 hdfs-opendal = ["opendal/services-hdfs", "object_store_opendal", "hdfs-sys"]
 jemalloc = ["tikv-jemallocator", "tikv-jemalloc-ctl"]

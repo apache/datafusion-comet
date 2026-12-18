@@ -22,6 +22,10 @@ $(shell ./mvnw help:evaluate -q -DforceStdout -Dexpression=extraJavaTestArgs $(P
 endef
 
 # Build optional Comet native features (like hdfs-opendal e.g)
+ifneq (,$(findstring java25-ffm,$(PROFILES)))
+comma := ,
+override COMET_FEATURES := $(if $(COMET_FEATURES),$(COMET_FEATURES)$(comma))ffm-execute-plan
+endif
 FEATURES_ARG := $(shell ! [ -z $(COMET_FEATURES) ] && echo '--features=$(COMET_FEATURES)')
 
 # JVM max heap for the benchmark targets. Lower this when benchmarking on a

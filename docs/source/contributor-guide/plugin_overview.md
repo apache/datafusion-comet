@@ -173,8 +173,9 @@ Adaptive Query Execution and for operators that run their own Rust plans such as
 shuffle is read as batches through `ScanExec`. The Parquet, Iceberg, CSV, and Text scans read their files in Rust.
 
 `CometNativeExec` creates a `CometExecIterator` and applies this iterator to the input RDD
-partitions. Each call to `CometExecIterator.next()` will invoke `Native.executePlan`. Once the plan finishes
-executing, the resulting Arrow batches are imported into the JVM using Arrow FFI.
+partitions. The iterator requests each Arrow batch through `Native.executePlan` by default or through the
+[optional Java 25 batch binding](ffi.md#optional-java-25-batch-binding). Both bindings import the result
+into the JVM through the Arrow C Data Interface.
 
 ## Shuffle
 

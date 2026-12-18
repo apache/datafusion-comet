@@ -1290,6 +1290,7 @@ under the License.
             <java>
               <includes>
                 <include>src/main/java/**/*.java</include>
+                <include>src/main/java25/**/*.java</include>
                 <include>src/test/java/**/*.java</include>
                 <!-- Include spark shim sources; spotless's Java default only covers
                      src/main/java and src/test/java, so build-helper-added dirs are missed. -->
