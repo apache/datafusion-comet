@@ -16,8 +16,8 @@
 // under the License.
 
 //! Compare Comet's float `sort_array` and `array_remove` with DataFusion's `array_sort` and
-//! `array_remove_all` on doubles without zeros or NaNs, where both return the same arrays, which
-//! is checked before timing; special-value semantics belong in tests.
+//! datafusion-spark's `array_remove` on doubles without zeros or NaNs, where both return the same
+//! arrays, which is checked before timing; special-value semantics belong in tests.
 //!
 //! Comet's `array_distinct` and `array_union` normalize their arguments and then call DataFusion's
 //! kernels. Their `_sliced` cases pass a slice of a longer list, as `explode` returns, to show
@@ -29,7 +29,6 @@ use arrow::datatypes::{DataType, Field};
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::ScalarValue;
-use datafusion::functions_nested::remove::array_remove_all_udf;
 use datafusion::functions_nested::set_ops::{array_distinct_udf, array_union_udf};
 use datafusion::functions_nested::sort::array_sort_udf;
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF};
@@ -37,6 +36,7 @@ use datafusion_comet_spark_expr::{
     SparkArrayRemove, SparkArraySetOp, SparkFloatArrayContains, SparkSortArray,
 };
 use datafusion_spark::function::array::array_contains::SparkArrayContains;
+use datafusion_spark::function::array::array_remove::SparkArrayRemove as DataFusionSparkArrayRemove;
 use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Duration;
@@ -93,7 +93,11 @@ fn criterion_benchmark(c: &mut Criterion) {
     let comet_contains = ScalarUDF::new_from_impl(SparkFloatArrayContains::default());
     // The native path other element types take: array_has plus Spark's null semantics.
     let datafusion_contains = Arc::new(ScalarUDF::new_from_impl(SparkArrayContains::default()));
-    let (datafusion_sort, datafusion_remove) = (array_sort_udf(), array_remove_all_udf());
+    // The native path other element types take.
+    let datafusion_remove = Arc::new(ScalarUDF::new_from_impl(
+        DataFusionSparkArrayRemove::default(),
+    ));
+    let datafusion_sort = array_sort_udf();
     let comet_distinct = ScalarUDF::new_from_impl(SparkArraySetOp::distinct());
     let comet_union = ScalarUDF::new_from_impl(SparkArraySetOp::union());
     let (datafusion_distinct, datafusion_union) = (array_distinct_udf(), array_union_udf());

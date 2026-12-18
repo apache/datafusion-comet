@@ -31,13 +31,12 @@ use datafusion::logical_expr::{
 };
 use num::Float;
 
-/// Spark's `array_remove` for arrays whose elements hold floats at any depth.
+/// Spark's `array_remove` for arrays of `FLOAT` or `DOUBLE` elements.
 ///
 /// Spark removes every element equal to the value under `genEqual`, in which `-0.0` equals `0.0`
 /// and all NaNs are equal, at any depth of an array or struct element. It keeps null elements,
-/// and returns null when the array or the value is null. DataFusion's `array_remove_all`, which
-/// Comet uses for other element types, compares the bits instead, so it keeps a `-0.0` when
-/// removing `0.0`, and a NaN whose bits differ.
+/// and returns null when the array or the value is null. datafusion-spark's `array_remove`, which
+/// Comet uses for other element types, compares the same way, but is slower for flat floats.
 #[derive(Debug, Hash, Eq, PartialEq)]
 pub struct SparkArrayRemove {
     signature: Signature,

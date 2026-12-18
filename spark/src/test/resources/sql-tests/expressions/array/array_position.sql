@@ -298,3 +298,20 @@ INSERT INTO test_ap_ts_ntz VALUES
 
 query
 SELECT array_position(arr, val) FROM test_ap_ts_ntz
+
+-- nested float elements: -0.0 equals 0.0 and all NaNs are equal at any depth
+statement
+CREATE TABLE test_ap_nested_double(arr array<array<double>>, val array<double>) USING parquet
+
+statement
+INSERT INTO test_ap_nested_double VALUES
+  (array(array(1.0D), array(-0.0D, 2.0D)), array(0.0D, 2.0D)),
+  (array(array(cast('NaN' as double)), array(1.0D)), array(cast('NaN' as double))),
+  (array(array(1.0D, NULL), array(2.0D)), array(1.0D, NULL)),
+  (array(NULL, array(3.0D)), array(3.0D)),
+  (array(array(1.0D)), array(4.0D)),
+  (NULL, array(1.0D)),
+  (array(array(1.0D)), NULL)
+
+query
+SELECT array_position(arr, val) FROM test_ap_nested_double
