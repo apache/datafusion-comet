@@ -94,8 +94,8 @@ SELECT cast(d38 as float) FROM test_cast_decimal_high_precision
 query
 SELECT cast(d38 as double) FROM test_cast_decimal_high_precision
 
--- decimal(38,18) column to INT
-query
+-- decimal(38,18) column to INT (pinned to Rust so LEGACY high-scale casts stay off dispatch)
+query expect_native(cast)
 SELECT cast(d38 as int) FROM test_cast_decimal_high_precision
 
 -- decimal(38,18) column to LONG

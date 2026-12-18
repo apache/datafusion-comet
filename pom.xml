@@ -30,7 +30,7 @@ under the License.
   </parent>
   <groupId>org.apache.datafusion</groupId>
   <artifactId>comet-parent-spark${spark.version.short}_${scala.binary.version}</artifactId>
-  <version>1.3.0-SNAPSHOT</version>
+  <version>1.4.0-SNAPSHOT</version>
   <packaging>pom</packaging>
   <name>Comet Project Parent POM</name>
 
@@ -908,6 +908,13 @@ under the License.
     </profile>
 
     <profile>
+      <id>lance</id>
+      <modules>
+        <module>contrib/lance/spark</module>
+      </modules>
+    </profile>
+
+    <profile>
       <id>scala-2.12</id>
       <properties>
         <scala.version>2.12.18</scala.version>
@@ -1165,7 +1172,7 @@ under the License.
             </args>
             <jvmArgs>
               <jvmArg>-Xms1024m</jvmArg>
-              <jvmArg>-Xmx1024m</jvmArg>
+              <jvmArg>-Xmx2048m</jvmArg>
             </jvmArgs>
             <javacArgs>
               <javacArg>-source</javacArg>
