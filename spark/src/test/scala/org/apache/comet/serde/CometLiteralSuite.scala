@@ -150,6 +150,44 @@ class CometLiteralSuite extends CometTestBase with CometTypeShim {
     }
   }
 
+  test("year-month interval arrays remain compatible") {
+    val intervalType = YearMonthIntervalType()
+    val arrayLiteral =
+      Literal(new GenericArrayData(Array[Any](14)), ArrayType(intervalType, containsNull = false))
+    val nestedArrayLiteral = Literal(
+      new GenericArrayData(Array[Any](new GenericArrayData(Array[Any](14)))),
+      ArrayType(ArrayType(intervalType, containsNull = false), containsNull = false))
+
+    assert(CometLiteral.getSupportLevel(arrayLiteral).isInstanceOf[Compatible])
+    assert(CometLiteral.getSupportLevel(nestedArrayLiteral).isInstanceOf[Compatible])
+  }
+
+  test("decimal literals outside Arrow's signed-byte scale range are not serializable") {
+    withSQLConf("spark.sql.legacy.allowNegativeScaleOfDecimal" -> "true") {
+      val unsupported = DecimalType(10, -256)
+      val literal = Literal.create(new java.math.BigDecimal("1E+256"), unsupported)
+
+      assert(QueryPlanSerde.serializeDataType(unsupported).isEmpty)
+      assert(QueryPlanSerde.serializeDataType(ArrayType(unsupported)).isEmpty)
+      assert(
+        QueryPlanSerde
+          .serializeDataType(
+            StructType(Seq(StructField("nested", MapType(IntegerType, unsupported)))))
+          .isEmpty)
+      assert(CometLiteral.getSupportLevel(literal).isInstanceOf[Unsupported])
+
+      Seq(-129 -> false, -128 -> true, 0 -> true, 38 -> true).foreach { case (scale, expected) =>
+        val dataType = DecimalType(38, scale)
+        assert(
+          QueryPlanSerde.serializeDataType(dataType).isDefined == expected,
+          s"Unexpected serialization decision for $dataType")
+        assert(
+          QueryPlanSerde.supportedDataType(dataType) == expected,
+          s"Unexpected support decision for $dataType")
+      }
+    }
+  }
+
   // Spark folds each projection into one literal whose arrays all declare non-nullable elements,
   // while `literal_to_array_ref` rebuilds every populated level with nullable fields. The empty
   // `array()` branch used to keep the declared fields instead, so it could not be concatenated
