@@ -356,6 +356,22 @@ mod tests {
         assert!(err.to_string().contains("`regexp`"));
     }
 
+    /// The null short-circuit itself is tested in `regexp_extract_common`.
+    #[test]
+    fn invalid_regex_on_all_null_subject_returns_null() {
+        let result = run(vec![array(vec![None, None]), pattern(r"(unclosed"), idx(1)]).unwrap();
+        assert_eq!(result, vec![None, None]);
+
+        let err = call_raw(&[
+            array(vec![None, Some("abc")]),
+            pattern(r"(unclosed"),
+            idx(1),
+        ])
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("`regexp`"), "{err}");
+    }
+
     /// One expression evaluates many batches; the pattern must compile once and results
     /// must stay correct on every batch.
     #[test]
