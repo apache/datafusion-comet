@@ -226,3 +226,22 @@ SELECT array_intersect(array(1, NULL, 3), b) FROM test_array_intersect
 -- conditional (CASE WHEN) arrays
 query
 SELECT array_intersect(CASE WHEN a IS NOT NULL THEN a ELSE array(0) END, b) FROM test_array_intersect
+
+-- sequence() declares its elements not null, and array() with a NULL or a column does not. The
+-- native function needs both operands of one type, so these mix the two in both orders.
+statement
+CREATE TABLE test_array_intersect_nullability(n int, v int) USING parquet
+
+statement
+INSERT INTO test_array_intersect_nullability VALUES (1, 1), (3, NULL), (0, 2), (NULL, 3)
+
+query expect_native(array_intersect)
+SELECT n, array_intersect(sequence(1, n), array(v, 2)), array_intersect(array(v, 2, NULL), sequence(1, n)) FROM test_array_intersect_nullability
+
+query expect_native(array_intersect)
+SELECT n, array_intersect(transform(sequence(1, n), x -> sequence(1, x)), array(array(1), array(v))) FROM test_array_intersect_nullability
+
+-- Struct fields declared not null on one side and nullable on the other, so the cast is struct to
+-- struct.
+query expect_native(array_intersect)
+SELECT n, array_intersect(transform(sequence(1, n), x -> named_struct('a', x)), array(named_struct('a', v), named_struct('a', 2), NULL)), array_intersect(array(named_struct('a', v), named_struct('a', 2)), transform(sequence(1, n), x -> named_struct('a', x))) FROM test_array_intersect_nullability
