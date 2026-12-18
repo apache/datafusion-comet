@@ -120,10 +120,15 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # apps: the default installs sbtn, which resolves sbt from Maven Central
+      # and fails this job on a 429, and nothing here runs sbt.
       - name: Setup coursier
         uses: coursier/setup-action@v3
         with:
           jvm: temurin:21
+          apps: ""
+          mirrors: |
+            https://repo1.maven.org/maven2=https://maven-central.storage-download.googleapis.com/maven2
 
       # Split the network from the lint. `cs launch` resolves and downloads the
       # scalafix artifacts from Maven Central, which resets connections now and
@@ -181,6 +186,9 @@ jobs:
           - name: "Spark 4.2, JDK 17"
             java_version: "17"
             maven_opts: "-Pspark-4.2"
+          - name: "Spark 4.3, JDK 17"
+            java_version: "17"
+            maven_opts: "-Pspark-4.3"
       fail-fast: false
     steps:
       - uses: actions/checkout@v7
@@ -512,6 +520,8 @@ jobs:
               org.apache.spark.sql.comet.execution.shuffle.CometCelebornLocalFetchFailureSuite
               org.apache.spark.sql.comet.execution.shuffle.CometCelebornShuffleReaderSuite
               org.apache.spark.sql.comet.execution.shuffle.CometCelebornShufflePlanningSuite
+              org.apache.spark.sql.comet.execution.shuffle.CometShuffleManagerSparkShuffleSuite
+              org.apache.spark.sql.comet.execution.shuffle.CometLegacyMapIdSuite
               org.apache.spark.sql.comet.execution.shuffle.CometNativeShuffleInputRDDSuite
               org.apache.spark.sql.comet.execution.shuffle.CometNativeShuffleWriterSuite
               org.apache.spark.sql.comet.execution.shuffle.CometNativePositionalRoundRobinSuite
@@ -544,6 +554,10 @@ jobs:
               org.apache.comet.exec.CometGenerateExecSuite
               org.apache.comet.exec.CometWindowExecSuite
               org.apache.comet.exec.CometJoinSuite
+              org.apache.comet.exec.CometJoinSpillingSuite
+              org.apache.comet.exec.CometJoinSortMergeFallbackSuite
+              org.apache.comet.exec.CometSpillingHashJoinSuite
+              org.apache.comet.exec.CometSpillingHashJoinGreedyPoolSuite
               org.apache.comet.exec.CometTypedDatasetSuite
               org.apache.spark.sql.comet.CometMapInBatchSuite
               org.apache.spark.sql.comet.CometCollectMetricsSuite
@@ -706,6 +720,13 @@ jobs:
           maven_opts: ${{ matrix.profile.maven_opts }}
           upload-test-reports: true
           skip-native-build: true
+
+      - name: Build and test the Lance driver
+        if: matrix.profile.name == 'Spark 4.1, JDK 17' && matrix.suite.name == 'scans'
+        run: |
+          dev/ci/mvn-retry.sh ./mvnw -B -Prelease -Pspark-4.1,lance package \
+            -DwildcardSuites=org.apache.spark.sql.comet.LanceScanSuite \
+            -Dtest=LanceScanSuite -Dsurefire.failIfNoSpecifiedTests=false
 
   # TPC-H correctness test - verifies benchmark queries produce correct results.
   # Runs in cache-refresh-only mode for its two cache entries: the SF=1 dataset,
