@@ -19,7 +19,7 @@
 
 package org.apache.comet.exec
 
-import scala.util.Random
+import scala.util.{Random, Success, Try}
 
 import org.scalactic.source.Position
 import org.scalatest.Tag
@@ -2064,6 +2064,47 @@ class CometWindowExecSuite extends CometTestBase {
           FROM date_edge
         """)
         checkSparkAnswerAndOperator(df)
+      }
+    }
+  }
+
+  // RANGE frames with a day-time interval offset over a TIMESTAMP or TIMESTAMP_NTZ ORDER BY are
+  // covered by the windows/range_interval_offsets*.sql files. The test below checks what a SQL
+  // file test cannot express.
+
+  private def collectSparkAndComet(query: String): (Try[Seq[Row]], Try[Seq[Row]]) = {
+    var expected: Try[Seq[Row]] = null
+    withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+      expected = Try(sql(query).collect().toSeq)
+    }
+    (expected, Try(sql(query).collect().toSeq))
+  }
+
+  test(
+    "window: RANGE interval bound that overflows a Long past 9999-12-31 is a known difference") {
+    // timestamp_micros(Long.MaxValue) is past Spark's supported range, which the overflow guard
+    // assumes, as the DATE guard does. Spark raises an error when the bound overflows, the Comet
+    // frame takes the partition edge. Documented in the window function compatibility guide.
+    withTempDir { dir =>
+      withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+        sql("""
+          SELECT timestamp_micros(9223372036854775807L) AS ts,
+            CAST(timestamp_micros(9223372036854775807L) AS TIMESTAMP_NTZ) AS ts_ntz
+        """).repartition(1).write.mode("overwrite").parquet(dir.toString)
+      }
+      withTempView("ts_max") {
+        spark.read.parquet(dir.toString).createOrReplaceTempView("ts_max")
+        withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+          for (column <- Seq("ts", "ts_ntz")) {
+            val (spark, comet) = collectSparkAndComet(s"""
+              SELECT COUNT(*) OVER (ORDER BY $column
+                RANGE BETWEEN CURRENT ROW AND INTERVAL '0.000001' SECOND FOLLOWING) AS c
+              FROM ts_max
+            """)
+            assert(spark.failed.get.getMessage.contains("long overflow"), spark)
+            assert(comet == Success(Seq(Row(1L))), comet)
+          }
+        }
       }
     }
   }
