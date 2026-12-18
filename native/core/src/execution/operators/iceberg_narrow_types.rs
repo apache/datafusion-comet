@@ -56,6 +56,7 @@ use parquet::file::metadata::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::OnceCell;
 
+use crate::parquet::objectstore::url_redaction::redacted_url_display;
 use crate::parquet::parquet_exec::METADATA_SIZE_HINT;
 use crate::parquet::parquet_support::field_id;
 
@@ -245,7 +246,10 @@ async fn load_file_schema(
     let footer_error = |e: parquet::errors::ParquetError| {
         Error::new(
             ErrorKind::Unexpected,
-            format!("Failed to read the Parquet footer of '{path}' to check its column types"),
+            format!(
+                "Failed to read the Parquet footer of '{}' to check its column types",
+                redacted_url_display(path)
+            ),
         )
         .with_source(e)
     };
@@ -505,6 +509,7 @@ mod tests {
         at_risk_field_ids, narrow_field_ids, stores_narrow_filter_column, FileSchemas,
         SharedFooterRead, SharedFooters,
     };
+    use crate::parquet::objectstore::url_redaction::tests::assert_no_url_marker;
 
     /// `id BIGINT` (1), `t INT` (2), `d DOUBLE` (3), `s STRING` (4).
     fn table_schema() -> Arc<Schema> {
@@ -836,6 +841,33 @@ mod tests {
                 )
             ))
             .await
+        );
+    }
+
+    #[tokio::test]
+    async fn footer_error_does_not_echo_credentials() {
+        let path = "memory://alice:SECRET@bucket/t/data/bad.parquet?sig=SAS-MARKER#FRAG-MARKER";
+        let file_io = FileIOBuilder::new(Arc::new(OpenDalStorageFactory::Memory)).build();
+        let bytes = Bytes::from_static(b"not a Parquet file, so the footer read fails");
+        let size = bytes.len() as u64;
+        file_io
+            .new_output(path)
+            .unwrap()
+            .write(bytes)
+            .await
+            .unwrap();
+        let task = task(Path::new(path), size, Some(id_gt(0)));
+
+        let schemas = schemas(std::slice::from_ref(&task));
+        let err = stores_narrow_filter_column(&task, &file_io, &schemas)
+            .await
+            .expect_err("a file that is not Parquet must fail the check");
+
+        assert_no_url_marker(&err.to_string());
+        assert_eq!(
+            err.message(),
+            "Failed to read the Parquet footer of 'memory://***@bucket/t/data/bad.parquet' to \
+             check its column types"
         );
     }
 
