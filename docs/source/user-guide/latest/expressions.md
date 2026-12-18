@@ -204,11 +204,11 @@ The tables below list every Spark built-in expression with its current status.
 
 | Function | Status | Implementation | Notes |
 | --- | --- | --- | --- |
-| `array_size` | ✅ | — |  |
-| `cardinality` | ✅ | Hybrid | A nondeterministic child routes through the JVM codegen dispatcher |
+| `array_size` | ✅ | — | Rewrites to `Size(child, legacySizeOfNull = false)`. Regardless of `spark.sql.legacy.sizeOfNull`, a nullable nondeterministic child uses codegen dispatch when the JVM codegen dispatcher can handle the expression; if the dispatcher is disabled or declines it, the enclosing operator falls back to Spark. |
+| `cardinality` | ✅ | Hybrid | When `spark.sql.legacy.sizeOfNull=false` or under ANSI mode, a nullable nondeterministic child uses codegen dispatch when the JVM codegen dispatcher can handle the expression; if the dispatcher is disabled or declines it, the enclosing operator falls back to Spark. |
 | `concat` | ✅ | Hybrid | Binary/array children and non-UTF8_BINARY collations route through the JVM codegen dispatcher |
 | `reverse` | ✅ | Hybrid | Binary input (Spark 4.2), arrays with binary, struct, or map elements, and collated strings, route through the JVM codegen dispatcher ([details](compatibility/expressions/array.md)) |
-| `size` | ✅ | Hybrid | A nondeterministic child routes through the JVM codegen dispatcher |
+| `size` | ✅ | Hybrid | When `spark.sql.legacy.sizeOfNull=false` or under ANSI mode, a nullable nondeterministic child uses codegen dispatch when the JVM codegen dispatcher can handle the expression; if the dispatcher is disabled or declines it, the enclosing operator falls back to Spark. |
 
 ---
 
