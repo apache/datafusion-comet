@@ -23,6 +23,7 @@ import java.lang.reflect.Modifier
 import java.util.Locale
 
 import scala.jdk.CollectionConverters._
+import scala.util.Try
 import scala.util.control.NonFatal
 
 import org.apache.hadoop.conf.Configuration
@@ -429,7 +430,8 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
       }
     } catch {
       case NonFatal(e) =>
-        Unsupported(Some(s"Iceberg native write detection failed: ${e.getMessage}"))
+        val cause = NativeConfig.redactLocations(e.getMessage)
+        Unsupported(Some(s"Iceberg native write detection failed: $cause"))
     }
 
   private def checkTriggers(op: IcebergWriteExec): Option[String] = {
@@ -715,7 +717,8 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
           check(spec)
         } catch {
           case e: Exception =>
-            Some(s"could not inspect the output partition spec: ${e.getMessage}")
+            val cause = NativeConfig.redactLocations(e.getMessage)
+            Some(s"could not inspect the output partition spec: $cause")
         }
     }
 
@@ -849,15 +852,32 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
     rest.startsWith("//") && rest.length > 2 && rest.charAt(2) != '/'
   }
 
+  // A reason names the scheme only where the text before the first `:` cannot be the user of a
+  // location that lost its scheme: before `://`, or before `:/` in a location with no `@`.
+  private val schemeBeforeAuthority = "[A-Za-z][A-Za-z0-9+.-]*://".r
+  private val schemeBeforePath = "[A-Za-z][A-Za-z0-9+.-]*:/".r
+
+  private def namesScheme(location: String): Boolean =
+    schemeBeforeAuthority.findPrefixOf(location).isDefined ||
+      (schemeBeforePath.findPrefixOf(location).isDefined && !location.contains('@'))
+
   private val requireSupportedStorageScheme: TriggerRule = ctx =>
     IcebergReflection.getDataLocation(ctx.table) match {
       case None => Some("could not resolve the table data location")
       case Some(location) =>
         val scheme = storageScheme(location)
         if (!SupportedStorageSchemes.contains(scheme)) {
-          Some(s"unsupported storage scheme: $scheme")
+          if (namesScheme(location)) {
+            Some(s"unsupported storage scheme: $scheme")
+          } else {
+            Some("data location has an unsupported storage scheme")
+          }
         } else if (!LocalStorageSchemes.contains(scheme) && !hasBucketAuthority(location)) {
-          Some(s"$scheme data location has no bucket in its authority: $location")
+          Some(
+            s"$scheme data location has no bucket in its authority: " +
+              NativeConfig.displayLocation(location))
+        } else if (Try(new java.net.URI(location)).isFailure) {
+          Some(s"$scheme data location is not a valid URI")
         } else {
           None
         }
@@ -1095,6 +1115,8 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
 
   private val requireSupportedHadoopS3Settings: TriggerRule = ctx =>
     s3DataLocation(ctx).flatMap { location =>
+      // Cannot throw: `requireSupportedStorageScheme`, earlier in `triggers`, declines a location
+      // `URI` cannot parse.
       val dataBucket = NativeConfig.bucketForUri(new java.net.URI(location), Set.empty)
       val s3aCredentials =
         usesS3ACredentialAdapter(ctx.s3HadoopConf, ctx.fileIOProperties, dataBucket)
@@ -1130,10 +1152,13 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
         None
       case Some(cls) =>
         Some(
-          s"gs:// data location $location is written through ${cls.getName}, whose fs.gs.* " +
+          s"gs:// data location ${NativeConfig.displayLocation(location)} is written through " +
+            s"${cls.getName}, whose fs.gs.* " +
             "Hadoop configuration is not forwarded to the native writer")
       case None =>
-        Some(s"could not resolve the FileIO for the gs:// data location $location")
+        Some(
+          "could not resolve the FileIO for the gs:// data location " +
+            NativeConfig.displayLocation(location))
     }
 
   // The commit-message assembly that runs on executors after iceberg-rust has already written
@@ -1244,7 +1269,8 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
         .build()
     } catch {
       case e: Exception =>
-        withFallbackReason(op, s"Failed to convert Iceberg native write: ${e.getMessage}")
+        val cause = NativeConfig.redactLocations(e.getMessage)
+        withFallbackReason(op, s"Failed to convert Iceberg native write: $cause")
         None
     }
   }
@@ -1476,6 +1502,7 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
     // includes SparkCatalog's catalog-specific `hadoop.*` overrides.
     val writeHadoopConf =
       effectiveHadoopConf(op, table, op.session.sessionState.newHadoopConf())
+    // Cannot throw: `requireSupportedStorageScheme` declines a location `URI` cannot parse.
     val dataUri = new java.net.URI(dataLocation)
     // Promote the data bucket's per-bucket `fs.s3a.bucket.<b>.*` settings to global, mirroring the
     // scan path: iceberg-rust's pinned S3 parser reads only global `s3.*`. Only an S3-family data

@@ -324,9 +324,9 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
       case e: Exception =>
         val msg =
           "Iceberg reflection failure: Failed to extract deletes from FileScanTask: " +
-            s"${e.getMessage}"
+            NativeConfig.redactLocations(e.getMessage)
         logError(msg)
-        throw new RuntimeException(msg, e)
+        throw new RuntimeException(msg, NativeConfig.redactedThrowable(e))
     }
   }
 
@@ -375,7 +375,8 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
     val isEqualityDelete = contentType == IcebergReflection.ContentTypes.EQUALITY_DELETES
     if (isEqualityDelete && equalityFieldIds.isEmpty) {
       throw new IllegalStateException(
-        s"Iceberg equality delete file '$deletePath' has no equality field IDs")
+        s"Iceberg equality delete file '${NativeConfig.displayLocation(deletePath)}' has no " +
+          "equality field IDs")
     }
     deleteBuilder.addAllEqualityIds(equalityFieldIds)
 
@@ -601,9 +602,10 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
       case e: Exception =>
         val msg =
           "Iceberg reflection failure: Failed to extract partition data from FileScanTask: " +
-            s"${e.getMessage}"
-        logError(msg, e)
-        throw new RuntimeException(msg, e)
+            NativeConfig.redactLocations(e.getMessage)
+        val redacted = NativeConfig.redactedThrowable(e)
+        logError(msg, redacted)
+        throw new RuntimeException(msg, redacted)
     }
   }
 
@@ -815,10 +817,11 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
       Option(dir.getParent).getOrElse(dir)
     }
     var entries = 0
+    def shown(path: Path): String = NativeConfig.displayPath(path.toUri)
     def budgetReason(parent: Path): String =
-      s"Iceberg scan reads HDFS directories under '$parent' and beyond, which the check for " +
-        s"encryption zones did not reach within its budget of $maxEntries directory entries; " +
-        "a later scan continues from the listings kept"
+      s"Iceberg scan reads HDFS directories under '${shown(parent)}' and beyond, which the " +
+        "check for encryption zones did not reach within its budget of " +
+        s"$maxEntries directory entries; a later scan continues from the listings kept"
     byParent.toSeq
       .sortBy(_._1.toString)
       .iterator
@@ -834,8 +837,8 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
           }
           def encryptedReason(flags: Map[String, Boolean]): Option[String] =
             dirs.find(dir => flags.getOrElse(dir.getName, false)).map { dir =>
-              s"Iceberg scan reads HDFS directory '$dir', which is in an encryption zone; " +
-                "Comet's native Iceberg reader cannot decrypt HDFS encryption zones"
+              s"Iceberg scan reads HDFS directory '${shown(dir)}', which is in an encryption " +
+                "zone; Comet's native Iceberg reader cannot decrypt HDFS encryption zones"
             }
           kept match {
             case Some(flags) => encryptedReason(flags)
@@ -870,11 +873,14 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
           }
         } catch {
           case NonFatal(e) =>
-            logWarning(s"Could not tell whether HDFS directories under $parent are encrypted", e)
+            logWarning(
+              s"Could not tell whether HDFS directories under ${shown(parent)} are encrypted",
+              NativeConfig.redactedThrowable(e))
+            val cause = NativeConfig.redactLocations(e.getMessage)
             Some(
-              s"Iceberg scan reads HDFS directories under '$parent', whose status could not be " +
-                s"read (${e.getClass.getSimpleName}: ${e.getMessage}); Comet's native Iceberg " +
-                "reader cannot decrypt HDFS encryption zones, so the scan is not claimed")
+              s"Iceberg scan reads HDFS directories under '${shown(parent)}', whose status " +
+                s"could not be read (${e.getClass.getSimpleName}: $cause); Comet's native " +
+                "Iceberg reader cannot decrypt HDFS encryption zones, so the scan is not claimed")
         }
       }
       .collectFirst { case Some(reason) => reason }
@@ -1088,9 +1094,9 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
     } catch {
       case e: Exception =>
         val msg = "Iceberg reflection failure: Failed to convert residual expression " +
-          s"'$residual' from FileScanTask: ${e.getMessage}"
+          s"'$residual' from FileScanTask: ${NativeConfig.redactLocations(e.getMessage)}"
         logError(msg)
-        throw new RuntimeException(msg, e)
+        throw new RuntimeException(msg, NativeConfig.redactedThrowable(e))
     }
 
   private def unaryPredicate(
