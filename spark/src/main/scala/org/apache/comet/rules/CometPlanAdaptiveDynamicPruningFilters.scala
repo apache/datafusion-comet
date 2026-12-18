@@ -45,10 +45,6 @@ import org.apache.comet.shims.{ShimPrepareExecutedPlan, ShimSubqueryBroadcast}
  * matching CometBroadcastHashJoinExec (or BroadcastHashJoinExec for fallback) and create
  * CometSubqueryBroadcastExec for broadcast reuse.
  *
- * Also handles the dual-filter problem: CometNativeScanExec.partitionFilters and
- * CometScanExec.partitionFilters are separate InSubqueryExec instances. Both must be converted
- * because CometScanExec.dynamicallySelectedPartitions evaluates its own partitionFilters.
- *
  * For CometIcebergNativeScanExec, runtimeFilters is a top-level constructor field and
  * originalPlan.runtimeFilters mirrors it (sharing the same InSubqueryExec instances). The Iceberg
  * case rewrites both in lockstep so the wrapper's expressions tree and the inner BatchScanExec's
@@ -57,7 +53,7 @@ import org.apache.comet.shims.{ShimPrepareExecutedPlan, ShimSubqueryBroadcast}
  * @see
  *   PlanAdaptiveDynamicPruningFilters (Spark's equivalent for BroadcastHashJoinExec)
  * @see
- *   CometExecRule.convertSubqueryBroadcasts (non-AQE DPP + SAB wrapping)
+ *   CometExecRule.wrapAdaptivePruningSubqueries
  */
 case object CometPlanAdaptiveDynamicPruningFilters
     extends Rule[SparkPlan]
@@ -125,10 +121,6 @@ case object CometPlanAdaptiveDynamicPruningFilters
 
     if (newOuterFilters == nativeScan.partitionFilters) return nativeScan
 
-    // Dual-filter invariant: CometNativeScanExec.partitionFilters and
-    // CometScanExec.partitionFilters are separate InSubqueryExec instances for the
-    // same DPP filters. Both must be converted because
-    // CometScanExec.dynamicallySelectedPartitions evaluates its own filters.
     assert(
       nativeScan.scan != null,
       "CometNativeScanExec with DPP filters must have a non-null CometScanExec")
@@ -267,7 +259,7 @@ case object CometPlanAdaptiveDynamicPruningFilters
       // plan makes it fail at execution with "Comet execution only takes Arrow Arrays". So only
       // build a Comet exchange when the join is Comet AND buildSidePlan is actually native;
       // otherwise fall back to a Spark broadcast + SubqueryBroadcastExec (correct, loses only DPP
-      // broadcast reuse). Mirrors the non-AQE guard in CometExecRule.rewriteInSubqueryPlan.
+      // broadcast reuse).
       val isComet = isCometJoin && isNativeBuildSide(buildSidePlan)
       logDebug(
         s"Matched DPP subquery '${sab.name}' to " +
@@ -364,7 +356,7 @@ case object CometPlanAdaptiveDynamicPruningFilters
    * True when `plan` (a DPP subquery's build, taken from an AdaptiveSparkPlanExec.executedPlan)
    * produces native Comet columnar output, so it is safe as a CometBroadcastExchangeExec child.
    * Unwraps AQE stage wrappers and any columnar->row transition (mirrors the stripping in
-   * CometExecRule.rewriteInSubqueryPlan), then checks for a columnar CometPlan (not only a
+   * CometExecRule.stripBroadcastRowTransition), then checks for a columnar CometPlan (not only a
    * CometNativeExec - see the comment on the final check). See issue #6008.
    */
   private def isNativeBuildSide(plan: SparkPlan): Boolean = {

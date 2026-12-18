@@ -160,21 +160,6 @@ case class CometNativeScanExec(
     // CometLeafExec.ensureSubqueriesResolved called from
     // PlanDataInjector.findAllPlanData before commonData is read.
     //
-    // Inner scan.partitionFilters holds a SEPARATE InSubqueryExec instance that
-    // Spark's expressions walk does not see (scan is @transient and not a sibling
-    // expression). It still needs explicit resolution because
-    // CometScanExec.dynamicallySelectedPartitions evaluates its own partitionFilters.
-    // updateResult is a no-op if already resolved.
-    if (scan != null) {
-      scan.partitionFilters.foreach {
-        case DynamicPruningExpression(e: InSubqueryExec) if e.values().isEmpty =>
-          logDebug(
-            "Resolving CometScanExec DPP subquery: " +
-              s"plan=${e.plan.getClass.getSimpleName}")
-          e.updateResult()
-        case _ =>
-      }
-    }
     // Resolve scalar subqueries in dataFilters and push to the native Parquet reader.
     // supportedDataFilters excludes PlanExpression at planning time (unresolved), so these
     // aren't in the serialized native plan yet. We resolve them here and append to the
@@ -212,7 +197,7 @@ case class CometNativeScanExec(
     }
 
     // Get file partitions from CometScanExec (handles bucketing, etc.)
-    val filePartitions = scan.getFilePartitions()
+    val filePartitions = scan.getFilePartitions(partitionFilters)
 
     // Serialize each partition's files
     import org.apache.comet.serde.operator.partition2Proto
