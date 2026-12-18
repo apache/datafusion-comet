@@ -519,7 +519,11 @@ abstract class CometTestBase
       df: DataFrame,
       errorClass: String): SparkThrowable with Throwable = {
     checkCometOperators(stripAQEPlan(df.queryExecution.executedPlan))
-    val (sparkError, cometError) = checkSparkAnswerMaybeThrows(df)
+    var sparkError: Option[Throwable] = None
+    withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+      sparkError = Try(datasetOfRows(spark, df.logicalPlan).collect()).failed.toOption
+    }
+    val cometError = Try(df.collect()).failed.toOption
 
     def structuredError(
         error: Option[Throwable],
