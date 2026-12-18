@@ -19,6 +19,9 @@
 
 use std::collections::BTreeMap;
 
+use std::sync::Arc;
+
+use datafusion::execution::SessionState;
 use datafusion::prelude::SessionContext;
 
 /// Spark's defaults for the settings Spark Connect clients read.
@@ -80,16 +83,21 @@ const DATAFUSION_KEYS: &[(&str, &str)] = &[
 
 /// The Spark settings of a session that DataFusion has no equivalent of, kept with the session's
 /// DataFusion settings so that planning can read them.
-#[derive(Debug, Default)]
-pub struct SparkSettings(pub BTreeMap<String, String>);
+#[derive(Debug, Default, Clone)]
+pub struct SparkSettings {
+    values: BTreeMap<String, String>,
+    user: String,
+}
 
 impl SparkSettings {
+    fn of(state: &SessionState) -> Option<Arc<Self>> {
+        state.config().get_extension::<Self>()
+    }
+
     /// The value of `key` in the session of `state`, or its default.
-    pub fn get(state: &datafusion::execution::SessionState, key: &str) -> Option<String> {
-        state
-            .config()
-            .get_extension::<SparkSettings>()
-            .and_then(|s| s.0.get(key).cloned())
+    pub fn get(state: &SessionState, key: &str) -> Option<String> {
+        Self::of(state)
+            .and_then(|s| s.values.get(key).cloned())
             .or_else(|| {
                 DEFAULTS
                     .iter()
@@ -97,30 +105,58 @@ impl SparkSettings {
                     .map(|(_, v)| v.to_string())
             })
     }
-}
 
-#[derive(Default)]
-pub struct SessionConf {
-    values: BTreeMap<String, String>,
-}
-
-impl SessionConf {
-    pub fn get(&self, ctx: &SessionContext, key: &str) -> Option<String> {
-        if let Some(v) = self.values.get(key) {
-            return Some(v.clone());
-        }
-        if let Some((_, v)) = DEFAULTS.iter().find(|(k, _)| *k == key) {
-            return Some(v.to_string());
-        }
-        ctx.state()
-            .config_options()
-            .entries()
-            .into_iter()
-            .find(|e| e.key == key)
-            .map(|e| e.value.unwrap_or_default())
+    /// The user the client connected as, which Spark's `current_user()` returns.
+    pub fn user(state: &SessionState) -> String {
+        Self::of(state).map(|s| s.user.clone()).unwrap_or_default()
     }
 
-    pub fn set(&mut self, ctx: &SessionContext, key: &str, value: &str) -> Result<(), String> {
+    /// `spark.sql.sources.default`, or the source given, as the name of a file format: Spark also
+    /// takes a source's class or package name, such as `org.apache.spark.sql.json`.
+    pub fn source_format(state: &SessionState, given: Option<&str>) -> String {
+        let source = match given {
+            Some(s) => s.to_string(),
+            None => Self::get(state, "spark.sql.sources.default").unwrap_or_default(),
+        };
+        source
+            .rsplit('.')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    }
+}
+
+/// A session's settings, as `spark.conf` reads and writes them: DataFusion's own, and the
+/// session's [`SparkSettings`].
+pub struct SessionConf;
+
+impl SessionConf {
+    /// Gives the session of `ctx` its Spark settings, for the client's `user`.
+    pub fn init(ctx: &SessionContext, user: &str) {
+        let settings = SparkSettings {
+            values: BTreeMap::new(),
+            user: user.to_string(),
+        };
+        ctx.state_ref()
+            .write()
+            .config_mut()
+            .set_extension(Arc::new(settings));
+    }
+
+    pub fn get(ctx: &SessionContext, key: &str) -> Option<String> {
+        let state = ctx.state_ref();
+        let state = state.read();
+        SparkSettings::get(&state, key).or_else(|| {
+            state
+                .config_options()
+                .entries()
+                .into_iter()
+                .find(|e| e.key == key)
+                .map(|e| e.value.unwrap_or_default())
+        })
+    }
+
+    pub fn set(ctx: &SessionContext, key: &str, value: &str) -> Result<(), String> {
         let df_key = DATAFUSION_KEYS
             .iter()
             .find(|(k, _)| *k == key)
@@ -132,40 +168,50 @@ impl SessionConf {
             .config_mut()
             .options_mut()
             .set(df_key, value);
-        // Spark's own settings DataFusion has no equivalent of are kept for the client to read
-        // back, but change nothing.
+        // Spark's own settings that DataFusion has no equivalent of are kept in the session's
+        // `SparkSettings`, for the client to read back and for planning.
         if let Err(e) = result {
             if df_key.starts_with("datafusion.") {
                 return Err(e.to_string());
             }
         }
-        self.values.insert(key.to_string(), value.to_string());
-        self.publish(ctx);
+        Self::update(ctx, |values| {
+            values.insert(key.to_string(), value.to_string());
+        });
         Ok(())
     }
 
-    pub fn unset(&mut self, ctx: &SessionContext, key: &str) {
-        self.values.remove(key);
-        self.publish(ctx);
+    pub fn unset(ctx: &SessionContext, key: &str) {
+        Self::update(ctx, |values| {
+            values.remove(key);
+        });
     }
 
-    fn publish(&self, ctx: &SessionContext) {
-        let settings = SparkSettings(self.values.clone());
-        ctx.state_ref()
-            .write()
-            .config_mut()
-            .set_extension(std::sync::Arc::new(settings));
+    fn update(ctx: &SessionContext, change: impl FnOnce(&mut BTreeMap<String, String>)) {
+        let state = ctx.state_ref();
+        let mut state = state.write();
+        let config = state.config_mut();
+        let mut settings = config
+            .get_extension::<SparkSettings>()
+            .map(|s| s.as_ref().clone())
+            .unwrap_or_default();
+        change(&mut settings.values);
+        config.set_extension(Arc::new(settings));
     }
 
-    pub fn all(&self, ctx: &SessionContext, prefix: Option<&str>) -> Vec<(String, String)> {
+    pub fn all(ctx: &SessionContext, prefix: Option<&str>) -> Vec<(String, String)> {
+        let state = ctx.state_ref();
+        let state = state.read();
         let mut all: BTreeMap<String, String> = DEFAULTS
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
-        for e in ctx.state().config_options().entries() {
+        for e in state.config_options().entries() {
             all.insert(e.key, e.value.unwrap_or_default());
         }
-        all.extend(self.values.clone());
+        if let Some(s) = SparkSettings::of(&state) {
+            all.extend(s.values.clone());
+        }
         all.into_iter()
             .filter(|(k, _)| prefix.is_none_or(|p| k.starts_with(p)))
             .collect()

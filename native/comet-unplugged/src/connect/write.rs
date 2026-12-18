@@ -17,8 +17,9 @@
 
 //! `DataFrame.write` and `DataFrame.writeTo`. A path is written as a directory of Parquet, CSV
 //! or JSON files. A table is a managed table: its files are in a directory of its own under
-//! `spark.sql.warehouse.dir`, which is emptied when the table is created or replaced, and it is
-//! registered with the session as a listing table of that directory.
+//! `spark.sql.warehouse.dir`, and it is registered with the session as a listing table of that
+//! directory. Creating or replacing a table writes its files to a directory of their own first,
+//! and moves it into place only once the write succeeds.
 //!
 //! Bucketing, clustering and sorting are ignored: they change how Spark lays out the files, not
 //! what the table holds.
@@ -27,9 +28,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{Schema, SchemaRef};
+use datafusion::arrow::datatypes::Schema;
 use datafusion::common::config::{CsvOptions, JsonOptions, TableParquetOptions};
-use datafusion::common::TableReference;
+use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::{Column, TableReference};
 use datafusion::dataframe::{DataFrame, DataFrameWriteOptions};
 use datafusion::datasource::file_format::csv::CsvFormat;
 use datafusion::datasource::file_format::json::JsonFormat;
@@ -38,34 +40,32 @@ use datafusion::datasource::file_format::FileFormat;
 use datafusion::datasource::listing::{
     ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
 };
+use datafusion::datasource::{source_as_provider, ViewTable};
 use datafusion::error::{DataFusionError, Result};
-use datafusion::logical_expr::{cast, col, Expr};
+use datafusion::logical_expr::{cast, Expr, LogicalPlan};
+use datafusion::object_store::{ObjectStore, ObjectStoreExt};
 use datafusion::prelude::SessionContext;
+use futures::{StreamExt, TryStreamExt};
 
-use super::plan::{required, Planner};
+use super::catalog::not_found;
+use super::config::SparkSettings;
+use super::plan::{not_impl, plan_err, required, Planner};
 use super::proto::write_operation::save_table::TableSaveMethod;
+use super::proto::write_operation::SaveTable;
 use super::proto::write_operation::{SaveMode, SaveType};
 use super::proto::write_operation_v2::Mode;
 use super::proto::{WriteOperation, WriteOperationV2};
 
-fn plan_err<T>(msg: impl Into<String>) -> Result<T> {
-    Err(DataFusionError::Plan(msg.into()))
-}
-
 /// A file format Spark writes, with the options given to the writer.
-#[derive(Clone)]
 struct Format {
     name: String,
     options: HashMap<String, String>,
 }
 
 impl Format {
-    fn new(source: Option<&str>, options: &HashMap<String, String>) -> Result<Self> {
-        let name = source.unwrap_or("parquet").to_ascii_lowercase();
+    fn new(name: String, options: &HashMap<String, String>) -> Result<Self> {
         if !matches!(name.as_str(), "parquet" | "csv" | "json") {
-            return Err(DataFusionError::NotImplemented(format!(
-                "Spark Connect: writing format \"{name}\" is not supported"
-            )));
+            return not_impl(format!("writing format {name:?}"));
         }
         let options = options
             .iter()
@@ -144,28 +144,74 @@ impl Format {
     }
 }
 
-/// A local path, or `None` for an object store URL, whose files this server cannot list.
-fn local_path(path: &str) -> Option<PathBuf> {
-    match path.strip_prefix("file://") {
-        Some(p) => Some(PathBuf::from(p)),
-        None if !path.contains("://") => Some(PathBuf::from(path)),
-        None => None,
+/// A path's location, with the object store that holds it.
+fn location(ctx: &SessionContext, path: &str) -> Result<(ListingTableUrl, Arc<dyn ObjectStore>)> {
+    let url = ListingTableUrl::parse(path)?;
+    let store = ctx.runtime_env().object_store(url.object_store())?;
+    Ok((url, store))
+}
+
+/// Whether `path` is a file, or a directory with a file under it.
+async fn exists(ctx: &SessionContext, path: &str) -> Result<bool> {
+    let (url, store) = location(ctx, path)?;
+    if store.head(url.prefix()).await.is_ok() {
+        return Ok(true);
     }
+    Ok(store
+        .list(Some(url.prefix()))
+        .next()
+        .await
+        .transpose()?
+        .is_some())
 }
 
-fn exists(path: &str) -> bool {
-    local_path(path).is_some_and(|p| p.exists())
-}
-
-fn remove(path: &str) -> Result<()> {
-    if let Some(p) = local_path(path) {
-        if p.is_dir() {
-            std::fs::remove_dir_all(&p)?;
-        } else if p.exists() {
-            std::fs::remove_file(&p)?;
-        }
+/// Deletes the file `path`, or the files under the directory `path`.
+async fn remove(ctx: &SessionContext, path: &str) -> Result<()> {
+    let (url, store) = location(ctx, path)?;
+    let files = store
+        .list(Some(url.prefix()))
+        .map_ok(|o| o.location)
+        .boxed();
+    store.delete_stream(files).try_collect::<Vec<_>>().await?;
+    if store.head(url.prefix()).await.is_ok() {
+        store.delete(url.prefix()).await?;
     }
     Ok(())
+}
+
+/// The URLs of the files and directories that `plan` reads.
+fn read_urls(plan: &LogicalPlan, urls: &mut Vec<String>) -> Result<()> {
+    plan.apply_with_subqueries(|p| {
+        if let LogicalPlan::TableScan(scan) = p {
+            if let Ok(provider) = source_as_provider(&scan.source) {
+                if let Some(t) = provider.as_ref().downcast_ref::<ListingTable>() {
+                    urls.extend(t.table_paths().iter().map(|u| u.as_str().to_string()));
+                } else if let Some(v) = provider.as_ref().downcast_ref::<ViewTable>() {
+                    read_urls(v.logical_plan(), urls)?;
+                }
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(())
+}
+
+/// Whether `df` reads a file at or under `url`, or a directory that holds `url`.
+fn reads_from(df: &DataFrame, url: &str) -> Result<bool> {
+    let dir = |u: &str| format!("{}/", u.trim_end_matches('/'));
+    let target = dir(url);
+    let mut urls = vec![];
+    read_urls(df.logical_plan(), &mut urls)?;
+    Ok(urls
+        .iter()
+        .map(|u| dir(u))
+        .any(|u| u.starts_with(&target) || target.starts_with(&u)))
+}
+
+fn overwrite_read_path<T>() -> Result<T> {
+    plan_err(
+        "[UNSUPPORTED_OVERWRITE.PATH] Can't overwrite the target that is also being read from.",
+    )
 }
 
 impl Planner {
@@ -175,49 +221,48 @@ impl Planner {
     }
 
     /// `df.write...save(path)`, `saveAsTable` and `insertInto`.
-    pub(super) async fn write(&mut self, w: &WriteOperation, warehouse: &str) -> Result<()> {
+    pub(super) async fn write(&mut self, w: &WriteOperation) -> Result<()> {
         let df = self.input_frame(required(&w.input, "write input")?).await?;
-        let format = Format::new(w.source.as_deref(), &w.options)?;
+        let format = Format::new(
+            SparkSettings::source_format(&self.state, w.source.as_deref()),
+            &w.options,
+        )?;
         let mode = SaveMode::try_from(w.mode).unwrap_or(SaveMode::Unspecified);
-        let path = w.options.get("path").cloned();
-        match &w.save_type {
-            Some(SaveType::Path(path)) => {
-                self.write_path(df, &format, path, mode, &w.partitioning_columns)
+        let path = match &w.save_type {
+            Some(SaveType::Table(t)) => return self.save_table(df, t, &format, mode, w).await,
+            Some(SaveType::Path(path)) => Some(path),
+            None => w.options.get("path"),
+        };
+        let Some(path) = path else {
+            return plan_err("'path' is not specified.");
+        };
+        self.write_path(df, &format, path, mode, &w.partitioning_columns)
+            .await
+    }
+
+    /// `saveAsTable` and `insertInto`.
+    async fn save_table(
+        &mut self,
+        df: DataFrame,
+        t: &SaveTable,
+        format: &Format,
+        mode: SaveMode,
+        w: &WriteOperation,
+    ) -> Result<()> {
+        let method =
+            TableSaveMethod::try_from(t.save_method).unwrap_or(TableSaveMethod::SaveAsTable);
+        if method == TableSaveMethod::InsertInto {
+            let overwrite = mode == SaveMode::Overwrite;
+            return self.insert_into(df, &t.table_name, overwrite, false).await;
+        }
+        match (mode, self.ctx.table_exist(t.table_name.as_str())?) {
+            (SaveMode::Append, true) => self.insert_into(df, &t.table_name, false, true).await,
+            (SaveMode::Ignore, true) => Ok(()),
+            (SaveMode::Overwrite, true) | (_, false) => {
+                self.create_managed_table(df, &t.table_name, format, &w.partitioning_columns)
                     .await
             }
-            None => match path {
-                Some(path) => {
-                    self.write_path(df, &format, &path, mode, &w.partitioning_columns)
-                        .await
-                }
-                None => plan_err("'path' is not specified."),
-            },
-            Some(SaveType::Table(t)) => {
-                let method = TableSaveMethod::try_from(t.save_method)
-                    .unwrap_or(TableSaveMethod::SaveAsTable);
-                if method == TableSaveMethod::InsertInto {
-                    let overwrite = mode == SaveMode::Overwrite;
-                    return self.insert_into(df, &t.table_name, overwrite, false).await;
-                }
-                let exists = self.ctx.table_exist(t.table_name.as_str())?;
-                match (mode, exists) {
-                    (SaveMode::Append, true) => {
-                        self.insert_into(df, &t.table_name, false, true).await
-                    }
-                    (SaveMode::Ignore, true) => Ok(()),
-                    (SaveMode::Overwrite, true) | (_, false) => {
-                        self.create_managed_table(
-                            df,
-                            &t.table_name,
-                            &format,
-                            warehouse,
-                            &w.partitioning_columns,
-                        )
-                        .await
-                    }
-                    (_, true) => already_exists(&t.table_name),
-                }
-            }
+            (_, true) => already_exists(&t.table_name),
         }
     }
 
@@ -231,49 +276,58 @@ impl Planner {
     ) -> Result<()> {
         match mode {
             SaveMode::Append => {}
-            SaveMode::Overwrite => remove(path)?,
-            SaveMode::Ignore if exists(path) => return Ok(()),
-            _ if exists(path) => {
-                return plan_err(format!(
-                    "[PATH_ALREADY_EXISTS] Path {path} already exists. Set mode as \
-                     \"overwrite\" to overwrite the existing path."
-                ))
+            SaveMode::Overwrite => {
+                if reads_from(&df, ListingTableUrl::parse(path)?.as_str())? {
+                    return overwrite_read_path();
+                }
+                remove(&self.ctx, path).await?;
             }
-            _ => {}
+            SaveMode::Ignore => {
+                if exists(&self.ctx, path).await? {
+                    return Ok(());
+                }
+            }
+            SaveMode::ErrorIfExists | SaveMode::Unspecified => {
+                if exists(&self.ctx, path).await? {
+                    return plan_err(format!(
+                        "[PATH_ALREADY_EXISTS] Path {path} already exists. Set mode as \
+                         \"overwrite\" to overwrite the existing path."
+                    ));
+                }
+            }
         }
         format.write(df, path, partition_by.to_vec()).await
     }
 
     /// `df.writeTo(table)`, with its `create`, `replace`, `createOrReplace`, `append`,
     /// `overwrite` and `overwritePartitions`.
-    pub(super) async fn write_v2(&mut self, w: &WriteOperationV2, warehouse: &str) -> Result<()> {
+    pub(super) async fn write_v2(&mut self, w: &WriteOperationV2) -> Result<()> {
         let df = self
             .input_frame(required(&w.input, "writeTo input")?)
             .await?;
-        let format = Format::new(w.provider.as_deref(), &w.options)?;
+        let format = Format::new(
+            SparkSettings::source_format(&self.state, w.provider.as_deref()),
+            &w.options,
+        )?;
         let mut partition_by = vec![];
         for e in &w.partitioning_columns {
             match self.expr(e, df.schema())? {
                 Expr::Column(c) => partition_by.push(c.name),
-                other => {
-                    return Err(DataFusionError::NotImplemented(format!(
-                        "Spark Connect: partitioning by {other}"
-                    )))
-                }
+                other => return not_impl(format!("partitioning by {other}")),
             }
         }
         let exists = self.ctx.table_exist(w.table_name.as_str())?;
         match Mode::try_from(w.mode).unwrap_or(Mode::Unspecified) {
             Mode::Create if exists => already_exists(&w.table_name),
-            Mode::Replace if !exists => not_found(&w.table_name),
+            Mode::Replace if !exists => Err(not_found("table", &w.table_name)),
             Mode::Create | Mode::Replace | Mode::CreateOrReplace => {
-                self.create_managed_table(df, &w.table_name, &format, warehouse, &partition_by)
+                self.create_managed_table(df, &w.table_name, &format, &partition_by)
                     .await
             }
             Mode::Append => self.insert_into(df, &w.table_name, false, true).await,
             Mode::Overwrite | Mode::OverwritePartitions => {
                 if !exists {
-                    return not_found(&w.table_name);
+                    return Err(not_found("table", &w.table_name));
                 }
                 self.insert_into(df, &w.table_name, true, true).await
             }
@@ -287,55 +341,54 @@ impl Planner {
         df: DataFrame,
         name: &str,
         format: &Format,
-        warehouse: &str,
         partition_by: &[String],
     ) -> Result<()> {
         let reference = TableReference::from(name);
-        if self.ctx.table_exist(reference.clone())? {
-            self.ctx.deregister_table(reference.clone())?;
+        let warehouse = warehouse_dir(SparkSettings::get(&self.state, "spark.sql.warehouse.dir"));
+        let dir = Path::new(&warehouse).join(reference.table().to_ascii_lowercase());
+        // Written beside the table's directory, so that `df` can read the table it replaces.
+        let staging = PathBuf::from(format!(
+            "{}.writing-{}",
+            dir.display(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&staging)?;
+        let schema = df.schema().as_arrow().clone();
+        let written = format
+            .write(df, &staging.to_string_lossy(), partition_by.to_vec())
+            .await;
+        if let Err(e) = written {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e);
         }
-        let dir = Path::new(warehouse).join(reference.table().to_ascii_lowercase());
-        let dir = dir.to_string_lossy().to_string();
-        remove(&dir)?;
-        std::fs::create_dir_all(&dir)?;
 
-        let schema: SchemaRef = Arc::new(df.schema().as_arrow().clone());
-        let mut file_fields = vec![];
-        let mut partition_cols = vec![];
-        for f in schema.fields() {
-            if partition_by
+        self.ctx.deregister_table(reference.clone())?;
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)?;
+        }
+        std::fs::rename(&staging, &dir)?;
+
+        // The files hold the columns that are not partition columns, which the table puts last.
+        let (partitions, files): (Vec<_>, Vec<_>) = schema.fields().iter().partition(|f| {
+            partition_by
                 .iter()
                 .any(|p| p.eq_ignore_ascii_case(f.name()))
-            {
-                partition_cols.push((f.name().clone(), f.data_type().clone()));
-            } else {
-                file_fields.push(Arc::clone(f));
-            }
-        }
+        });
+        let partition_cols = partitions
+            .iter()
+            .map(|f| (f.name().clone(), f.data_type().clone()))
+            .collect();
         let listing = ListingOptions::new(format.file_format())
             .with_file_extension(format.extension())
-            .with_table_partition_cols(partition_cols.clone());
-        let url = ListingTableUrl::parse(format!("{dir}/"))?;
+            .with_table_partition_cols(partition_cols);
+        let url = ListingTableUrl::parse(format!("{}/", dir.display()))?;
         let config = ListingTableConfig::new(url)
             .with_listing_options(listing)
-            .with_schema(Arc::new(Schema::new(file_fields)));
-        let table = ListingTable::try_new(config)?;
-        self.ctx.register_table(reference, Arc::new(table))?;
-
-        // A partitioned table has its partition columns last.
-        let columns: Vec<Expr> = schema
-            .fields()
-            .iter()
-            .filter(|f| !partition_cols.iter().any(|(n, _)| n == f.name()))
-            .chain(
-                partition_cols
-                    .iter()
-                    .filter_map(|(n, _)| schema.fields().iter().find(|f| f.name() == n)),
-            )
-            .map(|f| col(format!("\"{}\"", f.name())))
-            .collect();
-        let df = df.select(columns)?;
-        df.write_table(name, DataFrameWriteOptions::new()).await?;
+            .with_schema(Arc::new(Schema::new(
+                files.into_iter().cloned().collect::<Vec<_>>(),
+            )));
+        self.ctx
+            .register_table(reference, Arc::new(ListingTable::try_new(config)?))?;
         Ok(())
     }
 
@@ -351,7 +404,7 @@ impl Planner {
             .ctx
             .table_provider(name)
             .await
-            .map_err(|_| not_found::<()>(name).unwrap_err())?;
+            .map_err(|_| not_found("table", name))?;
         let table_schema = provider.schema();
         let input = df.schema().clone();
         if input.fields().len() != table_schema.fields().len() {
@@ -368,14 +421,18 @@ impl Planner {
                 input
                     .iter()
                     .find(|(_, f)| f.name().eq_ignore_ascii_case(target.name()))
-                    .unwrap_or_else(|| input.qualified_field(i))
+                    .ok_or_else(|| {
+                        DataFusionError::Plan(format!(
+                            "[INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_FIND_DATA] Cannot write \
+                             incompatible data for the table `{name}`: Cannot find data for the \
+                             output column `{}`.",
+                            target.name()
+                        ))
+                    })?
             } else {
                 input.qualified_field(i)
             };
-            let source_expr = Expr::Column(datafusion::common::Column::new(
-                qualifier.cloned(),
-                source.name(),
-            ));
+            let source_expr = Expr::Column(Column::from((qualifier, source)));
             let value = if source.data_type() == target.data_type() {
                 source_expr
             } else {
@@ -385,29 +442,23 @@ impl Planner {
         }
         let df = df.select(columns)?;
         if overwrite {
-            self.empty_table(&provider)?;
-        }
-        df.write_table(name, DataFrameWriteOptions::new()).await?;
-        Ok(())
-    }
-
-    /// Deletes the files of a listing table, for an overwrite: DataFusion's listing tables only
-    /// append.
-    fn empty_table(&self, provider: &Arc<dyn datafusion::catalog::TableProvider>) -> Result<()> {
-        let Some(listing) = provider.as_ref().downcast_ref::<ListingTable>() else {
-            return Err(DataFusionError::NotImplemented(
-                "Spark Connect: overwriting a table that is not a file table".into(),
-            ));
-        };
-        for url in listing.table_paths() {
-            let path = url.as_str();
-            if let Some(dir) = local_path(path) {
-                if dir.is_dir() {
-                    std::fs::remove_dir_all(&dir)?;
-                    std::fs::create_dir_all(&dir)?;
+            let Some(table) = provider.as_ref().downcast_ref::<ListingTable>() else {
+                return not_impl("overwriting a table that is not a file table");
+            };
+            for url in table.table_paths() {
+                if reads_from(&df, url.as_str())? {
+                    return plan_err(format!(
+                        "[UNSUPPORTED_OVERWRITE.TABLE] Can't overwrite the target that is also \
+                         being read from. The table is `{name}`."
+                    ));
                 }
             }
+            // DataFusion's listing tables only append.
+            for url in table.table_paths() {
+                remove(&self.ctx, url.as_str()).await?;
+            }
         }
+        df.write_table(name, DataFrameWriteOptions::new()).await?;
         Ok(())
     }
 }
@@ -416,12 +467,6 @@ fn already_exists<T>(name: &str) -> Result<T> {
     plan_err(format!(
         "[TABLE_OR_VIEW_ALREADY_EXISTS] Cannot create table or view `{name}` because it already \
          exists."
-    ))
-}
-
-fn not_found<T>(name: &str) -> Result<T> {
-    plan_err(format!(
-        "[TABLE_OR_VIEW_NOT_FOUND] The table or view `{name}` cannot be found."
     ))
 }
 
@@ -440,7 +485,7 @@ pub(super) fn clear_file_caches(ctx: &SessionContext) {
 
 /// The directory managed tables are written to: `spark.sql.warehouse.dir`, or `spark-warehouse`
 /// in the server's working directory, as in Spark.
-pub(super) fn warehouse_dir(configured: Option<String>) -> String {
+fn warehouse_dir(configured: Option<String>) -> String {
     let dir = configured.unwrap_or_else(|| "spark-warehouse".into());
     let dir = dir.strip_prefix("file:").unwrap_or(&dir).to_string();
     match std::path::absolute(&dir) {

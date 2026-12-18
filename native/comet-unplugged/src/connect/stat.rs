@@ -17,13 +17,13 @@
 
 //! `sample`, `unpivot`, `to`, and the `DataFrame.stat` relations.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, Int64Array, StringArray};
-use datafusion::arrow::compute::cast as cast_array;
+use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::cast::{as_int64_array, as_string_array};
 use datafusion::common::{Column, DFSchema, ExprSchema, ScalarValue};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::functions::core::expr_ext::FieldAccessor;
@@ -35,29 +35,18 @@ use datafusion::logical_expr::{
 };
 use datafusion::prelude::DataFrame;
 
-use super::plan::{batches_plan, required, spark_name, struct_schema, Planner};
+use super::plan::{
+    batches_plan, find_column, not_impl, parse_identifier, plan_err, required, spark_name,
+    struct_schema, Planner,
+};
 use super::proto;
 
-fn plan_err<T>(msg: impl Into<String>) -> Result<T> {
-    Err(DataFusionError::Plan(msg.into()))
-}
-
 fn column(schema: &DFSchema, i: usize) -> Expr {
-    let (q, f) = schema.qualified_field(i);
-    Expr::Column(Column::new(q.cloned(), f.name()))
+    Expr::Column(Column::from(schema.qualified_field(i)))
 }
 
-fn find(schema: &DFSchema, name: &str) -> Result<Expr> {
-    schema
-        .iter()
-        .find(|(_, f)| f.name().eq_ignore_ascii_case(name))
-        .map(|(q, f)| Expr::Column(Column::new(q.cloned(), f.name())))
-        .ok_or_else(|| {
-            DataFusionError::Plan(format!(
-                "[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column with name `{name}` cannot be \
-                 resolved."
-            ))
-        })
+fn find(schema: &DFSchema, name: &str) -> Result<Column> {
+    find_column(schema, &parse_identifier(name))
 }
 
 impl Planner {
@@ -65,9 +54,7 @@ impl Planner {
     pub(super) async fn sample(&mut self, s: &proto::Sample) -> Result<LogicalPlan> {
         let input = self.relation(required(&s.input, "sample input")?).await?;
         if s.with_replacement == Some(true) {
-            return Err(DataFusionError::NotImplemented(
-                "Spark Connect: sampling with replacement".into(),
-            ));
+            return not_impl("sampling with replacement");
         }
         let fraction = s.upper_bound - s.lower_bound;
         if !(0.0..=1.0).contains(&s.lower_bound) || !(0.0..=1.0).contains(&s.upper_bound) {
@@ -80,22 +67,12 @@ impl Planner {
             .seed
             .map(lit)
             .unwrap_or_else(|| lit(ScalarValue::Int64(None)));
-        // `rand` is a column of a projection: as a filter it has no column, and DataFusion pushes
-        // a filter without columns below the plan's leaves, where it runs on no rows.
-        let columns: Vec<Expr> = (0..input.schema().fields().len())
-            .map(|i| column(input.schema(), i))
-            .collect();
-        let rand = self.function_call("rand", vec![seed])?.alias("__sample");
-        let r = col("__sample");
-        LogicalPlanBuilder::from(input)
-            .project(columns.iter().cloned().chain([rand]))?
-            .filter(
-                r.clone()
-                    .gt_eq(lit(s.lower_bound))
-                    .and(r.lt(lit(s.upper_bound))),
-            )?
-            .project(columns)?
-            .build()
+        let rand = self.function_call("rand", vec![seed])?;
+        let condition = rand
+            .clone()
+            .gt_eq(lit(s.lower_bound))
+            .and(rand.lt(lit(s.upper_bound)));
+        LogicalPlanBuilder::from(input).filter(condition)?.build()
     }
 
     /// `df.unpivot(ids, values, variable, value)`: a row for each value column of each row.
@@ -187,11 +164,11 @@ impl Planner {
         let mut exprs = vec![];
         for field in target.fields() {
             let source = find(&schema, field.name())?;
-            let from = schema.field_from_column(match &source {
-                Expr::Column(c) => c,
-                _ => unreachable!(),
-            })?;
-            exprs.push(upcast(source, from, field, field.name())?.alias(field.name()));
+            let from = schema.field_from_column(&source)?;
+            exprs.push(
+                upcast(Expr::Column(source.clone()), from, field, field.name())?
+                    .alias(field.name()),
+            );
         }
         LogicalPlanBuilder::from(input).project(exprs)?.build()
     }
@@ -207,8 +184,8 @@ impl Planner {
         let input = self.relation(required(input, "stat input")?).await?;
         let schema = Arc::clone(input.schema());
         let (a, b) = (
-            cast(find(&schema, col1)?, DataType::Float64),
-            cast(find(&schema, col2)?, DataType::Float64),
+            cast(Expr::Column(find(&schema, col1)?), DataType::Float64),
+            cast(Expr::Column(find(&schema, col2)?), DataType::Float64),
         );
         let aggregate = match function {
             "corr" => corr(a, b),
@@ -234,7 +211,7 @@ impl Planner {
         let schema = Arc::clone(input.schema());
         let mut aggregates = vec![];
         for c in &q.cols {
-            let value = cast(find(&schema, c)?, DataType::Float64);
+            let value = cast(Expr::Column(find(&schema, c)?), DataType::Float64);
             for p in &q.probabilities {
                 aggregates.push(
                     approx_percentile_cont(value.clone().sort(true, false), lit(*p), None)
@@ -263,50 +240,31 @@ impl Planner {
         let input = self.relation(required(&c.input, "crosstab input")?).await?;
         let schema = Arc::clone(input.schema());
         let (a, b) = (
-            cast(find(&schema, &c.col1)?, DataType::Utf8).alias("a"),
-            cast(find(&schema, &c.col2)?, DataType::Utf8).alias("b"),
+            cast(Expr::Column(find(&schema, &c.col1)?), DataType::Utf8).alias("a"),
+            cast(Expr::Column(find(&schema, &c.col2)?), DataType::Utf8).alias("b"),
         );
         let grouped = LogicalPlanBuilder::from(input)
             .aggregate(vec![a, b], vec![count(lit(1)).alias("n")])?
             .build()?;
         let batches = DataFrame::new(self.ctx.state(), grouped).collect().await?;
-        let null = "null".to_string();
         let mut table: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::new();
-        let mut columns: Vec<String> = vec![];
+        let mut columns: BTreeSet<String> = BTreeSet::new();
         for batch in &batches {
-            let strings = |i: usize| -> Result<ArrayRef> {
-                Ok(cast_array(batch.column(i), &DataType::Utf8)?)
-            };
-            let (av, bv) = (strings(0)?, strings(1)?);
-            let av = av
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("cast to Utf8");
-            let bv = bv
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("cast to Utf8");
-            let nv = cast_array(batch.column(2), &DataType::Int64)?;
-            let nv = nv
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("cast to Int64");
-            for i in 0..batch.num_rows() {
-                let key = |v: &StringArray| {
-                    if v.is_null(i) {
-                        null.clone()
-                    } else {
-                        v.value(i).to_string()
-                    }
-                };
-                let (ka, kb) = (key(av), key(bv));
-                if !columns.contains(&kb) {
-                    columns.push(kb.clone());
+            let a = as_string_array(batch.column(0))?;
+            let b = as_string_array(batch.column(1))?;
+            let n = as_int64_array(batch.column(2))?;
+            for ((a, b), n) in a.iter().zip(b.iter()).zip(n.values()) {
+                let (a, b) = (a.unwrap_or("null"), b.unwrap_or("null"));
+                if !columns.contains(b) {
+                    columns.insert(b.to_string());
                 }
-                *table.entry(ka).or_default().entry(kb).or_default() += nv.value(i);
+                *table
+                    .entry(a.to_string())
+                    .or_default()
+                    .entry(b.to_string())
+                    .or_default() += n;
             }
         }
-        columns.sort();
         let mut fields = vec![Field::new(
             format!("{}_{}", c.col1, c.col2),
             DataType::Utf8,

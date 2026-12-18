@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use datafusion::arrow::array::{RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -67,16 +67,11 @@ pub enum Backend {
 struct Session {
     ctx: SessionContext,
     server_side_session_id: String,
-    conf: Mutex<SessionConf>,
 }
 
 impl Session {
     fn time_zone(&self) -> String {
-        self.conf
-            .lock()
-            .unwrap()
-            .get(&self.ctx, "spark.sql.session.timeZone")
-            .unwrap_or_else(|| "UTC".into())
+        SessionConf::get(&self.ctx, "spark.sql.session.timeZone").unwrap_or_else(|| "UTC".into())
     }
 }
 
@@ -117,10 +112,10 @@ impl SparkConnectServer {
             ),
         };
         log::info!("new Spark Connect session {session_id}");
+        SessionConf::init(&ctx, &key.0);
         let session = Arc::new(Session {
             ctx,
             server_side_session_id: Uuid::new_v4().to_string(),
-            conf: Mutex::new(SessionConf::default()),
         });
         sessions.insert(key, Arc::clone(&session));
         Ok(session)
@@ -332,31 +327,13 @@ impl SparkConnectServer {
                     stream: None,
                 })
             }
-            Some(CommandType::WriteOperation(w)) => {
-                let warehouse = write::warehouse_dir(
-                    session
-                        .conf
-                        .lock()
-                        .unwrap()
-                        .get(ctx, "spark.sql.warehouse.dir"),
-                );
-                let written = Planner::new(ctx).write(&w, &warehouse).await;
-                write::clear_file_caches(ctx);
-                written?;
-                Ok(Output {
-                    responses: vec![],
-                    stream: None,
-                })
-            }
-            Some(CommandType::WriteOperationV2(w)) => {
-                let warehouse = write::warehouse_dir(
-                    session
-                        .conf
-                        .lock()
-                        .unwrap()
-                        .get(ctx, "spark.sql.warehouse.dir"),
-                );
-                let written = Planner::new(ctx).write_v2(&w, &warehouse).await;
+            Some(c @ (CommandType::WriteOperation(_) | CommandType::WriteOperationV2(_))) => {
+                let mut planner = Planner::new(ctx);
+                let written = match &c {
+                    CommandType::WriteOperation(w) => planner.write(w).await,
+                    CommandType::WriteOperationV2(w) => planner.write_v2(w).await,
+                    _ => unreachable!(),
+                };
                 write::clear_file_caches(ctx);
                 written?;
                 Ok(Output {
@@ -556,7 +533,6 @@ impl SparkConnectService for SparkConnectServer {
         let req = request.into_inner();
         let session = self.session(&req.session_id, &req.user_context).await?;
         let ctx = &session.ctx;
-        let mut conf = session.conf.lock().unwrap();
         let kv = |key: String, value: Option<String>| KeyValue { key, value };
         let op = req
             .operation
@@ -565,7 +541,7 @@ impl SparkConnectService for SparkConnectServer {
         let pairs = match op {
             ConfigOp::Set(set) => {
                 for p in set.pairs {
-                    conf.set(ctx, &p.key, p.value.as_deref().unwrap_or(""))
+                    SessionConf::set(ctx, &p.key, p.value.as_deref().unwrap_or(""))
                         .map_err(|e| spark_status(&["org.apache.spark.SparkException"], None, e))?;
                 }
                 vec![]
@@ -573,7 +549,7 @@ impl SparkConnectService for SparkConnectServer {
             ConfigOp::Get(get) => get
                 .keys
                 .into_iter()
-                .map(|k| match conf.get(ctx, &k) {
+                .map(|k| match SessionConf::get(ctx, &k) {
                     Some(v) => Ok(kv(k, Some(v))),
                     None => Err(spark_status(
                         &[
@@ -589,7 +565,7 @@ impl SparkConnectService for SparkConnectServer {
                 .pairs
                 .into_iter()
                 .map(|p| {
-                    let v = conf.get(ctx, &p.key).or(p.value);
+                    let v = SessionConf::get(ctx, &p.key).or(p.value);
                     kv(p.key, v)
                 })
                 .collect(),
@@ -597,18 +573,17 @@ impl SparkConnectService for SparkConnectServer {
                 .keys
                 .into_iter()
                 .map(|k| {
-                    let v = conf.get(ctx, &k);
+                    let v = SessionConf::get(ctx, &k);
                     kv(k, v)
                 })
                 .collect(),
-            ConfigOp::GetAll(g) => conf
-                .all(ctx, g.prefix.as_deref())
+            ConfigOp::GetAll(g) => SessionConf::all(ctx, g.prefix.as_deref())
                 .into_iter()
                 .map(|(k, v)| kv(k, Some(v)))
                 .collect(),
             ConfigOp::Unset(u) => {
                 for k in u.keys {
-                    conf.unset(ctx, &k);
+                    SessionConf::unset(ctx, &k);
                 }
                 vec![]
             }

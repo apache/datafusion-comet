@@ -78,59 +78,54 @@ pub fn spark_status(classes: &[&str], error_class: Option<&str>, message: String
     Status::with_details(code, message, status.encode_to_vec().into())
 }
 
+const ARITHMETIC: &[&str] = &[
+    "org.apache.spark.SparkArithmeticException",
+    "java.lang.ArithmeticException",
+];
+
 pub fn to_status(e: DataFusionError) -> Status {
     let message = e.to_string();
-    if message.contains(crate::functions::USER_RAISED_EXCEPTION) {
-        return spark_status(
+    let (classes, error_class): (&[&str], _) = match e.find_root() {
+        _ if message.contains(crate::functions::USER_RAISED_EXCEPTION) => (
             &[
                 "org.apache.spark.SparkRuntimeException",
                 "org.apache.spark.SparkException",
             ],
             Some("USER_RAISED_EXCEPTION"),
-            message,
-        );
-    }
-    // Ballista sends an executor's error to the client as text.
-    if message.contains("ArrowError(DivideByZero)") {
-        return spark_status(
-            &[
-                "org.apache.spark.SparkArithmeticException",
-                "java.lang.ArithmeticException",
-            ],
-            None,
-            message,
-        );
-    }
-    if message.contains("requirement failed:") {
-        return spark_status(
+        ),
+        // Scala's `require`, which Spark's planner uses to check arguments.
+        _ if message.contains("requirement failed:") => (
             &[
                 "java.lang.IllegalArgumentException",
                 "java.lang.RuntimeException",
             ],
             None,
-            message,
-        );
-    }
-    let classes: &[&str] = match e.find_root() {
-        DataFusionError::SQL(..) => &[
-            "org.apache.spark.sql.catalyst.parser.ParseException",
-            "org.apache.spark.sql.AnalysisException",
-        ],
+        ),
+        // Ballista sends an executor's error to the client as text.
+        _ if message.contains("ArrowError(DivideByZero)")
+            || message.contains("ArrowError(ArithmeticOverflow(") =>
+        {
+            (ARITHMETIC, None)
+        }
+        DataFusionError::SQL(..) => (
+            &[
+                "org.apache.spark.sql.catalyst.parser.ParseException",
+                "org.apache.spark.sql.AnalysisException",
+            ],
+            None,
+        ),
         DataFusionError::Plan(_)
         | DataFusionError::SchemaError(..)
-        | DataFusionError::NotImplemented(_) => &["org.apache.spark.sql.AnalysisException"],
+        | DataFusionError::NotImplemented(_) => (&["org.apache.spark.sql.AnalysisException"], None),
         DataFusionError::ArrowError(ae, _)
             if matches!(
                 ae.as_ref(),
                 ArrowError::DivideByZero | ArrowError::ArithmeticOverflow(_)
             ) =>
         {
-            &[
-                "org.apache.spark.SparkArithmeticException",
-                "java.lang.ArithmeticException",
-            ]
+            (ARITHMETIC, None)
         }
-        _ => &["org.apache.spark.SparkException"],
+        _ => (&["org.apache.spark.SparkException"], None),
     };
-    spark_status(classes, None, message)
+    spark_status(classes, error_class, message)
 }

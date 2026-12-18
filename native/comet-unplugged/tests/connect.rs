@@ -629,6 +629,27 @@ async fn writes_and_reads_back_files() {
         })),
         ..Default::default()
     }));
+    let overwrite_itself = command::CommandType::WriteOperation(WriteOperation {
+        input: Some(read),
+        source: Some("parquet".into()),
+        save_type: Some(SaveType::Path(path.clone())),
+        mode: SaveMode::Overwrite as i32,
+        ..Default::default()
+    });
+    let refused = command(&mut client, overwrite_itself).await.unwrap_err();
+    assert!(
+        refused.message().contains("UNSUPPORTED_OVERWRITE.PATH"),
+        "{}",
+        refused.message()
+    );
+    let read = rel(RelType::Read(Read {
+        read_type: Some(read::ReadType::DataSource(read::DataSource {
+            format: Some("parquet".into()),
+            paths: vec![path.clone()],
+            ..Default::default()
+        })),
+        ..Default::default()
+    }));
     let counted = rel(RelType::Aggregate(Box::new(Aggregate {
         input: Some(Box::new(read)),
         group_type: aggregate::GroupType::Groupby as i32,

@@ -32,6 +32,7 @@ pub mod dialect;
 pub mod functions;
 pub mod generate;
 pub mod logging;
+pub mod optimizer;
 pub mod rewrite;
 
 use std::collections::HashMap;
@@ -69,8 +70,11 @@ pub fn spark_session_config() -> SessionConfig {
 /// without the `spark.*` options would silently use their defaults.
 pub fn spark_session_state(config: SessionConfig) -> Result<SessionState> {
     let state = session_state_with_s3_support(config)?;
+    let mut rules = state.optimizers().to_vec();
+    rules.insert(0, Arc::new(optimizer::IsolateVolatileFilters));
     let state = SessionStateBuilder::new_from_existing(state)
         .with_spark_features()
+        .with_optimizer_rules(rules)
         .build();
     let mut state = without_shadowed_functions(state);
     for f in functions::spark_extra_functions() {
@@ -82,6 +86,15 @@ pub fn spark_session_state(config: SessionConfig) -> Result<SessionState> {
     Ok(state)
 }
 
+/// Spark's names for functions that are registered under other names: `mean` stays as Spark's
+/// `avg`, and the rest are names Spark has that DataFusion spells differently.
+const SCALAR_ALIASES: &[(&str, &str)] = &[("starts_with", "startswith"), ("ends_with", "endswith")];
+const AGGREGATE_ALIASES: &[(&str, &str)] = &[
+    ("avg", "mean"),
+    ("approx_distinct", "approx_count_distinct"),
+    ("string_agg", "listagg"),
+];
+
 /// Drops each DataFusion function that a Spark function took a name or alias from, such as
 /// DataFusion's `avg`, which kept only its alias `mean`, and `array_has`, which lost its alias
 /// `array_contains`. Ballista rebuilds the session state on the client, the scheduler and every
@@ -89,7 +102,7 @@ pub fn spark_session_state(config: SessionConfig) -> Result<SessionState> {
 /// left like this would take its names back in some of the rebuilt states, and the scheduler and
 /// the executors could then plan and run the same query with different functions.
 ///
-/// The names that go with them are not Spark's, except `mean`, which stays as Spark's `avg`.
+/// The names that go with them are not Spark's. It then adds Spark's names from the tables above.
 fn without_shadowed_functions(state: SessionState) -> SessionState {
     fn owning<F>(
         functions: &HashMap<String, Arc<F>>,
@@ -106,7 +119,7 @@ fn without_shadowed_functions(state: SessionState) -> SessionState {
         }
         kept
     }
-    let scalar = owning(state.scalar_functions(), |f| {
+    let mut scalar = owning(state.scalar_functions(), |f| {
         [vec![f.name().to_string()], f.aliases().to_vec()].concat()
     });
     let mut aggregate = owning(state.aggregate_functions(), |f| {
@@ -115,9 +128,18 @@ fn without_shadowed_functions(state: SessionState) -> SessionState {
     let window = owning(state.window_functions(), |f| {
         [vec![f.name().to_string()], f.aliases().to_vec()].concat()
     });
-    if let Some(avg) = aggregate.iter_mut().find(|f| f.name() == "avg") {
-        if !avg.aliases().iter().any(|a| a == "mean") {
-            *avg = Arc::new(avg.as_ref().clone().with_aliases(["mean"]));
+    for f in scalar.iter_mut() {
+        if let Some((_, alias)) = SCALAR_ALIASES.iter().find(|(n, _)| f.name() == *n) {
+            if !f.aliases().iter().any(|a| a == alias) {
+                *f = Arc::new(f.as_ref().clone().with_aliases([*alias]));
+            }
+        }
+    }
+    for f in aggregate.iter_mut() {
+        if let Some((_, alias)) = AGGREGATE_ALIASES.iter().find(|(n, _)| f.name() == *n) {
+            if !f.aliases().iter().any(|a| a == alias) {
+                *f = Arc::new(f.as_ref().clone().with_aliases([*alias]));
+            }
         }
     }
     SessionStateBuilder::new_from_existing(state)

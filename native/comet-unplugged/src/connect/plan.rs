@@ -72,14 +72,14 @@ pub struct Planner {
     hidden_names: HashMap<String, String>,
 }
 
-fn not_impl<T>(what: impl Into<String>) -> Result<T> {
+pub(super) fn not_impl<T>(what: impl Into<String>) -> Result<T> {
     Err(DataFusionError::NotImplemented(format!(
         "Spark Connect: {} is not supported",
         what.into()
     )))
 }
 
-fn plan_err<T>(msg: impl Into<String>) -> Result<T> {
+pub(super) fn plan_err<T>(msg: impl Into<String>) -> Result<T> {
     Err(DataFusionError::Plan(msg.into()))
 }
 
@@ -415,7 +415,7 @@ impl Planner {
     }
 
     async fn data_source(&self, ds: &proto::read::DataSource) -> Result<LogicalPlan> {
-        let schema = match ds.schema.as_deref().filter(|s| !s.is_empty()) {
+        let given = match ds.schema.as_deref().filter(|s| !s.is_empty()) {
             Some(s) => Some(struct_schema(&super::ddl::parse_schema(s)?)?),
             None => None,
         };
@@ -426,21 +426,29 @@ impl Planner {
                 .map(|(_, v)| v.as_str())
         };
         let paths = ds.paths.clone();
-        let partitions = match paths.as_slice() {
+        let mut partitions = match paths.as_slice() {
             [path] => partition_columns(path),
             _ => vec![],
         };
-        let format = match ds.format.as_deref() {
-            Some(f) => f.to_string(),
-            None => super::config::SparkSettings::get(&self.state, "spark.sql.sources.default")
-                .unwrap_or_else(|| "parquet".into()),
-        };
-        // Spark also takes a source's class or package name, such as `org.apache.spark.sql.json`.
-        let format = format
-            .rsplit('.')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
+        // A schema given to the reader can name partition columns: they take its types, and the
+        // files the rest of it.
+        if let Some(s) = &given {
+            for (name, t) in partitions.iter_mut() {
+                if let Ok(f) = s.field_with_name(name) {
+                    *t = f.data_type().clone();
+                }
+            }
+        }
+        let schema = given.as_ref().map(|s| {
+            Schema::new(
+                s.fields()
+                    .iter()
+                    .filter(|f| !partitions.iter().any(|(n, _)| n == f.name()))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+        });
+        let format = super::config::SparkSettings::source_format(&self.state, ds.format.as_deref());
         let df = match format.as_str() {
             "parquet" => {
                 let mut opts = ParquetReadOptions::default().table_partition_cols(partitions);
@@ -449,15 +457,12 @@ impl Planner {
             }
             "csv" => {
                 let delimiter = option("sep").or(option("delimiter")).unwrap_or(",");
-                let opts = CsvReadOptions::new()
+                let mut opts = CsvReadOptions::new()
                     .has_header(option("header") == Some("true"))
                     .delimiter(*delimiter.as_bytes().first().unwrap_or(&b','))
                     .file_extension("")
                     .table_partition_cols(partitions);
-                let opts = match &schema {
-                    Some(s) => opts.schema(s),
-                    None => opts,
-                };
+                opts.schema = schema.as_ref();
                 self.ctx.read_csv(paths, opts).await?
             }
             "json" => {
@@ -470,6 +475,13 @@ impl Planner {
                 self.ctx.read_json(paths, opts).await?
             }
             other => return not_impl(format!("format {other:?}")),
+        };
+        let df = match given {
+            Some(given) => {
+                let names: Vec<&str> = given.fields().iter().map(|f| f.name().as_str()).collect();
+                df.select_columns(&names)?
+            }
+            None => df,
         };
         Ok(df.into_unoptimized_plan())
     }
@@ -793,20 +805,7 @@ impl Planner {
         let lower = name.to_ascii_lowercase();
         let is_star = |e: &Expression| matches!(e.expr_type, Some(ExprType::UnresolvedStar(_)));
         if lower == "count" && args.len() == 1 && is_star(&args[0]) {
-            let count = self
-                .state
-                .aggregate_functions()
-                .get("count")
-                .cloned()
-                .ok_or_else(|| DataFusionError::Plan("no count function".into()))?;
-            return Ok(Expr::AggregateFunction(AggregateFunction::new_udf(
-                count,
-                vec![lit(1i32)],
-                false,
-                None,
-                vec![],
-                None,
-            )));
+            return self.aggregate_call("count", vec![lit(1i32)], false, None);
         }
         if (lower == "map" || lower == "create_map") && args.len().is_multiple_of(2) {
             // Spark's `map(k1, v1, k2, v2)`; DataFusion's `map` takes an array of keys and one
@@ -821,13 +820,6 @@ impl Planner {
                     values.push(e);
                 }
             }
-            let f = |name: &str| {
-                self.state
-                    .scalar_functions()
-                    .get(name)
-                    .cloned()
-                    .ok_or_else(|| DataFusionError::Plan(format!("no {name} function")))
-            };
             // An empty map is a `map<string,string>`.
             let array = |items: Vec<Expr>| -> Result<Expr> {
                 Ok(if items.is_empty() {
@@ -837,14 +829,11 @@ impl Planner {
                         true,
                     )))
                 } else {
-                    Expr::ScalarFunction(ScalarFunction::new_udf(f("make_array")?, items))
+                    self.function_call("make_array", items)?
                 })
             };
             let (keys, values) = (array(keys)?, array(values)?);
-            return Ok(Expr::ScalarFunction(ScalarFunction::new_udf(
-                f("map")?,
-                vec![keys, values],
-            )));
+            return self.function_call("map", vec![keys, values]);
         }
         if lower == "struct" {
             // Spark names a field after its alias or column, else `col{n}`.
@@ -859,13 +848,7 @@ impl Planner {
                 named.push(lit(field));
                 named.push(self.expr(a, schema)?);
             }
-            let f = self
-                .state
-                .scalar_functions()
-                .get("named_struct")
-                .cloned()
-                .ok_or_else(|| DataFusionError::Plan("no named_struct function".into()))?;
-            return Ok(Expr::ScalarFunction(ScalarFunction::new_udf(f, named)));
+            return self.function_call("named_struct", named);
         }
         let message = (lower == "assert_true" && args.len() == 1)
             .then(|| lit(format!("'{}' is not true!", spark_name(&args[0]))));
@@ -901,20 +884,18 @@ impl Planner {
             "not" | "!" => return Ok(Expr::Not(Box::new(one(&mut args)?))),
             "~" => return self.function_call("bitwise_not", args),
             "current_user" | "user" | "session_user" => {
-                let user = std::env::var("USER").unwrap_or_else(|_| "spark".into());
-                return Ok(lit(user));
+                return Ok(lit(super::config::SparkSettings::user(&self.state)));
             }
             "assert_true" | "raise_error" => {
-                let message = args.pop().map(|m| cast(m, DataType::Utf8));
-                args.extend(message);
+                if let Some(m) = args.last_mut() {
+                    *m = cast(m.clone(), DataType::Utf8);
+                }
                 return self.function_call(&lower, args);
             }
             "approx_count_distinct" => {
                 args.truncate(1);
                 return self.aggregate_call("approx_distinct", args, distinct, None);
             }
-            "startswith" => return self.function_call("starts_with", args),
-            "endswith" => return self.function_call("ends_with", args),
             "listagg" | "string_agg" => {
                 if args.len() == 1 {
                     args.push(lit(""));
@@ -970,23 +951,11 @@ impl Planner {
             _ => {}
         }
 
-        if let Some(f) = self.state.aggregate_functions().get(&lower) {
-            return Ok(Expr::AggregateFunction(AggregateFunction {
-                func: Arc::clone(f),
-                params: AggregateFunctionParams {
-                    args,
-                    distinct,
-                    filter: None,
-                    order_by: vec![],
-                    null_treatment: None,
-                },
-            }));
+        if self.state.aggregate_functions().contains_key(&lower) {
+            return self.aggregate_call(&lower, args, distinct, None);
         }
-        if let Some(f) = self.state.scalar_functions().get(&lower) {
-            return Ok(Expr::ScalarFunction(ScalarFunction::new_udf(
-                Arc::clone(f),
-                args,
-            )));
+        if self.state.scalar_functions().contains_key(&lower) {
+            return self.function_call(&lower, args);
         }
         not_impl(format!("function {name}"))
     }
@@ -1148,7 +1117,7 @@ fn binary_operator(name: &str) -> Option<(Operator, BinaryOperator)> {
 }
 
 /// Splits a Spark identifier such as ``t.`a.b` `` into its parts.
-fn parse_identifier(name: &str) -> Vec<String> {
+pub(super) fn parse_identifier(name: &str) -> Vec<String> {
     let mut parts = vec![];
     let mut cur = String::new();
     let mut quoted = false;
@@ -1169,7 +1138,7 @@ fn parse_identifier(name: &str) -> Vec<String> {
 }
 
 /// Finds the column `parts` names in `schema`: an exact match first, then one ignoring case.
-fn find_column(schema: &DFSchema, parts: &[String]) -> Result<Column> {
+pub(super) fn find_column(schema: &DFSchema, parts: &[String]) -> Result<Column> {
     let (qualifier, name) = match parts {
         [name] => (None, name),
         [rest @ .., name] => (Some(rest.join(".")), name),
@@ -1268,7 +1237,11 @@ fn literal(l: &pe::Literal) -> Result<ScalarValue> {
 /// directories in it, as Spark discovers them: a column whose values are all integers is an `INT`
 /// or a `BIGINT`, any other a `STRING`.
 fn partition_columns(path: &str) -> Vec<(String, DataType)> {
-    let root = std::path::PathBuf::from(path.strip_prefix("file://").unwrap_or(path));
+    let root = match path.strip_prefix("file://") {
+        Some(p) => std::path::PathBuf::from(p),
+        None if !path.contains("://") => std::path::PathBuf::from(path),
+        None => return vec![],
+    };
     let mut columns: Vec<(String, Vec<String>)> = vec![];
     let mut level = vec![root];
     loop {
@@ -1280,7 +1253,7 @@ fn partition_columns(path: &str) -> Vec<(String, DataType)> {
                 return vec![];
             };
             for entry in entries.flatten() {
-                if !entry.path().is_dir() {
+                if !entry.file_type().is_ok_and(|t| t.is_dir()) {
                     continue;
                 }
                 let name = entry.file_name().to_string_lossy().to_string();

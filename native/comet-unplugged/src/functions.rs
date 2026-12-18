@@ -20,7 +20,6 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, Float64Array, NullArray};
-use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::cast::as_boolean_array;
 use datafusion::common::{exec_err, Result, ScalarValue};
@@ -135,15 +134,12 @@ impl ScalarUDFImpl for Random {
                 .unwrap_or_default()
         });
         let mut rng = SplitMix(seed);
-        let values: Float64Array = (0..args.number_rows)
-            .map(|_| {
-                Some(if self.gaussian {
-                    rng.next_gaussian()
-                } else {
-                    rng.next_double()
-                })
-            })
-            .collect();
+        let n = args.number_rows;
+        let values = if self.gaussian {
+            Float64Array::from_iter_values((0..n).map(|_| rng.next_gaussian()))
+        } else {
+            Float64Array::from_iter_values((0..n).map(|_| rng.next_double()))
+        };
         Ok(ColumnarValue::Array(Arc::new(values)))
     }
 }
@@ -181,16 +177,19 @@ impl ScalarUDFImpl for AssertTrue {
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let n = args.number_rows;
-        let arrays = ColumnarValue::values_to_arrays(&args.args)?;
-        let conditions = as_boolean_array(&arrays[0])?;
-        let messages = cast(&arrays[1], &DataType::Utf8)?;
-        for i in 0..n {
-            if conditions.is_null(i) || !conditions.value(i) {
-                let message = ScalarValue::try_from_array(&messages, i)?;
-                return exec_err!("{USER_RAISED_EXCEPTION} {message}");
-            }
+        let conditions = args.args[0].to_array(n)?;
+        let conditions = as_boolean_array(&conditions)?;
+        if conditions.null_count() == 0 && conditions.true_count() == n {
+            return Ok(ColumnarValue::Array(Arc::new(NullArray::new(n))));
         }
-        Ok(ColumnarValue::Array(Arc::new(NullArray::new(n))))
+        let Some(failed) = (0..n).find(|&i| conditions.is_null(i) || !conditions.value(i)) else {
+            return Ok(ColumnarValue::Array(Arc::new(NullArray::new(n))));
+        };
+        let message = match &args.args[1] {
+            ColumnarValue::Scalar(m) => m.clone(),
+            ColumnarValue::Array(m) => ScalarValue::try_from_array(m, failed)?,
+        };
+        exec_err!("{USER_RAISED_EXCEPTION} {message}")
     }
 }
 
@@ -233,7 +232,8 @@ impl ScalarUDFImpl for RaiseError {
 
 /// Spark's `base64`, as datafusion-spark's, but calling DataFusion's `encode` itself.
 /// datafusion-spark's `base64` simplifies to a call of `encode` by name, and Ballista sends a
-/// plan's functions by name: on an executor, `encode` is Spark's `encode`, which takes a charset.
+/// plan's functions by name: on an executor, `encode` is Spark's `encode`, which takes a charset
+/// (apache/datafusion-spark#501).
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Base64 {
     spark: ScalarUDF,

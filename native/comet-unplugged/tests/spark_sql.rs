@@ -281,3 +281,50 @@ async fn assert_true_and_raise_error_raise_user_errors() {
         .to_string();
     assert!(raised.contains("[USER_RAISED_EXCEPTION] boom"), "{raised}");
 }
+
+#[tokio::test]
+async fn volatile_filters_run_once_a_row() {
+    let ctx = context();
+    // Without `IsolateVolatileFilters`, DataFusion runs the filter once, on the row the unnest
+    // reads, and keeps all of the rows or none (apache/datafusion#28433).
+    let sql = "SELECT count(*) > 1000 AND count(*) < 9000 AS ok \
+               FROM (SELECT unnest(range(0, 10000)) AS id) WHERE rand(1) < 0.5";
+    assert_eq!(
+        query(&ctx, sql).await.unwrap(),
+        table(&["+------+", "| ok   |", "+------+", "| true |", "+------+"])
+    );
+}
+
+#[tokio::test]
+async fn spark_function_names_resolve_in_sql() {
+    let ctx = context();
+    let sql = "SELECT startswith('spark', 'sp') AS s, endswith('spark', 'rk') AS e, \
+               listagg(v, '-') AS l, approx_count_distinct(v) AS n \
+               FROM (VALUES ('a'), ('b')) t(v)";
+    assert_eq!(
+        query(&ctx, sql).await.unwrap(),
+        table(&[
+            "+------+------+-----+---+",
+            "| s    | e    | l   | n |",
+            "+------+------+-----+---+",
+            "| true | true | a-b | 2 |",
+            "+------+------+-----+---+",
+        ])
+    );
+}
+
+#[tokio::test]
+async fn spark_functions_keep_names_datafusion_also_has() {
+    let ctx = context();
+    // Spark's `array_position` returns a BIGINT; DataFusion's, which it shadows, a UInt64.
+    let plan = plan_sql(
+        &ctx.state(),
+        "SELECT array_position(array(1, 2, 3), 1) AS p",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        plan.schema().field(0).data_type(),
+        &datafusion::arrow::datatypes::DataType::Int64
+    );
+}

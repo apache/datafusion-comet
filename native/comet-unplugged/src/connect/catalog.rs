@@ -117,7 +117,7 @@ fn matches(pattern: Option<&str>, name: &str) -> bool {
     })
 }
 
-fn not_found(kind: &str, name: &str) -> DataFusionError {
+pub(super) fn not_found(kind: &str, name: &str) -> DataFusionError {
     let class = if kind == "table" {
         "TABLE_OR_VIEW_NOT_FOUND"
     } else if kind == "database" {
@@ -467,7 +467,8 @@ impl Planner {
                 "Spark Connect: a table with a schema is not supported".into(),
             ));
         }
-        let format = source.unwrap_or("parquet").to_ascii_uppercase();
+        let format =
+            super::config::SparkSettings::source_format(&self.state, source).to_ascii_uppercase();
         let mut opts = vec![];
         for (k, v) in options {
             let key = match k.to_ascii_lowercase().as_str() {
