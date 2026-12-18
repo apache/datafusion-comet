@@ -18,7 +18,7 @@
 use arrow::array::builder::{Date32Builder, Decimal128Builder, Int32Builder};
 use arrow::array::{
     builder::StringBuilder, Array, ArrayRef, BooleanArray, Decimal128Array, Int32Array, Int64Array,
-    RecordBatch,
+    RecordBatch, StringArray,
 };
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::row::{RowConverter, SortField};
@@ -190,6 +190,48 @@ fn criterion_benchmark(c: &mut Criterion) {
         );
     }
     high_partition_group.finish();
+}
+
+// Time one flush, including descriptor setup. Place rows outside the timer
+// and discard gathered batches before IPC encoding or compression.
+fn utf8_gather_benchmark(c: &mut Criterion) {
+    const ROWS: usize = 8192;
+    let mut group = c.benchmark_group("shuffle_utf8_gather");
+    group.sample_size(10);
+    for (sources, destinations) in [(8, 8), (128, 128)] {
+        let batches: Vec<_> = (0..sources)
+            .map(|batch| {
+                let rows = batch * ROWS..(batch + 1) * ROWS;
+                let ids = Int32Array::from_iter_values(rows.clone().map(|r| r as i32));
+                let mut columns = vec![("id".to_string(), Arc::new(ids) as ArrayRef)];
+                for field in 0..5 {
+                    let strings =
+                        StringArray::from_iter(rows.clone().map(|r| {
+                            ((r + field) % 29 != 0).then(|| format!("value-{field}-{r}"))
+                        }));
+                    columns.push((format!("s{field}"), Arc::new(strings)));
+                }
+                RecordBatch::try_from_iter(columns).unwrap()
+            })
+            .collect();
+        let key = col("id", &batches[0].schema()).unwrap();
+        let hash = CometPartitioning::Hash(vec![key], destinations);
+        group.bench_function(
+            format!("{sources} batches, {destinations} partitions"),
+            |b| {
+                b.iter_batched(
+                    || {
+                        let mut writer = BenchRepartitioner::try_new(hash.clone(), ROWS).unwrap();
+                        writer.place(&batches).unwrap();
+                        writer
+                    },
+                    |mut writer| writer.gather().unwrap(),
+                    BatchSize::PerIteration,
+                );
+            },
+        );
+    }
+    group.finish();
 }
 
 // Include decimal SUM's non-null is_empty state, nullable Boolean-heavy rows,
@@ -735,6 +777,6 @@ fn config() -> Criterion {
 criterion_group! {
     name = benches;
     config = config();
-    targets = criterion_benchmark, boolean_state_benchmark, partitioning_benchmark, contiguous_hash_benchmark, schema_encoding_benchmark, ipc_context_reuse_benchmark
+    targets = criterion_benchmark, utf8_gather_benchmark, boolean_state_benchmark, partitioning_benchmark, contiguous_hash_benchmark, schema_encoding_benchmark, ipc_context_reuse_benchmark
 }
 criterion_main!(benches);
