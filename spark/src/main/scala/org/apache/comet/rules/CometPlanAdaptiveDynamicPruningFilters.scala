@@ -267,7 +267,7 @@ case object CometPlanAdaptiveDynamicPruningFilters
       // plan makes it fail at execution with "Comet execution only takes Arrow Arrays". So only
       // build a Comet exchange when the join is Comet AND buildSidePlan is actually native;
       // otherwise fall back to a Spark broadcast + SubqueryBroadcastExec (correct, loses only DPP
-      // broadcast reuse). Mirrors the non-AQE guard in CometExecRule.rewriteInSubqueryPlan.
+      // broadcast reuse). Mirrors the non-AQE guard in CometExecRule.cometSubqueryBroadcast.
       val isComet = isCometJoin && isNativeBuildSide(buildSidePlan)
       logDebug(
         s"Matched DPP subquery '${sab.name}' to " +
@@ -364,7 +364,7 @@ case object CometPlanAdaptiveDynamicPruningFilters
    * True when `plan` (a DPP subquery's build, taken from an AdaptiveSparkPlanExec.executedPlan)
    * produces native Comet columnar output, so it is safe as a CometBroadcastExchangeExec child.
    * Unwraps AQE stage wrappers and any columnar->row transition (mirrors the stripping in
-   * CometExecRule.rewriteInSubqueryPlan), then checks for a columnar CometPlan (not only a
+   * CometExecRule.cometSubqueryBroadcast), then checks for a columnar CometPlan (not only a
    * CometNativeExec - see the comment on the final check). See issue #6008.
    */
   private def isNativeBuildSide(plan: SparkPlan): Boolean = {
