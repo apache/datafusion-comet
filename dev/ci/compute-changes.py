@@ -67,6 +67,7 @@ FILTERS = {
         "!native/operators/benches/**",
         "!spark/src/test/scala/org/apache/spark/sql/benchmark/**",
         "!spark/src/main/scala/org/apache/comet/GenerateDocs.scala",
+        "!native/comet-unplugged/**",
     ],
     # Same inputs as build_linux: not a separate job but a second POLICY
     # decision for the same call, selecting the full pipeline rather than the
@@ -103,6 +104,7 @@ FILTERS = {
         "!native/operators/benches/**",
         "!spark/src/test/scala/org/apache/spark/sql/benchmark/**",
         "!spark/src/main/scala/org/apache/comet/GenerateDocs.scala",
+        "!native/comet-unplugged/**",
     ],
     "benchmark": [
         "native/core/benches/**",
@@ -135,6 +137,7 @@ FILTERS = {
         "!native/spark-expr/benches/**",
         "!native/operators/benches/**",
         "!spark/src/main/scala/org/apache/comet/GenerateDocs.scala",
+        "!native/comet-unplugged/**",
     ],
     # A real Python worker against each Spark 4.x Arrow runner. The list is
     # deliberately narrow: the suite builds Comet three times, once per Spark
@@ -228,6 +231,7 @@ FILTERS = {
         ".github/actions/maven-bootstrap/**",
         ".mvn/**",
         "mvnw",
+        "!native/comet-unplugged/**",
     ],
     "spark_4_0": [
         "native/**/src/**",
@@ -257,6 +261,7 @@ FILTERS = {
         ".github/actions/maven-bootstrap/**",
         ".mvn/**",
         "mvnw",
+        "!native/comet-unplugged/**",
     ],
     "spark_4_1": [
         "native/**/src/**",
@@ -286,6 +291,7 @@ FILTERS = {
         ".github/actions/maven-bootstrap/**",
         ".mvn/**",
         "mvnw",
+        "!native/comet-unplugged/**",
     ],
     "spark_4_2": [
         "native/**/src/**",
@@ -314,6 +320,7 @@ FILTERS = {
         ".github/actions/maven-bootstrap/**",
         ".mvn/**",
         "mvnw",
+        "!native/comet-unplugged/**",
     ],
     # Same inputs as spark_4_1: this is not a separate job but a second
     # POLICY decision for the same call, selecting the sql_hive matrix rows.
@@ -344,6 +351,7 @@ FILTERS = {
         ".github/actions/maven-bootstrap/**",
         ".mvn/**",
         "mvnw",
+        "!native/comet-unplugged/**",
     ],
     "iceberg_1_10": [
         "native/**/src/**",
@@ -369,6 +377,7 @@ FILTERS = {
         ".github/actions/maven-bootstrap/**",
         ".mvn/**",
         "mvnw",
+        "!native/comet-unplugged/**",
     ],
     "iceberg_1_11": [
         "native/**/src/**",
@@ -394,6 +403,7 @@ FILTERS = {
         ".github/actions/maven-bootstrap/**",
         ".mvn/**",
         "mvnw",
+        "!native/comet-unplugged/**",
     ],
     "delta_3_5": [
         "contrib/delta-spark/**",
@@ -414,12 +424,25 @@ FILTERS = {
         ".github/workflows/ci.yml",
         ".github/workflows/delta_contrib_test.yml",
         ".github/actions/setup-builder/**",
+        "!native/comet-unplugged/**",
     ],
     # Same inputs as delta_3_5: the Delta contrib workflow is called once per
     # Spark profile, and the three calls share one path filter. Populated
     # below, after the dict, so the lists cannot drift.
     "delta_4_0": [],
     "delta_4_1": [],
+    # native/comet-unplugged is its own Cargo workspace on Ballista, which no
+    # other build depends on, so the filters above exclude it and only this
+    # one routes it.
+    "comet_unplugged": [
+        "native/comet-unplugged/**",
+        "rust-toolchain.toml",
+        ".github/workflows/ci.yml",
+        ".github/workflows/comet_unplugged.yml",
+        ".github/actions/setup-builder/**",
+        ".github/actions/maven-bootstrap/**",
+        "!**.md",
+    ],
 }
 FILTERS["spark_4_1_hive"] = FILTERS["spark_4_1"]
 FILTERS["build_linux_full"] = FILTERS["build_linux"]
@@ -569,6 +592,8 @@ POLICY = {
     "delta_3_5": ["nightly", "label:run-delta-tests"],
     "delta_4_0": ["nightly", "label:run-delta-tests"],
     "delta_4_1": ["nightly", "label:run-delta-tests"],
+    # Cheap, and only runs when its own files change, so it sits in the PR tier.
+    "comet_unplugged": ["pr", "queue"],
 }
 
 

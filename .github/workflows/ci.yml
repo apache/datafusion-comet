@@ -315,6 +315,7 @@ jobs:
       delta_3_5:    ${{ steps.compute.outputs.delta_3_5 }}
       delta_4_0:    ${{ steps.compute.outputs.delta_4_0 }}
       delta_4_1:    ${{ steps.compute.outputs.delta_4_1 }}
+      comet_unplugged: ${{ steps.compute.outputs.comet_unplugged }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -485,6 +486,16 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/pyarrow_udf_test.yml
+
+  comet_unplugged:
+    name: Comet Unplugged
+    needs: changes
+    # Runs only when native/comet-unplugged or its workflow changes.
+    if: needs.changes.outputs.comet_unplugged == 'true'
+    # The called workflow needs only a checkout.
+    permissions:
+      contents: read
+    uses: ./.github/workflows/comet_unplugged.yml
 
   docs:
     name: Deploy Comet site
@@ -685,6 +696,7 @@ jobs:
       - pr_benchmark_check
       - delta_build_gate
       - pyarrow_udf_test
+      - comet_unplugged
       - spark_3_5
       - delta_3_5
       - delta_4_0

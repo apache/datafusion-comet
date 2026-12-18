@@ -108,6 +108,7 @@ tiers partition the list and that the `pr` tier is exactly the default profile.
     (Spark 4.1 profile only)                                      (+ push, cache only)
   spark_4_1 (catalyst, sql_core)                                pr_benchmark_check  run-benchmark-check
   iceberg_1_11                                                  delta_build_gate    run-delta-build-gate
+  comet_unplugged (its own files)
                                                                 pyarrow_udf_test    run-pyarrow-udf-tests
                                                                 spark_4_1 sql_hive  run-spark-4.1-hive-tests
                                       nightly tier, or PR with label
@@ -145,6 +146,7 @@ tiers partition the list and that the `pr` tier is exactly the default profile.
     pr_build_macos.yml         iceberg_spark_test_reusable.yml
     pr_benchmark_check.yml     delta_build_gate.yml
     docs.yaml                  pyarrow_udf_test.yml
+    comet_unplugged.yml
 ```
 
 ## What runs when
@@ -158,6 +160,7 @@ tiers partition the list and that the `pr` tier is exactly the default profile.
 | `pr_benchmark_check` | merge group, **or** PR with `run-benchmark-check`                                                                                                                                                                                                      | benchmark sources only              |
 | `delta_build_gate`   | merge group, **or** PR with `run-delta-build-gate`                                                                                                                                                                                                     | main sources, poms, `contrib/delta` |
 | `pyarrow_udf_test`   | merge group, **or** PR with `run-pyarrow-udf-tests`                                                                                                                                                                                                    | map-in-batch and Python runner code |
+| `comet_unplugged`    | PR or merge group, paths matched                                                                                                                                                                                                                       | `native/comet-unplugged` only       |
 | `delta_3_5`          | nightly, **or** PR with `run-delta-tests`                                                                                                                                                                                                              | Delta contrib and native sources    |
 | `delta_4_0`          | nightly, **or** PR with `run-delta-tests`                                                                                                                                                                                                              | Delta contrib and native sources    |
 | `delta_4_1`          | nightly, **or** PR with `run-delta-tests`                                                                                                                                                                                                              | Delta contrib and native sources    |
@@ -402,6 +405,7 @@ umbrella doesn't watch, or operate independently of the rest of CI:
 | `delta_build_gate.yml`        | `delta_build_gate`                    |
 | `delta_contrib_test.yml`      | `delta_3_5`, `delta_4_0`, `delta_4_1` |
 | `pyarrow_udf_test.yml`        | `pyarrow_udf_test`                    |
+| `comet_unplugged.yml`         | `comet_unplugged`                     |
 | `docs.yaml`                   | `docs`                                |
 | `spark_sql_test_reusable.yml` | `iceberg_spark_test_reusable.yml`     |
 

@@ -61,6 +61,7 @@ Suite by suite:
 | Benchmark compile and lint check                  | with label   | yes         | no      |
 | Delta contrib build gate                          | with label   | yes         | no      |
 | PyArrow UDF tests, Spark 4.0 / 4.1 / 4.2          | with label   | yes         | no      |
+| comet-unplugged, when its own files change        | yes          | yes         | no      |
 | Comet test suites, Spark 3.5 / 4.0 / 4.2          | with label   | no          | yes     |
 | Spark SQL tests, Spark 3.5 / 4.0 / 4.2            | with label   | no          | yes     |
 | Iceberg Spark SQL tests, Iceberg 1.9 / 1.10       | with label   | no          | yes     |

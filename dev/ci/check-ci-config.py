@@ -152,8 +152,16 @@ ROUTING_CASES = [
     ([".github/actions/download-artifact-retry/action.yaml"], BUILD_JOBS),
     # Maven bootstrap runs inside setup-builder and setup-macos-builder, so it
     # reaches every job that runs ./mvnw, the Delta gate and PyArrow suite
-    # included.
-    ([".github/actions/maven-bootstrap/action.yaml"], MVN_JOBS),
+    # included, and inside the comet-unplugged job's setup-builder too.
+    ([".github/actions/maven-bootstrap/action.yaml"], MVN_JOBS | {"comet_unplugged"}),
+    # comet-unplugged is its own Cargo workspace: its files route to its own
+    # job and to nothing else, though `native/**` covers them. Its README
+    # routes nowhere.
+    (["native/comet-unplugged/src/lib.rs"], {"comet_unplugged"}),
+    (["native/comet-unplugged/Cargo.toml"], {"comet_unplugged"}),
+    (["native/comet-unplugged/Cargo.lock"], {"comet_unplugged"}),
+    (["native/comet-unplugged/README.md"], set()),
+    ([".github/workflows/comet_unplugged.yml"], {"comet_unplugged"}),
     # Spot checks that the additions above did not widen unrelated routes.
     (["docs/source/user-guide/overview.md"], {"docs"}),
     (["native/core/benches/parquet_read.rs"], {"benchmark"}),
@@ -292,7 +300,8 @@ ROUTING_CASES = [
 # profile, catalyst and sql_core only) and one Iceberg version (1.11, the only
 # Spark 4.1 coverage). Every other Spark SQL and Iceberg suite waits for the
 # nightly run, or for its label.
-PR_TIER = {"build_linux", "build_linux_full", "spark_4_1", "iceberg_1_11"}
+# comet_unplugged is in it too, but its filter matches only its own files.
+PR_TIER = {"build_linux", "build_linux_full", "spark_4_1", "iceberg_1_11", "comet_unplugged"}
 # The queue runs the same Spark and Iceberg versions as the PR tier, adds the
 # Spark 4.1 sql_hive shards, and adds the build-level gates.
 QUEUE_TIER = PR_TIER | {
@@ -616,8 +625,8 @@ COMPUTE_CASES = [
     # the fork's branches can restore its Maven and cargo caches.
     (FORK_MAIN_PUSH, [], {"build_linux"}),
     # A fork's main that does add something runs the PR tier, as a branch does.
-    (FORK_MAIN_PUSH, NATIVE_SOURCE, PR_TIER),
-    (FORK_BRANCH_PUSH, NATIVE_SOURCE, PR_TIER),
+    (FORK_MAIN_PUSH, NATIVE_SOURCE, PR_TIER - {"comet_unplugged"}),
+    (FORK_BRANCH_PUSH, NATIVE_SOURCE, PR_TIER - {"comet_unplugged"}),
     (FORK_BRANCH_PUSH, [], set()),
     (UPSTREAM_MAIN_PUSH, NATIVE_SOURCE, {"build_linux", "build_macos"}),
     (UPSTREAM_MAIN_PUSH, [], set()),
