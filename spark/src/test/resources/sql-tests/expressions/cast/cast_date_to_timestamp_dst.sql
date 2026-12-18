@@ -15,13 +15,14 @@
 -- specific language governing permissions and limitations
 -- under the License.
 
--- DST midnight transitions for CAST(date AS TIMESTAMP):
+-- Midnight resolution for CAST(date AS TIMESTAMP) across UTC and DST transitions:
+--   Etc/UTC: no DST transitions (plain Single path)
 --   America/Toronto 1919-03-31: gap straddling midnight (atStartOfDay 00:30 vs NTZ atZone 01:00)
 --   America/Sao_Paulo 2018-11-04: gap starting at midnight
 --   Pacific/Apia 2011-12-30: full date skipped across the International Date Line
 --   America/Havana 2020-11-01: repeated midnight overlap
 
--- ConfigMatrix: spark.sql.session.timeZone=America/Toronto,America/Sao_Paulo,Pacific/Apia,America/Havana
+-- ConfigMatrix: spark.sql.session.timeZone=Etc/UTC,America/Toronto,America/Sao_Paulo,Pacific/Apia,America/Havana
 
 statement
 CREATE TABLE test_date_dst(d DATE, ntz TIMESTAMP_NTZ) USING parquet
