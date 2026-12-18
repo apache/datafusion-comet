@@ -106,7 +106,9 @@ case class CometShuffledHashJoinStrategy(session: SparkSession)
           }
         case None => planBySpark(join)(identity)
       }
-    case ExtractEquiJoinKeys(_, _, _, _, _, _, _, _) if !isBroadcast(join) =>
+    // A MERGE hint outranks a broadcast by size alone, so Spark may plan a sort-merge join here.
+    case ExtractEquiJoinKeys(_, _, _, _, _, _, _, hint)
+        if !isBroadcast(join) || hintToSortMergeJoin(hint) =>
       planBySpark(join)(identity)
     case _ => Nil
   }

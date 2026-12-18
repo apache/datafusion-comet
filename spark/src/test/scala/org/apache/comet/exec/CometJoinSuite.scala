@@ -1452,6 +1452,27 @@ class CometJoinSuite extends CometTestBase {
         }
       }
     }
+
+    // Spark plans the MERGE hinted join as a sort-merge join though small is under the
+    // threshold. Under AQE, small's shuffle is under the adaptive threshold and mid's over it.
+    test(
+      "forceShuffledHashJoin keeps the join below a broadcast-sized MERGE hinted join, " +
+        s"AQE=$adaptive") {
+      withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "6000",
+        SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD.key -> "1000000",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+        CometConf.COMET_FORCE_SHJ.key -> "true",
+        CometConf.COMET_FORCE_SHJ_MAX_BUILD_SIZE.key -> "-1") {
+        withChainedJoinTables(midRows = 300000, midKeys = 300000) {
+          checkJoinsKeptBelow(
+            "SELECT /*+ MERGE(small) */ mid._1, mid._2, m._2, small._2 FROM mid " +
+              "JOIN mid m ON mid._1 = m._1 JOIN small ON mid._1 = small._1",
+            joins = 2)
+        }
+      }
+    }
   }
 
   // A MERGE hint keeps the join with mid, and a LEFT join there infers no filter that would turn
