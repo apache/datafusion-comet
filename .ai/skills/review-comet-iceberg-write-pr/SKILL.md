@@ -124,9 +124,9 @@ only the latest.
       `iceberg_funcs/temporal.rs` that key the sort in front of a clustered write, and those follow
       iceberg-java's `DateTimeUtil`, including its pre-1970 rounding. A change that moves one of
       these transforms back to iceberg-rust, or that makes the kernels read the column's timezone
-      label, breaks that agreement. iceberg-rust's `years` and `months` follow the label
-      ([apache/iceberg-rust#3142](https://github.com/apache/iceberg-rust/issues/3142)). Ask for a
-      test in a non-UTC session for a change here. "Partition values" in the Writes section of the user-guide `iceberg.md` lists
+      label, breaks that agreement. iceberg-rust's `years` and `months` return NULL past `chrono`'s
+      calendar, and all four of its time transforms place some pre-epoch timestamps differently
+      from iceberg-java. Ask for a test in a non-UTC session for a change here. "Partition values" in the Writes section of the user-guide `iceberg.md` lists
       where iceberg-rust differs, and `timezones.md` covers how Comet labels timestamps.
 - [ ] **Partition paths use the Java renderers.** Directory names come from
       `CometLocationGenerator` / `partition_to_path` in `iceberg_partition_path.rs`, which follow

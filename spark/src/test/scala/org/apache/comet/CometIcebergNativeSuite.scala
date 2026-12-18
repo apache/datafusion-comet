@@ -47,7 +47,7 @@ import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.execution.exchange.{ReusedExchangeExec, ShuffleExchangeExec, ShuffleExchangeLike}
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, ByteType, FloatType, IntegerType, ShortType, StringType, StructField, StructType, TimestampType}
+import org.apache.spark.sql.types.{ArrayType, ByteType, DataType, FloatType, IntegerType, LongType, ShortType, StringType, StructField, StructType, TimestampNTZType, TimestampType}
 
 import org.apache.comet.CometSparkSessionExtensions.{isSpark40Plus, isSpark41Plus, isSpark42Plus}
 import org.apache.comet.IcebergScanPlanData.{distinctResiduals, fileScanTaskCount, partitionPools, partitionScans, storedPools}
@@ -87,6 +87,18 @@ class CometIcebergNativeSuite
     val (_, cometPlan) = checkSparkAnswer(query)
     assertSingleNativeScan(cometPlan)
   }
+
+  /**
+   * [[checkIcebergNativeScan]] with two-row batches, which also checks that the native scan emits
+   * more than one batch, so values carried across batch boundaries are compared with Spark.
+   */
+  private def checkIcebergNativeScanInSmallBatches(query: String): Unit =
+    withSQLConf(CometConf.COMET_BATCH_SIZE.key -> "2") {
+      checkIcebergNativeScan(query)
+      val scan = collectIcebergNativeScans(sql(query).queryExecution.executedPlan).head
+      val batchRows = scan.executeColumnar().map(_.numRows()).collect()
+      assert(batchRows.length > 1 && batchRows.forall(_ <= 2), batchRows.mkString(", "))
+    }
 
   /** DataFrame variant of [[checkIcebergNativeScan]] for reads needing per-read options. */
   private def checkIcebergNativeScan(df: => DataFrame): Unit = {
@@ -5925,7 +5937,7 @@ class CometIcebergNativeSuite
     }
   }
 
-  test("INT96 TIMESTAMP with name mapping (#7212)") {
+  test("INT96 TIMESTAMP falls back with a name mapping and reads natively otherwise (#7212)") {
     assume(icebergAvailable, "Iceberg not available in classpath")
 
     withTempIcebergDir { warehouseDir =>
@@ -5937,20 +5949,7 @@ class CometIcebergNativeSuite
         CometConf.COMET_EXEC_ENABLED.key -> "true",
         CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "true") {
 
-        val table = "test_cat.db.int96_name_mapping"
         spark.sql("CREATE NAMESPACE IF NOT EXISTS test_cat.db")
-        spark.sql(
-          s"CREATE TABLE $table (id BIGINT, ts TIMESTAMP, ts_ntz TIMESTAMP_NTZ, s STRING) " +
-            "USING iceberg")
-
-        val icebergTable = Spark3Util.loadIcebergTable(spark, table)
-        icebergTable
-          .updateProperties()
-          .set(
-            "schema.name-mapping.default",
-            org.apache.iceberg.mapping.NameMappingParser
-              .toJson(org.apache.iceberg.mapping.MappingUtil.create(icebergTable.schema())))
-          .commit()
 
         val rows = Seq(
           Row(
@@ -5963,34 +5962,58 @@ class CometIcebergNativeSuite
             val ntz = java.time.LocalDateTime.of(2024, 1, 1, 0, 0, id.toInt, id.toInt * 1000)
             Row(id, java.sql.Timestamp.from(instant), ntz, id.toString)
           } ++ Seq(Row(5L, null, null, "5"))
-        val schema = StructType(
-          Seq(
-            StructField("id", org.apache.spark.sql.types.LongType, nullable = true),
-            StructField("ts", TimestampType, nullable = true),
-            StructField("ts_ntz", org.apache.spark.sql.types.TimestampNTZType, nullable = true),
-            StructField("s", StringType, nullable = true)))
-        withSQLConf(SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key -> "INT96") {
-          val fileSchema = appendParquetFile(table, warehouseDir, schema, rows)
-          assert(fileSchema.getFields.asScala.forall(_.getId == null), fileSchema)
-          val tsCol = fileSchema.getColumns.asScala.find(_.getPath.mkString(".") == "ts").get
-          assert(
-            tsCol.getPrimitiveType.getPrimitiveTypeName ==
-              org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT96,
-            fileSchema)
+
+        for (nameMapping <- Seq(true, false)) {
+          val table = s"test_cat.db.int96_${if (nameMapping) "name_mapping" else "field_ids"}"
+          spark.sql(
+            s"CREATE TABLE $table (id BIGINT, ts TIMESTAMP, ts_ntz TIMESTAMP_NTZ, s STRING) " +
+              "USING iceberg")
+          val icebergTable = Spark3Util.loadIcebergTable(spark, table)
+          if (nameMapping) {
+            icebergTable
+              .updateProperties()
+              .set(
+                "schema.name-mapping.default",
+                org.apache.iceberg.mapping.NameMappingParser
+                  .toJson(org.apache.iceberg.mapping.MappingUtil.create(icebergTable.schema())))
+              .commit()
+          }
+          def field(name: String, dataType: DataType): StructField = {
+            val id = icebergTable.schema().findField(name).fieldId()
+            if (nameMapping) StructField(name, dataType, nullable = true)
+            else StructField(name, dataType, nullable = true, parquetFieldId(id))
+          }
+          val schema = StructType(
+            Seq(
+              field("id", LongType),
+              field("ts", TimestampType),
+              field("ts_ntz", TimestampNTZType),
+              field("s", StringType)))
+          withSQLConf(SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key -> "INT96") {
+            val fileSchema = appendParquetFile(table, warehouseDir, schema, rows)
+            assert(fileSchema.getFields.asScala.forall(f => (f.getId == null) == nameMapping))
+            val tsCol = fileSchema.getColumns.asScala.find(_.getPath.mkString(".") == "ts").get
+            assert(
+              tsCol.getPrimitiveType.getPrimitiveTypeName ==
+                org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT96,
+              fileSchema)
+          }
+
+          spark.sql(s"REFRESH TABLE $table")
+
+          for (query <- Seq(
+              s"SELECT id, ts, s FROM $table ORDER BY id",
+              s"SELECT ts FROM $table ORDER BY ts",
+              s"SELECT id FROM $table WHERE ts > TIMESTAMP '1970-01-01 00:00:01Z' ORDER BY id")) {
+            if (nameMapping) {
+              val (_, plan) = checkSparkAnswerAndFallbackReason(query, "#7212")
+              assert(collectIcebergNativeScans(plan).isEmpty, s"$query used the native scan")
+            } else {
+              checkIcebergNativeScan(query)
+            }
+          }
+          checkIcebergNativeScan(s"SELECT id, ts_ntz, s FROM $table ORDER BY id")
         }
-
-        spark.sql(s"REFRESH TABLE $table")
-
-        // Multi-column projection and filter-only on ts fall back and match Spark.
-        for (query <- Seq(
-            s"SELECT id, ts, s FROM $table ORDER BY id",
-            s"SELECT id FROM $table WHERE ts > TIMESTAMP '1970-01-01 00:00:01Z' ORDER BY id")) {
-          val (_, plan) = checkSparkAnswerAndFallbackReason(query, "#7212")
-          assert(collectIcebergNativeScans(plan).isEmpty, s"$query unexpectedly used native scan")
-        }
-
-        // Queries that do not read TIMESTAMP (such as TIMESTAMP_NTZ) stay in Comet.
-        checkIcebergNativeScan(s"SELECT id, ts_ntz, s FROM $table ORDER BY id")
       }
     }
   }
@@ -8698,11 +8721,8 @@ class CometIcebergNativeSuite
     }
   }
 
-  // Mirrors TestFilterPushDown.testVariantExtractFiltering. The native scan does not support the
-  // VARIANT type, so the read falls back to Spark entirely; this asserts the fallback is graceful
-  // and correct. (The upstream failure is a plan-shape assertion in the diff's checkFilters helper,
-  // not a Comet execution bug, so this repro passes.)
-  test("variant column filter falls back to Spark") {
+  // Mirrors TestFilterPushDown.testVariantExtractFiltering, plus reads that return the variant.
+  test("projected variant columns read natively") {
     assume(isSpark40Plus, "VARIANT type requires Spark 4.0+")
     assume(icebergAvailable, "Iceberg not available in classpath")
     assume(icebergVersionAtLeast(1, 10), "VARIANT type requires Iceberg 1.10+")
@@ -8722,12 +8742,59 @@ class CometIcebergNativeSuite
           INSERT INTO $table VALUES
             (1, parse_json('{"num": 25}')),
             (2, parse_json('{"num": 30}')),
-            (3, parse_json('{"num": 35}'))
+            (3, parse_json('{"num": 35}')),
+            (4, parse_json('null')),
+            (5, NULL)
         """)
-        checkIcebergNativeScanFallback(
-          s"SELECT id FROM $table WHERE try_variant_get(data, '$$.num', 'int') > 30 ORDER BY id",
-          "the native scan does not support the VARIANT type")
+        checkIcebergNativeScan(
+          s"SELECT id FROM $table WHERE try_variant_get(data, '$$.num', 'int') > 30 ORDER BY id")
+        checkIcebergNativeScan(s"SELECT id, to_json(data) FROM $table ORDER BY id")
+        checkIcebergNativeScan(s"SELECT to_json(data) FROM $table ORDER BY 1")
         spark.sql(s"DROP TABLE $table")
+      }
+    }
+  }
+
+  test("variant columns added after files were written read natively") {
+    assume(isSpark40Plus, "VARIANT type requires Spark 4.0+")
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    assume(icebergVersionAtLeast(1, 10), "VARIANT type requires Iceberg 1.10+")
+    withTempIcebergDir { warehouseDir =>
+      withSQLConf(
+        "spark.sql.catalog.test_cat" -> "org.apache.iceberg.spark.SparkCatalog",
+        "spark.sql.catalog.test_cat.type" -> "hadoop",
+        "spark.sql.catalog.test_cat.warehouse" -> warehouseDir.getAbsolutePath,
+        CometConf.COMET_ENABLED.key -> "true",
+        CometConf.COMET_EXEC_ENABLED.key -> "true",
+        CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "true") {
+        val table = "test_cat.db.variant_added_column"
+        try {
+          spark.sql(
+            s"CREATE TABLE $table (id BIGINT, nested STRUCT<label: STRING>) USING iceberg " +
+              "TBLPROPERTIES ('format-version' = '3')")
+          spark.sql(s"""
+            INSERT INTO $table VALUES
+              (1, named_struct('label', 'old')),
+              (2, NULL)
+          """)
+          spark.sql(s"ALTER TABLE $table ADD COLUMN data VARIANT")
+          spark.sql(s"ALTER TABLE $table ADD COLUMN nested.data VARIANT")
+          spark.sql(s"""
+            INSERT INTO $table VALUES
+              (3, named_struct('label', 'new', 'data', parse_json('{"num": 3}')),
+               parse_json('{"num": 30}')),
+              (4, named_struct('label', NULL, 'data', NULL), NULL)
+          """)
+
+          checkIcebergNativeScan(s"SELECT id, to_json(data) FROM $table ORDER BY id")
+          checkIcebergNativeScan(
+            s"SELECT id, nested.label, to_json(nested.data) FROM $table ORDER BY id")
+          checkIcebergNativeScanFallback(
+            s"SELECT id, to_json(nested.data) FROM $table ORDER BY id",
+            "Structs whose fields were all added by Iceberg schema evolution")
+        } finally {
+          spark.sql(s"DROP TABLE IF EXISTS $table PURGE")
+        }
       }
     }
   }
@@ -8757,9 +8824,10 @@ class CometIcebergNativeSuite
               (4, 'array', parse_json('[1, 2]'))
           """)
 
-          // Iceberg 1.10's Spark reader dereferences a null requested type when it encounters an
-          // unprojected, annotated Variant. Keep Variant projected for the Spark reference read,
-          // then discard it from the expected rows before checking the native pruned projection.
+          // Iceberg 1.10's vectorized Spark reader fails on an unprojected Variant (1.10.0 with an
+          // NPE, 1.10.1 with "Not implemented for variant"). Keep Variant projected for the Spark
+          // reference read, then discard it from the expected rows before checking the native
+          // pruned projection.
           var sparkAllRows = Seq.empty[Row]
           withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
             sparkAllRows = spark
@@ -8789,22 +8857,23 @@ class CometIcebergNativeSuite
           checkCometAnswer(filteredRows, sparkFilteredRows)
           assertSingleNativeScan(filteredRows.queryExecution.executedPlan)
 
-          checkIcebergNativeScanFallback(
+          checkIcebergNativeScan(
             s"SELECT id FROM $table WHERE " +
-              "try_variant_get(data, '$.num', 'int') > 20 ORDER BY id",
-            "projected VARIANT columns remain unsupported")
+              "try_variant_get(data, '$.num', 'int') > 20 ORDER BY id")
 
+          // Checked against fixed answers rather than a Spark read, which hits the Iceberg 1.10
+          // bug above.
           withSQLConf("spark.sql.iceberg.aggregate-push-down.enabled" -> "false") {
             val emptyProjection = spark.sql(s"SELECT COUNT(*) FROM $table")
-            assert(
-              collectIcebergNativeScans(emptyProjection.queryExecution.executedPlan).isEmpty,
-              "An empty projection must not read every field from a VARIANT-bearing table")
+            checkCometAnswer(emptyProjection, Seq(Row(4L)))
+            assertSingleNativeScan(emptyProjection.queryExecution.executedPlan)
           }
 
-          val metadataOnly = spark.sql(s"SELECT _file FROM $table")
-          assert(
-            collectIcebergNativeScans(metadataOnly.queryExecution.executedPlan).isEmpty,
-            "A metadata-only projection must not read a VARIANT-bearing data schema")
+          val files =
+            spark.sql(s"SELECT file_path FROM $table.files").collect().map(_.getString(0))
+          val metadataOnly = spark.sql(s"SELECT DISTINCT _file FROM $table")
+          checkCometAnswer(metadataOnly, files.map(Row(_)).toSeq)
+          assertSingleNativeScan(metadataOnly.queryExecution.executedPlan)
         } finally {
           spark.sql(s"DROP TABLE IF EXISTS $table PURGE")
         }
@@ -8872,7 +8941,7 @@ class CometIcebergNativeSuite
     }
   }
 
-  test("projecting nested variant structs, arrays, and maps still falls back") {
+  test("nested variant structs, arrays, and maps read natively") {
     assume(isSpark40Plus, "VARIANT type requires Spark 4.0+")
     assume(icebergAvailable, "Iceberg not available in classpath")
     assume(icebergVersionAtLeast(1, 10), "VARIANT type requires Iceberg 1.10+")
@@ -8916,20 +8985,20 @@ class CometIcebergNativeSuite
           checkCometAnswer(scalarRows, sparkScalarRows)
           assertSingleNativeScan(scalarRows.queryExecution.executedPlan)
 
-          val nestedProjection = spark.sql(s"SELECT nested.label FROM $table ORDER BY id")
-          assert(
-            collectIcebergNativeScans(nestedProjection.queryExecution.executedPlan).isEmpty,
-            "iceberg-rust rejects a projected parent containing a VARIANT field")
-
-          val arrayProjection = spark.sql(s"SELECT variants FROM $table ORDER BY id")
-          assert(
-            collectIcebergNativeScans(arrayProjection.queryExecution.executedPlan).isEmpty,
-            "iceberg-rust rejects a projected array containing VARIANT values")
-
-          val mapProjection = spark.sql(s"SELECT variants_by_key FROM $table ORDER BY id")
-          assert(
-            collectIcebergNativeScans(mapProjection.queryExecution.executedPlan).isEmpty,
-            "iceberg-rust rejects a projected map containing VARIANT values")
+          checkIcebergNativeScan(s"SELECT id, nested.label FROM $table ORDER BY id")
+          checkIcebergNativeScan(s"SELECT id, to_json(nested.data) FROM $table ORDER BY id")
+          checkIcebergNativeScan(
+            s"SELECT id, size(variants), size(variants_by_key) FROM $table ORDER BY id")
+          // Iceberg 1.10's Spark reader, which produces the reference answer, cannot materialize
+          // Variant values inside arrays or maps.
+          if (icebergVersionAtLeast(1, 11)) {
+            val variantsQuery =
+              "SELECT id, to_json(nested.data), transform(variants, v -> to_json(v)), " +
+                "transform_values(variants_by_key, (k, v) -> to_json(v)) " +
+                s"FROM $table ORDER BY id"
+            checkIcebergNativeScan(variantsQuery)
+            checkIcebergNativeScanInSmallBatches(variantsQuery)
+          }
 
           val snapshotId = spark
             .sql(s"SELECT snapshot_id FROM $table.snapshots ORDER BY committed_at DESC LIMIT 1")
@@ -8938,16 +9007,149 @@ class CometIcebergNativeSuite
             .getLong(0)
           spark.sql(s"ALTER TABLE $table RENAME COLUMN nested TO renamed")
 
-          val historicalNestedProjection =
-            spark.sql(s"SELECT nested.label FROM $table VERSION AS OF $snapshotId ORDER BY id")
-          assert(
-            collectIcebergNativeScans(
-              historicalNestedProjection.queryExecution.executedPlan).isEmpty,
-            "A renamed parent containing a VARIANT field must fall back for historical snapshots")
+          checkIcebergNativeScan(
+            s"SELECT id, nested.label, to_json(nested.data) FROM $table " +
+              s"VERSION AS OF $snapshotId ORDER BY id")
         } finally {
           spark.sql(s"DROP TABLE IF EXISTS $table PURGE")
         }
       }
+    }
+  }
+
+  test("shredded variant columns read natively") {
+    assume(isSpark40Plus, "VARIANT type requires Spark 4.0+")
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    assume(icebergVersionAtLeast(1, 11), "Iceberg's Spark writer shreds variants from 1.11")
+    withTempIcebergDir { warehouseDir =>
+      withSQLConf(
+        "spark.sql.catalog.test_cat" -> "org.apache.iceberg.spark.SparkCatalog",
+        "spark.sql.catalog.test_cat.type" -> "hadoop",
+        "spark.sql.catalog.test_cat.warehouse" -> warehouseDir.getAbsolutePath,
+        CometConf.COMET_ENABLED.key -> "true",
+        CometConf.COMET_EXEC_ENABLED.key -> "true",
+        CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "true",
+        // The test needs Iceberg's shredding writer. Comet's native writer declines VARIANT
+        // today, and this keeps the test valid if it learns to write it.
+        CometConf.COMET_ICEBERG_NATIVE_WRITE_ENABLED.key -> "false") {
+        val table = "test_cat.db.shredded_variant"
+        try {
+          spark.sql(
+            s"CREATE TABLE $table (id BIGINT, data VARIANT, tags VARIANT, ts VARIANT) " +
+              "USING iceberg TBLPROPERTIES ('format-version' = '3', " +
+              "'write.parquet.shred-variants' = 'true')")
+          // Most rows fit the shredded type. The others land in `value`: an extra field (a
+          // partially shredded object), a missing field, a scalar, a variant null, and a SQL null.
+          // One file, so Iceberg infers each shredded type from all of the rows.
+          spark.sql(s"""
+            INSERT INTO $table SELECT /*+ COALESCE(1) */ * FROM VALUES
+              (1, parse_json('{"name": "a", "age": 25}'), parse_json('[1, 2]'),
+               CAST(TIMESTAMP '2024-01-01 00:00:00.123456' AS VARIANT)),
+              (2, parse_json('{"name": "b", "age": 30}'), parse_json('[3]'),
+               CAST(TIMESTAMP '1969-12-31 23:59:59.999999' AS VARIANT)),
+              (3, parse_json('{"name": "c", "age": 35, "city": "x"}'), parse_json('[]'),
+               CAST(TIMESTAMP '2024-06-30 12:00:00' AS VARIANT)),
+              (4, parse_json('{"name": "d"}'), parse_json('[4, "five", null]'),
+               parse_json('"not a timestamp"')),
+              (5, parse_json('5'), parse_json('"not an array"'), parse_json('null')),
+              (6, parse_json('null'), parse_json('null'), NULL),
+              (7, NULL, NULL, CAST(TIMESTAMP '2000-02-29 00:00:00' AS VARIANT))
+              AS t(id, data, tags, ts)
+          """)
+
+          // Without `typed_value` in the files, this test would only read unshredded variants.
+          val dataFiles =
+            spark.sql(s"SELECT file_path FROM $table.files").collect().map(_.getString(0))
+          assert(dataFiles.length == 1, dataFiles.mkString(", "))
+          val schema = withParquetReader(dataFiles.head)(_.getFooter.getFileMetaData.getSchema)
+          Seq("data", "tags", "ts").foreach { column =>
+            assert(
+              schema
+                .getType(schema.getFieldIndex(column))
+                .asGroupType()
+                .containsField("typed_value"),
+              s"Expected `$column` to be shredded:\n$schema")
+          }
+
+          val shreddedQuery =
+            s"SELECT id, to_json(data), to_json(tags), to_json(ts) FROM $table ORDER BY id"
+          checkIcebergNativeScan(shreddedQuery)
+          checkIcebergNativeScanInSmallBatches(shreddedQuery)
+          checkIcebergNativeScan(
+            "SELECT id, try_variant_get(data, '$.name', 'string'), " +
+              "try_variant_get(data, '$.age', 'int'), try_variant_get(tags, '$[0]', 'int'), " +
+              s"try_variant_get(ts, '$$', 'timestamp') FROM $table ORDER BY id")
+          checkIcebergNativeScan(
+            s"SELECT id FROM $table WHERE try_variant_get(data, '$$.age', 'int') > 28 ORDER BY id")
+          checkIcebergNativeScan(s"SELECT to_json(tags) FROM $table ORDER BY id")
+        } finally {
+          spark.sql(s"DROP TABLE IF EXISTS $table PURGE")
+        }
+      }
+    }
+  }
+
+  test("TIMESTAMP_NTZ file under a TIMESTAMP column falls back with a name mapping (#7212)") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+      withNarrowFileCatalog { dir =>
+        val table = "narrow_cat.db.ntz_under_ts"
+        spark.sql(s"CREATE TABLE $table (id BIGINT, ts TIMESTAMP) USING iceberg")
+        val icebergTable = Spark3Util.loadIcebergTable(spark, table)
+        icebergTable
+          .updateProperties()
+          .set(
+            "schema.name-mapping.default",
+            org.apache.iceberg.mapping.NameMappingParser
+              .toJson(org.apache.iceberg.mapping.MappingUtil.create(icebergTable.schema())))
+          .commit()
+        appendParquetFile(
+          table,
+          dir,
+          StructType(Seq(StructField("id", LongType), StructField("ts", TimestampNTZType))),
+          Seq(Row(1L, java.time.LocalDateTime.of(2024, 1, 1, 0, 0, 1)), Row(2L, null)))
+        spark.sql(s"REFRESH TABLE $table")
+        for (query <- Seq(
+            s"SELECT id, ts FROM $table ORDER BY id",
+            s"SELECT ts FROM $table ORDER BY ts")) {
+          val (_, plan) = checkSparkAnswerAndFallbackReason(query, "#7212")
+          assert(collectIcebergNativeScans(plan).isEmpty, s"$query used the native scan")
+        }
+      }
+    }
+  }
+
+  test("variant columns read natively from data files without field ids") {
+    assume(isSpark40Plus, "VARIANT type requires Spark 4.0+")
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    assume(icebergVersionAtLeast(1, 10), "VARIANT type requires Iceberg 1.10+")
+    withNarrowFileCatalog { dir =>
+      // A file written before the variant column was added.
+      val added = "narrow_cat.db.variant_added_after_file"
+      spark.sql(
+        s"CREATE TABLE $added (id BIGINT) USING iceberg TBLPROPERTIES ('format-version' = '3')")
+      val oldFile = appendParquetFile(
+        added,
+        dir,
+        StructType(Seq(StructField("id", LongType))),
+        Seq(Row(1L), Row(2L)))
+      assert(oldFile.getFields.asScala.forall(_.getId == null), oldFile)
+      spark.sql(s"ALTER TABLE $added ADD COLUMN data VARIANT")
+      spark.sql(s"""INSERT INTO $added VALUES (3, parse_json('{"a": 1}'))""")
+      checkIcebergNativeScan(s"SELECT id, to_json(data) FROM $added ORDER BY id")
+
+      // A file that stores the variant column itself.
+      val stored = "narrow_cat.db.variant_in_file"
+      spark.sql(
+        s"CREATE TABLE $stored (id BIGINT, data VARIANT) USING iceberg " +
+          "TBLPROPERTIES ('format-version' = '3')")
+      val rows = spark.sql("""SELECT * FROM VALUES
+        (1L, parse_json('{"a": 1, "b": [true, null]}')), (2L, parse_json('"s"')),
+        (3L, parse_json('null')), (4L, NULL) AS t(id, data)""")
+      val variantFile = appendParquetFile(stored, dir, rows.schema, rows.collect().toSeq)
+      assert(variantFile.getFields.asScala.forall(_.getId == null), variantFile)
+      checkIcebergNativeScan(s"SELECT id, to_json(data) FROM $stored ORDER BY id")
+      checkIcebergNativeScan(s"SELECT id FROM $stored WHERE data IS NULL ORDER BY id")
     }
   }
 

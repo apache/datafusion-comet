@@ -15,18 +15,19 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Keeps iceberg-rust from dropping rows of a data file that stores a filtered column with a
-//! narrower type than the table (<https://github.com/apache/datafusion-comet/issues/7138>).
+//! Stops pushing a residual into a data file that stores a filtered column with a narrower type
+//! than the table (<https://github.com/apache/datafusion-comet/issues/7138>).
 //!
 //! A file can store `int` values in a `long` column, `tinyint` or `smallint` values in an `int`
 //! column, or `float` values in a `double` column: files written before a type promotion, or added
-//! by `add_files`, `migrate`, `snapshot` or the Java API. At Comet's iceberg-rust pin, a range, `IN`
-//! or `!=` residual on such a column drops matching rows: the page index skips pages it cannot
-//! compare (apache/iceberg-rust#3507), and the row filter casts the literal down to the file's type
-//! (apache/iceberg-rust#3540). The JVM cannot tell which files are narrower, so the scan reads the
-//! footer of a file whose residual needs it and does not push the residual for a narrower file.
-//! The filter above the scan still applies the full predicate. The reader gets the footer bytes
-//! that the check read, so the scan fetches each footer once.
+//! by `add_files`, `migrate`, `snapshot` or the Java API. iceberg-rust dropped matching rows for a
+//! range, `IN` or `!=` residual on such a column until apache/iceberg-rust#3507 (page index) and
+//! apache/iceberg-rust#3540 (row filter). Comet's pin includes both, so the check no longer
+//! changes results, and <https://github.com/apache/datafusion-comet/issues/7989> tracks removing
+//! it. The JVM cannot tell which files are narrower, so the scan reads the footer of a file whose
+//! residual needs it and does not push the residual for a narrower file. The filter above the
+//! scan still applies the full predicate. The reader gets the footer bytes that the check read,
+//! so the scan fetches each footer once.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;

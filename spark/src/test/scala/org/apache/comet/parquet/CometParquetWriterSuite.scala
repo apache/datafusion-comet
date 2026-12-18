@@ -1211,6 +1211,7 @@ class CometParquetWriterSuite extends CometParquetWriterTestBase {
       "hdfs://ns/hash#here/output.parquet",
       "hdfs://ns/angle<here>/output.parquet",
       "hdfs://ns/question?here/output.parquet",
+      "hdfs://ns/caret^here/output.parquet",
       "hdfs://ns/back`tick/output.parquet",
       "hdfs://ns/brace{here}/output.parquet").foreach { path =>
       assert(
@@ -1243,6 +1244,7 @@ class CometParquetWriterSuite extends CometParquetWriterTestBase {
       "part?x",
       "part#x",
       "part with space",
+      "part^x",
       s"caf$eAcute",
       // A literal `%` is the case the native-escaping set alone cannot see: the `url` parser
       // leaves `%` untouched, so only Java's escaping catches it. `part%25` is the same
@@ -1252,7 +1254,6 @@ class CometParquetWriterSuite extends CometParquetWriterTestBase {
       // Escaped by `java.net.URI` but not by the native parser, so likewise only the Java half
       // of the check sees them.
       "part[0]",
-      "part^x",
       "part|x")
     declinedBasenames.foreach { basename =>
       assert(
