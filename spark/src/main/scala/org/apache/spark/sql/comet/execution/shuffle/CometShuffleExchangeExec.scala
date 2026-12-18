@@ -232,7 +232,7 @@ case class CometShuffleExchangeExec(
             serializer,
             metrics,
             NativeShuffleSpec(
-              nativeChild.nativeOp,
+              org.apache.spark.sql.comet.RollupSafety.certify(nativeChild),
               nativeChildMetricNode,
               ctx,
               CapturedSQLConf.capture(),
