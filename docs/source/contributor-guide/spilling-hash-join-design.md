@@ -384,11 +384,12 @@ keys or a sorted bucketed scan, Spark reports that order, but it matters only if
   `monotonically_increasing_id()` or `rand(seed)` see rows in the order they arrive. This takes precedence even
   when that operator would otherwise pass the question on or end it, such as a sort or an exchange keyed on
   `rand(seed)`, or a hash aggregate evaluating one. `spark_partition_id()` is constant within each partition, so
-  expressions whose only nondeterministic leaf is `spark_partition_id()` do not depend on row order. For a top-k
-  operator (`TakeOrderedAndProjectExec` / `CometTakeOrderedAndProjectExec`), only `sortOrder` runs before sorting;
-  `projectList` runs after the global sort, so a nondeterministic projection does not rely on the child's order as
-  long as `sortOrder` is non-empty, not already satisfied by the child's ordering (when it is, the operator takes
-  the first rows per partition without sorting), and free of order-dependent nondeterministic expressions.
+  an expression that is deterministic once each `spark_partition_id()` in it is replaced by a constant does not
+  depend on row order. For a top-k operator (`TakeOrderedAndProjectExec` / `CometTakeOrderedAndProjectExec`), only
+  `sortOrder` runs before sorting; `projectList` runs after the global sort, so a nondeterministic projection does
+  not rely on the child's order as long as `sortOrder` is non-empty, not already satisfied by the child's ordering
+  (when it is, the operator takes the first rows per partition without sorting), and free of order-dependent
+  nondeterministic expressions.
 - An operator that requires a child ordering relies on the order, because `EnsureRequirements` may have left it
   without a sort.
 - The root of the plan relies on it, because `RemoveRedundantSorts` may have dropped a sort that the order

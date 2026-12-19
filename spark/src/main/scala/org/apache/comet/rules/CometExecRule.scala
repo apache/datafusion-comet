@@ -1866,22 +1866,22 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
    * child ordering, which `EnsureRequirements` may have left without a sort because the order
    * already satisfied it, or if the order reaches the root of the plan, whose output order a
    * query relies on once `RemoveRedundantSorts` has dropped a sort that the order satisfied.
-   * `SparkPartitionID` is constant within each partition, so expressions whose only
-   * nondeterministic leaf is `SparkPartitionID` do not rely on row order. A top-k operator
-   * (`TakeOrderedAndProjectExec` or `CometTakeOrderedAndProjectExec`) evaluates `projectList`
-   * after the global sort, so it ends the question when `sortOrder` is non-empty, not already
-   * satisfied by `child.outputOrdering` (otherwise it takes the first rows per partition without
-   * sorting), and free of order-dependent nondeterministic expressions. Only an operator without
-   * order-dependent nondeterministic expressions that keeps its input's order without reading it
-   * passes the question on to its child: a project, a filter, an expand, a union, a row or
-   * columnar transition, and the streamed side of a hash join. Only an operator without
-   * order-dependent nondeterministic expressions that cannot see its input's order ends it: an
-   * exchange, an operator that sorts its input itself (with a non-empty `sortOrder`), the build
-   * side of a hash join, and a hash aggregate none of whose functions depends on the order of its
-   * input. Any other operator is taken to read its input in order, because it may: one that
-   * reports no order, such as `mapPartitions` or a limit, can still consume rows in the order a
-   * sort that `RemoveRedundantSorts` dropped promised. A tag left by an earlier pass is cleared
-   * if the order is relied on now.
+   * `SparkPartitionID` is constant within each partition, so an expression that is deterministic
+   * once each `SparkPartitionID` in it is replaced by a constant does not depend on row order. A
+   * top-k operator (`TakeOrderedAndProjectExec` or `CometTakeOrderedAndProjectExec`) evaluates
+   * `projectList` after the global sort, so it ends the question when `sortOrder` is non-empty,
+   * not already satisfied by `child.outputOrdering` (otherwise it takes the first rows per
+   * partition without sorting), and free of order-dependent nondeterministic expressions. Only an
+   * operator without order-dependent nondeterministic expressions that keeps its input's order
+   * without reading it passes the question on to its child: a project, a filter, an expand, a
+   * union, a row or columnar transition, and the streamed side of a hash join. Only an operator
+   * without order-dependent nondeterministic expressions that cannot see its input's order ends
+   * it: an exchange, an operator that sorts its input itself (with a non-empty `sortOrder`), the
+   * build side of a hash join, and a hash aggregate none of whose functions depends on the order
+   * of its input. Any other operator is taken to read its input in order, because it may: one
+   * that reports no order, such as `mapPartitions` or a limit, can still consume rows in the
+   * order a sort that `RemoveRedundantSorts` dropped promised. A tag left by an earlier pass is
+   * cleared if the order is relied on now.
    */
   private def tagJoinsWhoseOrderIsUnused(plan: SparkPlan): Unit = {
     def topKReliesOnChildOrder(child: SparkPlan, sortOrder: Seq[SortOrder]): Boolean =
@@ -1941,10 +1941,11 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
    * Whether any expression in `exprs` is nondeterministic in a way that depends on row arrival
    * order within a partition. Walks each expression tree because `Expression.deterministic` is
    * not transitive everywhere (for example, `Invoke` skips its `targetObject`).
-   * `SparkPartitionID` is constant within each partition, so replacing it with a deterministic
-   * integer literal before checking lets partition-constant wrappers (such as `Alias` or `Add`)
-   * pass while still catching intrinsically nondeterministic wrappers (such as a nondeterministic
-   * UDF or `Invoke` applied to `spark_partition_id()`).
+   * `SparkPartitionID` is constant within each partition, so replacing each `SparkPartitionID`
+   * with a deterministic integer literal before checking lets expressions that are otherwise
+   * deterministic (such as `spark_partition_id() + 1` or a deterministic `Invoke`) pass while
+   * still catching other nondeterministic expressions (such as `Rand`) and nondeterministic
+   * wrappers (such as a nondeterministic UDF or `Invoke`).
    */
   private def hasOrderDependentExpression(exprs: Seq[Expression]): Boolean =
     exprs.exists { expr =>
