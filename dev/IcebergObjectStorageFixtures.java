@@ -27,6 +27,7 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.io.LocationProvider;
 import org.apache.iceberg.types.Types;
 
+// Generates exact object-storage paths from Iceberg Java for the Scala and Rust parity tests.
 // Run with java --class-path <Spark test classpath> dev/IcebergObjectStorageFixtures.java.
 class IcebergObjectStorageFixtures {
   static Object field(Object provider, String name) throws Exception {
