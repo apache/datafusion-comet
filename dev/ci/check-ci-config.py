@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-# Guards nine CI invariants that are silent when broken:
+# Guards ten CI invariants that are silent when broken:
 #
 #   1. Change-filter routing. dev/ci/compute-changes.py decides which heavy
 #      jobs run. A file that a job depends on but that no filter lists makes
@@ -80,6 +80,11 @@
 #
 #   9. Scheduled workflows. A fork that enables scheduled workflows runs them on
 #      its owner's minutes, so each one needs a guard on the repository.
+#
+#  10. Concurrency groups. `github.head_ref` is the source branch name without
+#      the fork repository or pull request number, so two open pull requests
+#      from different forks sharing a branch name land in one group and cancel
+#      each other's runs. Key on `github.event.pull_request.number` instead.
 #
 # Run from the repository root: python3 dev/ci/check-ci-config.py
 
@@ -189,6 +194,10 @@ ROUTING_CASES = [
     ),
     (["contrib/delta-spark/README.md"], set()),
     (
+        ["contrib/lance/spark/src/main/scala/org/apache/comet/lance/LanceScanRuleExtension.scala"],
+        {"build_linux", "build_linux_full", "build_linux_all_profiles"},
+    ),
+    (
         ["spark/src/test/resources/pyspark/test_pyarrow_udf.py"],
         {
             "build_linux",
@@ -197,6 +206,84 @@ ROUTING_CASES = [
             "build_macos",
             "build_macos_full",
             "pyarrow_udf",
+        },
+    ),
+    # A spark-4.2+ shim must reach spark_4_2 without triggering pre-4.2 Spark SQL jobs.
+    (
+        ["spark/src/main/spark-4.2+/org/apache/comet/shims/CometSampleShim.scala"],
+        {
+            "build_linux",
+            "build_linux_full",
+            "build_linux_all_profiles",
+            "build_macos",
+            "build_macos_full",
+            "delta_3_5",
+            "delta_4_0",
+            "delta_4_1",
+            "delta_gate",
+            "docs",
+            "iceberg_1_9",
+            "iceberg_1_10",
+            "iceberg_1_11",
+            "spark_4_2",
+        },
+    ),
+    # Moved 4.2+ PyArrow runner shims must still trigger pyarrow_udf.
+    (
+        ["spark/src/main/spark-4.2+/org/apache/spark/sql/execution/python/CometArrowPythonRunner.scala"],
+        {
+            "build_linux",
+            "build_linux_full",
+            "build_linux_all_profiles",
+            "build_macos",
+            "build_macos_full",
+            "delta_3_5",
+            "delta_4_0",
+            "delta_4_1",
+            "delta_gate",
+            "docs",
+            "iceberg_1_9",
+            "iceberg_1_10",
+            "iceberg_1_11",
+            "pyarrow_udf",
+            "spark_4_2",
+        },
+    ),
+    # A spark-4.3 shim must not trigger older Spark SQL jobs or pre-4.3 PyArrow runs.
+    (
+        ["spark/src/main/spark-4.3/org/apache/comet/shims/CometInternalRowShim.scala"],
+        {
+            "build_linux",
+            "build_linux_full",
+            "build_linux_all_profiles",
+            "build_macos",
+            "build_macos_full",
+            "delta_3_5",
+            "delta_4_0",
+            "delta_4_1",
+            "delta_gate",
+            "docs",
+            "iceberg_1_9",
+            "iceberg_1_10",
+            "iceberg_1_11",
+        },
+    ),
+    (
+        ["spark/src/main/spark-4.3/org/apache/spark/sql/comet/shims/CometPythonWorkerShim.scala"],
+        {
+            "build_linux",
+            "build_linux_full",
+            "build_linux_all_profiles",
+            "build_macos",
+            "build_macos_full",
+            "delta_3_5",
+            "delta_4_0",
+            "delta_4_1",
+            "delta_gate",
+            "docs",
+            "iceberg_1_9",
+            "iceberg_1_10",
+            "iceberg_1_11",
         },
     ),
 ]
@@ -1913,6 +2000,50 @@ def check_scheduled_workflows_stay_upstream():
     return not failures
 
 
+# Concurrency groups. `github.head_ref` is the source branch name without the
+# fork repository or pull request number, so two pull requests from different
+# forks sharing a branch name collide in one group and cancel each other's
+# runs. Key pull request concurrency groups on `github.event.pull_request.number`
+# instead.
+def check_concurrency_groups():
+    failures = []
+    for path in sorted(WORKFLOWS.glob("*.y*ml")):
+        concurrency_indent = group_indent = None
+        for line in path.read_text(encoding="utf-8").splitlines():
+            stripped = line.lstrip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(line) - len(stripped)
+            if concurrency_indent is not None and indent <= concurrency_indent:
+                concurrency_indent = group_indent = None
+            elif group_indent is not None and indent <= group_indent:
+                group_indent = None
+            text = re.sub(r"\s+#.*$", "", stripped)
+            value = ""
+            if concurrency_indent is None:
+                match = indent in (0, 4) and re.match(r"^concurrency:\s*(.*)$", text)
+                if not match:
+                    continue
+                value = match.group(1)
+                if not value:
+                    concurrency_indent = indent
+            elif group_indent is not None:
+                value = text
+            else:
+                match = re.match(r"^group:\s*(.*)$", text)
+                if match:
+                    group_indent = indent
+                    value = match.group(1)
+            if re.search(r"\bgithub\.head_ref\b", value):
+                failures.append(
+                    f"{path} keys its concurrency group on `github.head_ref`; "
+                    f"key on `github.event.pull_request.number` instead"
+                )
+    for failure in failures:
+        print(f"concurrency: {failure}")
+    return not failures
+
+
 def check_docs_permission_boundary():
     """Keep dependency builds away from the site publishing token."""
     path = WORKFLOWS / "docs.yaml"
@@ -2003,6 +2134,7 @@ if __name__ == "__main__":
     ok = check_label_runs_separate() and ok
     ok = check_fork_runs() and ok
     ok = check_scheduled_workflows_stay_upstream() and ok
+    ok = check_concurrency_groups() and ok
     ok = check_cache_refresh_scope() and ok
     ok = check_nightly_scope() and ok
     ok = check_nightly_base_fallback() and ok

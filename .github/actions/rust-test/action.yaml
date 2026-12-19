@@ -106,13 +106,15 @@ runs:
         export LD_LIBRARY_PATH=${JAVA_HOME}/lib/server:${LD_LIBRARY_PATH}
         RUST_BACKTRACE=1 cargo nextest run -p datafusion-comet --lib --features python-udf python_udf
 
-    # The steps above lint and test the accounting allocator over the system allocator. Lint and
-    # test it over jemalloc too, since that is a different allocator backend and nothing else in CI
-    # builds it.
-    - name: Check and test the jemalloc allocator backend
+    # The steps above lint and test the accounting allocator over jemalloc, a default feature. Lint
+    # and test it over the system allocator and mimalloc too, since those are different allocator
+    # backends and nothing else in CI builds them.
+    - name: Check and test the system and mimalloc allocator backends
       shell: bash
       run: |
         cd native
         export LD_LIBRARY_PATH=${JAVA_HOME}/lib/server:${LD_LIBRARY_PATH}
-        cargo clippy --color=never -p datafusion-comet --all-targets --features jemalloc -- -D warnings
-        RUST_BACKTRACE=1 cargo nextest run -p datafusion-comet --lib --features jemalloc alloc_accounting
+        cargo clippy --color=never -p datafusion-comet --all-targets --no-default-features --features hdfs-opendal,delta -- -D warnings
+        RUST_BACKTRACE=1 cargo nextest run -p datafusion-comet --lib --no-default-features --features hdfs-opendal,delta alloc_accounting
+        cargo clippy --color=never -p datafusion-comet --all-targets --features mimalloc -- -D warnings
+        RUST_BACKTRACE=1 cargo nextest run -p datafusion-comet --lib --features mimalloc alloc_accounting

@@ -107,7 +107,6 @@ jobs:
         run: |
           rustup component add rustfmt
           cd native && cargo fmt --all -- --check
-          cargo fmt --manifest-path native-executors/Cargo.toml --all -- --check
 
   # Fast syntactic-only scalafix check. Parses sources without compiling, so it
   # surfaces version-independent style issues (e.g. RedundantSyntax) in seconds,
@@ -121,10 +120,15 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # apps: the default installs sbtn, which resolves sbt from Maven Central
+      # and fails this job on a 429, and nothing here runs sbt.
       - name: Setup coursier
         uses: coursier/setup-action@v3
         with:
           jvm: temurin:21
+          apps: ""
+          mirrors: |
+            https://repo1.maven.org/maven2=https://maven-central.storage-download.googleapis.com/maven2
 
       # Split the network from the lint. `cs launch` resolves and downloads the
       # scalafix artifacts from Maven Central, which resets connections now and
@@ -182,6 +186,9 @@ jobs:
           - name: "Spark 4.2, JDK 17"
             java_version: "17"
             maven_opts: "-Pspark-4.2"
+          - name: "Spark 4.3, JDK 17"
+            java_version: "17"
+            maven_opts: "-Pspark-4.3"
       fail-fast: false
     steps:
       - uses: actions/checkout@v7
@@ -203,45 +210,14 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-java-maven-
 
-      # Split a Maven Central hiccup from a real lint violation. When the
-      # scalafix plugin fails to download (Central has answered 403, 429 and
-      # 404), Maven stops with "No plugin found for prefix 'scalafix'" and the
-      # red lint looks exactly like a violation. A scala-compiler jar that did
-      # not download shows up as "ClassNotFoundException: scala.tools.nsc.Main".
-      # The scalafix-syntactic job above lints offline after a retried
-      # download. Maven has no equally safe offline mode here, because the
-      # build resolves plugin and compiler artifacts as it goes, so this step
-      # retries the whole build instead, and only when Maven's error names a
-      # download. A lint violation or a compile error still fails on the first
-      # attempt. Maven caches a 404 in the local repository and will not ask
-      # again on its own, so the retries pass -U. Backoff matches
-      # .github/actions/maven-bootstrap: 10s, 20s, 40s plus 0-4s of jitter.
+      # Split a Maven Central hiccup from a real lint violation. Maven has no
+      # offline mode here because the build resolves plugin and compiler
+      # artifacts as it goes, so retry only on download errors; lint violations
+      # and compile errors still fail on the first attempt.
       - name: Run scalafix check
-        # Bash rather than the container default `sh`: the retry below needs
-        # pipefail, $RANDOM, and shell arithmetic.
-        shell: bash
         run: |
-          set -o pipefail
-          log=$(mktemp)
-          update=
-          for attempt in 1 2 3 4; do
-            if ./mvnw -B $update package -DskipTests scalafix:scalafix -Dscalafix.mode=CHECK \
-                 -Psemanticdb ${{ matrix.profile.maven_opts }} 2>&1 | tee "$log"; then
-              exit 0
-            fi
-            if ! grep -qE '^\[ERROR\] .*(No plugin found for prefix|could not be resolved|Could not transfer|ClassNotFoundException: scala\.tools\.nsc\.Main)' "$log"; then
-              echo "::error::Maven failed for a reason other than a download, such as a lint violation or a compile error; not retrying."
-              exit 1
-            fi
-            if [ "$attempt" -eq 4 ]; then
-              echo "::error::Maven could not download a plugin or dependency after $attempt attempts; this is not a lint violation."
-              exit 1
-            fi
-            delay=$((10 * (1 << (attempt - 1)) + RANDOM % 5))
-            echo "::warning::Maven failed to download a plugin or dependency (attempt $attempt of 4); retrying in ${delay}s with -U."
-            sleep "$delay"
-            update=-U
-          done
+          dev/ci/mvn-retry.sh ./mvnw -B package -DskipTests scalafix:scalafix -Dscalafix.mode=CHECK \
+            -Psemanticdb ${{ matrix.profile.maven_opts }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -481,37 +457,6 @@ jobs:
       - name: Rust test steps
         uses: ./.github/actions/rust-test
 
-  # native/native-executors, the Comet Native Executors cluster (issue #7288),
-  # is a Cargo workspace of its own so that the main build never depends on
-  # Ballista. linux-test-rust doesn't build it, so this job does, and the lint
-  # job checks its formatting. When Comet moves to a DataFusion major that
-  # Ballista hasn't released yet, the upgrade can turn this job off until
-  # Ballista catches up.
-  linux-test-native-executors:
-    needs: lint
-    name: ubuntu-latest/native-executors
-    if: ${{ !inputs.cache-refresh-only && inputs.profiles != 'nightly' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    container:
-      image: amd64/rust
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Setup Rust & Java toolchain
-        uses: ./.github/actions/setup-builder
-        with:
-          rust-version: ${{ env.RUST_VERSION }}
-          jdk-version: 17
-
-      - name: Check Cargo clippy
-        run: |
-          cargo clippy --manifest-path native/native-executors/Cargo.toml --color=never \
-            --all-targets -- -D warnings
-
-      - name: Run Cargo test
-        run: cargo test --manifest-path native/native-executors/Cargo.toml --color=never
-
   linux-test:
     # `lint` is already upstream via build-native; it is listed here so this
     # job can read its `profile-matrix` output.
@@ -575,6 +520,8 @@ jobs:
               org.apache.spark.sql.comet.execution.shuffle.CometCelebornLocalFetchFailureSuite
               org.apache.spark.sql.comet.execution.shuffle.CometCelebornShuffleReaderSuite
               org.apache.spark.sql.comet.execution.shuffle.CometCelebornShufflePlanningSuite
+              org.apache.spark.sql.comet.execution.shuffle.CometShuffleManagerSparkShuffleSuite
+              org.apache.spark.sql.comet.execution.shuffle.CometLegacyMapIdSuite
               org.apache.spark.sql.comet.execution.shuffle.CometNativeShuffleInputRDDSuite
               org.apache.spark.sql.comet.execution.shuffle.CometNativeShuffleWriterSuite
               org.apache.spark.sql.comet.execution.shuffle.CometNativePositionalRoundRobinSuite
@@ -607,6 +554,10 @@ jobs:
               org.apache.comet.exec.CometGenerateExecSuite
               org.apache.comet.exec.CometWindowExecSuite
               org.apache.comet.exec.CometJoinSuite
+              org.apache.comet.exec.CometJoinSpillingSuite
+              org.apache.comet.exec.CometJoinSortMergeFallbackSuite
+              org.apache.comet.exec.CometSpillingHashJoinSuite
+              org.apache.comet.exec.CometSpillingHashJoinGreedyPoolSuite
               org.apache.comet.exec.CometTypedDatasetSuite
               org.apache.spark.sql.comet.CometMapInBatchSuite
               org.apache.spark.sql.comet.CometCollectMetricsSuite
@@ -677,7 +628,7 @@ jobs:
               org.apache.spark.sql.comet.execution.arrow.CachedBatchRowIteratorSuite
               org.apache.spark.sql.comet.execution.arrow.CometArrowWriterSuite
               org.apache.spark.sql.comet.execution.arrow.CometStringWriterSuite
-              org.apache.spark.sql.comet.execution.arrow.CometZstdCompressionCodecSuite
+              org.apache.spark.sql.comet.execution.arrow.ArrowZstdCompressionCodecSuite
               org.apache.spark.sql.CometSparkInternalFunctionsSuite
           - name: "expressions"
             value: |
@@ -770,6 +721,13 @@ jobs:
           upload-test-reports: true
           skip-native-build: true
 
+      - name: Build and test the Lance driver
+        if: matrix.profile.name == 'Spark 4.1, JDK 17' && matrix.suite.name == 'scans'
+        run: |
+          dev/ci/mvn-retry.sh ./mvnw -B -Prelease -Pspark-4.1,lance package \
+            -DwildcardSuites=org.apache.spark.sql.comet.LanceScanSuite \
+            -Dtest=LanceScanSuite -Dsurefire.failIfNoSpecifiedTests=false
+
   # TPC-H correctness test - verifies benchmark queries produce correct results.
   # Runs in cache-refresh-only mode for its two cache entries: the SF=1 dataset,
   # which is expensive to regenerate, and main's shared `java-maven` entry. Only
@@ -818,14 +776,17 @@ jobs:
           path: ./tpch
           key: tpch-${{ hashFiles('.github/workflows/pr_build_linux.yml') }}
 
+      # Retry Maven download errors in the build and data-generation steps. In
+      # cache-refresh-only mode these jobs are the only Maven builds, and a
+      # failure in either step skips saving the Maven cache.
       - name: Build project
         run: |
-          ./mvnw -B -Prelease install -DskipTests
+          dev/ci/mvn-retry.sh ./mvnw -B -Prelease install -DskipTests
 
       - name: Generate TPC-H data (SF=1)
         if: steps.cache-tpch.outputs.cache-hit != 'true'
         run: |
-          cd spark && MAVEN_OPTS='-Xmx20g' ../mvnw -B -Prelease exec:java -Dexec.mainClass="org.apache.spark.sql.GenTPCHData" -Dexec.classpathScope="test" -Dexec.cleanupDaemonThreads="false" -Dexec.args="--location `pwd`/.. --scaleFactor 1 --numPartitions 1 --overwrite"
+          cd spark && MAVEN_OPTS='-Xmx20g' ../dev/ci/mvn-retry.sh ../mvnw -B -Prelease exec:java -Dexec.mainClass="org.apache.spark.sql.GenTPCHData" -Dexec.classpathScope="test" -Dexec.cleanupDaemonThreads="false" -Dexec.args="--location `pwd`/.. --scaleFactor 1 --numPartitions 1 --overwrite"
 
       - name: Run TPC-H queries
         if: ${{ !inputs.cache-refresh-only }}
@@ -895,7 +856,7 @@ jobs:
 
       - name: Build project
         run: |
-          ./mvnw -B -Prelease install -DskipTests
+          dev/ci/mvn-retry.sh ./mvnw -B -Prelease install -DskipTests
 
       - name: Checkout tpcds-kit
         if: steps.cache-tpcds.outputs.cache-hit != 'true'
@@ -914,7 +875,7 @@ jobs:
       - name: Generate TPC-DS data (SF=1)
         if: steps.cache-tpcds.outputs.cache-hit != 'true'
         run: |
-          cd spark && MAVEN_OPTS='-Xmx20g' ../mvnw -B -Prelease exec:java -Dexec.mainClass="org.apache.spark.sql.GenTPCDSData" -Dexec.classpathScope="test" -Dexec.cleanupDaemonThreads="false" -Dexec.args="--dsdgenDir `pwd`/../tpcds-kit/tools --location `pwd`/../tpcds-sf-1 --scaleFactor 1 --numPartitions 1"
+          cd spark && MAVEN_OPTS='-Xmx20g' ../dev/ci/mvn-retry.sh ../mvnw -B -Prelease exec:java -Dexec.mainClass="org.apache.spark.sql.GenTPCDSData" -Dexec.classpathScope="test" -Dexec.cleanupDaemonThreads="false" -Dexec.args="--dsdgenDir `pwd`/../tpcds-kit/tools --location `pwd`/../tpcds-sf-1 --scaleFactor 1 --numPartitions 1"
 
       - name: Run TPC-DS queries (Sort merge join)
         if: ${{ !inputs.cache-refresh-only }}
