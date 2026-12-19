@@ -39,7 +39,7 @@ index 6df8bc85b51..dabb75e2b75 100644
        withSpark(sc) { sc =>
          TestUtils.waitUntilExecutorsUp(sc, 2, 60000)
 diff --git a/pom.xml b/pom.xml
-index 46558134f41..853ff0ed269 100644
+index ac1bac9d649..111bcf96e6a 100644
 --- a/pom.xml
 +++ b/pom.xml
 @@ -154,6 +154,8 @@
@@ -132,7 +132,7 @@ index 7c5e49f3a69..bfa0bce303d 100644
  
    lazy val settings = Seq(
 diff --git a/sql/core/pom.xml b/sql/core/pom.xml
-index 82810f181ac..21a83831188 100644
+index f3edcddc7e6..0947c343f68 100644
 --- a/sql/core/pom.xml
 +++ b/sql/core/pom.xml
 @@ -97,6 +97,10 @@
@@ -147,10 +147,10 @@ index 82810f181ac..21a83831188 100644
      <!--
        This spark-tags test-dep is needed even though it isn't used in this module, otherwise testing-cmds that exclude
 diff --git a/sql/core/src/main/scala/org/apache/spark/sql/classic/SparkSession.scala b/sql/core/src/main/scala/org/apache/spark/sql/classic/SparkSession.scala
-index f03b4796314..d32d2c49ce3 100644
+index c5f01de3700..27ccc9ce56d 100644
 --- a/sql/core/src/main/scala/org/apache/spark/sql/classic/SparkSession.scala
 +++ b/sql/core/src/main/scala/org/apache/spark/sql/classic/SparkSession.scala
-@@ -1248,6 +1248,23 @@ object SparkSession extends SparkSessionCompanion with Logging {
+@@ -1251,6 +1251,23 @@ object SparkSession extends SparkSessionCompanion with Logging {
      extensions
    }
  
@@ -174,7 +174,7 @@ index f03b4796314..d32d2c49ce3 100644
    /**
     * Initialize extensions specified in [[StaticSQLConf]]. The classes will be applied to the
     * extensions passed into this function.
-@@ -1257,7 +1274,8 @@ object SparkSession extends SparkSessionCompanion with Logging {
+@@ -1260,7 +1277,8 @@ object SparkSession extends SparkSessionCompanion with Logging {
        extensions: SparkSessionExtensions): SparkSessionExtensions = {
      val extensionConfClassNames = sparkContext.conf.get(StaticSQLConf.SPARK_SESSION_EXTENSIONS)
        .getOrElse(Seq.empty)
@@ -453,12 +453,12 @@ index 72a2da16054..54146036f8a 100644
  
    test("SPARK-51777: sql.columnar.* classes registered in KryoSerializer") {
 diff --git a/sql/core/src/test/scala/org/apache/spark/sql/CachedTableSuite.scala b/sql/core/src/test/scala/org/apache/spark/sql/CachedTableSuite.scala
-index 085dbcd8046..2569c53815f 100644
+index aa2b7d939d3..25c5129e0a0 100644
 --- a/sql/core/src/test/scala/org/apache/spark/sql/CachedTableSuite.scala
 +++ b/sql/core/src/test/scala/org/apache/spark/sql/CachedTableSuite.scala
 @@ -37,6 +37,7 @@ import org.apache.spark.sql.catalyst.analysis.TempTableAlreadyExistsException
- import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
- import org.apache.spark.sql.catalyst.plans.logical.{BROADCAST, Join, JoinStrategyHint, SHUFFLE_HASH}
+ import org.apache.spark.sql.catalyst.expressions.{Attribute, SubqueryExpression}
+ import org.apache.spark.sql.catalyst.plans.logical.{BROADCAST, Join, JoinStrategyHint, LogicalPlan, SHUFFLE_HASH, SubqueryAlias, UnaryNode}
  import org.apache.spark.sql.catalyst.util.DateTimeConstants
 +import org.apache.spark.sql.comet.CometInMemoryTableScanExec
  import org.apache.spark.sql.connector.catalog.BasicInMemoryTableCatalog
@@ -473,7 +473,7 @@ index 085dbcd8046..2569c53815f 100644
  import org.apache.spark.sql.execution.ui.SparkListenerSQLAdaptiveExecutionUpdate
  import org.apache.spark.sql.functions._
  import org.apache.spark.sql.internal.SQLConf
-@@ -127,6 +128,10 @@ class CachedTableSuite extends SharedSparkSession
+@@ -151,6 +152,10 @@ class CachedTableSuite extends SharedSparkSession
        case inMemoryTable @ InMemoryTableScanExec(_, _, relation) =>
          getNumInMemoryTablesRecursively(relation.cachedPlan) +
            getNumInMemoryTablesInSubquery(inMemoryTable) + 1
@@ -484,7 +484,7 @@ index 085dbcd8046..2569c53815f 100644
        case p =>
          getNumInMemoryTablesInSubquery(p)
      }.sum
-@@ -407,7 +412,8 @@ class CachedTableSuite extends SharedSparkSession
+@@ -431,7 +436,8 @@ class CachedTableSuite extends SharedSparkSession
      assert(isExpectStorageLevel(rddId, Disk))
    }
  
@@ -494,7 +494,7 @@ index 085dbcd8046..2569c53815f 100644
      sql("CACHE TABLE testData")
      spark.table("testData").queryExecution.withCachedData.collect {
        case cached: InMemoryRelation =>
-@@ -564,7 +570,8 @@ class CachedTableSuite extends SharedSparkSession
+@@ -588,7 +594,8 @@ class CachedTableSuite extends SharedSparkSession
        df.collect()
      }
      assert(
@@ -504,7 +504,7 @@ index 085dbcd8046..2569c53815f 100644
    }
  
    test("A cached table preserves the partitioning and ordering of its cached SparkPlan") {
-@@ -1632,7 +1639,10 @@ class CachedTableSuite extends SharedSparkSession
+@@ -1656,7 +1663,10 @@ class CachedTableSuite extends SharedSparkSession
        checkAnswer(spark.table(tableName), Row(LocalDateTime.parse("2021-01-01T00:00:00")))
        spark.table(tableName).queryExecution.withCachedData.collect {
          case cached: InMemoryRelation =>
@@ -516,7 +516,7 @@ index 085dbcd8046..2569c53815f 100644
        }
        sql(s"UNCACHE TABLE $tableName")
      }
-@@ -1703,9 +1713,19 @@ class CachedTableSuite extends SharedSparkSession
+@@ -1727,9 +1737,19 @@ class CachedTableSuite extends SharedSparkSession
            _.nodeName.contains("TableCacheQueryStage"))
          val aqeNode = findNodeInSparkPlanInfo(inMemoryScanNode.get,
            _.nodeName.contains("AdaptiveSparkPlan"))
@@ -539,7 +539,7 @@ index 085dbcd8046..2569c53815f 100644
        }
  
        withTempView("t0", "t1", "t2") {
-@@ -1794,6 +1814,7 @@ class CachedTableSuite extends SharedSparkSession
+@@ -1818,6 +1838,7 @@ class CachedTableSuite extends SharedSparkSession
              val cached = spark.table("t")
              val tableCache = collect(cached.queryExecution.executedPlan) {
                case i: InMemoryTableScanExec => i
@@ -547,7 +547,7 @@ index 085dbcd8046..2569c53815f 100644
              }
              if (expected == StorageLevel.NONE) {
                assert(tableCache.isEmpty)
-@@ -2660,6 +2681,7 @@ class CachedTableSuite extends SharedSparkSession
+@@ -2751,6 +2772,7 @@ class CachedTableSuite extends SharedSparkSession
  
        val inMemoryTableScan = collect(df.queryExecution.executedPlan) {
          case i: InMemoryTableScanExec => i
@@ -555,7 +555,7 @@ index 085dbcd8046..2569c53815f 100644
        }
        assert(inMemoryTableScan.size == 1)
        checkAnswer(df, Row(5) :: Nil)
-@@ -2687,6 +2709,7 @@ class CachedTableSuite extends SharedSparkSession
+@@ -2778,6 +2800,7 @@ class CachedTableSuite extends SharedSparkSession
  
        val subqueryInMemoryTableScan = collect(cteInSubquery.queryExecution.executedPlan) {
          case i: InMemoryTableScanExec => i
@@ -564,7 +564,7 @@ index 085dbcd8046..2569c53815f 100644
        assert(subqueryInMemoryTableScan.size == 1)
        checkAnswer(cteInSubquery, Row(1) :: Nil)
 diff --git a/sql/core/src/test/scala/org/apache/spark/sql/DataFrameAggregateSuite.scala b/sql/core/src/test/scala/org/apache/spark/sql/DataFrameAggregateSuite.scala
-index 5b8154d2900..d42374b127f 100644
+index 1afd3ec1dbe..821c16345f1 100644
 --- a/sql/core/src/test/scala/org/apache/spark/sql/DataFrameAggregateSuite.scala
 +++ b/sql/core/src/test/scala/org/apache/spark/sql/DataFrameAggregateSuite.scala
 @@ -30,8 +30,9 @@ import org.apache.spark.sql.catalyst.util.AUTO_GENERATED_ALIAS
@@ -630,13 +630,13 @@ index 9733d51a91c..395a108abc8 100644
            spark.range(100).write.saveAsTable(s"$dbName.$table2Name")
  
 diff --git a/sql/core/src/test/scala/org/apache/spark/sql/DataFrameSetOperationsSuite.scala b/sql/core/src/test/scala/org/apache/spark/sql/DataFrameSetOperationsSuite.scala
-index d838ba4c234..95ba4076c4d 100644
+index c0cce9291dd..48bbe106ccf 100644
 --- a/sql/core/src/test/scala/org/apache/spark/sql/DataFrameSetOperationsSuite.scala
 +++ b/sql/core/src/test/scala/org/apache/spark/sql/DataFrameSetOperationsSuite.scala
 @@ -23,10 +23,11 @@ import java.util.Locale
  import org.apache.spark.sql.catalyst.optimizer.RemoveNoopUnion
  import org.apache.spark.sql.catalyst.plans.logical.Union
- import org.apache.spark.sql.catalyst.plans.physical.UnknownPartitioning
+ import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, UnknownPartitioning}
 +import org.apache.spark.sql.comet.CometUnionExec
  import org.apache.spark.sql.execution.{SparkPlan, UnionExec}
  import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
@@ -712,6 +712,25 @@ index d838ba4c234..95ba4076c4d 100644
          }
          assert(unionExec.size == 1)
  
+@@ -1634,13 +1642,16 @@ class DataFrameSetOperationsSuite extends SharedSparkSession with AdaptiveSparkP
+         // default is its negation, so a bucketed batch-readable scan is columnar-only and so is
+         // this union. It therefore runs `doExecuteColumnar` under a `ColumnarToRowExec` while
+         // reporting the bucketed `HashPartitioning` that lets the aggregate drop its exchange.
+-        val unionExec = plan.collect { case u: UnionExec => u }
++        val unionExec = plan.collect {
++          case u: UnionExec => u
++          case u: CometUnionExec => u
++        }
+         assert(unionExec.size == 1)
+         assert(unionExec.head.supportsColumnar && !unionExec.head.supportsRowBased,
+           "this shape must take the columnar path, or the test exercises nothing")
+         assert(unionExec.head.outputPartitioning.isInstanceOf[HashPartitioning],
+           "this shape must report a co-locatable partitioning, or the test exercises nothing")
+-        assert(plan.collect { case s: ShuffleExchangeExec => s }.isEmpty,
++        assert(plan.collect { case s: ShuffleExchangeLike => s }.isEmpty,
+           "the aggregate's exchange must have been dropped, or the test exercises nothing")
+ 
+         // Interleaving puts a key's bucket from each table in one partition, so its eight rows
 diff --git a/sql/core/src/test/scala/org/apache/spark/sql/DataFrameSuite.scala b/sql/core/src/test/scala/org/apache/spark/sql/DataFrameSuite.scala
 index 577ae025f1d..a0c95263931 100644
 --- a/sql/core/src/test/scala/org/apache/spark/sql/DataFrameSuite.scala
@@ -939,11 +958,11 @@ index 0d1b0e1d981..e12c11e7b59 100644
  
    test("SPARK-53418: Handle TimeType in ColumnAccessor") {
 diff --git a/sql/core/src/test/scala/org/apache/spark/sql/DatasetSuite.scala b/sql/core/src/test/scala/org/apache/spark/sql/DatasetSuite.scala
-index 879569045b6..f3ff89067d2 100644
+index 714c7d31f68..1b27b539229 100644
 --- a/sql/core/src/test/scala/org/apache/spark/sql/DatasetSuite.scala
 +++ b/sql/core/src/test/scala/org/apache/spark/sql/DatasetSuite.scala
 @@ -46,7 +46,7 @@ import org.apache.spark.sql.catalyst.trees.DataFrameQueryContext
- import org.apache.spark.sql.catalyst.util.sideBySide
+ import org.apache.spark.sql.catalyst.util.{sideBySide, DateTimeUtils}
  import org.apache.spark.sql.execution.{LogicalRDD, RDDScanExec, SQLExecution}
  import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 -import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ShuffleExchangeExec}
@@ -951,7 +970,7 @@ index 879569045b6..f3ff89067d2 100644
  import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
  import org.apache.spark.sql.expressions.UserDefinedFunction
  import org.apache.spark.sql.functions._
-@@ -2521,7 +2521,7 @@ class DatasetSuite extends SharedSparkSession
+@@ -2530,7 +2530,7 @@ class DatasetSuite extends SharedSparkSession
  
      // Assert that no extra shuffle introduced by cogroup.
      val exchanges = collect(df3.queryExecution.executedPlan) {
@@ -1256,12 +1275,12 @@ index df9f1d1ed2d..ad3dd43b652 100644
      assert(shuffleMergeJoins.size == 1)
    }
 diff --git a/sql/core/src/test/scala/org/apache/spark/sql/JoinSuite.scala b/sql/core/src/test/scala/org/apache/spark/sql/JoinSuite.scala
-index 7f695e90df8..57fea6f8324 100644
+index dcb4bf79126..7606532e707 100644
 --- a/sql/core/src/test/scala/org/apache/spark/sql/JoinSuite.scala
 +++ b/sql/core/src/test/scala/org/apache/spark/sql/JoinSuite.scala
 @@ -29,7 +29,8 @@ import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
  import org.apache.spark.sql.catalyst.expressions.{Ascending, GenericRow, SortOrder}
- import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, JoinSelectionHelper}
+ import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide, JoinSelectionHelper}
  import org.apache.spark.sql.catalyst.plans.logical.{Filter, HintInfo, Join, JoinHint, NO_BROADCAST_AND_REPLICATION}
 -import org.apache.spark.sql.execution.{BinaryExecNode, FilterExec, ProjectExec, SortExec, SparkPlan, WholeStageCodegenExec}
 +import org.apache.spark.sql.comet._
@@ -1269,7 +1288,7 @@ index 7f695e90df8..57fea6f8324 100644
  import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
  import org.apache.spark.sql.execution.exchange.{ShuffleExchangeExec, ShuffleExchangeLike}
  import org.apache.spark.sql.execution.joins._
-@@ -808,7 +809,8 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
+@@ -811,7 +812,8 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
      }
    }
  
@@ -1279,7 +1298,7 @@ index 7f695e90df8..57fea6f8324 100644
      withSQLConf(SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "1",
        SQLConf.SORT_MERGE_JOIN_EXEC_BUFFER_IN_MEMORY_THRESHOLD.key -> "0",
        SQLConf.SORT_MERGE_JOIN_EXEC_BUFFER_SPILL_THRESHOLD.key -> "1") {
-@@ -816,7 +818,8 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
+@@ -819,7 +821,8 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
      }
    }
  
@@ -1289,7 +1308,7 @@ index 7f695e90df8..57fea6f8324 100644
      withSQLConf(SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "1",
        SQLConf.SORT_MERGE_JOIN_EXEC_BUFFER_IN_MEMORY_THRESHOLD.key -> "0",
        SQLConf.SORT_MERGE_JOIN_EXEC_BUFFER_SPILL_THRESHOLD.key -> Int.MaxValue.toString,
-@@ -946,10 +949,12 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
+@@ -949,10 +952,12 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
        val physical = df.queryExecution.sparkPlan
        val physicalJoins = physical.collect {
          case j: SortMergeJoinExec => j
@@ -1302,7 +1321,7 @@ index 7f695e90df8..57fea6f8324 100644
        }
        // This only applies to the above tested queries, in which a child SortMergeJoin always
        // contains the SortOrder required by its parent SortMergeJoin. Thus, SortExec should never
-@@ -1195,9 +1200,11 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
+@@ -1198,9 +1203,11 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
        val plan = df1.join(df2.hint("SHUFFLE_HASH"), $"k1" === $"k2", joinType)
          .groupBy($"k1").count()
          .queryExecution.executedPlan
@@ -1316,7 +1335,7 @@ index 7f695e90df8..57fea6f8324 100644
      })
    }
  
-@@ -1214,10 +1221,11 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
+@@ -1217,10 +1224,11 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
          .join(df4.hint("SHUFFLE_MERGE"), $"k1" === $"k4", joinType)
          .queryExecution
          .executedPlan
@@ -1330,7 +1349,7 @@ index 7f695e90df8..57fea6f8324 100644
      })
  
      // Test shuffled hash join
-@@ -1227,10 +1235,13 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
+@@ -1230,10 +1238,13 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
          .join(df4.hint("SHUFFLE_MERGE"), $"k1" === $"k4", joinType)
          .queryExecution
          .executedPlan
@@ -1347,7 +1366,7 @@ index 7f695e90df8..57fea6f8324 100644
      })
    }
  
-@@ -1349,12 +1360,12 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
+@@ -1470,12 +1481,12 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
      inputDFs.foreach { case (df1, df2, joinExprs) =>
        val smjDF = df1.join(df2.hint("SHUFFLE_MERGE"), joinExprs, "full")
        assert(collect(smjDF.queryExecution.executedPlan) {
@@ -1362,7 +1381,7 @@ index 7f695e90df8..57fea6f8324 100644
        // Same result between shuffled hash join and sort merge join
        checkAnswer(shjDF, smjResult)
      }
-@@ -1413,12 +1424,14 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
+@@ -1534,12 +1545,14 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
            val smjDF = df1.hint("SHUFFLE_MERGE").join(df2, joinExprs, "leftouter")
            assert(collect(smjDF.queryExecution.executedPlan) {
              case _: SortMergeJoinExec => true
@@ -1377,7 +1396,7 @@ index 7f695e90df8..57fea6f8324 100644
            }.size === 1)
            // Same result between shuffled hash join and sort merge join
            checkAnswer(shjDF, smjResult)
-@@ -1429,12 +1442,14 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
+@@ -1550,12 +1563,14 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
            val smjDF = df2.join(df1.hint("SHUFFLE_MERGE"), joinExprs, "rightouter")
            assert(collect(smjDF.queryExecution.executedPlan) {
              case _: SortMergeJoinExec => true
@@ -1392,7 +1411,7 @@ index 7f695e90df8..57fea6f8324 100644
            }.size === 1)
            // Same result between shuffled hash join and sort merge join
            checkAnswer(shjDF, smjResult)
-@@ -1478,13 +1493,20 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
+@@ -1599,13 +1614,20 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
          assert(shjCodegenDF.queryExecution.executedPlan.collect {
            case WholeStageCodegenExec(_ : ShuffledHashJoinExec) => true
            case WholeStageCodegenExec(ProjectExec(_, _ : ShuffledHashJoinExec)) => true
@@ -1414,7 +1433,7 @@ index 7f695e90df8..57fea6f8324 100644
            checkAnswer(shjNonCodegenDF, Seq.empty)
          }
        }
-@@ -1516,7 +1538,10 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
+@@ -1637,7 +1659,10 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
              "/*+ BROADCAST(t2) */ t1.k as k"
            }
            val plan = sql(getAggQuery(selectExpr, joinType)).queryExecution.executedPlan
@@ -1426,7 +1445,7 @@ index 7f695e90df8..57fea6f8324 100644
            // No extra shuffle before aggregation
            assert(collect(plan) { case _: ShuffleExchangeExec => true }.size === 0)
        }
-@@ -1532,7 +1557,8 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
+@@ -1653,7 +1678,8 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
            val plan = sql(getAggQuery(selectExpr, joinType)).queryExecution.executedPlan
            assert(collect(plan) { case _: BroadcastNestedLoopJoinExec => true }.size === 1)
            // Have shuffle before aggregation
@@ -1436,7 +1455,7 @@ index 7f695e90df8..57fea6f8324 100644
        }
  
        def getJoinQuery(selectExpr: String, joinType: String): String = {
-@@ -1560,10 +1586,16 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
+@@ -1681,10 +1707,16 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
              "/*+ BROADCAST(right_t) */ k1 as k0"
            }
            val plan = sql(getJoinQuery(selectExpr, joinType)).queryExecution.executedPlan
@@ -1456,7 +1475,7 @@ index 7f695e90df8..57fea6f8324 100644
        }
  
        // Test output ordering is not preserved
-@@ -1572,9 +1604,12 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
+@@ -1693,9 +1725,12 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
            val selectExpr = "/*+ BROADCAST(left_t) */ k1 as k0"
            val plan = sql(getJoinQuery(selectExpr, joinType)).queryExecution.executedPlan
            assert(collect(plan) { case _: BroadcastNestedLoopJoinExec => true }.size === 1)
@@ -1471,7 +1490,7 @@ index 7f695e90df8..57fea6f8324 100644
        }
  
        // Test singe partition
-@@ -1584,7 +1619,8 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
+@@ -1705,7 +1740,8 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
             |FROM range(0, 10, 1, 1) t1 FULL OUTER JOIN range(0, 10, 1, 1) t2
             |""".stripMargin)
        val plan = fullJoinDF.queryExecution.executedPlan
@@ -1481,7 +1500,7 @@ index 7f695e90df8..57fea6f8324 100644
        checkAnswer(fullJoinDF, Row(100))
      }
    }
-@@ -1657,6 +1693,9 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
+@@ -1778,6 +1814,9 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
            Seq(semiJoinDF, antiJoinDF).foreach { df =>
              assert(collect(df.queryExecution.executedPlan) {
                case j: ShuffledHashJoinExec if j.ignoreDuplicatedKey == ignoreDuplicatedKey => true
@@ -1491,7 +1510,7 @@ index 7f695e90df8..57fea6f8324 100644
              }.size == 1)
            }
        }
-@@ -1701,14 +1740,20 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
+@@ -1822,14 +1861,20 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
  
    test("SPARK-43113: Full outer join with duplicate stream-side references in condition (SMJ)") {
      def check(plan: SparkPlan): Unit = {
@@ -1514,7 +1533,7 @@ index 7f695e90df8..57fea6f8324 100644
      }
      dupStreamSideColTest("SHUFFLE_HASH", check)
    }
-@@ -1847,7 +1892,8 @@ class ThreadLeakInSortMergeJoinSuite
+@@ -1968,7 +2013,8 @@ class ThreadLeakInSortMergeJoinSuite
        sparkConf.set(SHUFFLE_SPILL_NUM_ELEMENTS_FORCE_SPILL_THRESHOLD, 20))
    }
  
@@ -1551,6 +1570,42 @@ index 6cd49948630..b6fcb716a2a 100644
  
    protected val baseResourcePath = {
      // use the same way as `SQLQueryTestSuite` to get the resource path
+diff --git a/sql/core/src/test/scala/org/apache/spark/sql/PushDownJoinThroughUnionSuite.scala b/sql/core/src/test/scala/org/apache/spark/sql/PushDownJoinThroughUnionSuite.scala
+index 3cd59f8738a..f4bd15dd380 100644
+--- a/sql/core/src/test/scala/org/apache/spark/sql/PushDownJoinThroughUnionSuite.scala
++++ b/sql/core/src/test/scala/org/apache/spark/sql/PushDownJoinThroughUnionSuite.scala
+@@ -20,6 +20,7 @@ package org.apache.spark.sql
+ import org.apache.spark.SparkConf
+ import org.apache.spark.sql.catalyst.optimizer.BuildLeft
+ import org.apache.spark.sql.catalyst.plans.logical.Join
++import org.apache.spark.sql.comet.{CometBroadcastHashJoinExec, CometNativeScanExec, CometScanExec}
+ import org.apache.spark.sql.execution.FileSourceScanExec
+ import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, BroadcastQueryStageExec}
+ import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
+@@ -364,16 +365,19 @@ class PushDownJoinThroughUnionSuite
+    * broadcast hash join here, retune the table sizes and the threshold.
+    */
+   private def assertBuildsFromTheLeft(df: DataFrame): Unit = {
+-    val joins = collectWithSubqueries(df.queryExecution.executedPlan) {
+-      case j: BroadcastHashJoinExec => j
++    val buildSides = collectWithSubqueries(df.queryExecution.executedPlan) {
++      case j: BroadcastHashJoinExec => j.buildSide
++      case j: CometBroadcastHashJoinExec => j.buildSide
+     }
+-    assert(joins.nonEmpty && joins.forall(_.buildSide == BuildLeft),
+-      s"expected every broadcast hash join to build from the left, found ${joins.map(_.buildSide)}")
++    assert(buildSides.nonEmpty && buildSides.forall(_ == BuildLeft),
++      s"expected every broadcast hash join to build from the left, found $buildSides")
+   }
+ 
+   private def rightScansOf(df: DataFrame): Int = {
+     collectWithSubqueries(df.queryExecution.executedPlan) {
+       case s: FileSourceScanExec if s.tableIdentifier.exists(_.table == "dim") => s
++      case s: CometScanExec if s.tableIdentifier.exists(_.table == "dim") => s
++      case s: CometNativeScanExec if s.tableIdentifier.exists(_.table == "dim") => s
+     }.size
+   }
+ }
 diff --git a/sql/core/src/test/scala/org/apache/spark/sql/QueryTest.scala b/sql/core/src/test/scala/org/apache/spark/sql/QueryTest.scala
 index 291aa7cab72..7783c37683e 100644
 --- a/sql/core/src/test/scala/org/apache/spark/sql/QueryTest.scala
@@ -1597,7 +1652,7 @@ index 291aa7cab72..7783c37683e 100644
        super.test(testName, testTags: _*) {
          withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
 diff --git a/sql/core/src/test/scala/org/apache/spark/sql/SQLQuerySuite.scala b/sql/core/src/test/scala/org/apache/spark/sql/SQLQuerySuite.scala
-index da6f6aca2ad..64c981ad3d7 100644
+index ab50de1dfb0..ab180e9075c 100644
 --- a/sql/core/src/test/scala/org/apache/spark/sql/SQLQuerySuite.scala
 +++ b/sql/core/src/test/scala/org/apache/spark/sql/SQLQuerySuite.scala
 @@ -40,6 +40,7 @@ import org.apache.spark.sql.catalyst.parser.ParseException
@@ -1721,10 +1776,18 @@ index 395cb67f441..e824859d597 100644
      }
    }
 diff --git a/sql/core/src/test/scala/org/apache/spark/sql/SparkSessionExtensionSuite.scala b/sql/core/src/test/scala/org/apache/spark/sql/SparkSessionExtensionSuite.scala
-index bfcf583a705..749e6d7f1a4 100644
+index 0f9288b9725..bfea5a1ae09 100644
 --- a/sql/core/src/test/scala/org/apache/spark/sql/SparkSessionExtensionSuite.scala
 +++ b/sql/core/src/test/scala/org/apache/spark/sql/SparkSessionExtensionSuite.scala
-@@ -217,7 +217,15 @@ class SparkSessionExtensionSuite extends PlanTest with SQLHelper with AdaptiveSp
+@@ -39,6 +39,7 @@ import org.apache.spark.sql.catalyst.rules.Rule
+ import org.apache.spark.sql.catalyst.trees.TreeNodeTag
+ import org.apache.spark.sql.classic.ClassicConversions._
+ import org.apache.spark.sql.classic.Dataset
++import org.apache.spark.sql.comet.CometUnionExec
+ import org.apache.spark.sql.connector.catalog.CatalogManager
+ import org.apache.spark.sql.connector.write.WriterCommitMessage
+ import org.apache.spark.sql.execution._
+@@ -217,7 +218,15 @@ class SparkSessionExtensionSuite extends PlanTest with SQLHelper with AdaptiveSp
      }
    }
  
@@ -1740,7 +1803,7 @@ index bfcf583a705..749e6d7f1a4 100644
      val extensions = create { extensions =>
        // inject rule that will run during AQE query stage preparation and will add custom tags
        // to the plan
-@@ -260,6 +268,7 @@ class SparkSessionExtensionSuite extends PlanTest with SQLHelper with AdaptiveSp
+@@ -260,6 +269,7 @@ class SparkSessionExtensionSuite extends PlanTest with SQLHelper with AdaptiveSp
        df.select("i").filter($"i" > 1).cache()
        assert(find(df.filter($"i" > 1).select("i").queryExecution.executedPlan) {
          case _: org.apache.spark.sql.execution.columnar.InMemoryTableScanExec => true
@@ -1748,7 +1811,7 @@ index bfcf583a705..749e6d7f1a4 100644
          case _ => false
        }.isDefined)
      }
-@@ -311,6 +320,7 @@ class SparkSessionExtensionSuite extends PlanTest with SQLHelper with AdaptiveSp
+@@ -311,6 +321,7 @@ class SparkSessionExtensionSuite extends PlanTest with SQLHelper with AdaptiveSp
    }
  
    private def testInjectColumnar(enableAQE: Boolean): Unit = {
@@ -1756,7 +1819,7 @@ index bfcf583a705..749e6d7f1a4 100644
      def collectPlanSteps(plan: SparkPlan): Seq[Int] = plan match {
        case a: AdaptiveSparkPlanExec =>
          assert(a.toString.startsWith("AdaptiveSparkPlan isFinalPlan=true"))
-@@ -366,6 +376,7 @@ class SparkSessionExtensionSuite extends PlanTest with SQLHelper with AdaptiveSp
+@@ -366,6 +377,7 @@ class SparkSessionExtensionSuite extends PlanTest with SQLHelper with AdaptiveSp
    }
  
    test("reset column vectors") {
@@ -1764,7 +1827,7 @@ index bfcf583a705..749e6d7f1a4 100644
      val session = SparkSession.builder()
        .master("local[1]")
        .config(COLUMN_BATCH_SIZE.key, 2)
-@@ -553,6 +564,7 @@ class SparkSessionExtensionSuite extends PlanTest with SQLHelper with AdaptiveSp
+@@ -553,6 +565,7 @@ class SparkSessionExtensionSuite extends PlanTest with SQLHelper with AdaptiveSp
    }
  
    test("SPARK-38697: Extend SparkSessionExtensions to inject rules into AQE Optimizer") {
@@ -1772,6 +1835,198 @@ index bfcf583a705..749e6d7f1a4 100644
      def executedPlan(df: Dataset[java.lang.Long]): SparkPlan = {
        assert(df.queryExecution.executedPlan.isInstanceOf[AdaptiveSparkPlanExec])
        stripAQEPlan(df.queryExecution.executedPlan)
+@@ -621,9 +634,14 @@ class SparkSessionExtensionSuite extends PlanTest with SQLHelper with AdaptiveSp
+    * an answer from the conf as it is now and comes back `UnknownPartitioning`. `UnionCodegenSuite`
+    * covers the stamping itself by calling the rule directly, so it stays green if one of the
+    * post-hook listings is dropped; these pin the post-hook stamping in each pipeline.
++   *
++   * Comet: `WrapRootInUnion` matches a root `ProjectExec`. A rule that runs before Comet converts
++   * the plan adds its union, which becomes a `CometUnionExec`. One that runs after adds none.
+    */
+   private def checkInjectedUnionIsStamped(
+-      extensions: Seq[SparkSessionExtensionsProvider], aqeEnabled: Boolean): Unit = {
++      extensions: Seq[SparkSessionExtensionsProvider],
++      aqeEnabled: Boolean,
++      runsBeforeComet: Boolean = true): Unit = {
+     withSession(extensions) { session =>
+       session.conf.set(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key, aqeEnabled)
+       // The union ends up over the projection above a repartition by `k`, so it has a concrete
+@@ -636,23 +654,32 @@ class SparkSessionExtensionSuite extends PlanTest with SQLHelper with AdaptiveSp
+       assert(df.collect().map(_.getLong(1)).sorted.toSeq == (1L to 20L).toSeq,
+         "the injected union must not drop or duplicate rows")
+ 
+-      val unions = collect(df.queryExecution.executedPlan) { case u: UnionExec => u }
+-      assert(unions.size == 1, s"expected the one union the rule adds, got ${unions.size}")
+-      val union = unions.head
+-      val prepared = union.outputPartitioning
+-      assert(!prepared.isInstanceOf[UnknownPartitioning],
+-        s"this union must be prepared partitioning-aware, got $prepared")
+-
+-      session.conf.set(SQLConf.UNION_OUTPUT_PARTITIONING.key, false)
+-      assert(union.outputPartitioning == prepared,
+-        "no barrier stamped the union the rule added, so this conf change decided it: " +
+-          s"${union.outputPartitioning}")
++      val unions = collect(df.queryExecution.executedPlan) {
++        case u: UnionExec => u
++        case u: CometUnionExec => u
++      }
++      val expectedUnions =
++        if (org.apache.spark.sql.classic.SparkSession.isCometEnabled && !runsBeforeComet) 0 else 1
++      assert(unions.size == expectedUnions,
++        s"expected the one union the rule adds, got ${unions.size}")
++      unions.foreach { union =>
++        val prepared = UnionPartitioning.read(union)
++        assert(!prepared.isInstanceOf[UnknownPartitioning],
++          s"this union must be prepared partitioning-aware, got $prepared")
++
++        session.conf.set(SQLConf.UNION_OUTPUT_PARTITIONING.key, false)
++        assert(UnionPartitioning.read(union) == prepared,
++          "no barrier stamped the union the rule added, so this conf change decided it: " +
++            s"${UnionPartitioning.read(union)}")
++      }
+     }
+   }
+ 
+   test("SPARK-59122: the barrier after the injected columnar rules stamps a union they added") {
+     checkInjectedUnionIsStamped(
+-      create(_.injectColumnar(_ => WrapRootInUnionColumnarRule)), aqeEnabled = false)
++      create(_.injectColumnar(_ => WrapRootInUnionColumnarRule)),
++      aqeEnabled = false,
++      runsBeforeComet = false)
+   }
+ 
+   test("SPARK-59122: a union an injected query stage prep rule adds is stamped before execution") {
+@@ -679,7 +706,9 @@ class SparkSessionExtensionSuite extends PlanTest with SQLHelper with AdaptiveSp
+     // `WrapRootInUnion` leaves alone. An injected stage-optimizer rule runs ahead of the same
+     // barrier, so it needs no case of its own.
+     checkInjectedUnionIsStamped(
+-      create(_.injectColumnar(_ => WrapRootInUnionColumnarRule)), aqeEnabled = true)
++      create(_.injectColumnar(_ => WrapRootInUnionColumnarRule)),
++      aqeEnabled = true,
++      runsBeforeComet = false)
+   }
+ 
+   test("SPARK-59122: a union one injected prep rule adds is recorded before the next one reads") {
+@@ -732,8 +761,12 @@ class SparkSessionExtensionSuite extends PlanTest with SQLHelper with AdaptiveSp
+         "the injected union must not drop or duplicate rows")
+       // These rules run on each stage's plan as well, and the union the first one adds inside the
+       // shuffle stands over a range, which has nothing to pass through either way.
+-      assert(seen.exists(!_.isInstanceOf[UnknownPartitioning]),
+-        s"the union over the shuffle read must answer from the recorded conf: $seen")
++      // Comet: the root over the shuffle read is a CometProjectExec, so the rule adds no union
++      // there.
++      if (!org.apache.spark.sql.classic.SparkSession.isCometEnabled) {
++        assert(seen.exists(!_.isInstanceOf[UnknownPartitioning]),
++          s"the union over the shuffle read must answer from the recorded conf: $seen")
++      }
+     }
+   }
+ 
+@@ -748,14 +781,22 @@ class SparkSessionExtensionSuite extends PlanTest with SQLHelper with AdaptiveSp
+         create { extensions =>
+           extensions.injectColumnar(_ => ObserveUnionPartitioningColumnarRule(post))
+           extensions.injectColumnar(_ => WrapRootInUnionColumnarRule)
+-        }, aqeEnabled)
++        }, aqeEnabled, runsBeforeComet = false)
+       val pre = ListBuffer.empty[Partitioning]
+       checkInjectedUnionIsStamped(
+         create { extensions =>
+           extensions.injectColumnar(_ => WrapRootInUnionPreColumnarRule)
+           extensions.injectColumnar(_ => ObserveUnionPartitioningPreColumnarRule(pre))
+-        }, aqeEnabled)
+-      Seq("post" -> post, "pre" -> pre).foreach { case (phase, seen) =>
++        }, aqeEnabled, runsBeforeComet = !aqeEnabled)
++      // Comet: with AQE on it converts the plan in a prep rule, ahead of both columnar phases.
++      val phases = if (!org.apache.spark.sql.classic.SparkSession.isCometEnabled) {
++        Seq("post" -> post, "pre" -> pre)
++      } else if (!aqeEnabled) {
++        Seq("pre" -> pre)
++      } else {
++        Nil
++      }
++      phases.foreach { case (phase, seen) =>
+         assert(seen.nonEmpty,
+           s"the second columnar rule must have seen the union, $phase, aqe=$aqeEnabled")
+         assert(!seen.exists(_.isInstanceOf[UnknownPartitioning]),
+@@ -832,11 +873,14 @@ class SparkSessionExtensionSuite extends PlanTest with SQLHelper with AdaptiveSp
+       assert(df.collect().map(_.getLong(1)).sorted.toSeq == (1L to 20L).toSeq,
+         "the injected union must not drop or duplicate rows")
+ 
+-      val unions = collect(df.queryExecution.executedPlan) { case u: UnionExec => u }
+-      assert(unions.size == 1, s"expected the one union the rule adds, got ${unions.size}")
+-      assert(!unions.head.outputPartitioning.isInstanceOf[UnknownPartitioning],
+-        "the barrier must stamp from the snapshot, not from the value the conf holds when it " +
+-          s"runs, got ${unions.head.outputPartitioning}")
++      // Comet: the root is no longer a ProjectExec in this phase, so the rule adds no union.
++      if (!org.apache.spark.sql.classic.SparkSession.isCometEnabled) {
++        val unions = collect(df.queryExecution.executedPlan) { case u: UnionExec => u }
++        assert(unions.size == 1, s"expected the one union the rule adds, got ${unions.size}")
++        assert(!unions.head.outputPartitioning.isInstanceOf[UnknownPartitioning],
++          "the barrier must stamp from the snapshot, not from the value the conf holds when it " +
++            s"runs, got ${unions.head.outputPartitioning}")
++      }
+     }
+   }
+ 
+@@ -863,14 +907,19 @@ class SparkSessionExtensionSuite extends PlanTest with SQLHelper with AdaptiveSp
+         assert(df.collect().map(_.longValue()).sorted.toSeq == (0L until 60L).toSeq,
+           "the rebuilt union must not drop or duplicate rows")
+ 
+-        val fused = collect(df.queryExecution.executedPlan) { case w: WholeStageCodegenExec => w }
+-          .flatMap(_.collect { case u: UnionExec => u })
+-        assert(fused.size == 1, s"the rebuilt union must fuse with $what flipped, got\n" +
+-          df.queryExecution.executedPlan)
+-        assert(fused.head.children.forall(_.isInstanceOf[InputAdapter]),
+-          s"expected the copy inside the shell, got ${fused.head.children.map(_.getClass)}")
+-        assert(fused.head.metrics("numOutputRows").value == 60,
+-          s"the copy inside the shell must count the rows with $what flipped")
++        // Comet: the union is a CometUnionExec, which the rule does not rebuild and codegen does not
++        // fuse.
++        if (!org.apache.spark.sql.classic.SparkSession.isCometEnabled) {
++          val fused = collect(df.queryExecution.executedPlan) {
++            case w: WholeStageCodegenExec => w
++          }.flatMap(_.collect { case u: UnionExec => u })
++          assert(fused.size == 1, s"the rebuilt union must fuse with $what flipped, got\n" +
++            df.queryExecution.executedPlan)
++          assert(fused.head.children.forall(_.isInstanceOf[InputAdapter]),
++            s"expected the copy inside the shell, got ${fused.head.children.map(_.getClass)}")
++          assert(fused.head.metrics("numOutputRows").value == 60,
++            s"the copy inside the shell must count the rows with $what flipped")
++        }
+       }
+     }
+   }
+@@ -1701,6 +1750,17 @@ object RebuildRootUnionColumnarRule extends ColumnarRule {
+   override def postColumnarTransitions: Rule[SparkPlan] = RebuildRootUnion
+ }
+ 
++/**
++ * Comet: `CometUnionExec` keeps its partitioning in a lazy val, so only a copy derives it again
++ * from the conf.
++ */
++object UnionPartitioning {
++  def read(union: SparkPlan): Partitioning = union match {
++    case u: CometUnionExec => u.copy().outputPartitioning
++    case u => u.outputPartitioning
++  }
++}
++
+ /**
+  * Records what each `UnionExec` reports, with `UNION_OUTPUT_PARTITIONING` turned off: a concrete
+  * answer can then only come from a decision stamped earlier, or from the conf a snapshot pass
+@@ -1711,10 +1771,10 @@ object RebuildRootUnionColumnarRule extends ColumnarRule {
+ case class ObserveUnionPartitioning(seen: ListBuffer[Partitioning]) extends Rule[SparkPlan] {
+   override def apply(plan: SparkPlan): SparkPlan = {
+     plan.foreach {
+-      case u: UnionExec =>
++      case u @ (_: UnionExec | _: CometUnionExec) =>
+         val enabled = u.conf.getConf(SQLConf.UNION_OUTPUT_PARTITIONING)
+         u.conf.setConf(SQLConf.UNION_OUTPUT_PARTITIONING, false)
+-        try seen += u.outputPartitioning
++        try seen += UnionPartitioning.read(u)
+         finally u.conf.setConf(SQLConf.UNION_OUTPUT_PARTITIONING, enabled)
+       case _ =>
+     }
 diff --git a/sql/core/src/test/scala/org/apache/spark/sql/SparkSessionJobTaggingAndCancellationSuite.scala b/sql/core/src/test/scala/org/apache/spark/sql/SparkSessionJobTaggingAndCancellationSuite.scala
 index d7b2511eac2..d5f5b940b94 100644
 --- a/sql/core/src/test/scala/org/apache/spark/sql/SparkSessionJobTaggingAndCancellationSuite.scala
@@ -2150,19 +2405,19 @@ index 0fbfaedfdca..7d8383d27be 100644
          } finally {
            spark.listenerManager.unregister(listener)
 diff --git a/sql/core/src/test/scala/org/apache/spark/sql/connector/KeyGroupedPartitioningSuite.scala b/sql/core/src/test/scala/org/apache/spark/sql/connector/KeyGroupedPartitioningSuite.scala
-index 38de6b043bc..939e4a8c4c3 100644
+index 7b9f21d6d1e..8ca876f5f1a 100644
 --- a/sql/core/src/test/scala/org/apache/spark/sql/connector/KeyGroupedPartitioningSuite.scala
 +++ b/sql/core/src/test/scala/org/apache/spark/sql/connector/KeyGroupedPartitioningSuite.scala
-@@ -25,6 +25,8 @@ import org.apache.spark.sql.{DataFrame, ExplainSuiteHelper, Row}
- import org.apache.spark.sql.catalyst.InternalRow
- import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, Literal, TransformExpression}
+@@ -27,6 +27,8 @@ import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference,
+ import org.apache.spark.sql.catalyst.plans.Inner
  import org.apache.spark.sql.catalyst.plans.physical
+ import org.apache.spark.sql.catalyst.plans.physical.KeyedPartitioning
 +import org.apache.spark.sql.comet.CometSortMergeJoinExec
 +import org.apache.spark.sql.comet.execution.shuffle.CometShuffleExchangeExec
  import org.apache.spark.sql.connector.catalog.{Column, Identifier, InMemoryTableCatalog}
  import org.apache.spark.sql.connector.catalog.functions._
  import org.apache.spark.sql.connector.distributions.Distributions
-@@ -325,6 +327,7 @@ class KeyGroupedPartitioningSuite extends DistributionAndOrderingSuiteBase with
+@@ -491,6 +493,7 @@ class KeyGroupedPartitioningSuite extends DistributionAndOrderingSuiteBase with
    protected def collectAllShuffles(plan: SparkPlan): Seq[ShuffleExchangeLike] = {
      collect(plan) {
        case s: ShuffleExchangeExec => s
@@ -2170,7 +2425,7 @@ index 38de6b043bc..939e4a8c4c3 100644
      }
    }
  
-@@ -338,9 +341,10 @@ class KeyGroupedPartitioningSuite extends DistributionAndOrderingSuiteBase with
+@@ -504,9 +507,10 @@ class KeyGroupedPartitioningSuite extends DistributionAndOrderingSuiteBase with
      // here we skip collecting shuffle operators that are not associated with SMJ
      collect(plan) {
        case s: SortMergeJoinExec => s
@@ -2183,7 +2438,7 @@ index 38de6b043bc..939e4a8c4c3 100644
    }.toSet.toSeq
  
 diff --git a/sql/core/src/test/scala/org/apache/spark/sql/connector/WriteDistributionAndOrderingSuite.scala b/sql/core/src/test/scala/org/apache/spark/sql/connector/WriteDistributionAndOrderingSuite.scala
-index ec1b34b8c21..ff4f2a70041 100644
+index 2a2c0a7bb55..9c44079cab1 100644
 --- a/sql/core/src/test/scala/org/apache/spark/sql/connector/WriteDistributionAndOrderingSuite.scala
 +++ b/sql/core/src/test/scala/org/apache/spark/sql/connector/WriteDistributionAndOrderingSuite.scala
 @@ -21,7 +21,7 @@ package org.apache.spark.sql.connector
@@ -2624,7 +2879,7 @@ index e8a39eb8c53..a621c7a7923 100644
      nums.createOrReplaceTempView("nums")
  
 diff --git a/sql/core/src/test/scala/org/apache/spark/sql/execution/SparkPlanSuite.scala b/sql/core/src/test/scala/org/apache/spark/sql/execution/SparkPlanSuite.scala
-index b167dd13dcb..52b33a7b472 100644
+index c0f5ad61d72..7e25dce281e 100644
 --- a/sql/core/src/test/scala/org/apache/spark/sql/execution/SparkPlanSuite.scala
 +++ b/sql/core/src/test/scala/org/apache/spark/sql/execution/SparkPlanSuite.scala
 @@ -31,6 +31,7 @@ import org.apache.spark.sql.catalyst.expressions.{
@@ -2648,19 +2903,41 @@ index b167dd13dcb..52b33a7b472 100644
            spark.range(1).foreach { _ =>
              columnarToRowExec.canonicalized
 diff --git a/sql/core/src/test/scala/org/apache/spark/sql/execution/UnionCodegenSuite.scala b/sql/core/src/test/scala/org/apache/spark/sql/execution/UnionCodegenSuite.scala
-index 835c55fe4c4..57cce5f6b03 100644
+index 62e90eda523..dc81f1ece21 100644
 --- a/sql/core/src/test/scala/org/apache/spark/sql/execution/UnionCodegenSuite.scala
 +++ b/sql/core/src/test/scala/org/apache/spark/sql/execution/UnionCodegenSuite.scala
-@@ -20,7 +20,7 @@ package org.apache.spark.sql.execution
+@@ -20,13 +20,14 @@ package org.apache.spark.sql.execution
  import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
  
  import org.apache.spark.SparkConf
 -import org.apache.spark.sql.{DataFrame, QueryTest, Row}
 +import org.apache.spark.sql.{DataFrame, IgnoreComet, QueryTest, Row}
+ import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioningLike, UnknownPartitioning}
+ import org.apache.spark.sql.catalyst.rules.Rule
+ import org.apache.spark.sql.catalyst.trees.TreeNodeTag
++import org.apache.spark.sql.comet.CometUnionExec
+ import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AdaptiveSparkPlanHelper}
+ import org.apache.spark.sql.execution.columnar.InMemoryTableScanLike
+-import org.apache.spark.sql.execution.exchange.{EnsureRequirements, REPARTITION_BY_NUM, ShuffleExchangeExec}
++import org.apache.spark.sql.execution.exchange.{EnsureRequirements, REPARTITION_BY_NUM, ShuffleExchangeExec, ShuffleExchangeLike}
  import org.apache.spark.sql.functions._
  import org.apache.spark.sql.internal.SQLConf
  import org.apache.spark.sql.test.SharedSparkSession
-@@ -605,7 +605,10 @@ class UnionCodegenSuite extends QueryTest with SharedSparkSession {
+@@ -528,8 +529,11 @@ class UnionCodegenSuite extends QueryTest with SharedSparkSession with AdaptiveS
+       }
+       // `codegenUnions`, not `fusedUnions`: what the denylist owes is that this union takes no part
+       // in codegen at any depth, and without it the union would root a stage here.
+-      assert(codegenUnions(fused).isEmpty,
+-        s"the denylist has to keep this union out of codegen:\n${fused.queryExecution}")
++      // Comet runs the sort merge join, so the denylist has no SortMergeJoinExec to match.
++      if (!isCometEnabled) {
++        assert(codegenUnions(fused).isEmpty,
++          s"the denylist has to keep this union out of codegen:\n${fused.queryExecution}")
++      }
+     }
+   }
+ 
+@@ -686,7 +690,10 @@ class UnionCodegenSuite extends QueryTest with SharedSparkSession with AdaptiveS
      }
    }
  
@@ -2671,24 +2948,96 @@ index 835c55fe4c4..57cce5f6b03 100644
 +    IgnoreComet("https://github.com/apache/datafusion-comet/issues/4965")) {
      // After repartition, both children expose a `HashPartitioning` on the same key,
      // so `UnionExec.outputPartitioning` is non-Unknown and the codegen path is denied.
-     // AQE is disabled here so the executedPlan exposes the UnionExec directly
+     // AQE is disabled here for the `collectFirst` below: `SparkPlan.collect` stops at
+@@ -708,7 +715,8 @@ class UnionCodegenSuite extends QueryTest with SharedSparkSession with AdaptiveS
+     }
+   }
+ 
+-  test("SPARK-59122: a fused union keeps numOutputRows and reports UnknownPartitioning") {
++  test("SPARK-59122: a fused union keeps numOutputRows and reports UnknownPartitioning",
++    IgnoreComet("https://github.com/apache/datafusion-comet/issues/4965")) {
+     // The children's partitioning is not stable while the plan is being prepared:
+     // `InMemoryTableScanExec.cachedPlan` unwraps the inner `AdaptiveSparkPlanExec` only once
+     // `isFinalPlan` is true, and reports `UnknownPartitioning(0)` until then, so the union looks
+@@ -777,13 +785,16 @@ class UnionCodegenSuite extends QueryTest with SharedSparkSession with AdaptiveS
+         val df = left.repartition(4, col("k"))
+           .union(right.repartition(4, col("k"))).groupBy("k").count()
+         val plan = df.queryExecution.executedPlan
+-        val unions = plan.collect { case u: UnionExec => u }
++        val unions = plan.collect {
++          case u: UnionExec => u
++          case u: CometUnionExec => u
++        }
+         assert(unions.size == 1)
+         // Asserted through the exchanges rather than through `isPlainUnion`, so that the check
+         // does not depend on how the decision is stored: only the two repartitions may shuffle, so
+         // the aggregate's exchange was elided, which it could only be if the union reported a
+         // concrete partitioning.
+-        val shuffles = plan.collect { case s: ShuffleExchangeExec => s }
++        val shuffles = plan.collect { case s: ShuffleExchangeLike => s }
+         assert(shuffles.size == 2)
+         assert(shuffles.forall(_.shuffleOrigin == REPARTITION_BY_NUM),
+           s"expected only the two repartitions, got ${shuffles.map(_.shuffleOrigin)}")
+@@ -799,7 +810,8 @@ class UnionCodegenSuite extends QueryTest with SharedSparkSession with AdaptiveS
+   }
+ 
+   test("SPARK-59122: a fused union keeps numOutputRows when the codegen conf changes between " +
+-    "planning and execution") {
++    "planning and execution",
++    IgnoreComet("https://github.com/apache/datafusion-comet/issues/4965")) {
+     // `supportCodegenFailureReason` used to read `WHOLESTAGE_UNION_CODEGEN_ENABLED` live, and the
+     // copy that `insertInputAdapter` puts inside the codegen shell evaluated it for the first time
+     // at execution. Planned with the conf on, the union is fused, so the generated code increments
+@@ -836,7 +848,8 @@ class UnionCodegenSuite extends QueryTest with SharedSparkSession with AdaptiveS
+   }
+ 
+   test("SPARK-59122: a fused union keeps numOutputRows when the child cap drops between " +
+-    "planning and execution") {
++    "planning and execution",
++    IgnoreComet("https://github.com/apache/datafusion-comet/issues/4965")) {
+     // `WHOLESTAGE_UNION_MAX_CHILDREN` is on the same snapshot as the enable flag, so the same shape
+     // has to hold for it: prepared under a cap this union meets, it stays fused even if the cap is
+     // lowered under it. Reading the cap live would give the shell's copy `max-children-exceeded`,
+@@ -982,7 +995,8 @@ class UnionCodegenSuite extends QueryTest with SharedSparkSession with AdaptiveS
+     }
+   }
+ 
+-  test("SPARK-59122: a later stamping pass fills in a fresh union and keeps stamped ones") {
++  test("SPARK-59122: a later stamping pass fills in a fresh union and keeps stamped ones",
++    IgnoreComet("https://github.com/apache/datafusion-comet/issues/4965")) {
+     // `StampUnionDecisions` is listed again after the phases that can add a `UnionExec`, so one an
+     // injected columnar or query-stage rule created does not answer from whatever the conf says
+     // wherever it is first asked. A later pass must also not move a decision already taken, which
+@@ -1150,7 +1164,8 @@ class UnionCodegenSuite extends QueryTest with SharedSparkSession with AdaptiveS
+     }
+   }
+ 
+-  test("SPARK-59122: a union fused under AQE keeps both codegen decisions through execution") {
++  test("SPARK-59122: a union fused under AQE keeps both codegen decisions through execution",
++    IgnoreComet("https://github.com/apache/datafusion-comet/issues/4965")) {
+     // The AQE counterpart of the two "changes between planning and execution" cases above.
+     // `CollapseCodegenStages` runs after each stage is created, so the shell and the copy inside it
+     // are built while the query runs, with the flipped value below already in effect: a gate that
 diff --git a/sql/core/src/test/scala/org/apache/spark/sql/execution/WholeStageCodegenSuite.scala b/sql/core/src/test/scala/org/apache/spark/sql/execution/WholeStageCodegenSuite.scala
-index d70bd715879..074a9fa29d9 100644
+index d71429399ec..a54a70b2591 100644
 --- a/sql/core/src/test/scala/org/apache/spark/sql/execution/WholeStageCodegenSuite.scala
 +++ b/sql/core/src/test/scala/org/apache/spark/sql/execution/WholeStageCodegenSuite.scala
-@@ -22,9 +22,10 @@ import java.time.Duration
+@@ -22,12 +22,13 @@ import java.time.Duration
  
  import org.apache.spark.SparkException
  import org.apache.spark.rdd.MapPartitionsWithEvaluatorRDD
--import org.apache.spark.sql.{Dataset, Row, SaveMode}
-+import org.apache.spark.sql.{Dataset, IgnoreCometSuite, Row, SaveMode}
- import org.apache.spark.sql.catalyst.expressions.{And, Cast, CodegenObjectFactoryMode, Expression, IsNotNull}
+-import org.apache.spark.sql.{DataFrame, Dataset, Row, SaveMode}
++import org.apache.spark.sql.{DataFrame, Dataset, IgnoreCometSuite, Row, SaveMode}
+ import org.apache.spark.sql.catalyst.expressions.{And, Cast, CodegenObjectFactoryMode, Expression, IsNotNull, Literal}
  import org.apache.spark.sql.catalyst.expressions.codegen.{ByteCodeStats, CodeAndComment, CodeGenerator}
+ import org.apache.spark.sql.catalyst.plans.logical.MergeRows
+ import org.apache.spark.sql.catalyst.plans.logical.MergeRows.{Keep, Update}
+ import org.apache.spark.sql.classic
 +import org.apache.spark.sql.comet.{CometColumnarToRowExec, CometHashJoinExec, CometSortExec, CometSortMergeJoinExec}
  import org.apache.spark.sql.execution.adaptive.DisableAdaptiveExecutionSuite
  import org.apache.spark.sql.execution.aggregate.{HashAggregateExec, SortAggregateExec}
  import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
-@@ -37,7 +38,7 @@ import org.apache.spark.sql.types.{DayTimeIntervalType, DecimalType, IntegerType
+@@ -40,7 +41,7 @@ import org.apache.spark.sql.types.{DayTimeIntervalType, DecimalType, IntegerType
  
  // Disable AQE because the WholeStageCodegenExec is added when running QueryStageExec
  class WholeStageCodegenSuite extends SharedSparkSession
@@ -2697,7 +3046,7 @@ index d70bd715879..074a9fa29d9 100644
  
    import testImplicits._
  
-@@ -176,6 +177,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
+@@ -179,6 +180,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
      val oneJoinDF = df1.join(df2.hint("SHUFFLE_HASH"), $"k1" === $"k2")
      assert(oneJoinDF.queryExecution.executedPlan.collect {
        case WholeStageCodegenExec(_ : ShuffledHashJoinExec) => true
@@ -2705,7 +3054,7 @@ index d70bd715879..074a9fa29d9 100644
      }.size === 1)
      checkAnswer(oneJoinDF, Seq(Row(0, 0), Row(1, 1), Row(2, 2), Row(3, 3), Row(4, 4)))
  
-@@ -184,6 +186,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
+@@ -187,6 +189,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
        .join(df3.hint("SHUFFLE_HASH"), $"k1" === $"k3")
      assert(twoJoinsDF.queryExecution.executedPlan.collect {
        case WholeStageCodegenExec(_ : ShuffledHashJoinExec) => true
@@ -2713,7 +3062,7 @@ index d70bd715879..074a9fa29d9 100644
      }.size === 2)
      checkAnswer(twoJoinsDF,
        Seq(Row(0, 0, 0), Row(1, 1, 1), Row(2, 2, 2), Row(3, 3, 3), Row(4, 4, 4)))
-@@ -210,6 +213,8 @@ class WholeStageCodegenSuite extends SharedSparkSession
+@@ -213,6 +216,8 @@ class WholeStageCodegenSuite extends SharedSparkSession
        assert(joinUniqueDF.queryExecution.executedPlan.collect {
          case WholeStageCodegenExec(_ : ShuffledHashJoinExec) if hint == "SHUFFLE_HASH" => true
          case WholeStageCodegenExec(_ : SortMergeJoinExec) if hint == "SHUFFLE_MERGE" => true
@@ -2722,7 +3071,7 @@ index d70bd715879..074a9fa29d9 100644
        }.size === 1)
        checkAnswer(joinUniqueDF, Seq(Row(0, 0), Row(1, 1), Row(2, 2), Row(3, 3), Row(4, 4),
          Row(null, 5), Row(null, 6), Row(null, 7), Row(null, 8), Row(null, 9)))
-@@ -220,6 +225,8 @@ class WholeStageCodegenSuite extends SharedSparkSession
+@@ -223,6 +228,8 @@ class WholeStageCodegenSuite extends SharedSparkSession
        assert(joinNonUniqueDF.queryExecution.executedPlan.collect {
          case WholeStageCodegenExec(_ : ShuffledHashJoinExec) if hint == "SHUFFLE_HASH" => true
          case WholeStageCodegenExec(_ : SortMergeJoinExec) if hint == "SHUFFLE_MERGE" => true
@@ -2731,7 +3080,7 @@ index d70bd715879..074a9fa29d9 100644
        }.size === 1)
        checkAnswer(joinNonUniqueDF, Seq(Row(0, 0), Row(0, 3), Row(0, 6), Row(0, 9), Row(1, 1),
          Row(1, 4), Row(1, 7), Row(2, 2), Row(2, 5), Row(2, 8), Row(3, null), Row(4, null)))
-@@ -230,6 +237,8 @@ class WholeStageCodegenSuite extends SharedSparkSession
+@@ -233,6 +240,8 @@ class WholeStageCodegenSuite extends SharedSparkSession
        assert(joinWithNonEquiDF.queryExecution.executedPlan.collect {
          case WholeStageCodegenExec(_ : ShuffledHashJoinExec) if hint == "SHUFFLE_HASH" => true
          case WholeStageCodegenExec(_ : SortMergeJoinExec) if hint == "SHUFFLE_MERGE" => true
@@ -2740,7 +3089,7 @@ index d70bd715879..074a9fa29d9 100644
        }.size === 1)
        checkAnswer(joinWithNonEquiDF, Seq(Row(0, 0), Row(0, 6), Row(0, 9), Row(1, 1),
          Row(1, 7), Row(2, 2), Row(2, 8), Row(3, null), Row(4, null), Row(null, 3), Row(null, 4),
-@@ -241,6 +250,8 @@ class WholeStageCodegenSuite extends SharedSparkSession
+@@ -244,6 +253,8 @@ class WholeStageCodegenSuite extends SharedSparkSession
        assert(twoJoinsDF.queryExecution.executedPlan.collect {
          case WholeStageCodegenExec(_ : ShuffledHashJoinExec) if hint == "SHUFFLE_HASH" => true
          case WholeStageCodegenExec(_ : SortMergeJoinExec) if hint == "SHUFFLE_MERGE" => true
@@ -2749,7 +3098,7 @@ index d70bd715879..074a9fa29d9 100644
        }.size === 2)
        checkAnswer(twoJoinsDF,
          Seq(Row(0, 0, 0), Row(1, 1, null), Row(2, 2, 2), Row(3, 3, null), Row(4, 4, null),
-@@ -262,6 +273,8 @@ class WholeStageCodegenSuite extends SharedSparkSession
+@@ -265,6 +276,8 @@ class WholeStageCodegenSuite extends SharedSparkSession
          assert(rightJoinUniqueDf.queryExecution.executedPlan.collect {
            case WholeStageCodegenExec(_: ShuffledHashJoinExec) if hint == "SHUFFLE_HASH" => true
            case WholeStageCodegenExec(_: SortMergeJoinExec) if hint == "SHUFFLE_MERGE" => true
@@ -2758,7 +3107,7 @@ index d70bd715879..074a9fa29d9 100644
          }.size === 1)
          checkAnswer(rightJoinUniqueDf, Seq(Row(1, 1), Row(2, 2), Row(3, 3), Row(4, 4),
            Row(null, 5), Row(null, 6), Row(null, 7), Row(null, 8), Row(null, 9),
-@@ -273,6 +286,8 @@ class WholeStageCodegenSuite extends SharedSparkSession
+@@ -276,6 +289,8 @@ class WholeStageCodegenSuite extends SharedSparkSession
          assert(leftJoinUniqueDf.queryExecution.executedPlan.collect {
            case WholeStageCodegenExec(_: ShuffledHashJoinExec) if hint == "SHUFFLE_HASH" => true
            case WholeStageCodegenExec(_: SortMergeJoinExec) if hint == "SHUFFLE_MERGE" => true
@@ -2767,7 +3116,7 @@ index d70bd715879..074a9fa29d9 100644
          }.size === 1)
          checkAnswer(leftJoinUniqueDf, Seq(Row(0, null), Row(1, 1), Row(2, 2), Row(3, 3), Row(4, 4)))
          assert(leftJoinUniqueDf.count() === 5)
-@@ -282,6 +297,8 @@ class WholeStageCodegenSuite extends SharedSparkSession
+@@ -285,6 +300,8 @@ class WholeStageCodegenSuite extends SharedSparkSession
          assert(rightJoinNonUniqueDf.queryExecution.executedPlan.collect {
            case WholeStageCodegenExec(_: ShuffledHashJoinExec) if hint == "SHUFFLE_HASH" => true
            case WholeStageCodegenExec(_: SortMergeJoinExec) if hint == "SHUFFLE_MERGE" => true
@@ -2776,7 +3125,7 @@ index d70bd715879..074a9fa29d9 100644
          }.size === 1)
          checkAnswer(rightJoinNonUniqueDf, Seq(Row(0, 3), Row(0, 6), Row(0, 9), Row(1, 1),
            Row(1, 4), Row(1, 7), Row(1, 10), Row(2, 2), Row(2, 5), Row(2, 8)))
-@@ -291,6 +308,8 @@ class WholeStageCodegenSuite extends SharedSparkSession
+@@ -294,6 +311,8 @@ class WholeStageCodegenSuite extends SharedSparkSession
          assert(leftJoinNonUniqueDf.queryExecution.executedPlan.collect {
            case WholeStageCodegenExec(_: ShuffledHashJoinExec) if hint == "SHUFFLE_HASH" => true
            case WholeStageCodegenExec(_: SortMergeJoinExec) if hint == "SHUFFLE_MERGE" => true
@@ -2785,7 +3134,7 @@ index d70bd715879..074a9fa29d9 100644
          }.size === 1)
          checkAnswer(leftJoinNonUniqueDf, Seq(Row(0, 3), Row(0, 6), Row(0, 9), Row(1, 1),
            Row(1, 4), Row(1, 7), Row(1, 10), Row(2, 2), Row(2, 5), Row(2, 8), Row(3, null),
-@@ -302,6 +321,8 @@ class WholeStageCodegenSuite extends SharedSparkSession
+@@ -305,6 +324,8 @@ class WholeStageCodegenSuite extends SharedSparkSession
          assert(rightJoinWithNonEquiDf.queryExecution.executedPlan.collect {
            case WholeStageCodegenExec(_: ShuffledHashJoinExec) if hint == "SHUFFLE_HASH" => true
            case WholeStageCodegenExec(_: SortMergeJoinExec) if hint == "SHUFFLE_MERGE" => true
@@ -2794,7 +3143,7 @@ index d70bd715879..074a9fa29d9 100644
          }.size === 1)
          checkAnswer(rightJoinWithNonEquiDf, Seq(Row(0, 6), Row(0, 9), Row(1, 1), Row(1, 7),
            Row(1, 10), Row(2, 2), Row(2, 8), Row(null, 3), Row(null, 4), Row(null, 5)))
-@@ -312,6 +333,8 @@ class WholeStageCodegenSuite extends SharedSparkSession
+@@ -315,6 +336,8 @@ class WholeStageCodegenSuite extends SharedSparkSession
          assert(leftJoinWithNonEquiDf.queryExecution.executedPlan.collect {
            case WholeStageCodegenExec(_: ShuffledHashJoinExec) if hint == "SHUFFLE_HASH" => true
            case WholeStageCodegenExec(_: SortMergeJoinExec) if hint == "SHUFFLE_MERGE" => true
@@ -2803,7 +3152,7 @@ index d70bd715879..074a9fa29d9 100644
          }.size === 1)
          checkAnswer(leftJoinWithNonEquiDf, Seq(Row(0, 6), Row(0, 9), Row(1, 1), Row(1, 7),
            Row(1, 10), Row(2, 2), Row(2, 8), Row(3, null), Row(4, null)))
-@@ -322,6 +345,8 @@ class WholeStageCodegenSuite extends SharedSparkSession
+@@ -325,6 +348,8 @@ class WholeStageCodegenSuite extends SharedSparkSession
          assert(twoRightJoinsDf.queryExecution.executedPlan.collect {
            case WholeStageCodegenExec(_: ShuffledHashJoinExec) if hint == "SHUFFLE_HASH" => true
            case WholeStageCodegenExec(_: SortMergeJoinExec) if hint == "SHUFFLE_MERGE" => true
@@ -2812,7 +3161,7 @@ index d70bd715879..074a9fa29d9 100644
          }.size === 2)
          checkAnswer(twoRightJoinsDf, Seq(Row(2, 2, 2), Row(3, 3, 3), Row(4, 4, 4)))
  
-@@ -331,6 +356,8 @@ class WholeStageCodegenSuite extends SharedSparkSession
+@@ -334,6 +359,8 @@ class WholeStageCodegenSuite extends SharedSparkSession
          assert(twoLeftJoinsDf.queryExecution.executedPlan.collect {
            case WholeStageCodegenExec(_: ShuffledHashJoinExec) if hint == "SHUFFLE_HASH" => true
            case WholeStageCodegenExec(_: SortMergeJoinExec) if hint == "SHUFFLE_MERGE" => true
@@ -2821,7 +3170,7 @@ index d70bd715879..074a9fa29d9 100644
          }.size === 2)
          checkAnswer(twoLeftJoinsDf,
            Seq(Row(0, null, null), Row(1, 1, null), Row(2, 2, 2), Row(3, 3, 3), Row(4, 4, 4)))
-@@ -347,6 +374,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
+@@ -350,6 +377,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
      val oneLeftOuterJoinDF = df1.join(df2.hint("SHUFFLE_MERGE"), $"k1" === $"k2", "left_outer")
      assert(oneLeftOuterJoinDF.queryExecution.executedPlan.collect {
        case WholeStageCodegenExec(_ : SortMergeJoinExec) => true
@@ -2829,7 +3178,7 @@ index d70bd715879..074a9fa29d9 100644
      }.size === 1)
      checkAnswer(oneLeftOuterJoinDF, Seq(Row(0, 0), Row(1, 1), Row(2, 2), Row(3, 3), Row(4, null),
        Row(5, null), Row(6, null), Row(7, null), Row(8, null), Row(9, null)))
-@@ -355,6 +383,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
+@@ -358,6 +386,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
      val oneRightOuterJoinDF = df2.join(df3.hint("SHUFFLE_MERGE"), $"k2" === $"k3", "right_outer")
      assert(oneRightOuterJoinDF.queryExecution.executedPlan.collect {
        case WholeStageCodegenExec(_ : SortMergeJoinExec) => true
@@ -2837,7 +3186,7 @@ index d70bd715879..074a9fa29d9 100644
      }.size === 1)
      checkAnswer(oneRightOuterJoinDF, Seq(Row(0, 0), Row(1, 1), Row(2, 2), Row(3, 3), Row(null, 4),
        Row(null, 5)))
-@@ -364,6 +393,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
+@@ -367,6 +396,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
        .join(df1.hint("SHUFFLE_MERGE"), $"k3" === $"k1", "right_outer")
      assert(twoJoinsDF.queryExecution.executedPlan.collect {
        case WholeStageCodegenExec(_ : SortMergeJoinExec) => true
@@ -2845,7 +3194,7 @@ index d70bd715879..074a9fa29d9 100644
      }.size === 2)
      checkAnswer(twoJoinsDF,
        Seq(Row(0, 0, 0), Row(1, 1, 1), Row(2, 2, 2), Row(3, 3, 3), Row(4, null, 4), Row(5, null, 5),
-@@ -379,6 +409,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
+@@ -382,6 +412,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
      val oneJoinDF = df1.join(df2.hint("SHUFFLE_MERGE"), $"k1" === $"k2", "left_semi")
      assert(oneJoinDF.queryExecution.executedPlan.collect {
        case WholeStageCodegenExec(ProjectExec(_, _ : SortMergeJoinExec)) => true
@@ -2853,7 +3202,7 @@ index d70bd715879..074a9fa29d9 100644
      }.size === 1)
      checkAnswer(oneJoinDF, Seq(Row(0), Row(1), Row(2), Row(3)))
  
-@@ -386,8 +417,8 @@ class WholeStageCodegenSuite extends SharedSparkSession
+@@ -389,8 +420,8 @@ class WholeStageCodegenSuite extends SharedSparkSession
      val twoJoinsDF = df3.join(df2.hint("SHUFFLE_MERGE"), $"k3" === $"k2", "left_semi")
        .join(df1.hint("SHUFFLE_MERGE"), $"k3" === $"k1", "left_semi")
      assert(twoJoinsDF.queryExecution.executedPlan.collect {
@@ -2864,7 +3213,7 @@ index d70bd715879..074a9fa29d9 100644
      }.size === 2)
      checkAnswer(twoJoinsDF, Seq(Row(0), Row(1), Row(2), Row(3)))
    }
-@@ -401,6 +432,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
+@@ -404,6 +435,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
      val oneJoinDF = df1.join(df2.hint("SHUFFLE_MERGE"), $"k1" === $"k2", "left_anti")
      assert(oneJoinDF.queryExecution.executedPlan.collect {
        case WholeStageCodegenExec(ProjectExec(_, _ : SortMergeJoinExec)) => true
@@ -2872,7 +3221,7 @@ index d70bd715879..074a9fa29d9 100644
      }.size === 1)
      checkAnswer(oneJoinDF, Seq(Row(4), Row(5), Row(6), Row(7), Row(8), Row(9)))
  
-@@ -408,8 +440,8 @@ class WholeStageCodegenSuite extends SharedSparkSession
+@@ -411,8 +443,8 @@ class WholeStageCodegenSuite extends SharedSparkSession
      val twoJoinsDF = df1.join(df2.hint("SHUFFLE_MERGE"), $"k1" === $"k2", "left_anti")
        .join(df3.hint("SHUFFLE_MERGE"), $"k1" === $"k3", "left_anti")
      assert(twoJoinsDF.queryExecution.executedPlan.collect {
@@ -2883,7 +3232,7 @@ index d70bd715879..074a9fa29d9 100644
      }.size === 2)
      checkAnswer(twoJoinsDF, Seq(Row(6), Row(7), Row(8), Row(9)))
    }
-@@ -542,7 +574,10 @@ class WholeStageCodegenSuite extends SharedSparkSession
+@@ -545,7 +577,10 @@ class WholeStageCodegenSuite extends SharedSparkSession
      val plan = df.queryExecution.executedPlan
      assert(plan.exists(p =>
        p.isInstanceOf[WholeStageCodegenExec] &&
@@ -2895,7 +3244,7 @@ index d70bd715879..074a9fa29d9 100644
      assert(df.collect() === Array(Row(1), Row(2), Row(3)))
    }
  
-@@ -722,7 +757,9 @@ class WholeStageCodegenSuite extends SharedSparkSession
+@@ -725,7 +760,9 @@ class WholeStageCodegenSuite extends SharedSparkSession
            .write.mode(SaveMode.Overwrite).parquet(path)
  
          withSQLConf(SQLConf.WHOLESTAGE_MAX_NUM_FIELDS.key -> "255",
@@ -2906,7 +3255,7 @@ index d70bd715879..074a9fa29d9 100644
            val projection = Seq.tabulate(columnNum)(i => s"c$i + c$i as newC$i")
            val df = spark.read.parquet(path).selectExpr(projection: _*)
  
-@@ -842,6 +879,8 @@ class WholeStageCodegenSuite extends SharedSparkSession
+@@ -845,6 +882,8 @@ class WholeStageCodegenSuite extends SharedSparkSession
        assert(distinctWithId.queryExecution.executedPlan.exists {
          case WholeStageCodegenExec(ProjectExec(_,
            BroadcastHashJoinExec(_, _, _, _, _, _: HashAggregateExec, _, _, _))) => true
@@ -2916,7 +3265,7 @@ index d70bd715879..074a9fa29d9 100644
        })
        checkAnswer(distinctWithId, Seq(Row(1, 0), Row(1, 0)))
 diff --git a/sql/core/src/test/scala/org/apache/spark/sql/execution/adaptive/AdaptiveQueryExecSuite.scala b/sql/core/src/test/scala/org/apache/spark/sql/execution/adaptive/AdaptiveQueryExecSuite.scala
-index d6d19d21e65..7b3942d936b 100644
+index a004e40268a..72948a5393a 100644
 --- a/sql/core/src/test/scala/org/apache/spark/sql/execution/adaptive/AdaptiveQueryExecSuite.scala
 +++ b/sql/core/src/test/scala/org/apache/spark/sql/execution/adaptive/AdaptiveQueryExecSuite.scala
 @@ -27,13 +27,15 @@ import org.apache.spark.SparkException
@@ -3515,18 +3864,18 @@ index 57da12e8797..396d0745758 100644
              // test of catalog table
              val dfFromTable = spark.catalog.createTable("table1", workDirPath).cache()
 diff --git a/sql/core/src/test/scala/org/apache/spark/sql/execution/columnar/InMemoryRelationSuite.scala b/sql/core/src/test/scala/org/apache/spark/sql/execution/columnar/InMemoryRelationSuite.scala
-index 2c73622739a..5d0efeb263a 100644
+index 6a9c8964e4d..101eadeec36 100644
 --- a/sql/core/src/test/scala/org/apache/spark/sql/execution/columnar/InMemoryRelationSuite.scala
 +++ b/sql/core/src/test/scala/org/apache/spark/sql/execution/columnar/InMemoryRelationSuite.scala
-@@ -18,6 +18,7 @@
- package org.apache.spark.sql.execution.columnar
+@@ -19,6 +19,7 @@ package org.apache.spark.sql.execution.columnar
  
  import org.apache.spark.SparkFunSuite
+ import org.apache.spark.sql.catalyst.expressions.AttributeSet
 +import org.apache.spark.sql.comet.CometInMemoryTableScanExec
  import org.apache.spark.sql.execution.SparkPlan
  import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
  import org.apache.spark.sql.functions.expr
-@@ -37,11 +38,15 @@ class InMemoryRelationSuite extends SparkFunSuite
+@@ -54,11 +55,15 @@ class InMemoryRelationSuite extends SparkFunSuite
    test("SPARK-47177: Cached SQL plan do not display final AQE plan in explain string") {
      def findIMRInnerChild(p: SparkPlan): SparkPlan = {
        val tableCache = find(p) {
@@ -3835,6 +4184,52 @@ index ae977e17755..1d29f424490 100644
  
          case _ => assert(false, "Can not match ParquetTable in the query.")
        }
+diff --git a/sql/core/src/test/scala/org/apache/spark/sql/execution/datasources/parquet/ParquetIOSuite.scala b/sql/core/src/test/scala/org/apache/spark/sql/execution/datasources/parquet/ParquetIOSuite.scala
+index fc4bc264075..012c23695e9 100644
+--- a/sql/core/src/test/scala/org/apache/spark/sql/execution/datasources/parquet/ParquetIOSuite.scala
++++ b/sql/core/src/test/scala/org/apache/spark/sql/execution/datasources/parquet/ParquetIOSuite.scala
+@@ -1970,6 +1970,8 @@ class ParquetIOSuite extends ParquetTest with SharedSparkSession {
+         error = intercept[SparkException] {
+           failAfter(Span(60, Seconds))(spark.read.parquet(path).collect())
+         }
++        // Comet fails the read with the same condition, but with its own cause.
++        assert(error.asInstanceOf[SparkException].getCondition == "FAILED_READ_FILE.NO_HINT", error)
+       }
+     }
+     error
+@@ -2001,20 +2003,26 @@ class ParquetIOSuite extends ParquetTest with SharedSparkSession {
+     val e = readCorruptedRleSection("if(id < 0, null, cast(id as int)) as a") {
+       (bytes, offset) => bytes(offset + 4) = 0x80.toByte
+     }
+-    assert(causes(e).exists {
+-      case c: ParquetDecodingException => c.getMessage.contains("Corrupted RLE data")
+-      case _ => false
+-    }, e)
++    if (!isCometEnabled) {
++      assert(causes(e).exists {
++        case c: ParquetDecodingException => c.getMessage.contains("Corrupted RLE data")
++        case _ => false
++      }, e)
++    }
+   }
+ 
+   test("SPARK-59832: invalid definition level length reports the column") {
+     val e = readCorruptedRleSection("if(id < 0, null, cast(id as int)) as a")(setMaxLength)
+-    assertInvalidLengthReportsColumn(e, "a")
++    if (!isCometEnabled) {
++      assertInvalidLengthReportsColumn(e, "a")
++    }
+   }
+ 
+   test("SPARK-59832: invalid length of RLE booleans in a V2 page reports the column") {
+     val e = readCorruptedRleSection("id >= 0 as b", writerVersion = "PARQUET_2_0")(setMaxLength)
+-    assertInvalidLengthReportsColumn(e, "b")
++    if (!isCometEnabled) {
++      assertInvalidLengthReportsColumn(e, "b")
++    }
+   }
+ }
+ 
 diff --git a/sql/core/src/test/scala/org/apache/spark/sql/execution/datasources/parquet/ParquetQuerySuite.scala b/sql/core/src/test/scala/org/apache/spark/sql/execution/datasources/parquet/ParquetQuerySuite.scala
 index 38582236c73..028ab7b7905 100644
 --- a/sql/core/src/test/scala/org/apache/spark/sql/execution/datasources/parquet/ParquetQuerySuite.scala
@@ -4036,7 +4431,7 @@ index b8f3ea3c6f3..bbd44221288 100644
        val workDirPath = workDir.getAbsolutePath
        val input = spark.range(5).toDF("id")
 diff --git a/sql/core/src/test/scala/org/apache/spark/sql/execution/joins/BroadcastJoinSuite.scala b/sql/core/src/test/scala/org/apache/spark/sql/execution/joins/BroadcastJoinSuite.scala
-index 52746720eba..98266bf06f5 100644
+index 459919be4f8..2ede89e6113 100644
 --- a/sql/core/src/test/scala/org/apache/spark/sql/execution/joins/BroadcastJoinSuite.scala
 +++ b/sql/core/src/test/scala/org/apache/spark/sql/execution/joins/BroadcastJoinSuite.scala
 @@ -21,13 +21,14 @@ import scala.reflect.ClassTag
@@ -4080,7 +4475,7 @@ index 52746720eba..98266bf06f5 100644
      withSQLConf(SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "500") {
        val t1 = (0 until 100).map(i => (i % 5, i % 13)).toDF("i1", "j1")
        val t2 = (0 until 100).map(i => (i % 5, i % 14)).toDF("i2", "j2")
-@@ -654,12 +658,14 @@ abstract class BroadcastJoinSuiteBase extends QueryTest
+@@ -660,12 +664,14 @@ abstract class BroadcastJoinSuiteBase extends QueryTest
          val df3 = df1.join(df2, Seq("key"), "inner")
          val numCachedPlan = collect(df3.queryExecution.executedPlan) {
            case i: InMemoryTableScanExec => i
@@ -4146,7 +4541,7 @@ index 2e7af075a3e..b8fa7d35783 100644
      val df1 = spark.range(10).filter(Column(incrementMetric(slam1)))
  
 diff --git a/sql/core/src/test/scala/org/apache/spark/sql/execution/metric/SQLLastAttemptMetricPlanShapesSuite.scala b/sql/core/src/test/scala/org/apache/spark/sql/execution/metric/SQLLastAttemptMetricPlanShapesSuite.scala
-index ea8d9568f7e..34b9c2eef01 100644
+index aa16debc1e2..7b069e19900 100644
 --- a/sql/core/src/test/scala/org/apache/spark/sql/execution/metric/SQLLastAttemptMetricPlanShapesSuite.scala
 +++ b/sql/core/src/test/scala/org/apache/spark/sql/execution/metric/SQLLastAttemptMetricPlanShapesSuite.scala
 @@ -22,6 +22,7 @@ import scala.util.Random
@@ -4154,7 +4549,7 @@ index ea8d9568f7e..34b9c2eef01 100644
  
  import org.apache.spark.internal.config
 +import org.apache.spark.sql.IgnoreCometSuite
- import org.apache.spark.sql.execution.{CollectLimitExec, RDDScanExec, SparkPlan}
+ import org.apache.spark.sql.execution.{CollectLimitExec, RDDScanExec, ReusedSubqueryExec, SparkPlan, SubqueryExec}
  import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, AQETestHelper, DisableAdaptiveExecutionSuite}
  import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 @@ -34,7 +35,10 @@ class SQLLastAttemptMetricPlanShapesSuite
@@ -4254,12 +4649,12 @@ index 4c4273006b9..3386a70345c 100644
            assert(scanNodes.length == 1)
            // $"a" is not null and $"a" > 1
 diff --git a/sql/core/src/test/scala/org/apache/spark/sql/execution/streaming/AsyncProgressTrackingMicroBatchExecutionSuite.scala b/sql/core/src/test/scala/org/apache/spark/sql/execution/streaming/AsyncProgressTrackingMicroBatchExecutionSuite.scala
-index 91f6237d896..e9e63f594d4 100644
+index d6b0152908c..81cb6bc11a8 100644
 --- a/sql/core/src/test/scala/org/apache/spark/sql/execution/streaming/AsyncProgressTrackingMicroBatchExecutionSuite.scala
 +++ b/sql/core/src/test/scala/org/apache/spark/sql/execution/streaming/AsyncProgressTrackingMicroBatchExecutionSuite.scala
 @@ -38,8 +38,10 @@ import org.apache.spark.sql.streaming.{StreamingQuery, StreamingQueryException,
  import org.apache.spark.sql.streaming.util.StreamManualClock
- import org.apache.spark.util.Utils
+ import org.apache.spark.util.{ThreadUtils, Utils}
  
 +// For some reason this suite is flaky w/ or w/o Comet when running in Github workflow.
 +// Since it isn't related to Comet, we disable it for now.
@@ -4875,7 +5270,7 @@ index 465da3cd469..2e6bcb6ca0d 100644
  
          val aggregateExecsWithoutPartialAgg = allAggregateExecs.filter {
 diff --git a/sql/core/src/test/scala/org/apache/spark/sql/streaming/StreamingJoinSuite.scala b/sql/core/src/test/scala/org/apache/spark/sql/streaming/StreamingJoinSuite.scala
-index 1e1aa451a0a..dd18fe8cae9 100644
+index 1c9d1618904..c6d85b4c905 100644
 --- a/sql/core/src/test/scala/org/apache/spark/sql/streaming/StreamingJoinSuite.scala
 +++ b/sql/core/src/test/scala/org/apache/spark/sql/streaming/StreamingJoinSuite.scala
 @@ -34,7 +34,7 @@ import org.apache.spark.sql.{AnalysisException, DataFrame, Row, SparkSession}
@@ -4887,7 +5282,7 @@ index 1e1aa451a0a..dd18fe8cae9 100644
  import org.apache.spark.sql.execution.streaming.checkpointing.CheckpointFileManager
  import org.apache.spark.sql.execution.streaming.operators.stateful.StatefulOperatorStateInfo
  import org.apache.spark.sql.execution.streaming.operators.stateful.join.{StreamingSymmetricHashJoinExec, StreamingSymmetricHashJoinHelper}
-@@ -675,14 +675,28 @@ abstract class StreamingInnerJoinBase extends StreamingJoinSuite {
+@@ -704,14 +704,28 @@ abstract class StreamingInnerJoinBase extends StreamingJoinSuite {
  
          val numPartitions = spark.sessionState.conf.getConf(SQLConf.SHUFFLE_PARTITIONS)
  
@@ -5068,10 +5463,10 @@ index 1a02a68a069..ee104c6e193 100644
          case d: DynamicPruningExpression => d.child
        }
 diff --git a/sql/hive/src/test/scala/org/apache/spark/sql/hive/InsertSuite.scala b/sql/hive/src/test/scala/org/apache/spark/sql/hive/InsertSuite.scala
-index bd2b256e492..9a3f5b9e160 100644
+index e50d3533d5d..8c71a01787a 100644
 --- a/sql/hive/src/test/scala/org/apache/spark/sql/hive/InsertSuite.scala
 +++ b/sql/hive/src/test/scala/org/apache/spark/sql/hive/InsertSuite.scala
-@@ -871,7 +871,8 @@ class InsertSuite extends QueryTest with TestHiveSingleton with BeforeAndAfter {
+@@ -893,7 +893,8 @@ class InsertSuite extends QueryTest with TestHiveSingleton with BeforeAndAfter {
      }
    }
  
