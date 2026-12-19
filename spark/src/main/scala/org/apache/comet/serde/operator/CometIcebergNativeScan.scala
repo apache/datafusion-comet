@@ -19,7 +19,7 @@
 
 package org.apache.comet.serde.operator
 
-import java.math.BigDecimal
+import java.math.{BigDecimal, RoundingMode}
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.{Base64, UUID}
@@ -921,7 +921,8 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
       output.map(attr => attr.name -> attr).toMap,
       pageIndexUnsupportedColumns,
       underNot = false,
-      parentIsAnd = false)
+      parentIsAnd = false,
+      allowPartialAnd = true)
 
   /**
    * `underNot` is true beneath a NOT. The native side pushes that NOT down to the leaves, so a
@@ -934,7 +935,8 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
       attributes: Map[String, Attribute],
       pageIndexUnsupportedColumns: Set[String],
       underNot: Boolean,
-      parentIsAnd: Boolean): Option[OperatorOuterClass.IcebergPredicate] = {
+      parentIsAnd: Boolean,
+      allowPartialAnd: Boolean): Option[OperatorOuterClass.IcebergPredicate] = {
     val exprClass = icebergExpr.getClass
     def call(method: String): Any =
       IcebergReflection.getMethod(exprClass, method).invoke(icebergExpr)
@@ -948,7 +950,8 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
         childAttributes,
         pageIndexUnsupportedColumns,
         underNot,
-        parentIsAnd)
+        parentIsAnd,
+        allowPartialAnd)
 
     if (exprClass.getName.endsWith(Constants.ExpressionTypes.UNBOUND_PREDICATE)) {
       val operation = call("op").toString
@@ -1011,11 +1014,11 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
       val left = convertChild(call("left"), underNot, nonNullAttributes, parentIsAnd = true)
       val right = convertChild(call("right"), underNot, nonNullAttributes, parentIsAnd = true)
       (left, right) match {
-        // Push the residual only if it converts whole. Dropping a conjunct is safe in positive
-        // position but strengthens the predicate under a NOT (De Morgan), which would wrongly
-        // prune, and tracking polarity across arbitrary nesting is error prone. So an
-        // unconvertible conjunct elides the whole residual; the post-scan CometFilter is exact.
         case (Some(l), Some(r)) => Some(logicalPredicate(isAnd = true, l, r))
+        // Removing a positive conjunct only weakens the predicate. Inside a NOT subtree we
+        // require complete conversion instead, since negating a weaker child strengthens it.
+        case (Some(l), None) if allowPartialAnd => Some(l)
+        case (None, Some(r)) if allowPartialAnd => Some(r)
         case _ => None
       }
     } else if (exprClass.getName.endsWith(Constants.ExpressionTypes.OR)) {
@@ -1027,7 +1030,15 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
         case _ => None
       }
     } else if (exprClass.getName.endsWith(Constants.ExpressionTypes.NOT)) {
-      convertChild(call("child"), underNot = true, attributes, parentIsAnd = false)
+      // Keep this restriction throughout the subtree, including under another NOT. Scala has
+      // not normalized negations, and Rust's rewrite_not runs only after this conversion.
+      icebergExprToProto(
+        call("child"),
+        attributes,
+        pageIndexUnsupportedColumns,
+        underNot = true,
+        parentIsAnd = false,
+        allowPartialAnd = false)
         .map(notPredicate)
     } else {
       // Anything else, such as Expressions.alwaysTrue or alwaysFalse, or a node type a future
@@ -1180,8 +1191,8 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
    * Builds a predicate literal from its Iceberg value and the column's Spark type. Returns None
    * for null (IS NULL is a separate op), for Spark types that cannot be mapped safely to an
    * IcebergLiteral, and for float literals the native reader compares differently from Spark.
-   * Columns backed by Parquet FIXED_LEN_BYTE_ARRAY (decimal/uuid/fixed) or BYTE_ARRAY (binary)
-   * are dropped earlier by the column gate in icebergExprToProto and never reach here.
+   * Decimal literals must fit the column's precision and scale exactly. UUID, fixed and binary
+   * columns are dropped earlier by the column gate in icebergExprToProto.
    */
   private def predicateLiteralToProto(
       sparkType: DataType,
@@ -1213,6 +1224,22 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
           return None
         }
         builder.setDoubleVal(double)
+      case decimalType: DecimalType =>
+        val decimal =
+          try {
+            value.asInstanceOf[BigDecimal].setScale(decimalType.scale, RoundingMode.UNNECESSARY)
+          } catch {
+            case _: ArithmeticException => return None
+          }
+        if (decimal.precision() > decimalType.precision) {
+          return None
+        }
+        builder.setDecimalVal(
+          OperatorOuterClass.IcebergDecimal
+            .newBuilder()
+            .setUnscaled(ByteString.copyFrom(decimal.unscaledValue().toByteArray))
+            .setPrecision(decimalType.precision)
+            .setScale(decimalType.scale))
       case _: DateType => builder.setDateVal(value.asInstanceOf[java.lang.Number].intValue())
       case _: StringType => builder.setStringVal(value.toString)
       case _: TimestampType =>
