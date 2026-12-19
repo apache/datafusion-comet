@@ -209,7 +209,9 @@ For the binary layout, the driver compares the live provider's partitioned and u
 that `LocationProviders.locationsFor` reproduces the live provider's layout. Planning falls back
 when either check fails. File roots must be absolute. Planning also falls back when OpenDAL
 would trim leading path whitespace or when an unqualified file root has a non-local
-`fs.defaultFS` in the table's FileIO configuration. Resolved S3 roots and contexts must avoid
+`fs.defaultFS` in the table's FileIO configuration. The object storage layout accepts resolved
+`file`, `memory`, `s3` and `s3a` roots. On GCS, the writer accepts the default layout with
+`GCSFileIO` and falls back for the object storage layout. Resolved S3 roots and contexts must avoid
 empty key components and raw `?` or `#` characters so the Rust writer and Java FileIO agree on
 the object key.
 

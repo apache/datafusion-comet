@@ -97,6 +97,7 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
   // scheme reads its bucket from the URL host (`requireSupportedStorageScheme`).
   private val LocalStorageSchemes: Set[String] = Set("file", "memory")
   private val S3StorageSchemes: Set[String] = Set("s3", "s3a")
+  private val ObjectStorageLayoutSchemes: Set[String] = LocalStorageSchemes ++ S3StorageSchemes
   private val MaxSupportedFormatVersion = 3
   private val ParquetWritePropertyPrefix = "write.parquet."
   private val CometS3CredentialProviderClassProperty =
@@ -476,6 +477,8 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
     lazy val writeLocationLayout: Either[String, IcebergReflection.WriteLocationLayout] =
       IcebergReflection.resolveWriteLocationLayout(table)
     def dataLocation: Option[String] = writeLocationLayout.toOption.map(_.dataLocation)
+    def objectStorageLayout: Option[IcebergReflection.ObjectStorageLayout] =
+      writeLocationLayout.toOption.flatMap(_.objectStorage)
     def hadoopConf: Configuration = hadoopConfs.session
     def s3HadoopConf: Configuration = hadoopConfs.effective
     lazy val fileIOHadoopConf: Option[Configuration] =
@@ -578,8 +581,8 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
     requireRecognizedTableFileIO,
     requirePlaintextEncryptionManager,
     requirePositiveIntParquetSizes,
-    requireNoUnsupportedParquetMrHadoopSettings,
     requireSupportedStorageScheme,
+    requireNoUnsupportedParquetMrHadoopSettings,
     requireSupportedHadoopS3Settings,
     requireSupportedS3FileIOProperties,
     requireGcsFileIOForGcsDataLocation,
@@ -833,14 +836,17 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
           Some(s"unsupported storage scheme: $scheme")
         } else if (!LocalStorageSchemes.contains(scheme) && !hasBucketAuthority(location)) {
           Some(s"$scheme data location has no bucket in its authority: $location")
+        } else if (ctx.objectStorageLayout.nonEmpty && !ObjectStorageLayoutSchemes.contains(
+            scheme)) {
+          Some(s"object storage layout is unsupported for $scheme:// data locations")
         } else if (scheme == "file") {
           localDataLocationRejection(location, ctx.fileIOHadoopConf)
         } else if (isS3Location(location)) {
           val keyStart = location.indexOf('/', location.indexOf(':') + 3)
           val key = if (keyStart < 0) "" else location.substring(keyStart)
           s3LocationRejection("data location", location, key).orElse {
-            ctx.writeLocationLayout.toOption.flatMap(_.objectStorage).flatMap(_.context).flatMap {
-              context => s3LocationRejection("object storage context", context, s"/$context/")
+            ctx.objectStorageLayout.flatMap(_.context).flatMap { context =>
+              s3LocationRejection("object storage context", context, s"/$context/")
             }
           }
         } else {

@@ -1954,7 +1954,7 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
     }
   }
 
-  test("gs data location under ResolvingFileIO is judged by the resolved delegate") {
+  test("gs data location under ResolvingFileIO requires the default layout and a GCSFileIO") {
     // ResolvingFileIO (the REST catalog default) instantiates GCSFileIO for gs:// when the GCS
     // client libraries are present and HadoopFileIO otherwise; the expectation follows whichever
     // this classpath yields.
@@ -1973,15 +1973,17 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
         s"spark.sql.catalog.$resolvingCat.type" -> "hadoop",
         s"spark.sql.catalog.$resolvingCat.warehouse" -> warehouseDir.getAbsolutePath,
         s"spark.sql.catalog.$resolvingCat.io-impl" -> classOf[ResolvingFileIO].getName) {
-        spark.sql(s"""
-          CREATE TABLE $resolvingCat.$ns.gs_resolving (
-            id INT,
-            region STRING,
-            amount DOUBLE
-          ) USING iceberg
-          TBLPROPERTIES ('write.data.path'='$location')
-        """)
-        val writeExec = planInsertWriteExec(s"$resolvingCat.$ns.gs_resolving")
+        def planWrite(name: String, objectStorage: Boolean): IcebergWriteExec = {
+          val table = s"$resolvingCat.$ns.$name"
+          spark.sql(s"""
+            CREATE TABLE $table (id INT, region STRING, amount DOUBLE) USING iceberg
+            TBLPROPERTIES ('write.data.path'='$location',
+              'write.object-storage.enabled'='$objectStorage')
+          """)
+          planInsertWriteExec(table)
+        }
+
+        val writeExec = planWrite("gs_resolving", objectStorage = false)
         delegate match {
           case Some(cls) if cls.getName == IcebergReflection.ClassNames.GCS_FILE_IO =>
             val support = CometIcebergNativeWrite.getSupportLevel(writeExec)
@@ -1993,6 +1995,11 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
           case None =>
             assertUnsupportedContains(writeExec, "gs_resolving", "gs://", "could not resolve")
         }
+
+        assertUnsupportedContains(
+          planWrite("gs_object_storage", objectStorage = true),
+          "gs_object_storage",
+          "object storage layout is unsupported for gs:// data locations")
       }
     }
   }
