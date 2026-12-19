@@ -271,6 +271,17 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
     }
   }
 
+  test("object storage write accepts an absolute file root containing a space") {
+    withDetectionCatalog { warehouse =>
+      val root = s"file:${new File(warehouse, "object data").getAbsolutePath}"
+      createTable(
+        "absolute_root_with_space",
+        partitionSpec = "",
+        properties = Some(s"'write.object-storage.enabled'='true', 'write.data.path'='$root'"))
+      assertSupportLevelIs[Compatible]("absolute_root_with_space")
+    }
+  }
+
   test("object storage write verifies the pre-1.11 SerializableTable location layout") {
     assume(!icebergVersionAtLeast(1, 11), "Iceberg 1.11+ serializes the live provider")
     withObjectStorageDetectionCatalog { probeCatalog =>

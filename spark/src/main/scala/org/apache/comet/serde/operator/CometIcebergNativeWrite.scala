@@ -844,12 +844,10 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
         }
     }
 
-  private def isAbsoluteLocalRoot(location: String): Boolean = {
+  private def isAbsoluteLocalRoot(location: String): Boolean =
     if (location.startsWith("file:")) {
-      val uri = new java.net.URI(location)
-      uri.getRawAuthority == null && Option(uri.getRawPath).exists(_.startsWith("/"))
+      location.startsWith("file:/") && !hasBucketAuthority(location)
     } else location.startsWith("/")
-  }
 
   private def s3LocationRejection(part: String, raw: String, path: String): Option[String] =
     if (raw.exists(c => c == '?' || c == '#')) {
@@ -1473,7 +1471,11 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
     // includes SparkCatalog's catalog-specific `hadoop.*` overrides.
     val writeHadoopConf =
       effectiveHadoopConf(op, table, op.session.sessionState.newHadoopConf())
-    val dataUri = new java.net.URI(dataLocation)
+    // Local Hadoop options depend only on the scheme. The writer and HadoopFileIO use the
+    // original path, which can contain unescaped characters such as spaces.
+    val dataUri =
+      if (storageScheme(dataLocation) == "file") java.net.URI.create("file:/")
+      else new java.net.URI(dataLocation)
     // Promote the data bucket's per-bucket `fs.s3a.bucket.<b>.*` settings to global, mirroring the
     // scan path: iceberg-rust's pinned S3 parser reads only global `s3.*`. Only an S3-family data
     // location yields a bucket (None for a local/GCS/OSS write, which needs no promotion).

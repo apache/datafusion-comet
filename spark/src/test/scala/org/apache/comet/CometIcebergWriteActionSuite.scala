@@ -3763,6 +3763,25 @@ class CometIcebergWriteActionSuite
     }
   }
 
+  test("native acceleration: object storage writes to an absolute file root with a space") {
+    assumeNativeAcceleration()
+    withIcebergCatalog { warehouse =>
+      val dataDir = new File(warehouse, "object data")
+      val root = s"file:${dataDir.getAbsolutePath}"
+      val name = "object_root_with_space"
+      createTable(
+        name,
+        partitionSpec = "PARTITIONED BY (region)",
+        properties = Some(s"'write.object-storage.enabled'='true', 'write.data.path'='$root'"))
+
+      assertNativeWriteEngages(name, Seq(1, 2)) {
+        spark.sql(s"INSERT INTO $catalog.$ns.$name VALUES (1, 'us', 1.0), (2, 'jp', 2.0)")
+      }
+      assertObjectStoragePaths(name)
+      assert(parquetFiles(dataDir).nonEmpty)
+    }
+  }
+
   test(
     "native acceleration: object storage hashes Java partition renderings for primitive types") {
     assumeNativeAcceleration()
