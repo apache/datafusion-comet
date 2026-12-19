@@ -303,7 +303,7 @@ FILTERS = {
         "!spark/src/main/spark-4.3/**",
         "!spark/src/main/scala/org/apache/comet/GenerateDocs.scala",
         "spark/pom.xml",
-        "dev/diffs/4.2.0.diff",
+        "dev/diffs/4.2.1.diff",
         "pom.xml",
         "rust-toolchain.toml",
         ".github/workflows/ci.yml",

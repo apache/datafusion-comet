@@ -590,7 +590,7 @@ jobs:
     uses: ./.github/workflows/spark_sql_test_reusable.yml
     with:
       spark-short: '4.2'
-      spark-full: '4.2.0'
+      spark-full: '4.2.1'
       java: 17
 
   iceberg_1_9:
