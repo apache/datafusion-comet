@@ -249,9 +249,14 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
 
   test("object storage write requires an absolute local root") {
     withDetectionCatalog { warehouse =>
-      Seq("relative/data", "相對/data", "file:relative/data", "file://host/data").zipWithIndex
+      Seq(
+        "relative/data",
+        "相對/data",
+        "file:relative/data",
+        "file://host/data",
+        "//host/data").zipWithIndex
         .foreach { case (root, i) =>
-          val name = s"relative_root_$i"
+          val name = s"invalid_root_$i"
           createTable(
             name,
             partitionSpec = "",
