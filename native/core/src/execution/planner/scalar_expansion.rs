@@ -192,19 +192,14 @@ impl PhysicalPlanner {
     /// along with the scalars it takes, and those are measured in turn. A scalar that fails to
     /// evaluate counts nothing, so that its error surfaces where Spark's would, at execution.
     fn scalar_bytes(&self, expr: &Arc<dyn PhysicalExpr>, used: Use, schema: &Schema) -> usize {
-        // Two rows, so that a kernel that expands its scalar arguments returns an array.
-        let Ok(two_rows) = RecordBatch::try_new_with_options(
-            Arc::new(Schema::empty()),
-            vec![],
-            &RecordBatchOptions::new().with_row_count(Some(2)),
-        ) else {
-            return 0;
-        };
-        match expr.evaluate(&two_rows) {
-            Ok(ColumnarValue::Scalar(value)) => match (used, value.to_array_of_size(1)) {
-                (Use::Expanded, Ok(array)) => offset_bytes(&array),
-                _ => 0,
-            },
+        match expr.evaluate(&two_rows()) {
+            Ok(ColumnarValue::Scalar(value)) => {
+                let own = match (used, value.to_array_of_size(1)) {
+                    (Use::Expanded, Ok(array)) => offset_bytes(&array),
+                    _ => 0,
+                };
+                own + self.batch_wide_bytes(expr, schema)
+            }
             Ok(ColumnarValue::Array(array)) if array.len() == 2 => {
                 let children = expr.children();
                 let expansions = children
@@ -217,6 +212,33 @@ impl PhysicalPlanner {
             _ => 0,
         }
     }
+
+    /// The bytes that the children of the scalar `expr` expand to the batch's length although
+    /// `expr` returns a scalar. A `CASE` whose rows all choose one branch returns that branch's
+    /// value, after evaluating its `WHEN` over the whole batch, which an `IN` can expand. A child
+    /// that returns an array ran over the batch and is measured; one that returns a scalar is
+    /// searched in turn, without counting its own value, since `expr` took it as computed once.
+    fn batch_wide_bytes(&self, expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> usize {
+        expr.children()
+            .into_iter()
+            .map(|child| match child.evaluate(&two_rows()) {
+                Ok(ColumnarValue::Array(_)) => self.scalar_bytes(child, Use::Expanded, schema),
+                Ok(ColumnarValue::Scalar(_)) => self.batch_wide_bytes(child, schema),
+                Err(_) => 0,
+            })
+            .sum()
+    }
+}
+
+/// An empty batch of two rows, so that a kernel that expands its scalar arguments returns an
+/// array.
+fn two_rows() -> RecordBatch {
+    RecordBatch::try_new_with_options(
+        Arc::new(Schema::empty()),
+        vec![],
+        &RecordBatchOptions::new().with_row_count(Some(2)),
+    )
+    .expect("a batch without columns takes any row count")
 }
 
 /// Whether an expression yields one value for a batch, computed at plan time, or a value per
@@ -528,6 +550,43 @@ mod tests {
         ));
         let expr = in_list(wide, vec![member, lit("b")], &false, &schema).unwrap();
         // The tested value, plus the member's one-byte value and the list it came from.
+        assert_eq!(bytes(expr), 256 * 1024 + 2);
+    }
+
+    #[test]
+    fn counts_what_a_constant_case_expands_in_its_when() {
+        use datafusion::common::ScalarValue;
+        use datafusion_comet_spark_expr::{
+            create_case_when, create_query_context_map, ListExtract,
+        };
+        let schema = schema();
+        let list =
+            ScalarValue::new_list_nullable(&[ScalarValue::Utf8(Some("a".into()))], &DataType::Utf8);
+        let member: Arc<dyn PhysicalExpr> = Arc::new(ListExtract::new(
+            lit(ScalarValue::List(list)),
+            lit(1),
+            None,
+            true,
+            false,
+            None,
+            create_query_context_map(),
+        ));
+        let when = in_list(
+            lit("x".repeat(256 * 1024)),
+            vec![member, lit("b")],
+            &false,
+            &schema,
+        )
+        .unwrap();
+        // Every row chooses ELSE, so the CASE returns 2 as a scalar, but only after its WHEN
+        // expanded the tested value to the batch's length.
+        let case = create_case_when(vec![(when, lit(-1i64))], Some(lit(2i64)), &schema).unwrap();
+        let k = Arc::new(datafusion::physical_expr::expressions::CastExpr::new(
+            col("k", &schema).unwrap(),
+            DataType::Int64,
+            None,
+        ));
+        let expr = binary(k, Operator::Eq, case, &schema).unwrap();
         assert_eq!(bytes(expr), 256 * 1024 + 2);
     }
 

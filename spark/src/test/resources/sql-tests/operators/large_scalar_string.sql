@@ -82,6 +82,13 @@ SELECT count(*) FROM range(0, 8192, 1, 1)
 WHERE (SELECT max(s) FROM test_large_scalar_wide) IN
   (element_at(array('a'), (SELECT CAST(min(k) + 1 AS INT) FROM test_large_scalar_ids)), 'b')
 
+-- a CASE without a column returns its branch as a constant, after its WHEN expanded the IN's value
+query
+SELECT count(*) FROM range(0, 8192, 1, 1)
+WHERE id = CASE WHEN (SELECT max(s) FROM test_large_scalar_wide) IN
+  (element_at(array('a'), (SELECT CAST(min(k) + 1 AS INT) FROM test_large_scalar_ids)), 'b')
+  THEN -1L ELSE 2L END
+
 -- a window under the aggregate emits its whole partition
 query
 SELECT sum(length(concat(repeat('x', 262144), CAST(tile AS STRING)))) FROM (SELECT ntile(2) OVER (ORDER BY id) AS tile FROM range(0, 8192, 1, 1))
