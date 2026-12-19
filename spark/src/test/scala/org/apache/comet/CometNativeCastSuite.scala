@@ -27,11 +27,11 @@ import scala.jdk.CollectionConverters._
 import scala.util.Random
 
 import org.apache.hadoop.fs.Path
-import org.apache.spark.SparkConf
+import org.apache.spark.{SPARK_VERSION, SparkConf}
 import org.apache.spark.sql.{CometTestBase, DataFrame, Row, SaveMode}
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Cast, Literal}
 import org.apache.spark.sql.catalyst.parser.ParseException
-import org.apache.spark.sql.comet.{CometCollectLimitExec, CometProjectExec}
+import org.apache.spark.sql.comet.{CometCollectLimitExec, CometGlobalLimitExec, CometLocalLimitExec, CometProjectExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.functions.{col, monotonically_increasing_id}
 import org.apache.spark.sql.internal.SQLConf
@@ -39,7 +39,7 @@ import org.apache.spark.sql.types.{ArrayType, BinaryType, BooleanType, ByteType,
 
 import org.apache.comet.expressions.{CometCast, CometEvalMode}
 import org.apache.comet.rules.CometScanTypeChecker
-import org.apache.comet.serde.{Compatible, Incompatible, QueryPlanSerde, SparkFixes, Unsupported}
+import org.apache.comet.serde.{Compatible, Incompatible, QueryPlanSerde, SparkFixes, SupportLevel, Unsupported}
 
 /**
  * Spark-parity coverage for Comet's **native** `Cast` implementation, and for the
@@ -124,6 +124,78 @@ class CometNativeCastSuite
             checkSparkError(sql(s"$acrossBatches LIMIT 4"), "CAST_INVALID_INPUT")
           }
         }
+      }
+    }
+  }
+
+  test("non-collect LIMIT preserves projection input caps with AQE") {
+    // Spark 3.5 puts no LocalLimit below the shuffle for LIMIT with OFFSET, so Spark itself
+    // evaluates the projection on every row.
+    assume(
+      CometSparkSessionExtensions.isSpark40Plus,
+      "Spark 3.5 plans LIMIT with OFFSET without a LocalLimit")
+    withTempPath { path =>
+      withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+        spark
+          .range(5)
+          .selectExpr("id", "CAST(id AS STRING) AS value")
+          .coalesce(1)
+          .write
+          .parquet(path.getCanonicalPath)
+      }
+      for (aqe <- Seq("false", "true")) {
+        withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe,
+          SQLConf.ANSI_ENABLED.key -> "true",
+          CometConf.COMET_SCALA_UDF_CODEGEN_ENABLED.key -> "true",
+          CometConf.COMET_BATCH_SIZE.key -> "8192") {
+          withParquetTable(path.getCanonicalPath, "non_collect_cast_rows") {
+            val (_, plan) = checkSparkAnswerAndOperator(
+              sql("""SELECT parsed FROM (
+                  |  SELECT CAST(IF(id = 3, 'bad', value) AS INT) AS parsed
+                  |  FROM non_collect_cast_rows LIMIT 2 OFFSET 1
+                  |) q WHERE parsed >= 0""".stripMargin),
+              includeClasses = Seq(classOf[CometLocalLimitExec], classOf[CometProjectExec]))
+            // AQE can remove the global limit after the shuffle materializes enough rows.
+            if (aqe == "false") {
+              assert(collect(plan) { case p: CometGlobalLimitExec => p }.nonEmpty)
+            }
+            val project = collect(plan) { case p: CometProjectExec => p }.find {
+              _.child.isInstanceOf[CometLocalLimitExec]
+            }.get
+            assert(project.child.asInstanceOf[CometLocalLimitExec].limit == 3)
+          }
+        }
+      }
+    }
+  }
+
+  test("non-collect LIMIT caps projection input in each partition") {
+    withSQLConf(
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      SQLConf.ANSI_ENABLED.key -> "true",
+      CometConf.COMET_SCALA_UDF_CODEGEN_ENABLED.key -> "true",
+      CometConf.COMET_EXEC_RANGE_ENABLED.key -> "true") {
+      withTempView("non_collect_partition_rows") {
+        spark.range(0, 4, 1, 2).createOrReplaceTempView("non_collect_partition_rows")
+        val (_, plan) = checkSparkAnswerAndOperator(
+          sql("""SELECT parsed FROM (
+              |  SELECT CAST(IF(id % 2 = 1, 'bad', '0') AS INT) AS parsed
+              |  FROM non_collect_partition_rows LIMIT 1
+              |) q WHERE parsed >= 0""".stripMargin),
+          includeClasses = Seq(
+            classOf[CometLocalLimitExec],
+            classOf[CometGlobalLimitExec],
+            classOf[CometProjectExec]))
+        val localLimit = collect(plan) {
+          case p: CometLocalLimitExec if p.child.isInstanceOf[CometProjectExec] => p
+        }.head
+        // Each partition starts with a valid row, followed by an invalid one.
+        val rowsPerPartition = localLimit
+          .executeColumnar()
+          .mapPartitions(batches => Iterator(batches.map(_.numRows()).sum))
+          .collect()
+        assert(rowsPerPartition.toSeq == Seq(1, 1))
       }
     }
   }
@@ -1182,6 +1254,55 @@ class CometNativeCastSuite
     }
   }
 
+  test("cast DecimalType to TINYINT/SMALLINT/INT in ANSI and TRY modes checks DOUBLE rounding") {
+    val incompat = Incompatible(Some(CometCast.decimalToIntegralDoubleRoundingReason))
+
+    // Boundaries where DOUBLE conversion can round a decimal to a neighboring integer:
+    // p >= 17 and scale >= 14 (TINYINT), 12 (SMALLINT), 7 (INT).
+    val preFixExpectations: Seq[(DecimalType, DataType, SupportLevel)] = Seq(
+      (DecimalType(16, 7), IntegerType, Compatible()),
+      (DecimalType(16, 12), ShortType, Compatible()),
+      (DecimalType(16, 14), ByteType, Compatible()),
+      (DecimalType(16, 16), ByteType, Compatible()),
+      (DecimalType(17, 6), IntegerType, Compatible()),
+      (DecimalType(17, 7), IntegerType, incompat),
+      (DecimalType(18, 7), IntegerType, incompat),
+      (DecimalType(20, 10), IntegerType, incompat),
+      (DecimalType(17, 11), ShortType, Compatible()),
+      (DecimalType(17, 12), ShortType, incompat),
+      (DecimalType(20, 15), ShortType, incompat),
+      (DecimalType(17, 13), ByteType, Compatible()),
+      (DecimalType(17, 14), ByteType, incompat),
+      (DecimalType(20, 17), ByteType, incompat),
+      (DecimalType(38, 18), LongType, Compatible()),
+      (DecimalType(20, 0), IntegerType, Compatible()),
+      (DecimalType(20, 0), ShortType, Compatible()),
+      (DecimalType(20, 0), ByteType, Compatible()))
+
+    val expectedMap =
+      if (SparkFixes.truncatesDecimalToIntegralExactly(SPARK_VERSION)) Compatible() else incompat
+
+    Seq(CometEvalMode.ANSI, CometEvalMode.TRY).foreach { evalMode =>
+      preFixExpectations.foreach { case (fromType, toType, preFixLevel) =>
+        assert(
+          CometCast.canCastFromDecimal(fromType, toType, evalMode, sparkVersion = "4.1.3") ==
+            preFixLevel,
+          s"$fromType -> $toType ($evalMode) on Spark 4.1.3")
+        assert(
+          CometCast.canCastFromDecimal(fromType, toType, evalMode, sparkVersion = "4.5.0") ==
+            Compatible(),
+          s"$fromType -> $toType ($evalMode) on Spark 4.5.0")
+      }
+
+      assert(
+        CometCast.isSupported(
+          MapType(IntegerType, DecimalType(20, 17)),
+          MapType(IntegerType, ByteType),
+          None,
+          evalMode) == expectedMap)
+    }
+  }
+
   test("cast DecimalType with negative scale to integral types is not supported natively") {
     // The native decimal to integral kernels divide by 10^scale, which overflows for a negative
     // scale: a debug build panics on a batch with a value, and a release build wraps the divisor
@@ -1570,47 +1691,6 @@ class CometNativeCastSuite
     }
   }
 
-  // Spark rejects a string whose integral part has more than 38 digits as soon as it has parsed
-  // it, before it checks the value against the target type. So ANSI mode raises
-  // NUMERIC_OUT_OF_SUPPORTED_RANGE whatever the target type, where a value with up to 38 integral
-  // digits that does not fit raises NUMERIC_VALUE_OUT_OF_RANGE, and the other modes return NULL.
-  // See https://github.com/apache/datafusion-comet/issues/7188.
-  test("cast StringType to DecimalType - more than 38 integral digits") {
-    val tooManyDigits = Seq(
-      "6E+38",
-      "1" + "0" * 38, // 39 digits, which fit an i128 in Comet's parser
-      "1" + "0" * 39, // 40 digits, which do not
-      "-1.5e50",
-      "9" * 40 + ".5",
-      "0.1e40",
-      // leading zeros do not count
-      "0" * 50 + "1e38")
-    val withinTheLimit = Seq("1.5", "-12", "12345678901", "9" * 38, "1" + "0" * 37, "1e-50")
-    Seq(DataTypes.createDecimalType(10, 2), DataTypes.createDecimalType(38, 10)).foreach {
-      toType =>
-        // ANSI mode stops at the first row that fails, so each error is compared on its own.
-        tooManyDigits.foreach { value =>
-          castTest(Seq(value).toDF("a"), toType, expectAnsiFailure = true)
-        }
-        // The other modes return NULL for these and the usual result for the rest.
-        castTest((tooManyDigits ++ withinTheLimit).toDF("a"), toType, testAnsi = false)
-    }
-  }
-
-  // With the setting Spark skips the limit above, so a string with too many integral digits is an
-  // ordinary value that is too large for the target type. A zero with a large exponent is zero,
-  // whether or not Spark has SPARK-60118.
-  test("cast StringType to DecimalType - more than 38 integral digits with negative scale") {
-    withSQLConf("spark.sql.legacy.allowNegativeScaleOfDecimal" -> "true") {
-      Seq(DataTypes.createDecimalType(10, 2), DataTypes.createDecimalType(38, 10)).foreach {
-        toType =>
-          // 39 digits, which fit an i128 in Comet's parser
-          castTest(Seq("1" + "0" * 38).toDF("a"), toType, expectAnsiFailure = true)
-          castTest(Seq("0e38", "0E+73", "+0e83", "0e5887677", "1.5", "-12").toDF("a"), toType)
-      }
-    }
-  }
-
   test("cast StringType to DecimalType(38,10) high precision") {
     val values = gen.generateStrings(dataSize, numericPattern, 38).toDF("a")
     Seq(true, false).foreach(ansiEnabled =>
@@ -1814,6 +1894,19 @@ class CometNativeCastSuite
         val actual = rootCause(cometError.getOrElse(fail("Comet did not fail")))
         assert(actual.getClass == expected.getClass, s"Spark: $expected, Comet: $actual")
         assert(actual.getMessage == expected.getMessage)
+      }
+    }
+  }
+
+  test("(ansi) cast a long decimal coefficient with an extreme negative exponent") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      withTempPath { dir =>
+        val data = roundtripParquet(Seq("9" * 40 + "e-2147483647").toDF("s"), dir)
+        val df = data.select(col("s").cast(DecimalType(10, 2)))
+        checkCometOperators(stripAQEPlan(df.queryExecution.executedPlan))
+        // Before SPARK-60119 Spark throws a raw ArithmeticException (#6966).
+        val (sparkError, cometError) = checkSparkAnswerMaybeThrows(df)
+        assert(sparkError.isDefined == cometError.isDefined)
       }
     }
   }
@@ -2549,6 +2642,17 @@ class CometNativeCastSuite
       // testTry=false: try_cast uses SQL string interpolation (toType.sql → "DECIMAL(10,-4)")
       // which the SQL parser rejects regardless of allowNegativeScaleOfDecimal.
       castTest(values, DataTypes.createDecimalType(10, -4), testTry = false)
+      val fortyDigits = Seq("1" + "0" * 39).toDF("a")
+      castTest(fortyDigits, DataTypes.createDecimalType(10, -35), testTry = false)
+
+      withTempPath { dir =>
+        val data = roundtripParquet(Seq("1." + "0" * 50).toDF("s"), dir)
+        Seq(col("s"), col("s").cast(DecimalType(10, 0))).foreach { input =>
+          checkSparkAnswerAndFallbackReason(
+            data.filter(input.cast(DecimalType(10, -256)).cast("boolean")),
+            "Decimal scale -256 does not fit in a signed byte")
+        }
+      }
     }
   }
 

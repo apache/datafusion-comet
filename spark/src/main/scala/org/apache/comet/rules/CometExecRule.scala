@@ -21,13 +21,15 @@ package org.apache.comet.rules
 
 import java.util.concurrent.ConcurrentHashMap
 
+import scala.annotation.tailrec
 import scala.collection.mutable.ListBuffer
 import scala.jdk.CollectionConverters._
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Expression, SortOrder}
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateMode, Final, Partial, PartialMerge}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateMode, Final, Partial, PartialMerge}
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.util.sideBySide
@@ -52,7 +54,7 @@ import org.apache.spark.sql.execution.datasources.v2.json.JsonScan
 import org.apache.spark.sql.execution.datasources.v2.parquet.ParquetScan
 import org.apache.spark.sql.execution.datasources.v2.text.TextScan
 import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, BroadcastExchangeLike, Exchange, ReusedExchangeExec, ShuffleExchangeExec, ShuffleExchangeLike}
-import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec, BroadcastNestedLoopJoinExec, CartesianProductExec, ShuffledHashJoinExec, SortMergeJoinExec}
+import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec, BroadcastNestedLoopJoinExec, CartesianProductExec, HashJoin, ShuffledHashJoinExec, SortMergeJoinExec}
 import org.apache.spark.sql.execution.window.{WindowExec, WindowExecBase}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -60,13 +62,28 @@ import org.apache.spark.sql.types._
 import org.apache.comet.{CometConf, CometExplainInfo, ConfigEntry, ExtendedExplainInfo}
 import org.apache.comet.CometConf.{COMET_SPARK_TO_ARROW_ENABLED, COMET_SPARK_TO_ARROW_SUPPORTED_OPERATOR_LIST}
 import org.apache.comet.CometSparkSessionExtensions._
-import org.apache.comet.rules.CometExecRule.allExecs
+import org.apache.comet.rules.CometExecRule.{allExecs, copyLogicalLinks, LeafConversionConfig}
 import org.apache.comet.serde._
 import org.apache.comet.serde.OperatorOuterClass.Operator
 import org.apache.comet.serde.operator._
 import org.apache.comet.shims.{CometTypeShim, ShimCometMergeRows, ShimCometStreaming, ShimCometWindowGroupLimit, ShimSubqueryBroadcast}
 
 object CometExecRule {
+
+  // setLogicalLink promotes an inherited link to a direct link and also rewrites descendants.
+  private[rules] def copyLogicalLinks(
+      from: SparkPlan,
+      to: SparkPlan,
+      clearMissing: Boolean): Unit = {
+    if (from ne to) {
+      def copyTag(tag: TreeNodeTag[LogicalPlan]): Unit = from.getTagValue(tag) match {
+        case Some(plan) => to.setTagValue(tag, plan)
+        case None => if (clearMissing) to.unsetTagValue(tag)
+      }
+      copyTag(SparkPlan.LOGICAL_PLAN_TAG)
+      copyTag(SparkPlan.LOGICAL_PLAN_INHERITED_TAG)
+    }
+  }
 
   /**
    * Whether `scan` reads a relation stored in Comet's cache format. Comet's serializer stores
@@ -199,6 +216,24 @@ object CometExecRule {
       "file can hold bytes that are not valid UTF-8"
 
   /**
+   * The `spark.comet.convert` config of a leaf operator that has one of its own and is not a file
+   * scan. File scans have a config per format, and `CometScanRule` records why it does not scan
+   * them natively.
+   */
+  private[rules] object LeafConversionConfig {
+    def unapply(op: SparkPlan): Option[ConfigEntry[Boolean]] = op match {
+      case _: RangeExec => Some(CometConf.COMET_CONVERT_FROM_RANGE_ENABLED)
+      case _: InMemoryTableScanExec => Some(CometConf.COMET_CONVERT_FROM_IN_MEMORY_CACHE_ENABLED)
+      // Spark plans a OneRowRelation as an RDDScanExec before 4.1, so this precedes that case.
+      case _ if ShimCometOneRowRelation.isOneRowRelation(op) =>
+        Some(CometConf.COMET_CONVERT_FROM_ONE_ROW_RELATION_ENABLED)
+      case _: RDDScanExec => Some(CometConf.COMET_CONVERT_FROM_RDD_ENABLED)
+      case _: RowDataSourceScanExec => Some(CometConf.COMET_CONVERT_FROM_ROW_DATA_SOURCE_ENABLED)
+      case _ => None
+    }
+  }
+
+  /**
    * Tag set on a scan leaf that sits on a broadcast join's build side. When
    * `spark.comet.convert.broadcastBuildSide.enabled` is on, such a scan is bridged to Arrow with
    * `CometSparkToColumnarExec` even when the general sparkToColumnar path is off, so the build
@@ -208,6 +243,41 @@ object CometExecRule {
    */
   val BROADCAST_BUILD_SIDE_TAG: org.apache.spark.sql.catalyst.trees.TreeNodeTag[Unit] =
     org.apache.spark.sql.catalyst.trees.TreeNodeTag[Unit]("comet.broadcastBuildSideLeaf")
+
+  /**
+   * Tag set on a shuffled hash join whose output order no operator above it relies on. The
+   * spilling join emits the rows of spilled buckets after the others, so its serde runs a join
+   * that Spark reports an output order for with spilling only when it carries this tag. See
+   * `tagJoinsWhoseOrderIsUnused`.
+   */
+  val JOIN_ORDER_UNUSED_TAG: org.apache.spark.sql.catalyst.trees.TreeNodeTag[Unit] =
+    org.apache.spark.sql.catalyst.trees.TreeNodeTag[Unit]("comet.joinOrderUnused")
+
+  /**
+   * Aggregate functions whose result does not depend on the order of their input rows. Any other
+   * aggregate, including a new or user-defined one, is taken to read its input in order.
+   */
+  val ORDER_INSENSITIVE_AGGREGATES: Set[String] = Set(
+    "Count",
+    "Sum",
+    "Average",
+    "Min",
+    "Max",
+    "BitAndAgg",
+    "BitOrAgg",
+    "BitXorAgg",
+    "StddevPop",
+    "StddevSamp",
+    "VariancePop",
+    "VarianceSamp",
+    "Corr",
+    "CovPopulation",
+    "CovSample",
+    "Kurtosis",
+    "Skewness",
+    "Percentile",
+    "HyperLogLogPlusPlus",
+    "BloomFilterAggregate")
 }
 
 /**
@@ -758,7 +828,7 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
     }
 
     plan.transformUp { case op =>
-      val converted = convertNode(limitCollectProjectionInput(refreshStaleShuffleScans(op)))
+      val converted = convertNode(limitProjectionInput(refreshStaleShuffleScans(op)))
       // Replace SubqueryBroadcastExec with CometSubqueryBroadcastExec in DPP expressions
       // when the broadcast child has a Comet plan underneath. This enables exchange reuse
       // between the DPP subquery and the join's CometBroadcastExchangeExec because both
@@ -779,41 +849,61 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
   }
 
   /**
-   * Spark's collect limit consumes at most `limit` rows per partition, but a native projection
-   * evaluates its whole input batch before that limit can stop reading. Limit the projection's
-   * input first so an expression on an unconsumed row cannot raise an error. Keep the outer
-   * limit: it still combines partitions and drops OFFSET rows, which Spark evaluates before
-   * dropping.
+   * Spark's limits stop consuming rows, but a Comet limit slices a projection's output after the
+   * whole input batch has been evaluated. Cap the projection's input first so expressions on
+   * unconsumed rows cannot raise an error. The cap includes the OFFSET prefix; the outer limit
+   * still applies the offset and, for collect/global limits, preserves the single-partition
+   * result. Keep local limits too, preserving their plan shape and AQE links.
    *
-   * Only handle an immediately adjacent native projection. A filter or join between the limit and
-   * projection can require more input rows, and a blocking operator must consume its input.
-   * Non-collect LocalLimit/GlobalLimit plans can still evaluate a projection before limiting its
-   * output. That preexisting gap and throwing filter predicates are tracked separately in
+   * A generator evaluates its argument over the whole batch the same way. It is capped at the
+   * input rows that yield the limit's rows when it emits a known minimum per input row, along
+   * with a projection right below it.
+   *
+   * Only handle an immediately adjacent projection or generator. A filter or join between the
+   * limit and projection can require more input rows, and a blocking operator must consume its
+   * input. Throwing filter predicates and other partial-consumption gaps remain tracked in
    * https://github.com/apache/datafusion-comet/issues/7147.
    */
-  private def limitCollectProjectionInput(op: SparkPlan): SparkPlan = op match {
-    case limit: CollectLimitExec if limit.limit >= 0 =>
-      def capProjection(project: SparkPlan, original: SparkPlan): Option[SparkPlan] = {
-        val input = project.children.head
+  private def limitProjectionInput(op: SparkPlan): SparkPlan = {
+    val rows = op match {
+      case limit: CollectLimitExec => limit.limit
+      case limit: LocalLimitExec => limit.limit
+      case limit: GlobalLimitExec => limit.limit
+      case _ => -1
+    }
+    if (rows < 0) {
+      op
+    } else {
+      def capInput(
+          node: SparkPlan,
+          original: SparkPlan,
+          handler: CometOperatorSerde[_],
+          inputRows: Int,
+          capProjectionBelow: Boolean = false): Option[SparkPlan] = {
+        val input = node.children.head
         val cap = input match {
-          case bounded: CometLocalLimitExec if bounded.limit <= limit.limit => Some(bounded)
-          case _ => convertToComet(LocalLimitExec(limit.limit, input), CometLocalLimitExec)
+          case bounded: CometLocalLimitExec if bounded.limit <= inputRows => Some(bounded)
+          case _ =>
+            val limit = LocalLimitExec(inputRows, input)
+            convertToComet(
+              if (capProjectionBelow) limitProjectionInput(limit) else limit,
+              CometLocalLimitExec)
         }
         for {
           bounded <- cap
-          rebuilt <- convertToComet(original.withNewChildren(Seq(bounded)), CometProjectExec)
+          rebuilt <- convertToComet(original.withNewChildren(Seq(bounded)), handler)
         } yield {
-          // AQE can link the current projection to a materialized logical query stage.
+          // AQE can link the current node to a materialized logical query stage.
           // Its originalPlan may have an older link; preserve the current direct/inherited tags.
-          Seq(SparkPlan.LOGICAL_PLAN_TAG, SparkPlan.LOGICAL_PLAN_INHERITED_TAG).foreach { tag =>
-            project.getTagValue(tag).foreach(rebuilt.setTagValue(tag, _))
-          }
+          copyLogicalLinks(node, rebuilt, clearMissing = false)
           rebuilt
         }
       }
+      def capProjection(project: SparkPlan, original: SparkPlan): Option[SparkPlan] =
+        capInput(project, original, CometProjectExec, rows)
 
-      limit.child match {
-        case project: CometProjectExec =>
+      (op, op.children) match {
+        case (_, Seq(project: CometProjectExec)) =>
           // Selecting or renaming columns cannot throw. Keep Project -> Filter adjacent so
           // native planning can prune columns used only by the filter's predicate.
           val onlyColumns = project.projectList.forall {
@@ -821,27 +911,45 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
             case _ => false
           }
           val alreadyCapped = project.child match {
-            case cap: CometLocalLimitExec => cap.limit <= limit.limit
+            case cap: CometLocalLimitExec => cap.limit <= rows
             case _ => false
           }
           if (onlyColumns || alreadyCapped) {
             op
           } else {
             capProjection(project, project.originalPlan)
-              .map(rebuilt => limit.withNewChildren(Seq(rebuilt)))
+              .map(rebuilt => op.withNewChildren(Seq(rebuilt)))
               .getOrElse(op)
           }
-        case project: ProjectExec =>
+        case (_, Seq(generate: CometExplodeExec)) =>
+          // A generator that emits at least `k` rows for every input row needs only
+          // `ceil(rows / k)` of them. One that can emit none for a row cannot be capped.
+          val original = generate.originalPlan.asInstanceOf[GenerateExec]
+          CometExplodeExec
+            .minRowsPerInputRow(original)
+            .map(k => ((rows.toLong + k - 1) / k).toInt)
+            .filter(inputRows =>
+              generate.child match {
+                case cap: CometLocalLimitExec => cap.limit > inputRows
+                case _ => true
+              })
+            .flatMap { inputRows =>
+              // A projection right below the generator is evaluated over the same rows.
+              capInput(generate, original, CometExplodeExec, inputRows, capProjectionBelow = true)
+            }
+            .map(rebuilt => op.withNewChildren(Seq(rebuilt)))
+            .getOrElse(op)
+        case (limit: CollectLimitExec, Seq(project: ProjectExec)) =>
           // The date guard stays in place until both the cap and projection convert. This
           // candidate excludes other lazy consumers and guarded producers below the projection.
           MakeDateEvaluation
-            .collectLimitProjection(project, limit.limit)
+            .collectLimitProjection(project, rows)
             .flatMap(candidate => capProjection(candidate, candidate))
             .map(rebuilt => MakeDateEvaluation.withCappedProjection(limit, rebuilt))
             .getOrElse(op)
         case _ => op
       }
-    case _ => op
+    }
   }
 
   /**
@@ -1055,6 +1163,14 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
       case _ =>
     }
 
+  @tailrec
+  private def stageWraps(stage: LogicalQueryStage, original: LogicalPlan): Boolean =
+    stage.logicalPlan match {
+      case plan if plan eq original => true
+      case nested: LogicalQueryStage => stageWraps(nested, original)
+      case _ => false
+    }
+
   override def apply(plan: SparkPlan): SparkPlan = {
     val newPlan = _apply(plan)
     if (showTransformations && !newPlan.fastEquals(plan)) {
@@ -1150,9 +1266,10 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
     } else {
       val planWithDateEvaluation = MakeDateEvaluation.preserve(plan)
       preserveCollectMetricsRowConsumption(planWithDateEvaluation)
-      // The rewrite removes the sorts of each join it converts, so put back any sort a kept
-      // operator above still needs. This runs before transform(), which converts the sorts it
-      // adds like any other SortExec.
+      // The rewrite removes the sorts of each join it converts, so undo it for a join whose
+      // order a kept operator above still needs, or else sort for that operator. This runs
+      // before transform(), which converts the sort-merge joins and sorts it adds like any
+      // other.
       val planWithJoinRewritten = if (CometConf.COMET_FORCE_SHJ.get()) {
         RewriteJoin.restoreRequiredOrdering(planWithDateEvaluation.transformUp { case p =>
           if (MakeDateEvaluation.reason(p).isDefined) p else RewriteJoin.rewrite(p, conf)
@@ -1170,6 +1287,10 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
       // Tag leaves on broadcast join build sides so shouldApplySparkToColumnar can bridge an
       // unsupported build-side scan (e.g. ORC) to Arrow and let the join run natively (#6008).
       tagBroadcastBuildSideLeaves(planWithJoinRewritten)
+
+      // Tag shuffled hash joins whose output order nothing above relies on, so that they can
+      // spill even when Spark reports an order for them.
+      tagJoinsWhoseOrderIsUnused(planWithJoinRewritten)
 
       var transformed = transform(planWithJoinRewritten)
       // A build-side bridge is only worth keeping when its broadcast join went native. Where the
@@ -1205,52 +1326,33 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
 
       // Set up logical links
       newPlan = newPlan.transform {
-        case op: CometExec
-            if op
-              .getTagValue(SparkPlan.LOGICAL_PLAN_TAG)
-              .exists(_.isInstanceOf[LogicalQueryStage]) =>
-          // AQE replanning reuses this physical root and links it to the current logical stage.
-          // originalPlan can still point to a subtree hidden inside that logical leaf, which
-          // AQE cannot replace in the current logical plan. Only preserve a direct stage link,
-          // not a link inherited from an ancestor.
-          // On the ordinary exchange path, the exchange itself is behind a QueryStageExec
-          // leaf and is not visited by this transform.
-          // Spark 4.1.3 returns the existing root in LogicalQueryStageStrategy and then calls
-          // setLogicalLink from SparkStrategies.plan:
+        case op: CometExec =>
+          // Spark reuses the physical root and links it directly to the current AQE stage.
+          // A descendant can inherit that stage if it wraps the descendant's original node.
+          // AQE replaces the linked node by identity. A stale link leaves the plan unchanged.
           // scalastyle:off line.size.limit
           // https://github.com/apache/spark/blob/v4.1.3/sql/core/src/main/scala/org/apache/spark/sql/execution/adaptive/LogicalQueryStageStrategy.scala#L64-L65
           // https://github.com/apache/spark/blob/v4.1.3/sql/core/src/main/scala/org/apache/spark/sql/execution/SparkStrategies.scala#L78-L87
+          // https://github.com/apache/spark/blob/v4.1.3/sql/core/src/main/scala/org/apache/spark/sql/execution/adaptive/AdaptiveSparkPlanExec.scala#L778-L783
           // scalastyle:on line.size.limit
-          op
-        case op: CometExec =>
-          if (op.originalPlan.logicalLink.isEmpty) {
-            op.unsetTagValue(SparkPlan.LOGICAL_PLAN_TAG)
-            op.unsetTagValue(SparkPlan.LOGICAL_PLAN_INHERITED_TAG)
-          } else {
-            op.originalPlan.logicalLink.foreach(op.setLogicalLink)
+          val keepStage = op.logicalLink.exists {
+            case stage: LogicalQueryStage =>
+              // logicalLink prefers the direct tag, so if present it points to this stage.
+              op.getTagValue(SparkPlan.LOGICAL_PLAN_TAG).isDefined ||
+              op.originalPlan.logicalLink.exists(stageWraps(stage, _))
+            case _ => false
+          }
+          if (!keepStage) {
+            copyLogicalLinks(op.originalPlan, op, clearMissing = true)
           }
           op
         case op: CometShuffleExchangeExec =>
-          // Original Spark shuffle exchange operator might have empty logical link.
-          // But the `setLogicalLink` call above on downstream operator of
-          // `CometShuffleExchangeExec` will set its logical link to the downstream
-          // operators which cause AQE behavior to be incorrect. So we need to unset
-          // the logical link here.
-          if (op.originalPlan.logicalLink.isEmpty) {
-            op.unsetTagValue(SparkPlan.LOGICAL_PLAN_TAG)
-            op.unsetTagValue(SparkPlan.LOGICAL_PLAN_INHERITED_TAG)
-          } else {
-            op.originalPlan.logicalLink.foreach(op.setLogicalLink)
-          }
+          // An exchange without an original logical link can inherit an unrelated one from
+          // its parent. Clear it so AQE does not associate the exchange with that parent.
+          copyLogicalLinks(op.originalPlan, op, clearMissing = true)
           op
-
         case op: CometBroadcastExchangeExec =>
-          if (op.originalPlan.logicalLink.isEmpty) {
-            op.unsetTagValue(SparkPlan.LOGICAL_PLAN_TAG)
-            op.unsetTagValue(SparkPlan.LOGICAL_PLAN_INHERITED_TAG)
-          } else {
-            op.originalPlan.logicalLink.foreach(op.setLogicalLink)
-          }
+          copyLogicalLinks(op.originalPlan, op, clearMissing = true)
           op
       }
 
@@ -1345,9 +1447,13 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
       // skip a function's arguments (see `QueryPlanSerde.canShortCircuitNulls`). Spark's
       // generated code for an aggregate shares them whatever
       // spark.sql.subexpressionElimination.enabled says, and other operators only when it is on.
+      // Only a project shares however Spark runs it, unless the factory mode is NO_CODEGEN. A
+      // filter in whole-stage code does not through Spark 4.1, and an aggregate's expressions
+      // mix its functions' inputs, which share, with its results.
       val nativeOp = QueryPlanSerde.withSharedSubexpressions(
         op.expressions,
-        alwaysShared = op.isInstanceOf[BaseAggregateExec]) {
+        alwaysShared = op.isInstanceOf[BaseAggregateExec],
+        certain = op.isInstanceOf[ProjectExec]) {
         if (op.children.nonEmpty && op.children.forall(_.isInstanceOf[CometNativeExec])) {
           val childOp = op.children.map(_.asInstanceOf[CometNativeExec].nativeOp)
           childOp.foreach(builder.addChildren)
@@ -1654,16 +1760,14 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
             case _: TextScan => shouldConvertTextScan(conf, op)
             case _ => shouldBridgeUnsupportedScan(conf, op)
           }
-        case _: RangeExec =>
-          isConversionEnabled(conf, op, CometConf.COMET_CONVERT_FROM_RANGE_ENABLED)
-        case _: InMemoryTableScanExec =>
-          isConversionEnabled(conf, op, CometConf.COMET_CONVERT_FROM_IN_MEMORY_CACHE_ENABLED)
-        case _ if ShimCometOneRowRelation.isOneRowRelation(op) =>
-          isConversionEnabled(conf, op, CometConf.COMET_CONVERT_FROM_ONE_ROW_RELATION_ENABLED)
-        case _: RDDScanExec =>
-          isConversionEnabled(conf, op, CometConf.COMET_CONVERT_FROM_RDD_ENABLED)
-        case _: RowDataSourceScanExec =>
-          isConversionEnabled(conf, op, CometConf.COMET_CONVERT_FROM_ROW_DATA_SOURCE_ENABLED)
+        case LeafConversionConfig(entry) =>
+          isConversionEnabled(conf, op, entry) || {
+            withFallbackReason(
+              op,
+              s"Conversion of ${op.nodeName} to Arrow is disabled. " +
+                s"Set ${entry.key}=true to enable it.")
+            false
+          }
         // other leaf nodes
         case _: LeafExecNode =>
           isSparkToArrowEnabled(conf, op)
@@ -1672,6 +1776,10 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
           false
       }
     } else {
+      op match {
+        case LeafConversionConfig(_) => withFallbackReasons(op, fallbackReasons.toSet)
+        case _ =>
+      }
       false
     }
   }
@@ -1746,6 +1854,77 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
   private def isBroadcastBuildSideLeaf(op: SparkPlan): Boolean =
     broadcastBuildSideBridgeEnabled &&
       op.getTagValue(CometExecRule.BROADCAST_BUILD_SIDE_TAG).isDefined
+
+  /**
+   * Tags each shuffled hash join whose output order no operator above it relies on. A join
+   * reports its streamed side's order, for example when it probes the sorted output of a
+   * sort-merge join below it, but that order matters only if an operator above uses it. One does
+   * if it requires a child ordering, which `EnsureRequirements` may have left without a sort
+   * because the order already satisfied it, or if the order reaches the root of the plan, whose
+   * output order a query relies on once `RemoveRedundantSorts` has dropped a sort that the order
+   * satisfied. Only an operator that keeps its input's order without reading it passes the
+   * question on to its child: a project, a filter, an expand, a union, a row or columnar
+   * transition, and the streamed side of a hash join. Only an operator that cannot see its
+   * input's order ends it: an exchange, an operator that sorts its input itself, the build side
+   * of a hash join, and a hash aggregate none of whose functions depends on the order of its
+   * input. Any other operator is taken to read its input in order, because it may: one that
+   * reports no order, such as `mapPartitions` or a limit, can still consume rows in the order a
+   * sort that `RemoveRedundantSorts` dropped promised. A tag left by an earlier pass is cleared
+   * if the order is relied on now.
+   */
+  private def tagJoinsWhoseOrderIsUnused(plan: SparkPlan): Unit = {
+    def visit(node: SparkPlan, orderRelied: Boolean): Unit = {
+      node match {
+        case join: ShuffledHashJoinExec =>
+          if (orderRelied) {
+            join.unsetTagValue(CometExecRule.JOIN_ORDER_UNUSED_TAG)
+          } else {
+            join.setTagValue(CometExecRule.JOIN_ORDER_UNUSED_TAG, ())
+          }
+        case _ =>
+      }
+      val required = node.requiredChildOrdering
+      val buildChild = node match {
+        case join: HashJoin => Some(join.buildSide)
+        case join: CometHashJoinExec => Some(join.buildSide)
+        case join: CometBroadcastHashJoinExec => Some(join.buildSide)
+        case _ => None
+      }
+      node.children.zipWithIndex.foreach { case (child, i) =>
+        val childOrderRelied = node match {
+          case _: SortExec | _: CometSortExec | _: TakeOrderedAndProjectExec |
+              _: CometTakeOrderedAndProjectExec =>
+            false
+          case _ if required.lift(i).exists(_.nonEmpty) => true
+          case _: ShuffleExchangeLike | _: BroadcastExchangeLike => false
+          case agg: HashAggregateExec => readsInputOrder(agg.aggregateExpressions)
+          case agg: ObjectHashAggregateExec => readsInputOrder(agg.aggregateExpressions)
+          case agg: CometHashAggregateExec => readsInputOrder(agg.aggregateExpressions)
+          case _ if buildChild.contains(if (i == 0) BuildLeft else BuildRight) => false
+          case _ if buildChild.isDefined => orderRelied
+          case _: ProjectExec | _: CometProjectExec | _: FilterExec | _: CometFilterExec |
+              _: ExpandExec | _: CometExpandExec | _: UnionExec | _: CometUnionExec |
+              _: ColumnarToRowTransition | _: RowToColumnarTransition | _: InputAdapter |
+              _: WholeStageCodegenExec =>
+            orderRelied
+          case _ => true
+        }
+        visit(child, childOrderRelied)
+      }
+    }
+    visit(plan, orderRelied = true)
+  }
+
+  /**
+   * Whether an aggregate's result can depend on the order of its input rows, as that of `first`,
+   * `collect_list`, `max_by` or a user-defined aggregate can. Only the functions in
+   * `ORDER_INSENSITIVE_AGGREGATES` are taken not to, matched by name because some exist only in
+   * some Spark versions.
+   */
+  private def readsInputOrder(aggregates: Seq[AggregateExpression]): Boolean =
+    aggregates.exists(agg =>
+      !CometExecRule.ORDER_INSENSITIVE_AGGREGATES.contains(
+        agg.aggregateFunction.getClass.getSimpleName))
 
   /**
    * Tag the file-source scan leaves on a broadcast join's build side so

@@ -37,6 +37,7 @@ menu to read more.
 
 Getting Started <contributing>
 Development Guide <development>
+AI-Assisted Contributions <ai_assisted_contributions>
 ```
 
 ```{toctree}
@@ -55,6 +56,7 @@ Memory Management <memory_management>
 Iceberg Writes <iceberg-writes>
 ANSI Error Propagation <sql_error_propagation>
 S3 Credential Provider Design <s3-credential-provider-design>
+Spilling Hash Join Design <spilling-hash-join-design>
 ```
 
 ```{toctree}
