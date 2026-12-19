@@ -458,7 +458,9 @@ class CometGenerateExecSuite extends CometTestBase {
           "SELECT inline_outer(array(named_struct('a', 10L DIV d))) FROM t LIMIT 1",
           "SELECT explode(array(10L DIV d, id)) FROM t LIMIT 2",
           "SELECT explode_outer(array(10L DIV d)) FROM t LIMIT 1",
-          "SELECT id, stack(2, q, id) FROM (SELECT id, 10L DIV d AS q FROM t) LIMIT 2")
+          "SELECT id, stack(2, q, id) FROM (SELECT id, 10L DIV d AS q FROM t) LIMIT 2",
+          "SELECT id, stack(2, b, id) FROM (SELECT id, q + q AS b FROM " +
+            "(SELECT id, 10L DIV d AS q FROM t)) LIMIT 2")
           .foreach(query => checkSparkAnswerAndOperator(sql(query)))
         // One more output row needs the second input row in both engines.
         checkSparkError(sql("SELECT stack(2, 10L DIV d, id) FROM t LIMIT 3"), "DIVIDE_BY_ZERO")
