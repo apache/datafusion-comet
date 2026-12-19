@@ -25,6 +25,7 @@ pub mod map_entries;
 pub mod nullcheck;
 pub mod partition;
 pub mod random;
+pub mod sliced;
 pub mod strings;
 pub mod temporal;
 

@@ -1872,12 +1872,23 @@ impl PhysicalPlanner {
                     Arc::new(sort_plan)
                 };
 
+                // A sort concatenates runs of up to `sort_in_place_threshold_bytes` and emits batches
+                // of the session batch size, evaluating its keys over each. Every row takes at
+                // least a bit, so a cap above both needs no scope, and ordinary sorts keep sorting
+                // in place.
                 if let Some(rows) = full_sort_rows {
-                    let batch_size = self.session_ctx.copied_config().batch_size();
-                    sort_exec = Arc::new(BatchSizeScopeExec::sorting_by_batch(
-                        sort_exec,
-                        rows.min(batch_size),
-                    ));
+                    let config = self.session_ctx.copied_config();
+                    let run_rows = config
+                        .options()
+                        .execution
+                        .sort_in_place_threshold_bytes
+                        .saturating_mul(8);
+                    if rows < config.batch_size() || rows < run_rows {
+                        sort_exec = Arc::new(BatchSizeScopeExec::sorting_by_batch(
+                            sort_exec,
+                            rows.min(config.batch_size()),
+                        ));
+                    }
                 }
 
                 if let Some(skip) = sort.skip.filter(|&n| n > 0).map(|n| n as usize) {
@@ -4523,7 +4534,7 @@ mod tests {
         // A TopK evaluates its keys on each batch it inserts, expanding a string scalar in a key
         // to the batch's length, so the keys get the bound a projection's expressions get. A full
         // sort gets a split that copies what it cuts, and runs scoped to evaluate its keys over
-        // each of those batches rather than over runs of them.
+        // each of those batches rather than over runs of them when a run could pass the cap.
         let string_type = spark_expression::DataType {
             type_id: spark_expression::data_type::DataTypeId::String as i32,
             type_info: None,
@@ -4535,14 +4546,6 @@ mod tests {
             })),
             ..Default::default()
         };
-        let wide = Expr {
-            expr_struct: Some(Literal(spark_expression::Literal {
-                value: Some(literal::Value::StringVal("x".repeat(256 * 1024))),
-                datatype: Some(string_type.clone()),
-                is_null: false,
-            })),
-            ..Default::default()
-        };
         let column = Expr {
             expr_struct: Some(Bound(spark_expression::BoundReference {
                 index: 0,
@@ -4550,16 +4553,26 @@ mod tests {
             })),
             ..Default::default()
         };
-        let key = Expr {
+        let concat = |literal: String| Expr {
             expr_struct: Some(ScalarFunc(spark_expression::ScalarFunc {
                 func: "concat".to_string(),
-                args: vec![wide, column],
-                return_type: Some(string_type),
+                args: vec![
+                    Expr {
+                        expr_struct: Some(Literal(spark_expression::Literal {
+                            value: Some(literal::Value::StringVal(literal)),
+                            datatype: Some(string_type.clone()),
+                            is_null: false,
+                        })),
+                        ..Default::default()
+                    },
+                    column.clone(),
+                ],
+                return_type: Some(string_type.clone()),
                 ..Default::default()
             })),
             ..Default::default()
         };
-        for fetch in [None, Some(1)] {
+        let plan_sort = |key: &Expr, fetch: Option<i32>| {
             let sort = Operator {
                 children: vec![scan.clone()],
                 op_struct: Some(OpStruct::Sort(spark_operator::Sort {
@@ -4579,6 +4592,11 @@ mod tests {
             let (_, _, planned) = PhysicalPlanner::default()
                 .create_plan(&sort, &mut vec![], 1)
                 .unwrap();
+            planned
+        };
+        let key = concat("x".repeat(256 * 1024));
+        for fetch in [None, Some(1)] {
+            let planned = plan_sort(&key, fetch);
             let sort = match fetch {
                 None => {
                     let scope = planned
@@ -4611,6 +4629,14 @@ mod tests {
                 }
             }
         }
+        // A small key literal allows more rows than a run of `sort_in_place_threshold_bytes`
+        // holds, so the full sort keeps sorting in place.
+        let planned = plan_sort(&concat(", ".to_string()), None);
+        let sort = planned
+            .native_plan
+            .downcast_ref::<SortExec>()
+            .expect("no scope over a full sort on a small key literal");
+        assert!(sort.input().is::<BatchSplitExec>());
     }
 
     #[test]

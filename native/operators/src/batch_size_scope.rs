@@ -29,12 +29,8 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 
 /// Executes its input, and everything below it, with the session batch size lowered to
-/// `batch_size`, and passes its batches through unchanged.
-///
-/// A join evaluates its filter over the row pairs it matched, up to the session batch size of
-/// them at a time, and one input row can match many. A split under the join cannot bound that, so
-/// the planner puts this above a join whose filter expands a large string or binary scalar. It
-/// owns no metrics: the join's are reported as its own.
+/// `batch_size`, and passes its batches through unchanged. It owns no metrics: its input's are
+/// reported as its own.
 ///
 /// A sort concatenates the batches it buffers into runs of up to `sort_in_place_threshold_bytes`
 /// and evaluates its keys over each run, so a scope over a sort whose keys expand a scalar also

@@ -16,8 +16,8 @@
 -- under the License.
 
 -- A large string scalar expanded by a join filter or by Expand, which #7316 left unbounded. A join
--- evaluates its filter over up to a batch size of the row pairs it matched, however wide its
--- inputs, so the planner runs the join at a smaller batch size. Expand evaluates its projections
+-- evaluates its filter over the row pairs it matched, however wide its inputs, so the planner has
+-- the filter evaluated over slices of those pairs. Expand evaluates its projections
 -- over its input batch, so the planner splits that batch, as it does under a projection. A full
 -- sort computes every row's key when it merges and holds them all, so a key with such a literal
 -- falls back to Spark's sort, which compares keys row by row.
@@ -42,6 +42,12 @@ INSERT INTO test_scalar_join_b VALUES (1, 'b')
 -- a sort-merge join whose filter references both sides, over 8192 matched pairs
 query
 SELECT /*+ SHUFFLE_MERGE(b) */ count(*) FROM test_scalar_join_a a JOIN test_scalar_join_b b
+  ON a.k = b.k AND length(concat(repeat('x', 262144), a.s, b.s)) > 0
+
+-- a left semi sort-merge join, which evaluates the filter over the group of 8192 rows that share
+-- the one outer row's key
+query
+SELECT /*+ SHUFFLE_MERGE(a) */ count(*) FROM test_scalar_join_b b LEFT SEMI JOIN test_scalar_join_a a
   ON a.k = b.k AND length(concat(repeat('x', 262144), a.s, b.s)) > 0
 
 -- the same as a shuffled hash join

@@ -34,7 +34,8 @@
 //! (<https://github.com/apache/datafusion/issues/25804>).
 //!
 //! The operators bounded are the projection, the filter, the hash aggregate, `ExpandExec`, a
-//! sort, a join filter and the hash and range shuffle writers. A window's partition and order
+//! sort and the hash and range shuffle writers. A join filter is bounded where it is evaluated
+//! instead, by a [`SlicedEvalExpr`], since a join pairs rows into batches of its own. A window's partition and order
 //! expressions need no bound, since Spark moves them into a projection below the window. A
 //! generator still expands a large scalar over the whole batch it receives. See
 //! <https://github.com/apache/datafusion-comet/issues/7689>.
@@ -52,9 +53,8 @@ use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::logical_expr::{ColumnarValue, Operator, Volatility};
 use datafusion::physical_expr::expressions::{BinaryExpr, Column, InListExpr};
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
-use datafusion::physical_plan::joins::utils::JoinFilter;
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion_comet_operators::{BatchSizeScopeExec, BatchSplitExec};
+use datafusion_comet_operators::BatchSplitExec;
 use datafusion_comet_spark_expr::jvm_udf::JvmScalarUdfExpr;
 use datafusion_comet_spark_expr::monotonically_increasing_id::MonotonicallyIncreasingId;
 use datafusion_comet_spark_expr::{
@@ -62,6 +62,7 @@ use datafusion_comet_spark_expr::{
 };
 
 use super::{PhysicalPlanner, TEST_EXEC_CONTEXT_ID};
+use crate::execution::expressions::sliced::SlicedEvalExpr;
 
 /// The most value bytes the string and binary scalars of one operator may take once expanded to
 /// a batch's length. Arrow's 32-bit offsets make 2 GiB the hard limit; half of it leaves room for
@@ -94,38 +95,20 @@ impl PhysicalPlanner {
         }
     }
 
-    /// Runs `join` at a batch size that keeps the string and binary scalars its filter expands
-    /// within `SCALAR_EXPANSION_BYTES`. A join evaluates the filter over up to a batch size of
-    /// the row pairs it matched, however wide its inputs, so a split under it would not bound
-    /// that. Returns `join` as is when the filter expands no scalar or the session's batch size
-    /// already keeps it within the bound.
+    /// Wraps a join filter that expands a string or binary scalar so that it evaluates over
+    /// slices of the rows that keep the scalar within `SCALAR_EXPANSION_BYTES`. A join evaluates
+    /// its filter over the row pairs it matched, however wide its inputs are and whatever the
+    /// session batch size: a nested-loop join pairs one build row with a whole probe batch, and a
+    /// semi or anti sort-merge join pairs a group of rows that share a key. Spark rejects
+    /// nondeterministic join conditions, so each slice gives its rows what the whole batch would.
     pub(crate) fn bound_join_filter_expansion(
         &self,
-        join: Arc<dyn ExecutionPlan>,
-        filter: Option<&JoinFilter>,
-    ) -> Arc<dyn ExecutionPlan> {
-        let Some(filter) = filter else {
-            return join;
-        };
-        let batch_size = self.session_ctx.copied_config().batch_size();
-        match self.scalar_expansion_rows([filter.expression()], filter.schema()) {
-            Some(rows) if rows < batch_size => Arc::new(BatchSizeScopeExec::new(join, rows)),
-            _ => join,
-        }
-    }
-
-    /// Splits the probe input of a nested-loop join whose filter expands a string or binary
-    /// scalar at the rows that keep it within `SCALAR_EXPANSION_BYTES`. The join evaluates the
-    /// filter for one build row against a whole probe batch, whatever the session batch size, and
-    /// some inputs, such as a range, size their batches when they are planned.
-    pub(crate) fn bound_join_filter_probe(
-        &self,
-        probe: Arc<dyn ExecutionPlan>,
-        filter: Option<&JoinFilter>,
-    ) -> Arc<dyn ExecutionPlan> {
-        match filter.and_then(|f| self.scalar_expansion_rows([f.expression()], f.schema())) {
-            Some(rows) => Arc::new(BatchSplitExec::new(probe, rows)),
-            None => probe,
+        filter: Arc<dyn PhysicalExpr>,
+        schema: &Schema,
+    ) -> Arc<dyn PhysicalExpr> {
+        match self.scalar_expansion_rows([&filter], schema) {
+            Some(rows) => Arc::new(SlicedEvalExpr::new(filter, rows)),
+            None => filter,
         }
     }
 
@@ -536,61 +519,29 @@ mod tests {
     }
 
     #[test]
-    fn bounds_a_join_by_the_scalar_its_filter_expands() {
-        use datafusion::common::JoinSide;
-        use datafusion::physical_plan::empty::EmptyExec;
-        use datafusion::physical_plan::joins::utils::ColumnIndex;
+    fn slices_a_join_filter_by_the_scalar_it_expands() {
         let planner = PhysicalPlanner::default();
-        let join: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::new(schema())));
-        let filter_schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+        let filter_schema = Schema::new(vec![Field::new("s", DataType::Utf8, false)]);
         let filter = |scalar: Arc<dyn PhysicalExpr>| {
-            let expr = binary(
+            binary(
                 scalar,
                 Operator::StringConcat,
                 col("s", &filter_schema).unwrap(),
                 &filter_schema,
             )
-            .unwrap();
-            let side = ColumnIndex {
-                index: 1,
-                side: JoinSide::Left,
-            };
-            JoinFilter::new(expr, vec![side], Arc::clone(&filter_schema))
+            .unwrap()
         };
-        let wide = filter(lit("x".repeat(256 * 1024)));
-        let bounded = planner.bound_join_filter_expansion(Arc::clone(&join), Some(&wide));
-        let scope = bounded
-            .downcast_ref::<BatchSizeScopeExec>()
-            .expect("a batch size scope above the join");
-        assert_eq!(4096, scope.batch_size());
-        // A scalar the session batch size already keeps within the bound, or no filter at all,
-        // leaves the join as it is.
-        let small = filter(lit("abcd"));
-        let unbounded = planner.bound_join_filter_expansion(Arc::clone(&join), Some(&small));
-        assert!(Arc::ptr_eq(&unbounded, &join));
-        assert!(Arc::ptr_eq(
-            &planner.bound_join_filter_expansion(Arc::clone(&join), None),
-            &join
-        ));
-        // A nested-loop join's probe input is split, since the join evaluates the filter over a
-        // whole probe batch, at the cap even when the session batch size is within it.
-        let probe = planner.bound_join_filter_probe(Arc::clone(&join), Some(&wide));
-        let split = probe
-            .downcast_ref::<BatchSplitExec>()
-            .expect("a split under the probe side");
-        assert_eq!(4096, split.batch_size());
-        let small_probe = planner.bound_join_filter_probe(Arc::clone(&join), Some(&small));
-        assert_eq!(
-            256 * 1024 * 1024,
-            small_probe
-                .downcast_ref::<BatchSplitExec>()
-                .unwrap()
-                .batch_size()
-        );
-        assert!(Arc::ptr_eq(
-            &planner.bound_join_filter_probe(Arc::clone(&join), None),
-            &join
-        ));
+        let wide = planner
+            .bound_join_filter_expansion(filter(lit("x".repeat(256 * 1024))), &filter_schema);
+        let sliced = wide
+            .downcast_ref::<SlicedEvalExpr>()
+            .expect("a join filter evaluated in slices");
+        // A 256 KiB scalar expanded to 4096 rows takes 1 GiB.
+        assert_eq!(4096, sliced.rows());
+        // A filter that expands no scalar is left as it is.
+        let plain = col("s", &filter_schema).unwrap();
+        let unwrapped = planner.bound_join_filter_expansion(Arc::clone(&plain), &filter_schema);
+        assert!(Arc::ptr_eq(&unwrapped, &plain));
     }
 
     #[test]
