@@ -282,6 +282,50 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
     }
   }
 
+  test("object storage write checks the FileIO default filesystem for an unqualified root") {
+    withDetectionCatalog { warehouse =>
+      withSQLConf(
+        s"spark.sql.catalog.$catalog.warehouse" -> warehouse.toURI.toString,
+        s"spark.sql.catalog.$catalog.hadoop.fs.defaultFS" -> "hdfs://non-local.invalid") {
+        val root = new File(warehouse, "object data").getAbsolutePath
+        createTable(
+          "unqualified_root",
+          partitionSpec = "",
+          properties = Some(s"'write.object-storage.enabled'='true', 'write.data.path'='$root'"))
+        assertUnsupportedContains(
+          planInsertWriteExec(s"$catalog.$ns.unqualified_root"),
+          "unqualified_root",
+          "unqualified data location",
+          "fs.defaultFS")
+
+        createTable(
+          "qualified_local_root",
+          partitionSpec = "",
+          properties =
+            Some(s"'write.object-storage.enabled'='true', 'write.data.path'='file:$root'"))
+        assertSupportLevelIs[Compatible]("qualified_local_root")
+      }
+    }
+  }
+
+  test("object storage write rejects leading path whitespace trimmed by OpenDAL") {
+    withDetectionCatalog { _ =>
+      Seq("file:/ archive/data", "/ archive/data", "file:/\u00a0archive/data").zipWithIndex
+        .foreach { case (root, i) =>
+          val name = s"leading_whitespace_$i"
+          createTable(
+            name,
+            partitionSpec = "",
+            properties =
+              Some(s"'write.object-storage.enabled'='true', 'write.data.path'='$root'"))
+          assertUnsupportedContains(
+            planInsertWriteExec(s"$catalog.$ns.$name"),
+            name,
+            "leading path whitespace")
+        }
+    }
+  }
+
   test("object storage write verifies the pre-1.11 SerializableTable location layout") {
     assume(!icebergVersionAtLeast(1, 11), "Iceberg 1.11+ serializes the live provider")
     withObjectStorageDetectionCatalog { probeCatalog =>

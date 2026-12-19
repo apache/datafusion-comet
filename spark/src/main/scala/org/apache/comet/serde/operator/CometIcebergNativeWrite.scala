@@ -26,6 +26,7 @@ import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
 
 import org.apache.hadoop.conf.Configuration
+import org.apache.hadoop.fs.FileSystem
 import org.apache.spark.sql.comet.{CometIcebergWriteExec, CometNativeExec, IcebergWriteExec}
 import org.apache.spark.sql.types.NullType
 
@@ -477,6 +478,8 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
     def dataLocation: Option[String] = writeLocationLayout.toOption.map(_.dataLocation)
     def hadoopConf: Configuration = hadoopConfs.session
     def s3HadoopConf: Configuration = hadoopConfs.effective
+    lazy val fileIOHadoopConf: Option[Configuration] =
+      IcebergReflection.getFileIOHadoopConf(table)
     lazy val fileIOProperties: Map[String, String] =
       IcebergReflection.getFileIOProperties(table).getOrElse(Map.empty)
   }
@@ -781,7 +784,7 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
   // `hadoop.*` overrides. Other FileIOs hand it a new Configuration, which loads the same site
   // files as the session configuration.
   private val requireNoUnsupportedParquetMrHadoopSettings: TriggerRule = ctx => {
-    val confs = ctx.hadoopConf +: IcebergReflection.getFileIOHadoopConf(ctx.table).toSeq
+    val confs = ctx.hadoopConf +: ctx.fileIOHadoopConf.toSeq
     UnsupportedParquetMrKeys
       .find(key => confs.exists(_.get(key) != null))
       .map(k => s"Hadoop configuration sets $k (reaches iceberg-java's writer but not native)")
@@ -815,10 +818,11 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
    * hostless S3-compliant aliases because the native reader promotes their bucket from the path.
    * The write gate admits no aliases, so it needs no such exception.
    */
-  private[comet] def hasBucketAuthority(location: String): Boolean = {
-    val rest = location.substring(location.indexOf(':') + 1)
-    rest.startsWith("//") && rest.length > 2 && rest.charAt(2) != '/'
-  }
+  private[comet] def hasBucketAuthority(location: String): Boolean =
+    hasAuthority(location.substring(location.indexOf(':') + 1))
+
+  private def hasAuthority(path: String): Boolean =
+    path.startsWith("//") && path.length > 2 && path.charAt(2) != '/'
 
   private val requireSupportedStorageScheme: TriggerRule = ctx =>
     ctx.dataLocation match {
@@ -829,8 +833,8 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
           Some(s"unsupported storage scheme: $scheme")
         } else if (!LocalStorageSchemes.contains(scheme) && !hasBucketAuthority(location)) {
           Some(s"$scheme data location has no bucket in its authority: $location")
-        } else if (scheme == "file" && !isAbsoluteLocalRoot(location)) {
-          Some("file data location must be an absolute local path")
+        } else if (scheme == "file") {
+          localDataLocationRejection(location, ctx.fileIOHadoopConf)
         } else if (isS3Location(location)) {
           val keyStart = location.indexOf('/', location.indexOf(':') + 3)
           val key = if (keyStart < 0) "" else location.substring(keyStart)
@@ -844,10 +848,26 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
         }
     }
 
-  private def isAbsoluteLocalRoot(location: String): Boolean =
-    if (location.startsWith("file:")) {
-      location.startsWith("file:/") && !hasBucketAuthority(location)
-    } else location.startsWith("/")
+  private val LeadingPathWhitespace = """(?U)\s""".r
+
+  private def localDataLocationRejection(
+      location: String,
+      fileIOHadoopConf: => Option[Configuration]): Option[String] = {
+    val path = location.stripPrefix("file:")
+    if (!path.startsWith("/") || hasAuthority(path)) {
+      Some("file data location must be an absolute local path")
+    } else if (LeadingPathWhitespace.findPrefixMatchOf(path.substring(1)).nonEmpty) {
+      // iceberg-rust passes the path after one leading slash to OpenDAL, which trims whitespace.
+      Some("file data location has leading path whitespace that the native backend would trim")
+    } else if (!location.startsWith("file:") && !fileIOHadoopConf.exists { conf =>
+        val defaultUri = FileSystem.getDefaultUri(conf)
+        defaultUri.getScheme == "file" && defaultUri.getRawAuthority == null
+      }) {
+      Some("unqualified data location requires a local Hadoop fs.defaultFS in the table FileIO")
+    } else {
+      None
+    }
+  }
 
   private def s3LocationRejection(part: String, raw: String, path: String): Option[String] =
     if (raw.exists(c => c == '?' || c == '#')) {

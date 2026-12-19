@@ -622,9 +622,11 @@ rejection rules.
 Comet falls back when it cannot verify that the live object storage provider and the Rust writer
 generate the same layout. Before Iceberg 1.11, Comet also checks that Iceberg can recreate the
 same layout from the table's location and properties when a task reopens the serialized table.
-A local data root must be absolute. For S3 and S3A data roots, an empty key component (`//`)
-or an unescaped `?` or `#` in the root or the resolved context causes fallback because Java
-FileIO and the Rust writer can interpret those paths differently.
+A local data root must be absolute. When the root omits `file:`, the table's FileIO must use a
+local Hadoop `fs.defaultFS`. Comet falls back for leading path whitespace that its storage
+backend would trim. For S3 and S3A data roots, an empty key component (`//`) or an unescaped
+`?` or `#` in the root or the resolved context causes fallback because Java FileIO and the Rust
+writer can interpret those paths differently.
 
 Spark 4.2 is outside this verified support scope. Its profile temporarily uses the Iceberg
 Spark 4.0 runtime, which is binary-incompatible with Spark 4.2. Runtime compatibility and

@@ -207,9 +207,11 @@ For the binary layout, the driver compares the live provider's partitioned and u
 `newDataLocation` results against fixed inputs from the Java fixtures. Before Iceberg 1.11,
 `SerializableTable` rebuilds its provider from the table location and properties. Comet checks
 that `LocationProviders.locationsFor` reproduces the live provider's layout. Planning falls back
-when either check fails. File roots must be absolute. Resolved S3 roots and contexts must avoid
-empty key components and raw `?` or `#` characters so the Rust writer and Java FileIO agree on the
-object key.
+when either check fails. File roots must be absolute. Planning also falls back when OpenDAL
+would trim leading path whitespace or when an unqualified file root has a non-local
+`fs.defaultFS` in the table's FileIO configuration. Resolved S3 roots and contexts must avoid
+empty key components and raw `?` or `#` characters so the Rust writer and Java FileIO agree on
+the object key.
 
 The provider owns property precedence, trailing slashes and its string-prefix context decision;
 Rust neither re-resolves properties nor normalizes the root, context or partition strings. A
