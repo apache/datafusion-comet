@@ -131,9 +131,12 @@ point:
 - A `TimestampNTZType` input is left alone, except when it is cast to `TimestampType`. In that case
   the wall-clock value is resolved in the session timezone.
 
-DST transitions follow Java (`resolve_local_datetime`). An ambiguous local time takes the earlier
-offset. A local time inside a gap resolves with the offset that applied before the transition,
-which gives the same instant as Java's `atZone`.
+DST transitions follow Java (`resolve_local_datetime` and `resolve_start_of_day`). An ambiguous
+local time takes the earlier offset. For a general local datetime (`resolve_local_datetime`), a
+time inside a gap resolves with the offset that applied before the transition, matching Java's
+`atZone`. For a date's start of day (`resolve_start_of_day`, used by `CAST(date AS TIMESTAMP)` and
+coarse `date_trunc`), a midnight inside a gap resolves to the first valid instant after the gap,
+matching Java's `LocalDate.atStartOfDay`.
 
 A native kernel that produces a `TimestampType` value must do its local-time work in the session
 timezone and then return the result labelled `"UTC"`. That applies both to the declared type, in

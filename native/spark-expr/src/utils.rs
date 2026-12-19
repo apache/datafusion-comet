@@ -36,7 +36,7 @@ use arrow::{
     array::{as_dictionary_array, Array, ArrayRef, PrimitiveArray},
     temporal_conversions::as_datetime,
 };
-use chrono::{DateTime, LocalResult, NaiveDateTime, Offset, TimeZone};
+use chrono::{DateTime, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone};
 
 /// Preprocesses input arrays to add timezone information from Spark to Arrow array datatype or
 /// to apply timezone offset.
@@ -204,6 +204,42 @@ pub(crate) fn resolve_local_datetime(tz: &Tz, local_datetime: NaiveDateTime) -> 
 
             let utc_naive = local_datetime - chrono::Duration::seconds(offset_secs);
             utc_naive.and_utc().with_timezone(tz)
+        }
+    }
+}
+
+/// Resolves a local date's start of day in the given timezone, matching Java's
+/// `LocalDate.atStartOfDay(ZoneId)` semantics: an overlap picks the earlier occurrence,
+/// and a midnight inside a spring-forward gap resolves to the first valid instant after
+/// the gap even when the gap starts before midnight.
+pub(crate) fn resolve_start_of_day(tz: &Tz, date: NaiveDate) -> DateTime<Tz> {
+    let local_midnight = date.and_time(NaiveTime::MIN);
+    match tz.from_local_datetime(&local_midnight) {
+        LocalResult::Single(dt) | LocalResult::Ambiguous(dt, _) => dt,
+        LocalResult::None => {
+            // `chrono::FixedOffset` is strictly within (-86400, 86400), so local time is
+            // strictly before midnight at `low` and strictly after midnight at `high`.
+            // Transitions have whole-second precision; binary search for the first UTC second
+            // whose local time reaches or passes midnight (the gap-end instant).
+            let midnight_secs = local_midnight.and_utc().timestamp();
+            let mut low = midnight_secs - 86_400;
+            let mut high = midnight_secs + 86_400;
+            while high - low > 1 {
+                let mid = low + (high - low) / 2;
+                let utc = DateTime::from_timestamp(mid, 0)
+                    .expect("start-of-day gap probe must be a valid datetime")
+                    .naive_utc();
+                let offset_secs =
+                    i64::from(tz.offset_from_utc_datetime(&utc).fix().local_minus_utc());
+                if mid + offset_secs < midnight_secs {
+                    low = mid;
+                } else {
+                    high = mid;
+                }
+            }
+            DateTime::from_timestamp(high, 0)
+                .expect("resolved start-of-day instant must be a valid datetime")
+                .with_timezone(tz)
         }
     }
 }
