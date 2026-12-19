@@ -27,7 +27,7 @@ import scala.jdk.CollectionConverters._
 import scala.util.Random
 
 import org.apache.hadoop.fs.Path
-import org.apache.spark.SparkConf
+import org.apache.spark.{SPARK_VERSION, SparkConf}
 import org.apache.spark.sql.{CometTestBase, DataFrame, Row, SaveMode}
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Cast, Literal}
 import org.apache.spark.sql.catalyst.parser.ParseException
@@ -39,7 +39,7 @@ import org.apache.spark.sql.types.{ArrayType, BinaryType, BooleanType, ByteType,
 
 import org.apache.comet.expressions.{CometCast, CometEvalMode}
 import org.apache.comet.rules.CometScanTypeChecker
-import org.apache.comet.serde.{Compatible, Incompatible, QueryPlanSerde, SparkFixes, Unsupported}
+import org.apache.comet.serde.{Compatible, Incompatible, QueryPlanSerde, SparkFixes, SupportLevel, Unsupported}
 
 /**
  * Spark-parity coverage for Comet's **native** `Cast` implementation, and for the
@@ -1254,6 +1254,55 @@ class CometNativeCastSuite
     }
   }
 
+  test("cast DecimalType to TINYINT/SMALLINT/INT in ANSI and TRY modes checks DOUBLE rounding") {
+    val incompat = Incompatible(Some(CometCast.decimalToIntegralDoubleRoundingReason))
+
+    // Boundaries where DOUBLE conversion can round a decimal to a neighboring integer:
+    // p >= 17 and scale >= 14 (TINYINT), 12 (SMALLINT), 7 (INT).
+    val preFixExpectations: Seq[(DecimalType, DataType, SupportLevel)] = Seq(
+      (DecimalType(16, 7), IntegerType, Compatible()),
+      (DecimalType(16, 12), ShortType, Compatible()),
+      (DecimalType(16, 14), ByteType, Compatible()),
+      (DecimalType(16, 16), ByteType, Compatible()),
+      (DecimalType(17, 6), IntegerType, Compatible()),
+      (DecimalType(17, 7), IntegerType, incompat),
+      (DecimalType(18, 7), IntegerType, incompat),
+      (DecimalType(20, 10), IntegerType, incompat),
+      (DecimalType(17, 11), ShortType, Compatible()),
+      (DecimalType(17, 12), ShortType, incompat),
+      (DecimalType(20, 15), ShortType, incompat),
+      (DecimalType(17, 13), ByteType, Compatible()),
+      (DecimalType(17, 14), ByteType, incompat),
+      (DecimalType(20, 17), ByteType, incompat),
+      (DecimalType(38, 18), LongType, Compatible()),
+      (DecimalType(20, 0), IntegerType, Compatible()),
+      (DecimalType(20, 0), ShortType, Compatible()),
+      (DecimalType(20, 0), ByteType, Compatible()))
+
+    val expectedMap =
+      if (SparkFixes.truncatesDecimalToIntegralExactly(SPARK_VERSION)) Compatible() else incompat
+
+    Seq(CometEvalMode.ANSI, CometEvalMode.TRY).foreach { evalMode =>
+      preFixExpectations.foreach { case (fromType, toType, preFixLevel) =>
+        assert(
+          CometCast.canCastFromDecimal(fromType, toType, evalMode, sparkVersion = "4.1.3") ==
+            preFixLevel,
+          s"$fromType -> $toType ($evalMode) on Spark 4.1.3")
+        assert(
+          CometCast.canCastFromDecimal(fromType, toType, evalMode, sparkVersion = "4.5.0") ==
+            Compatible(),
+          s"$fromType -> $toType ($evalMode) on Spark 4.5.0")
+      }
+
+      assert(
+        CometCast.isSupported(
+          MapType(IntegerType, DecimalType(20, 17)),
+          MapType(IntegerType, ByteType),
+          None,
+          evalMode) == expectedMap)
+    }
+  }
+
   test("cast DecimalType with negative scale to integral types is not supported natively") {
     // The native decimal to integral kernels divide by 10^scale, which overflows for a negative
     // scale: a debug build panics on a batch with a value, and a release build wraps the divisor
@@ -1845,6 +1894,19 @@ class CometNativeCastSuite
         val actual = rootCause(cometError.getOrElse(fail("Comet did not fail")))
         assert(actual.getClass == expected.getClass, s"Spark: $expected, Comet: $actual")
         assert(actual.getMessage == expected.getMessage)
+      }
+    }
+  }
+
+  test("(ansi) cast a long decimal coefficient with an extreme negative exponent") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      withTempPath { dir =>
+        val data = roundtripParquet(Seq("9" * 40 + "e-2147483647").toDF("s"), dir)
+        val df = data.select(col("s").cast(DecimalType(10, 2)))
+        checkCometOperators(stripAQEPlan(df.queryExecution.executedPlan))
+        // Before SPARK-60119 Spark throws a raw ArithmeticException (#6966).
+        val (sparkError, cometError) = checkSparkAnswerMaybeThrows(df)
+        assert(sparkError.isDefined == cometError.isDefined)
       }
     }
   }
@@ -2580,6 +2642,17 @@ class CometNativeCastSuite
       // testTry=false: try_cast uses SQL string interpolation (toType.sql → "DECIMAL(10,-4)")
       // which the SQL parser rejects regardless of allowNegativeScaleOfDecimal.
       castTest(values, DataTypes.createDecimalType(10, -4), testTry = false)
+      val fortyDigits = Seq("1" + "0" * 39).toDF("a")
+      castTest(fortyDigits, DataTypes.createDecimalType(10, -35), testTry = false)
+
+      withTempPath { dir =>
+        val data = roundtripParquet(Seq("1." + "0" * 50).toDF("s"), dir)
+        Seq(col("s"), col("s").cast(DecimalType(10, 0))).foreach { input =>
+          checkSparkAnswerAndFallbackReason(
+            data.filter(input.cast(DecimalType(10, -256)).cast("boolean")),
+            "Decimal scale -256 does not fit in a signed byte")
+        }
+      }
     }
   }
 

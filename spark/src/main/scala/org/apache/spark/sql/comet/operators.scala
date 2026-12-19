@@ -19,8 +19,6 @@
 
 package org.apache.spark.sql.comet
 
-import java.util.Locale
-
 import scala.annotation.tailrec
 import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
@@ -31,7 +29,7 @@ import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeSeq, AttributeSet, Coalesce, CodegenObjectFactoryMode, Expression, ExpressionSet, Generator, LeafExpression, Literal, NamedExpression, SortOrder, XXH64}
+import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeSeq, AttributeSet, Coalesce, CodegenObjectFactoryMode, CreateArray, CreateNamedStruct, ExplodeBase, Expression, ExpressionSet, Generator, Inline, LeafExpression, Literal, NamedExpression, SortOrder, Stack, XXH64}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateMode, Average, CollectList, CollectSet, Final, ImperativeAggregate, Mode, Partial, PartialMerge, Percentile, Sum}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
@@ -58,8 +56,8 @@ import org.apache.spark.util.io.ChunkedByteBuffer
 import com.google.common.base.Objects
 import com.google.protobuf.CodedOutputStream
 
-import org.apache.comet.{CometConf, CometExecIterator, CometRuntimeException, ConfigEntry, ContribServices}
-import org.apache.comet.CometSparkSessionExtensions.{isCometShuffleEnabled, withFallbackReason}
+import org.apache.comet.{CometConf, CometExecIterator, CometExplainInfo, CometRuntimeException, ConfigEntry, ContribServices}
+import org.apache.comet.CometSparkSessionExtensions.{isCometShuffleEnabled, withFallbackReason, withFallbackReasons}
 import org.apache.comet.parquet.{CometParquetUtils, HadoopFileOutput}
 import org.apache.comet.rules.CometExecRule
 import org.apache.comet.serde.{CometCollectBuffer, CometOperatorSerde, Compatible, OperatorOuterClass, QueryContextInterner, SupportLevel, Unsupported}
@@ -1957,18 +1955,34 @@ object CometExplodeExec extends CometOperatorSerde[GenerateExec] {
     if (!op.generator.deterministic) {
       return Unsupported(Some("Only deterministic generators are supported"))
     }
-    if (op.generator.children.length != 1) {
-      return Unsupported(Some("generators with multiple inputs are not supported"))
-    }
-    val nodeName = op.generator.nodeName.toLowerCase(Locale.ROOT)
-    if (nodeName != "explode" && nodeName != "posexplode") {
-      return Unsupported(Some(s"Unsupported generator: ${op.generator.nodeName}"))
-    }
-    op.generator.children.head.dataType match {
-      case _: ArrayType | _: MapType =>
-        Compatible()
+    op.generator match {
+      // Spark only accepts an array of structs for `inline`, and `stack` is planned as `inline`;
+      // see `stackAsStructArray`.
+      case inline: Inline =>
+        inline.child.dataType match {
+          case ArrayType(struct: StructType, _) if struct.isEmpty =>
+            // An empty struct carries no columns, so the unnested rows have no data to hold their
+            // count and the batch cannot be built.
+            Unsupported(Some("inline over an array of structs with no fields is not supported"))
+          case _ => Compatible()
+        }
+      case stack: Stack =>
+        // The rewrite builds one struct expression per output row, so keep large row counts on
+        // Spark, which stops generating code for them too.
+        if (stack.supportCodegen) {
+          Compatible()
+        } else {
+          Unsupported(Some("stack with more than 50 rows is not supported"))
+        }
+      case explode: ExplodeBase =>
+        explode.child.dataType match {
+          case _: ArrayType | _: MapType =>
+            Compatible()
+          case other =>
+            Unsupported(Some(s"Unsupported data type: $other"))
+        }
       case other =>
-        Unsupported(Some(s"Unsupported data type: $other"))
+        Unsupported(Some(s"Unsupported generator: ${other.nodeName}"))
     }
   }
 
@@ -1976,10 +1990,19 @@ object CometExplodeExec extends CometOperatorSerde[GenerateExec] {
       op: GenerateExec,
       builder: Operator.Builder,
       childOp: OperatorOuterClass.Operator*): Option[OperatorOuterClass.Operator] = {
-    val childExpr = op.generator.children.head
+    val (childExpr, isPosExplode, isInline) = op.generator match {
+      case inline: Inline => (inline.child, false, true)
+      case stack: Stack => (stackAsStructArray(stack), false, true)
+      case explode: ExplodeBase => (explode.child, explode.position, false)
+      case other => throw new IllegalStateException(s"Unsupported generator: ${other.nodeName}")
+    }
     val childExprProto = exprToProto(childExpr, op.child.output)
 
     if (childExprProto.isEmpty) {
+      op.generator match {
+        case stack: Stack => liftRewriteReasons(stack, childExpr)
+        case _ =>
+      }
       return None
     }
 
@@ -1994,16 +2017,87 @@ object CometExplodeExec extends CometOperatorSerde[GenerateExec] {
       return None
     }
 
-    val isPosExplode = op.generator.nodeName.toLowerCase(Locale.ROOT) == "posexplode"
-
     val explodeBuilder = OperatorOuterClass.Explode
       .newBuilder()
       .setChild(childExprProto.get)
       .setOuter(op.outer)
       .setPosition(isPosExplode)
+      .setInline(isInline)
+      .setArraySize(arraySize(op.generator).getOrElse(0))
       .addAllProjectList(projectExprs.map(_.get).asJava)
 
     Some(builder.setExplode(explodeBuilder).build())
+  }
+
+  /**
+   * How many elements the array that `generator` unnests holds for every input row, when its
+   * argument builds the array from a fixed list of elements. `stack(n, ...)` is planned as such
+   * an array of `n` structs.
+   */
+  def arraySize(generator: Generator): Option[Int] = {
+    val size = generator match {
+      case stack: Stack => Some(stack.children.head.eval().asInstanceOf[Int])
+      case inline: Inline => createArraySize(inline.child)
+      case explode: ExplodeBase => createArraySize(explode.child)
+      case _ => None
+    }
+    size.filter(_ > 0)
+  }
+
+  private def createArraySize(child: Expression): Option[Int] = child match {
+    case array: CreateArray => Some(array.children.length)
+    case _ => None
+  }
+
+  /**
+   * The fewest rows `generate` emits for any input row, when that does not depend on the data. A
+   * null element of a built array still yields a row, and an outer generator yields one row for
+   * an empty array.
+   */
+  def minRowsPerInputRow(generate: GenerateExec): Option[Int] =
+    arraySize(generate.generator) match {
+      case Some(size) => Some(size)
+      case None if generate.outer => Some(1)
+      case None => None
+    }
+
+  /**
+   * `stack(n, v1, ..., vk)` emits `n` rows of `ceil(k / n)` columns, filled row by row and padded
+   * with nulls. That is `inline` over an array holding one struct per output row.
+   */
+  private def stackAsStructArray(stack: Stack): Expression = {
+    val numRows = stack.children.head.eval().asInstanceOf[Int]
+    val values = stack.children.tail
+    val fields = stack.elementSchema.fields.toSeq
+    CreateArray(Seq.tabulate(numRows) { row =>
+      CreateNamedStruct(fields.zipWithIndex.flatMap { case (field, col) =>
+        val index = row * fields.length + col
+        val value = if (index < values.length) values(index) else Literal(null, field.dataType)
+        Seq(Literal(field.name), value)
+      })
+    })
+  }
+
+  /**
+   * The nodes that [[stackAsStructArray]] builds are not among the operator's expressions, so the
+   * fallback roll-up misses a reason recorded on them, such as one rejecting the whole tree at
+   * its root. Record those reasons on `stack` when none of its arguments has a reason of its own,
+   * which would be the more specific one.
+   */
+  private def liftRewriteReasons(stack: Stack, rewrite: Expression): Unit = {
+    val arguments = stack.children.flatMap(_.collect { case e: Expression => e })
+    if (arguments.forall(CometExplainInfo.currentFallbackReasons(_).isEmpty)) {
+      val inArguments = java.util.Collections.newSetFromMap(
+        new java.util.IdentityHashMap[Expression, java.lang.Boolean]())
+      arguments.foreach(inArguments.add)
+      val reasons = rewrite
+        .collect { case e: Expression if !inArguments.contains(e) => e }
+        .flatMap(CometExplainInfo.currentFallbackReasons)
+        .toSet
+      if (reasons.nonEmpty) {
+        val _ = withFallbackReasons(stack, reasons)
+      }
+    }
   }
 
   override def createExec(nativeOp: Operator, op: GenerateExec): CometNativeExec = {
@@ -3891,6 +3985,17 @@ object CometSortMergeJoinExec extends CometOperatorSerde[SortMergeJoinExec] {
       op.right,
       SerializedPlan(None))
   }
+
+  /**
+   * Whether the native sort-merge join is enabled for this join and takes its key types and
+   * condition. Leaves out what the join's children decide, such as whether they run in Comet.
+   */
+  private[apache] def supportsKeysAndCondition(join: SortMergeJoinExec): Boolean =
+    CometConf.COMET_EXEC_SORT_MERGE_JOIN_ENABLED.get(join.conf) &&
+      (join.condition.isEmpty ||
+        CometConf.COMET_EXEC_SORT_MERGE_JOIN_WITH_JOIN_FILTER_ENABLED.get(join.conf)) &&
+      (join.leftKeys ++ join.rightKeys).forall(key =>
+        supportedSortMergeJoinEqualType(key.dataType))
 
   /**
    * Returns true if given datatype is supported as a key in DataFusion sort merge join.
