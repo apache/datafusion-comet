@@ -61,6 +61,7 @@ import org.apache.spark.sql.types.{DoubleType, IntegerType, StringType, StructFi
 
 import org.apache.comet.CometSparkSessionExtensions.{isSpark41Plus, isSpark42Plus}
 import org.apache.comet.iceberg.{IcebergReflection, IcebergWriteReportListener, PositionDeltaWrite}
+import org.apache.comet.serde.OperatorOuterClass.IcebergWriterMode
 import org.apache.comet.serde.Unsupported
 import org.apache.comet.serde.operator.CometIcebergNativeWrite
 
@@ -1898,80 +1899,102 @@ class CometIcebergWriteActionSuite
     }
   }
 
-  test("native acceleration: a driver commit failure aborts all completed task files") {
-    assumeNativeAcceleration()
-    withIcebergCatalog { _ =>
-      val table = "native_commit_failure"
-      createTable(table, partitionSpec = "")
-      // Native writes stay off for the seed. The second append is a committed change after
-      // `validateFrom`, so the overwrite below asks Iceberg for serializable validation from
-      // that older snapshot. The check runs inside BatchWrite.commit, after the native tasks
-      // have already written their data files, and the stale snapshot makes it fail every time.
-      coalesceInsert(table, Seq((1, "us-east", 10.0)))
-      val validateFrom = spark
-        .sql(s"SELECT snapshot_id FROM $catalog.$ns.$table.snapshots")
-        .first()
-        .getLong(0)
-      coalesceInsert(table, Seq((2, "us-west", 20.0)))
+  for (objectStorage <- Seq(false, true)) {
+    test(
+      s"native acceleration: driver commit failure cleans files objectStorage=$objectStorage") {
+      assumeNativeAcceleration()
+      withIcebergCatalog { _ =>
+        val table = s"native_commit_failure_$objectStorage"
+        createTable(
+          table,
+          partitionSpec = "",
+          properties = Some(
+            s"'write.object-storage.enabled'='$objectStorage', 'write.object-storage.partitioned-paths'='false'"))
+        // Native writes stay off for the seed. The second append is a committed change after
+        // `validateFrom`, so the overwrite below asks Iceberg for serializable validation from
+        // that older snapshot. The check runs inside BatchWrite.commit, after the native tasks
+        // have already written their data files, and the stale snapshot makes it fail every time.
+        coalesceInsert(table, Seq((1, "us-east", 10.0)))
+        val validateFrom = spark
+          .sql(s"SELECT snapshot_id FROM $catalog.$ns.$table.snapshots")
+          .first()
+          .getLong(0)
+        coalesceInsert(table, Seq((2, "us-west", 20.0)))
 
-      val before = countSnapshots(table)
-      val root = dataDir(table).toPath.toAbsolutePath
+        val before = countSnapshots(table)
+        val root = dataDir(table).toPath.toAbsolutePath
 
-      def relativePath(location: String): String = {
-        val uri = new java.net.URI(location)
-        val file = if (uri.getScheme == null) new File(location) else new File(uri)
-        root.relativize(file.toPath.toAbsolutePath).toString
-      }
-
-      def metadataFiles: Set[String] = spark
-        .sql(s"SELECT file_path FROM $catalog.$ns.$table.files")
-        .collect()
-        .map(row => relativePath(row.getString(0)))
-        .toSet
-
-      val committedBefore = metadataFiles
-      val physicalBefore = parquetFiles(root.toFile)
-      assert(committedBefore.nonEmpty, "seed writes did not create a data file")
-      assert(physicalBefore == committedBefore)
-
-      val session = spark
-      import session.implicits._
-      val overwrite = Seq((2, "us-west", 99.0)).toDF("id", "region", "amount")
-      val (failedPlans, error) = withNativeEnabled {
-        captureFailedPlans(spark) {
-          overwrite
-            .coalesce(1)
-            .writeTo(s"$catalog.$ns.$table")
-            .option("isolation-level", "serializable")
-            .option("validate-from-snapshot-id", validateFrom.toString)
-            .overwrite($"id" === 2)
+        def physicalFile(location: String): File = {
+          val uri = new java.net.URI(location)
+          if (uri.getScheme == null) new File(location) else new File(uri)
         }
+        def relativePath(location: String): String =
+          root.relativize(physicalFile(location).toPath.toAbsolutePath).toString
+
+        def metadataFiles: Set[String] = spark
+          .sql(s"SELECT file_path FROM $catalog.$ns.$table.files")
+          .collect()
+          .map(row => relativePath(row.getString(0)))
+          .toSet
+
+        val committedBefore = metadataFiles
+        val physicalBefore = parquetFiles(root.toFile)
+        assert(committedBefore.nonEmpty, "seed writes did not create a data file")
+        assert(physicalBefore == committedBefore)
+
+        val session = spark
+        import session.implicits._
+        val overwrite = Seq((2, "us-west", 99.0)).toDF("id", "region", "amount")
+        val completedFiles = new ConcurrentLinkedQueue[String]()
+        val (failedPlans, error) = withNativeEnabled {
+          CometIcebergWriteExec.withPostNativeHandoffFailpoint { locations =>
+            locations.foreach { location =>
+              assert(physicalFile(location).exists(), location)
+              completedFiles.add(location)
+            }
+          } {
+            captureFailedPlans(spark) {
+              overwrite
+                .coalesce(1)
+                .writeTo(s"$catalog.$ns.$table")
+                .option("isolation-level", "serializable")
+                .option("validate-from-snapshot-id", validateFrom.toString)
+                .overwrite($"id" === 2)
+            }
+          }
+
+        }
+        assert(
+          !completedFiles.isEmpty,
+          s"commit failed before any native file was produced: $error")
+        assert(completedFiles.asScala.forall(location => !physicalFile(location).exists()))
+        assert(
+          error.toSeq
+            .flatMap(exceptionChain)
+            .exists(t => Option(t.getMessage).exists(_.toLowerCase.contains("conflict"))),
+          s"expected Iceberg commit-time conflict, got $error")
+        val nativeWrites =
+          failedPlans.flatMap(p =>
+            collectWithSubqueries(p) { case w: CometIcebergWriteExec => w })
+        val commits =
+          failedPlans.flatMap(p => collectWithSubqueries(p) { case c: IcebergCommitExec => c })
+        assert(
+          nativeWrites.nonEmpty && commits.nonEmpty,
+          "failed overwrite did not use the native writer and Iceberg committer:\n" +
+            failedPlans.mkString("\n--\n"))
+
+        assert(countSnapshots(table) == before, "failed commit must not create a snapshot")
+        assertRows(table, expectedIds = Seq(1, 2))
+        val physical = parquetFiles(root.toFile)
+        val referenced = metadataFiles
+        assert(
+          physical == physicalBefore,
+          "commit failure changed data files: " +
+            s"left ${physical -- physicalBefore}, missing ${physicalBefore -- physical}")
+        assert(physical == referenced, s"orphan files: ${physical -- referenced}")
       }
-
-      assert(
-        error.toSeq
-          .flatMap(exceptionChain)
-          .exists(t => Option(t.getMessage).exists(_.toLowerCase.contains("conflict"))),
-        s"expected Iceberg commit-time conflict, got $error")
-      val nativeWrites =
-        failedPlans.flatMap(p => collectWithSubqueries(p) { case w: CometIcebergWriteExec => w })
-      val commits =
-        failedPlans.flatMap(p => collectWithSubqueries(p) { case c: IcebergCommitExec => c })
-      assert(
-        nativeWrites.nonEmpty && commits.nonEmpty,
-        "failed overwrite did not use the native writer and Iceberg committer:\n" +
-          failedPlans.mkString("\n--\n"))
-
-      assert(countSnapshots(table) == before, "failed commit must not create a snapshot")
-      assertRows(table, expectedIds = Seq(1, 2))
-      val physical = parquetFiles(root.toFile)
-      val referenced = metadataFiles
-      assert(
-        physical == physicalBefore,
-        "commit failure changed data files: " +
-          s"left ${physical -- physicalBefore}, missing ${physicalBefore -- physical}")
-      assert(physical == referenced, s"orphan files: ${physical -- referenced}")
     }
+
   }
 
   // https://github.com/apache/datafusion-comet/issues/5689: the Iceberg CoW rewrite plan mixes a
@@ -2976,6 +2999,10 @@ class CometIcebergWriteActionSuite
   test("native acceleration: writes after a V1 partition field is dropped match iceberg-java") {
     assumeNativeAcceleration()
     assertDroppedPartitionFieldParity("evolved", dropSourceColumn = false)
+    assertDroppedPartitionFieldParity(
+      "evolved_object",
+      dropSourceColumn = false,
+      objectStorage = true)
   }
 
   // Dropping the `void` field's source column afterwards broke the transport manifest's
@@ -3002,13 +3029,15 @@ class CometIcebergWriteActionSuite
    */
   private def assertDroppedPartitionFieldParity(
       prefix: String,
-      dropSourceColumn: Boolean): Unit = {
+      dropSourceColumn: Boolean,
+      objectStorage: Boolean = false): Unit = {
     val (nativeTable, jvmTable) = (s"${prefix}_native", s"${prefix}_jvm")
     withIcebergCatalog { _ =>
       Seq(nativeTable, jvmTable).foreach { table =>
         spark.sql(s"""
           CREATE TABLE $catalog.$ns.$table (id INT, region STRING)
-          USING iceberg TBLPROPERTIES ('format-version'='1')
+          USING iceberg TBLPROPERTIES ('format-version'='1',
+            'write.object-storage.enabled'='$objectStorage')
         """)
       }
 
@@ -3032,6 +3061,10 @@ class CometIcebergWriteActionSuite
             spark.sql(s"INSERT INTO $catalog.$ns.$nativeTable VALUES $row")
           })
       evolve(jvmTable, (row, _) => spark.sql(s"INSERT INTO $catalog.$ns.$jvmTable VALUES $row"))
+      if (objectStorage) {
+        assertObjectStoragePaths(nativeTable)
+        assertObjectStoragePaths(jvmTable)
+      }
 
       def rows(table: String): Seq[Row] =
         spark.sql(s"SELECT * FROM $catalog.$ns.$table ORDER BY id").collect().toSeq
@@ -3749,6 +3782,163 @@ class CometIcebergWriteActionSuite
         native.getString(3) == "aaa" && native.getString(4) == "zzz",
         "sorted column is promoted to truncate(16) and keeps bounds")
     }
+  }
+
+  for {
+    mode <- Seq("unpartitioned", "fanout", "clustered")
+    include <- Seq(true, false)
+    external <- Seq(true, false)
+  } {
+    test(s"native acceleration: object storage $mode paths=$include external=$external") {
+      assumeNativeAcceleration()
+      withIcebergCatalog { warehouse =>
+        val suffix = s"${mode}_${include}_$external"
+        val native = s"object_native_$suffix"
+        val jvm = s"object_jvm_$suffix"
+        val root = new File(warehouse, "object-data").toURI.toString.stripSuffix("/")
+        val properties = "'write.object-storage.enabled'='true', " +
+          s"'write.object-storage.partitioned-paths'='$include', " +
+          s"'write.spark.fanout.enabled'='${mode == "fanout"}', " +
+          "'write.distribution-mode'='none'" +
+          (if (external) s", 'write.data.path'='$root///'" else "")
+        val partition = if (mode == "unpartitioned") "" else "PARTITIONED BY (region)"
+        Seq(native, jvm).foreach(
+          createTable(_, partitionSpec = partition, properties = Some(properties)))
+        val regions = Seq("a/b", "c+d", "e%f", "g h", "日本", "", "*-._", null)
+        val values = (0 until 40)
+          .map { id =>
+            val region = Option(regions(id % regions.size)).map(v => s"'$v'").getOrElse("NULL")
+            s"($id, $region, $id.5)"
+          }
+          .mkString(", ")
+        val sortColumns = if (mode == "clustered") "region, id" else "id"
+        def insert(table: String): Unit = {
+          spark.sql(
+            s"INSERT INTO $catalog.$ns.$table SELECT * FROM (" +
+              s"SELECT /*+ REPARTITION(1) */ * FROM VALUES $values AS v(id, region, amount)" +
+              s") SORT BY $sortColumns")
+          ()
+        }
+        val writerMode = mode match {
+          case "fanout" => IcebergWriterMode.ICEBERG_WRITER_FANOUT
+          case "clustered" => IcebergWriterMode.ICEBERG_WRITER_CLUSTERED
+          case _ => IcebergWriterMode.ICEBERG_WRITER_UNPARTITIONED
+        }
+        assertNativeWriteEngages(native, 0 until 40, Some(writerMode))(insert(native))
+        insert(jvm)
+        assertObjectStoragePaths(native)
+        assertObjectStoragePaths(jvm)
+        if (mode != "unpartitioned") {
+          assert(committedPartitions(native) == committedPartitions(jvm))
+        }
+        def metadata(table: String): Row = spark
+          .sql(
+            "SELECT sum(record_count), min(spec_id), max(spec_id), " +
+              "min(readable_metrics.id.lower_bound), max(readable_metrics.id.upper_bound) " +
+              s"FROM $catalog.$ns.$table.files")
+          .first()
+        assert(metadata(native) == metadata(jvm))
+        assert(
+          spark.sql(s"SELECT * FROM $catalog.$ns.$native ORDER BY id").collect().toSeq ==
+            spark.sql(s"SELECT * FROM $catalog.$ns.$jvm ORDER BY id").collect().toSeq)
+      }
+    }
+  }
+
+  test("native acceleration: object storage writes to an absolute file root with a space") {
+    assumeNativeAcceleration()
+    withIcebergCatalog { warehouse =>
+      val dataDir = new File(warehouse, "object data")
+      val root = s"file:${dataDir.getAbsolutePath}"
+      val name = "object_root_with_space"
+      createTable(
+        name,
+        partitionSpec = "PARTITIONED BY (region)",
+        properties = Some(s"'write.object-storage.enabled'='true', 'write.data.path'='$root'"))
+
+      assertNativeWriteEngages(name, Seq(1, 2)) {
+        spark.sql(s"INSERT INTO $catalog.$ns.$name VALUES (1, 'us', 1.0), (2, 'jp', 2.0)")
+      }
+      assertObjectStoragePaths(name)
+      assert(parquetFiles(dataDir).nonEmpty)
+    }
+  }
+
+  test(
+    "native acceleration: object storage hashes Java partition renderings for primitive types") {
+    assumeNativeAcceleration()
+    withIcebergCatalog { _ =>
+      withSQLConf("spark.sql.session.timeZone" -> "UTC") {
+        Seq("object_types_native", "object_types_jvm").foreach { table =>
+          spark.sql(s"""
+            CREATE TABLE $catalog.$ns.$table
+              (id INT, dt DATE, ts TIMESTAMP, bin BINARY, dec DECIMAL(10,2), f FLOAT, d DOUBLE)
+            USING iceberg PARTITIONED BY (dt, ts, bin, dec, f, d)
+            TBLPROPERTIES ('write.object-storage.enabled'='true')
+          """)
+        }
+        val values = "(1, DATE '1969-12-31', TIMESTAMP '1969-12-31 23:59:58.5', " +
+          "X'FBFF', 123.45, CAST(3.4028235E38 AS FLOAT), CAST(4.9E-324 AS DOUBLE)), " +
+          "(2, NULL, NULL, NULL, NULL, NULL, NULL)"
+        assertNativeWriteEngages("object_types_native", Seq(1, 2)) {
+          spark.sql(s"INSERT INTO $catalog.$ns.object_types_native VALUES $values")
+        }
+        spark.sql(s"INSERT INTO $catalog.$ns.object_types_jvm VALUES $values")
+        assertObjectStoragePaths("object_types_native")
+        assertObjectStoragePaths("object_types_jvm")
+        assert(
+          committedPartitions("object_types_native") == committedPartitions("object_types_jvm"))
+      }
+    }
+  }
+
+  test(
+    "native acceleration: object storage multiple tasks and rolling retain attempt filenames") {
+    assumeNativeAcceleration()
+    withIcebergCatalog { _ =>
+      createTable(
+        "object_rolling",
+        partitionSpec = "",
+        properties = Some(
+          "'write.object-storage.enabled'='true', 'write.object-storage.partitioned-paths'='false', " +
+            "'write.target-file-size-bytes'='1'"))
+      assertNativeWriteEngages("object_rolling", 0 until 4000) {
+        spark.sql(
+          s"INSERT INTO $catalog.$ns.object_rolling " +
+            "SELECT cast(id as int), 'region', cast(id as double) FROM range(0, 4000, 1, 2)")
+      }
+      assertObjectStoragePaths("object_rolling")
+      val paths = spark
+        .sql(s"SELECT file_path FROM $catalog.$ns.object_rolling.files")
+        .collect()
+        .map(_.getString(0))
+      assert(paths.length > 2, s"files did not roll: ${paths.toSeq}")
+      assert(paths.distinct.length == paths.length)
+    }
+  }
+
+  private def assertObjectStoragePaths(name: String): Unit = {
+    val table = loadIcebergTable(spark, catalog, ns, name).asInstanceOf[org.apache.iceberg.Table]
+    val layout =
+      IcebergReflection.resolveWriteLocationLayout(table).toOption.get.objectStorage.get
+    val files = table.newScan().planFiles()
+    try
+      files.asScala.foreach { task =>
+        val file = task.file()
+        val path = IcebergReflection.extractFileLocation(file).get
+        val basename = path.substring(path.lastIndexOf('/') + 1)
+        val filename = if (layout.context.isEmpty && !layout.includePartitionPaths) {
+          assert(basename.take(8).matches("[01]{8}") && basename.charAt(8) == '-', path)
+          basename.substring(9)
+        } else basename
+        val spec = table.specs().get(file.specId())
+        val expected =
+          if (spec.isUnpartitioned) table.locationProvider().newDataLocation(filename)
+          else table.locationProvider().newDataLocation(spec, file.partition(), filename)
+        assert(path == expected, s"$path != $expected")
+        assert(file.sortOrderId() == 0)
+      }
+    finally files.close()
   }
 
   // iceberg-java's `PartitionSpec.partitionToPath` runs every partition name and value through
@@ -5596,8 +5786,10 @@ class CometIcebergWriteActionSuite
     writes
   }
 
-  private def assertNativeWriteEngages(tableName: String, expectedIds: Seq[Int])(
-      action: => Unit): Unit = {
+  private def assertNativeWriteEngages(
+      tableName: String,
+      expectedIds: Seq[Int],
+      expectedMode: Option[IcebergWriterMode] = None)(action: => Unit): Unit = {
     val snapshot = withNativeEnabled { captureWrite(tableName)(action) }
     assert(
       snapshot.snapshotDelta == 1L,
@@ -5610,6 +5802,10 @@ class CometIcebergWriteActionSuite
       nativeExecs.nonEmpty,
       "expected >= 1 CometIcebergWriteExec in captured plans, got 0. Plans:\n" +
         snapshot.plans.mkString("\n--\n"))
+    expectedMode.foreach { mode =>
+      val actual = nativeExecs.map(_.nativeOp.getIcebergWrite.getCommon.getWriterMode).distinct
+      assert(actual == Seq(mode), s"expected $mode, got $actual")
+    }
     assertRows(tableName, expectedIds)
   }
 

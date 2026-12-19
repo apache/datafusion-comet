@@ -17,8 +17,8 @@
 
 //! Data-file location generation for the native Iceberg writer.
 //!
-//! [`CometLocationGenerator`] stands in for iceberg-rust's `DefaultLocationGenerator`. It lays out
-//! files identically (`{data_location}/{partition_path}/{file_name}`), but renders the partition
+//! [`CometLocationGenerator`] implements Iceberg's default and object storage layouts using the
+//! JVM-resolved root and context. Both layouts render the partition
 //! path itself so the directory names match iceberg-java's `PartitionSpec#partitionToPath` rather
 //! than iceberg-rust's `PartitionSpec::partition_to_path`, which diverges from it -- and panics for
 //! a pre-1970 `timestamptz` value or a date past `chrono`'s calendar.
@@ -28,7 +28,9 @@ use std::sync::Arc;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use datafusion_comet_common::civil_from_days;
+use datafusion_comet_proto::spark_operator::IcebergObjectStorageLayout;
 use datafusion_comet_spark_expr::java_float_string;
+use datafusion_comet_spark_expr::murmur3_32;
 use iceberg::spec::{
     Literal, PartitionKey, PartitionSpec, PrimitiveLiteral, PrimitiveType, SchemaRef, StructType,
     Transform, Type,
@@ -49,6 +51,17 @@ const SECONDS_PER_DAY: i64 = 86_400;
 pub struct CometLocationGenerator {
     data_location: String,
     partition_type: Arc<StructType>,
+    layout: LocationLayout,
+}
+
+#[derive(Clone, Debug, Default)]
+enum LocationLayout {
+    #[default]
+    Default,
+    ObjectStorage {
+        include_partition_paths: bool,
+        context: Option<String>,
+    },
 }
 
 impl CometLocationGenerator {
@@ -72,7 +85,27 @@ impl CometLocationGenerator {
         Ok(Self {
             data_location,
             partition_type: Arc::new(partition_type),
+            layout: LocationLayout::Default,
         })
+    }
+
+    pub fn with_object_storage_layout(
+        mut self,
+        layout: Option<&IcebergObjectStorageLayout>,
+    ) -> Result<Self, iceberg::Error> {
+        if let Some(layout) = layout {
+            let include_partition_paths = layout.include_partition_paths.ok_or_else(|| {
+                iceberg::Error::new(
+                    iceberg::ErrorKind::DataInvalid,
+                    "Object storage layout requires include_partition_paths",
+                )
+            })?;
+            self.layout = LocationLayout::ObjectStorage {
+                include_partition_paths,
+                context: layout.context.clone(),
+            };
+        }
+        Ok(self)
     }
 
     fn partition_to_path(&self, key: &PartitionKey) -> String {
@@ -117,17 +150,49 @@ impl LocationGenerator for CometLocationGenerator {
         // unpartitioned (no fields, or every field a `void` transform). Matching it keeps the
         // layout decision -- partition directory or not -- identical to
         // `DefaultLocationGenerator`.
-        if PartitionKey::is_effectively_none(partition_key) {
-            format!("{}/{}", self.data_location, file_name)
-        } else {
-            format!(
-                "{}/{}/{}",
-                self.data_location,
-                self.partition_to_path(partition_key.unwrap()),
-                file_name
-            )
+        let include_partition_paths = match &self.layout {
+            LocationLayout::Default => true,
+            LocationLayout::ObjectStorage {
+                include_partition_paths,
+                ..
+            } => *include_partition_paths,
+        };
+        let name = match partition_key {
+            Some(key) if include_partition_paths && !key.spec().is_unpartitioned() => {
+                format!("{}/{}", self.partition_to_path(key), file_name)
+            }
+            _ => file_name.to_string(),
+        };
+        match &self.layout {
+            LocationLayout::Default => format!("{}/{}", self.data_location, name),
+            LocationLayout::ObjectStorage {
+                context,
+                include_partition_paths,
+            } => {
+                let entropy = object_storage_entropy(&name);
+                match context {
+                    Some(context) => {
+                        format!("{}/{}/{}/{}", self.data_location, entropy, context, name)
+                    }
+                    None if *include_partition_paths => {
+                        format!("{}/{}/{}", self.data_location, entropy, name)
+                    }
+                    None => format!("{}/{}-{}", self.data_location, entropy, name),
+                }
+            }
         }
     }
+}
+
+fn object_storage_entropy(name: &str) -> String {
+    let hash = murmur3_32(name.as_bytes()) as u32 & 0x000f_ffff;
+    format!(
+        "{:04b}/{:04b}/{:04b}/{:08b}",
+        hash >> 16,
+        (hash >> 12) & 15,
+        (hash >> 8) & 15,
+        hash & 255
+    )
 }
 
 const NULL: &str = "null";
@@ -270,6 +335,98 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn object_storage_matches_java_provider_fixtures() {
+        let schema = Arc::new(
+            IcebergSchema::builder()
+                .with_fields(vec![NestedField::optional(
+                    1,
+                    "p /+%日本",
+                    Type::Primitive(PrimitiveType::String),
+                )
+                .into()])
+                .build()
+                .unwrap(),
+        );
+        let spec = PartitionSpec::builder(Arc::clone(&schema))
+            .add_partition_field("p /+%日本", "p /+%日本", Transform::Identity)
+            .unwrap()
+            .build()
+            .unwrap();
+        let fixtures = include_str!(
+            "../../../../../spark/src/test/resources/iceberg-object-storage-layout.tsv"
+        );
+        let mut count = 0;
+        for line in fixtures
+            .lines()
+            .filter(|line| !line.starts_with('#') && !line.is_empty())
+        {
+            let fields: Vec<_> = line.split('\t').collect();
+            assert_eq!(fields.len(), 6, "{line}");
+            let layout = IcebergObjectStorageLayout {
+                context: (fields[1] != "~").then(|| fields[1].to_string()),
+                include_partition_paths: Some(fields[2] == "true"),
+            };
+            let generator = CometLocationGenerator::try_new(fields[0].to_string(), &spec, &schema)
+                .unwrap()
+                .with_object_storage_layout(Some(&layout))
+                .unwrap();
+            let key = PartitionKey::new(
+                spec.clone(),
+                Arc::clone(&schema),
+                IcebergStruct::from_iter([
+                    (fields[3] != "NULL").then(|| Literal::string(fields[3]))
+                ]),
+            );
+            let key = (fields[3] != "~").then_some(&key);
+            assert_eq!(
+                generator.generate_location(key, fields[4]),
+                fields[5],
+                "{line}"
+            );
+            count += 1;
+        }
+        assert_eq!(count, 108);
+    }
+
+    #[test]
+    fn object_storage_requires_partition_paths_presence() {
+        let schema = schema();
+        let spec = PartitionSpec::builder(Arc::clone(&schema)).build().unwrap();
+        let layout = IcebergObjectStorageLayout::default();
+        assert!(generator(&spec, &schema)
+            .with_object_storage_layout(Some(&layout))
+            .is_err());
+        for include in [true, false] {
+            let layout = IcebergObjectStorageLayout {
+                include_partition_paths: Some(include),
+                context: None,
+            };
+            let generator = generator(&spec, &schema)
+                .with_object_storage_layout(Some(&layout))
+                .unwrap();
+            let void_spec = PartitionSpec::builder(Arc::clone(&schema))
+                .add_partition_field("id", "old_id", Transform::Void)
+                .unwrap()
+                .build()
+                .unwrap();
+            let void_key = PartitionKey::new(
+                void_spec,
+                Arc::clone(&schema),
+                IcebergStruct::from_iter([None]),
+            );
+            assert_eq!(
+                generator.generate_location(Some(&void_key), "a"),
+                generator.generate_location(None, "a")
+            );
+            let separator = if include { "/" } else { "-" };
+            assert_eq!(
+                generator.generate_location(None, "a"),
+                format!("file:/tmp/t/data/0101/0110/1001/10110010{separator}a")
+            );
+        }
+    }
 
     const MICROS_PER_DAY: i64 = SECONDS_PER_DAY * 1_000_000;
 

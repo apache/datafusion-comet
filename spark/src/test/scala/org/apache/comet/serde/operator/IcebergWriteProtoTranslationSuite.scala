@@ -304,6 +304,35 @@ class IcebergWriteProtoTranslationSuite extends AnyFunSuite {
       catalogName = None)
     assert(common.getCatalogPropertiesMap.isEmpty)
     assert(common.getCatalogName.isEmpty)
+    assert(!common.hasObjectStorageLayout)
+  }
+
+  test("object storage layout preserves message, false and context presence on the wire") {
+    import org.apache.comet.iceberg.IcebergReflection.ObjectStorageLayout
+    for (include <- Seq(true, false); context <- Seq(None, Some("db/table"), Some(""))) {
+      val common = buildCommon(
+        Map.empty,
+        "",
+        "{}",
+        "{}",
+        0,
+        "file:/root",
+        "op",
+        1024L,
+        IcebergWriterMode.ICEBERG_WRITER_UNPARTITIONED,
+        buildParquetSettings(Map.empty, TestCreatedBy),
+        None,
+        Some(ObjectStorageLayout(include, context)))
+      val decoded =
+        org.apache.comet.serde.OperatorOuterClass.IcebergWriteCommon.parseFrom(common.toByteArray)
+      assert(decoded.hasObjectStorageLayout)
+      val layout = decoded.getObjectStorageLayout
+      assert(layout.hasIncludePartitionPaths)
+      assert(layout.getIncludePartitionPaths == include)
+      assert(layout.hasContext == context.isDefined)
+      assert(Option(layout.getContext).filter(_ => layout.hasContext) == context)
+      assert(decoded.getDataLocation == "file:/root")
+    }
   }
 
   // -- created_by passthrough ------------------------------------------------

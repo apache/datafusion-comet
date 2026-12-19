@@ -585,8 +585,8 @@ A write is eligible only when ALL of the following hold:
 | `write.metadata.metrics.*`                                                                                                                  | any value (manifest metrics are re-derived on the JVM with Iceberg's own logic)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `write.spark.fanout.enabled`                                                                                                                | any value (the native writer implements both clustered and fanout modes)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `write.target-file-size-bytes`                                                                                                              | any value (the two writers can choose different roll points; see accepted divergences)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| data location URI scheme                                                                                                                    | `file`, `memory`, `s3`, `s3a`, `gs`, matched case-sensitively (`S3://` falls back). `s3`, `s3a` and `gs` need a bucket in the authority (`s3://bucket/...`), so a hostless form such as `s3:/bucket/key` falls back. `gs` only when the `FileIO` opening the data location is a `GCSFileIO`; see below                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| resolved `table.locationProvider()`                                                                                                         | Iceberg's built-in `DefaultLocationProvider`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| data location URI scheme                                                                                                                    | `file`, `memory`, `s3`, `s3a`, `gs`, matched case-sensitively (`S3://` falls back). `s3`, `s3a` and `gs` need a bucket in the authority (`s3://bucket/...`), so a hostless form such as `s3:/bucket/key` falls back. `gs` only when the `FileIO` opening the data location is a `GCSFileIO`; see below. For both write layouts, a local data root must be absolute and have no URI authority. An unqualified root requires a local Hadoop `fs.defaultFS` in the table's FileIO. Leading path whitespace that OpenDAL would trim causes fallback.                                                                                                                                                                                                                                                                                                                        |
+| resolved `table.locationProvider()`                                                                                                         | Iceberg's built-in `DefaultLocationProvider` or `ObjectStoreLocationProvider` with a `file`, `memory`, `s3`, or `s3a` data root                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | Hadoop S3A settings for an `s3` / `s3a` data location                                                                                       | `fs.s3a.access.key`, `secret.key`, `session.token`, `endpoint`, `endpoint.region`, and `path.style.access`, plus the ignored, encryption and credential settings described below, including their `fs.s3a.bucket.<data-bucket>.*` forms; any other effective `fs.s3a.*` setting falls back                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | Iceberg `FileIO` S3 settings for an `s3` / `s3a` data location                                                                              | the S3 endpoint, region, static/session credentials, path-style, SSE (`none`, `s3`, `kms`, or `custom`; not `dsse-kms`), assume-role, anonymous/config-chain settings parsed by the pinned iceberg-rust version, plus Comet's credential-provider class and built-in web-identity properties. When a custom provider is configured, its vendor-owned `s3.*` / `client.*` properties are also forwarded; unsupported Iceberg-defined S3 settings still fall back                                                                                                                                                                                                                                                                                                                                                                                                         |
 | partition spec                                                                                                                              | any, except a `void` field whose source column was dropped beside a live field, or one sourced from an `unknown` column (see below)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
@@ -603,19 +603,44 @@ or write property. The zstd level and worker count (`parquet.compression.codec.z
 `parquet.*` key, such as `parquet.block.size` or the reader-only
 `parquet.hadoop.vectored.io.enabled`, is ignored, because iceberg-java's writer ignores it too. The
 Hadoop configuration checked is the session's and, for a `HadoopFileIO`, the FileIO's own, which
-carries the catalog's `hadoop.*` overrides. Also gated explicitly: any `encryption.*` key,
-`write.object-storage.enabled=true`, and `write.location-provider.impl`. An `io-impl` table
+carries the catalog's `hadoop.*` overrides. Also gated explicitly: any `encryption.*` key
+and `write.location-provider.impl`. An `io-impl` table
 property is ignored, because iceberg-java reads `io-impl` from catalog properties only.
+
+Tables with `write.object-storage.enabled=true` on Iceberg 1.7 or later use the binary hash
+layout. The low 20 bits of a Murmur3 hash become `4/4/4/8` bits of path entropy. Object storage
+writes on Iceberg releases before 1.7 fall back to iceberg-java. Comet follows the table's actual
+location provider, including `write.object-storage.partitioned-paths`, a custom `write.data.path`,
+and the provider's database/table context for external roots. With partition paths disabled and
+no context, the final eight bits prefix the filename with a hyphen. Partition values retain the
+same Java-compatible escaping as the default layout. The tested combinations are Spark 3.5 /
+Iceberg 1.8.1, Spark 4.0 / Iceberg 1.10.0 and Spark 4.1 / Iceberg 1.11.0. On all three combinations,
+S3-compatible layout testing uses MinIO with `s3a://` warehouses and both `HadoopFileIO` and
+`S3FileIO`. Legacy location properties follow the linked Iceberg version's precedence and
+rejection rules.
+
+Comet falls back when it cannot verify that the live object storage provider and the Rust writer
+generate the same layout. Before Iceberg 1.11, Comet also checks that Iceberg can recreate the
+same layout from the table's location and properties when a task reopens the serialized table.
+For S3 and S3A data roots, an empty key component (`//`) or an unescaped `?` or `#` in the root or
+the resolved context causes fallback because Java FileIO and the Rust writer can interpret those
+paths differently.
+
+Spark 4.2 is outside this verified support scope. Its profile temporarily uses the Iceberg
+Spark 4.0 runtime, which is binary-incompatible with Spark 4.2. Runtime compatibility and
+end-to-end native write verification are tracked in
+[#7493](https://github.com/apache/datafusion-comet/issues/7493).
 
 Three checks look past properties at the table's instantiated state, because they can be
 configured at the catalog level (or by a custom `TableOperations`) without any table or write
-property changing: `table.locationProvider()` must be Iceberg's `DefaultLocationProvider`;
+property changing: `table.locationProvider()` must be Iceberg's built-in
+`DefaultLocationProvider` or `ObjectStoreLocationProvider` with a resolvable layout;
 `table.io()` must be a recognized `FileIO` (the same allowlist the native scan uses, minus the
 `EncryptingFileIO` family — the native writer produces plaintext files, so an encrypting `FileIO`
 is rejected on the write side); and `table.encryption()` must be Iceberg's
 `PlaintextEncryptionManager`. Anything else falls back.
 
-A `gs` data location additionally requires that the `FileIO` actually opening it is a
+For the default layout, a `gs` data location requires that the `FileIO` actually opening it is a
 `GCSFileIO` (for a `ResolvingFileIO`, the delegate it instantiates for that location,
 which is a `HadoopFileIO` when the GCS `FileIO` cannot be loaded or initialized). A
 `HadoopFileIO` takes its GCS credentials, endpoint and project from `fs.gs.*` in the Hadoop
@@ -750,8 +775,6 @@ setting it guards.
 
 Planned to be lifted:
 
-- `write.object-storage.enabled=true`
-  ([#6956](https://github.com/apache/datafusion-comet/issues/6956))
 - S3 credential providers other than an explicit S3A provider list, among them anonymous
   providers and S3A delegation tokens; S3A server-side encryption settings when a Hadoop
   credential store is configured; and ACL, storage class, requester-pays and `dsse-kms` settings
@@ -766,6 +789,8 @@ Planned to be lifted:
 - Azure (`abfs`, `abfss`, `wasb`, `wasbs`) and `oss` data locations, S3-compatible scheme
   aliases, and a `gs` data location opened through `HadoopFileIO`
   ([#6958](https://github.com/apache/datafusion-comet/issues/6958))
+- The object storage layout for `gs` data locations after end-to-end path parity is verified
+  with `GCSFileIO`.
 - `parquet.enable.dictionary`, `parquet.columnindex.truncate.length`,
   `write.parquet.page-version=v2`, `write.parquet.stats-enabled.column.*`, non-default
   `row-group-check-*` counts, and a zstd level of `0`
@@ -802,6 +827,11 @@ Not planned:
 - A custom location provider (`write.location-provider.impl`, or one a custom `TableOperations`
   supplies), a `FileIO` outside the recognized classes, or a custom encryption manager. Each is
   user code that runs in the JVM, which the native writer cannot call.
+- The Base64 object storage layout in Iceberg releases before 1.7, or a layout Comet cannot verify
+  against the Java provider.
+- Relative local data roots, local roots with a URI authority, roots without a scheme whose FileIO
+  lacks a local Hadoop `fs.defaultFS`, and leading path whitespace that OpenDAL would trim.
+- S3 and S3A paths whose key spelling can change across storage clients.
 - S3 object tags, access points, transfer acceleration, dual-stack and cross-region endpoints,
   remote signing, and custom S3A signers. The native writer's S3 client has no equivalent for them.
 - Any other `write.parquet.*` key, such as one a newer Iceberg version adds. The allowlist fails

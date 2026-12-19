@@ -63,6 +63,10 @@ if __name__ == "__main__":
                     continue
                 if class_name in ignore_list:
                     continue
+                # The MinIO write suite uses Docker on the hosted Linux runner.
+                if (workflow_filename == ".github/workflows/pr_build_macos.yml"
+                        and class_name == "org.apache.comet.CometIcebergWriteToS3Suite"):
+                    continue
                 if class_name not in workflow:
                     print(f"Suite not found in workflow {workflow_filename}: {class_name}")
                     sys.exit(-1)
