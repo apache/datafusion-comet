@@ -995,28 +995,30 @@ Plane, such as U+1D7CE MATHEMATICAL BOLD DIGIT ZERO, are rejected as they are by
 under ANSI mode. Comet chooses the behavior by the Spark version number. On a vendor build that
 reports an older version but includes SPARK-60118, Comet returns <code class="docutils literal notranslate"><span class="pre">NULL</span></code> (or raises) where Spark
 returns <code class="docutils literal notranslate"><span class="pre">0</span></code>.</p>
-<p>Likewise, a string far below the target scale’s unit in the last place casts to <code class="docutils literal notranslate"><span class="pre">0</span></code> on those
-releases when the difference to the target scale does not fit in an int (SPARK-60119), for example
-<code class="docutils literal notranslate"><span class="pre">'1e-2147483647'</span></code> cast to <code class="docutils literal notranslate"><span class="pre">DECIMAL(10,-2)</span></code>, which needs
-<code class="docutils literal notranslate"><span class="pre">spark.sql.legacy.allowNegativeScaleOfDecimal=true</span></code>. Earlier releases raise a raw
-<code class="docutils literal notranslate"><span class="pre">ArithmeticException</span></code> in every eval mode, which Comet cannot reproduce: it returns <code class="docutils literal notranslate"><span class="pre">NULL</span></code>, or
-raises <code class="docutils literal notranslate"><span class="pre">CAST_INVALID_INPUT</span></code> under ANSI mode. Comet again chooses the behavior by the Spark version
-number, so on a vendor build that reports an older version but includes SPARK-60119, Comet returns
-<code class="docutils literal notranslate"><span class="pre">NULL</span></code> (or raises) where Spark returns <code class="docutils literal notranslate"><span class="pre">0</span></code>.</p>
+<p>On those same releases, Spark and Comet cast <code class="docutils literal notranslate"><span class="pre">'1e-2147483647'</span></code> to <code class="docutils literal notranslate"><span class="pre">DECIMAL(10,2)</span></code> as <code class="docutils literal notranslate"><span class="pre">0.00</span></code>
+(SPARK-60119). On earlier releases, this cast needs a power of ten larger than the JDK supports.
+Spark raises an <code class="docutils literal notranslate"><span class="pre">ArithmeticException</span></code> in every eval mode. Comet raises <code class="docutils literal notranslate"><span class="pre">CAST_INVALID_INPUT</span></code>
+under ANSI mode or returns <code class="docutils literal notranslate"><span class="pre">NULL</span></code> otherwise (<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/6966">#6966</a>).
+When Spark needs a divisor, Comet uses the OpenJDK 17–24 limit of 536,870,919 decimal places.
+For a scale decrease of 536,870,920 through 646,456,992 places, Spark on OpenJDK 25 or a JDK
+with a backport of JDK-8355719 can return a value where Comet raises or returns <code class="docutils literal notranslate"><span class="pre">NULL</span></code>.
+A vendor build that backports
+SPARK-60119 to an earlier Spark version can return <code class="docutils literal notranslate"><span class="pre">0</span></code> where Comet raises or returns <code class="docutils literal notranslate"><span class="pre">NULL</span></code>.</p>
 <p>A string whose integral part has more than 38 digits, such as <code class="docutils literal notranslate"><span class="pre">'6E+38'</span></code>, is rejected before Spark
 checks the value against the target type. Comet does the same: the result is <code class="docutils literal notranslate"><span class="pre">NULL</span></code>, or
 <code class="docutils literal notranslate"><span class="pre">NUMERIC_OUT_OF_SUPPORTED_RANGE</span></code> under ANSI mode, whatever the target type. With
 <code class="docutils literal notranslate"><span class="pre">spark.sql.legacy.allowNegativeScaleOfDecimal=true</span></code>, Spark does not apply this limit, and neither
 does Comet.</p>
+<p>Comet then rounds to the target scale with ties away from zero. A string with more than 38 digits
+can fit the target precision after rounding. Casting a string column to a decimal with a scale
+below <code class="docutils literal notranslate"><span class="pre">-128</span></code> falls back to Spark because the Arrow decimal type in Rust stores the scale as a
+signed byte. Folded decimal literals and existing decimal columns bypass this cast check. Their
+scales can wrap when Comet converts their types to Arrow (for example, <code class="docutils literal notranslate"><span class="pre">-256</span></code> becomes <code class="docutils literal notranslate"><span class="pre">0</span></code>).</p>
 <p>Under ANSI mode, a value that parses but is too large for the target type can raise
-<code class="docutils literal notranslate"><span class="pre">CAST_INVALID_INPUT</span></code> where Spark raises <code class="docutils literal notranslate"><span class="pre">NUMERIC_VALUE_OUT_OF_RANGE</span></code>, when scaling it to the target
-type needs more than 38 digits. Examples are <code class="docutils literal notranslate"><span class="pre">'1e37'</span></code> cast to <code class="docutils literal notranslate"><span class="pre">DECIMAL(10,2)</span></code>, and <code class="docutils literal notranslate"><span class="pre">'6E+38'</span></code> cast to
+<code class="docutils literal notranslate"><span class="pre">CAST_INVALID_INPUT</span></code> where Spark raises <code class="docutils literal notranslate"><span class="pre">NUMERIC_VALUE_OUT_OF_RANGE</span></code>, when the target scale exceeds
+the parsed scale by more than 38. Examples are <code class="docutils literal notranslate"><span class="pre">'1e37'</span></code> cast to <code class="docutils literal notranslate"><span class="pre">DECIMAL(10,2)</span></code>, and <code class="docutils literal notranslate"><span class="pre">'6E+38'</span></code> cast to
 <code class="docutils literal notranslate"><span class="pre">DECIMAL(10,2)</span></code> with the setting above
-(<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/7576">#7576</a>). A string whose digits do not
-fit in an <code class="docutils literal notranslate"><span class="pre">i128</span></code>, which is about 38 of them with the fractional digits included, and that the limit
-above does not reject, is not parsed at all. Comet returns <code class="docutils literal notranslate"><span class="pre">NULL</span></code>, or raises <code class="docutils literal notranslate"><span class="pre">CAST_INVALID_INPUT</span></code>
-under ANSI mode, where Spark returns the value or raises <code class="docutils literal notranslate"><span class="pre">NUMERIC_VALUE_OUT_OF_RANGE</span></code>
-(<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/7581">#7581</a>).</p>
+(<a class="reference external" href="https://github.com/apache/datafusion-comet/issues/7576">#7576</a>).</p>
 </section>
 <section id="string-to-date">
 <h2>String to Date<a class="headerlink" href="#string-to-date" title="Link to this heading">#</a></h2>
@@ -1153,6 +1155,7 @@ as <code class="docutils literal notranslate"><span class="pre">&quot;1.23E+4&qu
 </section>
 <section id="decimal-with-negative-scale-to-integer-and-timestamp">
 <h2>Decimal with Negative Scale to Integer and Timestamp<a class="headerlink" href="#decimal-with-negative-scale-to-integer-and-timestamp" title="Link to this heading">#</a></h2>
+<p>The following applies to negative scales from <code class="docutils literal notranslate"><span class="pre">-128</span></code> to <code class="docutils literal notranslate"><span class="pre">-1</span></code>, which fit in the scale field in Arrow Rust.</p>
 <p>Casting a <code class="docutils literal notranslate"><span class="pre">DecimalType</span></code> with a negative scale to <code class="docutils literal notranslate"><span class="pre">ByteType</span></code>, <code class="docutils literal notranslate"><span class="pre">ShortType</span></code>, <code class="docutils literal notranslate"><span class="pre">IntegerType</span></code>,
 <code class="docutils literal notranslate"><span class="pre">LongType</span></code> or <code class="docutils literal notranslate"><span class="pre">TimestampType</span></code> has no native implementation, and neither does casting any of the
 integer types to a negative-scale <code class="docutils literal notranslate"><span class="pre">DecimalType</span></code>. Comet reports these as unsupported, which
@@ -1164,8 +1167,8 @@ they cannot handle negative scales. See
 <p>The following casts involving negative-scale decimals run in Rust: <code class="docutils literal notranslate"><span class="pre">FloatType</span></code> and
 <code class="docutils literal notranslate"><span class="pre">DoubleType</span></code>, <code class="docutils literal notranslate"><span class="pre">StringType</span></code> in both directions (subject to the config gate described above),
 casts from a negative-scale decimal to <code class="docutils literal notranslate"><span class="pre">BooleanType</span></code>, and casts to another <code class="docutils literal notranslate"><span class="pre">DecimalType</span></code>.
-Casts from <code class="docutils literal notranslate"><span class="pre">BooleanType</span></code> to a <code class="docutils literal notranslate"><span class="pre">DecimalType</span></code> route through the dispatcher at any scale, which is
-not specific to a negative one.</p>
+Casts from <code class="docutils literal notranslate"><span class="pre">BooleanType</span></code> to a <code class="docutils literal notranslate"><span class="pre">DecimalType</span></code> route through the dispatcher for both
+positive and negative scales in the supported range.</p>
 </section>
 <section id="complex-types">
 <h2>Complex Types<a class="headerlink" href="#complex-types" title="Link to this heading">#</a></h2>
