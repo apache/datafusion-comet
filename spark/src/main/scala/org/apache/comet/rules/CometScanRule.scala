@@ -257,7 +257,7 @@ case class CometScanRule(session: SparkSession)
     // (silent overflow / null-on-narrowing). Comet has no parquet-mr-equivalent
     // backend, so by default fall back to Spark. Users can opt in to letting Comet
     // replace the scan via COMET_SCAN_ALLOW_DISABLED_PARQUET_VECTORIZED_READER.
-    if (!conf.parquetVectorizedReaderEnabled &&
+    if (!r.sparkSession.sessionState.conf.parquetVectorizedReaderEnabled &&
       !COMET_SCAN_ALLOW_DISABLED_PARQUET_VECTORIZED_READER.get()) {
       withFallbackReason(
         scanExec,
@@ -1384,10 +1384,11 @@ case class CometScanRule(session: SparkSession)
 
   private def isSchemaSupported(scanExec: FileSourceScanExec, r: HadoopFsRelation): Boolean = {
     val fallbackReasons = new ListBuffer[String]()
-    val typeChecker = CometScanTypeChecker()
+    val relationConf = r.sparkSession.sessionState.conf
+    val typeChecker = CometScanTypeChecker(relationConf)
     // Admit Variant only at a required root in ordinary Parquet. Recursive and Iceberg type
     // checks continue to use CometScanTypeChecker's stricter support rules.
-    val requiredSchemaChecker = new CometScanTypeChecker {
+    val requiredSchemaChecker = new CometScanTypeChecker(relationConf) {
       override def isTypeSupported(
           dt: DataType,
           name: String,
@@ -1415,7 +1416,9 @@ case class CometScanRule(session: SparkSession)
   }
 }
 
-case class CometScanTypeChecker() extends DataTypeSupport with CometTypeShim {
+case class CometScanTypeChecker(conf: SQLConf = SQLConf.get)
+    extends DataTypeSupport
+    with CometTypeShim {
 
   /**
    * `isTypeSupported` only ever sees a field's *data type*, so nothing there can compare two
@@ -1474,9 +1477,9 @@ case class CometScanTypeChecker() extends DataTypeSupport with CometTypeShim {
     }
   }
 
-  /** True when the session resolves Parquet fields by id and `fields` repeat one. */
+  /** True when `conf` resolves Parquet fields by id and `fields` repeat one. */
   private def duplicateFieldIds(fields: Array[StructField]): Boolean =
-    readFieldId(SQLConf.get) && DataTypeSupport.hasDuplicateFieldIds(fields)
+    readFieldId(conf) && DataTypeSupport.hasDuplicateFieldIds(fields)
 }
 
 object CometScanRule extends Logging {

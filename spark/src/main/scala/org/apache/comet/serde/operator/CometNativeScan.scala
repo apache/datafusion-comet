@@ -137,11 +137,14 @@ object CometNativeScan extends CometOperatorSerde[CometScanExec] with CometTypeS
         s"Full native scan disabled because ${COMET_EXEC_ENABLED.key} disabled")
     }
 
+    val relationConf = scanExec.relation.sparkSession.sessionState.conf
+
     // AQE DPP (SubqueryAdaptiveBroadcastExec) is converted to CometSubqueryBroadcastExec
     // by CometPlanAdaptiveDynamicPruningFilters (queryStageOptimizerRule).
     // Non-AQE DPP (SubqueryBroadcastExec/SubqueryExec) is converted by
     // CometExecRule.convertSubqueryBroadcasts. Both are resolved through the lazy
     // partition serialization path in CometNativeScanExec.
+    // FileSourceOptions falls back to SQLConf.get rather than relationConf.
     if (SQLConf.get.ignoreCorruptFiles ||
       scanExec.relation.options
         .get("ignorecorruptfiles") // Spark sets this to lowercase.
@@ -166,7 +169,7 @@ object CometNativeScan extends CometOperatorSerde[CometScanExec] with CometTypeS
     // requested one, and whose siblings are therefore the requested ones, is read positionally.
     // A DataFrame analyzed case-sensitively gets such a schema past the analyzer (#6136). Not in
     // CometScanTypeChecker, which also gates Iceberg scans that resolve fields by id.
-    if (!SQLConf.get.caseSensitiveAnalysis &&
+    if (!relationConf.caseSensitiveAnalysis &&
       DataTypeSupport.hasCaseInsensitiveDuplicateFieldNames(scanExec.requiredSchema)) {
       withFallbackReason(
         scanExec,
@@ -176,6 +179,7 @@ object CometNativeScan extends CometOperatorSerde[CometScanExec] with CometTypeS
 
     if (scanExec.requiredSchema.exists(field => isVariantType(field.dataType))) {
       // Spark's strict legacy reader owns malformed-layout errors (SPARK-47546).
+      // ParquetSchemaConverter reads allowReadingShredded from SQLConf.get.
       // TODO: Remove this guard once the native reader implements Spark's strict Variant layout
       // validation and malformed-input errors when allowReadingShredded=false.
       if (!SQLConf.get.getConfString("spark.sql.variant.allowReadingShredded").toBoolean) {
@@ -185,7 +189,8 @@ object CometNativeScan extends CometOperatorSerde[CometScanExec] with CometTypeS
       // are not visible in the logical Variant schema at planning time.
       // TODO: Remove this guard once the native reader receives these settings and applies
       // Spark's timestamp inference to shredded Variant children.
-      if (SQLConf.get.legacyParquetNanosAsLong || !SQLConf.get.parquetInferTimestampNTZEnabled) {
+      if (relationConf.legacyParquetNanosAsLong ||
+        !relationConf.parquetInferTimestampNTZEnabled) {
         withFallbackReason(
           scanExec,
           "Native Variant scans require default Parquet timestamp inference")
@@ -201,12 +206,12 @@ object CometNativeScan extends CometOperatorSerde[CometScanExec] with CometTypeS
       nativeDataSchema(
         scanExec.relation.dataSchema,
         scanExec.requiredSchema,
-        scanExec.conf.resolver)
+        relationConf.resolver)
 
     // Spark clips only required roots, but native root remapping sees every serialized root.
     // An unread alias with the same id can take a required root's value. The type checker only
     // sees requiredSchema, so also check the required roots against the actual serialized schema.
-    if (CometParquetUtils.readFieldId(scanExec.conf) &&
+    if (CometParquetUtils.readFieldId(relationConf) &&
       DataTypeSupport.hasDuplicateFieldIds(
         serializedDataSchema.fields,
         scanExec.requiredSchema.fieldNames.toSet)) {
@@ -284,7 +289,7 @@ object CometNativeScan extends CometOperatorSerde[CometScanExec] with CometTypeS
       dataFilters = scan.supportedDataFilters,
       objectStoreOptions = objectStoreOptions,
       hadoopConf = hadoopConf,
-      conf = scan.conf) match {
+      conf = scan.relation.sparkSession.sessionState.conf) match {
       case Some(commonBuilder) =>
         // Sink operators don't have children
         builder.clearChildren()
@@ -302,6 +307,25 @@ object CometNativeScan extends CometOperatorSerde[CometScanExec] with CometTypeS
             s"unsupported Comet operator: ${scan.nodeName}, due to unsupported data types above")
         }
         None
+    }
+  }
+
+  def addDataFilters(
+      commonBuilder: OperatorOuterClass.NativeScanCommon.Builder,
+      dataFilters: Seq[Expression],
+      output: Seq[Attribute]): Unit = {
+    if (dataFilters.nonEmpty) {
+      commonBuilder.setHasDataFilters(true)
+      val filterProtos = new ListBuffer[Expr]()
+      for (filter <- dataFilters) {
+        exprToProto(filter, output) match {
+          case Some(proto) => filterProtos += proto
+          case _ =>
+            logWarning(s"Unsupported data filter $filter")
+        }
+      }
+      commonBuilder.addAllDataFilters(filterProtos.asJava)
+      ()
     }
   }
 
@@ -342,16 +366,7 @@ object CometNativeScan extends CometOperatorSerde[CometScanExec] with CometTypeS
     commonBuilder.addAllFields(scanTypes.asJava)
 
     if (conf.getConf(SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED)) {
-      commonBuilder.setHasDataFilters(dataFilters.nonEmpty)
-      val filterProtos = new ListBuffer[Expr]()
-      for (filter <- dataFilters) {
-        exprToProto(filter, output) match {
-          case Some(proto) => filterProtos += proto
-          case _ =>
-            logWarning(s"Unsupported data filter $filter")
-        }
-      }
-      commonBuilder.addAllDataFilters(filterProtos.asJava)
+      addDataFilters(commonBuilder, dataFilters, output)
     }
 
     serializeExistenceDefaultValues(requiredSchema, output) match {
