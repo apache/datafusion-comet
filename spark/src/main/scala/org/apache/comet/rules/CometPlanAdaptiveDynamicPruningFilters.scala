@@ -20,7 +20,7 @@
 package org.apache.comet.rules
 
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.catalyst.expressions.{Alias, BindReferences, DynamicPruningExpression, Expression, Literal}
+import org.apache.spark.sql.catalyst.expressions.{Alias, BindReferences, DynamicPruningExpression, Expression, ExprId, Literal}
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan}
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -121,13 +121,7 @@ case object CometPlanAdaptiveDynamicPruningFilters
 
     if (newOuterFilters == nativeScan.partitionFilters) return nativeScan
 
-    assert(
-      nativeScan.scan != null,
-      "CometNativeScanExec with DPP filters must have a non-null CometScanExec")
-    val newInnerFilters = nativeScan.scan.partitionFilters.map(f => convertFilter(f, stagePlan))
-    val newInnerScan = nativeScan.scan.copy(partitionFilters = newInnerFilters)
-
-    nativeScan.copy(partitionFilters = newOuterFilters, scan = newInnerScan)
+    nativeScan.copy(partitionFilters = newOuterFilters)
   }
 
   private def convertFilter(filter: Expression, stagePlan: SparkPlan): Expression = {
@@ -141,10 +135,7 @@ case object CometPlanAdaptiveDynamicPruningFilters
   }
 
   /**
-   * Extracts SAB data from an InSubqueryExec's plan. Handles both:
-   *   - CometSubqueryAdaptiveBroadcastExec (outer partitionFilters, wrapped by CometExecRule)
-   *   - SubqueryAdaptiveBroadcastExec (inner CometScanExec.partitionFilters, never wrapped
-   *     because CometScanExec is @transient and not part of the plan expression tree)
+   * Extracts wrapped or unwrapped adaptive broadcast subqueries from visible filters.
    *
    * Either form may itself be wrapped in a `ReusedSubqueryExec` when Spark's
    * `ReuseAdaptiveSubquery` (which runs before our rule) dedupes identical DPP subqueries, e.g.
@@ -218,7 +209,7 @@ case object CometPlanAdaptiveDynamicPruningFilters
       stagePlan: SparkPlan): DynamicPruningExpression = {
     val adaptivePlan = sab.adaptivePlan.asInstanceOf[AdaptiveSparkPlanExec]
 
-    val sabKeyIds: Set[Any] = sab.buildKeys.flatMap(_.references.map(_.exprId)).toSet
+    val sabKeyIds = keyIds(sab.buildKeys)
     assert(
       sabKeyIds.nonEmpty,
       s"DPP subquery '${sab.name}' has empty buildKeys - " +
@@ -388,7 +379,7 @@ case object CometPlanAdaptiveDynamicPruningFilters
    * SAB buildKeys originate from the same logical plan.
    */
   private def findMatchingBroadcastJoin(
-      sabKeyIds: Set[Any],
+      sabKeyIds: Set[ExprId],
       plan: SparkPlan): Option[(SparkPlan, Boolean)] = {
     var result: Option[(SparkPlan, Boolean)] = None
     find(plan) {
@@ -417,6 +408,18 @@ case object CometPlanAdaptiveDynamicPruningFilters
     result
   }
 
+  private[rules] def keyIds(keys: Seq[Expression]): Set[ExprId] =
+    keys.flatMap(_.references.map(_.exprId)).toSet
+
+  private[rules] def buildKeyIds(
+      buildSide: BuildSide,
+      leftKeys: Seq[Expression],
+      rightKeys: Seq[Expression]): Set[ExprId] =
+    keyIds(buildSide match {
+      case BuildLeft => leftKeys
+      case BuildRight => rightKeys
+    })
+
   private def extractBroadcastChild(
       buildSide: BuildSide,
       left: SparkPlan,
@@ -424,12 +427,8 @@ case object CometPlanAdaptiveDynamicPruningFilters
       leftKeys: Seq[Expression],
       rightKeys: Seq[Expression],
       isCometJoin: Boolean,
-      sabKeyIds: Set[Any]): Option[(SparkPlan, Boolean)] = {
-    val joinBuildKeys = buildSide match {
-      case BuildLeft => leftKeys
-      case BuildRight => rightKeys
-    }
-    val joinKeyIds: Set[Any] = joinBuildKeys.flatMap(_.references.map(_.exprId)).toSet
+      sabKeyIds: Set[ExprId]): Option[(SparkPlan, Boolean)] = {
+    val joinKeyIds = buildKeyIds(buildSide, leftKeys, rightKeys)
     if (sabKeyIds == joinKeyIds) {
       val bc = buildSide match {
         case BuildLeft => left

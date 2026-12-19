@@ -1090,106 +1090,19 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
     case other => other
   }
 
-  private def comparableSparkBroadcastBuild(build: SparkPlan): Option[SparkPlan] = {
-    // These builds may change during the remaining conversion or cleanup. Their current
-    // canonical form cannot rule out a Spark exchange match.
-    if (build.containsPattern(PLAN_EXPRESSION) || build.exists {
-        case CometSinkPlaceHolder(_, _, _: CometBroadcastExchangeExec) => false
-        case _: CometSinkPlaceHolder | _: QueryStageExec => true
-        case exchange: Exchange =>
-          exchange.child.exists {
-            case _: CometSinkPlaceHolder | _: CometScanWrapper | _: CometSparkToColumnarExec |
-                _: WholeStageCodegenExec | _: InputAdapter | _: ColumnarToRowExec |
-                _: RowToColumnarExec | _: CometColumnarToRowExec | _: AdaptiveSparkPlanExec |
-                _: ReusedExchangeExec | _: QueryStageExec =>
-              true
-            case _ => false
-          }
-        case CometScanWrapper(_, bridge: CometSparkToColumnarExec) =>
-          bridge.child.containsPattern(PLAN_EXPRESSION)
-        case _: CometScanWrapper => true
-        case _ => false
-      }) {
-      None
-    } else {
-      def comparableBridge(bridge: CometSparkToColumnarExec): CometSparkToColumnarExec = {
-        // The separately prepared DPP build has already inserted codegen at the bridge input.
-        val input = bridge.child match {
-          case WholeStageCodegenExec(child) => child
-          case other => other
-        }
-        bridge.copy(child = input)
-      }
-
-      def comparable(plan: SparkPlan): SparkPlan = plan match {
-        // Expose a stable broadcast without copying the exchange or rewriting its input.
-        case CometSinkPlaceHolder(_, _, exchange: CometBroadcastExchangeExec) => exchange
-        case exchange: Exchange => exchange
-        case CometScanWrapper(_, bridge: CometSparkToColumnarExec) => comparableBridge(bridge)
-        case bridge: CometSparkToColumnarExec => comparableBridge(bridge)
-        case other => other.mapChildren(comparable)
-      }
-      Some(comparable(build))
-    }
-  }
-
-  @tailrec
-  private def haveDifferentBroadcastBuildShape(left: SparkPlan, right: SparkPlan): Boolean =
-    (left, right) match {
-      // Cleanup removes sinks, so their arity cannot distinguish the finished builds.
-      case (_: CometSinkPlaceHolder, _) | (_, _: CometSinkPlaceHolder) => false
-      case (leftUnary: CometUnaryExec, rightUnary: CometUnaryExec)
-          if leftUnary.getClass == rightUnary.getClass =>
-        haveDifferentBroadcastBuildShape(leftUnary.child, rightUnary.child)
-      case (_: CometUnaryExec, _: CometBinaryExec) | (_: CometBinaryExec, _: CometUnaryExec) =>
-        true
-      case _ => false
-    }
-
-  private def mayReuseSparkBroadcast(
-      subqueryExchange: BroadcastExchangeExec,
-      subqueryBuild: SparkPlan,
-      sparkBuilds: Seq[SparkPlan]): Boolean = {
-    val mode = subqueryExchange.mode.canonicalized
-    lazy val comparableSubquery = comparableSparkBroadcastBuild(subqueryBuild)
-    sparkBuilds.exists {
-      case exchange: BroadcastExchangeExec =>
-        if (exchange.mode.canonicalized != mode) {
-          false
-        } else {
-          val joinBuild = stripBroadcastRowTransition(exchange.child)
-          !haveDifferentBroadcastBuildShape(subqueryBuild, joinBuild) &&
-          // Keep Spark when either build cannot yet be compared.
-          comparableSubquery.forall { subquery =>
-            comparableSparkBroadcastBuild(joinBuild).forall(_.sameResult(subquery))
-          }
-        }
-      case _ => true
-    }
-  }
-
   private def convertSubqueryBroadcasts(plan: SparkPlan): SparkPlan = {
     if (!conf.exchangeReuseEnabled || !plan.containsPattern(PLAN_EXPRESSION)) {
       return plan
     }
 
-    def keyIds(keys: Seq[Expression]): Set[ExprId] =
-      keys.flatMap(_.references.map(_.exprId)).toSet
+    import CometPlanAdaptiveDynamicPruningFilters.{buildKeyIds, keyIds}
 
-    def buildKeyIds(
-        side: BuildSide,
-        leftKeys: Seq[Expression],
-        rightKeys: Seq[Expression]): Set[ExprId] = side match {
-      case BuildLeft => keyIds(leftKeys)
-      case BuildRight => keyIds(rightKeys)
-    }
-
-    val sparkJoins = ListBuffer.empty[BroadcastHashJoinExec]
+    val sparkKeys = Set.newBuilder[Set[ExprId]]
     val cometKeys = Set.newBuilder[Set[ExprId]]
     var hasCometBroadcast = false
     plan.foreach {
       case join: BroadcastHashJoinExec =>
-        val _ = sparkJoins += join
+        val _ = sparkKeys += buildKeyIds(join.buildSide, join.leftKeys, join.rightKeys)
       case join: CometBroadcastHashJoinExec =>
         val _ = cometKeys += buildKeyIds(join.buildSide, join.leftKeys, join.rightKeys)
       case _: CometBroadcastExchangeExec => hasCometBroadcast = true
@@ -1197,17 +1110,8 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
     }
     if (!hasCometBroadcast) return plan
 
-    val sparkKeys = sparkJoins.iterator
-      .map(join => buildKeyIds(join.buildSide, join.leftKeys, join.rightKeys))
-      .toSet
+    val allSparkKeys = sparkKeys.result()
     val allCometKeys = cometKeys.result()
-    val sparkBuilds = sparkJoins.toList.map { join =>
-      val build = if (join.buildSide == BuildLeft) join.left else join.right
-      build match {
-        case ReusedExchangeExec(_, exchange: BroadcastExchangeExec) => exchange
-        case other => other
-      }
-    }
 
     // CometScanWrapper is a leaf. Its hidden scan is outside this rewrite.
     plan.transformUpWithPruning(_.containsPattern(PLAN_EXPRESSION)) { case node =>
@@ -1215,11 +1119,10 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
         case inSub @ InSubqueryExec(_, sub: SubqueryBroadcastExec, _, _, _, _) =>
           val ids = keyIds(sub.buildKeys)
           sub.child match {
-            case exchange: BroadcastExchangeExec if ids.nonEmpty && !sparkKeys.contains(ids) =>
+            case exchange: BroadcastExchangeExec if ids.nonEmpty && !allSparkKeys.contains(ids) =>
               stripBroadcastRowTransition(exchange.child) match {
                 case build: CometNativeExec
-                    if allCometKeys.contains(ids) ||
-                      !mayReuseSparkBroadcast(exchange, build, sparkBuilds) =>
+                    if allCometKeys.contains(ids) || allSparkKeys.isEmpty =>
                   inSub.withNewPlan(CometSubqueryBroadcastExec(
                     sub.name,
                     getSubqueryBroadcastExecIndices(sub),
@@ -1404,10 +1307,11 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
         }
       }
 
+      newPlan = CometExecRule.removePlaceholders(convertSubqueryBroadcasts(newPlan))
+
       // Revert CometColumnarShuffle to Spark's ShuffleExchangeExec when both its parent and child
       // are non-Comet HashAggregate/ObjectHashAggregate operators that remained JVM after the main
       // transform pass. See https://github.com/apache/datafusion-comet/issues/4004.
-      newPlan = CometExecRule.removePlaceholders(convertSubqueryBroadcasts(newPlan))
       if (CometConf.COMET_SHUFFLE_REVERT_REDUNDANT_COLUMNAR_ENABLED.get()) {
         newPlan = revertRedundantColumnarShuffle(newPlan)
       }

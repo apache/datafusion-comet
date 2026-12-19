@@ -130,7 +130,13 @@ case class CometScanExec(
       driverMetrics("pruningTime") = timeTakenMs
       ret
     } else {
-      selectedPartitions
+      val partitions = selectedPartitions
+      // A resolved outer filter can disable pruning while the original scan recorded static stats.
+      driverMetrics.get("staticFilesNum").foreach { count =>
+        driverMetrics("numFiles") = count
+        driverMetrics("filesSize") = driverMetrics("staticFilesSize")
+      }
+      partitions
     }
   }
 
