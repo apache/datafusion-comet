@@ -40,7 +40,7 @@ mod query {
         UInt32Array, UInt64Array,
     };
     use arrow::buffer::{NullBuffer, OffsetBuffer};
-    use arrow::compute::{take, SortOptions};
+    use arrow::compute::take;
     use arrow::datatypes::{DataType, Field, Schema};
     use arrow::record_batch::RecordBatch;
     use datafusion::common::config::{ConfigOptions, SpillCompression};
@@ -167,7 +167,7 @@ mod query {
                         .iter()
                         .flat_map(|&selected| [selected, 128]),
                 );
-                let count = *offsets.last().unwrap() as usize;
+                let count = offsets.last() as usize;
                 let leaf_null = |i: usize| i.is_multiple_of(11);
                 let values: ArrayRef = match self {
                     Self::Strings => Arc::new(StringArray::from_iter(
@@ -181,15 +181,14 @@ mod query {
                             (0..count).map(|i| 1 + (i.wrapping_mul(0x9e3779b1) >> 19) % 4),
                         );
                         let values = Int32Array::from_iter(
-                            (0..*offsets.last().unwrap())
-                                .map(|i| (!leaf_null(i as usize)).then_some(i)),
+                            (0..offsets.last()).map(|i| (!leaf_null(i as usize)).then_some(i)),
                         );
                         list(offsets, Arc::new(values), None)
                     }
                     Self::StructList => {
                         let nested_offsets =
                             OffsetBuffer::from_lengths((0..count).map(|i| 1 + i % 3));
-                        let nested_count = *nested_offsets.last().unwrap();
+                        let nested_count = nested_offsets.last();
                         let nested = list(
                             nested_offsets,
                             Arc::new(Int32Array::from_iter_values(0..nested_count)),
@@ -303,18 +302,14 @@ mod query {
 
     fn show_buffers(label: &str, data: &ArrayData) {
         for (index, buffer) in data.buffers().iter().enumerate() {
-            eprintln!(
-                "{label}.buffer[{index}] used={} capacity={}",
-                buffer.len(),
-                buffer.capacity(),
-            );
+            let used = buffer.len();
+            let capacity = buffer.capacity();
+            eprintln!("{label}.buffer[{index}] used={used} capacity={capacity}");
         }
         if let Some(nulls) = data.nulls() {
-            eprintln!(
-                "{label}.validity used={} capacity={}",
-                nulls.len().div_ceil(8),
-                nulls.buffer().capacity(),
-            );
+            let used = nulls.len().div_ceil(8);
+            let capacity = nulls.buffer().capacity();
+            eprintln!("{label}.validity used={used} capacity={capacity}");
         }
         for (index, child) in data.child_data().iter().enumerate() {
             show_buffers(&format!("{label}.child[{index}]"), child);
@@ -385,14 +380,7 @@ mod query {
             )?);
             let project_input: Arc<dyn ExecutionPlan> = project.clone();
             let sort = SortExec::new(
-                LexOrdering::new([PhysicalSortExpr::new(
-                    id,
-                    SortOptions {
-                        descending: true,
-                        nulls_first: false,
-                    },
-                )])
-                .unwrap(),
+                LexOrdering::from([PhysicalSortExpr::new_default(id).desc().nulls_last()]),
                 Arc::clone(&project_input),
             );
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -416,9 +404,7 @@ mod query {
                 show_buffers("projected", &projected[0].column(1).to_data());
                 let mut counter = RecordBatchMemoryCounter::new();
                 for batch in &projected {
-                    let payload =
-                        RecordBatch::try_from_iter([("payload", Arc::clone(batch.column(1)))])?;
-                    counter.count_batch(&payload);
+                    counter.count_array(batch.column(1).as_ref());
                 }
                 let bytes = counter.memory_usage();
                 eprintln!(
@@ -592,10 +578,7 @@ mod query {
             let raw = take(fixture.values.as_ref(), indices.as_ref(), None)?;
             eprintln!(
                 "raw_take_payload_capacity_bytes={}",
-                RecordBatchMemoryCounter::new().count_batch(&RecordBatch::try_from_iter([(
-                    "payload",
-                    Arc::clone(&raw),
-                )])?)
+                RecordBatchMemoryCounter::new().count_array(raw.as_ref())
             );
             show_buffers("raw_take", &raw.to_data());
             let sample = query.execute(budget, Some(&raw))?;
