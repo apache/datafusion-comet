@@ -257,7 +257,7 @@ case class CometScanRule(session: SparkSession)
     // (silent overflow / null-on-narrowing). Comet has no parquet-mr-equivalent
     // backend, so by default fall back to Spark. Users can opt in to letting Comet
     // replace the scan via COMET_SCAN_ALLOW_DISABLED_PARQUET_VECTORIZED_READER.
-    if (!conf.parquetVectorizedReaderEnabled &&
+    if (!r.sparkSession.sessionState.conf.parquetVectorizedReaderEnabled &&
       !COMET_SCAN_ALLOW_DISABLED_PARQUET_VECTORIZED_READER.get()) {
       withFallbackReason(
         scanExec,
@@ -1416,8 +1416,9 @@ case class CometScanRule(session: SparkSession)
   }
 }
 
-case class CometScanTypeChecker(conf: SQLConf) extends DataTypeSupport with CometTypeShim {
-  def this() = this(SQLConf.get)
+case class CometScanTypeChecker(conf: SQLConf = SQLConf.get)
+    extends DataTypeSupport
+    with CometTypeShim {
 
   /**
    * `isTypeSupported` only ever sees a field's *data type*, so nothing there can compare two
@@ -1479,10 +1480,6 @@ case class CometScanTypeChecker(conf: SQLConf) extends DataTypeSupport with Come
   /** True when `conf` resolves Parquet fields by id and `fields` repeat one. */
   private def duplicateFieldIds(fields: Array[StructField]): Boolean =
     readFieldId(conf) && DataTypeSupport.hasDuplicateFieldIds(fields)
-}
-
-object CometScanTypeChecker {
-  def apply(): CometScanTypeChecker = new CometScanTypeChecker(SQLConf.get)
 }
 
 object CometScanRule extends Logging {

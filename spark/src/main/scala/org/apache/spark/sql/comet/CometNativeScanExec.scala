@@ -39,7 +39,7 @@ import com.google.common.base.Objects
 
 import org.apache.comet.parquet.CometParquetUtils
 import org.apache.comet.serde.OperatorOuterClass.Operator
-import org.apache.comet.serde.QueryPlanSerde.exprToProto
+import org.apache.comet.serde.operator.CometNativeScan
 import org.apache.comet.shims.ShimFileFormat
 
 /**
@@ -183,7 +183,13 @@ case class CometNativeScanExec(
     val commonBytes = {
       val base = nativeOp.getNativeScan.getCommon
       val pushDown = relation.sparkSession.sessionState.conf.parquetFilterPushDown
-      val resolvedFilters = if (pushDown) {
+      if (!pushDown) {
+        if (base.getHasDataFilters) {
+          base.toBuilder.clearDataFilters().setHasDataFilters(false).build().toByteArray
+        } else {
+          base.toByteArray
+        }
+      } else {
         val scalarSubqueryFilters = dataFilters
           .filter(_.exists(_.isInstanceOf[ExecScalarSubquery]))
         scalarSubqueryFilters.foreach { f =>
@@ -193,39 +199,19 @@ case class CometNativeScanExec(
             case _ =>
           }
         }
-        scalarSubqueryFilters
+        val resolvedFilters = scalarSubqueryFilters
           .map(_.transform { case s: ExecScalarSubquery =>
             Literal.create(s.eval(null), s.dataType)
           })
-      } else {
-        Seq.empty
-      }
-      if (!pushDown) {
-        if (base.getHasDataFilters || base.getDataFiltersCount > 0) {
-          base.toBuilder.clearDataFilters().setHasDataFilters(false).build().toByteArray
-        } else {
-          base.toByteArray
-        }
-      } else {
-        val addedFilters =
-          if (!base.getHasDataFilters && base.getDataFiltersCount == 0) {
-            scan.supportedDataFilters ++ resolvedFilters
-          } else {
+        val filtersToAdd =
+          (if (!base.getHasDataFilters) scan.supportedDataFilters else Seq.empty) ++
             resolvedFilters
-          }
-        if (addedFilters.nonEmpty) {
-          val commonBuilder = base.toBuilder
-          commonBuilder.setHasDataFilters(true)
-          for (filter <- addedFilters) {
-            exprToProto(filter, output) match {
-              case Some(proto) => commonBuilder.addDataFilters(proto)
-              case _ =>
-                logWarning(s"Could not serialize data filter: $filter")
-            }
-          }
-          commonBuilder.build().toByteArray
-        } else {
+        if (filtersToAdd.isEmpty) {
           base.toByteArray
+        } else {
+          val commonBuilder = base.toBuilder
+          CometNativeScan.addDataFilters(commonBuilder, filtersToAdd, output)
+          commonBuilder.build().toByteArray
         }
       }
     }

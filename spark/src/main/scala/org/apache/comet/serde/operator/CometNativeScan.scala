@@ -310,6 +310,25 @@ object CometNativeScan extends CometOperatorSerde[CometScanExec] with CometTypeS
     }
   }
 
+  def addDataFilters(
+      commonBuilder: OperatorOuterClass.NativeScanCommon.Builder,
+      dataFilters: Seq[Expression],
+      output: Seq[Attribute]): Unit = {
+    if (dataFilters.nonEmpty) {
+      commonBuilder.setHasDataFilters(true)
+      val filterProtos = new ListBuffer[Expr]()
+      for (filter <- dataFilters) {
+        exprToProto(filter, output) match {
+          case Some(proto) => filterProtos += proto
+          case _ =>
+            logWarning(s"Unsupported data filter $filter")
+        }
+      }
+      commonBuilder.addAllDataFilters(filterProtos.asJava)
+      ()
+    }
+  }
+
   /**
    * Build the `NativeScanCommon` proto shared by the core parquet scan and contrib scans that
    * delegate to the same native parquet machinery (e.g. a Delta scan contrib, which passes
@@ -347,16 +366,7 @@ object CometNativeScan extends CometOperatorSerde[CometScanExec] with CometTypeS
     commonBuilder.addAllFields(scanTypes.asJava)
 
     if (conf.getConf(SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED)) {
-      commonBuilder.setHasDataFilters(dataFilters.nonEmpty)
-      val filterProtos = new ListBuffer[Expr]()
-      for (filter <- dataFilters) {
-        exprToProto(filter, output) match {
-          case Some(proto) => filterProtos += proto
-          case _ =>
-            logWarning(s"Unsupported data filter $filter")
-        }
-      }
-      commonBuilder.addAllDataFilters(filterProtos.asJava)
+      addDataFilters(commonBuilder, dataFilters, output)
     }
 
     serializeExistenceDefaultValues(requiredSchema, output) match {
