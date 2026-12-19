@@ -60,6 +60,7 @@ import org.apache.spark.sql.types.{DoubleType, IntegerType, StringType, StructFi
 
 import org.apache.comet.CometSparkSessionExtensions.{isSpark41Plus, isSpark42Plus}
 import org.apache.comet.iceberg.{IcebergReflection, IcebergWriteReportListener, PositionDeltaWrite}
+import org.apache.comet.serde.OperatorOuterClass.IcebergWriterMode
 import org.apache.comet.serde.Unsupported
 import org.apache.comet.serde.operator.CometIcebergNativeWrite
 
@@ -3728,13 +3729,20 @@ class CometIcebergWriteActionSuite
             s"($id, $region, $id.5)"
           }
           .mkString(", ")
+        val sortColumns = if (mode == "clustered") "region, id" else "id"
         def insert(table: String): Unit = {
           spark.sql(
-            s"INSERT INTO $catalog.$ns.$table SELECT * FROM VALUES $values " +
-              "AS v(id, region, amount) ORDER BY region, id")
+            s"INSERT INTO $catalog.$ns.$table SELECT * FROM (" +
+              s"SELECT /*+ REPARTITION(1) */ * FROM VALUES $values AS v(id, region, amount)" +
+              s") SORT BY $sortColumns")
           ()
         }
-        assertNativeWriteEngages(native, 0 until 40)(insert(native))
+        val writerMode = mode match {
+          case "fanout" => IcebergWriterMode.ICEBERG_WRITER_FANOUT
+          case "clustered" => IcebergWriterMode.ICEBERG_WRITER_CLUSTERED
+          case _ => IcebergWriterMode.ICEBERG_WRITER_UNPARTITIONED
+        }
+        assertNativeWriteEngages(native, 0 until 40, Some(writerMode))(insert(native))
         insert(jvm)
         assertObjectStoragePaths(native)
         assertObjectStoragePaths(jvm)
@@ -5677,8 +5685,10 @@ class CometIcebergWriteActionSuite
     writes
   }
 
-  private def assertNativeWriteEngages(tableName: String, expectedIds: Seq[Int])(
-      action: => Unit): Unit = {
+  private def assertNativeWriteEngages(
+      tableName: String,
+      expectedIds: Seq[Int],
+      expectedMode: Option[IcebergWriterMode] = None)(action: => Unit): Unit = {
     val snapshot = withNativeEnabled { captureWrite(tableName)(action) }
     assert(
       snapshot.snapshotDelta == 1L,
@@ -5691,6 +5701,10 @@ class CometIcebergWriteActionSuite
       nativeExecs.nonEmpty,
       "expected >= 1 CometIcebergWriteExec in captured plans, got 0. Plans:\n" +
         snapshot.plans.mkString("\n--\n"))
+    expectedMode.foreach { mode =>
+      val actual = nativeExecs.map(_.nativeOp.getIcebergWrite.getCommon.getWriterMode).distinct
+      assert(actual == Seq(mode), s"expected $mode, got $actual")
+    }
     assertRows(tableName, expectedIds)
   }
 

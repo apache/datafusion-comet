@@ -829,10 +829,34 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
           Some(s"unsupported storage scheme: $scheme")
         } else if (!LocalStorageSchemes.contains(scheme) && !hasBucketAuthority(location)) {
           Some(s"$scheme data location has no bucket in its authority: $location")
+        } else if (scheme == "file" && !isAbsoluteLocalRoot(location)) {
+          Some("file data location must be an absolute local path")
+        } else if (isS3Location(location)) {
+          val keyStart = location.indexOf('/', location.indexOf(':') + 3)
+          val key = if (keyStart < 0) "" else location.substring(keyStart)
+          s3LocationRejection("data location", location, key).orElse {
+            ctx.writeLocationLayout.toOption.flatMap(_.objectStorage).flatMap(_.context).flatMap {
+              context => s3LocationRejection("object storage context", context, s"/$context/")
+            }
+          }
         } else {
           None
         }
     }
+
+  private def isAbsoluteLocalRoot(location: String): Boolean = {
+    if (location.startsWith("file:")) {
+      val uri = new java.net.URI(location)
+      uri.getRawAuthority == null && Option(uri.getRawPath).exists(_.startsWith("/"))
+    } else location.startsWith("/")
+  }
+
+  private def s3LocationRejection(part: String, raw: String, path: String): Option[String] =
+    if (raw.exists(c => c == '?' || c == '#')) {
+      Some(s"S3 $part contains an unescaped '?' or '#'")
+    } else if (path.contains("//")) {
+      Some(s"S3 $part contains an empty key path component ('//')")
+    } else None
 
   private def isS3Location(location: String): Boolean =
     S3StorageSchemes.contains(storageScheme(location))

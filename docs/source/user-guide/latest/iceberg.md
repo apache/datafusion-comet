@@ -607,14 +607,24 @@ carries the catalog's `hadoop.*` overrides. Also gated explicitly: any `encrypti
 and `write.location-provider.impl`. An `io-impl` table
 property is ignored, because iceberg-java reads `io-impl` from catalog properties only.
 
-Tables with `write.object-storage.enabled=true` use Iceberg's binary hash layout: the low
-20 bits of a Murmur3 hash become `4/4/4/8` bits of path entropy. Comet follows the table's actual
+Tables with `write.object-storage.enabled=true` on Iceberg 1.7 or later use the binary hash
+layout. The low 20 bits of a Murmur3 hash become `4/4/4/8` bits of path entropy. Object storage
+writes on Iceberg releases before 1.7 fall back to iceberg-java. Comet follows the table's actual
 location provider, including `write.object-storage.partitioned-paths`, a custom `write.data.path`,
 and the provider's database/table context for external roots. With partition paths disabled and
 no context, the final eight bits prefix the filename with a hyphen. Partition values retain the
-same Java-compatible escaping as the default layout. This layout support is verified on
-Spark 3.5 / Iceberg 1.8.1, Spark 4.0 / Iceberg 1.10.0 and Spark 4.1 / Iceberg 1.11.0. Legacy
-location properties follow the linked Iceberg version's precedence and rejection rules.
+same Java-compatible escaping as the default layout. The tested combinations are Spark 3.5 /
+Iceberg 1.8.1, Spark 4.0 / Iceberg 1.10.0 and Spark 4.1 / Iceberg 1.11.0. On all three combinations,
+S3-compatible layout testing uses MinIO with `s3a://` warehouses and both `HadoopFileIO` and
+`S3FileIO`. Legacy location properties follow the linked Iceberg version's precedence and
+rejection rules.
+
+Comet falls back when it cannot verify that the live object storage provider and the Rust writer
+generate the same layout. Before Iceberg 1.11, Comet also checks that Iceberg can recreate the
+same layout from the table's location and properties when a task reopens the serialized table.
+A local data root must be absolute. For S3 and S3A data roots, an empty key component (`//`)
+or an unescaped `?` or `#` in the root or the resolved context causes fallback because Java
+FileIO and the Rust writer can interpret those paths differently.
 
 Spark 4.2 is outside this verified support scope. Its profile temporarily uses the Iceberg
 Spark 4.0 runtime, which is binary-incompatible with Spark 4.2. Runtime compatibility and
@@ -815,6 +825,9 @@ Not planned:
 - A custom location provider (`write.location-provider.impl`, or one a custom `TableOperations`
   supplies), a `FileIO` outside the recognized classes, or a custom encryption manager. Each is
   user code that runs in the JVM, which the native writer cannot call.
+- The Base64 object storage layout in Iceberg releases before 1.7, or a layout Comet cannot verify
+  against the Java provider. Relative local data roots and S3 paths whose key spelling can change
+  across storage clients also fall back.
 - S3 object tags, access points, transfer acceleration, dual-stack and cross-region endpoints,
   remote signing, and custom S3A signers. The native writer's S3 client has no equivalent for them.
 - Any other `write.parquet.*` key, such as one a newer Iceberg version adds. The allowlist fails

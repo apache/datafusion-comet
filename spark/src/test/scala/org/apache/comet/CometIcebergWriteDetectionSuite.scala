@@ -20,12 +20,13 @@
 package org.apache.comet
 
 import java.io.File
+import java.util.HashMap
 
 import org.scalactic.source.Position
 import org.scalatest.Tag
 
 import org.apache.hadoop.conf.Configuration
-import org.apache.iceberg.{PartitionSpec, StructLike, TableMetadata, TableOperations}
+import org.apache.iceberg.{BaseTable, LocationProviders, PartitionSpec, StructLike, Table, TableMetadata, TableOperations}
 import org.apache.iceberg.aws.s3.S3FileIO
 import org.apache.iceberg.catalog.TableIdentifier
 import org.apache.iceberg.encryption.EncryptionManager
@@ -157,7 +158,7 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
         IcebergReflection.getWritePropertiesFromSparkWrite(sparkWrite).isDefined,
         "writeProperties")
       assert(IcebergReflection.getMetadataLocation(table).isDefined, "metadataLocation")
-      assert(IcebergReflection.getDataLocation(table).isDefined, "dataLocation")
+      assert(IcebergReflection.resolveWriteLocationLayout(table).isRight, "dataLocation")
       val provider = IcebergReflection
         .getLocationProvider(table)
         .getOrElse(fail("locationProvider"))
@@ -205,6 +206,85 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
         partitionSpec = "",
         properties = Some("'write.object-storage.enabled'='true'"))
       assertSupportLevelIs[Compatible]("obj_store")
+    }
+  }
+
+  test("object storage write falls back for unsafe S3 root and context components") {
+    withObjectStorageDetectionCatalog { probeCatalog =>
+      val cases = Seq(
+        ("s3://bucket/table", "s3://external/data", "object storage context", "'//'"),
+        ("s3://bucket/db/table", "s3://external/db//data", "data location", "'//'")) ++ Seq(
+        '?',
+        '#').flatMap { delimiter =>
+        Seq(
+          ("s3://bucket/db/table", s"s3://external/data$delimiter", "data location", "unescaped"),
+          (
+            s"s3://bucket/db/table$delimiter",
+            "s3://external/data",
+            "object storage context",
+            "unescaped"))
+      }
+      cases.zipWithIndex.foreach { case ((location, root, part, reason), i) =>
+        val table = s"$probeCatalog.$ns.object_s3_$i"
+        spark.sql(s"""
+          CREATE TABLE $table (id INT, region STRING, amount DOUBLE) USING iceberg
+          TBLPROPERTIES ('write.object-storage.enabled'='true', 'write.data.path'='$root',
+            'test.table.location'='$location')
+        """)
+        assertUnsupportedContains(planInsertWriteExec(table), table, s"S3 $part", reason)
+      }
+
+      val table = s"$probeCatalog.$ns.clean_object_s3"
+      spark.sql(s"""
+        CREATE TABLE $table (id INT, region STRING, amount DOUBLE) USING iceberg
+        TBLPROPERTIES ('write.object-storage.enabled'='true', 'write.data.path'='s3://external/data',
+          'test.table.location'='s3://bucket/db/table')
+      """)
+      assert(
+        CometIcebergNativeWrite
+          .getSupportLevel(planInsertWriteExec(table))
+          .isInstanceOf[Compatible])
+    }
+  }
+
+  test("object storage write requires an absolute local root") {
+    withDetectionCatalog { warehouse =>
+      Seq("relative/data", "相對/data", "file:relative/data", "file://host/data").zipWithIndex
+        .foreach { case (root, i) =>
+          val name = s"relative_root_$i"
+          createTable(
+            name,
+            partitionSpec = "",
+            properties =
+              Some(s"'write.object-storage.enabled'='true', 'write.data.path'='$root'"))
+          assertUnsupportedContains(
+            planInsertWriteExec(s"$catalog.$ns.$name"),
+            name,
+            "file data location must be an absolute local path")
+        }
+      val root = new File(warehouse, "absolute-data").getAbsolutePath
+      createTable(
+        "absolute_root",
+        partitionSpec = "",
+        properties = Some(s"'write.object-storage.enabled'='true', 'write.data.path'='$root'"))
+      assertSupportLevelIs[Compatible]("absolute_root")
+    }
+  }
+
+  test("object storage write verifies the pre-1.11 SerializableTable location layout") {
+    assume(!icebergVersionAtLeast(1, 11), "Iceberg 1.11+ serializes the live provider")
+    withObjectStorageDetectionCatalog { probeCatalog =>
+      val table = s"$probeCatalog.$ns.rebuilt_location"
+      spark.sql(s"""
+        CREATE TABLE $table (id INT, region STRING, amount DOUBLE) USING iceberg
+        TBLPROPERTIES ('write.object-storage.enabled'='true', 'write.data.path'='s3://bucket/data',
+          'test.table.location'='s3://bucket/db/table',
+          'test.provider.write.data.path'='s3://another/data')
+      """)
+      assertUnsupportedContains(
+        planInsertWriteExec(table),
+        table,
+        "SerializableTable rebuilds a different write location layout")
     }
   }
 
@@ -2168,6 +2248,19 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
     }
   }
 
+  private def withObjectStorageDetectionCatalog(f: String => Unit): Unit = withTempIcebergDir {
+    warehouseDir =>
+      val name = "location_layout_" + java.util.UUID.randomUUID().toString.replace("-", "")
+      withSQLConf(
+        s"spark.sql.catalog.$name" -> "org.apache.iceberg.spark.SparkCatalog",
+        s"spark.sql.catalog.$name.cache-enabled" -> "false",
+        s"spark.sql.catalog.$name.catalog-impl" -> classOf[
+          DetectionLocationLayoutCatalog].getName,
+        s"spark.sql.catalog.$name.warehouse" -> warehouseDir.getAbsolutePath) {
+        f(name)
+      }
+  }
+
   private def createTable(
       tableName: String,
       partitionSpec: String,
@@ -2479,6 +2572,26 @@ class DetectionDelegatingFileIO extends FileIO with HadoopConfigurable {
 class DetectionCustomLocationHadoopCatalog extends HadoopCatalog {
   override protected def newTableOps(identifier: TableIdentifier): TableOperations =
     new DetectionLocationProviderTableOperations(super.newTableOps(identifier))
+}
+
+// Use real Java location providers with S3 table locations and keep catalog metadata on disk.
+class DetectionLocationLayoutCatalog extends HadoopCatalog {
+  override def loadTable(identifier: TableIdentifier): Table = {
+    val table = super.loadTable(identifier).asInstanceOf[BaseTable]
+    new BaseTable(table.operations(), table.name()) {
+      override def operations(): TableOperations = table.operations()
+
+      override def location(): String = properties().get("test.table.location")
+
+      override def locationProvider(): LocationProvider = {
+        val providerProperties = new HashMap[String, String](properties())
+        Option(providerProperties.get("test.provider.write.data.path")).foreach { root =>
+          val _ = providerProperties.put("write.data.path", root)
+        }
+        LocationProviders.locationsFor(location(), providerProperties)
+      }
+    }
+  }
 }
 
 class DetectionLocationProviderTableOperations(delegate: TableOperations)
