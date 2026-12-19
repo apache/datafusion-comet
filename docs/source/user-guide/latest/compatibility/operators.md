@@ -346,8 +346,17 @@ On Spark 4.1 and later, shuffle map tasks can send the driver a checksum of thei
 depend on row order (`spark.sql.shuffle.orderIndependentChecksum.enabled`). When a map task runs again, for example
 after an executor is lost, the driver compares the checksums of the two attempts, and with
 `spark.sql.shuffle.orderIndependentChecksum.enableFullRetryOnMismatch` it retries the stages that read the changed
-output. Spark 4.2 enables both settings by default.
+output. Spark 4.2 and later enable both settings by default.
 
-JVM shuffle computes these checksums as Spark does. Native shuffle does not compute them. Its map tasks
-report no checksum, so Spark handles a native shuffle as it did before Spark 4.1: it retries the stages that
-read a recomputed map output only when it knows in advance that the map stage's output can change.
+JVM shuffle computes these checksums as Spark does, by hashing every row it writes. With the Spark 4.2
+defaults, JVM shuffle therefore does more work per row than on Spark 4.1, as Spark's built-in shuffle does.
+If JVM shuffle gets slower after you move to Spark 4.2, the checksums are one cause to check. To turn them
+off, set both `spark.sql.shuffle.orderIndependentChecksum.enabled` and
+`spark.sql.shuffle.orderIndependentChecksum.enableFullRetryOnMismatch` to `false`: JVM shuffle computes
+the checksums when either is set. Spark then handles a recomputed map output as it did before Spark 4.1,
+for its built-in shuffle as well.
+
+Native shuffle does not compute these checksums. Its map tasks report no checksum, so Spark handles a native
+shuffle as it did before Spark 4.1: it retries the stages that read a recomputed map output only when it knows
+in advance that the map stage's output can change. Checksums for native shuffle are tracked in
+[#8034](https://github.com/apache/datafusion-comet/issues/8034).
