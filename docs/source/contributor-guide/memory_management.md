@@ -455,10 +455,8 @@ Four details matter for tuning:
   share, as can happen with wide rows, many cores, little off-heap memory and several consumers
   that can spill in the task. It can also fail on its first request when consumers that cannot
   spill, such as the build side of a broadcast hash join or a sort-merge join's buffered rows, hold
-  the task's whole share, because the limit is then zero
-  ([issue #7197](https://github.com/apache/datafusion-comet/issues/7197)). Spark lets such a
-  consumer hold more than `off_heap_size / running_tasks` while other tasks have not yet asked for
-  memory. A larger
+  the task's whole share, because the limit is then zero. Spark lets such a consumer hold more than
+  `off_heap_size / running_tasks` while other tasks have not yet asked for memory. A larger
   `spark.memory.offHeap.size`, a smaller `spark.comet.batchSize` or `spark.comet.exec.memoryPool=greedy_unified`
   avoids it, and the migration guide says so too. If `spark.comet.exec.sort.coalesceInput.enabled`
   is set, turning it off also avoids it for a sort over a shuffle with many small blocks, as

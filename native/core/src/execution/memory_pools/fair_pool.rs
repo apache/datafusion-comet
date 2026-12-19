@@ -1780,6 +1780,45 @@ mod tests {
         assert_eq!(stub.outstanding(), 0);
     }
 
+    /// The try_grow asks Spark for debt that a shrink repays before the grant lands, so the grant
+    /// is larger than what is still owed and the excess goes back.
+    #[test]
+    fn try_grow_hands_back_debt_that_a_shrink_repaid_while_it_was_in_spark() {
+        let stub = Arc::new(StubTaskMemory::new(GIB).short_every(1));
+        let fair = fair_pool_with(&stub, 1_000);
+        let pool: Arc<dyn MemoryPool> = Arc::clone(&fair) as _;
+        let holder = MemoryConsumer::new("holder").register(&pool);
+        let grower = MemoryConsumer::new("grower").register(&pool);
+
+        holder.grow(100);
+        stub.short_every.store(0, SeqCst);
+        assert_eq!(stub.outstanding(), 50);
+        assert_eq!(fair.overcommit(), 50);
+
+        let mut during = None;
+        let (grower, result) = try_grow_parked_in_spark(&stub, grower, 10, || {
+            holder.shrink(50);
+            during = Some((pool.reserved(), stub.outstanding(), fair.overcommit()));
+        });
+
+        result.unwrap();
+        assert_eq!(
+            during,
+            Some((50, 50, 0)),
+            "the shrink did not repay the debt while the try_grow was in Spark"
+        );
+        assert_eq!(fair.overcommit(), 0);
+        assert_eq!(pool.reserved(), 60);
+        assert_eq!(
+            stub.outstanding(),
+            60,
+            "Spark still counts debt that the shrink repaid"
+        );
+        drop(holder);
+        drop(grower);
+        assert_eq!(stub.outstanding(), 0);
+    }
+
     #[test]
     fn a_consumer_shrinking_to_its_low_water_mark_counts_as_active_until_the_release_lands() {
         let stub = Arc::new(StubTaskMemory::new(GIB));
