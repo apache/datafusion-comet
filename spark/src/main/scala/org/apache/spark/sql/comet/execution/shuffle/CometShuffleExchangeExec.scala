@@ -38,6 +38,7 @@ import org.apache.spark.sql.catalyst.plans.logical.Statistics
 import org.apache.spark.sql.catalyst.plans.physical._
 import org.apache.spark.sql.comet.{CapturedSQLConf, CometFilterExec, CometMetricNode, CometNativeExec, CometNativeScanExec, CometPlan, CometProjectExec, CometSinkPlaceHolder, CometSparkToColumnarExec, NativeExecContext}
 import org.apache.spark.sql.comet.execution.arrow.{CometArrowStream, CometNativeArrowSource}
+import org.apache.spark.sql.comet.shims.ShimCometShuffleDependency
 import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec
 import org.apache.spark.sql.execution.exchange.{ENSURE_REQUIREMENTS, ShuffleExchangeExec, ShuffleExchangeLike, ShuffleOrigin}
@@ -1106,7 +1107,11 @@ object CometShuffleExchangeExec
       numParts = numParts,
       rangePartitionBounds = rangePartitionBounds,
       nativeShuffleSpec = Some(augmentedSpec),
-      outputMetrics = outputMetrics)
+      outputMetrics = outputMetrics,
+      // Native shuffle writers compute no row checksums. Without them the scheduler must keep
+      // rolling back consumers by the static determinacy of the map stage, so do not enable
+      // full retry on checksum mismatch either.
+      rowChecksums = RowChecksumSettings.Disabled)
   }
 
   /**
@@ -1306,7 +1311,8 @@ object CometShuffleExchangeExec
         shuffleType = CometColumnarShuffle,
         schema = Some(fromAttributes(outputAttributes)),
         decodeTime = writeMetrics("decode_time"),
-        shuffleWriteMetrics = writeMetrics)
+        shuffleWriteMetrics = writeMetrics,
+        rowChecksums = ShimCometShuffleDependency.rowChecksumSettings(part.numPartitions))
 
     dependency
   }

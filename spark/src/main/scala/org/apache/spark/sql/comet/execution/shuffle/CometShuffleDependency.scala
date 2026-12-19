@@ -21,7 +21,7 @@ package org.apache.spark.sql.comet.execution.shuffle
 
 import scala.reflect.ClassTag
 
-import org.apache.spark.{Aggregator, Partitioner, ShuffleDependency, SparkEnv}
+import org.apache.spark.{Aggregator, Partitioner, SparkEnv}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.serializer.Serializer
 import org.apache.spark.shuffle.ShuffleWriteProcessor
@@ -29,6 +29,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.comet.{CapturedSQLConf, CometMetricNode, NativeExecContext}
+import org.apache.spark.sql.comet.shims.ShimCometShuffleDependency
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.types.StructType
@@ -65,7 +66,34 @@ case class NativeShuffleSpec(
 case class PositionalRoundRobin(groupRows: Int)
 
 /**
- * A [[ShuffleDependency]] that allows us to identify the shuffle dependency as a Comet shuffle.
+ * The order-independent shuffle checksum settings of one shuffle (SPARK-51756, Spark 4.1+),
+ * resolved on the driver as Spark's `ShuffleExchangeExec` resolves them. Map tasks then send a
+ * checksum of their output rows to the driver, which compares it across attempts of the same
+ * task.
+ *
+ * @param numChecksums
+ *   one per reduce partition, or 0 to compute none
+ * @param fullRetryOnMismatch
+ *   lets the scheduler roll back the consumers of a map stage when a recomputed output changes,
+ *   instead of rolling them back whenever the stage is statically indeterminate. Must not be set
+ *   without checksums: nothing would detect the change.
+ * @param queryLevelRollbackOnMismatch
+ *   Spark 4.2+: on a mismatch, roll back every consumer stage of the query
+ */
+case class RowChecksumSettings(
+    numChecksums: Int,
+    fullRetryOnMismatch: Boolean,
+    queryLevelRollbackOnMismatch: Boolean)
+
+object RowChecksumSettings {
+
+  /** For shuffles whose map tasks do not compute row checksums, such as native shuffle. */
+  val Disabled: RowChecksumSettings = RowChecksumSettings(0, false, false)
+}
+
+/**
+ * A [[org.apache.spark.ShuffleDependency]] that allows us to identify the shuffle dependency as a
+ * Comet shuffle.
  *
  * On the native-shuffle path, also carries a [[NativeShuffleSpec]] so
  * [[CometNativeShuffleWriter]] can drive the unified `ShuffleWriter(child = childNativeOp)` plan
@@ -90,15 +118,17 @@ class CometShuffleDependency[K: ClassTag, V: ClassTag, C: ClassTag](
     val rangePartitionBounds: Option[Seq[InternalRow]] = None,
     val nativeShuffleSpec: Option[NativeShuffleSpec] = None,
     val useLocalShuffle: Boolean = false,
-    private[shuffle] val outputMetrics: Option[CometShuffleOutputMetrics] = None)
-    extends ShuffleDependency[K, V, C](
+    private[shuffle] val outputMetrics: Option[CometShuffleOutputMetrics] = None,
+    rowChecksums: RowChecksumSettings = RowChecksumSettings.Disabled)
+    extends ShimCometShuffleDependency[K, V, C](
       _rdd,
       partitioner,
       serializer,
       keyOrdering,
       aggregator,
       mapSideCombine,
-      shuffleWriterProcessor) {
+      shuffleWriterProcessor,
+      rowChecksums) {
 
   /** The Comet settings used by JVM shuffle writers on executor task threads. */
   private[shuffle] val writerSQLConf: CapturedSQLConf =

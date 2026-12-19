@@ -1524,20 +1524,6 @@ index 7f695e90df8..57fea6f8324 100644
  
      withSQLConf(
        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "1") {
-diff --git a/sql/core/src/test/scala/org/apache/spark/sql/MapStatusEndToEndSuite.scala b/sql/core/src/test/scala/org/apache/spark/sql/MapStatusEndToEndSuite.scala
-index 0708b2c9392..d6ff2e1555c 100644
---- a/sql/core/src/test/scala/org/apache/spark/sql/MapStatusEndToEndSuite.scala
-+++ b/sql/core/src/test/scala/org/apache/spark/sql/MapStatusEndToEndSuite.scala
-@@ -36,7 +36,8 @@ class MapStatusEndToEndSuite extends QueryTest {
-     SparkSession.clearDefaultSession()
-   }
- 
--  test("Propagate checksum from executor to driver") {
-+  test("Propagate checksum from executor to driver",
-+    IgnoreComet("https://github.com/apache/datafusion-comet/issues/6414")) {
-     assert(spark.sparkContext.conf.get(SQLConf.LEAF_NODE_DEFAULT_PARALLELISM.key) == "5")
-     assert(spark.conf.get(SQLConf.LEAF_NODE_DEFAULT_PARALLELISM.key) == "5")
-     assert(spark.sparkContext.conf.get(SQLConf.CLASSIC_SHUFFLE_DEPENDENCY_FILE_CLEANUP_ENABLED.key)
 diff --git a/sql/core/src/test/scala/org/apache/spark/sql/PlanStabilitySuite.scala b/sql/core/src/test/scala/org/apache/spark/sql/PlanStabilitySuite.scala
 index 6cd49948630..b6fcb716a2a 100644
 --- a/sql/core/src/test/scala/org/apache/spark/sql/PlanStabilitySuite.scala
