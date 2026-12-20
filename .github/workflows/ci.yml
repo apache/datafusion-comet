@@ -298,6 +298,7 @@ jobs:
       build_linux:  ${{ steps.compute.outputs.build_linux }}
       build_linux_full: ${{ steps.compute.outputs.build_linux_full }}
       build_linux_all_profiles: ${{ steps.compute.outputs.build_linux_all_profiles }}
+      legacy_iceberg_writes: ${{ steps.compute.outputs.legacy_iceberg_writes }}
       build_macos:  ${{ steps.compute.outputs.build_macos }}
       build_macos_full: ${{ steps.compute.outputs.build_macos_full }}
       benchmark:    ${{ steps.compute.outputs.benchmark }}
@@ -440,6 +441,7 @@ jobs:
     if: needs.changes.outputs.build_linux == 'true' || needs.changes.outputs.build_linux_all_profiles == 'true'
     uses: ./.github/workflows/pr_build_linux.yml
     with:
+      legacy-iceberg-writes: ${{ needs.changes.outputs.legacy_iceberg_writes == 'true' }}
       cache-refresh-only: ${{ needs.changes.outputs.build_linux_full != 'true' && needs.changes.outputs.build_linux_all_profiles != 'true' }}
       profiles: >-
         ${{ needs.changes.outputs.build_linux_all_profiles != 'true' && 'pr'

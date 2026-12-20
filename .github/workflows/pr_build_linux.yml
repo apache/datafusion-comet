@@ -62,6 +62,10 @@ on:
           test. Set by ci.yml on push to main.
         type: boolean
         default: false
+      legacy-iceberg-writes:
+        description: Run legacy Iceberg write suites when write inputs change.
+        type: boolean
+        default: false
       profiles:
         # Which Spark profiles the linux-test matrix runs. `pr` is the default
         # build profile alone, `all` is every profile, `nightly` is every
@@ -730,7 +734,7 @@ jobs:
 
   legacy-iceberg-writes:
     needs: [lint, build-native]
-    if: ${{ !inputs.cache-refresh-only && inputs.profiles != 'nightly' }}
+    if: ${{ !inputs.cache-refresh-only && inputs.profiles != 'nightly' && inputs.legacy-iceberg-writes }}
     name: Iceberg writes (Spark 3.5, Iceberg ${{ matrix.iceberg_version }})
     runs-on: ubuntu-24.04
     timeout-minutes: 90
