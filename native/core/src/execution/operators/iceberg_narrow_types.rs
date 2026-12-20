@@ -165,9 +165,8 @@ pub(crate) async fn stores_narrow_filter_column(
     Ok(!narrow_field_ids(&file_schema, task.schema(), name_mapping, &at_risk).is_empty())
 }
 
-/// The Arrow type a file must store a column in for an exact comparison, for the types a file
-/// can store narrower.
-fn exact_arrow_type(ty: &Type) -> Option<DataType> {
+/// The expected Arrow type for a column whose file type could be narrower.
+fn expected_arrow_type(ty: &Type) -> Option<DataType> {
     match ty {
         Type::Primitive(PrimitiveType::Int) => Some(DataType::Int32),
         Type::Primitive(PrimitiveType::Long) => Some(DataType::Int64),
@@ -177,6 +176,18 @@ fn exact_arrow_type(ty: &Type) -> Option<DataType> {
             i8::try_from(*scale).ok()?,
         )),
         _ => None,
+    }
+}
+
+fn matches_expected_arrow_type(expected: &DataType, actual: &DataType) -> bool {
+    match (expected, actual) {
+        (
+            DataType::Decimal128(expected_precision, expected_scale),
+            DataType::Decimal32(precision, scale)
+            | DataType::Decimal64(precision, scale)
+            | DataType::Decimal256(precision, scale),
+        ) => precision == expected_precision && scale == expected_scale,
+        _ => actual == expected,
     }
 }
 
@@ -197,7 +208,7 @@ fn at_risk_field_ids(predicate: &BoundPredicate) -> HashSet<i32> {
         let mut add = |reference: &BoundReference, op: PredicateOperator| {
             let op = if negated { op.negate() } else { op };
             let field = reference.field();
-            if !safe_on_narrow_file(op) && exact_arrow_type(&field.field_type).is_some() {
+            if !safe_on_narrow_file(op) && expected_arrow_type(&field.field_type).is_some() {
                 out.insert(field.id);
             }
         };
@@ -427,8 +438,7 @@ fn decryption_properties(key_metadata: &[u8]) -> Result<Arc<FileDecryptionProper
     })
 }
 
-/// The ids among `candidates` whose column the file may store with another type than
-/// [`exact_arrow_type`].
+/// The ids among `candidates` whose column the file may store with a different type.
 ///
 /// Columns are matched as iceberg-rust matches them: by embedded field id, and when the first
 /// column has none, also by top-level name through the name mapping. Without either, and for a
@@ -453,9 +463,9 @@ fn narrow_field_ids(
     let mut expected = HashMap::with_capacity(candidates.len());
     for &id in candidates {
         let field = table_schema.as_struct().field_by_id(id);
-        match field.and_then(|field| exact_arrow_type(&field.field_type)) {
-            Some(exact) => {
-                expected.insert(id, exact);
+        match field.and_then(|field| expected_arrow_type(&field.field_type)) {
+            Some(data_type) => {
+                expected.insert(id, data_type);
             }
             None => {
                 narrow.insert(id);
@@ -474,7 +484,7 @@ fn narrow_field_ids(
         for id in [field_id(field), mapped_id].into_iter().flatten() {
             if expected
                 .get(&id)
-                .is_some_and(|exact| field.data_type() != exact)
+                .is_some_and(|expected| !matches_expected_arrow_type(expected, field.data_type()))
             {
                 narrow.insert(id);
             }
@@ -490,8 +500,8 @@ mod tests {
     use std::sync::Arc;
 
     use arrow::array::{
-        ArrayRef, Decimal128Array, Float32Array, Float64Array, Int32Array, Int64Array, Int8Array,
-        RecordBatch, UInt32Array,
+        ArrayRef, Decimal128Array, Decimal32Array, Float32Array, Float64Array, Int32Array,
+        Int64Array, Int8Array, RecordBatch, UInt32Array,
     };
     use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
     use bytes::Bytes;
@@ -512,6 +522,10 @@ mod tests {
     };
 
     fn table_schema() -> Arc<Schema> {
+        table_schema_with_decimal_precision(18)
+    }
+
+    fn table_schema_with_decimal_precision(precision: u32) -> Arc<Schema> {
         Arc::new(
             Schema::builder()
                 .with_fields(vec![
@@ -523,7 +537,7 @@ mod tests {
                         5,
                         "amount",
                         Type::Primitive(PrimitiveType::Decimal {
-                            precision: 18,
+                            precision,
                             scale: 2,
                         }),
                     )
@@ -753,15 +767,25 @@ mod tests {
     }
 
     fn task(path: &Path, size: u64, predicate: Option<Predicate>) -> FileScanTask {
+        task_with_schema(path, size, predicate, table_schema())
+    }
+
+    fn task_with_schema(
+        path: &Path,
+        size: u64,
+        predicate: Option<Predicate>,
+        schema: Arc<Schema>,
+    ) -> FileScanTask {
+        let predicate = predicate.map(|p| p.rewrite_not().bind(Arc::clone(&schema), true).unwrap());
         FileScanTask::builder()
             .with_file_size_in_bytes(size)
             .with_start(0)
             .with_length(0)
             .with_data_file_path(path.to_str().unwrap().to_string())
             .with_data_file_format(DataFileFormat::Parquet)
-            .with_schema(table_schema())
+            .with_schema(schema)
             .with_project_field_ids(vec![1, 2, 3])
-            .with_predicate(predicate.map(|p| bind(p.rewrite_not())))
+            .with_predicate(predicate)
             .with_case_sensitive(true)
             .build()
             .unwrap()
@@ -851,6 +875,36 @@ mod tests {
             let predicate = Reference::new("amount").less_than(limit);
             assert_eq!(check(&task(&path, size, Some(predicate))).await, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn check_accepts_decimal32_with_matching_precision_and_scale() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("decimal32.parquet");
+        let data_type = DataType::Decimal32(9, 2);
+        let column = Decimal32Array::from(vec![-4200, 4200])
+            .with_precision_and_scale(9, 2)
+            .unwrap();
+        let size = write_parquet(
+            &path,
+            vec![field("amount", data_type.clone(), Some(5))],
+            vec![Arc::new(column)],
+        );
+        let limit = Datum::decimal_with_precision("0.00".parse().unwrap(), 9).unwrap();
+        let predicate = Reference::new("amount").less_than(limit);
+        let task = task_with_schema(
+            &path,
+            size,
+            Some(predicate),
+            table_schema_with_decimal_precision(9),
+        );
+        let schemas = schemas(std::slice::from_ref(&task));
+        let file_io = fs_file_io();
+        let file_schema = schemas.get(&task, &file_io).await.unwrap();
+        assert_eq!(file_schema.field(0).data_type(), &data_type);
+        assert!(!stores_narrow_filter_column(&task, &file_io, &schemas)
+            .await
+            .unwrap());
     }
 
     // These paths do not exist, so a footer read would fail.
