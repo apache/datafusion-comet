@@ -648,6 +648,20 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
     }
   }
 
+  test("disabled Bloom aliases do not require path collision validation") {
+    assume(icebergVersionAtLeast(1, 8) && !icebergVersionAtLeast(1, 10))
+    withDetectionCatalog { _ =>
+      spark.sql(s"""CREATE TABLE $catalog.$ns.disabled_aliases
+        (id INT, tags ARRAY<STRUCT<a: INT>>) USING iceberg TBLPROPERTIES (
+          'write.parquet.bloom-filter-enabled.column.tags.a'='false',
+          'write.parquet.bloom-filter-enabled.column.tags.element.a'='false')""")
+      val write = planInsertWriteExec(
+        s"$catalog.$ns.disabled_aliases",
+        values = "(1, array(named_struct('a', 1)))")
+      assert(CometIcebergNativeWrite.getSupportLevel(write).isInstanceOf[Compatible])
+    }
+  }
+
   test("bloom-filter enabled=false stays native regardless of the folding opt-in") {
     Seq("false", "true").foreach { foldingEnabled =>
       withSQLConf(

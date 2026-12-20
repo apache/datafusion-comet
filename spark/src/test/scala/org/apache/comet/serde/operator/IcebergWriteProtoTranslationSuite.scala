@@ -37,6 +37,25 @@ class IcebergWriteProtoTranslationSuite extends AnyFunSuite {
   private val TestCreatedBy = "Apache DataFusion Comet (test)"
   private val UnusedSchema = new Object
 
+  test("disabled Bloom entries do not require identifiable runtime naming") {
+    Seq("unknown", "1.8.1.2", "1.4.0").foreach { version =>
+      assert(
+        CometIcebergNativeWrite
+          .bloomFilterRuntimeRejection(
+            version,
+            Map("write.parquet.bloom-filter-enabled.column.id" -> "false"),
+            hasEnabledFilters = false)
+          .isEmpty)
+    }
+    assert(
+      CometIcebergNativeWrite
+        .bloomFilterRuntimeRejection(
+          "1.7.2",
+          Map("write.parquet.bloom-filter-fpp.column.id" -> "0.01"),
+          hasEnabledFilters = false)
+        .nonEmpty)
+  }
+
   test("Bloom path resolution rejects unidentified Iceberg naming conventions") {
     val resolution = IcebergReflection.ParquetPathResolution(
       Map("tags.element.a" -> "tags.list.element.a"),
@@ -60,6 +79,13 @@ class IcebergWriteProtoTranslationSuite extends AnyFunSuite {
       Set(physicalPath, "order_x20id"),
       Set("order_x20id"),
       Set.empty)
+    assert(
+      CometIcebergNativeWrite.bloomFilterParquetPaths(
+        Seq("tags.a"),
+        resolution,
+        "1.8.1.2",
+        UnusedSchema,
+        hasEnabledFilters = false) == Right(Map.empty))
     Seq("1.10.0", "1.11.0", "1.11.0-SNAPSHOT", "1.11.0+vendor").foreach { version =>
       assert(
         CometIcebergNativeWrite.bloomFilterParquetPaths(
@@ -129,6 +155,13 @@ class IcebergWriteProtoTranslationSuite extends AnyFunSuite {
           CometIcebergNativeWrite
             .bloomFilterParquetPaths(Seq(short, "missing"), resolution, "1.8.1", schema) ==
             Right(Map(short -> physical)))
+        assert(
+          CometIcebergNativeWrite.bloomFilterParquetPaths(
+            Seq(short, canonical),
+            resolution,
+            "1.8.1",
+            schema,
+            hasEnabledFilters = false) == Right(Map(short -> physical, canonical -> physical)))
         assert(
           CometIcebergNativeWrite
             .bloomFilterParquetPaths(Seq(short, canonical), resolution, "1.8.1", schema) == Left(

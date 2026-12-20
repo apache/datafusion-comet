@@ -939,15 +939,11 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
   }
 
   private val requireSupportedBloomFilterRuntime: TriggerRule = ctx => {
-    val prefixes = Seq(
-      PropertyKeys.BloomFilterColumnEnabledPrefix,
-      PropertyKeys.ParquetBloomFilterColumnFppPrefix,
-      PropertyKeys.ParquetBloomFilterColumnNdvPrefix)
-    if (ctx.properties.keys.exists(key => prefixes.exists(key.startsWith))) {
-      bloomFilterRuntimeRejection(IcebergReflection.icebergVersion(), ctx.properties)
-    } else {
-      None
-    }
+    bloomFilterRuntimeRejection(
+      IcebergReflection.icebergVersion(),
+      ctx.properties,
+      IcebergWriteProtoTranslation.hasEnabledBloomFilters(
+        interpretedBloomFilterProperties(ctx.properties)))
   }
 
   private def bloomFilterVersion(icebergVersion: String): Option[(Int, Int)] = {
@@ -961,7 +957,8 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
 
   private[operator] def bloomFilterRuntimeRejection(
       icebergVersion: String,
-      properties: Map[String, String] = Map.empty): Option[String] = {
+      properties: Map[String, String] = Map.empty,
+      hasEnabledFilters: Boolean = true): Option[String] = {
     bloomFilterVersion(icebergVersion) match {
       case Some((1, minor))
           if (minor == 6 || minor == 7) && properties.keys.exists(
@@ -969,6 +966,7 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
         Some(
           s"Iceberg $icebergVersion applies ${PropertyKeys.ParquetBloomFilterColumnFppPrefix}* " +
             "independently; these settings require Java validation")
+      case _ if !hasEnabledFilters => None
       case Some((1, minor)) if minor >= 5 => None
       case Some((1, _)) =>
         Some(s"Native Bloom writes require Iceberg 1.5 or later; found '$icebergVersion'")
@@ -991,7 +989,13 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
         .getParquetPathResolution(schema)
         .getOrElse(throw new IllegalStateException("Could not resolve Bloom Parquet paths"))
       val icebergVersion = IcebergReflection.icebergVersion()
-      bloomFilterParquetPaths(columns, resolution, icebergVersion, schema) match {
+      bloomFilterParquetPaths(
+        columns,
+        resolution,
+        icebergVersion,
+        schema,
+        IcebergWriteProtoTranslation.hasEnabledBloomFilters(
+          interpretedBloomFilterProperties(ctx.properties))) match {
         case Left(reason) => Some(reason)
         case Right(paths) =>
           val properties = interpretedBloomFilterProperties(ctx.properties)
@@ -1028,7 +1032,8 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
       configuredColumns: Seq[String],
       resolution: IcebergReflection.ParquetPathResolution,
       icebergVersion: String,
-      schema: Any): Either[String, Map[String, String]] = {
+      schema: Any,
+      hasEnabledFilters: Boolean = true): Either[String, Map[String, String]] = {
     val paths = bloomFilterVersion(icebergVersion) match {
       case Some((1, minor)) if minor >= 5 && minor < 8 =>
         // ColumnPath.fromDotString uses Java split's trailing-empty-component removal. Keep
@@ -1051,6 +1056,7 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
         resolution.pathByIcebergColumnName.filter { case (column, _) =>
           configuredColumns.contains(column)
         }
+      case _ if !hasEnabledFilters => return Right(Map.empty)
       case _ =>
         return Left(
           bloomFilterRuntimeRejection(icebergVersion)
@@ -1060,7 +1066,7 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
       case (path, entries) if entries.size > 1 =>
         s"$path (${entries.map(_._1).sorted.mkString(", ")})"
     }
-    if (collisions.isEmpty) {
+    if (collisions.isEmpty || !hasEnabledFilters) {
       Right(paths)
     } else {
       Left(
