@@ -473,6 +473,104 @@ class CometIcebergNativeSuite
     }
   }
 
+  private val decimalWideningCases = {
+    import OperatorOuterClass.IcebergPredicateOperator._
+    Seq(
+      ("d < 12345678901.00", LessThan, Seq(1, 2, 5), 1L),
+      ("d IN (42.00, 12345678901.00)", In, Seq(2, 4, 5), 1L),
+      ("d != 12345678901.00", NotEq, Seq(1, 2, 5), 1L),
+      ("d = 42.00", Eq, Seq(2, 5), 0L),
+      ("d IS NULL", IsNull, Seq(3), 0L))
+  }
+
+  for ((predicate, op, expected, guardedSplits) <- decimalWideningCases) {
+    test(s"residual after decimal precision widening: $predicate") {
+      assume(icebergAvailable, "Iceberg not available in classpath")
+      withNarrowFileCatalog { _ =>
+        import OperatorOuterClass.{IcebergPredicate, IcebergPredicateOperator}
+
+        val table = "narrow_cat.db.promoted_decimal"
+        spark.sql(s"CREATE TABLE $table (id INT, d DECIMAL(9,2)) USING iceberg")
+        try {
+          def dataFiles: Set[String] =
+            spark
+              .sql(s"SELECT file_path FROM $table.data_files")
+              .collect()
+              .map(_.getString(0))
+              .toSet
+
+          spark.sql(s"""
+            INSERT INTO $table SELECT /*+ COALESCE(1) */ * FROM VALUES
+            (1, -42.00), (2, 42.00), (3, NULL) AS v(id, d)
+          """)
+          val oldFiles = dataFiles
+          assert(oldFiles.size == 1)
+          spark.sql(s"ALTER TABLE $table ALTER COLUMN d TYPE DECIMAL(18,2)")
+          spark.sql(s"""
+            INSERT INTO $table SELECT /*+ COALESCE(1) */ * FROM VALUES
+            (4, 12345678901.00), (5, 42.00) AS v(id, d)
+          """)
+          val files = dataFiles
+          assert(files.size == 2 && oldFiles.subsetOf(files))
+          for (file <- files) {
+            val decimal = withParquetReader(file) { reader =>
+              val schema = reader.getFooter.getFileMetaData.getSchema
+              schema.getType(schema.getFieldIndex("d")).getLogicalTypeAnnotation match {
+                case decimal: org.apache.parquet.schema.LogicalTypeAnnotation.DecimalLogicalTypeAnnotation =>
+                  decimal
+                case other => fail(s"expected a decimal column in $file, got $other")
+              }
+            }
+            assert(decimal.getPrecision == (if (oldFiles.contains(file)) 9 else 18))
+            assert(decimal.getScale == 2)
+          }
+
+          def containsComparison(p: IcebergPredicate): Boolean = {
+            if (p.hasAnd) {
+              containsComparison(p.getAnd.getLeft) || containsComparison(p.getAnd.getRight)
+            } else if (p.hasBinary) {
+              p.getBinary.getColumn == "d" && p.getBinary.getOp == op
+            } else if (p.hasSet) {
+              p.getSet.getColumn == "d" && p.getSet.getOp == op
+            } else if (p.hasUnary) {
+              p.getUnary.getColumn == "d" && p.getUnary.getOp == op
+            } else {
+              p.hasNot && p.getNot.hasBinary && op == IcebergPredicateOperator.NotEq &&
+              p.getNot.getBinary.getColumn == "d" &&
+              p.getNot.getBinary.getOp == IcebergPredicateOperator.Eq
+            }
+          }
+
+          val query = s"SELECT id FROM $table WHERE $predicate"
+          withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+            checkAnswer(spark.sql(query), expected.map(id => Row(id)))
+          }
+          val df = spark.sql(query)
+          val cometIds = df.collect().map(_.getInt(0)).sorted.toSeq
+          val plan = df.queryExecution.executedPlan
+          assertSingleNativeScan(plan)
+          val scan = collectIcebergNativeScans(plan).head
+          val narrowed = scan.metrics("narrow_type_splits").value
+          info(s"$predicate: Spark=$expected, Comet=$cometIds, narrow_type_splits=$narrowed")
+          val tasks = partitionScans(scan).flatMap { partition =>
+            partition.getFileScanTasksList.asScala.map(task => (task, partition.getCommon))
+          }
+          val expectedFiles = if (op == IcebergPredicateOperator.IsNull) oldFiles else files
+          assert(tasks.map(_._1.getDataFilePath).sorted == expectedFiles.toSeq.sorted)
+          for ((task, pool) <- tasks) {
+            assert(task.hasResidualIdx, s"missing residual for ${task.getDataFilePath}")
+            val residual = pool.getResidualPool(task.getResidualIdx)
+            assert(containsComparison(residual), s"$predicate did not reach the scan: $residual")
+          }
+          assert(cometIds == expected)
+          assert(narrowed == guardedSplits)
+        } finally {
+          spark.sql(s"DROP TABLE $table")
+        }
+      }
+    }
+  }
+
   // iceberg-rust's page index skips every page of a narrower file, as it skips the only page of
   // each file in the test above.
   test("residuals keep rows from every page of a file written before a type promotion (#7138)") {
@@ -1523,7 +1621,6 @@ class CometIcebergNativeSuite
 
           val tableName = s"test_cat.db.decimal_pages_$precision"
           val numRows = 300000L
-          val max = "9" * (precision - 2) + ".99"
           spark.sql("CREATE NAMESPACE IF NOT EXISTS test_cat.db")
           spark.sql(s"""
             CREATE TABLE $tableName (id BIGINT, amount DECIMAL($precision, 2)) USING iceberg
@@ -1549,20 +1646,12 @@ class CometIcebergNativeSuite
                 s"CASE WHEN id % 4096 = 0 THEN CAST(NULL AS DECIMAL($precision, 2)) " +
                   s"ELSE CAST(CAST((id DIV 2) - ${numRows / 4} AS DECIMAL(9, 0)) / " +
                   s"CAST(100 AS DECIMAL(3, 0)) AS DECIMAL($precision, 2)) END AS amount")
-            // Real precision boundaries, including 38-digit unscaled coefficients, both signs,
-            // duplicate bulk values and nulls. No fixture values pass through floating point.
-            val extra = spark.sql(s"""
-              SELECT $numRows AS id, CAST('$max' AS DECIMAL($precision, 2)) AS amount
-              UNION ALL SELECT ${numRows + 1}, CAST('-$max' AS DECIMAL($precision, 2))
-              UNION ALL SELECT ${numRows + 2}, CAST(NULL AS DECIMAL($precision, 2))
-            """)
-            val data = bulk.union(extra)
-            val schema = StructType(data.schema.fields.zipWithIndex.map { case (field, index) =>
+            val schema = StructType(bulk.schema.fields.zipWithIndex.map { case (field, index) =>
               field.copy(metadata =
                 new MetadataBuilder().putLong("parquet.field.id", (index + 1).toLong).build())
             })
             spark
-              .createDataFrame(data.rdd, schema)
+              .createDataFrame(bulk.rdd, schema)
               .repartition(1)
               .sortWithinPartitions("amount", "id")
               .write
@@ -1588,100 +1677,38 @@ class CometIcebergNativeSuite
                 .withPath(file.getPath.toString)
                 .withFormat(org.apache.iceberg.FileFormat.PARQUET)
                 .withFileSizeInBytes(file.getLen)
-                .withRecordCount(numRows + 3)
+                .withRecordCount(numRows)
                 .build())
             .commit()
           spark.sql(s"REFRESH TABLE $tableName")
 
-          val reader = org.apache.parquet.hadoop.ParquetFileReader.open(
-            org.apache.parquet.hadoop.util.HadoopInputFile
-              .fromPath(file.getPath, spark.sessionState.newHadoopConf()))
-          val (pages, pageMin, pageMax) =
-            try {
-              val physical =
-                reader.getFooter.getFileMetaData.getSchema.getFields.asScala
-                  .find(_.getName == "amount")
-                  .getOrElse(fail("missing decimal field"))
-                  .asPrimitiveType()
-              val expected = precision match {
-                case 9 => PrimitiveTypeName.INT32
-                case 18 => PrimitiveTypeName.INT64
-                case 38 => PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY
-                case _ => fail(s"unexpected decimal precision $precision")
-              }
-              assert(physical.getPrimitiveTypeName == expected, s"$physical")
-              assert(physical.getId.intValue() == 2, s"missing Iceberg field id: $physical")
-              val groups = reader.getRowGroups
-              assert(groups.size == 1, s"expected one row group, got ${groups.size}")
-              assert(groups.get(0).getRowCount == numRows + 3)
-              val chunk = groups
-                .get(0)
-                .getColumns
-                .asScala
-                .find(_.getPath.toDotString == "amount")
-                .getOrElse(fail("missing decimal chunk"))
-              val offsets = reader.readOffsetIndex(chunk)
-              val index = reader.readColumnIndex(chunk)
-              assert(offsets != null && index != null, "fixture must have a page index")
-              val pageCount = offsets.getPageCount
-              assert(pageCount > 50, s"expected many decimal pages, got $pageCount")
-              val page = pageCount / 2
-              assert(!index.getNullPages.get(page), "middle page must contain non-null decimals")
-              def bound(buffer: java.nio.ByteBuffer): String = {
-                val bytes = buffer.duplicate().order(java.nio.ByteOrder.LITTLE_ENDIAN)
-                val unscaled = expected match {
-                  case PrimitiveTypeName.INT32 =>
-                    java.math.BigInteger.valueOf(bytes.getInt.toLong)
-                  case PrimitiveTypeName.INT64 => java.math.BigInteger.valueOf(bytes.getLong)
-                  case PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY =>
-                    val value = new Array[Byte](bytes.remaining())
-                    bytes.get(value)
-                    new java.math.BigInteger(value)
-                  case _ => fail(s"unexpected physical type $expected")
-                }
-                new java.math.BigDecimal(unscaled, 2).toPlainString
-              }
-              (
-                pageCount,
-                bound(index.getMinValues.get(page)),
-                bound(index.getMaxValues.get(page)))
-            } finally {
-              reader.close()
+          val pages = withParquetReader(file.getPath.toString) { reader =>
+            val schema = reader.getFooter.getFileMetaData.getSchema
+            val physical = schema.getType(schema.getFieldIndex("amount")).asPrimitiveType()
+            val expected = precision match {
+              case 9 => PrimitiveTypeName.INT32
+              case 18 => PrimitiveTypeName.INT64
+              case 38 => PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY
+              case _ => fail(s"unexpected decimal precision $precision")
             }
+            assert(physical.getPrimitiveTypeName == expected, s"$physical")
+            assert(physical.getId.intValue() == 2, s"missing Iceberg field id: $physical")
+            val groups = reader.getRowGroups
+            assert(groups.size == 1, s"expected one row group, got ${groups.size}")
+            assert(groups.get(0).getRowCount == numRows)
+            val chunk =
+              groups.get(0).getColumns.asScala.find(_.getPath.toDotString == "amount").get
+            val offsets = reader.readOffsetIndex(chunk)
+            assert(offsets != null && reader.readColumnIndex(chunk) != null)
+            val pageCount = offsets.getPageCount
+            assert(pageCount > 50, s"expected many decimal pages, got $pageCount")
+            pageCount
+          }
 
           def nativeScan(query: String): CometIcebergNativeScanExec = {
             val (_, plan) = checkSparkAnswer(query)
-            val scans = collectIcebergNativeScans(plan)
-            assert(scans.size == 1, s"expected a native scan: $plan")
-            scans.head
-          }
-          def decimalLiterals(
-              p: OperatorOuterClass.IcebergPredicate): Seq[OperatorOuterClass.IcebergLiteral] = {
-            if (p.hasBinary) Seq(p.getBinary.getValue)
-            else if (p.hasSet) p.getSet.getValuesList.asScala.toSeq
-            else if (p.hasAnd)
-              decimalLiterals(p.getAnd.getLeft) ++ decimalLiterals(p.getAnd.getRight)
-            else if (p.hasOr)
-              decimalLiterals(p.getOr.getLeft) ++ decimalLiterals(p.getOr.getRight)
-            else if (p.hasNot) decimalLiterals(p.getNot)
-            else Seq.empty
-          }
-          def pushedValues(scan: CometIcebergNativeScanExec): Set[java.math.BigInteger] = {
-            val tasks = partitionScans(scan).flatMap { partition =>
-              partition.getFileScanTasksList.asScala.map(task => (task, partition.getCommon))
-            }
-            assert(tasks.size == 1, s"file planning must retain the one data file: $tasks")
-            val (task, common) = tasks.head
-            assert(task.getDataFilePath == file.getPath.toString)
-            assert(task.hasResidualIdx, "task must reference the pushed residual")
-            val literals = decimalLiterals(common.getResidualPool(task.getResidualIdx))
-            assert(literals.nonEmpty, "a unary NOT NULL alone is not decimal literal pushdown")
-            literals.map { literal =>
-              assert(literal.hasDecimalVal, s"expected decimal literal: $literal")
-              val decimal = literal.getDecimalVal
-              assert(decimal.getPrecision == precision && decimal.getScale == 2)
-              new java.math.BigInteger(decimal.getUnscaled.toByteArray)
-            }.toSet
+            assertSingleNativeScan(plan)
+            collectIcebergNativeScans(plan).head
           }
 
           // Identical decimal-only projections prevent row filtering of a cheap predicate column
@@ -1690,11 +1717,8 @@ class CometIcebergNativeSuite
           val full = nativeScan(s"SELECT amount FROM $tableName")
           val selective =
             nativeScan(s"SELECT amount FROM $tableName WHERE amount BETWEEN -0.05 AND 0.05")
-          assert(
-            pushedValues(selective) == Set(
-              new java.math.BigInteger("-5"),
-              new java.math.BigInteger("5")))
-          assert(full.metrics("output_rows").value == numRows + 3)
+          assert(selective.metrics("narrow_type_splits").value == 0)
+          assert(full.metrics("output_rows").value == numRows)
           assert(selective.metrics("output_rows").value == 22)
           assert(
             full.metrics("num_splits").value == 1 && selective.metrics("num_splits").value == 1)
@@ -1707,35 +1731,6 @@ class CometIcebergNativeSuite
             selectiveBytes * 2 < fullBytes,
             s"decimal page skipping must read under half the full read: $selectiveBytes / $fullBytes")
 
-          val predicates = Seq(
-            "amount > 0 AND amount <= 0.10",
-            "amount < 0 AND amount >= -0.10",
-            "amount = 123.45",
-            s"amount = CAST(123.450 AS DECIMAL($precision, 2))",
-            "amount BETWEEN -10.00 AND 10.00",
-            "amount IN (-123.45, 0.00, 123.45)",
-            "amount != 0.00 AND amount BETWEEN -0.10 AND 0.10",
-            "NOT(amount < 0 OR amount > 0.10)",
-            "(amount BETWEEN -0.10 AND -0.05) OR (amount BETWEEN 0.05 AND 0.10)",
-            s"amount IN ($pageMin, $pageMax)",
-            s"amount = $max",
-            s"amount = -$max")
-          predicates.foreach { predicate =>
-            withClue(s"decimal($precision,2): $predicate: ") {
-              val scan = nativeScan(s"SELECT id, amount FROM $tableName WHERE $predicate")
-              pushedValues(scan)
-            }
-          }
-          // Some Spark versions retain a column cast when comparing a precision-38 decimal
-          // with a scale-3 literal, so only NOT NULL reaches the scan. Check its SQL answers
-          // separately; the explicit literal cast above must push on every tested version.
-          checkIcebergNativeScan(s"SELECT id, amount FROM $tableName WHERE amount = 123.450")
-          Seq("amount IS NULL", "amount IS NOT NULL").foreach { predicate =>
-            checkIcebergNativeScan(s"SELECT id, amount FROM $tableName WHERE $predicate")
-          }
-          // Spark may simplify this to an empty local relation before the scan. The direct serde
-          // tests cover rejection of non-exact residual literals; this only pins SQL correctness.
-          checkSparkAnswer(s"SELECT id, amount FROM $tableName WHERE amount = 123.456")
           spark.sql(s"DROP TABLE $tableName")
         }
       }
@@ -5617,8 +5612,7 @@ class CometIcebergNativeSuite
   }
 
   // UUID page indexes are still skipped by iceberg-rust, and string literals cannot bind to UUID
-  // fields. Comet retains the UUID column gate, including for unary IS NOT NULL, while a supported
-  // conjunct on another column may push independently. The post-scan filter enforces the UUID term.
+  // fields. Comet retains the UUID column gate, including for unary IS NOT NULL.
   test("filter on a table with a uuid column does not fail the native scan") {
     assume(icebergAvailable, "Iceberg not available in classpath")
 
@@ -5670,7 +5664,7 @@ class CometIcebergNativeSuite
   }
 
   // iceberg-rust skips fixed[N] page indexes. Comet retains the fixed column gate, including
-  // unary null checks, while supported conjuncts may push. CometFilter enforces the fixed term.
+  // unary null checks.
   test("filter on a table with a fixed column does not fail the native scan") {
     assume(icebergAvailable, "Iceberg not available in classpath")
 

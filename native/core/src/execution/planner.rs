@@ -2987,9 +2987,8 @@ fn literal_to_array_ref(
 
 /// Converts a serialized Iceberg residual predicate into an iceberg-rust `Predicate` for pruning
 /// and row filtering. The post-scan CometFilter enforces the full expression, so unsupported
-/// input degrades to no pushdown. Scala may omit positive conjuncts before serialization, but
-/// every logical node it emits must decode completely here. Mirrors the proto 1:1 onto
-/// iceberg-rust's `Reference` builders.
+/// input degrades to no pushdown. Every logical node must decode completely. Mirrors the proto
+/// 1:1 onto iceberg-rust's `Reference` builders.
 fn iceberg_predicate_to_predicate(
     proto: &spark_operator::IcebergPredicate,
 ) -> Option<iceberg::expr::Predicate> {

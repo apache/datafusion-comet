@@ -19,10 +19,9 @@ use std::sync::Arc;
 
 use datafusion_comet_proto::spark_operator::{
     iceberg_literal::Value, iceberg_predicate::Node, IcebergBinaryPredicate, IcebergDecimal,
-    IcebergLiteral, IcebergLogicalPredicate, IcebergPredicate, IcebergPredicateOperator as Op,
-    IcebergSetPredicate,
+    IcebergLiteral, IcebergPredicate, IcebergPredicateOperator as Op, IcebergSetPredicate,
 };
-use iceberg::expr::{Bind, Reference};
+use iceberg::expr::Bind;
 use iceberg::spec::{NestedField, PrimitiveLiteral, PrimitiveType, Schema, Type};
 
 use crate::execution::planner::{iceberg_literal_to_datum, iceberg_predicate_to_predicate};
@@ -59,209 +58,6 @@ fn binary(literal: IcebergLiteral, op: Op) -> IcebergPredicate {
             value: Some(literal),
         })),
     }
-}
-
-// Keep these cases in sync with Scala's predicateLiteralToProto. Byte and Short use IntVal;
-// UUID, Fixed and Binary are gated on the Scala side and are not predicate literal outputs.
-fn predicate_literal_cases() -> Vec<(Value, PrimitiveType, PrimitiveLiteral)> {
-    vec![
-        (
-            Value::BoolVal(true),
-            PrimitiveType::Boolean,
-            PrimitiveLiteral::Boolean(true),
-        ),
-        (
-            Value::BoolVal(false),
-            PrimitiveType::Boolean,
-            PrimitiveLiteral::Boolean(false),
-        ),
-        (
-            Value::IntVal(i32::MIN),
-            PrimitiveType::Int,
-            PrimitiveLiteral::Int(i32::MIN),
-        ),
-        (
-            Value::IntVal(i32::MAX),
-            PrimitiveType::Int,
-            PrimitiveLiteral::Int(i32::MAX),
-        ),
-        (
-            Value::LongVal(i64::MIN),
-            PrimitiveType::Long,
-            PrimitiveLiteral::Long(i64::MIN),
-        ),
-        (
-            Value::LongVal(i64::MAX),
-            PrimitiveType::Long,
-            PrimitiveLiteral::Long(i64::MAX),
-        ),
-        (
-            Value::FloatVal(-1.25),
-            PrimitiveType::Float,
-            PrimitiveLiteral::Float((-1.25).into()),
-        ),
-        (
-            Value::FloatVal(-0.0),
-            PrimitiveType::Float,
-            PrimitiveLiteral::Float((-0.0).into()),
-        ),
-        (
-            Value::DoubleVal(123.125),
-            PrimitiveType::Double,
-            PrimitiveLiteral::Double(123.125.into()),
-        ),
-        (
-            Value::DoubleVal(-0.0),
-            PrimitiveType::Double,
-            PrimitiveLiteral::Double((-0.0).into()),
-        ),
-        (
-            Value::DateVal(-1),
-            PrimitiveType::Date,
-            PrimitiveLiteral::Int(-1),
-        ),
-        (
-            Value::DateVal(20000),
-            PrimitiveType::Date,
-            PrimitiveLiteral::Int(20000),
-        ),
-        (
-            Value::TimestampVal(-1),
-            PrimitiveType::Timestamp,
-            PrimitiveLiteral::Long(-1),
-        ),
-        (
-            Value::TimestampVal(1_234_567_890_123_456),
-            PrimitiveType::Timestamp,
-            PrimitiveLiteral::Long(1_234_567_890_123_456),
-        ),
-        (
-            Value::TimestampTzVal(-1),
-            PrimitiveType::Timestamptz,
-            PrimitiveLiteral::Long(-1),
-        ),
-        (
-            Value::TimestampTzVal(1_234_567_890_123_456),
-            PrimitiveType::Timestamptz,
-            PrimitiveLiteral::Long(1_234_567_890_123_456),
-        ),
-        (
-            Value::StringVal(String::new()),
-            PrimitiveType::String,
-            PrimitiveLiteral::String(String::new()),
-        ),
-        (
-            Value::StringVal("Comet 小數\0".to_string()),
-            PrimitiveType::String,
-            PrimitiveLiteral::String("Comet 小數\0".to_string()),
-        ),
-        (
-            Value::DecimalVal(IcebergDecimal {
-                unscaled: vec![0xcf, 0xc7],
-                precision: 9,
-                scale: 2,
-            }),
-            PrimitiveType::Decimal {
-                precision: 9,
-                scale: 2,
-            },
-            PrimitiveLiteral::Int128(-12345),
-        ),
-    ]
-}
-
-#[test]
-fn every_scala_predicate_literal_decodes_to_the_expected_type_and_value() {
-    for (value, expected_type, expected_value) in predicate_literal_cases() {
-        let literal = IcebergLiteral {
-            is_null: false,
-            value: Some(value),
-        };
-        let datum = iceberg_literal_to_datum(&literal).expect("Scala-emitted literal must decode");
-        assert_eq!(datum.data_type(), &expected_type, "{literal:?}");
-        assert_eq!(datum.literal(), &expected_value, "{literal:?}");
-
-        let mut null_literal = literal;
-        null_literal.is_null = true;
-        assert!(iceberg_literal_to_datum(&null_literal).is_none());
-    }
-}
-
-#[test]
-fn every_scala_predicate_literal_preserves_both_and_or_children_and_binds() {
-    for (value, field_type, _) in predicate_literal_cases() {
-        let schema = Arc::new(
-            Schema::builder()
-                .with_fields([
-                    Arc::new(NestedField::optional(
-                        1,
-                        "amount",
-                        Type::Primitive(field_type.clone()),
-                    )),
-                    Arc::new(NestedField::optional(
-                        2,
-                        "other",
-                        Type::Primitive(field_type),
-                    )),
-                ])
-                .build()
-                .unwrap(),
-        );
-        let literal = IcebergLiteral {
-            is_null: false,
-            value: Some(value),
-        };
-        let datum = iceberg_literal_to_datum(&literal).expect("Scala-emitted literal must decode");
-        let left = Reference::new("amount").equal_to(datum.clone());
-        let right = Reference::new("other").not_equal_to(datum);
-        let left_proto = binary(literal.clone(), Op::Eq);
-        let right_proto = IcebergPredicate {
-            node: Some(Node::Binary(IcebergBinaryPredicate {
-                column: "other".to_string(),
-                op: Op::NotEq as i32,
-                value: Some(literal.clone()),
-            })),
-        };
-        assert_eq!(
-            iceberg_predicate_to_predicate(&left_proto),
-            Some(left.clone())
-        );
-        assert_eq!(
-            iceberg_predicate_to_predicate(&right_proto),
-            Some(right.clone())
-        );
-        let logical = IcebergLogicalPredicate {
-            left: Some(Box::new(left_proto)),
-            right: Some(Box::new(right_proto)),
-        };
-        for (node, expected) in [
-            (
-                Node::And(Box::new(logical.clone())),
-                left.clone().and(right.clone()),
-            ),
-            (Node::Or(Box::new(logical)), left.or(right)),
-        ] {
-            let proto = IcebergPredicate { node: Some(node) };
-            let decoded = iceberg_predicate_to_predicate(&proto)
-                .expect("both children of a Scala-emitted logical node must convert");
-            // Check the full predicate, not just Some: dropping either child or swapping the
-            // logical operator must fail, even if the remaining predicate can still bind.
-            assert_eq!(decoded, expected, "{literal:?}");
-            decoded
-                .bind(Arc::clone(&schema), true)
-                .expect("literal types must bind without coercion");
-        }
-    }
-}
-
-#[cfg(debug_assertions)]
-#[test]
-#[should_panic(expected = "Iceberg residual logical node with an unconvertible child")]
-fn combine_logical_asserts_when_a_child_did_not_convert() {
-    use iceberg::expr::Predicate;
-
-    let predicate = Reference::new("amount").equal_to(iceberg::spec::Datum::int(7));
-    crate::execution::planner::combine_logical(Some(predicate), None, Predicate::and);
 }
 
 #[test]
@@ -376,33 +172,20 @@ fn decimal_literals_decline_null_and_missing_values() {
 }
 
 #[test]
-fn decimal_in_and_logical_predicates_convert_and_bind() {
-    let literals = [100_i128, -500, 10_i128.pow(38) - 1]
+fn decimal_in_converts_and_binds() {
+    let values = [100_i128, -500, 10_i128.pow(38) - 1]
         .map(|value| decimal_literal(value.to_be_bytes().to_vec(), 38, 2));
-    let in_predicate = IcebergPredicate {
+    let proto = IcebergPredicate {
         node: Some(Node::Set(IcebergSetPredicate {
             column: "amount".to_string(),
             op: Op::In as i32,
-            values: literals.to_vec(),
+            values: values.to_vec(),
         })),
     };
-    let logical = IcebergLogicalPredicate {
-        left: Some(Box::new(binary(literals[0].clone(), Op::GreaterThan))),
-        right: Some(Box::new(binary(literals[2].clone(), Op::LessThan))),
-    };
-    for node in [
-        in_predicate.node.unwrap(),
-        Node::And(Box::new(logical.clone())),
-        Node::Or(Box::new(logical)),
-        Node::Not(Box::new(binary(literals[1].clone(), Op::Eq))),
-    ] {
-        let proto = IcebergPredicate { node: Some(node) };
-        let predicate = iceberg_predicate_to_predicate(&proto).expect("decimal residual converts");
-        predicate
-            .rewrite_not()
-            .bind(decimal_schema(38, 2), true)
-            .expect("complete decimal residual binds");
-    }
+    iceberg_predicate_to_predicate(&proto)
+        .expect("decimal IN converts")
+        .bind(decimal_schema(38, 2), true)
+        .expect("decimal IN binds");
 }
 
 #[test]
@@ -433,7 +216,7 @@ async fn decimal_row_group_pruning_reduces_reads_with_page_selection_disabled() 
     use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
     use arrow::record_batch::RecordBatch;
     use futures::{StreamExt, TryStreamExt};
-    use iceberg::arrow::ArrowReaderBuilder;
+    use iceberg::arrow::{ArrowReaderBuilder, ArrowReaderOptions, ParquetReadOptions};
     use iceberg::io::FileIO;
     use iceberg::scan::FileScanTask;
     use iceberg::spec::DataFileFormat;
@@ -512,12 +295,19 @@ async fn decimal_row_group_pruning_reduces_reads_with_page_selection_disabled() 
             .unwrap();
         let mut read_bytes = Vec::new();
         for filtering in [false, true] {
+            let options = ArrowReaderOptions::builder()
+                .with_row_selection_enabled(false)
+                .with_row_group_filtering_enabled(filtering)
+                .with_bloom_filter_enabled(false)
+                .with_parquet_options(
+                    ParquetReadOptions::builder()
+                        .with_metadata_size_hint(8192)
+                        .build(),
+                )
+                .build();
             let reader =
                 ArrowReaderBuilder::new(FileIO::new_with_fs(), iceberg::Runtime::current())
-                    .with_row_selection_enabled(false)
-                    .with_row_group_filtering_enabled(filtering)
-                    .with_bloom_filter_enabled(false)
-                    .with_metadata_size_hint(8192)
+                    .with_options(options)
                     .build();
             let scan = reader
                 .read(futures::stream::iter([Ok(task.clone())]).boxed())

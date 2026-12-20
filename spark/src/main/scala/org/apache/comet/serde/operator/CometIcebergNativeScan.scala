@@ -921,8 +921,7 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
       output.map(attr => attr.name -> attr).toMap,
       pageIndexUnsupportedColumns,
       underNot = false,
-      parentIsAnd = false,
-      allowPartialAnd = true)
+      parentIsAnd = false)
 
   /**
    * `underNot` is true beneath a NOT. The native side pushes that NOT down to the leaves, so a
@@ -935,8 +934,7 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
       attributes: Map[String, Attribute],
       pageIndexUnsupportedColumns: Set[String],
       underNot: Boolean,
-      parentIsAnd: Boolean,
-      allowPartialAnd: Boolean): Option[OperatorOuterClass.IcebergPredicate] = {
+      parentIsAnd: Boolean): Option[OperatorOuterClass.IcebergPredicate] = {
     val exprClass = icebergExpr.getClass
     def call(method: String): Any =
       IcebergReflection.getMethod(exprClass, method).invoke(icebergExpr)
@@ -950,8 +948,7 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
         childAttributes,
         pageIndexUnsupportedColumns,
         underNot,
-        parentIsAnd,
-        allowPartialAnd)
+        parentIsAnd)
 
     if (exprClass.getName.endsWith(Constants.ExpressionTypes.UNBOUND_PREDICATE)) {
       val operation = call("op").toString
@@ -1014,11 +1011,11 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
       val left = convertChild(call("left"), underNot, nonNullAttributes, parentIsAnd = true)
       val right = convertChild(call("right"), underNot, nonNullAttributes, parentIsAnd = true)
       (left, right) match {
+        // Push the residual only if it converts whole. Dropping a conjunct is safe in positive
+        // position but strengthens the predicate under a NOT (De Morgan), which would wrongly
+        // prune, and tracking polarity across arbitrary nesting is error prone. So an
+        // unconvertible conjunct elides the whole residual; the post-scan CometFilter is exact.
         case (Some(l), Some(r)) => Some(logicalPredicate(isAnd = true, l, r))
-        // Removing a positive conjunct only weakens the predicate. Inside a NOT subtree we
-        // require complete conversion instead, since negating a weaker child strengthens it.
-        case (Some(l), None) if allowPartialAnd => Some(l)
-        case (None, Some(r)) if allowPartialAnd => Some(r)
         case _ => None
       }
     } else if (exprClass.getName.endsWith(Constants.ExpressionTypes.OR)) {
@@ -1030,15 +1027,7 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
         case _ => None
       }
     } else if (exprClass.getName.endsWith(Constants.ExpressionTypes.NOT)) {
-      // Keep this restriction throughout the subtree, including under another NOT. Scala has
-      // not normalized negations, and Rust's rewrite_not runs only after this conversion.
-      icebergExprToProto(
-        call("child"),
-        attributes,
-        pageIndexUnsupportedColumns,
-        underNot = true,
-        parentIsAnd = false,
-        allowPartialAnd = false)
+      convertChild(call("child"), underNot = true, attributes, parentIsAnd = false)
         .map(notPredicate)
     } else {
       // Anything else, such as Expressions.alwaysTrue or alwaysFalse, or a node type a future

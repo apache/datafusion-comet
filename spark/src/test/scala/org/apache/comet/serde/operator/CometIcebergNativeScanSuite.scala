@@ -242,104 +242,50 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
     }
   }
 
-  test("decimal residual positive AND preserves the other conjunct when a literal is declined") {
+  test("a complete AND residual preserves both decimal comparisons") {
+    val lower = Expressions.greaterThanOrEqual("amount", new BigDecimal("-0.10"))
+    val upper = Expressions.lessThan("amount", new BigDecimal("0.10"))
+    val actual = serializeDecimal(Expressions.and(lower, upper)).get
+    actual.hasAnd shouldBe true
+    Some(actual.getAnd.getLeft) shouldBe serializeDecimal(lower)
+    Some(actual.getAnd.getRight) shouldBe serializeDecimal(upper)
+  }
+
+  test("logical Iceberg residuals require every child to convert") {
+    val output = Seq(
+      AttributeReference("id", IntegerType, nullable = false)(),
+      AttributeReference("f", FloatType)())
+    def serialize(expression: Expression): Option[IcebergPredicate] =
+      CometIcebergNativeScan.serializeResidual(expression, output, Set.empty)
+
     val keep = Expressions.equal("id", Integer.valueOf(7))
-    val declined = decimalEqual("123.456")
-    val expected = serializeDecimal(keep).getOrElse(fail("expected integer pushdown"))
-    for (expression <- Seq(Expressions.and(keep, declined), Expressions.and(declined, keep))) {
+    val other = Expressions.equal("id", Integer.valueOf(8))
+    val decline = Expressions.greaterThan("f", java.lang.Float.valueOf(1.5f))
+    val declineToo = Expressions.lessThan("f", java.lang.Float.valueOf(2.5f))
+    val mixedAnd = Expressions.and(keep, decline)
+    val mixedOr = Expressions.or(keep, decline)
+    val doubleNot =
+      (child: Expression) => notWithoutSimplification(notWithoutSimplification(child))
+
+    val kept = serialize(keep)
+    kept.nonEmpty shouldBe true
+    for ((expression, expected) <- Seq(
+        decline -> false,
+        Expressions.and(keep, other) -> true,
+        Expressions.or(keep, other) -> true,
+        mixedAnd -> false,
+        Expressions.and(decline, keep) -> false,
+        Expressions.and(decline, declineToo) -> false,
+        mixedOr -> false,
+        Expressions.or(decline, keep) -> false,
+        Expressions.not(mixedAnd) -> false,
+        Expressions.not(mixedOr) -> false,
+        doubleNot(mixedAnd) -> false,
+        doubleNot(keep) -> true)) {
       withClue(s"$expression: ") {
-        serializeDecimal(expression) shouldBe Some(expected)
+        serialize(expression).nonEmpty shouldBe expected
       }
     }
-  }
-
-  test("decimal residual positive AND preserves an exactly rescaled decimal sibling") {
-    val keep = decimalEqual("123.450")
-    val expected = serializeDecimal(keep).getOrElse(fail("expected exact decimal pushdown"))
-    serializeDecimal(Expressions.and(keep, decimalEqual("123.456"))) shouldBe Some(expected)
-  }
-
-  test("decimal residual NOT restriction does not prevent pushing its positive AND sibling") {
-    val keep = Expressions.equal("id", Integer.valueOf(7))
-    val declined = Expressions.not(Expressions.and(keep, decimalEqual("123.456")))
-    val expected = serializeDecimal(keep).getOrElse(fail("expected integer pushdown"))
-    for (expression <- Seq(Expressions.and(keep, declined), Expressions.and(declined, keep))) {
-      serializeDecimal(expression) shouldBe Some(expected)
-    }
-  }
-
-  test("decimal residual AND with no convertible conjunct is declined") {
-    serializeDecimal(
-      Expressions.and(decimalEqual("1.001"), decimalEqual("2.001"))).isEmpty shouldBe true
-  }
-
-  test("decimal residual OR cannot discard an unconvertible disjunct") {
-    val keep = Expressions.equal("id", Integer.valueOf(7))
-    val declined = decimalEqual("123.456")
-    serializeDecimal(keep).nonEmpty shouldBe true
-    for (expression <- Seq(Expressions.or(keep, declined), Expressions.or(declined, keep))) {
-      serializeDecimal(expression).isEmpty shouldBe true
-    }
-  }
-
-  test("decimal residual OR may combine two safely weakened positive AND branches") {
-    val left = Expressions.equal("id", Integer.valueOf(7))
-    val right = Expressions.equal("id", Integer.valueOf(8))
-    val expected = serializeDecimal(Expressions.or(left, right))
-      .getOrElse(fail("expected integer OR pushdown"))
-    val expression = Expressions.or(
-      Expressions.and(left, decimalEqual("1.001")),
-      Expressions.and(decimalEqual("2.001"), right))
-    serializeDecimal(expression) shouldBe Some(expected)
-  }
-
-  test("decimal residual NOT requires complete conversion throughout its subtree") {
-    val keep = Expressions.equal("id", Integer.valueOf(7))
-    val other = Expressions.equal("id", Integer.valueOf(8))
-    val declined = decimalEqual("123.456")
-    // Positive controls use only convertible integers, so these guards already exercise NOT
-    // traversal before decimal literal support is implemented.
-    val complete = serializeDecimal(Expressions.not(Expressions.and(keep, other)))
-      .getOrElse(fail("expected complete NOT pushdown"))
-    complete.hasNot shouldBe true
-    for (child <- Seq(Expressions.and(keep, declined), Expressions.and(declined, keep))) {
-      serializeDecimal(Expressions.not(child)).isEmpty shouldBe true
-      serializeDecimal(
-        notWithoutSimplification(notWithoutSimplification(child))).isEmpty shouldBe true
-    }
-    serializeDecimal(
-      Expressions.not(
-        Expressions.or(Expressions.and(keep, declined), other))).isEmpty shouldBe true
-  }
-
-  test("decimal residual NOT OR declines the whole subtree when a disjunct is unconvertible") {
-    val valid = Expressions.equal("id", Integer.valueOf(7))
-    val other = Expressions.equal("id", Integer.valueOf(8))
-    val invalid = decimalEqual("123.456")
-    val complete = serializeDecimal(Expressions.not(Expressions.or(valid, other)))
-      .getOrElse(fail("expected complete NOT OR pushdown"))
-    complete.hasNot shouldBe true
-    complete.getNot.hasOr shouldBe true
-    // A converter aware of negation could weaken NOT(valid OR invalid) to NOT(valid).
-    // This optimization is not required: declining the entire NOT subtree is conservative,
-    // leaving the exact expression to the post-scan filter.
-    for (child <- Seq(Expressions.or(valid, invalid), Expressions.or(invalid, valid))) {
-      withClue(s"NOT($child): ") {
-        serializeDecimal(Expressions.not(child)).isEmpty shouldBe true
-      }
-      serializeDecimal(
-        notWithoutSimplification(notWithoutSimplification(child))).isEmpty shouldBe true
-    }
-  }
-
-  test("decimal residual double NOT preserves a completely convertible child") {
-    val child = decimalEqual("123.450")
-    val expected = serializeDecimal(child).getOrElse(fail("expected decimal pushdown"))
-    val predicate = serializeDecimal(notWithoutSimplification(notWithoutSimplification(child)))
-      .getOrElse(fail("expected double NOT pushdown"))
-    predicate.hasNot shouldBe true
-    predicate.getNot.hasNot shouldBe true
-    predicate.getNot.getNot shouldBe expected
   }
 
   private def causes(t: Throwable): Iterator[Throwable] =
@@ -382,7 +328,11 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
       Expressions.alwaysTrue(),
       Expressions.alwaysFalse(),
       // Iceberg spells a nested field as a dotted path, which is never a scan output attribute.
-      Expressions.equal("outer.value", Integer.valueOf(1)))
+      Expressions.equal("outer.value", Integer.valueOf(1)),
+      // A conjunct that does not convert elides the whole residual.
+      Expressions.and(
+        Expressions.equal("value", Integer.valueOf(1)),
+        Expressions.notIn("value", Integer.valueOf(2))))
     for (expr <- declined) {
       withClue(s"$expr: ") {
         serialize(expr).isEmpty shouldBe true
@@ -393,10 +343,7 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
       .serializeResidual(Expressions.equal("value", Integer.valueOf(1)), intColumn, Set("value"))
       .isEmpty shouldBe true
     // The same predicate converts when nothing declines it, so the cases above are not vacuous.
-    val supported = Expressions.equal("value", Integer.valueOf(1))
-    serialize(supported).nonEmpty shouldBe true
-    serialize(Expressions.and(supported, Expressions.notIn("value", Integer.valueOf(2)))) shouldBe
-      serialize(supported)
+    serialize(Expressions.equal("value", Integer.valueOf(1))).nonEmpty shouldBe true
   }
 
   test("floating-point ranges and zero literals are not pushed") {
@@ -572,17 +519,14 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
   test("a transform residual is declined rather than read as its source column") {
     // UnboundTransform answers ref() with the source column, so converting the term like a bare
     // reference would push bucket(4, value) = 1 as value = 1 and drop matching rows.
-    // CometScanRule declines a bare transform during planning. In a positive AND the serde may
-    // keep a supported sibling, but must never turn the transform into a source-column predicate.
-    // The end-to-end wrong answer is pinned in CometIcebergResidualPushdownSuite.
+    // CometScanRule declines a non-identity transform during planning, but only when the
+    // residual is a bare predicate, so a nested one has to be declined here. The end-to-end
+    // wrong answer is pinned in CometIcebergResidualPushdownSuite.
     val bucketed =
       Expressions.equal(Expressions.bucket[Integer]("value", 4), Integer.valueOf(1))
     serialize(bucketed).isEmpty shouldBe true
-    val supported = Expressions.equal("value", Integer.valueOf(1))
-    val nested = Expressions.and(bucketed, supported)
-    serialize(nested) shouldBe serialize(supported)
-    serialize(Expressions.or(bucketed, supported)).isEmpty shouldBe true
-    serialize(Expressions.not(nested)).isEmpty shouldBe true
+    val nested = Expressions.and(bucketed, Expressions.equal("value", Integer.valueOf(1)))
+    serialize(nested).isEmpty shouldBe true
   }
 
   private def translate(

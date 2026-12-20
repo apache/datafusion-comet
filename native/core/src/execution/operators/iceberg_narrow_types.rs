@@ -19,8 +19,9 @@
 //! narrower type than the table (<https://github.com/apache/datafusion-comet/issues/7138>).
 //!
 //! A file can store `int` values in a `long` column, `tinyint` or `smallint` values in an `int`
-//! column, or `float` values in a `double` column: files written before a type promotion, or added
-//! by `add_files`, `migrate`, `snapshot` or the Java API. At Comet's iceberg-rust pin, a range, `IN`
+//! column, `float` values in a `double` column, or decimals with a smaller precision at the same
+//! scale. Such files can predate a type promotion or come from `add_files`, `migrate`, `snapshot`
+//! or the Java API. At Comet's iceberg-rust pin, a range, `IN`
 //! or `!=` residual on such a column drops matching rows: the page index skips pages it cannot
 //! compare (apache/iceberg-rust#3507), and the row filter casts the literal down to the file's type
 //! (apache/iceberg-rust#3540). The JVM cannot tell which files are narrower, so the scan reads the
@@ -164,13 +165,17 @@ pub(crate) async fn stores_narrow_filter_column(
     Ok(!narrow_field_ids(&file_schema, task.schema(), name_mapping, &at_risk).is_empty())
 }
 
-/// The Arrow type a file must store a `ty` column in for an exact comparison, for the types a
-/// file can store narrower. Comet pushes no `decimal` residual.
+/// The Arrow type a file must store a column in for an exact comparison, for the types a file
+/// can store narrower.
 fn exact_arrow_type(ty: &Type) -> Option<DataType> {
     match ty {
         Type::Primitive(PrimitiveType::Int) => Some(DataType::Int32),
         Type::Primitive(PrimitiveType::Long) => Some(DataType::Int64),
         Type::Primitive(PrimitiveType::Double) => Some(DataType::Float64),
+        Type::Primitive(PrimitiveType::Decimal { precision, scale }) => Some(DataType::Decimal128(
+            u8::try_from(*precision).ok()?,
+            i8::try_from(*scale).ok()?,
+        )),
         _ => None,
     }
 }
@@ -185,8 +190,8 @@ fn safe_on_narrow_file(op: PredicateOperator) -> bool {
     )
 }
 
-/// Ids of the `int`, `long` and `double` columns that `predicate` compares with an operator that
-/// [`safe_on_narrow_file`] rejects, once each `NOT` is pushed down to the comparisons.
+/// Ids of columns that can have a narrower type and that `predicate` compares with an operator
+/// that [`safe_on_narrow_file`] rejects, once each `NOT` is pushed down to the comparisons.
 fn at_risk_field_ids(predicate: &BoundPredicate) -> HashSet<i32> {
     fn visit(predicate: &BoundPredicate, negated: bool, out: &mut HashSet<i32>) {
         let mut add = |reference: &BoundReference, op: PredicateOperator| {
@@ -485,8 +490,8 @@ mod tests {
     use std::sync::Arc;
 
     use arrow::array::{
-        ArrayRef, Float32Array, Float64Array, Int32Array, Int64Array, Int8Array, RecordBatch,
-        UInt32Array,
+        ArrayRef, Decimal128Array, Float32Array, Float64Array, Int32Array, Int64Array, Int8Array,
+        RecordBatch, UInt32Array,
     };
     use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
     use bytes::Bytes;
@@ -506,7 +511,6 @@ mod tests {
         SharedFooterRead, SharedFooters,
     };
 
-    /// `id BIGINT` (1), `t INT` (2), `d DOUBLE` (3), `s STRING` (4).
     fn table_schema() -> Arc<Schema> {
         Arc::new(
             Schema::builder()
@@ -515,6 +519,15 @@ mod tests {
                     NestedField::optional(2, "t", Type::Primitive(PrimitiveType::Int)).into(),
                     NestedField::optional(3, "d", Type::Primitive(PrimitiveType::Double)).into(),
                     NestedField::optional(4, "s", Type::Primitive(PrimitiveType::String)).into(),
+                    NestedField::optional(
+                        5,
+                        "amount",
+                        Type::Primitive(PrimitiveType::Decimal {
+                            precision: 18,
+                            scale: 2,
+                        }),
+                    )
+                    .into(),
                 ])
                 .build()
                 .unwrap(),
@@ -818,6 +831,26 @@ mod tests {
         );
         // `t` has the table's type in the old file too.
         assert!(!check(&task(&old, old_size, Some(t_gt(1)))).await);
+    }
+
+    #[tokio::test]
+    async fn check_flags_only_the_file_written_before_decimal_precision_widening() {
+        let dir = tempfile::tempdir().unwrap();
+        for (precision, expected) in [(9, true), (18, false)] {
+            let path = dir.path().join(format!("decimal-{precision}.parquet"));
+            let column = Decimal128Array::from(vec![-4200, 4200])
+                .with_precision_and_scale(precision, 2)
+                .unwrap();
+            let size = write_parquet(
+                &path,
+                vec![field("amount", DataType::Decimal128(precision, 2), Some(5))],
+                vec![Arc::new(column)],
+            );
+            let limit =
+                Datum::decimal_with_precision("12345678901.00".parse().unwrap(), 18).unwrap();
+            let predicate = Reference::new("amount").less_than(limit);
+            assert_eq!(check(&task(&path, size, Some(predicate))).await, expected);
+        }
     }
 
     // These paths do not exist, so a footer read would fail.
