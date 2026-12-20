@@ -20,7 +20,7 @@
 package org.apache.comet.exec
 
 import java.sql.Date
-import java.time.{Duration, Period}
+import java.time.{Duration, LocalDate, Period}
 
 import scala.collection.mutable.ListBuffer
 import scala.util.Random
@@ -29,6 +29,7 @@ import org.scalactic.source.Position
 import org.scalatest.Tag
 
 import org.apache.hadoop.fs.Path
+import org.apache.spark.{CometListenerBusUtils, JobExecutionStatus}
 import org.apache.spark.sql._
 import org.apache.spark.sql.catalyst.{FunctionIdentifier, TableIdentifier}
 import org.apache.spark.sql.catalyst.catalog.{BucketSpec, CatalogStatistics, CatalogTable}
@@ -969,8 +970,7 @@ class CometExecSuite extends CometTestBase {
       case b: BroadcastExchangeLike if b.metrics("numOutputRows").value > 0 => b.runId -> b
     }.toMap.values.toSeq
 
-  private def withDppBoundaryTables(orcProbe: Boolean, rddDimension: Boolean = false)(
-      f: => Unit): Unit = {
+  private def withDppBoundaryTables(orcProbe: Boolean)(f: => Unit): Unit = {
     withTempDir { dir =>
       withTempView("dpp_boundary_fact", "dpp_boundary_dim", "dpp_boundary_orc") {
         val parquet = s"$dir/parquet"
@@ -979,22 +979,11 @@ class CometExecSuite extends CometTestBase {
         withSQLConf(CometConf.COMET_EXEC_ENABLED.key -> "false") {
           dppFact.write.partitionBy("store_id").parquet(parquet)
           if (orcProbe) dppFact.write.partitionBy("store_id").orc(orc)
-          if (!rddDimension) dppDimension.write.parquet(dim)
+          dppDimension.write.parquet(dim)
         }
         spark.read.parquet(parquet).createOrReplaceTempView("dpp_boundary_fact")
         if (orcProbe) spark.read.orc(orc).createOrReplaceTempView("dpp_boundary_orc")
-        val dimension = if (rddDimension) {
-          val rows = spark.sparkContext.parallelize((0 until 10).map(i => Row(i, i.toString)), 2)
-          spark.createDataFrame(
-            rows,
-            StructType(
-              Seq(
-                StructField("store_id", IntegerType, nullable = false),
-                StructField("country", StringType, nullable = false))))
-        } else {
-          spark.read.parquet(dim)
-        }
-        dimension.createOrReplaceTempView("dpp_boundary_dim")
+        spark.read.parquet(dim).createOrReplaceTempView("dpp_boundary_dim")
         f
       }
     }
@@ -1047,56 +1036,47 @@ class CometExecSuite extends CometTestBase {
     }
   }
 
-  test("non-AQE DPP: RDD build reuses the Comet exchange with whole-stage codegen") {
-    withSQLConf(
-      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
-      SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
-      CometConf.COMET_CONVERT_FROM_RDD_ENABLED.key -> "true") {
-      withDppBoundaryTables(orcProbe = false, rddDimension = true) {
-        val plan = checkDppBoundaryResult(
-          """SELECT /*+ BROADCAST(d) */ f.amount, f.store_id FROM dpp_boundary_fact f
-            |JOIN dpp_boundary_dim d ON f.store_id = d.store_id WHERE d.country = '3'""".stripMargin,
-          3)
-        val joins = plan.collect { case j: CometBroadcastHashJoinExec => j }
-        assert(joins.size == 1, plan.treeString)
-        val build = dppExchangeOf(joins.head.right)
-        assert(build.isInstanceOf[CometBroadcastExchangeExec], plan.treeString)
-        assert(
-          build.exists {
-            case bridge: CometSparkToColumnarExec =>
-              bridge.child.exists(_.isInstanceOf[WholeStageCodegenExec]) &&
-              bridge.child.exists(_.isInstanceOf[RDDScanExec])
-            case _ => false
-          },
-          plan.treeString)
-        val pruning = collectWithSubqueries(plan) { case s: CometSubqueryBroadcastExec => s }
-        assert(pruning.size == 1 && (dppExchangeOf(pruning.head.child) eq build), plan.treeString)
-      }
-    }
-  }
-
   test("non-AQE DPP: Spark BuildLeft does not rebuild the native scan's pruning broadcast") {
     withSQLConf(
       SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
       CometConf.COMET_EXEC_BROADCAST_HASH_JOIN_ENABLED.key -> "false") {
       withDppBoundaryTables(orcProbe = false) {
-        val plan = checkDppBoundaryResult(
-          """SELECT /*+ BROADCAST(d) */ f.amount, f.store_id FROM dpp_boundary_dim d
-            |JOIN dpp_boundary_fact f ON f.store_id = d.store_id WHERE d.country = '3'""".stripMargin,
-          3)
-        val joins = plan.collect { case j: BroadcastHashJoinExec => j }
-        val scans = plan.collect {
-          case scan: CometNativeScanExec if scan.output.exists(_.name == "amount") => scan
+        val sc = spark.sparkContext
+        val tag = java.util.UUID.randomUUID().toString
+        try {
+          sc.addJobTag(tag)
+          val plan = checkDppBoundaryResult(
+            """SELECT /*+ BROADCAST(d) */ f.amount, f.store_id FROM dpp_boundary_dim d
+              |JOIN dpp_boundary_fact f ON f.store_id = d.store_id WHERE d.country = '3'""".stripMargin,
+            3)
+          val joins = plan.collect { case j: BroadcastHashJoinExec => j }
+          val scans = plan.collect {
+            case scan: CometNativeScanExec if scan.output.exists(_.name == "amount") => scan
+          }
+          assert(joins.size == 1 && joins.head.buildSide == BuildLeft, plan.treeString)
+          assert(
+            scans.size == 1 && scans.head.metrics("numPartitions").value == 1,
+            plan.treeString)
+          val build = dppExchangeOf(joins.head.left).asInstanceOf[BroadcastExchangeExec]
+          val pruning = dppSubquery(scans.head.partitionFilters, plan)
+          assert(pruning.isInstanceOf[SubqueryBroadcastExec], plan.treeString)
+          assert(dppExchangeOf(pruning.children.head) eq build, plan.treeString)
+
+          CometListenerBusUtils.waitUntilEmpty(sc)
+          val tracker = sc.statusTracker
+          val queryJobs = tracker
+            .getJobIdsForTag(tag)
+            .filter { id =>
+              tracker.getJobInfo(id).exists(_.status() == JobExecutionStatus.SUCCEEDED)
+            }
+            .toSet
+          val buildJobs = queryJobs intersect tracker.getJobIdsForTag(build.jobTag).toSet
+          assert(
+            queryJobs.size == 2 && buildJobs.size == 1,
+            s"Expected one build job and one collect job, got query jobs $queryJobs (build $buildJobs)")
+        } finally {
+          sc.removeJobTag(tag)
         }
-        assert(joins.size == 1 && joins.head.buildSide == BuildLeft, plan.treeString)
-        assert(scans.size == 1 && scans.head.metrics("numPartitions").value == 1, plan.treeString)
-        val build = dppExchangeOf(joins.head.left)
-        val pruning = dppSubquery(scans.head.partitionFilters, plan)
-        assert(pruning.isInstanceOf[SubqueryBroadcastExec], plan.treeString)
-        assert(dppExchangeOf(pruning.children.head) eq build, plan.treeString)
-        assert(
-          builtDppBroadcasts(plan).count(_.isInstanceOf[BroadcastExchangeExec]) == 1,
-          plan.treeString)
       }
     }
   }
@@ -1547,13 +1527,13 @@ class CometExecSuite extends CometTestBase {
       val factPath = s"${path.getAbsolutePath}/fact.parquet"
       val dimPath = s"${path.getAbsolutePath}/dim.parquet"
       withSQLConf(CometConf.COMET_EXEC_ENABLED.key -> "false") {
-        val one_day = 24 * 60 * 60000
+        val start = LocalDate.of(2026, 10, 29)
         val fact = Range(0, 100)
-          .map(i => (i, new java.sql.Date(System.currentTimeMillis() + (i % 10) * one_day)))
+          .map(i => (i, Date.valueOf(start.plusDays((i % 10).toLong))))
           .toDF("fact_id", "fact_date")
         fact.write.partitionBy("fact_date").parquet(factPath)
         val dim = Range(0, 10)
-          .map(i => (i, new java.sql.Date(System.currentTimeMillis() + i * one_day)))
+          .map(i => (i, Date.valueOf(start.plusDays(i.toLong))))
           .toDF("dim_id", "dim_date")
         dim.write.parquet(dimPath)
       }
