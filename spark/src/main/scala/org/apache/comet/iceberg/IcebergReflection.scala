@@ -1967,6 +1967,12 @@ object IcebergReflection extends Logging {
       } catch {
         case _: NoSuchMethodException =>
           genericManifestFile.getDeclaredConstructor(inputFileClass, classOf[Int])
+          genericManifestFile.getMethod("length")
+          val copyBuilder = genericManifestFile
+            .getMethod("copyOf", loadClass(ClassNames.MANIFEST_FILE))
+            .getReturnType
+          copyBuilder.getMethod("withSnapshotId", classOf[java.lang.Long])
+          copyBuilder.getMethod("build")
       }
       val fileIOClass = loadClass(ClassNames.FILE_IO)
       val manifestReadMethod = loadClass(ClassNames.MANIFEST_FILES)
