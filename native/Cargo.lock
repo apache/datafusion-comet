@@ -1552,14 +1552,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "comet-contrib-lance"
-version = "1.4.0"
-dependencies = [
- "datafusion",
- "datafusion-comet-proto",
-]
-
-[[package]]
 name = "comet-test-udfs"
 version = "1.4.0"
 dependencies = [
@@ -2086,7 +2078,6 @@ dependencies = [
  "bytes",
  "chrono-tz",
  "comet-contrib-delta",
- "comet-contrib-lance",
  "comet-test-udfs",
  "comet-udf-sdk",
  "crc32fast",
@@ -2828,9 +2819,9 @@ dependencies = [
 
 [[package]]
 name = "datafusion-spark"
-version = "56.0.0"
+version = "56.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d8a91ac1c79273dc3f7e05a0de78e25ac8c6da0af23d76ed466bf655f1e636e"
+checksum = "9d0c93c32819261ff09d98bce0b9a104cad3056bb8feca1f9d9b2747cb9adde9"
 dependencies = [
  "arrow",
  "base64 0.23.1",
@@ -2839,17 +2830,21 @@ dependencies = [
  "crc32fast",
  "datafusion",
  "datafusion-common",
+ "datafusion-doc",
  "datafusion-expr",
  "datafusion-functions",
  "datafusion-functions-aggregate",
  "datafusion-functions-aggregate-common",
  "datafusion-functions-nested",
+ "datafusion-macros",
  "datafusion-physical-expr-common",
  "datafusion-session",
+ "libm",
  "log",
  "num-traits",
  "percent-encoding",
  "rand 0.9.5",
+ "serde",
  "serde_json",
  "sha1 0.11.0",
  "sha2 0.11.1",
@@ -2878,9 +2873,9 @@ dependencies = [
 
 [[package]]
 name = "datasketches"
-version = "0.6.0"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17518a0e88b8a18c546a855d9db6455caaea7865774364bff759edf6a4731aca"
+checksum = "664a39706515e5585618f0c835cac28b5038a5025f49d242fa788118e1acc588"
 
 [[package]]
 name = "debugid"
