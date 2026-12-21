@@ -50,11 +50,20 @@ fn schema(prefix: &str, string_key: bool) -> SchemaRef {
     ]))
 }
 
-fn batches(prefix: &str, mut keys: Vec<i64>, string_key: bool) -> (SchemaRef, Vec<RecordBatch>) {
+fn batches(prefix: &str, keys: Vec<i64>, string_key: bool) -> (SchemaRef, Vec<RecordBatch>) {
+    batches_of(prefix, keys, string_key, BATCH)
+}
+
+fn batches_of(
+    prefix: &str,
+    mut keys: Vec<i64>,
+    string_key: bool,
+    batch_size: usize,
+) -> (SchemaRef, Vec<RecordBatch>) {
     keys.sort_unstable();
     let schema = schema(prefix, string_key);
     let batches = keys
-        .chunks(BATCH)
+        .chunks(batch_size)
         .map(|chunk| {
             let key: Arc<dyn arrow::array::Array> = if string_key {
                 Arc::new(
@@ -143,6 +152,20 @@ fn inputs() -> Vec<Inputs> {
             left: batches("l", (0..N).map(|i| i / 4).collect(), true),
             right: batches("r", (0..N / 4).collect(), true),
         },
+        // Every key has 100 rows on each side, so each streamed row pairs with a run of 100
+        // buffered rows.
+        Inputs {
+            name: "many_to_many_x100",
+            left: batches("l", (0..20_000).map(|i| i / 100).collect(), false),
+            right: batches("r", (0..20_000).map(|i| i / 100).collect(), false),
+        },
+        // Eight keys of 8,192 buffered rows in batches of 64 rows, so each key group spans 128
+        // buffered batches, and four streamed rows per key.
+        Inputs {
+            name: "group_spans_small_batches",
+            left: batches("l", (0..32).map(|i| i / 4).collect(), false),
+            right: batches_of("r", (0..8 * 8192).map(|i| i / 8192).collect(), false, 64),
+        },
     ]
 }
 
@@ -210,6 +233,8 @@ fn criterion_benchmark(c: &mut Criterion) {
         ("random_dups", &[JoinType::Inner, JoinType::Full]),
         ("sparse_pk_fk_x4", &[JoinType::Inner]),
         ("string_key_fk_pk_x4", &[JoinType::Inner]),
+        ("many_to_many_x100", &[JoinType::Inner, JoinType::Full]),
+        ("group_spans_small_batches", &[JoinType::Inner]),
     ];
     let all = inputs();
     for (name, join_types) in cases {
@@ -241,6 +266,7 @@ fn criterion_benchmark(c: &mut Criterion) {
         ("random_dups", JoinType::Full),
         ("sparse_pk_fk_x4", JoinType::Inner),
         ("string_key_fk_pk_x4", JoinType::Inner),
+        ("many_to_many_x100", JoinType::Inner),
     ];
     let mut group = c.benchmark_group("smj_projected");
     group.sample_size(10);
