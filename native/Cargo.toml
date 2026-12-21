@@ -48,7 +48,8 @@ datafusion = { version = "56.0.0", default-features = false, features = ["unicod
 datafusion-datasource = { version = "56.0.0" }
 datafusion-functions = { version = "56.0.0", default-features = false, features = ["datetime_expressions"] }
 datafusion-physical-expr-adapter = { version = "56.0.0" }
-datafusion-spark = { version = "56.1.0", features = ["core"] }
+# Draft only. Replace apache/datafusion-spark#526 with its first compatible release before merging.
+datafusion-spark = { git = "https://github.com/apache/datafusion-spark", rev = "1a20c3ccbb88d99259207bbe175167d2667e83f3", features = ["core"] }
 datafusion-comet-spark-expr = { path = "spark-expr" }
 datafusion-comet-common = { path = "common" }
 datafusion-comet-jni-bridge = { path = "jni-bridge" }
