@@ -17,6 +17,7 @@
 
 -- MinSparkVersion: 4.1
 -- Config: spark.sql.timeType.enabled=true
+-- ConfigMatrix: spark.sql.ansi.enabled=true,false
 
 statement
 CREATE TABLE test_make_time(hours int, minutes int, secs decimal(16,6)) USING parquet
@@ -30,11 +31,12 @@ INSERT INTO test_make_time VALUES
   (0, 0, 0.000001),
   (NULL, 0, 0.000000),
   (12, NULL, 30.000000),
+  (12, NULL, -0.000001),
   (12, 30, NULL),
   (NULL, NULL, NULL)
 
--- column arguments (TODO: promote to full native-verification once SPARK-51779 lands)
-query
+-- Spark rewrites make_time to a StaticInvoke of DateTimeUtils.makeTime.
+query expect_native(staticinvoke)
 SELECT hours, minutes, secs, make_time(hours, minutes, secs) FROM test_make_time ORDER BY hours, minutes, secs
 
 -- literal hour, column minutes and secs
@@ -123,6 +125,10 @@ SELECT make_time(23, 12, 100.5)
 
 query expect_error(SecondOfMinute)
 SELECT make_time(0, 0, -1.0)
+
+-- Replacing the NULL minute exposes the negative fraction in the seconds column.
+query expect_error(DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION)
+SELECT make_time(hours, 0, secs) FROM test_make_time
 
 -- overflow seconds
 query expect_error(SecondOfMinute)
