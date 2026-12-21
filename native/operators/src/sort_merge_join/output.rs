@@ -181,7 +181,18 @@ impl SideOutput {
     }
 
     /// Returns the slot of `batch`, or `None` if adding it would exceed `MAX_SLOTS`.
+    #[inline]
     fn slot_of(&mut self, batch: &Arc<HeldBatch>) -> Option<u32> {
+        // Nearly every push is from the batch of the last slot. Keeping the search out of line
+        // keeps the per-pair callers small enough to inline.
+        match self.slots.last() {
+            Some(last) if Arc::ptr_eq(last, batch) => Some((self.slots.len() - 1) as u32),
+            _ => self.find_or_add_slot(batch),
+        }
+    }
+
+    #[cold]
+    fn find_or_add_slot(&mut self, batch: &Arc<HeldBatch>) -> Option<u32> {
         if let Some(i) = self.slots.iter().rposition(|b| Arc::ptr_eq(b, batch)) {
             return Some(i as u32);
         }
@@ -850,6 +861,27 @@ impl OutputBuilder {
         self.add_rows(n)
     }
 
+    /// The rows `streamed_rows × buffered_row`: a run of streamed rows that all pair with one
+    /// buffered row, as in an N:1 join. The caller keeps `streamed_rows` within
+    /// [`Self::remaining`].
+    pub fn push_rows_with_row(
+        &mut self,
+        streamed: &Arc<HeldBatch>,
+        streamed_rows: Range<usize>,
+        buffered: &Arc<HeldBatch>,
+        buffered_row: usize,
+    ) -> Result<()> {
+        let n = streamed_rows.len();
+        debug_assert!(n <= self.remaining().max(1));
+        let (s, b) = self.pair_slots(streamed, buffered)?;
+        self.streamed.push_range(s, streamed_rows);
+        self.buffered
+            .as_mut()
+            .expect("buffered output")
+            .push_repeated(b, buffered_row, n);
+        self.add_rows(n)
+    }
+
     fn streamed_slot(&mut self, batch: &Arc<HeldBatch>) -> Result<u32> {
         if self.is_full() {
             self.flush()?;
@@ -881,18 +913,29 @@ impl OutputBuilder {
         }
     }
 
+    // Runs once per output pair, from two callers. Out of line, it made a 1:1 join 6% slower,
+    // so the flush that frees slots is in a cold function.
+    #[inline]
     fn pair_slots(
         &mut self,
         streamed: &Arc<HeldBatch>,
         buffered: &Arc<HeldBatch>,
     ) -> Result<(u32, u32)> {
-        if self.is_full() {
-            self.flush()?;
+        if !self.is_full() {
+            let refs = self.buffered.as_mut().expect("buffered output");
+            if let (Some(s), Some(b)) = (self.streamed.slot_of(streamed), refs.slot_of(buffered)) {
+                return Ok((s, b));
+            }
         }
-        let refs = self.buffered.as_mut().expect("buffered output");
-        if let (Some(s), Some(b)) = (self.streamed.slot_of(streamed), refs.slot_of(buffered)) {
-            return Ok((s, b));
-        }
+        self.pair_slots_after_flush(streamed, buffered)
+    }
+
+    #[cold]
+    fn pair_slots_after_flush(
+        &mut self,
+        streamed: &Arc<HeldBatch>,
+        buffered: &Arc<HeldBatch>,
+    ) -> Result<(u32, u32)> {
         self.flush()?;
         let refs = self.buffered.as_mut().expect("buffered output");
         Ok((
