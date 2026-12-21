@@ -87,10 +87,5 @@ pub(crate) trait PartitionWriter: Send {
     }
 
     /// Hands the writer an empty reservation for its own buffers. Called once, before any `write`.
-    fn attach_buffer_reservation(
-        &mut self,
-        _reservation: MemoryReservation,
-    ) -> datafusion::common::Result<()> {
-        Ok(())
-    }
+    fn attach_buffer_reservation(&mut self, _reservation: MemoryReservation) {}
 }

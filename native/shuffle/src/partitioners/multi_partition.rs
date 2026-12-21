@@ -237,7 +237,7 @@ impl<T: PartitionWriter> MultiPartitionShuffleRepartitioner<T> {
             .register(&runtime.memory_pool);
         // The writer's buffers share the consumer but not the reservation: `spill` frees this
         // one and reports it as spilled memory, and the buffer limit is checked against it.
-        partition_writer.attach_buffer_reservation(reservation.new_empty())?;
+        partition_writer.attach_buffer_reservation(reservation.new_empty());
 
         Ok(Self {
             buffered_batches: vec![],
@@ -730,7 +730,7 @@ impl<T: PartitionWriter> Debug for MultiPartitionShuffleRepartitioner<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::writers::LocalPartitionWriter;
+    use crate::writers::{decode_blocks, LocalPartitionWriter};
     use crate::{CompressionCodec, PartitionOffsets, ShuffleBlockWriter};
     use arrow::array::{ArrayRef, Int64Array};
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
@@ -1757,17 +1757,13 @@ mod tests {
 
     fn output_values(bytes: &[u8]) -> Vec<i64> {
         let mut values = Vec::new();
-        let mut pos = 0;
-        while pos < bytes.len() {
-            let len = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap()) as usize;
-            let batch = crate::read_ipc_compressed(&bytes[pos + 16..pos + 8 + len]).unwrap();
+        for batch in decode_blocks(bytes) {
             let column = batch
                 .column(0)
                 .as_any()
                 .downcast_ref::<Int64Array>()
                 .unwrap();
             values.extend_from_slice(column.values());
-            pos += 8 + len;
         }
         values.sort_unstable();
         values

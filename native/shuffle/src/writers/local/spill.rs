@@ -574,17 +574,13 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(bytes.len() as u64, spilled);
         let mut values = Vec::new();
-        let mut pos = 0;
-        while pos < bytes.len() {
-            let len = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap()) as usize;
-            let batch = crate::read_ipc_compressed(&bytes[pos + 16..pos + 8 + len]).unwrap();
+        for batch in crate::writers::decode_blocks(&bytes) {
             let column = batch
                 .column(0)
                 .as_any()
                 .downcast_ref::<Int64Array>()
                 .unwrap();
             values.extend_from_slice(column.values());
-            pos += 8 + len;
         }
         assert_eq!(values, (0..100).collect::<Vec<i64>>());
     }

@@ -544,18 +544,14 @@ impl PartitionWriter for LocalPartitionWriter {
         Ok(())
     }
 
-    fn attach_buffer_reservation(
-        &mut self,
-        reservation: MemoryReservation,
-    ) -> datafusion::common::Result<()> {
+    fn attach_buffer_reservation(&mut self, reservation: MemoryReservation) {
         let DataOutput::Multi { .. } = &self.data_output else {
-            return Ok(());
+            return;
         };
-        // Attached once, before any write. Each buffer is charged when it is allocated.
+        // Attached once, before any write, so nothing is buffered yet. Each buffer is charged
+        // when it is allocated.
         debug_assert!(self.buffers.is_none());
         self.buffers = Some(reservation);
-        self.sync_buffer_reservation();
-        Ok(())
     }
 }
 
@@ -1003,9 +999,7 @@ mod tests {
             Arc::new(RuntimeEnv::default()),
         );
         let reservation = MemoryConsumer::new("test").register(&pool);
-        writer
-            .attach_buffer_reservation(reservation.new_empty())
-            .unwrap();
+        writer.attach_buffer_reservation(reservation.new_empty());
         for pid in 0..2 {
             writer
                 .write(pid, &mut vec![Ok(batch_for(pid))].into_iter(), &metrics)
@@ -1083,9 +1077,7 @@ mod tests {
             Arc::new(RuntimeEnv::default()),
         );
         let reservation = MemoryConsumer::new("test").register(&pool);
-        writer
-            .attach_buffer_reservation(reservation.new_empty())
-            .unwrap();
+        writer.attach_buffer_reservation(reservation.new_empty());
         let metrics = ShufflePartitionerMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
         writer
             .write(0, &mut vec![Ok(test_batch())].into_iter(), &metrics)
@@ -1117,9 +1109,7 @@ mod tests {
             Arc::new(RuntimeEnv::default()),
         );
         let reservation = MemoryConsumer::new("test").register(&pool);
-        writer
-            .attach_buffer_reservation(reservation.new_empty())
-            .unwrap();
+        writer.attach_buffer_reservation(reservation.new_empty());
         let metrics = ShufflePartitionerMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
 
         writer
@@ -1154,9 +1144,7 @@ mod tests {
             Arc::new(RuntimeEnv::default()),
         );
         let reservation = MemoryConsumer::new("test").register(&pool);
-        writer
-            .attach_buffer_reservation(reservation.new_empty())
-            .unwrap();
+        writer.attach_buffer_reservation(reservation.new_empty());
         let metrics = ShufflePartitionerMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
 
         writer
