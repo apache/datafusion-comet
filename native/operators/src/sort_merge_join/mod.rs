@@ -56,7 +56,9 @@ use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::equivalence::join_equivalence_properties;
 use datafusion::physical_expr::projection::ProjectionMapping;
-use datafusion::physical_expr::{PhysicalExpr, PhysicalExprRef};
+use datafusion::physical_expr::{
+    add_offset_to_expr, PhysicalExpr, PhysicalExprRef, PhysicalSortExpr,
+};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::joins::utils::{build_join_schema, check_join_is_valid};
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
@@ -128,6 +130,7 @@ impl CometSortMergeJoinExec {
             None,
             join_type,
             &on,
+            &sort_options,
         )?);
         Ok(Self {
             left,
@@ -166,6 +169,7 @@ impl CometSortMergeJoinExec {
             projection.as_deref(),
             self.join_type,
             &self.on,
+            &self.sort_options,
         )?);
         self.projection = projection;
         Ok(self)
@@ -208,12 +212,41 @@ impl CometSortMergeJoinExec {
         }
     }
 
+    /// Semi and anti joins emit the streamed rows they keep in input order. The other joins keep
+    /// only the order of the join keys (see [`Self::key_ordering`]): a key group that spans
+    /// buffered batches or has spilled is joined a chunk at a time, each chunk with every streamed
+    /// row of the key, so the streamed rows of one key do not stay in input order.
     fn maintains_input_order(join_type: JoinType) -> Vec<bool> {
-        match Self::streamed_side(join_type) {
-            JoinSide::Right => vec![false, true],
-            _ if join_type == JoinType::Full => vec![false, false],
-            _ => vec![true, false],
+        match join_type {
+            JoinType::LeftSemi | JoinType::LeftAnti => vec![true, false],
+            _ => vec![false, false],
         }
+    }
+
+    /// The order of the join keys that an inner, left or right join keeps, in the join schema: the
+    /// streamed side's keys, which in an inner join equal the buffered side's. It is the order
+    /// Spark's sort-merge join reports. Semi and anti joins keep their streamed input's order
+    /// instead, and a full join keeps none, since its buffered rows that match nothing have no
+    /// streamed keys.
+    fn key_ordering(
+        join_type: JoinType,
+        on: &[(PhysicalExprRef, PhysicalExprRef)],
+        sort_options: &[SortOptions],
+        left_len: usize,
+    ) -> Result<Vec<PhysicalSortExpr>> {
+        let keys = match join_type {
+            JoinType::Inner | JoinType::Left => on.iter().map(|(l, _)| Arc::clone(l)).collect(),
+            JoinType::Right => on
+                .iter()
+                .map(|(_, r)| add_offset_to_expr(Arc::clone(r), left_len as isize))
+                .collect::<Result<Vec<_>>>()?,
+            _ => vec![],
+        };
+        Ok(keys
+            .into_iter()
+            .zip(sort_options)
+            .map(|(key, options)| PhysicalSortExpr::new(key, *options))
+            .collect())
     }
 
     fn compute_properties(
@@ -223,6 +256,7 @@ impl CometSortMergeJoinExec {
         projection: Option<&[usize]>,
         join_type: JoinType,
         on: &[(PhysicalExprRef, PhysicalExprRef)],
+        sort_options: &[SortOptions],
     ) -> Result<PlanProperties> {
         let mut eq_properties = join_equivalence_properties(
             left.equivalence_properties().clone(),
@@ -233,6 +267,11 @@ impl CometSortMergeJoinExec {
             Some(Self::streamed_side(join_type)),
             on,
         )?;
+        let key_ordering =
+            Self::key_ordering(join_type, on, sort_options, left.schema().fields().len())?;
+        if !key_ordering.is_empty() {
+            eq_properties.add_ordering(key_ordering);
+        }
         if let Some(p) = projection {
             let mapping = ProjectionMapping::from_indices(p, &join_schema)?;
             eq_properties = eq_properties.project(&mapping, Arc::new(join_schema.project(p)?));

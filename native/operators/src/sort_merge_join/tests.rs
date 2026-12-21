@@ -19,17 +19,19 @@ use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
 use arrow::array::{Int32Array, Int64Array, RecordBatch, StringArray};
-use arrow::compute::SortOptions;
+use arrow::compute::{concat_batches, SortOptions};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::row::{RowConverter, SortField};
 use arrow::util::display::array_value_to_string;
 use datafusion::common::{JoinType, NullEquality, Result};
 use datafusion::datasource::memory::MemorySourceConfig;
+use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::memory_pool::{
     FairSpillPool, GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReservation,
 };
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::physical_expr::expressions::Column;
-use datafusion::physical_expr::PhysicalExprRef;
+use datafusion::physical_expr::{LexOrdering, PhysicalExprRef, PhysicalSortExpr};
 use datafusion::physical_plan::joins::SortMergeJoinExec;
 use datafusion::physical_plan::{collect, ExecutionPlan};
 use datafusion::prelude::{SessionConfig, SessionContext};
@@ -761,4 +763,94 @@ fn rejects_invalid_projection() {
     assert!(join().with_projection(Some(vec![2, 2])).is_err());
     assert!(join().with_projection(Some(vec![6])).is_err());
     assert!(join().with_projection(Some(vec![0, 5])).is_ok());
+}
+
+/// A source that declares the order `side_sorted_on` gives its rows on the keys (k1, k2): its
+/// stable sort keeps `v` ascending within a key.
+fn sorted_source(batches: Vec<RecordBatch>, prefix: &str) -> Arc<dyn ExecutionPlan> {
+    let ordering = LexOrdering::new(["k1", "k2", "v"].iter().enumerate().map(|(i, name)| {
+        PhysicalSortExpr::new(
+            Arc::new(Column::new(&format!("{prefix}_{name}"), i)),
+            SortOptions::default(),
+        )
+    }))
+    .unwrap();
+    let source = MemorySourceConfig::try_new(&[batches], schema(prefix), None)
+        .unwrap()
+        .try_with_sort_information(vec![ordering])
+        .unwrap();
+    DataSourceExec::from_data_source(source)
+}
+
+fn is_sorted_on(ordering: &LexOrdering, batch: &RecordBatch) -> bool {
+    let columns: Vec<_> = ordering
+        .iter()
+        .map(|e| e.expr.evaluate(batch)?.into_array(batch.num_rows()))
+        .collect::<Result<_>>()
+        .unwrap();
+    let fields = ordering
+        .iter()
+        .zip(&columns)
+        .map(|(e, c)| SortField::new_with_options(c.data_type().clone(), e.options))
+        .collect();
+    let rows = RowConverter::new(fields)
+        .unwrap()
+        .convert_columns(&columns)
+        .unwrap();
+    (1..rows.num_rows()).all(|i| rows.row(i - 1) <= rows.row(i))
+}
+
+/// Every order the join reports holds in its output, when a key group spans buffered batches and
+/// when it spills, both of which make the join take the group a chunk at a time. An inner, left or
+/// right join reports the order of its streamed keys.
+#[tokio::test]
+async fn output_keeps_the_order_it_reports() -> Result<()> {
+    let spans_batches = (300, 300, 4, 7, vec![(3, None), (64, None), (8192, None)]);
+    let spills = (40, 6000, 2, 100, vec![(64, Some(1 << 16))]);
+    for (left_rows, right_rows, distinct, max_batch, runs) in [spans_batches, spills] {
+        for seed in 0..10 {
+            let mut rng = Rng(2 * seed + 1);
+            let left = side_sorted_on(&mut rng, "l", left_rows, distinct, 10, max_batch, &[0, 1]);
+            let right = side_sorted_on(&mut rng, "r", right_rows, distinct, 10, max_batch, &[0, 1]);
+            for join_type in JOIN_TYPES {
+                for &(batch_size, pool_bytes) in &runs {
+                    let join = Arc::new(CometSortMergeJoinExec::try_new(
+                        sorted_source(left.clone(), "l"),
+                        sorted_source(right.clone(), "r"),
+                        keys(1),
+                        join_type,
+                        vec![SortOptions::default()],
+                    )?);
+                    let pool = pool_bytes
+                        .map(|bytes| Arc::new(GreedyMemoryPool::new(bytes)) as Arc<dyn MemoryPool>);
+                    let output = collect(Arc::clone(&join) as _, context(batch_size, pool)).await?;
+                    let output = concat_batches(&join.schema(), &output)?;
+                    let case = format!("seed {seed} {join_type} batch_size {batch_size}");
+                    let properties = &join.properties().eq_properties;
+                    for ordering in properties.oeq_class().iter() {
+                        assert!(
+                            is_sorted_on(ordering, &output),
+                            "{case}: the output is not in the reported order {ordering}"
+                        );
+                    }
+                    let streamed_key = match join_type {
+                        JoinType::Inner | JoinType::Left => Some(Column::new("l_k1", 0)),
+                        JoinType::Right => Some(Column::new("r_k1", 3)),
+                        _ => None,
+                    };
+                    if let Some(key) = streamed_key {
+                        let key = PhysicalSortExpr::new(Arc::new(key), SortOptions::default());
+                        assert!(properties.ordering_satisfy([key])?, "{case}: no key order");
+                    }
+                    if pool_bytes.is_some()
+                        && matches!(join_type, JoinType::Inner | JoinType::Left | JoinType::Full)
+                    {
+                        let spills = join.metrics().unwrap().spill_count().unwrap_or(0);
+                        assert!(spills > 0, "{case}: expected the key groups to spill");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
