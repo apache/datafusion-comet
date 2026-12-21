@@ -31,7 +31,7 @@ INSERT INTO test_log1p VALUES
   (1.7976931348623157E308D)
 
 -- Negate after the Parquet read to exercise a NaN with its sign bit set.
-query expect_dispatch(log1p)
+query expect_native(log1p)
 SELECT v, log1p(v), log1p(-v) FROM test_log1p
 
 -- literal arguments
