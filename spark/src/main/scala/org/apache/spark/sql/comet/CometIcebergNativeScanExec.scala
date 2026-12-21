@@ -26,7 +26,7 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, SortOrder}
 import org.apache.spark.sql.catalyst.plans.QueryPlan
-import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, SinglePartition, UnknownPartitioning}
+import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, UnknownPartitioning}
 import org.apache.spark.sql.execution.{SparkPlan, SQLExecution}
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
@@ -92,7 +92,7 @@ case class CometIcebergNativeScanExec(
    * by every construction site), so values resolved through `waitForSubqueries` are visible on
    * both sides.
    */
-  @transient private lazy val serializedPartitionData: (Array[Byte], Array[Array[Byte]]) = {
+  @transient private lazy val serializedPartitionData: (Array[Byte], Array[PartitionPlanData]) = {
     // Canonicalized instances set originalPlan = null and are not meant to be executed.
     // If we ever reach this lazy val on a canonicalized form, fail loud rather than NPE
     // deep inside originalPlan.inputRDD.
@@ -122,31 +122,19 @@ case class CometIcebergNativeScanExec(
 
   def commonData: Array[Byte] = serializedPartitionData._1
 
-  def perPartitionData: Array[Array[Byte]] = serializedPartitionData._2
+  def perPartitionData: Array[PartitionPlanData] = serializedPartitionData._2
 
   // numPartitions for execution - derived from actual DPP-filtered partitions
   // Only accessed during execution, not planning
   def numPartitions: Int = perPartitionData.length
 
-  // Like BatchScanExec on Spark 3.5 and later without a key-grouped partitioning, the scan does
-  // not know its partition count while planning, because dynamic partition pruning decides which
-  // tasks survive and its subqueries resolve at execution. AQE reads outputPartitioning while it
-  // optimizes a stage (ValidateRequirements after CoalesceShufflePartitions), which is before
+  // Without a key-grouped partitioning, the scan does not know its partition count while
+  // planning because dynamic partition pruning decides which tasks survive and its subqueries
+  // resolve at execution. AQE reads outputPartitioning while it optimizes a stage, before
   // CometPlanAdaptiveDynamicPruningFilters converts the DPP placeholders, so serializing the
   // tasks here would run a placeholder subquery. At execution, CometNativeExec sizes the native
   // RDD from perPartitionData instead.
-  //
-  // Spark 3.4's BatchScanExec reports SinglePartition for one input partition, which it counts
-  // before any DPP filtering, and Spark plans no exchange above it on that basis. The scan reports
-  // the same. Otherwise EnsureRequirements, which AQE runs again over a DPP subquery's converted
-  // plan, inserts an exchange inside a native block that is already serialized (#7422).
-  // serializePartitions keeps that one partition when DPP prunes it, as Spark does.
-  override lazy val outputPartitioning: Partitioning =
-    if (originalPlan != null && originalPlan.outputPartitioning == SinglePartition) {
-      SinglePartition
-    } else {
-      UnknownPartitioning(0)
-    }
+  override lazy val outputPartitioning: Partitioning = UnknownPartitioning(0)
 
   override lazy val outputOrdering: Seq[SortOrder] = Nil
 
@@ -241,7 +229,10 @@ case class CometIcebergNativeScanExec(
       "bytes_scanned" -> SQLMetrics.createSizeMetric(sparkContext, "number of bytes scanned"),
       // Native read/decode time, aggregated across tasks. Fed by iceberg-rust's BaselineMetrics
       // (elapsed_compute, in nanoseconds) through the standard JNI metric path.
-      "elapsed_compute" -> SQLMetrics.createNanoTimingMetric(sparkContext, "scan time"))
+      "elapsed_compute" -> SQLMetrics.createNanoTimingMetric(sparkContext, "scan time"),
+      "narrow_type_splits" -> SQLMetrics.createMetric(
+        sparkContext,
+        "number of file splits with filters not pushed for a narrower column type"))
 
     // Add num_splits as a runtime metric (incremented on the native side during execution)
     val numSplitsMetric = SQLMetrics.createMetric(sparkContext, "number of file splits processed")
@@ -262,8 +253,8 @@ case class CometIcebergNativeScanExec(
    * planFiles(); they live on the driver and are never updated by executor tasks, so without an
    * explicit post the SQL UI never receives their accumulator ids and the scan node shows
    * nothing. Mirrors [[CometScanExec.sendDriverMetrics]] for the Parquet path. The native runtime
-   * metrics (output_rows, bytes_scanned, num_splits, elapsed_compute) travel the separate JNI
-   * path and are not posted here.
+   * metrics (output_rows, bytes_scanned, num_splits, elapsed_compute, narrow_type_splits) travel
+   * the separate JNI path and are not posted here.
    *
    * Called from two places because a native leaf scan does not always run its own
    * doExecuteColumnar: when this scan is fused under a parent native operator (e.g. a CometFilter

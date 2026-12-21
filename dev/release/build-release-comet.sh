@@ -165,36 +165,70 @@ docker run \
    $BUILDER_IMAGE_ARM64 "${REPO}" "${COMMIT}" arm64
 
 echo "Building binaries completed"
-echo "Copying to java build directories"
+echo "Copying native libraries out of the builder containers"
 
-JVM_TARGET_DIR=$BUILD_DIR/spark/target/classes/org/apache/comet
-mkdir -p $JVM_TARGET_DIR
-
-mkdir -p $JVM_TARGET_DIR/linux/amd64
+NATIVE_LIBS_DIR=$(mktemp -d /tmp/comet-native-libs-XXXXX)
+mkdir -p "$NATIVE_LIBS_DIR/linux/amd64" "$NATIVE_LIBS_DIR/linux/aarch64"
 docker cp \
   comet-amd64-builder-container:"/opt/comet-rm/comet/native/target/release/libcomet.so" \
-  $JVM_TARGET_DIR/linux/amd64/
-
-mkdir -p $JVM_TARGET_DIR/linux/aarch64
+  "$NATIVE_LIBS_DIR/linux/amd64/"
 docker cp \
   comet-arm64-builder-container:"/opt/comet-rm/comet/native/target/release/libcomet.so" \
-  $JVM_TARGET_DIR/linux/aarch64/
+  "$NATIVE_LIBS_DIR/linux/aarch64/"
 
-# Build final jar
-echo "Building uber jar and publishing it locally"
+# Build final jars
+echo "Building uber jars and publishing them locally"
 pushd "$BUILD_DIR"
 
 LOCAL_REPO=$(mktemp -d /tmp/comet-staging-repo-XXXXX)
+VERSION=$(./mvnw -q -DforceStdout help:evaluate -Dexpression=project.version | tail -n 1)
+echo "Building version $VERSION"
 
-./mvnw  "-Dmaven.repo.local=${LOCAL_REPO}" -P spark-3.5 -P scala-2.12  -DskipTests install
-./mvnw  "-Dmaven.repo.local=${LOCAL_REPO}" -P spark-3.5 -P scala-2.13  -DskipTests install
-# The spark-4.x profiles pin their own Scala 2.13.x patch versions to match the
-# corresponding Spark release, so the scala-2.13 profile is not used here.
-./mvnw  "-Dmaven.repo.local=${LOCAL_REPO}" -P spark-4.0                 -DskipTests install
-./mvnw  "-Dmaven.repo.local=${LOCAL_REPO}" -P spark-4.1                 -DskipTests install
-./mvnw  "-Dmaven.repo.local=${LOCAL_REPO}" -P spark-4.2                 -DskipTests install
+# Each entry is "<artifact id>|<Maven profiles>". The spark-4.x profiles pin their own Scala 2.13.x
+# patch versions to match the corresponding Spark release, so the scala-2.13 profile is not used
+# for them.
+JAR_BUILDS=(
+  "comet-spark-spark3.5_2.12|-P spark-3.5 -P scala-2.12"
+  "comet-spark-spark3.5_2.13|-P spark-3.5 -P scala-2.13"
+  "comet-spark-spark4.0_2.13|-P spark-4.0"
+  "comet-spark-spark4.1_2.13|-P spark-4.1"
+  "comet-spark-spark4.2_2.13|-P spark-4.2"
+)
+
+# Fail unless the jar holds exactly the native libraries built above. The Maven build is
+# incremental, so this catches a jar that kept the libraries of an earlier build.
+function check_native_libs()
+{
+  local JAR=$1
+  local CHECK_DIR
+  CHECK_DIR=$(mktemp -d /tmp/comet-jar-check-XXXXX)
+  for PLATFORM_ARCH in linux/amd64 linux/aarch64
+  do
+    unzip -p "$JAR" "org/apache/comet/$PLATFORM_ARCH/libcomet.so" > "$CHECK_DIR/libcomet.so"
+    if ! cmp -s "$CHECK_DIR/libcomet.so" "$NATIVE_LIBS_DIR/$PLATFORM_ARCH/libcomet.so"
+    then
+      echo "Error: $JAR does not contain the release build of $PLATFORM_ARCH/libcomet.so"
+      rm -rf "$CHECK_DIR"
+      exit 1
+    fi
+  done
+  rm -rf "$CHECK_DIR"
+}
+
+JVM_TARGET_DIR=$BUILD_DIR/spark/target/classes/org/apache/comet
+mkdir -p "$JVM_TARGET_DIR"
+cp -R "$NATIVE_LIBS_DIR/linux" "$JVM_TARGET_DIR/"
+
+for BUILD in "${JAR_BUILDS[@]}"
+do
+  ARTIFACT_ID=${BUILD%%|*}
+  PROFILES=${BUILD#*|}
+  ./mvnw "-Dmaven.repo.local=${LOCAL_REPO}" $PROFILES -DskipTests install
+  check_native_libs "spark/target/$ARTIFACT_ID-$VERSION.jar"
+done
 
 echo "Installed to local repo: ${LOCAL_REPO}"
 echo "Built from commit: ${COMMIT}"
 
+rm -rf "$NATIVE_LIBS_DIR"
 popd
