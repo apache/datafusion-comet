@@ -100,8 +100,8 @@ For every gate change:
 ## 3. Output Parity with iceberg-java
 
 For a change to the native writer, the metadata rebuild, or the pin, ask what iceberg-java writes
-for the same input, and check it at the pinned Iceberg versions (1.5.2, 1.8.1, 1.10.0, 1.11.0), not
-only the latest.
+for the same input, and check it at every Iceberg version that `spark/pom.xml` and the Iceberg jobs in
+`.github/workflows/ci.yml` test, not only the latest.
 
 - [ ] **Logical content and manifest metadata match**: rows, partition values, record counts,
       metrics, spec id, sort order id. A difference here is a bug or a gate rule, never a new

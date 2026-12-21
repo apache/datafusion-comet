@@ -2353,19 +2353,16 @@ mod tests {
 
         let empty_metadata: &[u8] = &[0x01, 0x00, 0x00];
         let int8_seven: &[u8] = &[0x0C, 0x07];
-        let iceberg_variant = DataType::Struct(Fields::from(vec![
+        let iceberg_variant = Fields::from(vec![
             Field::new("metadata", DataType::Binary, false),
             Field::new("value", DataType::Binary, true),
-        ]));
+        ]);
         let spark_variant = DataType::Struct(Fields::from(vec![
             Field::new("value", DataType::Binary, false),
             Field::new("metadata", DataType::Binary, false),
         ]));
         let payload: ArrayRef = Arc::new(StructArray::new(
-            match &iceberg_variant {
-                DataType::Struct(fields) => fields.clone(),
-                _ => unreachable!(),
-            },
+            iceberg_variant,
             vec![
                 Arc::new(BinaryArray::from(vec![empty_metadata, empty_metadata])),
                 Arc::new(BinaryArray::from(vec![Some(int8_seven), None])),

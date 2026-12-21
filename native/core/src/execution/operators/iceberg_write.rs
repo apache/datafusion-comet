@@ -6291,7 +6291,7 @@ mod iceberg_rust_transform_parity {
     /// `years` and `months` agree over the dates iceberg-rust can represent, apart from the
     /// pre-epoch timestamps where it parts from iceberg-java (see `PartitionValueCalculator`). It
     /// splits the calendar with `chrono`, so anything past year 262142 comes back NULL there while
-    /// Comet and the JVM keep going (apache/iceberg-rust#3142; see the kernel's own unit tests for
+    /// Comet and the JVM keep going (apache/iceberg-rust#3637; see the kernel's own unit tests for
     /// those). That is why the writer computes these two with the Comet kernels itself
     /// (apache/datafusion-comet#6145); agreeing here means the switch changed no other value.
     #[test]

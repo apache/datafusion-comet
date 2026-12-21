@@ -103,9 +103,9 @@ functions. Remaining work is tracked by
 
 ## Variant
 
-| Type          | Status | Notes                                                                                                                                                                                   |
-| ------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `VariantType` | ⚠️     | Spark 4.0+. Native Parquet scans support direct projection of top-level Variant columns. Non-null existence defaults fall back. Native Iceberg scans read Variant columns at any depth. |
+| Type          | Status | Notes                                                                                                                           |
+| ------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------- |
+| `VariantType` | ⚠️     | Spark 4.0+. Native Parquet scans support direct projection of top-level Variant columns. Non-null existence defaults fall back. |
 
 Direct projection requires explicit configuration on every supported Spark version:
 `spark.sql.variant.allowReadingShredded=true` (defaults to false in Spark 4.0) and
@@ -122,8 +122,10 @@ Shredded reconstruction can be slower than Spark's reader; see the
 [focused scan and allocation measurements in PR #5868](https://github.com/apache/datafusion-comet/pull/5868).
 
 Native Iceberg scans read Variant columns at any depth, shredded or not, and the Parquet settings
-above do not apply to them. [Known Issues](iceberg.md#known-issues) lists the Variant objects they
-read differently from Spark.
+above do not apply to them. An Iceberg scan that reads a Variant column together with a
+`TIMESTAMP` or `TIMESTAMP_NTZ` column falls back to Spark, as
+[Current limitations](iceberg.md#current-limitations) describes.
+[Known Issues](iceberg.md#known-issues) lists the Variant objects they read differently from Spark.
 
 ## Other
 

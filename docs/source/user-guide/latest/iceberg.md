@@ -318,6 +318,12 @@ The following scenarios will fall back to the JVM Iceberg reader:
   the check runs at planning time, the fallback applies whenever `schema.name-mapping.default` is
   set, whatever timestamp type the data files use, and remains even after `rewrite_data_files`
   rewrites the files. Queries that do not read `TIMESTAMP` columns can still run in Comet
+- Scans that read a `VARIANT` column together with a `TIMESTAMP` or `TIMESTAMP_NTZ` column,
+  including one nested in a struct, array, or map
+  ([#8005](https://github.com/apache/datafusion-comet/issues/8005)). The native reader returns NULL
+  for a timestamp that a data file stores with the opposite `isAdjustedToUTC` flag, as described in
+  [Reads that differ from Spark](#reads-that-differ-from-spark). Queries that read a `VARIANT`
+  column without a timestamp column can still run in Comet
 - Scans where no schema in the table's history gives a partition source or equality-delete key a
   name that the scan's other columns don't use (every task of a native scan must give such a
   column the same name)
@@ -1045,8 +1051,9 @@ Which entries apply depends on which of these features are enabled:
   file stores a `TIMESTAMP` column with `isAdjustedToUTC=false` (as `TIMESTAMP_NTZ`), or a
   `TIMESTAMP_NTZ` column with `isAdjustedToUTC=true`, the native scan returns NULL for that column
   when the query also reads another column. Comet does not detect this case when planning the scan,
-  so these scans do not fall back. The exception is a `TIMESTAMP` column in a table with a name
-  mapping, which falls back to Spark ([Current limitations](#current-limitations))
+  so these scans do not fall back. The exceptions are a `TIMESTAMP` column in a table with a name
+  mapping and a scan that also reads a `VARIANT` column, which fall back to Spark as
+  [Current limitations](#current-limitations) describes
   ([#8005](https://github.com/apache/datafusion-comet/issues/8005),
   [apache/iceberg-rust#3899](https://github.com/apache/iceberg-rust/issues/3899)).
 
@@ -1098,7 +1105,6 @@ With `spark.comet.write.iceberg.enabled=true`:
   [apache/iceberg#17726](https://github.com/apache/iceberg/pull/17726). To get iceberg-java 1.11
   and 1.12's result, set `spark.comet.scan.icebergNative.enabled=false` for the query
   ([#7990](https://github.com/apache/datafusion-comet/issues/7990)).
-
 - **iceberg-java 1.9 and later: `IS NULL` on a float or double field under a NULL struct.**
   iceberg-java leaves the rows where the struct is NULL out of the field's null count, so a filter
   such as `WHERE s.x IS NULL` can skip data files that hold matching rows, with or without Comet

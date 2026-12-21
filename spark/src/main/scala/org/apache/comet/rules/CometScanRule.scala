@@ -966,6 +966,20 @@ case class CometScanRule(session: SparkSession)
             "supported by Comet's native reader (#7212)"
         }
 
+        // Planning can't see a file's isAdjustedToUTC flag, so other scans that read a timestamp
+        // can still return the NULLs above (#8005). Scans that also read a Variant stay on Spark,
+        // so that reading Variant natively doesn't widen the set of queries that do.
+        // TODO(#8005): Remove this fallback once the iceberg-rust pin includes a fix for
+        // https://github.com/apache/iceberg-rust/issues/3899.
+        val variantTimestampSupported = !(projectedDataColumns.exists(attr =>
+          containsVariantType(attr.dataType)) && projectedDataColumns.exists(attr =>
+          SupportLevel
+            .containsType(attr.dataType, classOf[TimestampType], classOf[TimestampNTZType])))
+        if (!variantTimestampSupported) {
+          fallbackReasons += "Variant columns read together with TIMESTAMP or TIMESTAMP_NTZ " +
+            "columns are not yet supported by Comet's native reader (#8005)"
+        }
+
         // The full task schema is serialized to native, so its types must be supported too.
         val fullTaskSchema = metadata.fullTaskSchema.getOrElse(metadata.tableSchema)
         val schemaTypesSupported =
@@ -1347,7 +1361,8 @@ case class CometScanRule(session: SparkSession)
           unifiedPartitionTypeSupported &&
           transformFunctionsSupported && deleteFileTypesSupported && dppSubqueriesSupported &&
           nestedFieldsSupported && taskSchemaNamesSupported && hdfsSupported &&
-          nestedNameMappingSupported && timestampNameMappingSupported) {
+          nestedNameMappingSupported && timestampNameMappingSupported &&
+          variantTimestampSupported) {
           CometBatchScanExec(
             scanExec.clone().asInstanceOf[BatchScanExec],
             runtimeFilters = scanExec.runtimeFilters,
