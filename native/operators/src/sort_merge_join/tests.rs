@@ -18,9 +18,13 @@
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
-use arrow::array::{Int32Array, Int64Array, RecordBatch, StringArray};
+use arrow::array::{
+    Array, ArrayRef, BinaryArray, BooleanArray, Decimal128Array, DictionaryArray, Int32Array,
+    Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+};
+use arrow::buffer::{NullBuffer, OffsetBuffer};
 use arrow::compute::{concat_batches, SortOptions};
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef, TimeUnit};
 use arrow::row::{RowConverter, SortField};
 use arrow::util::display::array_value_to_string;
 use datafusion::common::{JoinType, NullEquality, Result};
@@ -851,6 +855,209 @@ async fn output_keeps_the_order_it_reports() -> Result<()> {
                 }
             }
         }
+    }
+    Ok(())
+}
+
+fn column_kinds_schema(prefix: &str) -> SchemaRef {
+    let field = |name: &str, data_type: DataType, nullable: bool| {
+        Field::new(format!("{prefix}_{name}"), data_type, nullable)
+    };
+    Arc::new(Schema::new(vec![
+        field("k", DataType::Int32, true),
+        field("bool", DataType::Boolean, true),
+        field("str", DataType::Utf8, false),
+        field("nullable_str", DataType::Utf8, true),
+        field("bin", DataType::Binary, true),
+        field(
+            "dict",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            true,
+        ),
+        field("dec", DataType::Decimal128(12, 2), true),
+        field(
+            "ts",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            true,
+        ),
+    ]))
+}
+
+/// Rows sorted on `k` ascending, nulls first, in batches of random sizes.
+fn column_kinds_side(rng: &mut Rng, prefix: &str, rows: usize, distinct: u64) -> Vec<RecordBatch> {
+    let mut keys: Vec<Option<i32>> = (0..rows)
+        .map(|_| (rng.below(10) > 0).then(|| rng.below(distinct) as i32))
+        .collect();
+    keys.sort();
+    let some = |rng: &mut Rng, i: usize| (rng.below(8) > 0).then_some(i);
+    let mut cols: Vec<ArrayRef> = vec![Arc::new(Int32Array::from(keys))];
+    let mut values = |f: &mut dyn FnMut(&mut Rng, usize) -> ArrayRef| {
+        let array = f(rng, rows);
+        cols.push(array);
+    };
+    values(&mut |rng, n| {
+        Arc::new(BooleanArray::from_iter(
+            (0..n).map(|i| some(rng, i).map(|i| i % 3 == 0)),
+        ))
+    });
+    values(&mut |_, n| {
+        Arc::new(StringArray::from_iter_values(
+            (0..n).map(|i| format!("{prefix}{}", "x".repeat(i % 7))),
+        ))
+    });
+    values(&mut |rng, n| {
+        Arc::new(StringArray::from_iter(
+            (0..n).map(|i| some(rng, i).map(|i| format!("v{i}"))),
+        ))
+    });
+    values(&mut |rng, n| {
+        Arc::new(BinaryArray::from_iter(
+            (0..n).map(|i| some(rng, i).map(|i| vec![i as u8; i % 5])),
+        ))
+    });
+    values(&mut |rng, n| {
+        let strings: Vec<_> = (0..n)
+            .map(|i| some(rng, i).map(|i| format!("d{}", i % 4)))
+            .collect();
+        Arc::new(DictionaryArray::<Int32Type>::from_iter(
+            strings.iter().map(|s| s.as_deref()),
+        ))
+    });
+    values(&mut |rng, n| {
+        Arc::new(
+            Decimal128Array::from_iter((0..n).map(|i| some(rng, i).map(|i| i as i128 * 101)))
+                .with_precision_and_scale(12, 2)
+                .unwrap(),
+        )
+    });
+    values(&mut |rng, n| {
+        Arc::new(
+            TimestampMicrosecondArray::from_iter((0..n).map(|i| some(rng, i).map(|i| i as i64)))
+                .with_timezone("UTC"),
+        )
+    });
+    let batch = RecordBatch::try_new(column_kinds_schema(prefix), cols).unwrap();
+    let mut batches = vec![];
+    let mut start = 0;
+    while start < rows {
+        let len = (1 + rng.below(40) as usize).min(rows - start);
+        batches.push(batch.slice(start, len));
+        start += len;
+    }
+    batches
+}
+
+/// Output columns of every kind the output builder copies or gathers, from runs both long enough
+/// to copy and so short that a side switches to a reference per row, match DataFusion's join.
+#[tokio::test]
+async fn matches_datafusion_for_every_column_kind() -> Result<()> {
+    for seed in 0..20 {
+        let mut rng = Rng(seed * 2 + 3);
+        // Few keys make long runs, many keys runs of a row or two.
+        let distinct = [2, 300][seed as usize % 2];
+        let (left_rows, right_rows) = (1 + rng.below(400) as usize, 1 + rng.below(400) as usize);
+        let left = column_kinds_side(&mut rng, "l", left_rows, distinct);
+        let right = column_kinds_side(&mut rng, "r", right_rows, distinct);
+        let on: Vec<(PhysicalExprRef, PhysicalExprRef)> = vec![(
+            Arc::new(Column::new("l_k", 0)),
+            Arc::new(Column::new("r_k", 0)),
+        )];
+        for join_type in JOIN_TYPES {
+            let width = column_kinds_schema("l").fields().len()
+                * if matches!(join_type, JoinType::LeftSemi | JoinType::LeftAnti) {
+                    1
+                } else {
+                    2
+                };
+            let projection = (rng.below(2) == 0)
+                .then(|| (0..width).filter(|_| rng.below(2) == 0).collect::<Vec<_>>())
+                .filter(|p| !p.is_empty());
+            let datafusion = SortMergeJoinExec::try_new(
+                source(left.clone(), column_kinds_schema("l")),
+                source(right.clone(), column_kinds_schema("r")),
+                on.clone(),
+                None,
+                join_type,
+                vec![SortOptions::default()],
+                NullEquality::NullEqualsNothing,
+            )?
+            .with_projection(projection.clone())?;
+            let expected = sorted_rows(&collect(Arc::new(datafusion), context(8192, None)).await?);
+            for batch_size in [1, 5, 64, 8192] {
+                let comet = CometSortMergeJoinExec::try_new(
+                    source(left.clone(), column_kinds_schema("l")),
+                    source(right.clone(), column_kinds_schema("r")),
+                    on.clone(),
+                    join_type,
+                    vec![SortOptions::default()],
+                )?
+                .with_projection(projection.clone())?;
+                let actual = collect(Arc::new(comet), context(batch_size, None)).await?;
+                for b in &actual {
+                    assert!(b.num_rows() <= batch_size, "batch over batch_size");
+                }
+                assert_eq!(
+                    sorted_rows(&actual),
+                    expected,
+                    "seed {seed} {join_type} batch_size {batch_size} projection {projection:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A null value can still span bytes, for example after `nullif`. Repeating a buffered row for
+/// every streamed row must not repeat those bytes.
+#[tokio::test]
+async fn skips_bytes_behind_null_values() -> Result<()> {
+    let left_schema = Arc::new(Schema::new(vec![Field::new("l_k", DataType::Int32, false)]));
+    let left = RecordBatch::try_new(
+        Arc::clone(&left_schema),
+        vec![Arc::new(Int32Array::from(vec![1; 512]))],
+    )?;
+    let right_schema = Arc::new(Schema::new(vec![
+        Field::new("r_k", DataType::Int32, false),
+        Field::new("r_bin", DataType::Binary, true),
+    ]));
+    // 15 empty values and a null over 1 KiB.
+    let mut offsets = vec![0i32; 17];
+    offsets[16] = 1024;
+    let mut valid = vec![true; 16];
+    valid[15] = false;
+    let bin = BinaryArray::try_new(
+        OffsetBuffer::new(offsets.into()),
+        vec![7u8; 1024].into(),
+        Some(NullBuffer::from(valid)),
+    )?;
+    let right = RecordBatch::try_new(
+        Arc::clone(&right_schema),
+        vec![Arc::new(Int32Array::from(vec![1; 16])), Arc::new(bin)],
+    )?;
+    let join = CometSortMergeJoinExec::try_new(
+        source(vec![left], left_schema),
+        source(vec![right], right_schema),
+        vec![(
+            Arc::new(Column::new("l_k", 0)),
+            Arc::new(Column::new("r_k", 0)),
+        )],
+        JoinType::Inner,
+        vec![SortOptions::default()],
+    )?;
+    let output = collect(Arc::new(join), context(8192, None)).await?;
+    assert_eq!(output.iter().map(|b| b.num_rows()).sum::<usize>(), 512 * 16);
+    for batch in &output {
+        let bin = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .unwrap();
+        assert_eq!(bin.null_count(), batch.num_rows() / 16);
+        assert_eq!(
+            bin.value_data().len(),
+            0,
+            "the null value's bytes were copied"
+        );
     }
     Ok(())
 }
