@@ -688,9 +688,18 @@ fn copy_byte_runs<T: ByteArrayType>(
                     source_offsets[row as usize + 1],
                 );
                 let value = &array.value_data()[first.as_usize()..last.as_usize()];
+                // One copy of the value, then the copied bytes doubled until they hold `len`
+                // copies: a few large copies rather than one small copy per row.
+                let start = values.len();
+                let total = value.len() * len as usize;
+                values.extend_from_slice(value);
+                while values.len() - start < total {
+                    let copied = values.len() - start;
+                    values.extend_from_within(start..start + copied.min(total - copied));
+                }
+                let width = last - first;
                 for _ in 0..len {
-                    values.extend_from_slice(value);
-                    end += last - first;
+                    end += width;
                     offsets.push(end);
                 }
             }
