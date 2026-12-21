@@ -40,8 +40,6 @@ mod delta_scan;
 // JVM-planned Delta sibling of the kernel handler above; see delta_spark_scan.rs.
 #[cfg(feature = "delta")]
 mod delta_spark_scan;
-#[cfg(feature = "contrib-lance")]
-mod lance_scan;
 
 use crate::execution::operators::init_csv_datasource_exec;
 use crate::execution::operators::init_text_datasource_exec;
@@ -61,7 +59,7 @@ use arrow::compute::CastOptions;
 use arrow::datatypes::{
     DataType, Field, FieldRef, Fields, IntervalUnit, Schema, TimeUnit, DECIMAL128_MAX_PRECISION,
 };
-use arrow::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
+use arrow::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
 use datafusion::{
     arrow::{compute::SortOptions, datatypes::SchemaRef},
     config::ConfigOptions,
@@ -1953,7 +1951,7 @@ impl PhysicalPlanner {
 
                 // Consumes the first input source for the scan. The Java side passes an
                 // `org.apache.arrow.c.ArrowArrayStream` whose `memoryAddress` points at the C
-                // struct; native takes ownership via `ArrowArrayStreamReader::from_raw`.
+                // struct; native takes ownership via `RecordBatchStreamReader::from_raw`.
                 let input_source = if self.exec_context_id == TEST_EXEC_CONTEXT_ID
                     && inputs.is_empty()
                 {
@@ -1965,7 +1963,7 @@ impl PhysicalPlanner {
                         jni_call!(env, arrow_array_stream(java_stream.as_obj()).memory_address() -> i64)
                     })?;
                     let reader = unsafe {
-                        ArrowArrayStreamReader::from_raw(address as *mut FFI_ArrowArrayStream)
+                        RecordBatchStreamReader::from_raw(address as *mut FFI_ArrowArrayStream)
                     }
                     .map_err(|e| {
                         GeneralError(format!("Failed to import ArrowArrayStream from JVM: {e}"))
@@ -2044,10 +2042,6 @@ impl PhysicalPlanner {
                 if let Some(result) =
                     delta_spark_scan::try_plan_contrib_scan(self, spark_plan, contrib)
                 {
-                    return result;
-                }
-                #[cfg(feature = "contrib-lance")]
-                if let Some(result) = lance_scan::try_plan_contrib_scan(self, spark_plan, contrib) {
                     return result;
                 }
                 Err(GeneralError(format!(
@@ -2691,21 +2685,7 @@ fn parse_file_scan_tasks_from_common(
                     .residual_pool
                     .get(idx as usize)
                     .and_then(iceberg_predicate_to_predicate)
-                    .and_then(|pred| {
-                        // The residual predicate only drives row-group pruning; the post-scan
-                        // filter still enforces correctness. iceberg-rust cannot bind a datum
-                        // whose type has no conversion to the column type, so on a bind failure
-                        // we skip pushdown rather than fail the scan.
-                        // rewrite_not first: iceberg-rust's scan evaluators require negation-normal
-                        // form and reject a bare NOT (e.g. from a `NOT (a = b)` residual).
-                        match pred.rewrite_not().bind(Arc::clone(&schema_ref), true) {
-                            Ok(bound) => Some(bound),
-                            Err(e) => {
-                                log::warn!("Skipping Iceberg predicate pushdown; bind failed: {e}");
-                                None
-                            }
-                        }
-                    })
+                    .and_then(|pred| bind_residual(pred, Arc::clone(&schema_ref)))
             } else {
                 None
             };
@@ -3076,6 +3056,24 @@ fn iceberg_predicate_to_predicate(
     }
 }
 
+/// Binds a residual predicate to the file's schema. The residual prunes reads and filters rows; the
+/// post-scan filter enforces any omitted predicates. iceberg-rust cannot bind a datum whose type
+/// has no conversion to the column type, so on a bind failure we skip pushdown rather than fail
+/// the scan. rewrite_not first: iceberg-rust's scan evaluators require negation-normal form and
+/// reject a bare NOT (e.g. from a `NOT (a = b)` residual).
+fn bind_residual(
+    pred: iceberg::expr::Predicate,
+    schema: Arc<iceberg::spec::Schema>,
+) -> Option<iceberg::expr::BoundPredicate> {
+    match pred.rewrite_not().bind(schema, true) {
+        Ok(bound) => Some(bound),
+        Err(e) => {
+            log::warn!("Skipping Iceberg predicate pushdown; bind failed: {e}");
+            None
+        }
+    }
+}
+
 /// Combines the two children of a logical residual node (And/Or), returning `None` unless both
 /// converted. A missing child is not expected: the Scala serde emits a logical node only when both
 /// children convert, and Rust decodes every node it emits, so both sides always convert for a
@@ -3201,7 +3199,7 @@ mod tests {
 
     use crate::execution::operators::ExecutionError;
     use crate::execution::planner::{
-        convert_spark_types_to_arrow_schema, literal_to_array_ref,
+        bind_residual, convert_spark_types_to_arrow_schema, literal_to_array_ref,
         parse_file_scan_tasks_from_common,
     };
     use crate::execution::shuffle::CometPartitioning;
@@ -3221,6 +3219,26 @@ mod tests {
         },
     };
     use datafusion_comet_spark_expr::EvalMode;
+
+    #[test]
+    fn iceberg_residual_bind_failure_skips_pushdown() {
+        use iceberg::expr::Reference;
+        use iceberg::spec::{Datum, NestedField, PrimitiveType, Schema as IcebergSchema, Type};
+
+        let schema = Arc::new(
+            IcebergSchema::builder()
+                .with_fields(vec![Arc::new(NestedField::optional(
+                    1,
+                    "id",
+                    Type::Primitive(PrimitiveType::Int),
+                ))])
+                .build()
+                .unwrap(),
+        );
+        let id = Reference::new("id");
+        assert!(bind_residual(!id.clone().equal_to(Datum::int(1)), Arc::clone(&schema)).is_some());
+        assert!(bind_residual(id.equal_to(Datum::bool(true)), schema).is_none());
+    }
 
     #[test]
     fn scan_default_rejects_struct_expressions() {
@@ -4093,6 +4111,57 @@ mod tests {
     }
 
     #[test]
+    fn spilling_hash_join_wraps_the_join_comet_plans() {
+        use datafusion::physical_plan::joins::HashJoinExec;
+        use datafusion::physical_plan::projection::ProjectionExec;
+        use datafusion_comet_operators::SpillingHashJoinExec;
+        use spark_operator::BuildSide;
+
+        let plan = |build_side: BuildSide, spill_enabled: bool, dynamic_filter_enabled: bool| {
+            let op_join = Operator {
+                children: vec![create_scan(), create_scan()],
+                op_struct: Some(OpStruct::HashJoin(spark_operator::HashJoin {
+                    left_join_keys: vec![create_bound_reference(0)],
+                    right_join_keys: vec![create_bound_reference(0)],
+                    join_type: spark_operator::JoinType::Inner as i32,
+                    build_side: build_side as i32,
+                    dynamic_filter_enabled,
+                    spill_enabled,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            let (_, _, plan) = PhysicalPlanner::default()
+                .create_plan(&op_join, &mut vec![], 1)
+                .unwrap();
+            Arc::clone(&plan.native_plan)
+        };
+
+        let build_left = plan(BuildSide::BuildLeft, true, false);
+        assert!(build_left.downcast_ref::<SpillingHashJoinExec>().is_some());
+        // It keeps the name of the join it runs.
+        assert_eq!("HashJoinExec", build_left.name());
+
+        // The projection that `swap_inputs` adds stays above the spilling join.
+        let build_right = plan(BuildSide::BuildRight, true, false);
+        let projection = build_right
+            .downcast_ref::<ProjectionExec>()
+            .expect("swap_inputs adds a projection for an inner join");
+        assert!(projection
+            .input()
+            .downcast_ref::<SpillingHashJoinExec>()
+            .is_some());
+
+        // Not asked to spill, or asked for a runtime filter: the plain join.
+        assert!(plan(BuildSide::BuildLeft, false, false)
+            .downcast_ref::<HashJoinExec>()
+            .is_some());
+        assert!(plan(BuildSide::BuildLeft, true, true)
+            .downcast_ref::<SpillingHashJoinExec>()
+            .is_none());
+    }
+
+    #[test]
     fn spark_plan_metrics_hash_join() {
         let op_scan = create_scan();
         let op_join = Operator {
@@ -4108,6 +4177,10 @@ mod tests {
                 null_aware_anti_join: false,
                 dynamic_filter_enabled: false,
                 streamed_sort_orders: vec![],
+                spill_enabled: false,
+                spill_max_build_buffer_bytes: 0,
+                spill_sort_merge_fallback: false,
+                spill_sort_merge_fallback_always: false,
             })),
         };
 
@@ -4124,9 +4197,17 @@ mod tests {
 
     /// With two JVM inputs, only the input the plan waits on asks to be pulled: a join waiting on
     /// its build side leaves the probe side alone, and an empty build side completes an inner
-    /// join before the probe side is ever wanted.
+    /// join before the probe side is ever wanted. The spilling join must keep both properties.
     #[test]
     fn hash_join_wants_only_the_input_it_waits_on() {
+        // Without spilling, with spilling, and with spilling and the sort-merge fallback, which
+        // the serde turns on for an inner join on a key type the sort-merge join supports.
+        for (spill_enabled, fallback) in [(false, false), (true, false), (true, true)] {
+            hash_join_wants_only_the_input_it_waits_on_with(spill_enabled, fallback);
+        }
+    }
+
+    fn hash_join_wants_only_the_input_it_waits_on_with(spill_enabled: bool, fallback: bool) {
         let op_scan = create_scan();
         let op_join = Operator {
             plan_id: 0,
@@ -4141,6 +4222,10 @@ mod tests {
                 null_aware_anti_join: false,
                 dynamic_filter_enabled: false,
                 streamed_sort_orders: vec![],
+                spill_enabled,
+                spill_max_build_buffer_bytes: 0,
+                spill_sort_merge_fallback: fallback,
+                spill_sort_merge_fallback_always: false,
             })),
         };
         let planner = PhysicalPlanner::default();
@@ -4156,7 +4241,10 @@ mod tests {
         runtime.block_on(async move {
             assert!(poll!(stream.next()).is_pending());
             assert!(scans[0].wants_input(), "the build side is waited on");
-            assert!(!scans[1].wants_input(), "the probe side is not");
+            assert!(
+                !scans[1].wants_input(),
+                "the probe side is not, spill_enabled={spill_enabled}, fallback={fallback}"
+            );
 
             // What `pull_input_batches` does for the build side: pull (clearing the request),
             // here the end of an empty input.
@@ -4165,7 +4253,10 @@ mod tests {
             assert!(!scans[0].wants_input());
 
             assert!(matches!(poll!(stream.next()), Poll::Ready(None)));
-            assert!(!scans[1].wants_input(), "the probe side is never wanted");
+            assert!(
+                !scans[1].wants_input(),
+                "the probe side is never wanted, spill_enabled={spill_enabled}, fallback={fallback}"
+            );
         });
     }
 
@@ -5017,12 +5108,12 @@ mod tests {
     async fn partial_merge_over_sorted_input_runs_as_final() {
         use arrow::array::Int64Array;
         use datafusion::assert_batches_sorted_eq;
+        use datafusion::physical_plan::aggregates::GroupClusteringMode;
         use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
-        use datafusion::physical_plan::InputOrderMode;
         use spark_expression::agg_expr::ExprStruct as AggExprStruct;
 
-        // A Spark PartialMerge grouped by (g, k) over a native sort on g, which DataFusion 55's
-        // Single would run with a GroupedHashAggregateStream that can fail to spill (#6880).
+        // A Spark PartialMerge grouped by (g, k) over a native sort on g, which the planner runs
+        // as Final over input sorted on some of its keys (#6880).
         let int64 = create_int64_datatype();
         let v = create_unbound_int64("v");
         let key = |index: i32| Expr {
@@ -5088,8 +5179,8 @@ mod tests {
             .unwrap();
         assert_eq!(&AggregateMode::Final, final_agg.mode());
         assert_eq!(
-            &InputOrderMode::PartiallySorted(vec![0]),
-            final_agg.input_order_mode()
+            &GroupClusteringMode::Partial(vec![0]),
+            final_agg.group_clustering_mode()
         );
 
         let input_schema = planned.children[0].schema();
@@ -5172,7 +5263,11 @@ mod tests {
                 .downcast_ref::<AggregateExec>()
                 .unwrap();
             assert_eq!(&AggregateMode::Single, single.mode(), "{case}");
-            assert_ne!(&InputOrderMode::Linear, single.input_order_mode(), "{case}");
+            assert_ne!(
+                &GroupClusteringMode::None,
+                single.group_clustering_mode(),
+                "{case}"
+            );
         }
     }
 
@@ -5405,6 +5500,70 @@ mod tests {
             .unwrap()
     }
 
+    /// A built array of strings holds `array_size` values per input row, so the planner evaluates
+    /// it over at most one output batch's worth of rows. Fixed-width elements cannot overflow
+    /// offsets, and an array whose size depends on the data has no row count to split at.
+    #[test]
+    fn explode_splits_the_input_of_a_built_array_of_strings() {
+        use datafusion_comet_operators::BatchSplitExec;
+        use spark_expression::data_type::{data_type_info::DatatypeStruct, DataTypeInfo, ListInfo};
+
+        fn split_size(element_type_id: i32, array_size: u32) -> Option<usize> {
+            let array_type = spark_expression::DataType {
+                type_id: 14,
+                type_info: Some(Box::new(DataTypeInfo {
+                    datatype_struct: Some(DatatypeStruct::List(Box::new(ListInfo {
+                        element_type: Some(Box::new(spark_expression::DataType {
+                            type_id: element_type_id,
+                            type_info: None,
+                        })),
+                        contains_null: true,
+                        element_field_id: None,
+                    }))),
+                })),
+            };
+            let op = Operator {
+                children: vec![Operator {
+                    op_struct: Some(OpStruct::Scan(spark_operator::Scan {
+                        fields: vec![array_type.clone()],
+                        source: String::new(),
+                    })),
+                    ..Default::default()
+                }],
+                op_struct: Some(OpStruct::Explode(spark_operator::Explode {
+                    child: Some(Expr {
+                        expr_struct: Some(Bound(spark_expression::BoundReference {
+                            index: 0,
+                            datatype: Some(array_type),
+                        })),
+                        ..Default::default()
+                    }),
+                    array_size,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            let (_, _, plan) = batch_size_planner(10)
+                .create_plan(&op, &mut vec![], 1)
+                .unwrap();
+            let mut split = None;
+            let mut nodes = vec![Arc::clone(&plan.native_plan)];
+            while let Some(node) = nodes.pop() {
+                if let Some(exec) = node.downcast_ref::<BatchSplitExec>() {
+                    split = Some(exec.batch_size());
+                }
+                nodes.extend(node.children().into_iter().cloned());
+            }
+            split
+        }
+
+        let string = 7;
+        assert_eq!(split_size(string, 4), Some(2));
+        assert_eq!(split_size(string, 50), Some(1));
+        assert_eq!(split_size(string, 0), None);
+        assert_eq!(split_size(3, 4), None);
+    }
+
     #[tokio::test]
     async fn explode_evaluates_array_once_per_batch() {
         check_explode_evaluates_collection_once_per_batch(false).await;
@@ -5454,9 +5613,9 @@ mod tests {
             .slice(1, 4);
             let fields: Fields = vec![
                 Field::new("key", DataType::Int32, false)
-                    .with_metadata([("PARQUET:field_id".to_string(), "10".to_string())].into()),
+                    .with_metadata([("PARQUET:field_id".to_string(), "10".to_string())]),
                 Field::new("value", DataType::Int32, true)
-                    .with_metadata([("PARQUET:field_id".to_string(), "11".to_string())].into()),
+                    .with_metadata([("PARQUET:field_id".to_string(), "11".to_string())]),
             ]
             .into();
             let entries = StructArray::new(
@@ -5541,6 +5700,8 @@ mod tests {
                             outer,
                             position,
                             project_list: vec![bound],
+                            inline: false,
+                            array_size: 0,
                         })),
                         ..Default::default()
                     };
