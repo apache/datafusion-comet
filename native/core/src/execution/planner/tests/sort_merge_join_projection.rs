@@ -15,10 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::{create_bound_reference, create_proto_datatype, create_sort_order, PhysicalPlanner};
+use super::{
+    create_bound_reference, create_proto_datatype, create_sort_order, window_function_expr,
+    PhysicalPlanner,
+};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::joins::SortMergeJoinExec;
 use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::windows::{get_ordered_partition_by_indices, BoundedWindowAggExec};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_comet_operators::CometSortMergeJoinExec;
 use datafusion_comet_proto::spark_operator::{self as op, operator::OpStruct, JoinType, Operator};
@@ -130,4 +134,37 @@ fn keeps_a_join_whose_projection_reads_every_column() {
         .downcast_ref::<CometSortMergeJoinExec>()
         .unwrap();
     assert_eq!(join.projection(), None);
+}
+
+/// Spark adds no sort between its sort-merge join and a window partitioned by the join's
+/// streamed key, since the join reports that order. The Comet operator keeps only the order of the
+/// join keys, not the rest of its streamed input's order, so it has to declare the key order for
+/// the window to find it.
+#[test]
+fn a_window_above_the_comet_sort_merge_join_finds_the_key_order() {
+    let type_id = create_proto_datatype().type_id;
+    for (join_type, key) in [
+        (JoinType::Inner, 0),
+        (JoinType::LeftOuter, 0),
+        (JoinType::RightOuter, 2),
+    ] {
+        let window = Operator {
+            plan_id: 2,
+            children: vec![sort_merge_join(join_type, true)],
+            op_struct: Some(OpStruct::Window(Box::new(op::Window {
+                window_expr: vec![window_function_expr("row_number", None)],
+                partition_by_list: vec![create_bound_reference(key)],
+                input_sort_orders: vec![create_sort_order(key, type_id, false, true)],
+                ..Default::default()
+            }))),
+            ..Default::default()
+        };
+        let window = plan(&window);
+        let input = std::sync::Arc::clone(window.children()[0]);
+        assert!(input.is::<CometSortMergeJoinExec>(), "{join_type:?}");
+        let window = window.downcast_ref::<BoundedWindowAggExec>().unwrap();
+        let partition_by = window.window_expr()[0].partition_by();
+        let ordered = get_ordered_partition_by_indices(partition_by, &input).unwrap();
+        assert_eq!(ordered, [0], "{join_type:?}");
+    }
 }
