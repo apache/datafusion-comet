@@ -593,6 +593,9 @@ impl JoinState {
                     match self.join_type {
                         JoinType::LeftSemi => self.output.push_streamed(&s.held, i..e)?,
                         JoinType::LeftAnti => {}
+                        _ if j - k == 1 => {
+                            self.output.push_rows_with_row(&s.held, i..e, &b.held, k)?
+                        }
                         _ => {
                             for r in i..e {
                                 self.output.push_pairs(&s.held, r, &b.held, k..j)?;
@@ -673,6 +676,11 @@ impl JoinState {
             let (chunk, range) = &self.group.chunks[0];
             if rows.len() * range.len() <= self.output.remaining() {
                 let (chunk, range) = (Arc::clone(chunk), range.clone());
+                if range.len() == 1 {
+                    return self
+                        .output
+                        .push_rows_with_row(streamed, rows, &chunk, range.start);
+                }
                 for r in rows {
                     self.output.push_pairs(streamed, r, &chunk, range.clone())?;
                 }
