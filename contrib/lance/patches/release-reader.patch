@@ -29,13 +29,5 @@ diff --git a/contrib/lance/spark/pom.xml b/contrib/lance/spark/pom.xml
 @@ -26,3 +26,3 @@
      <artifactId>comet-parent-spark${spark.version.short}_${scala.binary.version}</artifactId>
 -    <version>1.4.0-SNAPSHOT</version>
-+    <version>1.2.0</version>
++    <version>1.3.0</version>
      <relativePath>../../../pom.xml</relativePath>
-diff --git a/contrib/lance/spark/src/main/scala/org/apache/spark/sql/comet/CometLanceNativeScanExec.scala b/contrib/lance/spark/src/main/scala/org/apache/spark/sql/comet/CometLanceNativeScanExec.scala
---- a/contrib/lance/spark/src/main/scala/org/apache/spark/sql/comet/CometLanceNativeScanExec.scala
-+++ b/contrib/lance/spark/src/main/scala/org/apache/spark/sql/comet/CometLanceNativeScanExec.scala
-@@ -69,3 +69,3 @@
-       commonByKey = Map(sourceKey -> commonData),
--      perPartitionByKey = Map(sourceKey -> PartitionPlanData.wrap(perPartitionData)),
-+      perPartitionByKey = Map(sourceKey -> perPartitionData),
-       serializedPlan = serializedPlan,

@@ -31,10 +31,10 @@ driver classes and service registrations. Spark supplies Comet and Lance Spark o
 the classpath. CI builds and tests this module against Comet main. Loading the JAR
 alongside standard Comet also lets us verify fallback to the Lance Spark reader.
 
-## Reader bundle for Comet 1.2.0
+## Reader bundle for Comet 1.3.0-rc1
 
 Run `contrib/lance/build-bundle.sh` with JDK 17, Rust and protoc. The bundle
-build verifies Comet 1.2.0 against its pinned source commit, then builds its own
+build verifies the `1.3.0-rc1` tag against its pinned commit, then builds its own
 `libcomet` with the Lance reader and bundle lockfile. Its Maven assembly combines
 the driver and Comet plugin into one jar. Use this jar as the Comet plugin alongside
 Lance Spark 0.9.0 on both driver and executors. The output is
@@ -42,16 +42,16 @@ Lance Spark 0.9.0 on both driver and executors. The output is
 It contains the native library for the build platform. Both debug and release
 builds write to this path.
 
-Each build copies `contrib/lance/spark/src` and its POM from this checkout into a
-temporary checkout of Comet 1.2.0. [The release patch](patches/release-reader.patch)
-sets the Maven parent to 1.2.0 and adapts the call to `CometExecRDD`. On main the
-driver calls `PartitionPlanData.wrap(perPartitionData)`. Comet 1.2.0 takes the
-partition byte arrays directly. The patch also makes the bundled `libcomet`
-advertise `lance-reader`. If any patch fails to apply, the build stops.
+The script copies the driver sources and POM into a temporary checkout of the
+release candidate. [The release patch](patches/release-reader.patch) sets the
+Maven parent to `1.3.0`, the version declared by that tag, and makes the bundled
+`libcomet` advertise `lance-reader`. Both main and the release candidate use
+`PartitionPlanData.wrap(perPartitionData)`, so the Scala sources compile unchanged.
+If any patch fails to apply, the build stops.
 
 CI compiles the driver against main and tests fallback when the reader is absent.
 After updating the driver, rebuild the bundle and run the Spark job below to
-check the patched driver and Rust reader together.
+check the driver and Rust reader together.
 
 The Arrow relocation backport lets Lance JNI and Comet share the Arrow Java
 allocator namespace. It can be dropped when the
