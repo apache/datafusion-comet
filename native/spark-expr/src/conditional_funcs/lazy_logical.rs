@@ -15,9 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::case_when::cannot_fail;
+use super::case_when::{cannot_fail, is_infallible};
 use super::null_short_circuit::{evaluate_projected, project};
-use crate::float_semantics::is_nested_with_float_leaf;
 use crate::{
     spark_comparison, spark_in_list, CaseWhenExpr, Cast, CheckedBinaryExpr, FloatOperands,
     GetStructField, IfExpr, NormalizeNaNAndZero, SparkComparison, WideDecimalBinaryExpr,
@@ -108,26 +107,22 @@ impl LazyLogical {
 /// is then evaluated only for the rows that the ones before it have not matched, and no candidate
 /// is evaluated at all for a row whose value is NULL, which Spark returns NULL for at once: the
 /// first candidate is assumed always evaluated only when the value cannot be NULL. The value is
-/// evaluated once per term, so this requires it to be a cheap expression: a column, a struct
-/// field, a literal, or arithmetic over them, however it can fail.
+/// evaluated once per term, so this requires it to be a cheap expression: one that
+/// `is_infallible` accepts, or a column, a struct field, a literal, a widening cast, or
+/// arithmetic over them, however it can fail.
 /// This returns `None` when no candidate after the first can fail (the first included when the
-/// value can be NULL), when the value is not one of those cheap expressions, when a candidate has
-/// another type than the value, and when the value is a list or struct with a float leaf, which
-/// has its own membership check (`spark_in_list`'s `NestedPredicate`) that this chain would
-/// otherwise bypass along with the constant-folding and dynamic-candidate handling it does.
+/// value can be NULL), when the value is not one of those cheap expressions, and when a candidate
+/// has another type than the value.
 pub fn lazy_in_list(
     value: &Arc<dyn PhysicalExpr>,
     candidates: &[Arc<dyn PhysicalExpr>],
     negated: bool,
     schema: &Schema,
 ) -> Result<Option<Arc<dyn PhysicalExpr>>> {
-    if is_nested_with_float_leaf(&value.data_type(schema)?) {
-        return Ok(None);
-    }
     let nullable = value.nullable(schema)?;
     // Spark evaluates no candidate for a row whose value is NULL
     let mut skipped = candidates.iter().skip(usize::from(!nullable));
-    if skipped.all(|c| cannot_fail(c, schema)) || !is_cheap(value) {
+    if skipped.all(|c| cannot_fail(c, schema)) || !is_cheap(value, schema) {
         return Ok(None);
     }
     let value_type = value.data_type(schema)?;
@@ -216,21 +211,42 @@ fn is_deterministic(expr: &Arc<dyn PhysicalExpr>) -> bool {
 }
 
 /// Whether `expr` is cheap enough for [`lazy_in_list`] to evaluate once per term rather than
-/// once: a column, a struct field, a literal, or arithmetic over them, however it can fail.
+/// once: what [`is_infallible`] accepts, or a column, a struct field, a literal, a widening cast,
+/// or arithmetic over them, however it can fail.
 ///
 /// [`is_deterministic`] alone would also admit a `Cast` that parses a string and any immutable
 /// scalar function, either of which can cost much more than reading or computing from a column,
 /// and the chain would pay that cost once per term instead of the once the eager `InListExpr` it
 /// replaces pays.
-fn is_cheap(expr: &Arc<dyn PhysicalExpr>) -> bool {
+fn is_cheap(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
+    if is_infallible(expr, schema) {
+        return true;
+    }
     let node_is_cheap = expr.is::<Column>()
         || expr.is::<LambdaVariable>()
         || expr.is::<Literal>()
         || expr.is::<GetStructField>()
         || expr.is::<BinaryExpr>()
         || expr.is::<CheckedBinaryExpr>()
-        || expr.is::<WideDecimalBinaryExpr>();
-    node_is_cheap && expr.children().into_iter().all(is_cheap)
+        || expr.is::<WideDecimalBinaryExpr>()
+        || expr
+            .downcast_ref::<Cast>()
+            .is_some_and(|cast| cast.is_infallible(schema))
+        || expr
+            .downcast_ref::<NormalizeNaNAndZero>()
+            .is_some_and(|normalize| normalize.is_infallible())
+        // The planner builds checked integer arithmetic and float division as these functions
+        || expr.downcast_ref::<ScalarFunctionExpr>().is_some_and(|f| {
+            matches!(
+                f.fun().name(),
+                "checked_add" | "checked_sub" | "checked_mul" | "checked_div"
+            )
+        });
+    node_is_cheap
+        && expr
+            .children()
+            .into_iter()
+            .all(|child| is_cheap(child, schema))
 }
 
 impl Hash for LazyLogical {
@@ -332,11 +348,13 @@ impl PhysicalExpr for LazyLogical {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Cast, EvalMode, SparkCastOptions};
-    use arrow::array::{ArrayRef, Float64Array, Int32Array, StringArray, StructArray};
-    use arrow::datatypes::Field;
+    use crate::{create_comet_physical_fun_with_eval_mode, Cast, EvalMode, SparkCastOptions};
+    use arrow::array::{ArrayRef, Float64Array, Int32Array, ListArray, StringArray, StructArray};
+    use arrow::datatypes::{Field, Float64Type};
     use datafusion::common::ScalarValue;
+    use datafusion::functions_nested::make_array::make_array_udf;
     use datafusion::physical_expr::expressions::{col, lit, Literal};
+    use datafusion::prelude::SessionContext;
 
     fn batch(v: Vec<Option<i32>>, s: Vec<&str>) -> RecordBatch {
         let schema = Schema::new(vec![
@@ -361,6 +379,30 @@ mod tests {
             SparkCastOptions::new_without_timezone(EvalMode::Ansi),
             None,
             None,
+        ))
+    }
+
+    /// ANSI arithmetic as the planner builds it, such as `checked_add` for `+` on integers
+    fn ansi_arithmetic(
+        name: &str,
+        left: Arc<dyn PhysicalExpr>,
+        right: Arc<dyn PhysicalExpr>,
+        data_type: DataType,
+    ) -> Arc<dyn PhysicalExpr> {
+        let fun = create_comet_physical_fun_with_eval_mode(
+            name,
+            data_type.clone(),
+            &SessionContext::new().state(),
+            None,
+            EvalMode::Ansi,
+        )
+        .unwrap();
+        Arc::new(ScalarFunctionExpr::new(
+            name,
+            fun,
+            vec![left, right],
+            Arc::new(Field::new(name, data_type, true)),
+            Arc::default(),
         ))
     }
 
@@ -591,20 +633,42 @@ mod tests {
             Field::new("s", DataType::Utf8, false),
         ]);
         let v = col("v", &schema)?;
-        // A column, a struct field, and checked arithmetic over them are cheap
-        assert!(is_cheap(&v));
+        // A column, a struct field, a widening cast, and checked arithmetic over them are cheap
+        assert!(is_cheap(&v, &schema));
         assert!(is_cheap(
-            &(Arc::new(GetStructField::new(Arc::clone(&v), 0)) as _)
+            &(Arc::new(GetStructField::new(Arc::clone(&v), 0)) as _),
+            &schema
         ));
-        let plus_one = Arc::new(BinaryExpr::new(Arc::clone(&v), Operator::Plus, lit(1)));
-        assert!(is_cheap(&(Arc::clone(&plus_one) as Arc<dyn PhysicalExpr>)));
         assert!(is_cheap(
-            &(Arc::new(CheckedBinaryExpr::new(plus_one, None)) as _)
+            &ansi_cast(Arc::clone(&v), DataType::Float64),
+            &schema
         ));
-        // A Cast that parses a string is deterministic, but not cheap
+        let plus_one = ansi_arithmetic("checked_add", Arc::clone(&v), lit(1), DataType::Int32);
+        assert!(is_cheap(&plus_one, &schema));
+        assert!(is_cheap(
+            &ansi_cast(Arc::clone(&plus_one), DataType::Float64),
+            &schema
+        ));
+        assert!(is_cheap(
+            &(Arc::new(CheckedBinaryExpr::new(plus_one, None)) as _),
+            &schema
+        ));
+        // So is anything that cannot fail, such as a null check
+        assert!(is_cheap(
+            &(Arc::new(IsNullExpr::new(Arc::clone(&v))) as _),
+            &schema
+        ));
+        // A Cast that parses a string is deterministic, but not cheap, and neither is a function
         let parsed = ansi_cast(col("s", &schema)?, DataType::Int32);
         assert!(is_deterministic(&parsed));
-        assert!(!is_cheap(&parsed));
+        assert!(!is_cheap(&parsed, &schema));
+        let array: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::try_new(
+            make_array_udf(),
+            vec![v],
+            &schema,
+            Arc::default(),
+        )?);
+        assert!(!is_cheap(&array, &schema));
         Ok(())
     }
 
@@ -628,6 +692,44 @@ mod tests {
         assert_eq!(
             evaluate(&expr, &batch)?,
             vec![Some(true), Some(true), Some(false), None]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn in_list_of_a_nested_float_value() -> Result<()> {
+        // a IN (b, array(CAST(s AS DOUBLE))): the cast is skipped where a = b and where a is NULL
+        let list = |rows: Vec<Option<Vec<Option<f64>>>>| -> ArrayRef {
+            Arc::new(ListArray::from_iter_primitive::<Float64Type, _, _>(rows))
+        };
+        let a = list(vec![Some(vec![Some(0.0)]), Some(vec![Some(1.0)]), None]);
+        let b = list(vec![
+            Some(vec![Some(-0.0)]),
+            Some(vec![Some(2.0)]),
+            Some(vec![]),
+        ]);
+        let s: ArrayRef = Arc::new(StringArray::from(vec!["bad", "1", "bad"]));
+        let schema = Schema::new(vec![
+            Field::new("a", a.data_type().clone(), true),
+            Field::new("b", b.data_type().clone(), true),
+            Field::new("s", DataType::Utf8, false),
+        ]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![a, b, s])?;
+        let schema = batch.schema();
+        let parsed: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::try_new(
+            make_array_udf(),
+            vec![ansi_cast(col("s", &schema)?, DataType::Float64)],
+            &schema,
+            Arc::default(),
+        )?);
+        let candidates = vec![col("b", &schema)?, parsed];
+        let value = col("a", &schema)?;
+        let expr = crate::spark_in_list(Arc::clone(&value), candidates.clone(), false, &schema)?;
+        assert_eq!(evaluate(&expr, &batch)?, vec![Some(true), Some(true), None]);
+        let expr = crate::spark_in_list(value, candidates, true, &schema)?;
+        assert_eq!(
+            evaluate(&expr, &batch)?,
+            vec![Some(false), Some(false), None]
         );
         Ok(())
     }
