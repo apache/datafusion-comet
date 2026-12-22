@@ -32,6 +32,9 @@ SELECT reverse(plain) FROM routing_string_collation
 query expect_native(levenshtein)
 SELECT levenshtein(plain, 'hello') FROM routing_string_collation
 
+query expect_native(find_in_set)
+SELECT find_in_set(plain, 'other,hello') FROM routing_string_collation
+
 query expect_fallback(concat: spark.comet.exec.scalaUDF.codegen.enabled=false)
 SELECT concat(s COLLATE UTF8_LCASE, '!') FROM routing_string_collation
 
@@ -43,3 +46,6 @@ SELECT (s COLLATE UTF8_LCASE) LIKE 'H_llo' FROM routing_string_collation
 
 query expect_fallback(levenshtein: spark.comet.exec.scalaUDF.codegen.enabled=false)
 SELECT levenshtein(s COLLATE UTF8_LCASE, 'HELLO') FROM routing_string_collation
+
+query expect_fallback(find_in_set: spark.comet.exec.scalaUDF.codegen.enabled=false)
+SELECT find_in_set(s COLLATE UTF8_LCASE, 'other,HELLO') FROM routing_string_collation
