@@ -106,34 +106,44 @@ fn comet_impl_selects_the_operator_for_every_join_type() {
     }
 }
 
-#[test]
-fn pushes_a_projection_into_the_comet_sort_merge_join() {
-    let plan = project_join(true, vec![3, 1, 3]);
-    let projection = plan.downcast_ref::<ProjectionExec>().unwrap();
-    let join = projection
-        .input()
-        .downcast_ref::<CometSortMergeJoinExec>()
-        .unwrap();
-    assert_eq!(join.projection(), Some(&[1, 3][..]));
-    assert_eq!(join.schema().fields().len(), 2);
-    let indices: Vec<usize> = projection
-        .expr()
-        .iter()
-        .map(|e| e.expr.downcast_ref::<Column>().unwrap().index())
-        .collect();
-    assert_eq!(indices, [1, 0, 1]);
-    assert_eq!(plan.schema().fields().len(), 3);
+fn join_projection(join: &std::sync::Arc<dyn ExecutionPlan>) -> Option<Vec<usize>> {
+    match join.downcast_ref::<CometSortMergeJoinExec>() {
+        Some(join) => join.projection().map(<[usize]>::to_vec),
+        None => join
+            .downcast_ref::<SortMergeJoinExec>()
+            .unwrap()
+            .projection
+            .clone(),
+    }
 }
 
 #[test]
-fn keeps_a_join_whose_projection_reads_every_column() {
-    let plan = project_join(true, vec![3, 2, 1, 0]);
-    let projection = plan.downcast_ref::<ProjectionExec>().unwrap();
-    let join = projection
-        .input()
-        .downcast_ref::<CometSortMergeJoinExec>()
-        .unwrap();
-    assert_eq!(join.projection(), None);
+fn pushes_a_projection_into_the_sort_merge_join() {
+    // Join columns: left key, left value, right key, right value. The join keeps the columns the
+    // projection reads, also when it repeats them or reads none, and the projection reads them
+    // from the join's new positions.
+    for comet_impl in [true, false] {
+        for (project_list, pruned, remapped) in [
+            (vec![3, 1, 3], Some(vec![1, 3]), vec![1, 0, 1]),
+            (vec![], Some(vec![]), vec![]),
+            (vec![3, 2, 1, 0], None, vec![3, 2, 1, 0]),
+        ] {
+            let case = format!("comet_impl {comet_impl} projection {project_list:?}");
+            let plan = project_join(comet_impl, project_list.clone());
+            let projection = plan.downcast_ref::<ProjectionExec>().unwrap();
+            let join = projection.input();
+            assert_eq!(join_projection(join), pruned, "{case}");
+            let width = pruned.as_ref().map_or(4, Vec::len);
+            assert_eq!(join.schema().fields().len(), width, "{case}");
+            let indices: Vec<usize> = projection
+                .expr()
+                .iter()
+                .map(|e| e.expr.downcast_ref::<Column>().unwrap().index())
+                .collect();
+            assert_eq!(indices, remapped, "{case}");
+            assert_eq!(plan.schema().fields().len(), project_list.len(), "{case}");
+        }
+    }
 }
 
 /// Spark adds no sort between its sort-merge join and a window partitioned by the join's
