@@ -460,7 +460,7 @@ object NativeConfig {
     }
   }
 
-  private def isAbfs(uri: URI): Boolean =
+  private[comet] def isAbfs(uri: URI): Boolean =
     lowerScheme(uri).exists(scheme => scheme == "abfs" || scheme == "abfss")
 
   /**
