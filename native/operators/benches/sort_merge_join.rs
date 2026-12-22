@@ -19,15 +19,17 @@
 
 use std::sync::Arc;
 
-use arrow::array::{Int64Array, RecordBatch, StringArray};
+use arrow::array::{ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray};
 use arrow::compute::SortOptions;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
-use datafusion::common::{JoinType, NullEquality};
+use datafusion::common::{JoinSide, JoinType, NullEquality, ScalarValue};
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::execution::TaskContext;
-use datafusion::physical_expr::expressions::Column;
+use datafusion::logical_expr::Operator;
+use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
 use datafusion::physical_expr::PhysicalExprRef;
+use datafusion::physical_plan::joins::utils::{ColumnIndex, JoinFilter};
 use datafusion::physical_plan::joins::SortMergeJoinExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::{collect, ExecutionPlan};
@@ -215,9 +217,309 @@ fn run(runtime: &Runtime, plan: &Arc<dyn ExecutionPlan>, ctx: &Arc<TaskContext>)
     })
 }
 
+/// One input of a filtered join case: its schema and sorted batches of `BATCH` rows.
+type Input = (SchemaRef, Vec<RecordBatch>);
+
+/// An inner join on `left[left_key] = right[right_key]` with the filter
+/// `right[right_col] < left[left_col] + offset`, emitting the join schema's `projection`.
+struct FilteredCase {
+    name: &'static str,
+    left: Input,
+    right: Input,
+    left_key: usize,
+    right_key: usize,
+    left_col: usize,
+    right_col: usize,
+    offset: i64,
+    projection: Vec<usize>,
+}
+
+fn int32_input(names: &[&str], rows: Vec<Vec<Option<i32>>>) -> Input {
+    let schema = Arc::new(Schema::new(
+        names
+            .iter()
+            .map(|n| Field::new(*n, DataType::Int32, true))
+            .collect::<Vec<_>>(),
+    ));
+    let batches = rows
+        .chunks(BATCH)
+        .map(|chunk| {
+            let columns = (0..names.len())
+                .map(|c| Arc::new(chunk.iter().map(|r| r[c]).collect::<Int32Array>()) as ArrayRef)
+                .collect();
+            RecordBatch::try_new(Arc::clone(&schema), columns).unwrap()
+        })
+        .collect();
+    (schema, batches)
+}
+
+/// TPC-DS q72's `catalog_sales` x `inventory` join on the item, as one task of the 10 TB run
+/// sees it, scaled down: per item, `cs` streamed rows with `cs_quantity` in 1..=100 and `inv`
+/// buffered rows with `inv_quantity_on_hand` in 0..1000. All 12 columns are Int32, as in the
+/// cluster profile, and the join emits 9 of them. `inv_quantity_on_hand < cs_quantity + offset`
+/// keeps about 5% of the pairs at offset 0. With `sorted`, each item's inventory rows ascend on
+/// the quantity, so the passing pairs are one range per streamed row rather than scattered.
+fn q72_case(
+    name: &'static str,
+    items: i32,
+    cs: usize,
+    inv: usize,
+    sorted: bool,
+    offset: i64,
+) -> FilteredCase {
+    let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+    let mut left = Vec::with_capacity(items as usize * cs);
+    let mut right = Vec::with_capacity(items as usize * inv);
+    let mut order = 0;
+    for item in 0..items {
+        let item_sk = 1 + item * 509;
+        for _ in 0..cs {
+            order += 1;
+            let promo = (rng.below(200) != 0).then(|| rng.below(1500) as i32);
+            left.push(vec![
+                Some(2_450_000 + rng.below(365) as i32),
+                Some(2_450_000 + rng.below(500) as i32),
+                Some(rng.below(1_920_800) as i32),
+                Some(rng.below(7200) as i32),
+                Some(item_sk),
+                promo,
+                Some(order),
+                Some(1 + rng.below(100) as i32),
+            ]);
+        }
+        let mut group: Vec<Vec<Option<i32>>> = (0..inv)
+            .map(|i| {
+                vec![
+                    Some(2_450_000 + 7 * (i / 25) as i32),
+                    Some(item_sk),
+                    Some(1 + (i % 25) as i32),
+                    Some(rng.below(1000) as i32),
+                ]
+            })
+            .collect();
+        if sorted {
+            group.sort_by_key(|r| r[3]);
+        }
+        right.extend(group);
+    }
+    FilteredCase {
+        name,
+        left: int32_input(
+            &[
+                "cs_sold_date_sk",
+                "cs_ship_date_sk",
+                "cs_bill_cdemo_sk",
+                "cs_bill_hdemo_sk",
+                "cs_item_sk",
+                "cs_promo_sk",
+                "cs_order_number",
+                "cs_quantity",
+            ],
+            left,
+        ),
+        right: int32_input(
+            &[
+                "inv_date_sk",
+                "inv_item_sk",
+                "inv_warehouse_sk",
+                "inv_quantity_on_hand",
+            ],
+            right,
+        ),
+        left_key: 4,
+        right_key: 1,
+        left_col: 7,
+        right_col: 3,
+        offset,
+        projection: vec![0, 1, 2, 3, 4, 5, 6, 8, 10],
+    }
+}
+
+/// Int64 keys from `keys`, an Int64 value below `value_range` and a string payload, sorted on
+/// the key.
+fn keyed_input(prefix: &str, keys: Vec<i64>, value_range: u64, rng: &mut Rng) -> Input {
+    let mut keys = keys;
+    keys.sort_unstable();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(format!("{prefix}_k"), DataType::Int64, true),
+        Field::new(format!("{prefix}_v"), DataType::Int64, true),
+        Field::new(format!("{prefix}_s"), DataType::Utf8, true),
+    ]));
+    let batches = keys
+        .chunks(BATCH)
+        .map(|chunk| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(chunk.to_vec())),
+                    Arc::new(Int64Array::from_iter_values(
+                        chunk.iter().map(|_| rng.below(value_range)),
+                    )),
+                    Arc::new(StringArray::from_iter_values(
+                        chunk.iter().map(|k| format!("payload-{k}")),
+                    )),
+                ],
+            )
+            .unwrap()
+        })
+        .collect();
+    (schema, batches)
+}
+
+/// Short key groups, where a filter can save little copying and costs its per-pair overhead:
+/// `r_v < l_v` with values in 0..1000 on both sides keeps about half of the pairs.
+fn keyed_case(
+    name: &'static str,
+    left_keys: Vec<i64>,
+    right_keys: Vec<i64>,
+    left_range: u64,
+) -> FilteredCase {
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    FilteredCase {
+        name,
+        left: keyed_input("l", left_keys, left_range, &mut rng),
+        right: keyed_input("r", right_keys, 1000, &mut rng),
+        left_key: 0,
+        right_key: 0,
+        left_col: 1,
+        right_col: 1,
+        offset: 0,
+        projection: vec![0, 2, 5],
+    }
+}
+
+fn filtered_cases() -> Vec<FilteredCase> {
+    const N: i64 = 1 << 18;
+    vec![
+        q72_case("q72", 8, 1000, 3000, false, 0),
+        q72_case("q72_sorted", 8, 1000, 3000, true, 0),
+        q72_case("q72_high_pass", 8, 1000, 3000, false, 900),
+        keyed_case("one_to_one_half", (0..N).collect(), (0..N).collect(), 1000),
+        keyed_case(
+            "fk_pk_x4_half",
+            (0..4 * N).map(|i| i / 4).collect(),
+            (0..N).collect(),
+            1000,
+        ),
+        // 100 rows per key on both sides, with left values in 0..100: about 5% pass.
+        keyed_case(
+            "many_to_many_x100_selective",
+            (0..20_000).map(|i| i / 100).collect(),
+            (0..20_000).map(|i| i / 100).collect(),
+            100,
+        ),
+    ]
+}
+
+fn memory_source((schema, batches): &Input) -> Arc<dyn ExecutionPlan> {
+    MemorySourceConfig::try_new_exec(std::slice::from_ref(batches), Arc::clone(schema), None)
+        .unwrap()
+}
+
+/// The case's join filter, `right[right_col] < left[left_col] + offset`.
+fn case_filter(case: &FilteredCase) -> JoinFilter {
+    let left = case.left.0.field(case.left_col).clone();
+    let right = case.right.0.field(case.right_col).clone();
+    let l: PhysicalExprRef = Arc::new(Column::new(left.name(), 0));
+    let r: PhysicalExprRef = Arc::new(Column::new(right.name(), 1));
+    let bound = match (case.offset, left.data_type()) {
+        (0, _) => l,
+        (offset, DataType::Int32) => Arc::new(BinaryExpr::new(
+            l,
+            Operator::Plus,
+            Arc::new(Literal::new(ScalarValue::Int32(Some(offset as i32)))),
+        )),
+        (offset, _) => Arc::new(BinaryExpr::new(
+            l,
+            Operator::Plus,
+            Arc::new(Literal::new(ScalarValue::Int64(Some(offset)))),
+        )),
+    };
+    JoinFilter::new(
+        Arc::new(BinaryExpr::new(r, Operator::Lt, bound)),
+        vec![
+            ColumnIndex {
+                index: case.left_col,
+                side: JoinSide::Left,
+            },
+            ColumnIndex {
+                index: case.right_col,
+                side: JoinSide::Right,
+            },
+        ],
+        Arc::new(Schema::new(vec![left, right])),
+    )
+}
+
+fn case_on(case: &FilteredCase) -> Vec<(PhysicalExprRef, PhysicalExprRef)> {
+    let l: PhysicalExprRef = Arc::new(Column::new(
+        case.left.0.field(case.left_key).name(),
+        case.left_key,
+    ));
+    let r: PhysicalExprRef = Arc::new(Column::new(
+        case.right.0.field(case.right_key).name(),
+        case.right_key,
+    ));
+    vec![(l, r)]
+}
+
+/// The case's filtered join with the projection pushed in, in Comet's operator and in
+/// DataFusion's, as Comet plans each.
+fn filtered_plans(case: &FilteredCase) -> (Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>) {
+    let comet = CometSortMergeJoinExec::try_new(
+        memory_source(&case.left),
+        memory_source(&case.right),
+        case_on(case),
+        JoinType::Inner,
+        vec![SortOptions::default()],
+    )
+    .unwrap()
+    .with_filter(Some(case_filter(case)))
+    .unwrap()
+    .with_projection(Some(case.projection.clone()))
+    .unwrap();
+    let datafusion = SortMergeJoinExec::try_new(
+        memory_source(&case.left),
+        memory_source(&case.right),
+        case_on(case),
+        Some(case_filter(case)),
+        JoinType::Inner,
+        vec![SortOptions::default()],
+        NullEquality::NullEqualsNothing,
+    )
+    .unwrap()
+    .with_projection(Some(case.projection.clone()))
+    .unwrap();
+    (Arc::new(comet), Arc::new(datafusion))
+}
+
+fn filtered_benchmark(c: &mut Criterion, runtime: &Runtime, ctx: &Arc<TaskContext>) {
+    let mut group = c.benchmark_group("smj_filtered");
+    group.sample_size(10);
+    for case in filtered_cases() {
+        let (comet, datafusion) = filtered_plans(&case);
+        assert_eq!(
+            run(runtime, &comet, ctx),
+            run(runtime, &datafusion, ctx),
+            "{}",
+            case.name
+        );
+        group.bench_with_input(BenchmarkId::new("comet", case.name), &case.name, |b, _| {
+            b.iter(|| run(runtime, &comet, ctx))
+        });
+        group.bench_with_input(
+            BenchmarkId::new("datafusion", case.name),
+            &case.name,
+            |b, _| b.iter(|| run(runtime, &datafusion, ctx)),
+        );
+    }
+    group.finish();
+}
+
 fn criterion_benchmark(c: &mut Criterion) {
     let runtime = Runtime::new().unwrap();
     let ctx = SessionContext::new().task_ctx();
+    filtered_benchmark(c, &runtime, &ctx);
     let cases: &[(&str, &[JoinType])] = &[
         ("one_to_one", &[JoinType::Inner]),
         (

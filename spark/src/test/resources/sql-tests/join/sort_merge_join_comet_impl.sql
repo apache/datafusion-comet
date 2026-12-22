@@ -103,6 +103,35 @@ query
 SELECT * FROM smj_kinds_l l LEFT ANTI JOIN smj_kinds_r r ON l.k = r.k
 
 -- ============================================================
+-- Join conditions
+-- ============================================================
+
+-- Comet's operator filters the pairs of an inner join before it materializes them. A condition
+-- over both sides, over one side, on strings, and one whose nulls fail.
+query
+SELECT * FROM smj_kinds_l l JOIN smj_kinds_r r ON l.k = r.k AND length(l.s) > length(r.s)
+
+query
+SELECT * FROM smj_kinds_l l JOIN smj_kinds_r r ON l.k = r.k AND l.d + r.d > 0
+
+query
+SELECT * FROM smj_kinds_l l JOIN smj_kinds_r r ON l.k = r.k AND r.ns IS NOT NULL
+
+query
+SELECT * FROM smj_kinds_l l JOIN smj_kinds_r r ON l.k = r.k AND l.ts < r.ts
+
+query
+SELECT * FROM smj_kinds_l l JOIN smj_kinds_r r ON l.k = r.k AND l.b <> r.b
+
+-- The join holds the columns only the condition reads but does not emit them.
+query
+SELECT l.k, r.bin FROM smj_kinds_l l JOIN smj_kinds_r r ON l.k = r.k AND l.ns < r.ns
+
+-- Other joins with a condition run with DataFusion's operator.
+query
+SELECT * FROM smj_kinds_l l LEFT OUTER JOIN smj_kinds_r r ON l.k = r.k AND l.d + r.d > 0
+
+-- ============================================================
 -- Projections
 -- ============================================================
 

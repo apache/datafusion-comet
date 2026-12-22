@@ -321,6 +321,19 @@ class CometJoinSuite extends CometTestBase {
           checkCometImpl("SELECT l._3 FROM l LEFT SEMI JOIN r ON l._1 = r._1")
           // String keys alone take a different comparison path.
           checkCometImpl("SELECT * FROM l FULL OUTER JOIN r ON l._2 = r._2")
+          // An inner join with a condition filters its pairs before it materializes them, also
+          // when the projection leaves out the columns only the condition reads.
+          for (cond <- Seq("l._3 < r._3 + 200", "l._2 <> r._2", "r._3 % 3 = 0")) {
+            checkCometImpl(s"SELECT * FROM l JOIN r ON l._1 = r._1 AND $cond")
+            checkCometImpl(s"SELECT l._1, r._2 FROM l JOIN r ON l._1 = r._1 AND $cond")
+          }
+          // Other joins with a condition keep DataFusion's operator.
+          val (_, plan) = checkSparkAnswerAndOperator(
+            sql("SELECT * FROM l LEFT OUTER JOIN r ON l._1 = r._1 AND l._3 < r._3 + 200"),
+            Seq(classOf[CometSortMergeJoinExec]))
+          val joins = collect(plan) { case join: CometSortMergeJoinExec => join }
+          assert(joins.nonEmpty)
+          joins.foreach(join => assert(!join.nativeOp.getSortMergeJoin.getCometImpl))
         }
       }
     }

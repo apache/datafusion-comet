@@ -24,15 +24,17 @@ use arrow::compute::{concat_batches, SortOptions};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::row::{RowConverter, SortField};
 use arrow::util::display::array_value_to_string;
-use datafusion::common::{JoinType, NullEquality, Result};
+use datafusion::common::{JoinSide, JoinType, NullEquality, Result, ScalarValue};
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::memory_pool::{
     FairSpillPool, GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReservation,
 };
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use datafusion::physical_expr::expressions::Column;
+use datafusion::logical_expr::Operator;
+use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
 use datafusion::physical_expr::{LexOrdering, PhysicalExprRef, PhysicalSortExpr};
+use datafusion::physical_plan::joins::utils::{ColumnIndex, JoinFilter};
 use datafusion::physical_plan::joins::SortMergeJoinExec;
 use datafusion::physical_plan::{collect, ExecutionPlan};
 use datafusion::prelude::{SessionConfig, SessionContext};
@@ -909,4 +911,275 @@ async fn skips_bytes_behind_null_values() -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// A join filter over `columns` of the inputs (side, index), as `expression` builds it from the
+/// columns of the filter's own schema.
+fn join_filter(
+    columns: &[(JoinSide, usize)],
+    expression: impl FnOnce(&[PhysicalExprRef]) -> PhysicalExprRef,
+) -> JoinFilter {
+    let (l, r) = (schema("l"), schema("r"));
+    let fields: Vec<Field> = columns
+        .iter()
+        .map(|&(side, i)| match side {
+            JoinSide::Left => l.field(i).clone(),
+            _ => r.field(i).clone(),
+        })
+        .collect();
+    let inputs: Vec<PhysicalExprRef> = fields
+        .iter()
+        .enumerate()
+        .map(|(i, f)| Arc::new(Column::new(f.name(), i)) as PhysicalExprRef)
+        .collect();
+    let column_indices = columns
+        .iter()
+        .map(|&(side, index)| ColumnIndex { index, side })
+        .collect();
+    JoinFilter::new(
+        expression(&inputs),
+        column_indices,
+        Arc::new(Schema::new(fields)),
+    )
+}
+
+fn binary(l: &PhysicalExprRef, op: Operator, r: PhysicalExprRef) -> PhysicalExprRef {
+    Arc::new(BinaryExpr::new(Arc::clone(l), op, r))
+}
+
+fn lit(v: ScalarValue) -> PhysicalExprRef {
+    Arc::new(Literal::new(v))
+}
+
+/// Filters of each kind: on both inputs, on one input, keeping about half or few of the pairs,
+/// on nullable columns whose nulls fail, on strings, and on no column at all.
+fn filters() -> Vec<(&'static str, JoinFilter)> {
+    use JoinSide::{Left, Right};
+    vec![
+        (
+            "l_v < r_v",
+            join_filter(&[(Left, 2), (Right, 2)], |c| {
+                binary(&c[0], Operator::Lt, Arc::clone(&c[1]))
+            }),
+        ),
+        (
+            "(l_v + r_v) % 7 = 0",
+            join_filter(&[(Left, 2), (Right, 2)], |c| {
+                let sum = binary(&c[0], Operator::Plus, Arc::clone(&c[1]));
+                let rem = binary(&sum, Operator::Modulo, lit(ScalarValue::Int64(Some(7))));
+                binary(&rem, Operator::Eq, lit(ScalarValue::Int64(Some(0))))
+            }),
+        ),
+        (
+            "r_v % 3 = 1",
+            join_filter(&[(Right, 2)], |c| {
+                let rem = binary(&c[0], Operator::Modulo, lit(ScalarValue::Int64(Some(3))));
+                binary(&rem, Operator::Eq, lit(ScalarValue::Int64(Some(1))))
+            }),
+        ),
+        (
+            "l_k1 < r_k1 + 2",
+            join_filter(&[(Left, 0), (Right, 0)], |c| {
+                let r = binary(&c[1], Operator::Plus, lit(ScalarValue::Int32(Some(2))));
+                binary(&c[0], Operator::Lt, r)
+            }),
+        ),
+        (
+            "l_k2 <> r_k2",
+            join_filter(&[(Left, 1), (Right, 1)], |c| {
+                binary(&c[0], Operator::NotEq, Arc::clone(&c[1]))
+            }),
+        ),
+        (
+            "false",
+            join_filter(&[], |_| lit(ScalarValue::Boolean(Some(false)))),
+        ),
+        (
+            "true",
+            join_filter(&[], |_| lit(ScalarValue::Boolean(Some(true)))),
+        ),
+    ]
+}
+
+async fn run_comet_filtered(
+    case: &Case,
+    filter: &JoinFilter,
+    projection: Option<&[usize]>,
+    ctx: Arc<datafusion::execution::TaskContext>,
+) -> Result<(Vec<RecordBatch>, Arc<CometSortMergeJoinExec>)> {
+    let join = Arc::new(
+        CometSortMergeJoinExec::try_new(
+            source(case.left.clone(), schema("l")),
+            source(case.right.clone(), schema("r")),
+            case.on(),
+            JoinType::Inner,
+            vec![SortOptions::default(); case.num_keys],
+        )?
+        .with_filter(Some(filter.clone()))?
+        .with_projection(projection.map(<[usize]>::to_vec))?,
+    );
+    let out = collect(Arc::clone(&join) as _, ctx).await?;
+    Ok((out, join))
+}
+
+async fn run_datafusion_filtered(case: &Case, filter: &JoinFilter) -> Result<Vec<RecordBatch>> {
+    let join = Arc::new(SortMergeJoinExec::try_new(
+        source(case.left.clone(), schema("l")),
+        source(case.right.clone(), schema("r")),
+        case.on(),
+        Some(filter.clone()),
+        JoinType::Inner,
+        vec![SortOptions::default(); case.num_keys],
+        NullEquality::NullEqualsNothing,
+    )?);
+    collect(join, context(8192, None)).await
+}
+
+#[tokio::test]
+async fn filtered_inner_matches_datafusion_on_random_inputs() -> Result<()> {
+    for seed in 0..120 {
+        let case = random_case(seed);
+        for (name, filter) in filters() {
+            let expected = sorted_rows(&run_datafusion_filtered(&case, &filter).await?);
+            for batch_size in [1, 3, 64, 8192] {
+                let (actual, _) =
+                    run_comet_filtered(&case, &filter, None, context(batch_size, None)).await?;
+                for b in &actual {
+                    assert!(b.num_rows() <= batch_size, "batch over batch_size");
+                }
+                assert_eq!(
+                    sorted_rows(&actual),
+                    expected,
+                    "seed {seed} filter {name} batch_size {batch_size}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A projection that leaves out the columns only the filter reads: the join holds them for the
+/// filter but does not emit them.
+#[tokio::test]
+async fn filtered_projection_matches_projected_join() -> Result<()> {
+    let projections: [&[usize]; 6] = [&[], &[0], &[1, 4], &[0, 3], &[3], &[0, 1, 3, 4]];
+    for seed in 0..60 {
+        let case = random_case(seed);
+        for (name, filter) in filters() {
+            let full = run_datafusion_filtered(&case, &filter).await?;
+            for projection in projections {
+                for batch_size in [1, 64] {
+                    let (actual, join) = run_comet_filtered(
+                        &case,
+                        &filter,
+                        Some(projection),
+                        context(batch_size, None),
+                    )
+                    .await?;
+                    for b in &actual {
+                        assert_eq!(b.schema(), join.schema());
+                    }
+                    assert_eq!(
+                        sorted_rows(&actual),
+                        project_rows(&full, projection),
+                        "seed {seed} filter {name} projection {projection:?} batch_size \
+                         {batch_size}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Key groups that spill under small pools, joined with a filter and a projection that leaves
+/// out the filter's columns.
+#[tokio::test]
+async fn filtered_matches_datafusion_under_small_pools() -> Result<()> {
+    let projection = [0, 3, 5];
+    let mut spilled = false;
+    for seed in 0..8 {
+        let mut rng = Rng(seed * 7919 + 1);
+        let distinct = 2 + rng.below(4);
+        let null_pct = rng.below(15);
+        let large = 2000 + rng.below(2000) as usize;
+        let small = 20 + rng.below(60) as usize;
+        let (left_rows, right_rows) = if seed % 2 == 0 {
+            (small, large)
+        } else {
+            (large, small)
+        };
+        let case = Case {
+            left: side(&mut rng, "l", left_rows, distinct, null_pct, 200),
+            right: side(&mut rng, "r", right_rows, distinct, null_pct, 200),
+            num_keys: 1,
+            key_cols: None,
+        };
+        for (name, filter) in filters() {
+            let expected =
+                project_rows(&run_datafusion_filtered(&case, &filter).await?, &projection);
+            for batch_size in [64, 1024] {
+                let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024));
+                let ctx = context(batch_size, Some(Arc::clone(&pool)));
+                let (actual, join) =
+                    run_comet_filtered(&case, &filter, Some(&projection), ctx).await?;
+                assert_eq!(
+                    sorted_rows(&actual),
+                    expected,
+                    "seed {seed} filter {name} batch_size {batch_size}"
+                );
+                drop(actual);
+                assert_eq!(pool.reserved(), 0, "seed {seed} filter {name}");
+                if join.metrics().unwrap().spill_count().unwrap_or(0) > 0 {
+                    spilled = true;
+                }
+            }
+        }
+    }
+    assert!(spilled, "no filtered join spilled");
+    Ok(())
+}
+
+/// A selective filter over a large key group: the pairs that pass are output in full batches,
+/// not in one small batch per filtered set of pairs.
+#[tokio::test]
+async fn filtered_output_fills_batches() -> Result<()> {
+    let mut rng = Rng(5);
+    let case = Case {
+        left: side(&mut rng, "l", 50, 1, 0, 7),
+        right: side(&mut rng, "r", 5000, 1, 0, 300),
+        num_keys: 1,
+        key_cols: None,
+    };
+    let filter = &filters()[1].1;
+    let batch_size = 64;
+    let (actual, _) = run_comet_filtered(&case, filter, None, context(batch_size, None)).await?;
+    let expected = run_datafusion_filtered(&case, filter).await?;
+    assert_eq!(sorted_rows(&actual), sorted_rows(&expected));
+    let rows: usize = actual.iter().map(|b| b.num_rows()).sum();
+    assert!(rows > 10 * batch_size, "{rows} rows pass");
+    let (last, full) = actual.split_last().unwrap();
+    assert!(full.iter().all(|b| b.num_rows() == batch_size));
+    assert!(last.num_rows() <= batch_size);
+    Ok(())
+}
+
+#[test]
+fn rejects_a_filter_outside_inner_joins() {
+    let mut rng = Rng(3);
+    let l = side(&mut rng, "l", 10, 3, 0, 4);
+    let r = side(&mut rng, "r", 10, 3, 0, 4);
+    let filter = filters().swap_remove(0).1;
+    for join_type in JOIN_TYPES {
+        let join = CometSortMergeJoinExec::try_new(
+            source(l.clone(), schema("l")),
+            source(r.clone(), schema("r")),
+            keys(1),
+            join_type,
+            vec![SortOptions::default()],
+        )
+        .unwrap()
+        .with_filter(Some(filter.clone()));
+        assert_eq!(join.is_ok(), join_type == JoinType::Inner, "{join_type}");
+    }
 }

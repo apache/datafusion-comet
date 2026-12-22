@@ -383,14 +383,17 @@ impl OperatorBuilder for SortMergeJoinBuilder {
 
         // The serde asks for Comet's operator only for joins it supports, so a join it cannot
         // build fails here rather than running DataFusion's operator unnoticed.
-        let join: Arc<dyn ExecutionPlan> = if join.comet_impl && join_params.join_filter.is_none() {
-            Arc::new(CometSortMergeJoinExec::try_new(
-                Arc::clone(&left),
-                Arc::clone(&right),
-                join_on,
-                join_params.join_type,
-                sort_options,
-            )?)
+        let join: Arc<dyn ExecutionPlan> = if join.comet_impl {
+            Arc::new(
+                CometSortMergeJoinExec::try_new(
+                    Arc::clone(&left),
+                    Arc::clone(&right),
+                    join_on,
+                    join_params.join_type,
+                    sort_options,
+                )?
+                .with_filter(join_params.join_filter)?,
+            )
         } else {
             Arc::new(SortMergeJoinExec::try_new(
                 Arc::clone(&left),
