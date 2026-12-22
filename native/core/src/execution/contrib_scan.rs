@@ -17,9 +17,15 @@
 
 //! Native leaf scans linked by distributions that embed Comet as an rlib.
 //!
-//! The distribution links core and its readers into one JNI library. Both the
-//! driver and the executor load that library and install the same providers.
-//! Providers must use the same DataFusion execution plan types as core.
+//! This experimental Rust API can change between releases. Pin Comet to a Git
+//! revision and build providers against the same DataFusion types as core.
+//!
+//! Comet checks its built-in Delta handlers first. They match type URL suffixes
+//! and can use Comet's private physical planner to prepare files and object stores.
+//! A registered provider matches the exact type URL and receives only the payload
+//! bytes at planning time. Its plan can access Comet's session configuration,
+//! object store registry and memory pool through the DataFusion `TaskContext`
+//! passed to `ExecutionPlan::execute`.
 
 use std::sync::{Arc, OnceLock};
 
@@ -42,8 +48,17 @@ pub struct NativeScanProvider {
 
 static PROVIDERS: OnceLock<&'static [NativeScanProvider]> = OnceLock::new();
 
-/// Install all providers once when the native library loads, before Spark queries
-/// its capabilities. A second installation or duplicate type URL is rejected.
+/// Install all providers once from the distribution's `JNI_OnLoad` entry point.
+/// Comet does not define that entry point. Return `JNI_ERR` if installation fails
+/// and keep panics inside the JNI boundary. Unwrapping an error can abort the JVM.
+///
+/// Load the same library on the driver and every executor. Once the driver has
+/// selected a scan, an executor missing its provider fails the task. Spark cannot
+/// fall back to the connector at that point.
+///
+/// # Errors
+///
+/// Returns an error on a second installation or a duplicate type URL.
 pub fn install(providers: &'static [NativeScanProvider]) -> Result<()> {
     for (i, provider) in providers.iter().enumerate() {
         if providers[..i]

@@ -31,7 +31,8 @@ include = [
     "Cargo.toml",
 ]
 
-# this crate is used in the Spark plugin and does not contain public Rust APIs so we do not publish this crate
+# Distributions embedding the experimental Rust scan API pin a Git revision.
+# We ship the Spark plugin and do not publish this crate to crates.io.
 publish = false
 
 [dependencies]
