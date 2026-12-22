@@ -48,6 +48,7 @@ use datafusion::logical_expr::{
     Volatility,
 };
 use datafusion::physical_plan::ColumnarValue;
+use datafusion_spark::function::string::concat_ws::SparkConcatWs;
 use std::fmt::Debug;
 use std::sync::Arc;
 
@@ -125,9 +126,8 @@ pub fn create_comet_physical_fun_with_eval_mode(
 ) -> Result<Arc<ScalarUDF>, DataFusionError> {
     let fail_on_error = fail_on_error.unwrap_or(false);
     match fun_name {
-        "spark_concat_ws" => Ok(Arc::new(ScalarUDF::new_from_impl(
-            crate::string_funcs::CometConcatWs::default(),
-        ))),
+        // Registering SparkConcatWs as `concat_ws` would replace DataFusion's string-only path.
+        "spark_concat_ws" => Ok(Arc::new(ScalarUDF::new_from_impl(SparkConcatWs::default()))),
         "ceil" => {
             make_comet_scalar_udf!("ceil", spark_ceil, data_type)
         }
