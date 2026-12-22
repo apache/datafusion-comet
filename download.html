@@ -484,23 +484,23 @@ under the License.
 <h1>Download<a class="headerlink" href="#download" title="Link to this heading">#</a></h1>
 <p>Apache DataFusion Comet is released as source code. The official release is the source tarball below; the
 Maven Central jars and any other binaries are a convenience and are not the release itself.</p>
-<p>The current stable release is <strong>1.3.0</strong>.</p>
+<p>The current stable release is <strong>1.2.0</strong>.</p>
 <section id="source-release">
 <h2>Source Release<a class="headerlink" href="#source-release" title="Link to this heading">#</a></h2>
 <p>Download the source tarball from a mirror, and fetch the signature and checksum files directly from
 <code class="docutils literal notranslate"><span class="pre">downloads.apache.org</span></code>, never from a mirror:</p>
 <ul class="simple">
-<li><p><a class="reference external" href="https://www.apache.org/dyn/closer.lua/datafusion/datafusion-comet-1.3.0/apache-datafusion-comet-1.3.0.tar.gz?action=download">apache-datafusion-comet-1.3.0.tar.gz</a>
+<li><p><a class="reference external" href="https://www.apache.org/dyn/closer.lua/datafusion/datafusion-comet-1.2.0/apache-datafusion-comet-1.2.0.tar.gz?action=download">apache-datafusion-comet-1.2.0.tar.gz</a>
 (mirror)</p></li>
-<li><p><a class="reference external" href="https://downloads.apache.org/datafusion/datafusion-comet-1.3.0/apache-datafusion-comet-1.3.0.tar.gz.asc">apache-datafusion-comet-1.3.0.tar.gz.asc</a>
+<li><p><a class="reference external" href="https://downloads.apache.org/datafusion/datafusion-comet-1.2.0/apache-datafusion-comet-1.2.0.tar.gz.asc">apache-datafusion-comet-1.2.0.tar.gz.asc</a>
 (PGP signature)</p></li>
-<li><p><a class="reference external" href="https://downloads.apache.org/datafusion/datafusion-comet-1.3.0/apache-datafusion-comet-1.3.0.tar.gz.sha256">apache-datafusion-comet-1.3.0.tar.gz.sha256</a>
+<li><p><a class="reference external" href="https://downloads.apache.org/datafusion/datafusion-comet-1.2.0/apache-datafusion-comet-1.2.0.tar.gz.sha256">apache-datafusion-comet-1.2.0.tar.gz.sha256</a>
 and
-<a class="reference external" href="https://downloads.apache.org/datafusion/datafusion-comet-1.3.0/apache-datafusion-comet-1.3.0.tar.gz.sha512">apache-datafusion-comet-1.3.0.tar.gz.sha512</a>
+<a class="reference external" href="https://downloads.apache.org/datafusion/datafusion-comet-1.2.0/apache-datafusion-comet-1.2.0.tar.gz.sha512">apache-datafusion-comet-1.2.0.tar.gz.sha512</a>
 (checksums)</p></li>
 <li><p><a class="reference external" href="https://downloads.apache.org/datafusion/KEYS">KEYS</a> (the public keys of the release managers)</p></li>
 </ul>
-<p>To build Comet from the tarball, see <a class="reference internal" href="user-guide/1.3/source.html"><span class="std std-doc">Building Comet From Source</span></a>.</p>
+<p>To build Comet from the tarball, see <a class="reference internal" href="user-guide/1.2/source.html"><span class="std std-doc">Building Comet From Source</span></a>.</p>
 </section>
 <section id="verify-the-download">
 <h2>Verify the Download<a class="headerlink" href="#verify-the-download" title="Link to this heading">#</a></h2>
@@ -508,11 +508,11 @@ and
 <p>Import the release keys and check the signature:</p>
 <div class="highlight-console notranslate"><div class="highlight"><pre><span></span><span class="go">curl -O https://downloads.apache.org/datafusion/KEYS</span>
 <span class="go">gpg --import KEYS</span>
-<span class="go">gpg --verify apache-datafusion-comet-1.3.0.tar.gz.asc apache-datafusion-comet-1.3.0.tar.gz</span>
+<span class="go">gpg --verify apache-datafusion-comet-1.2.0.tar.gz.asc apache-datafusion-comet-1.2.0.tar.gz</span>
 </pre></div>
 </div>
 <p>Check the SHA-512 checksum. This prints <code class="docutils literal notranslate"><span class="pre">OK</span></code> when the file matches:</p>
-<div class="highlight-console notranslate"><div class="highlight"><pre><span></span><span class="go">shasum -a 512 -c apache-datafusion-comet-1.3.0.tar.gz.sha512</span>
+<div class="highlight-console notranslate"><div class="highlight"><pre><span></span><span class="go">shasum -a 512 -c apache-datafusion-comet-1.2.0.tar.gz.sha512</span>
 </pre></div>
 </div>
 <p>See the ASF page on <a class="reference external" href="https://www.apache.org/info/verification.html">verifying a release</a> for more detail.</p>
@@ -521,7 +521,7 @@ and
 <h2>Maven Central<a class="headerlink" href="#maven-central" title="Link to this heading">#</a></h2>
 <p>Comet jars for each supported Spark and Scala version are also published to
 <a class="reference external" href="https://repo1.maven.org/maven2/org/apache/datafusion/">Maven Central</a>. They are a convenience for
-users. See the <a class="reference internal" href="user-guide/1.3/installation.html"><span class="std std-doc">installation guide</span></a> for the jar to use with your Spark
+users. See the <a class="reference internal" href="user-guide/1.2/installation.html"><span class="std std-doc">installation guide</span></a> for the jar to use with your Spark
 version.</p>
 </section>
 <section id="older-releases">
