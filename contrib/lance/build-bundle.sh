@@ -39,41 +39,53 @@ trap 'rm -rf "$stage"' EXIT
 
 git clone -q --shared --no-checkout -- "$repo" "$stage/comet"
 cd "$stage/comet"
+upstream=https://github.com/apache/datafusion-comet.git
 tag="refs/tags/$COMET_RELEASE"
 if ! git show-ref --verify --quiet "$tag"; then
-  git fetch --no-tags https://github.com/apache/datafusion-comet.git "$tag:$tag"
+  git fetch --no-tags "$upstream" "$tag:$tag"
 fi
 if [[ $(git rev-parse "$tag^{commit}") != "$COMET_REV" ]]; then
   echo "Comet tag $COMET_RELEASE does not resolve to pinned commit $COMET_REV" >&2
   exit 1
 fi
 git checkout -q --detach "$COMET_REV"
+
+# RC1 predates the registry. Use the exact core changes from #8039 until a
+# release includes them. One line of context accommodates RC1's extra handler.
+if ! git cat-file -e "$REGISTRY_BASE" || ! git cat-file -e "$REGISTRY_REV"; then
+  git fetch --no-tags --depth=1 "$upstream" "$REGISTRY_BASE" "$REGISTRY_REV"
+fi
+git diff --unified=1 "$REGISTRY_BASE" "$REGISTRY_REV" -- native/core/src | git apply
+
 cp "$bundle/pom.xml" contrib/lance/
-mkdir -p contrib/lance/spark contrib/lance/bundle
+mkdir -p contrib/lance/{spark,bundle,reader}
 cp "$bundle/bundle/pom.xml" contrib/lance/bundle/
-cp "$bundle/spark/pom.xml" contrib/lance/spark/
-cp -R "$bundle/spark/src" contrib/lance/spark/
-cp -R "$bundle/reader/." contrib/lance/native/
-cp "$bundle/Cargo.lock" native/Cargo.lock
+cp -R "$bundle/spark/pom.xml" "$bundle/spark/src" contrib/lance/spark/
+cp -R "$bundle/reader/Cargo.toml" "$bundle/reader/src" "$bundle/Cargo.lock" contrib/lance/reader/
 for patch in "$bundle"/patches/*.patch; do
   git apply "$patch"
 done
 
-args=(build --locked -p datafusion-comet --features contrib-lance)
+args=(build --locked)
 if [[ $profile == release ]]; then args+=(--release); fi
-(cd native && cargo "${args[@]}")
+(cd contrib/lance/reader && cargo "${args[@]}")
 
-jni="$CARGO_TARGET_DIR/$profile"
+# Package the library that registers the reader, not Cargo's core-only libcomet.
 case "$(uname -s)" in
-  Darwin) lib=libcomet.dylib ;;
-  Linux) lib=libcomet.so ;;
+  Darwin) suffix=dylib ;;
+  Linux) suffix=so ;;
   *) echo "Unsupported native bundle platform: $(uname -s)" >&2; exit 1 ;;
 esac
+lib="libcomet.$suffix"
+reader="$CARGO_TARGET_DIR/$profile/libcomet_lance.$suffix"
+jni="$stage/jni"
+mkdir "$jni"
+cp "$reader" "$jni/$lib"
 ./mvnw -B -f contrib/lance/pom.xml package -Pspark-4.1 -Drevision="$BUNDLE_VERSION" \
   '-Dcomet.arrow.relocation.exclude=org/apache/arrow/**' -Djni.dir="$jni" -Dmaven.test.skip=true
 jar="contrib/lance/bundle/target/comet-lance-4.1_2.13-$BUNDLE_VERSION.jar"
 entry=$(unzip -Z1 "$jar" | awk -v lib="$lib" '$0 ~ "^org/apache/comet/[^/]+/[^/]+/" lib "$" {print}')
-unzip -p "$jar" "$entry" | cmp - "$jni/$lib"
+unzip -p "$jar" "$entry" | cmp - "$reader"
 artifact="$out/${jar##*/}"
 mv "$jar" "$artifact"
 echo "Built $artifact"

@@ -42,12 +42,20 @@ Lance Spark 0.9.0 on both driver and executors. The output is
 It contains the native library for the build platform. Both debug and release
 builds write to this path.
 
-The script copies the driver sources and POM into a temporary checkout of the
-release candidate. [The release patch](patches/release-reader.patch) sets the
-Maven parent to `1.3.0`, the version declared by that tag, and makes the bundled
-`libcomet` advertise `lance-reader`. Both main and the release candidate use
-`PartitionPlanData.wrap(perPartitionData)`, so the Scala sources compile unchanged.
-If any patch fails to apply, the build stops.
+Comet 1.3.0-rc1 predates the [scan registry](https://github.com/apache/datafusion-comet/pull/8039).
+The build applies the registry's pinned Rust changes to a temporary checkout of
+RC1. [The version pins](versions.env) identify the release, the registry's base
+and its revision. The script fetches missing commits from Apache's repository.
+The [driver patch](patches/release-reader.patch) sets the Maven parent to
+`1.3.0`, the version declared by RC1. The Scala sources compile unchanged.
+
+The reader crate links Comet as an `rlib` and produces the JNI library that the
+bundle packages as `libcomet`. Its `JNI_OnLoad` registers the Lance type URL,
+the `lance-reader` capability and the scan planner together. On the driver,
+Comet checks that capability before replacing a scan. On each executor, the
+registry routes the scan payload to the Lance planner by its exact type URL.
+Load the same bundle on all nodes. If an executor loads a library without the
+provider after the driver has selected the scan, the task fails.
 
 CI compiles the driver against main and tests fallback when the reader is absent.
 After updating the driver, rebuild the bundle and run the Spark job below to

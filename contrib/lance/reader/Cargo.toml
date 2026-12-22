@@ -25,9 +25,13 @@ publish = false
 license = "Apache-2.0"
 
 [lib]
-crate-type = ["rlib"]
+name = "comet_lance"
+crate-type = ["cdylib"]
 
 [dependencies]
+comet = { package = "datafusion-comet", path = "../../../native/core" }
+jni = "0.22.4"
+prost = "0.14"
 datafusion = { version = "55.2.0", default-features = false }
 datafusion-comet-proto = { path = "../../../native/proto" }
 async-stream = "0.3"

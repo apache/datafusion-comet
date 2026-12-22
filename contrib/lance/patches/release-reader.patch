@@ -16,13 +16,6 @@
 # specific language governing permissions and limitations
 # under the License.
 
-diff --git a/native/core/src/lib.rs b/native/core/src/lib.rs
---- a/native/core/src/lib.rs
-+++ b/native/core/src/lib.rs
-@@ -225,2 +225,3 @@
-     match feature {
-+        "lance-reader" => cfg!(feature = "contrib-lance"),
-         "jemalloc" => cfg!(feature = "jemalloc"),
 diff --git a/contrib/lance/spark/pom.xml b/contrib/lance/spark/pom.xml
 --- a/contrib/lance/spark/pom.xml
 +++ b/contrib/lance/spark/pom.xml

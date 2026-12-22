@@ -18,10 +18,11 @@
 use std::fmt::{self, Formatter};
 use std::sync::Arc;
 
+use comet::execution::contrib_scan;
 use datafusion::arrow::{
     array::{Array, ArrayRef, AsArray, Int64Array, RecordBatch},
     compute::cast,
-    datatypes::{DataType, SchemaRef, UInt64Type},
+    datatypes::{DataType, UInt64Type},
 };
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result};
@@ -32,25 +33,30 @@ use datafusion::physical_plan::{
     stream::RecordBatchStreamAdapter,
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
 };
-use datafusion_comet_proto::spark_operator::{LanceScanCommon, LanceScanPartition};
+use datafusion_comet_proto::spark_operator::{LanceScan, LanceScanCommon};
 use futures::TryStreamExt;
 use lance::dataset::builder::DatasetBuilder;
 use lance::io::RecordBatchStream;
+use prost::Message;
 
-pub fn plan_lance_scan(
-    common: &LanceScanCommon,
-    partition: &LanceScanPartition,
-    output_schema: &SchemaRef,
-) -> Result<Arc<dyn ExecutionPlan>> {
+pub(super) fn plan_lance_scan(payload: &[u8]) -> Result<Arc<dyn ExecutionPlan>> {
+    let scan = LanceScan::decode(payload).map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let common = scan
+        .common
+        .ok_or_else(|| DataFusionError::Plan("Missing Lance scan data".into()))?;
+    let partition = scan
+        .partition
+        .ok_or_else(|| DataFusionError::Plan("Missing Lance partition".into()))?;
+    let output_schema = contrib_scan::output_schema(&common.projected_schema)?;
     let properties = PlanProperties::new(
-        EquivalenceProperties::new(output_schema.clone()),
+        EquivalenceProperties::new(output_schema),
         Partitioning::UnknownPartitioning(1),
         EmissionType::Incremental,
         Boundedness::Bounded,
     );
     Ok(Arc::new(LanceScanExec {
-        common: common.clone(),
-        fragments: partition.fragment_ids.clone(),
+        common,
+        fragments: partition.fragment_ids,
         properties: Arc::new(properties),
     }))
 }

@@ -15,4 +15,23 @@
 // specific language governing permissions and limitations
 // under the License.
 
-pub mod planner;
+mod planner;
+
+use std::ffi::c_void;
+
+use comet::execution::contrib_scan::{self, NativeScanProvider};
+use jni::sys::{jint, JavaVM, JNI_ERR, JNI_VERSION_1_8};
+
+static SCANS: &[NativeScanProvider] = &[NativeScanProvider {
+    type_url: "type.googleapis.com/comet.contrib.lance.LanceScan",
+    capabilities: &["lance-reader"],
+    plan: planner::plan_lance_scan,
+}];
+
+#[no_mangle]
+pub extern "system" fn JNI_OnLoad(_vm: *mut JavaVM, _reserved: *mut c_void) -> jint {
+    match std::panic::catch_unwind(|| contrib_scan::install(SCANS)) {
+        Ok(Ok(())) => JNI_VERSION_1_8,
+        _ => JNI_ERR,
+    }
+}
