@@ -245,3 +245,16 @@ SELECT n, array_intersect(transform(sequence(1, n), x -> sequence(1, x)), array(
 -- struct.
 query expect_native(array_intersect)
 SELECT n, array_intersect(transform(sequence(1, n), x -> named_struct('a', x)), array(named_struct('a', v), named_struct('a', 2), NULL)), array_intersect(array(named_struct('a', v), named_struct('a', 2)), transform(sequence(1, n), x -> named_struct('a', x))) FROM test_array_intersect_nullability
+
+-- A non-null sibling through coalesce, so a native consumer sees the result next to an array
+-- whose elements are declared not null. The first query has operands of one type, the second
+-- mixes the two.
+query expect_native(array_intersect)
+SELECT n, coalesce(array_intersect(sequence(1, n), sequence(1, 2)), sequence(1, n)), coalesce(array_intersect(sequence(1, n), array(v, 2)), sequence(1, n)) FROM test_array_intersect_nullability
+
+-- Date arrays: sequence() of dates declares its elements not null.
+query expect_native(array_intersect)
+SELECT n, array_intersect(sequence(DATE'2024-01-01', date_add(DATE'2024-01-01', n)), array(DATE'2024-01-02', CAST(NULL AS DATE))), array_intersect(array(date_add(DATE'2024-01-01', v), CAST(NULL AS DATE)), sequence(DATE'2024-01-01', date_add(DATE'2024-01-01', n))) FROM test_array_intersect_nullability
+
+query expect_native(array_intersect)
+SELECT n, array_intersect(transform(sequence(1, n), x -> sequence(DATE'2024-01-01', date_add(DATE'2024-01-01', x))), array(array(DATE'2024-01-01', DATE'2024-01-02'), array(CAST(NULL AS DATE)))) FROM test_array_intersect_nullability

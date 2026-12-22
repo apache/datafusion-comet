@@ -90,3 +90,16 @@ SELECT n, array_except(transform(sequence(1, n), x -> sequence(1, x)), array(arr
 -- Spark when the struct fields differ in nullability.
 query expect_fallback(data type not supported)
 SELECT n, array_except(transform(sequence(1, n), x -> named_struct('a', x)), array(named_struct('a', v), named_struct('a', 2), NULL)), array_except(array(named_struct('a', v), named_struct('a', 2)), transform(sequence(1, n), x -> named_struct('a', x))) FROM test_array_except_nullability
+
+-- A non-null sibling through coalesce, so a native consumer sees the result next to an array
+-- whose elements are declared not null. The first query has operands of one type, the second
+-- mixes the two.
+query expect_native(array_except)
+SELECT n, coalesce(array_except(sequence(1, n), sequence(1, 2)), sequence(1, n)), coalesce(array_except(sequence(1, n), array(v, 2)), sequence(1, n)) FROM test_array_except_nullability
+
+-- Date arrays: sequence() of dates declares its elements not null.
+query expect_native(array_except)
+SELECT n, array_except(sequence(DATE'2024-01-01', date_add(DATE'2024-01-01', n)), array(DATE'2024-01-02', CAST(NULL AS DATE))), array_except(array(date_add(DATE'2024-01-01', v), CAST(NULL AS DATE)), sequence(DATE'2024-01-01', date_add(DATE'2024-01-01', n))) FROM test_array_except_nullability
+
+query expect_native(array_except)
+SELECT n, array_except(transform(sequence(1, n), x -> sequence(DATE'2024-01-01', date_add(DATE'2024-01-01', x))), array(array(DATE'2024-01-01', DATE'2024-01-02'), array(CAST(NULL AS DATE)))) FROM test_array_except_nullability
