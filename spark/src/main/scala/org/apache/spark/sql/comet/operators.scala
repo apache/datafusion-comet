@@ -3962,7 +3962,7 @@ object CometSortMergeJoinExec extends CometOperatorSerde[SortMergeJoinExec] {
           CometConf.COMET_EXEC_SORT_MERGE_JOIN_RIGHT_KEY_REDUCTION_ENABLED.get(join.conf) &&
             join.joinType == LeftSemi && join.condition.isEmpty && canReduceRightKey(join))
         .setCometImpl(CometConf.COMET_EXEC_SORT_MERGE_JOIN_COMET_IMPL_ENABLED.get(join.conf) &&
-          join.condition.isEmpty)
+          (join.condition.isEmpty || join.joinType == Inner))
         .addAllSortOptions(sortOptions.map(_.get).asJava)
         .addAllLeftJoinKeys(leftKeys.map(_.get).asJava)
         .addAllRightJoinKeys(rightKeys.map(_.get).asJava)

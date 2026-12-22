@@ -35,9 +35,11 @@
 //! those columns once its keys are encoded, so neither the held batches, the spilled key groups
 //! nor the output carry the others.
 //!
-//! Only joins without a filter are supported. Without a filter a key group either matches a
+//! Only inner joins take a join filter, which drops pairs before they are materialized (see the
+//! `filter` module). The other joins have none: without a filter a key group either matches a
 //! streamed row entirely or not at all, so no per-row match state is needed.
 
+mod filter;
 mod keys;
 mod output;
 mod spill;
@@ -60,22 +62,25 @@ use datafusion::physical_expr::{
     add_offset_to_expr, PhysicalExpr, PhysicalExprRef, PhysicalSortExpr,
 };
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
-use datafusion::physical_plan::joins::utils::{build_join_schema, check_join_is_valid};
+use datafusion::physical_plan::joins::utils::{build_join_schema, check_join_is_valid, JoinFilter};
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
     PlanProperties, SendableRecordBatchStream,
 };
 
+use filter::{FilterColumn, PairFilter};
 use keys::KeyEncoder;
 use stream::is_supported_join_type;
 
-/// Sort-merge join on equal keys, without a join filter. See the module documentation.
+/// Sort-merge join on equal keys, with a join filter only for inner joins. See the module
+/// documentation.
 #[derive(Debug)]
 pub struct CometSortMergeJoinExec {
     left: Arc<dyn ExecutionPlan>,
     right: Arc<dyn ExecutionPlan>,
     on: Vec<(PhysicalExprRef, PhysicalExprRef)>,
+    filter: Option<JoinFilter>,
     join_type: JoinType,
     sort_options: Vec<SortOptions>,
     /// Ascending indices of the join schema's columns that the join emits.
@@ -136,6 +141,7 @@ impl CometSortMergeJoinExec {
             left,
             right,
             on,
+            filter: None,
             join_type,
             sort_options,
             projection: None,
@@ -144,6 +150,47 @@ impl CometSortMergeJoinExec {
             metrics: ExecutionPlanMetricsSet::new(),
             cache,
         })
+    }
+
+    /// Keeps only the pairs for which `filter` is true. Only inner joins take a filter.
+    pub fn with_filter(mut self, filter: Option<JoinFilter>) -> Result<Self> {
+        if let Some(f) = &filter {
+            if self.join_type != JoinType::Inner {
+                return plan_err!(
+                    "CometSortMergeJoinExec supports a join filter only in inner joins, not {} \
+                     joins",
+                    self.join_type
+                );
+            }
+            let left_len = self.left.schema().fields().len();
+            let right_len = self.right.schema().fields().len();
+            for c in f.column_indices() {
+                let len = match c.side {
+                    JoinSide::Left => left_len,
+                    JoinSide::Right => right_len,
+                    JoinSide::None => {
+                        return plan_err!("CometSortMergeJoinExec join filter reads no input")
+                    }
+                };
+                if c.index >= len {
+                    return plan_err!(
+                        "CometSortMergeJoinExec join filter column {} of the {} input is out of \
+                         range",
+                        c.index,
+                        c.side
+                    );
+                }
+            }
+            if f.column_indices().len() != f.schema().fields().len() {
+                return plan_err!(
+                    "CometSortMergeJoinExec join filter has {} columns but a schema of {} fields",
+                    f.column_indices().len(),
+                    f.schema().fields().len()
+                );
+            }
+        }
+        self.filter = filter;
+        Ok(self)
     }
 
     /// Emits only the columns of the join schema at `projection`, which must ascend.
@@ -184,14 +231,16 @@ impl CometSortMergeJoinExec {
             self.join_type,
             self.sort_options.clone(),
         )?
+        .with_filter(self.filter.clone())?
         .with_projection(Some(projection))
     }
 
-    /// The columns of each input that the join emits, as `(left, right)`.
-    fn input_columns(&self) -> (Option<Vec<usize>>, Option<Vec<usize>>) {
+    /// The columns of each input that the join keeps and emits, as `(left, right)`: the columns
+    /// it emits, plus those only the filter reads.
+    fn input_columns(&self) -> (InputColumns, InputColumns) {
         let left_len = self.left.schema().fields().len();
         let emits_right = !matches!(self.join_type, JoinType::LeftSemi | JoinType::LeftAnti);
-        match &self.projection {
+        let (left, right) = match &self.projection {
             None => (None, (!emits_right).then(Vec::new)),
             Some(p) => {
                 let left = p.iter().copied().filter(|&i| i < left_len).collect();
@@ -202,7 +251,43 @@ impl CometSortMergeJoinExec {
                     .collect();
                 (Some(left), Some(right))
             }
-        }
+        };
+        let filter_columns = |side: JoinSide| -> Vec<usize> {
+            self.filter
+                .iter()
+                .flat_map(|f| f.column_indices())
+                .filter(|c| c.side == side)
+                .map(|c| c.index)
+                .collect()
+        };
+        (
+            InputColumns::new(left, filter_columns(JoinSide::Left)),
+            InputColumns::new(right, filter_columns(JoinSide::Right)),
+        )
+    }
+
+    /// The join filter over the batches the join holds of each input.
+    fn pair_filter(&self, left: &InputColumns, right: &InputColumns) -> Option<PairFilter> {
+        let filter = self.filter.as_ref()?;
+        let streamed_is_left = Self::streamed_side(self.join_type) == JoinSide::Left;
+        let columns = filter
+            .column_indices()
+            .iter()
+            .map(|c| {
+                let is_left = c.side == JoinSide::Left;
+                let held = if is_left { left } else { right }.held_index(c.index);
+                if is_left == streamed_is_left {
+                    FilterColumn::Streamed(held)
+                } else {
+                    FilterColumn::Buffered(held)
+                }
+            })
+            .collect();
+        Some(PairFilter {
+            expression: Arc::clone(filter.expression()),
+            schema: Arc::clone(filter.schema()),
+            columns,
+        })
     }
 
     fn streamed_side(join_type: JoinType) -> JoinSide {
@@ -297,6 +382,56 @@ impl CometSortMergeJoinExec {
     }
 }
 
+/// The columns of one input that the join keeps once its keys are encoded, and the positions
+/// among them of the columns it emits.
+struct InputColumns {
+    /// Ascending, or `None` for all of them.
+    kept: Option<Vec<usize>>,
+    /// `None` when the join emits every kept column.
+    emit: Option<Vec<usize>>,
+}
+
+impl InputColumns {
+    /// `emitted` columns (ascending, `None` for all) and the columns the filter reads.
+    fn new(emitted: Option<Vec<usize>>, mut filter: Vec<usize>) -> Self {
+        let Some(emitted) = emitted else {
+            return Self {
+                kept: None,
+                emit: None,
+            };
+        };
+        filter.retain(|c| emitted.binary_search(c).is_err());
+        if filter.is_empty() {
+            return Self {
+                kept: Some(emitted),
+                emit: None,
+            };
+        }
+        let mut kept = emitted.clone();
+        kept.extend(filter);
+        kept.sort_unstable();
+        kept.dedup();
+        let emit = emitted
+            .iter()
+            .map(|c| kept.binary_search(c).expect("emitted columns are kept"))
+            .collect();
+        Self {
+            kept: Some(kept),
+            emit: Some(emit),
+        }
+    }
+
+    /// The index of input column `column` in the batches the join holds.
+    fn held_index(&self, column: usize) -> usize {
+        match &self.kept {
+            Some(kept) => kept
+                .binary_search(&column)
+                .expect("filter columns are kept"),
+            None => column,
+        }
+    }
+}
+
 impl DisplayAs for CometSortMergeJoinExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut Formatter) -> std::fmt::Result {
         let on = self
@@ -310,6 +445,9 @@ impl DisplayAs for CometSortMergeJoinExec {
             "CometSortMergeJoinExec: join_type={:?}, on=[{on}]",
             self.join_type
         )?;
+        if let Some(filter) = &self.filter {
+            write!(f, ", filter={filter}")?;
+        }
         if let Some(p) = &self.projection {
             let names = p
                 .iter()
@@ -348,6 +486,9 @@ impl ExecutionPlan for CometSortMergeJoinExec {
                 return Ok(TreeNodeRecursion::Stop);
             }
         }
+        if let Some(filter) = &self.filter {
+            return f(filter.expression());
+        }
         Ok(TreeNodeRecursion::Continue)
     }
 
@@ -366,6 +507,7 @@ impl ExecutionPlan for CometSortMergeJoinExec {
                 self.join_type,
                 self.sort_options.clone(),
             )?
+            .with_filter(self.filter.clone())?
             .with_projection(self.projection.clone())?,
         ))
     }
@@ -377,6 +519,7 @@ impl ExecutionPlan for CometSortMergeJoinExec {
     ) -> Result<SendableRecordBatchStream> {
         let (left_keys, right_keys): (Vec<_>, Vec<_>) = self.on.iter().cloned().unzip();
         let (left_columns, right_columns) = self.input_columns();
+        let filter = self.pair_filter(&left_columns, &right_columns);
         let left = self.left.execute(partition, Arc::clone(&context))?;
         let right = self.right.execute(partition, Arc::clone(&context))?;
         let reservation = MemoryConsumer::new(format!("CometSortMergeJoin[{partition}]"))
@@ -390,8 +533,11 @@ impl ExecutionPlan for CometSortMergeJoinExec {
             right,
             left_keys,
             right_keys,
-            left_columns,
-            right_columns,
+            left_columns: left_columns.kept,
+            right_columns: right_columns.kept,
+            left_emit: left_columns.emit,
+            right_emit: right_columns.emit,
+            filter,
             batch_size: context.session_config().batch_size(),
             reservation,
             context,

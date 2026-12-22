@@ -41,6 +41,7 @@ use arrow::datatypes::{ArrowNativeType, ArrowPrimitiveType, DataType, SchemaRef}
 use datafusion::common::{exec_err, Result};
 use datafusion::physical_plan::spill::get_record_batch_memory_size;
 
+use super::filter::{PairFilter, PendingPairs};
 use super::stream::{HeldBatch, MemTracker, Tracked};
 
 /// The slot of a reference to no row: the output takes nulls for that side.
@@ -63,7 +64,7 @@ const MIN_RUNS_TO_DECIDE: usize = 64;
 
 /// A run of output rows of one side.
 #[derive(Clone, Copy)]
-enum Run {
+pub(super) enum Run {
     /// Rows `start..start + len` of `slot`.
     Range { slot: u32, start: u32, len: u32 },
     /// Row `row` of `slot`, `len` times.
@@ -156,6 +157,13 @@ enum Rows {
     },
 }
 
+/// The columns one side of the output emits: their schema, and their indices in the batches the
+/// join holds of that side, or `None` when it emits every column it holds.
+pub(super) struct SideColumns {
+    pub schema: SchemaRef,
+    pub columns: Option<Vec<usize>>,
+}
+
 /// One side of the output in progress.
 struct SideOutput {
     /// The input batches the rows come from.
@@ -165,17 +173,61 @@ struct SideOutput {
     /// One row of nulls in this side's schema, as the interleave source of null rows.
     null_row: Option<Vec<ArrayRef>>,
     schema: SchemaRef,
+    columns: Option<Vec<usize>>,
     batch_size: usize,
 }
 
+/// Returns the slot of `batch` in `slots`, or `None` if adding it would exceed `MAX_SLOTS`.
+#[inline]
+pub(super) fn slot_of(slots: &mut Vec<Arc<HeldBatch>>, batch: &Arc<HeldBatch>) -> Option<u32> {
+    // Nearly every push is from the batch of the last slot. Keeping the search out of line
+    // keeps the per-pair callers small enough to inline.
+    match slots.last() {
+        Some(last) if Arc::ptr_eq(last, batch) => Some((slots.len() - 1) as u32),
+        _ => find_or_add_slot(slots, batch),
+    }
+}
+
+#[cold]
+fn find_or_add_slot(slots: &mut Vec<Arc<HeldBatch>>, batch: &Arc<HeldBatch>) -> Option<u32> {
+    if let Some(i) = slots.iter().rposition(|b| Arc::ptr_eq(b, batch)) {
+        return Some(i as u32);
+    }
+    if slots.len() == MAX_SLOTS {
+        return None;
+    }
+    slots.push(Arc::clone(batch));
+    Some((slots.len() - 1) as u32)
+}
+
+/// The rows of `runs` of `sources` as one array of `n` rows: copied when the runs are long enough,
+/// gathered otherwise. The runs have no nulls.
+pub(super) fn materialize_runs(
+    sources: &[&ArrayRef],
+    runs: &[Run],
+    n: usize,
+    data_type: &DataType,
+) -> Result<ArrayRef> {
+    if let [Run::Range { slot, start, len }] = runs {
+        return Ok(sources[*slot as usize].slice(*start as usize, *len as usize));
+    }
+    if n >= runs.len() * MIN_COPIED_RUN_LEN {
+        if let Some(column) = copy_runs(sources, runs, n)? {
+            return Ok(column);
+        }
+    }
+    Gather::from_runs(runs, n, sources.len()).column(sources, None, data_type)
+}
+
 impl SideOutput {
-    fn new(schema: SchemaRef, batch_size: usize) -> Self {
+    fn new(side: SideColumns, batch_size: usize) -> Self {
         Self {
             slots: Vec::with_capacity(MAX_SLOTS),
             rows: Rows::Runs(Vec::with_capacity(MIN_RUNS_TO_DECIDE)),
             num_rows: 0,
             null_row: None,
-            schema,
+            schema: side.schema,
+            columns: side.columns,
             batch_size,
         }
     }
@@ -183,24 +235,12 @@ impl SideOutput {
     /// Returns the slot of `batch`, or `None` if adding it would exceed `MAX_SLOTS`.
     #[inline]
     fn slot_of(&mut self, batch: &Arc<HeldBatch>) -> Option<u32> {
-        // Nearly every push is from the batch of the last slot. Keeping the search out of line
-        // keeps the per-pair callers small enough to inline.
-        match self.slots.last() {
-            Some(last) if Arc::ptr_eq(last, batch) => Some((self.slots.len() - 1) as u32),
-            _ => self.find_or_add_slot(batch),
-        }
+        slot_of(&mut self.slots, batch)
     }
 
-    #[cold]
-    fn find_or_add_slot(&mut self, batch: &Arc<HeldBatch>) -> Option<u32> {
-        if let Some(i) = self.slots.iter().rposition(|b| Arc::ptr_eq(b, batch)) {
-            return Some(i as u32);
-        }
-        if self.slots.len() == MAX_SLOTS {
-            return None;
-        }
-        self.slots.push(Arc::clone(batch));
-        Some((self.slots.len() - 1) as u32)
+    /// The index in the held batches of output column `column`.
+    fn held_column(&self, column: usize) -> usize {
+        self.columns.as_ref().map_or(column, |c| c[column])
     }
 
     /// Appends rows `rows` of `slot`. Extending the last run, or appending references once the
@@ -277,6 +317,31 @@ impl SideOutput {
         }
     }
 
+    /// Appends the rows `rows` of the slots `slot_map[slots[i]]`, as references.
+    fn push_refs(&mut self, slots: &[u32], slot_map: &[u32], rows: &[u32]) {
+        if let Rows::Runs(runs) = &self.rows {
+            let mut ref_slots = Vec::with_capacity(self.batch_size);
+            let mut ref_rows = Vec::with_capacity(self.batch_size);
+            for run in runs {
+                run.extend_refs(&mut ref_slots, &mut ref_rows);
+            }
+            self.rows = Rows::Refs {
+                slots: ref_slots,
+                rows: ref_rows,
+            };
+        }
+        let Rows::Refs {
+            slots: ref_slots,
+            rows: ref_rows,
+        } = &mut self.rows
+        else {
+            unreachable!("the side records references");
+        };
+        ref_slots.extend(slots.iter().map(|&s| slot_map[s as usize]));
+        ref_rows.extend_from_slice(rows);
+        self.num_rows += rows.len();
+    }
+
     /// Appends `run`, whose rows `num_rows` already counts, as a new run unless it merges with
     /// the last one, then switches to references if the runs are too short to copy.
     fn push_run(&mut self, run: Run) {
@@ -332,11 +397,13 @@ impl SideOutput {
                 .collect());
         }
         if let [Run::Range { slot, start, len }] = runs {
-            return Ok(self.slots[*slot as usize]
-                .batch
-                .columns()
-                .iter()
-                .map(|c| c.slice(*start as usize, *len as usize))
+            let batch = &self.slots[*slot as usize].batch;
+            return Ok((0..fields.len())
+                .map(|c| {
+                    batch
+                        .column(self.held_column(c))
+                        .slice(*start as usize, *len as usize)
+                })
                 .collect());
         }
         let num_columns = fields.len();
@@ -357,7 +424,8 @@ impl SideOutput {
     }
 
     fn sources(&self, column: usize) -> Vec<&ArrayRef> {
-        self.slots.iter().map(|b| b.batch.column(column)).collect()
+        let held = self.held_column(column);
+        self.slots.iter().map(|b| b.batch.column(held)).collect()
     }
 
     fn gather(&mut self, gather: &Gather, column: usize) -> Result<ArrayRef> {
@@ -760,34 +828,47 @@ pub(super) struct OutputBuilder {
     rows: usize,
     ready: VecDeque<(RecordBatch, Tracked)>,
     tracker: Arc<MemTracker>,
+    /// The pairs waiting for the join filter, if the join has one.
+    pending: Option<PendingPairs>,
 }
 
 impl OutputBuilder {
     pub fn new(
         schema: SchemaRef,
-        streamed_schema: SchemaRef,
-        buffered_schema: Option<SchemaRef>,
+        streamed: SideColumns,
+        buffered: Option<SideColumns>,
         streamed_is_left: bool,
         batch_size: usize,
         tracker: Arc<MemTracker>,
+        filter: Option<PairFilter>,
     ) -> Self {
         Self {
             schema,
             batch_size,
-            streamed: SideOutput::new(streamed_schema, batch_size),
-            buffered: buffered_schema.map(|s| SideOutput::new(s, batch_size)),
+            streamed: SideOutput::new(streamed, batch_size),
+            buffered: buffered.map(|s| SideOutput::new(s, batch_size)),
             streamed_is_left,
             rows: 0,
             ready: VecDeque::new(),
             tracker,
+            pending: filter.map(|f| PendingPairs::new(f, batch_size)),
         }
     }
 
-    pub fn is_full(&self) -> bool {
+    fn is_full(&self) -> bool {
         self.rows >= self.batch_size
     }
 
+    /// The pairs [`Self::push_pairs`] takes before the next output batch is ready, or, with a
+    /// filter, before the pending pairs are filtered.
     pub fn remaining(&self) -> usize {
+        match &self.pending {
+            Some(pending) => pending.remaining(),
+            None => self.output_remaining(),
+        }
+    }
+
+    fn output_remaining(&self) -> usize {
         self.batch_size.saturating_sub(self.rows)
     }
 
@@ -802,9 +883,12 @@ impl OutputBuilder {
 
     /// Streamed rows with no buffered row: the buffered columns are null.
     pub fn push_streamed(&mut self, batch: &Arc<HeldBatch>, mut rows: Range<usize>) -> Result<()> {
+        if self.pending.is_some() {
+            self.apply_filter()?;
+        }
         while !rows.is_empty() {
             let slot = self.streamed_slot(batch)?;
-            let n = rows.len().min(self.remaining());
+            let n = rows.len().min(self.output_remaining());
             self.streamed.push_range(slot, rows.start..rows.start + n);
             if let Some(b) = &mut self.buffered {
                 b.push_nulls(n);
@@ -817,9 +901,12 @@ impl OutputBuilder {
 
     /// Buffered rows with no streamed row: the streamed columns are null.
     pub fn push_buffered(&mut self, batch: &Arc<HeldBatch>, mut rows: Range<usize>) -> Result<()> {
+        if self.pending.is_some() {
+            self.apply_filter()?;
+        }
         while !rows.is_empty() {
             let slot = self.buffered_slot(batch)?;
-            let n = rows.len().min(self.remaining());
+            let n = rows.len().min(self.output_remaining());
             self.buffered
                 .as_mut()
                 .expect("buffered output")
@@ -834,8 +921,51 @@ impl OutputBuilder {
     /// The rows `streamed_rows × buffered_rows`, where one side is a single row: a streamed row
     /// with a range of buffered rows, or, as in an N:1 join, a range of streamed rows with one
     /// buffered row. The caller keeps the pairs within [`Self::remaining`] so a key group can
-    /// pause between output batches.
+    /// pause between output batches. With a filter, only the pairs that pass it are output.
     pub fn push_pairs(
+        &mut self,
+        streamed: &Arc<HeldBatch>,
+        streamed_rows: Range<usize>,
+        buffered: &Arc<HeldBatch>,
+        buffered_rows: Range<usize>,
+    ) -> Result<()> {
+        if self.pending.is_some() {
+            return self.push_pending_pairs(streamed, streamed_rows, buffered, buffered_rows);
+        }
+        self.push_output_pairs(streamed, streamed_rows, buffered, buffered_rows)
+    }
+
+    // Out of line, so that a join without a filter pushes its pairs as it did before filters.
+    #[inline(never)]
+    fn push_pending_pairs(
+        &mut self,
+        streamed: &Arc<HeldBatch>,
+        streamed_rows: Range<usize>,
+        buffered: &Arc<HeldBatch>,
+        buffered_rows: Range<usize>,
+    ) -> Result<()> {
+        let pending = self.pending.as_mut().expect("pending pairs");
+        debug_assert!(streamed_rows.len() * buffered_rows.len() <= pending.remaining().max(1));
+        if !pending.push(
+            streamed,
+            streamed_rows.clone(),
+            buffered,
+            buffered_rows.clone(),
+        ) {
+            self.apply_filter()?;
+            let pending = self.pending.as_mut().expect("pending pairs");
+            let pushed = pending.push(streamed, streamed_rows, buffered, buffered_rows);
+            debug_assert!(pushed, "no pending pairs leave free slots");
+        }
+        if self.pending.as_ref().is_some_and(PendingPairs::is_full) {
+            self.apply_filter()?;
+        }
+        Ok(())
+    }
+
+    // Runs once per output pair without a filter.
+    #[inline(always)]
+    fn push_output_pairs(
         &mut self,
         streamed: &Arc<HeldBatch>,
         streamed_rows: Range<usize>,
@@ -844,7 +974,7 @@ impl OutputBuilder {
     ) -> Result<()> {
         debug_assert!(streamed_rows.len() == 1 || buffered_rows.len() == 1);
         let n = streamed_rows.len() * buffered_rows.len();
-        debug_assert!(n <= self.remaining().max(1));
+        debug_assert!(n <= self.output_remaining().max(1));
         let (s, b) = self.pair_slots(streamed, buffered)?;
         let buffered_output = self.buffered.as_mut().expect("buffered output");
         if streamed_rows.len() == 1 {
@@ -857,14 +987,174 @@ impl OutputBuilder {
         self.add_rows(n)
     }
 
+    /// Filters the pending pairs and outputs the ones that pass.
+    #[inline(never)]
+    fn apply_filter(&mut self) -> Result<()> {
+        let Some(mut pending) = self.pending.take() else {
+            return Ok(());
+        };
+        let result = self.push_passing(&pending);
+        pending.clear();
+        self.pending = Some(pending);
+        result
+    }
+
+    fn push_passing(&mut self, pending: &PendingPairs) -> Result<()> {
+        if pending.runs.is_empty() {
+            return Ok(());
+        }
+        let passing = pending.evaluate()?;
+        if pending.num_pairs() < pending.runs.len() * MIN_COPIED_RUN_LEN {
+            return self.push_passing_refs(pending, &passing);
+        }
+        let mut runs = pending.runs.iter();
+        let mut run = runs.next().expect("a pending run");
+        // The position of `run`'s first pair among the pending pairs.
+        let mut run_start = 0;
+        for (start, end) in passing.set_slices() {
+            let mut pos = start;
+            while pos < end {
+                let run_end = run_start + run.len();
+                if pos >= run_end {
+                    run_start = run_end;
+                    run = runs.next().expect("a passing pair within the pending runs");
+                    continue;
+                }
+                let piece_end = end.min(run_end);
+                let (streamed_rows, buffered_rows) =
+                    run.rows(pos - run_start..piece_end - run_start);
+                self.push_output_run(
+                    &pending.streamed[run.streamed_slot as usize],
+                    streamed_rows,
+                    &pending.buffered[run.buffered_slot as usize],
+                    buffered_rows,
+                )?;
+                pos = piece_end;
+            }
+        }
+        Ok(())
+    }
+
+    /// Outputs the passing pairs of runs too short to copy as references, a batch at a time,
+    /// rather than run by run.
+    fn push_passing_refs(&mut self, pending: &PendingPairs, passing: &BooleanBuffer) -> Result<()> {
+        let num_passing = passing.count_set_bits();
+        if num_passing == 0 {
+            return Ok(());
+        }
+        let mut streamed_slots = Vec::with_capacity(num_passing);
+        let mut streamed_rows = Vec::with_capacity(num_passing);
+        let mut buffered_slots = Vec::with_capacity(num_passing);
+        let mut buffered_rows = Vec::with_capacity(num_passing);
+        let mut pos = 0;
+        for run in &pending.runs {
+            for offset in 0..run.len() {
+                if passing.value(pos + offset) {
+                    let (s, b) = run.pair(offset);
+                    streamed_slots.push(run.streamed_slot);
+                    streamed_rows.push(s);
+                    buffered_slots.push(run.buffered_slot);
+                    buffered_rows.push(b);
+                }
+            }
+            pos += run.len();
+        }
+        let mut start = 0;
+        while start < num_passing {
+            if self.is_full() {
+                self.flush_output()?;
+            }
+            let (streamed_map, buffered_map) = match self.output_slots(pending) {
+                Some(maps) => maps,
+                None => {
+                    self.flush_output()?;
+                    self.output_slots(pending)
+                        .expect("empty output has free slots")
+                }
+            };
+            let end = num_passing.min(start + self.output_remaining());
+            self.streamed.push_refs(
+                &streamed_slots[start..end],
+                &streamed_map,
+                &streamed_rows[start..end],
+            );
+            self.buffered.as_mut().expect("buffered output").push_refs(
+                &buffered_slots[start..end],
+                &buffered_map,
+                &buffered_rows[start..end],
+            );
+            self.add_rows(end - start)?;
+            start = end;
+        }
+        Ok(())
+    }
+
+    /// The output slot of each batch the pending pairs come from, per side, or `None` if the
+    /// output cannot take them all.
+    fn output_slots(
+        &mut self,
+        pending: &PendingPairs,
+    ) -> Option<([u32; MAX_SLOTS], [u32; MAX_SLOTS])> {
+        let mut streamed = [0; MAX_SLOTS];
+        for (i, batch) in pending.streamed.iter().enumerate() {
+            streamed[i] = self.streamed.slot_of(batch)?;
+        }
+        let output = self.buffered.as_mut().expect("buffered output");
+        let mut buffered = [0; MAX_SLOTS];
+        for (i, batch) in pending.buffered.iter().enumerate() {
+            buffered[i] = output.slot_of(batch)?;
+        }
+        Some((streamed, buffered))
+    }
+
+    /// Outputs the pairs `streamed_rows × buffered_rows`, where one side is a single row, across
+    /// as many output batches as they need.
+    fn push_output_run(
+        &mut self,
+        streamed: &Arc<HeldBatch>,
+        mut streamed_rows: Range<usize>,
+        buffered: &Arc<HeldBatch>,
+        mut buffered_rows: Range<usize>,
+    ) -> Result<()> {
+        loop {
+            // A full output batch is flushed as it fills, so there is room for a row.
+            let room = self.output_remaining();
+            if streamed_rows.len() == 1 {
+                let end = buffered_rows.end.min(buffered_rows.start + room);
+                self.push_output_pairs(
+                    streamed,
+                    streamed_rows.clone(),
+                    buffered,
+                    buffered_rows.start..end,
+                )?;
+                buffered_rows.start = end;
+                if buffered_rows.is_empty() {
+                    return Ok(());
+                }
+            } else {
+                let end = streamed_rows.end.min(streamed_rows.start + room);
+                self.push_output_pairs(
+                    streamed,
+                    streamed_rows.start..end,
+                    buffered,
+                    buffered_rows.clone(),
+                )?;
+                streamed_rows.start = end;
+                if streamed_rows.is_empty() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
     fn streamed_slot(&mut self, batch: &Arc<HeldBatch>) -> Result<u32> {
         if self.is_full() {
-            self.flush()?;
+            self.flush_output()?;
         }
         match self.streamed.slot_of(batch) {
             Some(s) => Ok(s),
             None => {
-                self.flush()?;
+                self.flush_output()?;
                 Ok(self
                     .streamed
                     .slot_of(batch)
@@ -875,13 +1165,13 @@ impl OutputBuilder {
 
     fn buffered_slot(&mut self, batch: &Arc<HeldBatch>) -> Result<u32> {
         if self.is_full() {
-            self.flush()?;
+            self.flush_output()?;
         }
         let refs = self.buffered.as_mut().expect("buffered output");
         match refs.slot_of(batch) {
             Some(s) => Ok(s),
             None => {
-                self.flush()?;
+                self.flush_output()?;
                 let refs = self.buffered.as_mut().expect("buffered output");
                 Ok(refs.slot_of(batch).expect("empty output has free slots"))
             }
@@ -911,7 +1201,7 @@ impl OutputBuilder {
         streamed: &Arc<HeldBatch>,
         buffered: &Arc<HeldBatch>,
     ) -> Result<(u32, u32)> {
-        self.flush()?;
+        self.flush_output()?;
         let refs = self.buffered.as_mut().expect("buffered output");
         Ok((
             self.streamed
@@ -924,13 +1214,20 @@ impl OutputBuilder {
     fn add_rows(&mut self, n: usize) -> Result<()> {
         self.rows += n;
         if self.is_full() {
-            self.flush()?;
+            self.flush_output()?;
         }
         Ok(())
     }
 
-    /// Materializes the rows in progress into a ready output batch.
+    /// Filters the pending pairs and materializes the rows in progress into a ready output batch,
+    /// so that the output refers to no input batch.
     pub fn flush(&mut self) -> Result<()> {
+        self.apply_filter()?;
+        self.flush_output()
+    }
+
+    /// Materializes the rows in progress into a ready output batch.
+    fn flush_output(&mut self) -> Result<()> {
         if self.rows == 0 {
             return Ok(());
         }

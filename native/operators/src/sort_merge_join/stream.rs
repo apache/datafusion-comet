@@ -36,8 +36,9 @@ use datafusion::physical_plan::spill::get_record_batch_memory_size;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{stream, StreamExt};
 
+use super::filter::PairFilter;
 use super::keys::{BatchKeys, KeyEncoder};
-use super::output::OutputBuilder;
+use super::output::{OutputBuilder, SideColumns};
 use super::spill::{GroupSpill, SpillArgs, SpillReader};
 
 pub(super) fn is_supported_join_type(join_type: JoinType) -> bool {
@@ -269,6 +270,10 @@ pub(super) struct StreamArgs<'a> {
     pub right_keys: Vec<PhysicalExprRef>,
     pub left_columns: Option<Vec<usize>>,
     pub right_columns: Option<Vec<usize>>,
+    /// The positions among the kept columns of each input that the join emits, or `None` for all.
+    pub left_emit: Option<Vec<usize>>,
+    pub right_emit: Option<Vec<usize>>,
+    pub filter: Option<PairFilter>,
     pub batch_size: usize,
     pub reservation: MemoryReservation,
     pub context: Arc<TaskContext>,
@@ -305,6 +310,9 @@ pub(super) fn create_stream(args: StreamArgs<'_>) -> Result<SendableRecordBatchS
         right_keys,
         left_columns,
         right_columns,
+        left_emit,
+        right_emit,
+        filter,
         batch_size,
         reservation,
         context,
@@ -332,6 +340,11 @@ pub(super) fn create_stream(args: StreamArgs<'_>) -> Result<SendableRecordBatchS
                 left_columns,
             )
         };
+    let (streamed_emit, buffered_emit) = if streamed_is_left {
+        (left_emit, right_emit)
+    } else {
+        (right_emit, left_emit)
+    };
     let key_types = streamed_keys
         .iter()
         .map(|k| k.data_type(&streamed.schema()))
@@ -350,13 +363,25 @@ pub(super) fn create_stream(args: StreamArgs<'_>) -> Result<SendableRecordBatchS
         MetricBuilder::new(metrics).peak_memory_usage("peak_mem_used", partition),
     ));
     let has_buffered_output = !matches!(join_type, JoinType::LeftSemi | JoinType::LeftAnti);
+    let emitted = |held: &SchemaRef, emit: Option<Vec<usize>>| -> Result<SideColumns> {
+        Ok(SideColumns {
+            schema: match &emit {
+                Some(e) => Arc::new(held.project(e)?),
+                None => Arc::clone(held),
+            },
+            columns: emit,
+        })
+    };
     let output = OutputBuilder::new(
         Arc::clone(&schema),
-        Arc::clone(&streamed_schema),
-        has_buffered_output.then(|| Arc::clone(&buffered_schema)),
+        emitted(&streamed_schema, streamed_emit)?,
+        has_buffered_output
+            .then(|| emitted(&buffered_schema, buffered_emit))
+            .transpose()?,
         streamed_is_left,
         batch_size.max(1),
         Arc::clone(&tracker),
+        filter,
     );
     let state = JoinState {
         join_type,
