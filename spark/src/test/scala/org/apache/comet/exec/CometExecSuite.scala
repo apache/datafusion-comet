@@ -1141,8 +1141,11 @@ class CometExecSuite extends CometTestBase {
 
   for (unrelatedSparkJoin <- Seq(false, true)) {
     val scenario =
-      if (unrelatedSparkJoin) "unrelated Spark join keeps a separate pruning broadcast"
-      else "sort-merge branch reuses another branch's Comet broadcast"
+      if (unrelatedSparkJoin) {
+        "sort-merge branch reuses Comet broadcast alongside an unrelated Spark join"
+      } else {
+        "sort-merge branch reuses another branch's Comet broadcast"
+      }
     test(s"non-AQE DPP: $scenario") {
       withSQLConf(
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
@@ -1186,31 +1189,40 @@ class CometExecSuite extends CometTestBase {
           assert(cometBuild.isInstanceOf[CometBroadcastExchangeExec], plan.treeString)
           assert(cometBuild.metrics("numOutputRows").value == 1, plan.treeString)
           val sparks = plan.collect { case join: BroadcastHashJoinExec => join }
-          val built = builtDppBroadcasts(plan)
-          if (unrelatedSparkJoin) {
+          val sparkBuilds = if (unrelatedSparkJoin) {
             assert(sparks.size == 1 && sparks.head.buildSide == BuildRight, plan.treeString)
             val thirdScans = sparks.head.left.collect { case scan: FileSourceScanExec => scan }
             assert(
               thirdScans.size == 1 && !thirdScans.head.partitionFilters
                 .exists(_.isInstanceOf[DynamicPruningExpression]),
               plan.treeString)
-            assert(pruning.isInstanceOf[SubqueryBroadcastExec], plan.treeString)
-            val keys = pruning
-              .asInstanceOf[SubqueryBroadcastExec]
-              .buildKeys
-              .flatMap(_.references.map(_.exprId))
-              .toSet
-            assert(
-              keys.nonEmpty && Seq(comets.head.rightKeys, sparks.head.rightKeys).forall {
-                buildKeys => buildKeys.flatMap(_.references.map(_.exprId)).toSet != keys
-              },
-              plan.treeString)
-            assert(pruningBuild.isInstanceOf[BroadcastExchangeExec], plan.treeString)
-            assert(pruningBuild.metrics("numOutputRows").value == 1, plan.treeString)
-            assert(built.size == 3, plan.treeString)
+            val sparkBuild = dppExchangeOf(sparks.head.right)
+            assert(sparkBuild.isInstanceOf[BroadcastExchangeExec], plan.treeString)
+            assert(sparkBuild.metrics("numOutputRows").value == 1, plan.treeString)
+            Seq(sparkBuild)
           } else {
-            assert(sparks.isEmpty && (pruningBuild eq cometBuild), plan.treeString)
-            assert(built.size == 1, plan.treeString)
+            assert(sparks.isEmpty, plan.treeString)
+            Seq.empty
+          }
+          assert(pruning.isInstanceOf[CometSubqueryBroadcastExec], plan.treeString)
+          val keys = pruning
+            .asInstanceOf[CometSubqueryBroadcastExec]
+            .buildKeys
+            .flatMap(_.references.map(_.exprId))
+            .toSet
+          assert(
+            keys.nonEmpty && (Seq(comets.head.rightKeys) ++ sparks.map(_.rightKeys)).forall {
+              buildKeys => buildKeys.flatMap(_.references.map(_.exprId)).toSet != keys
+            },
+            plan.treeString)
+          assert(pruningBuild eq cometBuild, plan.treeString)
+          val built = builtDppBroadcasts(plan)
+          if (unrelatedSparkJoin) {
+            assert(
+              built.size == 2 && built.toSet[SparkPlan] == Set(cometBuild, sparkBuilds.head),
+              plan.treeString)
+          } else {
+            assert(built == Seq(cometBuild), plan.treeString)
           }
         }
       }

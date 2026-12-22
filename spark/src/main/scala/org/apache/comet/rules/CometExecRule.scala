@@ -1098,20 +1098,16 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
     import CometPlanAdaptiveDynamicPruningFilters.{buildKeyIds, keyIds}
 
     val sparkKeys = Set.newBuilder[Set[ExprId]]
-    val cometKeys = Set.newBuilder[Set[ExprId]]
     var hasCometBroadcast = false
     plan.foreach {
       case join: BroadcastHashJoinExec =>
         val _ = sparkKeys += buildKeyIds(join.buildSide, join.leftKeys, join.rightKeys)
-      case join: CometBroadcastHashJoinExec =>
-        val _ = cometKeys += buildKeyIds(join.buildSide, join.leftKeys, join.rightKeys)
       case _: CometBroadcastExchangeExec => hasCometBroadcast = true
       case _ =>
     }
     if (!hasCometBroadcast) return plan
 
     val allSparkKeys = sparkKeys.result()
-    val allCometKeys = cometKeys.result()
 
     // CometScanWrapper is a leaf. Its hidden scan is outside this rewrite.
     plan.transformUpWithPruning(_.containsPattern(PLAN_EXPRESSION)) { case node =>
@@ -1121,8 +1117,7 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
           sub.child match {
             case exchange: BroadcastExchangeExec if ids.nonEmpty && !allSparkKeys.contains(ids) =>
               stripBroadcastRowTransition(exchange.child) match {
-                case build: CometNativeExec
-                    if allCometKeys.contains(ids) || allSparkKeys.isEmpty =>
+                case build: CometNativeExec =>
                   inSub.withNewPlan(CometSubqueryBroadcastExec(
                     sub.name,
                     getSubqueryBroadcastExecIndices(sub),
