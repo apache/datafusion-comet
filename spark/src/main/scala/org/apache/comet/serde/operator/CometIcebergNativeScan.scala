@@ -46,7 +46,7 @@ import com.google.protobuf.ByteString
 import org.apache.comet.{CometConf, ConfigEntry}
 import org.apache.comet.DataTypeSupport.isComplexType
 import org.apache.comet.iceberg.{CometIcebergNativeScanMetadata, IcebergReflection}
-import org.apache.comet.objectstore.NativeConfig
+import org.apache.comet.objectstore.{AbfsAuthResolver, NativeConfig}
 import org.apache.comet.serde.{CometOperatorSerde, OperatorOuterClass}
 import org.apache.comet.serde.OperatorOuterClass.{Operator, SparkStructField}
 import org.apache.comet.serde.QueryPlanSerde.serializeDataType
@@ -652,6 +652,85 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
     }
 
     global.result() ++ promoted.result()
+  }
+
+  /**
+   * Translates the Hadoop ABFS authentication resolved on the driver for `uri` into the `adls.*`
+   * properties of iceberg-rust's ADLS Gen2 (`Azdls`) backend, or the reason the native Iceberg
+   * reader cannot use it.
+   *
+   * [[AbfsAuthResolver]] has already asked hadoop-azure which mechanism applies to the URI's
+   * account, so this only renames values: `fs.azure.account.key` to `adls.account-key`,
+   * `fs.azure.sas.fixed.token` to `adls.sas-token`, and the client-credentials OAuth keys to
+   * `adls.client-id`, `adls.client-secret`, `adls.tenant-id` and `adls.authority-host` (the
+   * tenant is the first path segment of `fs.azure.account.oauth2.client.endpoint`, the authority
+   * host its scheme and host). The account comes from the first label of the URI host, which also
+   * keeps OneLake, sovereign-cloud and other non-`core.windows.net` hosts working. With no
+   * authentication configured only the account is set and iceberg-rust's own credential chain
+   * applies. Anything else (MSI, workload identity, user-password, refresh-token, custom provider
+   * classes) runs per-request JVM code or has no iceberg-rust equivalent, so it is a reason to
+   * fall back.
+   */
+  private[comet] def abfsToIcebergAdlsProperties(
+      uri: java.net.URI,
+      outcome: AbfsAuthResolver.Outcome): Either[String, Map[String, String]] = {
+    import AbfsAuthResolver.{Keys, Providers}
+    val host = Option(uri.getHost).getOrElse("")
+    val account = host.takeWhile(_ != '.')
+    val accountProps: Map[String, String] =
+      if (account.nonEmpty) Map("adls.account-name" -> account) else Map.empty
+    def unsupported(what: String): Either[String, Map[String, String]] =
+      scala.util.Left(s"Native Iceberg scan cannot use the ABFS authentication $what for $host")
+    outcome match {
+      case AbfsAuthResolver.Unconfigured => scala.util.Right(accountProps)
+      case AbfsAuthResolver.Resolved("SharedKey", _, values) =>
+        values
+          .get(Keys.ACCOUNT_KEY)
+          .map(key =>
+            scala.util.Right(accountProps + ("adls.account-key" -> key)): Either[
+              String,
+              Map[String, String]])
+          .getOrElse(unsupported("(SharedKey without an account key)"))
+      case AbfsAuthResolver.Resolved("SAS", _, values) =>
+        values
+          .get(Keys.SAS_FIXED_TOKEN)
+          .map(token =>
+            scala.util.Right(accountProps + ("adls.sas-token" -> token)): Either[
+              String,
+              Map[String, String]])
+          .getOrElse(unsupported("(SAS without a fixed token)"))
+      case AbfsAuthResolver.Resolved("OAuth", Some(Providers.CLIENT_CREDS), values) =>
+        (
+          values.get(Keys.CLIENT_ID),
+          values.get(Keys.CLIENT_SECRET),
+          values.get(Keys.CLIENT_ENDPOINT)) match {
+          case (Some(id), Some(secret), Some(endpoint)) =>
+            val endpointUri = scala.util.Try(new java.net.URI(endpoint.trim)).toOption
+            val tenant = endpointUri
+              .flatMap(u => Option(u.getPath))
+              .flatMap(_.split("/").find(_.nonEmpty))
+            val authorityHost = endpointUri.flatMap { u =>
+              for (scheme <- Option(u.getScheme); h <- Option(u.getAuthority))
+                yield s"$scheme://$h"
+            }
+            tenant match {
+              case Some(t) =>
+                scala.util.Right(
+                  accountProps ++ Map(
+                    "adls.client-id" -> id,
+                    "adls.client-secret" -> secret,
+                    "adls.tenant-id" -> t) ++ authorityHost.map("adls.authority-host" -> _))
+              case None => unsupported("(OAuth client endpoint without a tenant)")
+            }
+          case _ => unsupported("(OAuth client credentials are incomplete)")
+        }
+      case AbfsAuthResolver.Resolved(authType, provider, _) =>
+        unsupported(s"(auth type $authType${provider.map(" with provider " + _).getOrElse("")})")
+      case AbfsAuthResolver.Declined(authType, provider, _) =>
+        unsupported(s"(auth type $authType${provider.map(" with provider " + _).getOrElse("")})")
+      case AbfsAuthResolver.Failed(_, message) =>
+        scala.util.Left(s"Hadoop ABFS authentication failed on the driver for $host: $message")
+    }
   }
 
   /**

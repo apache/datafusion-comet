@@ -36,6 +36,7 @@ import org.apache.spark.sql.catalyst.expressions.AttributeReference
 import org.apache.spark.sql.types.{ArrayType, DoubleType, FloatType, IntegerType, MapType, StringType, StructType}
 
 import org.apache.comet.iceberg.IcebergReflection
+import org.apache.comet.objectstore.AbfsAuthResolver
 
 /** Unit tests for Iceberg native-scan serde helpers that do not require a Spark session. */
 class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
@@ -414,6 +415,81 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
 
     out("s3.endpoint") shouldBe "https://global.example.com"
     out.values.toSet should not contain "https://some.example.com"
+  }
+
+  private val adlsUri =
+    new java.net.URI(
+      "abfss://sales@myaccount.dfs.core.windows.net/warehouse/db/t/metadata/v1.json")
+
+  test("ADLS: SharedKey resolves to adls.account-name and adls.account-key") {
+    val outcome =
+      AbfsAuthResolver.Resolved("SharedKey", None, Map("fs.azure.account.key" -> "a2V5"))
+    CometIcebergNativeScan.abfsToIcebergAdlsProperties(adlsUri, outcome) shouldBe
+      Right(Map("adls.account-name" -> "myaccount", "adls.account-key" -> "a2V5"))
+  }
+
+  test("ADLS: the account is the first host label for OneLake and other hosts") {
+    val onelake =
+      new java.net.URI("abfss://ws@onelake.dfs.fabric.microsoft.com/lh.Lakehouse/Tables/t")
+    CometIcebergNativeScan.abfsToIcebergAdlsProperties(
+      onelake,
+      AbfsAuthResolver.Unconfigured) shouldBe
+      Right(Map("adls.account-name" -> "onelake"))
+  }
+
+  test("ADLS: a fixed SAS token resolves to adls.sas-token") {
+    val outcome =
+      AbfsAuthResolver.Resolved("SAS", None, Map("fs.azure.sas.fixed.token" -> "sv=1&sig=x"))
+    CometIcebergNativeScan.abfsToIcebergAdlsProperties(adlsUri, outcome) shouldBe
+      Right(Map("adls.account-name" -> "myaccount", "adls.sas-token" -> "sv=1&sig=x"))
+  }
+
+  test("ADLS: client credentials resolve to client id, secret, tenant and authority host") {
+    val outcome = AbfsAuthResolver.Resolved(
+      "OAuth",
+      Some(AbfsAuthResolver.Providers.CLIENT_CREDS),
+      Map(
+        "fs.azure.account.oauth2.client.id" -> "cid",
+        "fs.azure.account.oauth2.client.secret" -> "sec",
+        "fs.azure.account.oauth2.client.endpoint" ->
+          "https://login.microsoftonline.com/tenant-1/oauth2/token"))
+    CometIcebergNativeScan.abfsToIcebergAdlsProperties(adlsUri, outcome) shouldBe
+      Right(
+        Map(
+          "adls.account-name" -> "myaccount",
+          "adls.client-id" -> "cid",
+          "adls.client-secret" -> "sec",
+          "adls.tenant-id" -> "tenant-1",
+          "adls.authority-host" -> "https://login.microsoftonline.com"))
+  }
+
+  test("ADLS: no configured authentication leaves the credential chain to iceberg-rust") {
+    CometIcebergNativeScan.abfsToIcebergAdlsProperties(
+      adlsUri,
+      AbfsAuthResolver.Unconfigured) shouldBe
+      Right(Map("adls.account-name" -> "myaccount"))
+  }
+
+  test("ADLS: authentication iceberg-rust cannot run declines the scan") {
+    val msi = AbfsAuthResolver.Resolved(
+      "OAuth",
+      Some(AbfsAuthResolver.Providers.MSI),
+      Map("fs.azure.account.oauth2.client.id" -> "cid"))
+    val custom = AbfsAuthResolver.Declined("OAuth", Some("com.example.MyProvider"), None)
+    val failed = AbfsAuthResolver.Failed("java.lang.RuntimeException", "boom")
+    val noTenant = AbfsAuthResolver.Resolved(
+      "OAuth",
+      Some(AbfsAuthResolver.Providers.CLIENT_CREDS),
+      Map(
+        "fs.azure.account.oauth2.client.id" -> "cid",
+        "fs.azure.account.oauth2.client.secret" -> "sec",
+        "fs.azure.account.oauth2.client.endpoint" -> "https://login.example.com"))
+    for (outcome <- Seq(msi, custom, failed, noTenant)) {
+      val result = CometIcebergNativeScan.abfsToIcebergAdlsProperties(adlsUri, outcome)
+      result.isLeft shouldBe true
+      // The reason never carries a credential value.
+      result.left.get should not include "sec"
+    }
   }
 
   test("HDFS nameservices are declared from the Hadoop configuration") {

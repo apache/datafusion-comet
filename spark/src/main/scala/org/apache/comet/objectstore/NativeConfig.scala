@@ -136,7 +136,7 @@ object NativeConfig {
    * As in native, the user ends at the first `:` and the host follows the last `@`. An authority
    * with no password is returned as is.
    */
-  private[objectstore] def authorityWithoutPassword(uri: URI): String = {
+  private[comet] def authorityWithoutPassword(uri: URI): String = {
     val rawAuthority = Option(uri.getRawAuthority).getOrElse("")
     val at = rawAuthority.lastIndexOf('@')
     if (at < 0 || (at > 0 && rawAuthority.lastIndexOf(':', at - 1) < 0)) {

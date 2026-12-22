@@ -167,6 +167,14 @@ files all store each column with the table's type, set
 - S3-compatible storage (AWS S3, MinIO)
 - Google Cloud Storage (`gs`) and Alibaba Cloud OSS (`oss`)
 - HDFS (`hdfs`), experimental (see [HDFS](#hdfs))
+- Azure Data Lake Storage Gen2 (`abfs`, `abfss`) reads, experimental. The account and container come
+  from each file's `abfs[s]://<container>@<account>.dfs.<suffix>/...` URI, so OneLake and
+  sovereign-cloud hosts work. Authentication is what Hadoop's ABFS configuration resolves for the
+  table's account, translated to iceberg-rust's `adls.*` properties: a shared account key
+  (`fs.azure.account.key`), a fixed SAS token (`fs.azure.sas.fixed.token`) or OAuth client
+  credentials (`ClientCredsTokenProvider`). Other mechanisms (managed identity, workload identity,
+  custom token providers) and scans whose data or delete files sit in more than one container or
+  account fall back to Spark. Writes are not supported.
 
 ### REST Catalog
 
