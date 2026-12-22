@@ -831,44 +831,29 @@ impl OutputBuilder {
         Ok(())
     }
 
-    /// The rows `streamed_row × buffered_rows`. The caller keeps `buffered_rows` within
-    /// [`Self::remaining`] so a key group can pause between output batches.
+    /// The rows `streamed_rows × buffered_rows`, where one side is a single row: a streamed row
+    /// with a range of buffered rows, or, as in an N:1 join, a range of streamed rows with one
+    /// buffered row. The caller keeps the pairs within [`Self::remaining`] so a key group can
+    /// pause between output batches.
     pub fn push_pairs(
-        &mut self,
-        streamed: &Arc<HeldBatch>,
-        streamed_row: usize,
-        buffered: &Arc<HeldBatch>,
-        buffered_rows: Range<usize>,
-    ) -> Result<()> {
-        let n = buffered_rows.len();
-        debug_assert!(n <= self.remaining().max(1));
-        let (s, b) = self.pair_slots(streamed, buffered)?;
-        self.streamed.push_repeated(s, streamed_row, n);
-        self.buffered
-            .as_mut()
-            .expect("buffered output")
-            .push_range(b, buffered_rows);
-        self.add_rows(n)
-    }
-
-    /// The rows `streamed_rows × buffered_row`: a run of streamed rows that all pair with one
-    /// buffered row, as in an N:1 join. The caller keeps `streamed_rows` within
-    /// [`Self::remaining`].
-    pub fn push_rows_with_row(
         &mut self,
         streamed: &Arc<HeldBatch>,
         streamed_rows: Range<usize>,
         buffered: &Arc<HeldBatch>,
-        buffered_row: usize,
+        buffered_rows: Range<usize>,
     ) -> Result<()> {
-        let n = streamed_rows.len();
+        debug_assert!(streamed_rows.len() == 1 || buffered_rows.len() == 1);
+        let n = streamed_rows.len() * buffered_rows.len();
         debug_assert!(n <= self.remaining().max(1));
         let (s, b) = self.pair_slots(streamed, buffered)?;
-        self.streamed.push_range(s, streamed_rows);
-        self.buffered
-            .as_mut()
-            .expect("buffered output")
-            .push_repeated(b, buffered_row, n);
+        let buffered_output = self.buffered.as_mut().expect("buffered output");
+        if streamed_rows.len() == 1 {
+            self.streamed.push_repeated(s, streamed_rows.start, n);
+            buffered_output.push_range(b, buffered_rows);
+        } else {
+            self.streamed.push_range(s, streamed_rows);
+            buffered_output.push_repeated(b, buffered_rows.start, n);
+        }
         self.add_rows(n)
     }
 
@@ -903,8 +888,8 @@ impl OutputBuilder {
         }
     }
 
-    // Runs once per output pair, from two callers, so it has to inline: the flush that frees
-    // slots is in a cold function.
+    // Runs once per output pair, so it has to inline: the flush that frees slots is in a cold
+    // function.
     #[inline]
     fn pair_slots(
         &mut self,
