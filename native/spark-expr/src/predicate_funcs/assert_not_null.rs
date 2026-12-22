@@ -255,7 +255,7 @@ mod tests {
     #[test]
     fn keeps_the_child_field_metadata() {
         let field = Field::new("c0", DataType::Int32, true)
-            .with_metadata([("k".to_string(), "v".to_string())].into());
+            .with_metadata([("k".to_string(), "v".to_string())]);
         let schema = Schema::new(vec![field]);
         let returned = assert_col("\n\n").return_field(&schema).unwrap();
         assert!(!returned.is_nullable());
