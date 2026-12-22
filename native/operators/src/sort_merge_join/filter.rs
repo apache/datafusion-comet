@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The join filter of an inner join, applied before the pairs it drops are materialized.
+//! The join filter, applied before the pairs it drops are materialized.
 //!
 //! The join hands the output its pairs as runs: one streamed row with a range of buffered rows,
 //! or a range of streamed rows with one buffered row. With a filter, the runs wait here until
@@ -24,6 +24,13 @@
 //! output, which materializes a batch once `batch_size` pairs have passed. A selective filter so
 //! neither copies the other columns of the pairs it drops nor emits small batches, as
 //! apache/datafusion#27278 and #27928 do in DataFusion's join.
+//!
+//! An outer join also outputs, with nulls, each row of its outer sides that matches on the keys
+//! but whose pairs all fail. A run that holds every pair of its streamed rows decides that for
+//! them as it is filtered. Otherwise a tracker records which rows passed with some pair, and once
+//! the join has pushed all of their pairs, an [`Extra::End`] behind them outputs the others. The
+//! rows the output takes without a pair wait here too, so that the output keeps the order the join
+//! pushed it in.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -44,12 +51,55 @@ pub(super) enum FilterColumn {
     Buffered(usize),
 }
 
+/// The rows a join outputs with nulls when they match on the keys but all of their pairs fail
+/// the filter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum OuterRows {
+    /// An inner join.
+    None,
+    /// A left or right join: its streamed rows.
+    Streamed,
+    /// A full join: the rows of both sides.
+    Both,
+}
+
 /// A join filter over the batches the join holds.
 pub(super) struct PairFilter {
     pub expression: Arc<dyn PhysicalExpr>,
     /// The schema of the batch the expression reads: one field per column of `columns`.
     pub schema: SchemaRef,
     pub columns: Vec<FilterColumn>,
+    pub outer_rows: OuterRows,
+}
+
+/// No rows to track.
+pub(super) const NO_TRACKER: u32 = u32::MAX;
+/// The run holds every pair of its streamed rows.
+pub(super) const ROWS_COMPLETE: u32 = u32::MAX - 1;
+/// The buffered rows of the key group the join holds, by their position in the group.
+pub(super) const GROUP_TRACKER: u32 = u32::MAX - 2;
+
+/// How the pairs of a run tell an outer join which of its rows passed with some pair.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Track {
+    /// [`ROWS_COMPLETE`], a tracker of the streamed rows, or [`NO_TRACKER`].
+    pub streamed: u32,
+    /// [`GROUP_TRACKER`], a tracker of the buffered rows, or [`NO_TRACKER`].
+    pub buffered: u32,
+    /// The position of the run's first buffered row among the rows of its buffered tracker.
+    pub buffered_offset: u32,
+}
+
+impl Track {
+    pub const NONE: Track = Track {
+        streamed: NO_TRACKER,
+        buffered: NO_TRACKER,
+        buffered_offset: 0,
+    };
+
+    fn is_none(&self) -> bool {
+        self.streamed == NO_TRACKER && self.buffered == NO_TRACKER
+    }
 }
 
 /// `streamed_len` streamed rows from `streamed_start` paired with `buffered_len` buffered rows
@@ -57,10 +107,10 @@ pub(super) struct PairFilter {
 #[derive(Clone, Copy)]
 pub(super) struct PairRun {
     pub streamed_slot: u32,
-    streamed_start: u32,
-    streamed_len: u32,
+    pub streamed_start: u32,
+    pub streamed_len: u32,
     pub buffered_slot: u32,
-    buffered_start: u32,
+    pub buffered_start: u32,
     buffered_len: u32,
 }
 
@@ -122,38 +172,71 @@ impl PairRun {
     }
 }
 
+/// What the output takes in order with the pending pairs, besides pairs.
+#[derive(Clone, Copy)]
+pub(super) enum Extra {
+    /// Rows `start..start + len` of a streamed slot, with nulls for the buffered columns.
+    Streamed { slot: u32, start: u32, len: u32 },
+    /// Rows `start..start + len` of a buffered slot, with nulls for the streamed columns.
+    Buffered { slot: u32, start: u32, len: u32 },
+    /// Every pair of a tracker's rows is pending: the rows that none passed with get nulls.
+    End(u32),
+}
+
 /// Pairs waiting for the filter, and the input batches they come from.
 pub(super) struct PendingPairs {
     filter: PairFilter,
     pub streamed: Vec<Arc<HeldBatch>>,
     pub buffered: Vec<Arc<HeldBatch>>,
     pub runs: Vec<PairRun>,
+    /// The tracking of each run, in a join that tracks rows. An inner join leaves it empty, so
+    /// that its runs stay small.
+    pub tracks: Vec<Track>,
+    /// Whether the join tracks rows.
+    tracks_rows: bool,
+    /// The extras, each with the number of runs before it.
+    pub extras: Vec<(usize, Extra)>,
+    /// Whether a run tracks rows or an extra is pending, so that the output takes the runs one by
+    /// one, in order with the extras.
+    pub in_order: bool,
     num_pairs: usize,
+    /// The pairs and the rows of the extras.
+    num_rows: usize,
     capacity: usize,
 }
 
 impl PendingPairs {
     pub fn new(filter: PairFilter, capacity: usize) -> Self {
+        let tracks_rows = filter.outer_rows != OuterRows::None;
         Self {
             filter,
             streamed: vec![],
             buffered: vec![],
             runs: vec![],
+            tracks: vec![],
+            tracks_rows,
+            extras: vec![],
+            in_order: tracks_rows,
             num_pairs: 0,
+            num_rows: 0,
             capacity,
         }
     }
 
     pub fn remaining(&self) -> usize {
-        self.capacity.saturating_sub(self.num_pairs)
+        self.capacity.saturating_sub(self.num_rows)
     }
 
     pub fn num_pairs(&self) -> usize {
         self.num_pairs
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.runs.is_empty() && self.extras.is_empty()
+    }
+
     pub fn is_full(&self) -> bool {
-        self.num_pairs >= self.capacity
+        self.num_rows >= self.capacity
     }
 
     /// Adds the pairs `streamed_rows × buffered_rows`, where one side is a single row, or returns
@@ -164,6 +247,7 @@ impl PendingPairs {
         streamed_rows: Range<usize>,
         buffered: &Arc<HeldBatch>,
         buffered_rows: Range<usize>,
+        track: Track,
     ) -> bool {
         debug_assert!(streamed_rows.len() == 1 || buffered_rows.len() == 1);
         let (Some(streamed_slot), Some(buffered_slot)) = (
@@ -172,7 +256,14 @@ impl PendingPairs {
         ) else {
             return false;
         };
-        self.num_pairs += streamed_rows.len() * buffered_rows.len();
+        let n = streamed_rows.len() * buffered_rows.len();
+        self.num_pairs += n;
+        self.num_rows += n;
+        if self.tracks_rows {
+            self.tracks.push(track);
+        } else {
+            debug_assert!(track.is_none(), "a join that does not track rows");
+        }
         self.runs.push(PairRun {
             streamed_slot,
             streamed_start: streamed_rows.start as u32,
@@ -184,10 +275,45 @@ impl PendingPairs {
         true
     }
 
+    /// Adds rows of `batch` that the output takes with nulls for the other side, or returns false
+    /// if `batch` would exceed the input batches pending pairs may keep alive.
+    pub fn push_rows(
+        &mut self,
+        streamed: bool,
+        batch: &Arc<HeldBatch>,
+        rows: Range<usize>,
+    ) -> bool {
+        let slots = if streamed {
+            &mut self.streamed
+        } else {
+            &mut self.buffered
+        };
+        let Some(slot) = slot_of(slots, batch) else {
+            return false;
+        };
+        let (start, len) = (rows.start as u32, rows.len() as u32);
+        let extra = if streamed {
+            Extra::Streamed { slot, start, len }
+        } else {
+            Extra::Buffered { slot, start, len }
+        };
+        self.num_rows += rows.len();
+        self.push_extra(extra);
+        true
+    }
+
+    pub fn push_extra(&mut self, extra: Extra) {
+        self.in_order = true;
+        self.extras.push((self.runs.len(), extra));
+    }
+
     /// Whether each pending pair passes the filter, in the order the pairs were pushed. A null
     /// result does not pass.
     pub fn evaluate(&self) -> Result<BooleanBuffer> {
         let n = self.num_pairs;
+        if n == 0 {
+            return Ok(BooleanBuffer::new_unset(0));
+        }
         let mut streamed_runs: Option<Vec<Run>> = None;
         let mut buffered_runs: Option<Vec<Run>> = None;
         let mut columns: Vec<ArrayRef> = Vec::with_capacity(self.filter.columns.len());
@@ -231,6 +357,10 @@ impl PendingPairs {
         self.streamed.clear();
         self.buffered.clear();
         self.runs.clear();
+        self.tracks.clear();
+        self.extras.clear();
+        self.in_order = self.tracks_rows;
         self.num_pairs = 0;
+        self.num_rows = 0;
     }
 }

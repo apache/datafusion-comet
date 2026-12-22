@@ -458,10 +458,10 @@ object CometConf extends ShimCometConf {
       .category(CATEGORY_EXEC)
       .internal()
       .doc(
-        "Experimental. Run sort-merge joins without a join condition, and inner sort-merge " +
-          "joins with one, with Comet's own sort-merge join operator, which accounts for all " +
-          "the memory it holds and spills a key group that does not fit, instead of " +
-          "DataFusion's.")
+        "Experimental. Run sort-merge joins without a join condition, and inner, left, right " +
+          "and full sort-merge joins with one, with Comet's own sort-merge join operator, which " +
+          "accounts for all the memory it holds and spills a key group that does not fit, " +
+          "instead of DataFusion's.")
       .booleanConf
       .createWithDefault(false)
   val COMET_EXEC_EXISTENCE_JOIN_ENABLED: ConfigEntry[Boolean] =

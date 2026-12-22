@@ -38,10 +38,14 @@ use arrow::array::{
 use arrow::buffer::{BooleanBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::compute::{concat, interleave, take};
 use arrow::datatypes::{ArrowNativeType, ArrowPrimitiveType, DataType, SchemaRef};
+use arrow::util::bit_iterator::BitSliceIterator;
 use datafusion::common::{exec_err, Result};
 use datafusion::physical_plan::spill::get_record_batch_memory_size;
 
-use super::filter::{PairFilter, PendingPairs};
+use super::filter::{
+    Extra, OuterRows, PairFilter, PairRun, PendingPairs, Track, GROUP_TRACKER, NO_TRACKER,
+    ROWS_COMPLETE,
+};
 use super::stream::{HeldBatch, MemTracker, Tracked};
 
 /// The slot of a reference to no row: the output takes nulls for that side.
@@ -830,6 +834,50 @@ pub(super) struct OutputBuilder {
     tracker: Arc<MemTracker>,
     /// The pairs waiting for the join filter, if the join has one.
     pending: Option<PendingPairs>,
+    /// The rows an outer join with a filter outputs with nulls when none of their pairs passes.
+    outer_rows: OuterRows,
+    /// Rows whose pairs are not all filtered yet, by id.
+    trackers: Vec<(u32, RowTracker)>,
+    next_tracker: u32,
+    /// The buffered rows of the key group, by their position in the group, that passed with some
+    /// pair (a full join with a filter).
+    group_passed: Option<BooleanBufferBuilder>,
+}
+
+/// Rows of one input batch, and which of them passed with some pair.
+struct RowTracker {
+    streamed: bool,
+    batch: Arc<HeldBatch>,
+    start: usize,
+    passed: BooleanBufferBuilder,
+}
+
+/// Marks `range` of `bits` set, growing `bits` as needed.
+fn set_bits(bits: &mut BooleanBufferBuilder, range: Range<usize>) {
+    if bits.len() < range.end {
+        bits.append_n(range.end - bits.len(), false);
+    }
+    for i in range {
+        bits.set_bit(i, true);
+    }
+}
+
+/// The ranges of `0..len` whose bits in `bits` from `offset` on are unset. Bits past the end of
+/// `bits` count as unset.
+pub(super) fn unset_ranges(bits: &BooleanBuffer, offset: usize, len: usize) -> Vec<Range<usize>> {
+    let known = bits.len().saturating_sub(offset).min(len);
+    let mut ranges = vec![];
+    let mut next = 0;
+    for (start, end) in BitSliceIterator::new(bits.values(), bits.offset() + offset, known) {
+        if start > next {
+            ranges.push(next..start);
+        }
+        next = end;
+    }
+    if next < len {
+        ranges.push(next..len);
+    }
+    ranges
 }
 
 impl OutputBuilder {
@@ -851,8 +899,96 @@ impl OutputBuilder {
             rows: 0,
             ready: VecDeque::new(),
             tracker,
+            outer_rows: filter.as_ref().map_or(OuterRows::None, |f| f.outer_rows),
             pending: filter.map(|f| PendingPairs::new(f, batch_size)),
+            trackers: vec![],
+            next_tracker: 0,
+            group_passed: None,
         }
+    }
+
+    /// Whether the join outputs, with nulls, the streamed rows whose pairs all fail its filter.
+    pub fn tracks_streamed(&self) -> bool {
+        self.outer_rows != OuterRows::None
+    }
+
+    /// Whether the join outputs, with nulls, the buffered rows whose pairs all fail its filter.
+    pub fn tracks_buffered(&self) -> bool {
+        self.outer_rows == OuterRows::Both
+    }
+
+    /// Starts tracking which of `rows` of `batch` pass with some pair, for pairs pushed with the
+    /// returned tracker. See [`Self::end_tracker`].
+    pub fn start_tracker(
+        &mut self,
+        streamed: bool,
+        batch: &Arc<HeldBatch>,
+        rows: Range<usize>,
+    ) -> u32 {
+        let id = self.next_tracker;
+        self.next_tracker = if id + 1 >= GROUP_TRACKER { 0 } else { id + 1 };
+        let mut passed = BooleanBufferBuilder::new(rows.len());
+        passed.append_n(rows.len(), false);
+        self.trackers.push((
+            id,
+            RowTracker {
+                streamed,
+                batch: Arc::clone(batch),
+                start: rows.start,
+                passed,
+            },
+        ));
+        id
+    }
+
+    /// Every pair of the rows of tracker `id` has been pushed. Once they are filtered, the rows
+    /// that none passed with are output with nulls.
+    pub fn end_tracker(&mut self, id: u32) -> Result<()> {
+        match &mut self.pending {
+            Some(pending) if !pending.is_empty() => {
+                pending.push_extra(Extra::End(id));
+                Ok(())
+            }
+            _ => self.finish_tracker(id),
+        }
+    }
+
+    fn finish_tracker(&mut self, id: u32) -> Result<()> {
+        let i = self
+            .trackers
+            .iter()
+            .position(|(t, _)| *t == id)
+            .expect("an open tracker");
+        let (_, mut tracker) = self.trackers.swap_remove(i);
+        let passed = tracker.passed.finish();
+        for range in unset_ranges(&passed, 0, passed.len()) {
+            let rows = tracker.start + range.start..tracker.start + range.end;
+            if tracker.streamed {
+                self.push_streamed_rows(&tracker.batch, rows)?;
+            } else {
+                self.push_buffered_rows(&tracker.batch, rows)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts tracking which buffered rows of a new key group pass with some pair, for pairs
+    /// pushed with [`GROUP_TRACKER`].
+    pub fn start_group(&mut self) {
+        if self.tracks_buffered() {
+            debug_assert!(self.group_passed.is_none(), "the last key group has ended");
+            self.group_passed = Some(BooleanBufferBuilder::new(0));
+        }
+    }
+
+    /// Filters the pending pairs, and returns which buffered rows of the key group passed with
+    /// some pair, by position in the group, if the join tracks them.
+    pub fn finish_group(&mut self) -> Result<Option<BooleanBuffer>> {
+        if self.group_passed.is_none() {
+            return Ok(None);
+        }
+        self.apply_filter()?;
+        Ok(self.group_passed.take().map(|mut passed| passed.finish()))
     }
 
     fn is_full(&self) -> bool {
@@ -882,10 +1018,51 @@ impl OutputBuilder {
     }
 
     /// Streamed rows with no buffered row: the buffered columns are null.
-    pub fn push_streamed(&mut self, batch: &Arc<HeldBatch>, mut rows: Range<usize>) -> Result<()> {
-        if self.pending.is_some() {
+    // Out of line, as before filters, so that the merge loop that calls it stays as small.
+    #[inline(never)]
+    pub fn push_streamed(&mut self, batch: &Arc<HeldBatch>, rows: Range<usize>) -> Result<()> {
+        if self.pending.as_ref().is_some_and(|p| !p.is_empty())
+            && self.push_pending_rows(true, batch, rows.clone())?
+        {
+            return Ok(());
+        }
+        self.push_streamed_rows(batch, rows)
+    }
+
+    /// Buffered rows with no streamed row: the streamed columns are null.
+    #[inline(never)]
+    pub fn push_buffered(&mut self, batch: &Arc<HeldBatch>, rows: Range<usize>) -> Result<()> {
+        if self.pending.as_ref().is_some_and(|p| !p.is_empty())
+            && self.push_pending_rows(false, batch, rows.clone())?
+        {
+            return Ok(());
+        }
+        self.push_buffered_rows(batch, rows)
+    }
+
+    /// Queues rows of one side with nulls behind the pending pairs, so that the output keeps the
+    /// order of the join. Returns false if the pending pairs were filtered instead, so that the
+    /// output can take the rows now.
+    #[inline(never)]
+    fn push_pending_rows(
+        &mut self,
+        streamed: bool,
+        batch: &Arc<HeldBatch>,
+        rows: Range<usize>,
+    ) -> Result<bool> {
+        let pending = self.pending.as_mut().expect("pending pairs");
+        if !pending.push_rows(streamed, batch, rows) {
+            self.apply_filter()?;
+            return Ok(false);
+        }
+        if pending.is_full() {
             self.apply_filter()?;
         }
+        Ok(true)
+    }
+
+    #[inline(always)]
+    fn push_streamed_rows(&mut self, batch: &Arc<HeldBatch>, mut rows: Range<usize>) -> Result<()> {
         while !rows.is_empty() {
             let slot = self.streamed_slot(batch)?;
             let n = rows.len().min(self.output_remaining());
@@ -899,11 +1076,8 @@ impl OutputBuilder {
         Ok(())
     }
 
-    /// Buffered rows with no streamed row: the streamed columns are null.
-    pub fn push_buffered(&mut self, batch: &Arc<HeldBatch>, mut rows: Range<usize>) -> Result<()> {
-        if self.pending.is_some() {
-            self.apply_filter()?;
-        }
+    #[inline(always)]
+    fn push_buffered_rows(&mut self, batch: &Arc<HeldBatch>, mut rows: Range<usize>) -> Result<()> {
         while !rows.is_empty() {
             let slot = self.buffered_slot(batch)?;
             let n = rows.len().min(self.output_remaining());
@@ -930,9 +1104,28 @@ impl OutputBuilder {
         buffered_rows: Range<usize>,
     ) -> Result<()> {
         if self.pending.is_some() {
-            return self.push_pending_pairs(streamed, streamed_rows, buffered, buffered_rows);
+            return self.push_pending_pairs(
+                streamed,
+                streamed_rows,
+                buffered,
+                buffered_rows,
+                Track::NONE,
+            );
         }
         self.push_output_pairs(streamed, streamed_rows, buffered, buffered_rows)
+    }
+
+    /// [`Self::push_pairs`] for an outer join with a filter, with `track` telling which of the
+    /// pairs' rows the join outputs with nulls if none of their pairs passes.
+    pub fn push_tracked_pairs(
+        &mut self,
+        streamed: &Arc<HeldBatch>,
+        streamed_rows: Range<usize>,
+        buffered: &Arc<HeldBatch>,
+        buffered_rows: Range<usize>,
+        track: Track,
+    ) -> Result<()> {
+        self.push_pending_pairs(streamed, streamed_rows, buffered, buffered_rows, track)
     }
 
     // Out of line, so that a join without a filter pushes its pairs as it did before filters.
@@ -943,6 +1136,7 @@ impl OutputBuilder {
         streamed_rows: Range<usize>,
         buffered: &Arc<HeldBatch>,
         buffered_rows: Range<usize>,
+        track: Track,
     ) -> Result<()> {
         let pending = self.pending.as_mut().expect("pending pairs");
         debug_assert!(streamed_rows.len() * buffered_rows.len() <= pending.remaining().max(1));
@@ -951,10 +1145,11 @@ impl OutputBuilder {
             streamed_rows.clone(),
             buffered,
             buffered_rows.clone(),
+            track,
         ) {
             self.apply_filter()?;
             let pending = self.pending.as_mut().expect("pending pairs");
-            let pushed = pending.push(streamed, streamed_rows, buffered, buffered_rows);
+            let pushed = pending.push(streamed, streamed_rows, buffered, buffered_rows, track);
             debug_assert!(pushed, "no pending pairs leave free slots");
         }
         if self.pending.as_ref().is_some_and(PendingPairs::is_full) {
@@ -1000,10 +1195,13 @@ impl OutputBuilder {
     }
 
     fn push_passing(&mut self, pending: &PendingPairs) -> Result<()> {
-        if pending.runs.is_empty() {
+        if pending.is_empty() {
             return Ok(());
         }
         let passing = pending.evaluate()?;
+        if pending.in_order {
+            return self.push_passing_in_order(pending, &passing);
+        }
         if pending.num_pairs() < pending.runs.len() * MIN_COPIED_RUN_LEN {
             return self.push_passing_refs(pending, &passing);
         }
@@ -1033,6 +1231,130 @@ impl OutputBuilder {
             }
         }
         Ok(())
+    }
+
+    /// Outputs the passing pairs run by run, in order with the extras, and records which rows of
+    /// an outer join passed with some pair.
+    fn push_passing_in_order(
+        &mut self,
+        pending: &PendingPairs,
+        passing: &BooleanBuffer,
+    ) -> Result<()> {
+        let mut extras = pending.extras.iter().peekable();
+        let mut start = 0;
+        for (i, run) in pending.runs.iter().enumerate() {
+            while let Some(&(_, extra)) = extras.next_if(|(at, _)| *at <= i) {
+                self.push_extra(pending, extra)?;
+            }
+            let track = pending.tracks.get(i).copied().unwrap_or(Track::NONE);
+            self.push_passing_run(pending, run, track, passing, start)?;
+            start += run.len();
+        }
+        for &(_, extra) in extras {
+            self.push_extra(pending, extra)?;
+        }
+        Ok(())
+    }
+
+    fn push_extra(&mut self, pending: &PendingPairs, extra: Extra) -> Result<()> {
+        match extra {
+            Extra::Streamed { slot, start, len } => {
+                let (start, len) = (start as usize, len as usize);
+                self.push_streamed_rows(&pending.streamed[slot as usize], start..start + len)
+            }
+            Extra::Buffered { slot, start, len } => {
+                let (start, len) = (start as usize, len as usize);
+                self.push_buffered_rows(&pending.buffered[slot as usize], start..start + len)
+            }
+            Extra::End(id) => self.finish_tracker(id),
+        }
+    }
+
+    /// Outputs the passing pairs of `run`, whose pairs start at `start` of `passing`, and records
+    /// or outputs the rows of an outer join that they decide.
+    fn push_passing_run(
+        &mut self,
+        pending: &PendingPairs,
+        run: &PairRun,
+        track: Track,
+        passing: &BooleanBuffer,
+        start: usize,
+    ) -> Result<()> {
+        let len = run.len();
+        let offset = passing.offset() + start;
+        let num_passing = passing.inner().count_set_bits_offset(offset, len);
+        let streamed = &pending.streamed[run.streamed_slot as usize];
+        let buffered = &pending.buffered[run.buffered_slot as usize];
+        let slices = || BitSliceIterator::new(passing.values(), offset, len);
+        if num_passing == len {
+            let (s, b) = run.rows(0..len);
+            self.push_output_run(streamed, s, buffered, b)?;
+        } else if num_passing > 0 {
+            for (a, e) in slices() {
+                let (s, b) = run.rows(a..e);
+                self.push_output_run(streamed, s, buffered, b)?;
+            }
+        }
+        let one_streamed_row = run.streamed_len == 1;
+        let streamed_start = run.streamed_start as usize;
+        if track.streamed == ROWS_COMPLETE {
+            if one_streamed_row {
+                if num_passing == 0 {
+                    self.push_streamed_rows(streamed, streamed_start..streamed_start + 1)?;
+                }
+            } else if num_passing < len {
+                // Each of the streamed rows has the one buffered row as its only pair.
+                let failed = unset_ranges(passing, start, len);
+                for range in failed {
+                    let rows = streamed_start + range.start..streamed_start + range.end;
+                    self.push_streamed_rows(streamed, rows)?;
+                }
+            }
+        } else if track.streamed != NO_TRACKER && num_passing > 0 {
+            let base = streamed_start - self.tracker_start(track.streamed);
+            let tracker = &mut self.tracker_mut(track.streamed).passed;
+            if one_streamed_row {
+                tracker.set_bit(base, true);
+            } else {
+                for (a, e) in slices() {
+                    set_bits(tracker, base + a..base + e);
+                }
+            }
+        }
+        if track.buffered != NO_TRACKER && num_passing > 0 {
+            let base = track.buffered_offset as usize;
+            let tracker = if track.buffered == GROUP_TRACKER {
+                self.group_passed.as_mut().expect("a tracked key group")
+            } else {
+                &mut self.tracker_mut(track.buffered).passed
+            };
+            if one_streamed_row {
+                for (a, e) in slices() {
+                    set_bits(tracker, base + a..base + e);
+                }
+            } else {
+                set_bits(tracker, base..base + 1);
+            }
+        }
+        Ok(())
+    }
+
+    fn tracker_mut(&mut self, id: u32) -> &mut RowTracker {
+        &mut self
+            .trackers
+            .iter_mut()
+            .find(|(t, _)| *t == id)
+            .expect("an open tracker")
+            .1
+    }
+
+    fn tracker_start(&self, id: u32) -> usize {
+        self.trackers
+            .iter()
+            .find(|(t, _)| *t == id)
+            .expect("an open tracker")
+            .1
+            .start
     }
 
     /// Outputs the passing pairs of runs too short to copy as references, a batch at a time,

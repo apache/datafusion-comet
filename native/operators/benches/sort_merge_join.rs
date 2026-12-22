@@ -220,10 +220,11 @@ fn run(runtime: &Runtime, plan: &Arc<dyn ExecutionPlan>, ctx: &Arc<TaskContext>)
 /// One input of a filtered join case: its schema and sorted batches of `BATCH` rows.
 type Input = (SchemaRef, Vec<RecordBatch>);
 
-/// An inner join on `left[left_key] = right[right_key]` with the filter
+/// A join on `left[left_key] = right[right_key]` with the filter
 /// `right[right_col] < left[left_col] + offset`, emitting the join schema's `projection`.
 struct FilteredCase {
     name: &'static str,
+    join_type: JoinType,
     left: Input,
     right: Input,
     left_key: usize,
@@ -304,6 +305,7 @@ fn q72_case(
     }
     FilteredCase {
         name,
+        join_type: JoinType::Inner,
         left: int32_input(
             &[
                 "cs_sold_date_sk",
@@ -377,6 +379,7 @@ fn keyed_case(
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     FilteredCase {
         name,
+        join_type: JoinType::Inner,
         left: keyed_input("l", left_keys, left_range, &mut rng),
         right: keyed_input("r", right_keys, 1000, &mut rng),
         left_key: 0,
@@ -385,6 +388,15 @@ fn keyed_case(
         right_col: 1,
         offset: 0,
         projection: vec![0, 2, 5],
+    }
+}
+
+/// `case` as a join of `join_type`.
+fn as_join(name: &'static str, join_type: JoinType, case: FilteredCase) -> FilteredCase {
+    FilteredCase {
+        name,
+        join_type,
+        ..case
     }
 }
 
@@ -407,6 +419,34 @@ fn filtered_cases() -> Vec<FilteredCase> {
             (0..20_000).map(|i| i / 100).collect(),
             (0..20_000).map(|i| i / 100).collect(),
             100,
+        ),
+        // Outer joins also output the rows whose pairs all fail. In q72's shape few streamed rows
+        // do, so a left join mostly costs what an inner join does, and a full join outputs the
+        // inventory rows that pass with no catalog_sales row.
+        as_join(
+            "q72_left",
+            JoinType::Left,
+            q72_case("", 8, 1000, 3000, false, 0),
+        ),
+        as_join(
+            "q72_full",
+            JoinType::Full,
+            q72_case("", 8, 1000, 3000, false, 0),
+        ),
+        as_join(
+            "one_to_one_half_left",
+            JoinType::Left,
+            keyed_case("", (0..N).collect(), (0..N).collect(), 1000),
+        ),
+        as_join(
+            "many_to_many_x100_selective_full",
+            JoinType::Full,
+            keyed_case(
+                "",
+                (0..20_000).map(|i| i / 100).collect(),
+                (0..20_000).map(|i| i / 100).collect(),
+                100,
+            ),
         ),
     ]
 }
@@ -470,7 +510,7 @@ fn filtered_plans(case: &FilteredCase) -> (Arc<dyn ExecutionPlan>, Arc<dyn Execu
         memory_source(&case.left),
         memory_source(&case.right),
         case_on(case),
-        JoinType::Inner,
+        case.join_type,
         vec![SortOptions::default()],
     )
     .unwrap()
@@ -483,7 +523,7 @@ fn filtered_plans(case: &FilteredCase) -> (Arc<dyn ExecutionPlan>, Arc<dyn Execu
         memory_source(&case.right),
         case_on(case),
         Some(case_filter(case)),
-        JoinType::Inner,
+        case.join_type,
         vec![SortOptions::default()],
         NullEquality::NullEqualsNothing,
     )

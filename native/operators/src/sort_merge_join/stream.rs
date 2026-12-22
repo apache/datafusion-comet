@@ -36,9 +36,9 @@ use datafusion::physical_plan::spill::get_record_batch_memory_size;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{stream, StreamExt};
 
-use super::filter::PairFilter;
+use super::filter::{PairFilter, Track, GROUP_TRACKER, NO_TRACKER, ROWS_COMPLETE};
 use super::keys::{BatchKeys, KeyEncoder};
-use super::output::{OutputBuilder, SideColumns};
+use super::output::{unset_ranges, OutputBuilder, SideColumns};
 use super::spill::{GroupSpill, SpillArgs, SpillReader};
 
 pub(super) fn is_supported_join_type(join_type: JoinType) -> bool {
@@ -242,6 +242,10 @@ struct CrossJoin {
     spill_reader: SpillReader,
     next_chunk: usize,
     current: Option<Chunk>,
+    /// The tracker of `streamed_rows` in an outer join with a filter, else `NO_TRACKER`.
+    tracker: u32,
+    /// The position in the key group of the next chunk's first row.
+    next_offset: usize,
 }
 
 /// Buffered rows a streamed run is joining with, and how far the join has got.
@@ -251,6 +255,8 @@ struct Chunk {
     /// The streamed row being joined, and the first of `rows` it has not been joined with.
     streamed_row: usize,
     next: usize,
+    /// The position in the key group of the first of `rows`.
+    offset: usize,
 }
 
 struct Metrics {
@@ -281,8 +287,23 @@ pub(super) struct StreamArgs<'a> {
     pub partition: usize,
 }
 
+/// What the merge loop does with a key that a streamed run and a buffered run of one batch share.
+#[derive(Clone, Copy, PartialEq)]
+enum Pairing {
+    /// A semi join outputs the streamed rows.
+    Semi,
+    /// An anti join drops them.
+    Anti,
+    /// An outer join with a filter pairs them and tracks which rows pass.
+    Tracked,
+    /// The other joins pair them.
+    Pairs,
+}
+
 struct JoinState {
     join_type: JoinType,
+    /// Decided once, so that the merge loop dispatches on one value per key.
+    pairing: Pairing,
     streamed: Cursor,
     buffered: Cursor,
     encoder: KeyEncoder,
@@ -383,8 +404,15 @@ pub(super) fn create_stream(args: StreamArgs<'_>) -> Result<SendableRecordBatchS
         Arc::clone(&tracker),
         filter,
     );
+    let pairing = match join_type {
+        JoinType::LeftSemi => Pairing::Semi,
+        JoinType::LeftAnti => Pairing::Anti,
+        _ if output.tracks_streamed() => Pairing::Tracked,
+        _ => Pairing::Pairs,
+    };
     let state = JoinState {
         join_type,
+        pairing,
         streamed: Cursor {
             input: streamed,
             key_exprs: streamed_keys,
@@ -484,7 +512,7 @@ impl JoinState {
         }
         if !self.ensure_batch(Side::Streamed).await? {
             if self.emits_unmatched_buffered() {
-                self.group.clear();
+                self.end_group()?;
                 while self.ensure_batch(Side::Buffered).await? {
                     let b = Arc::clone(self.buffered.current().expect("buffered batch"));
                     let rows = self.buffered.pos..b.num_rows();
@@ -535,7 +563,7 @@ impl JoinState {
                         i = end;
                         continue;
                     }
-                    None => self.group.clear(),
+                    None => self.end_group()?,
                 }
             }
 
@@ -612,14 +640,18 @@ impl JoinState {
                             self.group.chunks.push((Arc::clone(&b.held), k..j));
                             self.group.chunk_rows = j - k;
                         }
+                        self.output.start_group();
                         k = j;
                         continue;
                     }
-                    match self.join_type {
-                        JoinType::LeftSemi => self.output.push_streamed(&s.held, i..e)?,
-                        JoinType::LeftAnti => {}
-                        _ if j - k == 1 => self.output.push_pairs(&s.held, i..e, &b.held, k..j)?,
-                        _ => {
+                    match self.pairing {
+                        Pairing::Semi => self.output.push_streamed(&s.held, i..e)?,
+                        Pairing::Anti => {}
+                        Pairing::Tracked => self.push_whole_group(&s.held, i..e, &b.held, k..j)?,
+                        Pairing::Pairs if j - k == 1 => {
+                            self.output.push_pairs(&s.held, i..e, &b.held, k..j)?
+                        }
+                        Pairing::Pairs => {
                             for r in i..e {
                                 self.output.push_pairs(&s.held, r..r + 1, &b.held, k..j)?;
                             }
@@ -633,6 +665,110 @@ impl JoinState {
         self.streamed.pos = i;
         self.buffered.pos = k;
         Ok(result)
+    }
+
+    /// Pairs every one of `streamed_rows` with every one of `buffered_rows`, all the rows of their
+    /// key on both sides, in an outer join with a filter.
+    // Out of line, so that the merge loop of the other joins stays as small as before filters.
+    #[inline(never)]
+    fn push_whole_group(
+        &mut self,
+        streamed: &Arc<HeldBatch>,
+        streamed_rows: Range<usize>,
+        buffered: &Arc<HeldBatch>,
+        buffered_rows: Range<usize>,
+    ) -> Result<()> {
+        let buffered_tracker = if self.output.tracks_buffered() {
+            self.output
+                .start_tracker(false, buffered, buffered_rows.clone())
+        } else {
+            NO_TRACKER
+        };
+        let track = Track {
+            streamed: ROWS_COMPLETE,
+            buffered: buffered_tracker,
+            buffered_offset: 0,
+        };
+        if buffered_rows.len() == 1 {
+            self.output.push_tracked_pairs(
+                streamed,
+                streamed_rows,
+                buffered,
+                buffered_rows,
+                track,
+            )?;
+        } else {
+            for r in streamed_rows {
+                self.output.push_tracked_pairs(
+                    streamed,
+                    r..r + 1,
+                    buffered,
+                    buffered_rows.clone(),
+                    track,
+                )?;
+            }
+        }
+        if buffered_tracker != NO_TRACKER {
+            self.output.end_tracker(buffered_tracker)?;
+        }
+        Ok(())
+    }
+
+    /// Ends the key group.
+    fn end_group(&mut self) -> Result<()> {
+        if self.output.tracks_buffered() {
+            self.push_failed_group_rows()?;
+        }
+        self.group.clear();
+        Ok(())
+    }
+
+    /// Outputs, with nulls, the rows of the key group of a full join with a filter that no pair
+    /// passed with, read back if the group has spilled.
+    #[inline(never)]
+    fn push_failed_group_rows(&mut self) -> Result<()> {
+        if let Some(passed) = self.output.finish_group()? {
+            let mut offset = 0;
+            self.group.spill.finish(&self.spill_metrics)?;
+            let mut reader = SpillReader::default();
+            while let Some(batch) = reader.next(&self.group.spill)? {
+                let n = batch.num_rows();
+                // The output holds at most a bounded number of these batches until it flushes.
+                let tracked = self
+                    .tracker
+                    .track_infallible(get_record_batch_memory_size(&batch));
+                let held = Arc::new(HeldBatch {
+                    batch,
+                    _tracked: tracked,
+                });
+                for range in unset_ranges(&passed, offset, n) {
+                    self.output.push_buffered(&held, range)?;
+                }
+                offset += n;
+            }
+            for (batch, rows) in self.group.chunks.clone() {
+                for range in unset_ranges(&passed, offset, rows.len()) {
+                    let failed = rows.start + range.start..rows.start + range.end;
+                    self.output.push_buffered(&batch, failed)?;
+                }
+                offset += rows.len();
+            }
+        }
+        Ok(())
+    }
+
+    /// The tracking of pairs with the key group's buffered rows from `offset` on, for pushes that
+    /// hold every pair of their streamed rows.
+    fn group_track(&self, offset: usize) -> Track {
+        Track {
+            streamed: ROWS_COMPLETE,
+            buffered: if self.output.tracks_buffered() {
+                GROUP_TRACKER
+            } else {
+                NO_TRACKER
+            },
+            buffered_offset: offset as u32,
+        }
     }
 
     /// Joins streamed `rows`, whose key is the key group's, with the group.
@@ -660,6 +796,7 @@ impl JoinState {
             keys: Arc::clone(&batch.keys),
             row: start,
         });
+        self.output.start_group();
         self.read_group_rows(batch, start).await
     }
 
@@ -699,6 +836,25 @@ impl JoinState {
             let (chunk, range) = &self.group.chunks[0];
             if rows.len() * range.len() <= self.output.remaining() {
                 let (chunk, range) = (Arc::clone(chunk), range.clone());
+                if self.output.tracks_streamed() {
+                    // The group's only chunk holds every pair of the streamed rows.
+                    let track = self.group_track(0);
+                    if range.len() == 1 {
+                        return self
+                            .output
+                            .push_tracked_pairs(streamed, rows, &chunk, range, track);
+                    }
+                    for r in rows {
+                        self.output.push_tracked_pairs(
+                            streamed,
+                            r..r + 1,
+                            &chunk,
+                            range.clone(),
+                            track,
+                        )?;
+                    }
+                    return Ok(());
+                }
                 if range.len() == 1 {
                     return self.output.push_pairs(streamed, rows, &chunk, range);
                 }
@@ -709,6 +865,11 @@ impl JoinState {
                 return Ok(());
             }
         }
+        let tracker = if self.output.tracks_streamed() {
+            self.output.start_tracker(true, streamed, rows.clone())
+        } else {
+            NO_TRACKER
+        };
         self.cross = Some(CrossJoin {
             streamed: Arc::clone(streamed),
             streamed_rows: rows,
@@ -716,6 +877,8 @@ impl JoinState {
             spill_reader: SpillReader::default(),
             next_chunk: 0,
             current: None,
+            tracker,
+            next_offset: 0,
         });
         Ok(())
     }
@@ -729,14 +892,22 @@ impl JoinState {
             if cross.current.is_none() {
                 match self.next_group_chunk(&mut cross).await? {
                     Some((batch, rows)) => {
+                        let offset = cross.next_offset;
+                        cross.next_offset += rows.len();
                         cross.current = Some(Chunk {
                             batch,
                             next: rows.start,
                             rows,
                             streamed_row: cross.streamed_rows.start,
+                            offset,
                         })
                     }
-                    None => return Ok(()),
+                    None => {
+                        if cross.tracker != NO_TRACKER {
+                            self.output.end_tracker(cross.tracker)?;
+                        }
+                        return Ok(());
+                    }
                 }
             }
             let join_time = self.metrics.join_time.clone();
@@ -746,8 +917,23 @@ impl JoinState {
                 let n = (chunk.rows.end - chunk.next).min(self.output.remaining().max(1));
                 let rows = chunk.next..chunk.next + n;
                 let row = chunk.streamed_row;
-                self.output
-                    .push_pairs(&cross.streamed, row..row + 1, &chunk.batch, rows)?;
+                if cross.tracker == NO_TRACKER {
+                    self.output
+                        .push_pairs(&cross.streamed, row..row + 1, &chunk.batch, rows)?;
+                } else {
+                    let track = Track {
+                        streamed: cross.tracker,
+                        buffered: self.group_track(0).buffered,
+                        buffered_offset: (chunk.offset + rows.start - chunk.rows.start) as u32,
+                    };
+                    self.output.push_tracked_pairs(
+                        &cross.streamed,
+                        row..row + 1,
+                        &chunk.batch,
+                        rows,
+                        track,
+                    )?;
+                }
                 chunk.next += n;
                 if chunk.next == chunk.rows.end {
                     chunk.streamed_row += 1;
