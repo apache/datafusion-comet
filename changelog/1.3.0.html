@@ -1,0 +1,951 @@
+<!--
+Licensed to the Apache Software Foundation (ASF) under one
+or more contributor license agreements.  See the NOTICE file
+distributed with this work for additional information
+regarding copyright ownership.  The ASF licenses this file
+to you under the Apache License, Version 2.0 (the
+"License"); you may not use this file except in compliance
+with the License.  You may obtain a copy of the License at
+
+  http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing,
+software distributed under the License is distributed on an
+"AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+KIND, either express or implied.  See the License for the
+specific language governing permissions and limitations
+under the License.
+-->
+
+
+
+
+<!DOCTYPE html>
+
+
+<html lang="en" data-content_root="../" data-theme="light">
+
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+    <title>DataFusion Comet 1.3.0 Changelog &#8212; Apache DataFusion Comet  documentation</title>
+  
+  
+  
+  <script data-cfasync="false">
+    document.documentElement.dataset.mode = localStorage.getItem("mode") || "light";
+    document.documentElement.dataset.theme = localStorage.getItem("theme") || "light";
+  </script>
+  <!--
+    this give us a css class that will be invisible only if js is disabled
+  -->
+  <noscript>
+    <style>
+      .pst-js-only { display: none !important; }
+
+    </style>
+  </noscript>
+  
+  <!-- Loaded before other Sphinx assets -->
+  <link href="../_static/styles/theme.css?digest=8878045cc6db502f8baf" rel="stylesheet" />
+<link href="../_static/styles/pydata-sphinx-theme.css?digest=8878045cc6db502f8baf" rel="stylesheet" />
+
+    <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=8f2a1f02" />
+    <link rel="stylesheet" type="text/css" href="../_static/theme_overrides.css?v=bfdde722" />
+  
+  <!-- So that users can add custom icons -->
+  <script src="../_static/scripts/fontawesome.js?digest=8878045cc6db502f8baf"></script>
+  <!-- Pre-loaded scripts that we'll load fully later -->
+  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=8878045cc6db502f8baf" />
+<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=8878045cc6db502f8baf" />
+
+    <script src="../_static/documentation_options.js?v=5929fcd5"></script>
+    <script src="../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
+    <script>DOCUMENTATION_OPTIONS.pagename = 'changelog/1.3.0';</script>
+    <script async="true" defer="true" src="https://buttons.github.io/buttons.js"></script>
+    <script src="../_static/comet-ux.js?v=97577a30"></script>
+    <link rel="index" title="Index" href="../genindex.html" />
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="DataFusion Comet 1.2.0 Changelog" href="1.2.0.html" />
+    <link rel="prev" title="Changelog" href="index.html" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <meta name="docsearch:language" content="en"/>
+  <meta name="docsearch:version" content="" />
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="preload" as="style"
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap">
+<link rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
+      media="print" onload="this.media='all'">
+<noscript>
+  <link rel="stylesheet"
+        href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap">
+</noscript>
+
+  </head>
+  
+  
+  <body data-bs-spy="scroll" data-bs-target=".bd-toc-nav" data-offset="180" data-bs-root-margin="0px 0px -60%" data-default-mode="light">
+
+  
+  
+  <div id="pst-skip-link" class="skip-link d-print-none"><a href="#main-content">Skip to main content</a></div>
+  
+  <div id="pst-scroll-pixel-helper"></div>
+  
+  <button type="button" class="btn rounded-pill" id="pst-back-to-top">
+    <i class="fa-solid fa-arrow-up"></i>Back to top</button>
+
+  
+  <dialog id="pst-search-dialog">
+    
+<form class="bd-search d-flex align-items-center"
+      action="../search.html"
+      method="get">
+  <i class="fa-solid fa-magnifying-glass"></i>
+  <input type="search"
+         class="form-control"
+         name="q"
+         placeholder="Search the docs ..."
+         aria-label="Search the docs ..."
+         autocomplete="off"
+         autocorrect="off"
+         autocapitalize="off"
+         spellcheck="false"/>
+  <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
+</form>
+  </dialog>
+
+  <div class="pst-async-banner-revealer d-none">
+  <aside id="bd-header-version-warning" class="d-none d-print-none" aria-label="Version warning"></aside>
+</div>
+
+  
+    <header class="bd-header navbar navbar-expand-lg bd-navbar d-print-none">
+<div class="bd-header__inner bd-page-width">
+  <button class="pst-navbar-icon sidebar-toggle primary-toggle" aria-label="Site navigation">
+    <span class="fa-solid fa-bars"></span>
+  </button>
+  
+  
+  <div class="col-lg-3 navbar-header-items__start">
+    
+      <div class="navbar-item">
+
+  
+    
+  
+
+<a class="navbar-brand logo" href="../index.html">
+  
+  
+  
+  
+  
+    
+    
+    
+    <img src="../_static/DataFusionComet-Logo-Light.png" class="logo__image only-light" alt="Apache DataFusion Comet  documentation - Home"/>
+    <img src="../_static/DataFusionComet-Logo-Dark.png" class="logo__image only-dark pst-js-only" alt="Apache DataFusion Comet  documentation - Home"/>
+  
+  
+</a></div>
+    
+  </div>
+  
+  <div class="col-lg-9 navbar-header-items">
+    
+    <div class="me-auto navbar-header-items__center">
+      
+        <div class="navbar-item">
+<nav>
+  <ul class="bd-navbar-elements navbar-nav">
+    
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../user-guide/index.html">
+    User Guide
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../download.html">
+    Download
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../contributor-guide/index.html">
+    Contributor Guide
+  </a>
+</li>
+
+
+<li class="nav-item current active">
+  <a class="nav-link nav-internal" href="index.html">
+    Changelog
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../about/index.html">
+    About
+  </a>
+</li>
+
+  </ul>
+</nav></div>
+      
+    </div>
+    
+    
+    <div class="navbar-header-items__end">
+      
+        <div class="navbar-item navbar-persistent--container">
+          
+
+<button class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+ <i class="fa-solid fa-magnifying-glass"></i>
+ <span class="search-button__default-text">Search</span>
+ <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+</button>
+        </div>
+      
+      
+        <div class="navbar-item"><ul class="navbar-icon-links"
+    aria-label="Icon Links">
+        <li class="nav-item">
+          
+          
+          
+          
+          
+          
+          
+          
+          <a href="https://github.com/apache/datafusion-comet" title="GitHub" class="nav-link pst-navbar-icon" rel="noopener" target="_blank" data-bs-toggle="tooltip" data-bs-placement="bottom"><i class="fa-brands fa-github fa-lg" aria-hidden="true"></i>
+            <span class="sr-only">GitHub</span></a>
+        </li>
+</ul></div>
+      
+        <div class="navbar-item">
+
+<button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button pst-js-only" aria-label="Color mode" data-bs-title="Color mode"  data-bs-placement="bottom" data-bs-toggle="tooltip">
+  <i class="theme-switch fa-solid fa-sun                fa-lg" data-mode="light" title="Light"></i>
+  <i class="theme-switch fa-solid fa-moon               fa-lg" data-mode="dark"  title="Dark"></i>
+  <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg" data-mode="auto"  title="System Settings"></i>
+</button></div>
+      
+    </div>
+    
+  </div>
+  
+  
+    <div class="navbar-persistent--mobile">
+
+<button class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+ <i class="fa-solid fa-magnifying-glass"></i>
+ <span class="search-button__default-text">Search</span>
+ <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+</button>
+    </div>
+  
+
+  
+    <button class="pst-navbar-icon sidebar-toggle secondary-toggle" aria-label="On this page">
+      <span class="fa-solid fa-outdent"></span>
+    </button>
+  
+</div>
+
+    </header>
+  
+
+  <div class="bd-container">
+    <div class="bd-container__inner bd-page-width">
+      
+      
+      
+      <dialog id="pst-primary-sidebar-modal"></dialog>
+      <div id="pst-primary-sidebar" class="bd-sidebar-primary bd-sidebar">
+        
+
+  
+  <div class="sidebar-header-items sidebar-primary__section">
+    
+    
+      <div class="sidebar-header-items__center">
+        
+          
+          
+            <div class="navbar-item">
+<nav>
+  <ul class="bd-navbar-elements navbar-nav">
+    
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../user-guide/index.html">
+    User Guide
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../download.html">
+    Download
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../contributor-guide/index.html">
+    Contributor Guide
+  </a>
+</li>
+
+
+<li class="nav-item current active">
+  <a class="nav-link nav-internal" href="index.html">
+    Changelog
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../about/index.html">
+    About
+  </a>
+</li>
+
+  </ul>
+</nav></div>
+          
+        
+      </div>
+    
+    
+    
+      <div class="sidebar-header-items__end">
+        
+          <div class="navbar-item"><ul class="navbar-icon-links"
+    aria-label="Icon Links">
+        <li class="nav-item">
+          
+          
+          
+          
+          
+          
+          
+          
+          <a href="https://github.com/apache/datafusion-comet" title="GitHub" class="nav-link pst-navbar-icon" rel="noopener" target="_blank" data-bs-toggle="tooltip" data-bs-placement="bottom"><i class="fa-brands fa-github fa-lg" aria-hidden="true"></i>
+            <span class="sr-only">GitHub</span></a>
+        </li>
+</ul></div>
+        
+          <div class="navbar-item">
+
+<button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button pst-js-only" aria-label="Color mode" data-bs-title="Color mode"  data-bs-placement="bottom" data-bs-toggle="tooltip">
+  <i class="theme-switch fa-solid fa-sun                fa-lg" data-mode="light" title="Light"></i>
+  <i class="theme-switch fa-solid fa-moon               fa-lg" data-mode="dark"  title="Dark"></i>
+  <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg" data-mode="auto"  title="System Settings"></i>
+</button></div>
+        
+      </div>
+    
+  </div>
+  
+    <div class="sidebar-primary-items__start sidebar-primary__section">
+        <div class="sidebar-primary-item">
+<form class="bd-search d-flex align-items-center"
+      action="../search.html"
+      method="get">
+  <i class="fa-solid fa-magnifying-glass"></i>
+  <input type="search"
+         class="form-control"
+         name="q"
+         placeholder="Search the docs ..."
+         aria-label="Search the docs ..."
+         autocomplete="off"
+         autocorrect="off"
+         autocapitalize="off"
+         spellcheck="false"/>
+  <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
+</form></div>
+        <div class="sidebar-primary-item"><!--
+Licensed to the Apache Software Foundation (ASF) under one
+or more contributor license agreements.  See the NOTICE file
+distributed with this work for additional information
+regarding copyright ownership.  The ASF licenses this file
+to you under the Apache License, Version 2.0 (the
+"License"); you may not use this file except in compliance
+with the License.  You may obtain a copy of the License at
+
+  http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing,
+software distributed under the License is distributed on an
+"AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+KIND, either express or implied.  See the License for the
+specific language governing permissions and limitations
+under the License.
+-->
+
+
+
+
+  
+
+<nav class="bd-links" id="bd-docs-nav" aria-label="Main navigation">
+  <div class="bd-toc-item active">
+    
+      <ul class="current nav bd-sidenav">
+<li class="toctree-l1 current active"><a class="current reference internal" href="#">1.3.0</a></li>
+<li class="toctree-l1"><a class="reference internal" href="1.2.0.html">1.2.0</a></li>
+<li class="toctree-l1"><a class="reference internal" href="1.1.0.html">1.1.0</a></li>
+<li class="toctree-l1"><a class="reference internal" href="1.0.0.html">1.0.0</a></li>
+<li class="toctree-l1"><a class="reference internal" href="0.17.1.html">0.17.1</a></li>
+<li class="toctree-l1"><a class="reference internal" href="0.17.0.html">0.17.0</a></li>
+<li class="toctree-l1"><a class="reference internal" href="0.16.0.html">0.16.0</a></li>
+<li class="toctree-l1"><a class="reference internal" href="0.15.0.html">0.15.0</a></li>
+<li class="toctree-l1"><a class="reference internal" href="0.14.1.html">0.14.1</a></li>
+<li class="toctree-l1"><a class="reference internal" href="0.14.0.html">0.14.0</a></li>
+<li class="toctree-l1"><a class="reference internal" href="0.13.0.html">0.13.0</a></li>
+<li class="toctree-l1"><a class="reference internal" href="0.12.0.html">0.12.0</a></li>
+<li class="toctree-l1"><a class="reference internal" href="0.11.0.html">0.11.0</a></li>
+<li class="toctree-l1"><a class="reference internal" href="0.10.0.html">0.10.0</a></li>
+<li class="toctree-l1"><a class="reference internal" href="0.9.1.html">0.9.1</a></li>
+<li class="toctree-l1"><a class="reference internal" href="0.9.0.html">0.9.0</a></li>
+<li class="toctree-l1"><a class="reference internal" href="0.8.0.html">0.8.0</a></li>
+<li class="toctree-l1"><a class="reference internal" href="0.7.0.html">0.7.0</a></li>
+<li class="toctree-l1"><a class="reference internal" href="0.6.0.html">0.6.0</a></li>
+<li class="toctree-l1"><a class="reference internal" href="0.5.0.html">0.5.0</a></li>
+<li class="toctree-l1"><a class="reference internal" href="0.4.0.html">0.4.0</a></li>
+<li class="toctree-l1"><a class="reference internal" href="0.3.0.html">0.3.0</a></li>
+<li class="toctree-l1"><a class="reference internal" href="0.2.0.html">0.2.0</a></li>
+<li class="toctree-l1"><a class="reference internal" href="0.1.0.html">0.1.0</a></li>
+</ul>
+
+    
+  </div>
+</nav></div>
+    </div>
+  
+  
+  <div class="sidebar-primary-items__end sidebar-primary__section">
+      <div class="sidebar-primary-item">
+<div id="ethical-ad-placement"
+      class="flat"
+      data-ea-publisher="readthedocs"
+      data-ea-type="readthedocs-sidebar"
+      data-ea-manual="true">
+</div></div>
+  </div>
+
+
+      </div>
+      
+      <main id="main-content" class="bd-main" role="main">
+        
+        
+          <div class="bd-content">
+            <div class="bd-article-container">
+              
+              <div class="bd-header-article d-print-none">
+<div class="header-article-items header-article__inner">
+  
+    <div class="header-article-items__start">
+      
+        <div class="header-article-item">
+
+<nav aria-label="Breadcrumb" class="d-print-none">
+  <ul class="bd-breadcrumbs">
+    
+    <li class="breadcrumb-item breadcrumb-home">
+      <a href="../index.html" class="nav-link" aria-label="Home">
+        <i class="fa-solid fa-home"></i>
+      </a>
+    </li>
+    
+    <li class="breadcrumb-item"><a href="index.html" class="nav-link">Changelog</a></li>
+    
+    <li class="breadcrumb-item active" aria-current="page"><span class="ellipsis">DataFusion Comet 1.3.0 Changelog</span></li>
+  </ul>
+</nav>
+</div>
+      
+    </div>
+  
+  
+</div>
+</div>
+              
+              
+              
+                
+<div id="searchbox"></div>
+                <article class="bd-article">
+                  
+  <!--
+Licensed to the Apache Software Foundation (ASF) under one
+or more contributor license agreements.  See the NOTICE file
+distributed with this work for additional information
+regarding copyright ownership.  The ASF licenses this file
+to you under the Apache License, Version 2.0 (the
+"License"); you may not use this file except in compliance
+with the License.  You may obtain a copy of the License at
+
+  http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing,
+software distributed under the License is distributed on an
+"AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+KIND, either express or implied.  See the License for the
+specific language governing permissions and limitations
+under the License.
+-->
+<section id="datafusion-comet-1-3-0-changelog">
+<h1>DataFusion Comet 1.3.0 Changelog<a class="headerlink" href="#datafusion-comet-1-3-0-changelog" title="Link to this heading">#</a></h1>
+<p>This release consists of 246 commits from 51 contributors. See credits at the end of this changelog for more information.</p>
+<p><strong>Fixed bugs:</strong></p>
+<ul class="simple">
+<li><p>fix: preserve native sliding integer sum overflow semantics <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/6069">#6069</a> (rich7420)</p></li>
+<li><p>fix: scope fallback reasons to the current conversion <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7095">#7095</a> (sam-1112)</p></li>
+<li><p>fix: fall back when an outer hash join’s streamed order cannot be checked <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7126">#7126</a> (dwsmith1983)</p></li>
+<li><p>fix: refuse codegen dispatch for a TRY cast that can put a null key in a map <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/6178">#6178</a> (Smallfu666)</p></li>
+<li><p>fix: make fair_unified’s per-consumer limit bind when tasks run concurrently <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7096">#7096</a> (andygrove)</p></li>
+<li><p>fix: keep Text build sides on Spark by default and add Text conversion configs <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7123">#7123</a> (andygrove)</p></li>
+<li><p>fix: cap native projection input before collect limits <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/6035">#6035</a> (sunchao)</p></li>
+<li><p>fix: return errors instead of panicking on malformed JNI arguments <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7186">#7186</a> (viirya)</p></li>
+<li><p>fix: end the Delta scan’s plan-data key with its plan id <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/6932">#6932</a> (dwsmith1983)</p></li>
+<li><p>fix(cast): fall back for duplicate struct field names <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/6671">#6671</a> (Samearth17)</p></li>
+<li><p>fix: compare every row when arrays_overlap gets a scalar beside a column <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/6743">#6743</a> (grorge123)</p></li>
+<li><p>fix: preserve Spark errors for Parquet timestamp overflow <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/5891">#5891</a> (peterxcli)</p></li>
+<li><p>fix: point the spill limit error at spark.comet.maxTempDirectorySize <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7098">#7098</a> (ump45nose)</p></li>
+<li><p>fix: reject TIMESTAMP(NANOS) Parquet columns read as timestamp <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7089">#7089</a> (ump45nose)</p></li>
+<li><p>fix: hash NullType and ANSI interval values natively <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7084">#7084</a> (ump45nose)</p></li>
+<li><p>fix: match Spark nullness for missing nested Parquet fields <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7085">#7085</a> (rich7420)</p></li>
+<li><p>fix: match SPARK-58821 and SPARK-60118 in sequence and string to decimal cast <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7171">#7171</a> (snmvaughan)</p></li>
+<li><p>fix: pick the signed zero Spark ranks first in native percentile <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/6928">#6928</a> (zhangfengcdt)</p></li>
+<li><p>fix: prefer Unsupported when combining nested cast support <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/6501">#6501</a> (liupoyi-1031)</p></li>
+<li><p>fix: point the external sort OOM error at Comet’s memory settings <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7104">#7104</a> (ump45nose)</p></li>
+<li><p>fix: align nested collection buffer nullability before spilling <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/5903">#5903</a> (ErikBPF)</p></li>
+<li><p>fix: don’t treat planner-inserted casts as Parquet schema conversions <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7159">#7159</a> (snmvaughan)</p></li>
+<li><p>fix: split a coalesced broadcast before a string or binary vector passes 1 GiB <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7193">#7193</a> (comphead)</p></li>
+<li><p>fix: copy rows retained by identity broadcasts <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7260">#7260</a> (pingzh)</p></li>
+<li><p>fix: preserve make_date argument and parent evaluation <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7261">#7261</a> (pingzh)</p></li>
+<li><p>fix: fall back to Spark when the driver cannot use the ABFS authentication <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7221">#7221</a> (andygrove)</p></li>
+<li><p>fix: spill a native PartialMerge whose input is sorted on some of its keys <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7222">#7222</a> (andygrove)</p></li>
+<li><p>fix: decode invalid UTF-8 in nested Parquet BINARY values read as strings <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7106">#7106</a> (manuzhang)</p></li>
+<li><p>fix: preserve columnar output when reverting a cached AQE result stage <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/6852">#6852</a> (andygrove)</p></li>
+<li><p>fix: preserve make_date evaluation across lazy operators <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7283">#7283</a> (pingzh)</p></li>
+<li><p>fix: declare required child distribution on aggregate, window and join operators <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7231">#7231</a> (andygrove)</p></li>
+<li><p>fix: write a sliced batch to the in-memory cache without the rows before it <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7225">#7225</a> (andygrove)</p></li>
+<li><p>fix: apply the session’s Comet configs in map stages of jobs outside a SQL execution <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7302">#7302</a> (comphead)</p></li>
+<li><p>fix: evaluate the right operand of AND, OR and IN only for rows the left side has not decided <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7326">#7326</a> (andygrove)</p></li>
+<li><p>fix: pass the session batch size to the native FilterExec <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7280">#7280</a> (parthchandra)</p></li>
+<li><p>fix: merge all Bloom filter states and respect sliced offsets <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7173">#7173</a> (sunchao)</p></li>
+<li><p>fix: preserve TRY overflow semantics in nested integer arithmetic <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7379">#7379</a> (sunchao)</p></li>
+<li><p>fix: write the Spark version into the footer of natively written Parquet files <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7053">#7053</a> (andygrove)</p></li>
+<li><p>fix: preserve float collect_set semantics in distinct aggregate chains <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7220">#7220</a> (LinSimon-901101)</p></li>
+<li><p>fix: give zstd the real destination capacity when compressing cached batches <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7307">#7307</a> (andygrove)</p></li>
+<li><p>fix: declare the input order of a native window over a sorted cache <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7256">#7256</a> (comphead)</p></li>
+<li><p>fix: report SinglePartition from a native Iceberg scan that replaces one <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7424">#7424</a> (comphead)</p></li>
+<li><p>fix: include licenses for bundled lz4_flex and Zstandard <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7382">#7382</a> (manuzhang)</p></li>
+<li><p>fix: respect SQL execution config when captured keys are unset <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7348">#7348</a> (dajiaohuang)</p></li>
+<li><p>fix: keep URL passwords and SAS queries out of Azure and object store errors, keys and logs <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7127">#7127</a> (dwsmith1983)</p></li>
+<li><p>fix: resolve SHORT_IDS and region zone suffixes in native string-to-timestamp cast <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7215">#7215</a> (ninglinLiu)</p></li>
+<li><p>fix: raise NUMERIC_OUT_OF_SUPPORTED_RANGE for a string with more than 38 integral digits cast to decimal <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7578">#7578</a> (snmvaughan)</p></li>
+<li><p>fix: report input and SQL metrics while a native shuffle write runs <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7584">#7584</a> (comphead)</p></li>
+<li><p>fix: fall back for brotli Iceberg writes when Hadoop’s BrotliCodec cannot be loaded <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/6996">#6996</a> (andygrove)</p></li>
+<li><p>fix: locate the test UDF library under Cargo’s Rust 1.100 build layout <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7617">#7617</a> (andygrove)</p></li>
+<li><p>fix: skip the HDFS client settings Iceberg test when Iceberg is unavailable <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7608">#7608</a> (parthchandra)</p></li>
+<li><p>fix: sort a Spark window’s doubted input by the whole order it reports <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7555">#7555</a> (dwsmith1983)</p></li>
+<li><p>fix: include the license for bundled protobuf-java <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7602">#7602</a> (manuzhang)</p></li>
+<li><p>fix: stop gating columnar shuffle on native-serde checks it never uses <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/6110">#6110</a> (Visorgood)</p></li>
+<li><p>fix: cast a non-INT <code class="docutils literal notranslate"><span class="pre">GetArrayItem</span></code> index to INT like Spark <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7552">#7552</a> (akupchinskiy)</p></li>
+<li><p>fix: preserve session settings in JVM shuffle writers <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7526">#7526</a> (dajiaohuang)</p></li>
+<li><p>fix: mark the commit-message output of Iceberg write nodes as produced <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7627">#7627</a> (Visorgood)</p></li>
+<li><p>fix: build the MergeRows not-matched masks without and_not <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7633">#7633</a> (FreakingMind)</p></li>
+<li><p>fix: match Spark’s error for NaN and infinity cast to timestamp under ANSI <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7634">#7634</a> (FreakingMind)</p></li>
+<li><p>fix: match SPARK-60119 when a string casts to a negative-scale decimal <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7522">#7522</a> (snmvaughan)</p></li>
+<li><p>fix: support integer seed for rand and randn <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7547">#7547</a> (galaxytemple)</p></li>
+<li><p>fix: support scalar string argument in native lpad/rpad <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7450">#7450</a> (tlfua)</p></li>
+<li><p>fix: ship Iceberg scan pool entries per partition so task memory does not grow with the table <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7491">#7491</a> (parthchandra)</p></li>
+<li><p>fix: accept second-precision zone offsets in native timestamp casts <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7579">#7579</a> (ErikBPF)</p></li>
+<li><p>fix: find a SparkError anywhere in the error source chain at the JNI boundary <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/4653">#4653</a> (0lai0)</p></li>
+<li><p>fix: divide fair_unified’s task share among active consumers <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7630">#7630</a> (comphead)</p></li>
+<li><p>fix: parse_url handles relative references like java.net.URI <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7392">#7392</a> (valentinsoe)</p></li>
+<li><p>fix: close S3 credential providers once a newer FileIO supersedes them <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7464">#7464</a> (laxmanmamididd)</p></li>
+<li><p>fix: fall back for Iceberg write settings that iceberg-java rejects <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7027">#7027</a> (andygrove)</p></li>
+<li><p>fix: keep joins native when AQE splits a skewed partition <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7663">#7663</a> (comphead)</p></li>
+<li><p>fix: check the regexp_extract group index only on a row that matches <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7710">#7710</a> (Abhishek-Mohan)</p></li>
+<li><p>fix: let shared subexpressions that cannot raise be skipped by AtLeastNNonNulls <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7529">#7529</a> (andygrove)</p></li>
+<li><p>fix: resolve conflicting Parquet field claims consistently <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7196">#7196</a> (sam-1112)</p></li>
+<li><p>fix: keep URL passwords and query strings out of object store errors <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7556">#7556</a> (dwsmith1983)</p></li>
+<li><p>fix: keep a JVM shuffle writer’s checksum disabled across spills, and test shuffles with checksums disabled <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/6361">#6361</a> (andygrove)</p></li>
+<li><p>fix: fall back TopK whose later sort key can fail under ANSI <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7457">#7457</a> (tlfua)</p></li>
+<li><p>fix: preserve inherited AQE stage links on Comet operators <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7357">#7357</a> (sunchao)</p></li>
+<li><p>fix: evaluate guarded divisors and logarithm arguments once <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7730">#7730</a> (sunchao)</p></li>
+<li><p>fix: cap projection input beneath local and global limits <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7195">#7195</a> (rich7420)</p></li>
+<li><p>fix: preserve cached rows matching a malformed UTF-8 prefix <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7721">#7721</a> (sunchao)</p></li>
+<li><p>fix: keep rows from Iceberg data files that store a narrower type than the column <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7712">#7712</a> (mixermt)</p></li>
+<li><p>docs: explain ANSI errors skipped by Comet filters and projections <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7723">#7723</a> (sunchao)</p></li>
+<li><p>fix: decode malformed UTF-8 when adapting Parquet LargeBinary and BinaryView to strings <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7718">#7718</a> (sunchao)</p></li>
+<li><p>fix: redact credentials in ParquetWriterExec debug output <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7777">#7777</a> (iSparshP)</p></li>
+<li><p>fix: fail tolerance comparison when only one side is NaN <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7756">#7756</a> (ErikBPF)</p></li>
+<li><p>fix: dispatch map lookups with normalized keys and nondeterministic null-guarded children <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/5867">#5867</a> (dwsmith1983)</p></li>
+<li><p>fix: release memory in Spark before lowering CometTaskMemoryManager.used <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7871">#7871</a> (adityavaish)</p></li>
+<li><p>fix: pull JVM input only when the native plan waits for it <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7804">#7804</a> (zhangfengcdt)</p></li>
+<li><p>fix: accept signed minima in ANSI decimal casts to INT and BIGINT <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7806">#7806</a> (sunchao)</p></li>
+<li><p>fix: redact URLs in Parquet timestamp overflow errors and S3 setup logs <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7719">#7719</a> (sunchao)</p></li>
+<li><p>fix: read empty nested Parquet binary dictionaries as null strings <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7808">#7808</a> (sunchao)</p></li>
+<li><p>fix: handle decimal addition and subtraction when Spark allows negative scales <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7811">#7811</a> (sunchao)</p></li>
+<li><p>fix: fall back to Spark for timestamp arrays when Parquet encryption is configured <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7720">#7720</a> (sunchao)</p></li>
+<li><p>fix: [branch-1.3] fall back for a window frame whose lower bound lies after its upper bound (#7813) <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7958">#7958</a> (comphead, akupchinskiy)</p></li>
+<li><p>fix: [branch-1.3] keep a sort above an outer join whose padded side has a constant column <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7963">#7963</a> (dwsmith1983)</p></li>
+<li><p>fix: [branch-1.3] handle Spark’s own shuffles as SortShuffleManager does (#7923) <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/8021">#8021</a> (comphead, sshpuntoff)</p></li>
+<li><p>fix: [branch-1.3] match Iceberg column names exactly in the native scan (#7130) <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/8018">#8018</a> (comphead, dwsmith1983)</p></li>
+<li><p>fix: [branch-1.3] keep Iceberg residual pushdown within Spark semantics (#7156) <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/8015">#8015</a> (comphead, rich7420)</p></li>
+<li><p>fix: [branch-1.3] cut row groups by size, not per batch, in the native Parquet writer to HDFS (#7936) <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/8016">#8016</a> (comphead, CuteChuanChuan)</p></li>
+<li><p>fix: [branch-1.3] name the failing file in native Parquet scan errors (#7788) <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/8013">#8013</a> (comphead, sunchao)</p></li>
+<li><p>fix: [branch-1.3] key the Parquet metadata cache by object store (#7856) <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/8014">#8014</a> (comphead, sshpuntoff)</p></li>
+<li><p>fix: [branch-1.3] fall back to Spark for Iceberg TIMESTAMP columns with name mapping (#7902) <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/8017">#8017</a> (comphead, Abhishek-Mohan)</p></li>
+<li><p>fix: [branch-1.3] have the native Iceberg write read a converted child’s Arrow stream (#7536) <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/8019">#8019</a> (comphead, zhangfengcdt)</p></li>
+<li><p>fix: [branch-1.3] match Spark DOUBLE rounding in ANSI and TRY decimal casts to TINYINT, SMALLINT, and INT (#7905) <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/8020">#8020</a> (comphead, Abhishek-Mohan)</p></li>
+</ul>
+<p><strong>Performance related:</strong></p>
+<ul class="simple">
+<li><p>perf: preserve native DV bitmap compression <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/6945">#6945</a> (ErikBPF)</p></li>
+<li><p>perf: reduce retained buffers for nested map lookups <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/6845">#6845</a> (rich7420)</p></li>
+<li><p>perf: build an AQE cache that ends in a Spark operator straight into Arrow <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/6991">#6991</a> (andygrove)</p></li>
+<li><p>perf: read cache statistics null counts from Comet’s Arrow vectors <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/6853">#6853</a> (andygrove)</p></li>
+<li><p>perf: remove per-partition tail copy and flush from the native shuffle writer <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7234">#7234</a> (andygrove)</p></li>
+<li><p>perf: reduce repeated integer keys before left-semi sort-merge joins <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7190">#7190</a> (sunchao)</p></li>
+<li><p>perf: reduce per-batch broadcast serializer allocations <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7310">#7310</a> (sunchao)</p></li>
+<li><p>perf: optimize native parse_url extraction <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7329">#7329</a> (sunchao)</p></li>
+<li><p>perf: coalesce native shuffle batches before broadcast serialization <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7258">#7258</a> (sunchao)</p></li>
+<li><p>perf: specialize scattered Boolean shuffle gathers <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/6430">#6430</a> (sunchao)</p></li>
+<li><p>perf: merge hll_sketch_agg partial states into one union per group <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7345">#7345</a> (comphead)</p></li>
+<li><p>perf: evaluate CASE, AND, OR and IN over struct fields for the whole batch <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7538">#7538</a> (comphead)</p></li>
+<li><p>perf: evaluate the child of <code class="docutils literal notranslate"><span class="pre">size</span></code> once when it needs no NULL guard <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7473">#7473</a> (comphead)</p></li>
+<li><p>perf: read shuffle blocks directly in native Iceberg writes <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/6926">#6926</a> (andygrove)</p></li>
+<li><p>perf: stop computing an HLL estimate on every merge and size() call <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7629">#7629</a> (comphead)</p></li>
+<li><p>perf: cut per-row work in native cast kernels <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7631">#7631</a> (coderfender)</p></li>
+<li><p>perf: vectorize Spark hash loops for arrays without nulls <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7687">#7687</a> (mbutrovich)</p></li>
+<li><p>perf: divide once per row in <code class="docutils literal notranslate"><span class="pre">pmod</span></code> and <code class="docutils literal notranslate"><span class="pre">div_round_half_up</span></code> <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7690">#7690</a> (mbutrovich)</p></li>
+<li><p>perf: inline the precision check in grouped decimal SUM and AVG <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7674">#7674</a> (comphead)</p></li>
+<li><p>perf: benchmark and document MIN/MAX reader filtering 3/n <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7683">#7683</a> (pingzh)</p></li>
+<li><p>perf: reduce repeated coalesced integer keys before semi-join sorting <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7361">#7361</a> (sunchao)</p></li>
+<li><p>perf: slice contiguous rows in native shuffle instead of gathering them one at a time <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7636">#7636</a> (comphead)</p></li>
+<li><p>perf: hash fixed-width columns with nulls 64 rows at a time <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7691">#7691</a> (mbutrovich)</p></li>
+<li><p>perf: keep an idle shared broadcast decode for the next wave of tasks <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7655">#7655</a> (comphead)</p></li>
+<li><p>perf: scan the values buffer in <code class="docutils literal notranslate"><span class="pre">CheckOverflow</span></code> (1.4x faster) <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7658">#7658</a> (comphead)</p></li>
+<li><p>perf: speed up scaled decimal casts to double and float <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7802">#7802</a> (jeffw13)</p></li>
+</ul>
+<p><strong>Implemented enhancements:</strong></p>
+<ul class="simple">
+<li><p>refactor: share filter and projection metrics wrapper <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7056">#7056</a> (rich7420)</p></li>
+<li><p>test: cover speculation and executor loss in multi-task native Iceberg writes <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/6601">#6601</a> (sam-1112)</p></li>
+<li><p>chore: refresh the native dependencies with cargo update <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7169">#7169</a> (andygrove)</p></li>
+<li><p>bench: improve Iceberg TPC workflow and plan capture <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/3783">#3783</a> (Shekharrajak)</p></li>
+<li><p>refactor: raise native UDF validation failures as typed exceptions <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7185">#7185</a> (viirya)</p></li>
+<li><p>feat: keep native Arrow UDFs on Spark’s path when the embedded Python version differs <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7179">#7179</a> (viirya)</p></li>
+<li><p>feat: Surface native scalar Arrow UDF errors as Spark’s PythonException <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7182">#7182</a> (viirya)</p></li>
+<li><p>chore: start 1.3.0 development <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7167">#7167</a> (andygrove)</p></li>
+<li><p>test: pin localTableScan off in Iceberg write detection helpers <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7141">#7141</a> (yunchipang)</p></li>
+<li><p>feat: support the S3A magic committer in native Parquet writes <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/6940">#6940</a> (andygrove)</p></li>
+<li><p>chore: add branch protection for branch-1.2 <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7232">#7232</a> (andygrove)</p></li>
+<li><p>build: format the generated release docs with the latest prettier <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7295">#7295</a> (andygrove)</p></li>
+<li><p>feat: bump iceberg-rust past apache/iceberg-rust#3255 and narrow the nested schema evolution fallback <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7028">#7028</a> (andygrove)</p></li>
+<li><p>build: bump pyo3 to 0.29 and add a cargo audit config <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7327">#7327</a> (andygrove)</p></li>
+<li><p>refactor: move literal conversion and query context lookup out of create_expr <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7236">#7236</a> (andygrove)</p></li>
+<li><p>test: compare the V2 file insert’s closed files as a set <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7335">#7335</a> (andygrove)</p></li>
+<li><p>ci: run the pull request tier for fork pull requests on the fork <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7311">#7311</a> (andygrove)</p></li>
+<li><p>feat: preserve columnar batches across observations <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7325">#7325</a> (pingzh)</p></li>
+<li><p>feat: add comet-scheduler and comet-executor for Comet Native Executors <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7299">#7299</a> (andygrove)</p></li>
+<li><p>test: skip two Spark 3.4 tests that cannot pass there <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7423">#7423</a> (andygrove)</p></li>
+<li><p>chore: update documentation links for 1.2.0 release <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7454">#7454</a> (andygrove)</p></li>
+<li><p>feat: run min and max over struct inputs natively <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7191">#7191</a> (parthchandra)</p></li>
+<li><p>feat: adding <code class="docutils literal notranslate"><span class="pre">elapsed_compute</span></code> to the writer <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/5143">#5143</a> (comphead)</p></li>
+<li><p>feat: add support for comet cartesian join <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/6938">#6938</a> (coderfender)</p></li>
+<li><p>ci: move the macOS PR build to the macos-15 runner image <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7350">#7350</a> (andygrove)</p></li>
+<li><p>feat: add cluster settings to the Comet Native Executor binaries <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7420">#7420</a> (andygrove)</p></li>
+<li><p>ci: run Spark SQL 4.1 and Iceberg 1.11 on every pull request <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7516">#7516</a> (andygrove)</p></li>
+<li><p>ci: label pull requests from workflow_run instead of pull_request_target <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7482">#7482</a> (andygrove)</p></li>
+<li><p>chore: remove dead code from the release build <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7524">#7524</a> (andygrove)</p></li>
+<li><p>chore: remove Spark 3.4 Maven profiles and stop running Spark 3.4 CI <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7521">#7521</a> (andygrove)</p></li>
+<li><p>feat: record the commit time in comet-git-info.properties <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7564">#7564</a> (snmvaughan)</p></li>
+<li><p>test: cover a native Iceberg read of a data file that omits an optional nested field <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7359">#7359</a> (yunchipang)</p></li>
+<li><p>chore: remove the Spark 3.4 shim source sets <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7560">#7560</a> (andygrove)</p></li>
+<li><p>refactor: move the patch-release version checks into SparkFixes <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7577">#7577</a> (snmvaughan)</p></li>
+<li><p>chore: remove the native columnar-to-row implementation <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7505">#7505</a> (andygrove)</p></li>
+<li><p>feat(iceberg): native Iceberg scans of HDFS-backed tables via iceberg-rust’s hdfs-native backend <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/5898">#5898</a> (mixermt)</p></li>
+<li><p>feat: txt file support <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/6784">#6784</a> (parthchandra)</p></li>
+<li><p>refactor: factor out map-entry hashing loops into <code class="docutils literal notranslate"><span class="pre">hash_map_entries!</span></code> <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7569">#7569</a> (jinjin1919)</p></li>
+<li><p>refactor: deduplicate spark_ceil and spark_floor <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7534">#7534</a> (FreakingMind)</p></li>
+<li><p>refactor: share one Hinnant civil-date pair across spark-expr and core <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7530">#7530</a> (ted-jenks)</p></li>
+<li><p>refactor: deduplicate ASCII and char paths in levenshtein_distance_with_threshold <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7154">#7154</a> (EyobelG)</p></li>
+<li><p>feat: support map inputs for explode <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/6107">#6107</a> (rich7420)</p></li>
+<li><p>feat: admit native Iceberg write settings that iceberg-java’s writer ignores <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7603">#7603</a> (comphead)</p></li>
+<li><p>feat: add a jemalloc Maven profile to build Comet with the jemalloc allocator <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7356">#7356</a> (comphead)</p></li>
+<li><p>feat: sign native Iceberg writes with an explicit S3A provider list and translate S3A encryption <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7604">#7604</a> (comphead)</p></li>
+<li><p>feat: add native MIN/MAX Parquet reader filtering 1/n <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7598">#7598</a> (pingzh)</p></li>
+<li><p>feat: build a jemalloc jar alongside each released jar <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7635">#7635</a> (andygrove)</p></li>
+<li><p>feat: set CometShuffleManager from CometPlugin on Spark 4.0 and later <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7336">#7336</a> (andygrove)</p></li>
+<li><p>feat: run admitted local queries as one native graph <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/6883">#6883</a> (viirya)</p></li>
+<li><p>feat: write top-level Iceberg unknown columns natively <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7100">#7100</a> (yunchipang)</p></li>
+<li><p>chore: remove remaining Spark 3.4 compatibility code <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7625">#7625</a> (manuzhang)</p></li>
+<li><p>feat: integrate MIN/MAX reader filtering with Spark 2/n <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7657">#7657</a> (pingzh)</p></li>
+<li><p>ci: set timeout-minutes on every workflow job <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7679">#7679</a> (andygrove)</p></li>
+<li><p>test: move the float semantics sweep to SQL file tests <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7114">#7114</a> (andygrove)</p></li>
+<li><p>feat: run filter and exists lambdas natively with DataFusion’s higher-order functions <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7322">#7322</a> (andygrove)</p></li>
+<li><p>feat: admit every array and map type in Spark-to-Comet conversion <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/6726">#6726</a> (andygrove)</p></li>
+<li><p>test: fix two start-order and teardown races in native/local tests <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7678">#7678</a> (dwsmith1983)</p></li>
+<li><p>ci: limit native-executors dependabot updates to its lockfile <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7641">#7641</a> (andygrove)</p></li>
+<li><p>feat: add DataFrame helpers getFallbackReasons and isFullyAccelerated to ExtendedExplainInfo <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7681">#7681</a> (comphead)</p></li>
+<li><p>refactor: locate FileSourceScanExec filter arguments through a shim <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7673">#7673</a> (andygrove, danielwei816)</p></li>
+<li><p>ci: restore the Maven repository in the Iceberg Spark test jobs <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7706">#7706</a> (dwsmith1983)</p></li>
+<li><p>test: re-enable the NullType Parquet read tests that #4199 skipped <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7054">#7054</a> (andygrove)</p></li>
+<li><p>refactor: deduplicate field-major struct append paths <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7511">#7511</a> (sakshichitnis27)</p></li>
+<li><p>ci: refresh a fork’s Maven and cargo caches when its main is synced <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7705">#7705</a> (dwsmith1983)</p></li>
+<li><p>ci: download Iceberg’s gradle-wrapper.jar again when an install attempt fails <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7714">#7714</a> (andygrove)</p></li>
+<li><p>chore: add datafusion-comet-local to the Comet Native Executors lockfile <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7739">#7739</a> (andygrove)</p></li>
+<li><p>build: upgrade arrow-java to 20.0.0 <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7664">#7664</a> (andygrove)</p></li>
+<li><p>chore: remove the experimental Comet Native Executors <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7799">#7799</a> (andygrove)</p></li>
+<li><p>test: state each integral-digit limit case once and call the count in the bound test <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7605">#7605</a> (snmvaughan)</p></li>
+<li><p>feat: make jemalloc the default allocator of the native library <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7835">#7835</a> (comphead)</p></li>
+<li><p>ci: retry Maven downloads in the TPC-H and TPC-DS builds <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7828">#7828</a> (adityavaish)</p></li>
+<li><p>ci: key workflow concurrency groups on pull request number <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7829">#7829</a> (adityavaish)</p></li>
+<li><p>refactor: replace CometPlainVector boolean flags with VectorKind enum <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7830">#7830</a> (adityavaish)</p></li>
+<li><p>refactor: share scalar/array broadcast in math_funcs via values_to_arrays <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7726">#7726</a> (talal-ahm)</p></li>
+<li><p>test: isolate Arrow memory accounting in the failed cache decode test <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7880">#7880</a> (sunchao)</p></li>
+<li><p>test: cover signed zero and null handling in numeric guards <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7807">#7807</a> (sunchao)</p></li>
+<li><p>chore: [branch-1.3] change version from 1.3.0-SNAPSHOT to 1.3.0 <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7938">#7938</a> (comphead)</p></li>
+<li><p>ci: [branch-1.3] download Maven Central artifacts from Google’s mirror (#7948, #7954, #7955) <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7957">#7957</a> (andygrove)</p></li>
+</ul>
+<p><strong>Documentation updates:</strong></p>
+<ul class="simple">
+<li><p>docs: run Comet SQL in Kubernetes example <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/6949">#6949</a> (1cbyc)</p></li>
+<li><p>docs: add the 1.2.0 changelog and known differences to the upgrade guide <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7294">#7294</a> (andygrove)</p></li>
+<li><p>docs: explain spark.comet.shuffle.native.maxBufferBytes in the shuffle tuning guide <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7308">#7308</a> (comphead)</p></li>
+<li><p>docs: recommend -XX:TrimNativeHeapInterval for executors OOMKilled by retained glibc memory <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7342">#7342</a> (andygrove)</p></li>
+<li><p>docs: correct the weekly community call time and video link <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7346">#7346</a> (andygrove)</p></li>
+<li><p>docs: add a documentation style guide and apply it to the remaining pages <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7151">#7151</a> (Abhishek-Mohan)</p></li>
+<li><p>docs: update TPC-DS benchmark results for Comet 1.2.0 <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7444">#7444</a> (andygrove)</p></li>
+<li><p>docs: make benchmark descriptions consistent with the 1.2.0 results <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7462">#7462</a> (andygrove)</p></li>
+<li><p>docs: document <code class="docutils literal notranslate"><span class="pre">spark.broadcast.compress</span></code> for large Comet broadcasts <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7492">#7492</a> (comphead)</p></li>
+<li><p>docs: add a docs-review skill <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7153">#7153</a> (Abhishek-Mohan)</p></li>
+<li><p>docs: clarify executor container sizing and memory failures <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7332">#7332</a> (Abhishek-Mohan)</p></li>
+<li><p>docs: allow justified slower shapes in expression optimizations, add code guidelines <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7539">#7539</a> (mbutrovich)</p></li>
+<li><p>docs: explain the Enable CI on your fork check in the contributor guide <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7352">#7352</a> (andygrove)</p></li>
+<li><p>docs: record the plan for each native Iceberg write fallback <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/6961">#6961</a> (andygrove)</p></li>
+<li><p>docs: tell backport authors to update the frozen compatibility pages <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7668">#7668</a> (snmvaughan)</p></li>
+<li><p>docs: describe the long-lived branch for upgrading DataFusion <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7250">#7250</a> (andygrove)</p></li>
+<li><p>docs: sync the 1.2.0 changelog with branch-1.2 <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7445">#7445</a> (andygrove)</p></li>
+<li><p>docs: say that Spark 3.5 builds a cache through rows under AQE <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7238">#7238</a> (andygrove)</p></li>
+<li><p>docs: lead the bug triage report with all open critical bugs by area <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7708">#7708</a> (andygrove)</p></li>
+<li><p>docs: exclude EPIC issues from the bug triage skill <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7797">#7797</a> (andygrove)</p></li>
+<li><p>docs: add AI-assisted contributions page to the contributor guide <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/6734">#6734</a> (andygrove)</p></li>
+<li><p>docs: add a Download page for the source release <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7792">#7792</a> (MaxonT)</p></li>
+<li><p>docs: apply the style guide’s “native” rules to the remaining pages <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7477">#7477</a> (Abhishek-Mohan)</p></li>
+<li><p>docs: [branch-1.3] generate docs for the 1.3.0 release <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7937">#7937</a> (comphead)</p></li>
+<li><p>docs: [branch-1.3] add the 1.3.0 changelog <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/8008">#8008</a> (comphead)</p></li>
+</ul>
+<p><strong>Other:</strong></p>
+<ul class="simple">
+<li><p>Avoid fetching remaining shuffle blocks when closing early <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7229">#7229</a> (dajiaohuang)</p></li>
+<li><p>build(deps-dev): bump com.google.guava:guava from 33.2.1-jre to 33.7.1-jre <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7259">#7259</a> (dependabot[bot])</p></li>
+<li><p>deps: upgrade datasketches to 0.6.0 and drop the HLL decode workarounds <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7402">#7402</a> (andygrove)</p></li>
+<li><p>deps: bump arrow and parquet to 59.3.2 <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7419">#7419</a> (fresh-borzoni)</p></li>
+<li><p>build(deps): bump the codeql-actions group across 1 directory with 2 updates <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/6215">#6215</a> (dependabot[bot])</p></li>
+<li><p>build(deps): bump the all-other-cargo-deps group in /native/native-executors with 4 updates <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7411">#7411</a> (dependabot[bot])</p></li>
+<li><p>build(deps): bump arrow from 59.3.1 to 59.3.2 in /native/native-executors <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7415">#7415</a> (dependabot[bot])</p></li>
+<li><p>build(deps): bump the all-other-cargo-deps group across 1 directory with 2 updates <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7532">#7532</a> (dependabot[bot])</p></li>
+<li><p>build(deps): bump the codeql-actions group with 2 updates <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7531">#7531</a> (dependabot[bot])</p></li>
+<li><p>build(deps): bump parquet from 59.3.1 to 59.3.2 in /native/native-executors <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7533">#7533</a> (dependabot[bot])</p></li>
+<li><p>build(deps-dev): bump org.bouncycastle:bcprov-jdk18on from 1.78.1 to 1.85 in /spark <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7595">#7595</a> (dependabot[bot])</p></li>
+<li><p>build(deps): bump the codeql-actions group with 2 updates <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7610">#7610</a> (dependabot[bot])</p></li>
+<li><p>ci: separate docs build from site publishing <a class="reference external" href="https://github.com/apache/datafusion-comet/pull/7386">#7386</a> (dajiaohuang)</p></li>
+</ul>
+<section id="credits">
+<h2>Credits<a class="headerlink" href="#credits" title="Link to this heading">#</a></h2>
+<p>Thank you to everyone who contributed to this release. Here is a breakdown of commits (PRs merged) per contributor. A PR with commits from more than one person counts for each of them.</p>
+<div class="highlight-default notranslate"><div class="highlight"><pre><span></span>    <span class="mi">68</span>	<span class="n">Andy</span> <span class="n">Grove</span>
+    <span class="mi">36</span>	<span class="n">Oleks</span> <span class="n">V</span>
+    <span class="mi">22</span>	<span class="n">Chao</span> <span class="n">Sun</span>
+    <span class="mi">11</span>	<span class="n">dustin</span>
+     <span class="mi">9</span>	<span class="n">dependabot</span><span class="p">[</span><span class="n">bot</span><span class="p">]</span>
+     <span class="mi">8</span>	<span class="n">Steve</span> <span class="n">Vaughan</span>
+     <span class="mi">7</span>	<span class="n">Abhishek</span> <span class="n">Mohan</span>
+     <span class="mi">7</span>	<span class="n">KUAN</span><span class="o">-</span><span class="n">HAO</span> <span class="n">HUANG</span>
+     <span class="mi">7</span>	<span class="n">Ping</span> <span class="n">Zhang</span>
+     <span class="mi">5</span>	<span class="n">Liang</span><span class="o">-</span><span class="n">Chi</span> <span class="n">Hsieh</span>
+     <span class="mi">5</span>	<span class="n">Parth</span> <span class="n">Chandra</span>
+     <span class="mi">4</span>	<span class="n">Aditya</span> <span class="n">Vaish</span>
+     <span class="mi">4</span>	<span class="n">Erik</span> <span class="n">Bogado</span>
+     <span class="mi">4</span>	<span class="n">Manu</span> <span class="n">Zhang</span>
+     <span class="mi">4</span>	<span class="n">Matt</span> <span class="n">Butrovich</span>
+     <span class="mi">4</span>	<span class="n">Wu</span> <span class="n">Shuwen</span>
+     <span class="mi">4</span>	<span class="n">ump45nose</span>
+     <span class="mi">3</span>	<span class="n">Feng</span> <span class="n">Zhang</span>
+     <span class="mi">3</span>	<span class="n">Tigran</span> <span class="n">Apresian</span>
+     <span class="mi">3</span>	<span class="n">Yu</span> <span class="n">Hsun</span> <span class="n">Hung</span>
+     <span class="mi">3</span>	<span class="n">Yunchi</span> <span class="n">Pang</span>
+     <span class="mi">2</span>	<span class="n">Artem</span> <span class="n">Kupchinskiy</span>
+     <span class="mi">2</span>	<span class="n">Bhargava</span> <span class="n">Vadlamani</span>
+     <span class="mi">2</span>	<span class="n">Michael</span> <span class="n">Taranov</span>
+     <span class="mi">2</span>	<span class="n">Sam</span> <span class="n">Shpuntoff</span>
+     <span class="mi">2</span>	<span class="n">Tien</span><span class="o">-</span><span class="n">Lung</span> <span class="n">Fu</span>
+     <span class="mi">2</span>	<span class="n">Viacheslav</span> <span class="n">Inozemtsev</span>
+     <span class="mi">1</span>	<span class="n">Anton</span> <span class="n">Borisov</span>
+     <span class="mi">1</span>	<span class="n">ChenChen</span> <span class="n">Lai</span>
+     <span class="mi">1</span>	<span class="n">Daniel</span> <span class="n">Wei</span>
+     <span class="mi">1</span>	<span class="n">Eyobel</span> <span class="n">Gebre</span>
+     <span class="mi">1</span>	<span class="n">Han</span><span class="o">-</span><span class="n">Wen</span> <span class="n">Tsao</span>
+     <span class="mi">1</span>	<span class="n">Han</span><span class="o">-</span><span class="n">Yin</span> <span class="n">Chang</span>
+     <span class="mi">1</span>	<span class="n">Isaac</span> <span class="n">Emmanuel</span>
+     <span class="mi">1</span>	<span class="n">Jeanne</span> <span class="n">Xu</span>
+     <span class="mi">1</span>	<span class="n">Jeff</span> <span class="n">Wang</span>
+     <span class="mi">1</span>	<span class="n">LinSimon</span><span class="o">-</span><span class="mi">901101</span>
+     <span class="mi">1</span>	<span class="n">Ming</span>
+     <span class="mi">1</span>	<span class="n">NingLin</span> <span class="n">Liu</span>
+     <span class="mi">1</span>	<span class="n">Peter</span> <span class="n">Lee</span>
+     <span class="mi">1</span>	<span class="n">Samarth</span> <span class="n">Mukhija</span>
+     <span class="mi">1</span>	<span class="n">Sanghoon</span>
+     <span class="mi">1</span>	<span class="n">Shekhar</span> <span class="n">Rajak</span>
+     <span class="mi">1</span>	<span class="n">Sparsh</span>
+     <span class="mi">1</span>	<span class="n">Talal</span> <span class="n">Ahmad</span>
+     <span class="mi">1</span>	<span class="n">Ted</span>
+     <span class="mi">1</span>	<span class="n">Valentin</span> <span class="n">Rul</span>
+     <span class="mi">1</span>	<span class="n">Yu</span><span class="o">-</span><span class="n">Chuan</span> <span class="n">Hung</span>
+     <span class="mi">1</span>	<span class="n">laxman</span> <span class="n">mamidi</span>
+     <span class="mi">1</span>	<span class="n">liupoyi</span><span class="o">-</span><span class="mi">1031</span>
+     <span class="mi">1</span>	<span class="n">sakshichitnis27</span>
+</pre></div>
+</div>
+<p>Thank you also to everyone who contributed in other ways such as filing issues, reviewing PRs, and providing feedback on this release.</p>
+</section>
+</section>
+
+
+                </article>
+              
+              
+              
+              
+              
+                <footer class="prev-next-footer d-print-none">
+                  
+<div class="prev-next-area">
+    <a class="left-prev"
+       href="index.html"
+       title="previous page">
+      <i class="fa-solid fa-angle-left"></i>
+      <div class="prev-next-info">
+        <p class="prev-next-subtitle">previous</p>
+        <p class="prev-next-title">Changelog</p>
+      </div>
+    </a>
+    <a class="right-next"
+       href="1.2.0.html"
+       title="next page">
+      <div class="prev-next-info">
+        <p class="prev-next-subtitle">next</p>
+        <p class="prev-next-title">DataFusion Comet 1.2.0 Changelog</p>
+      </div>
+      <i class="fa-solid fa-angle-right"></i>
+    </a>
+</div>
+                </footer>
+              
+            </div>
+            
+            
+              
+                <dialog id="pst-secondary-sidebar-modal"></dialog>
+                <div id="pst-secondary-sidebar" class="bd-sidebar-secondary bd-toc"><div class="sidebar-secondary-items sidebar-secondary__inner">
+
+
+  <div class="sidebar-secondary-item">
+<div
+    id="pst-page-navigation-heading-2"
+    class="page-toc tocsection onthispage">
+    <i class="fa-solid fa-list"></i> On this page
+  </div>
+  <nav class="bd-toc-nav page-toc" aria-labelledby="pst-page-navigation-heading-2">
+    <ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#credits">Credits</a></li>
+</ul>
+  </nav></div>
+
+</div></div>
+              
+            
+          </div>
+          <footer class="bd-footer-content">
+            
+          </footer>
+        
+      </main>
+    </div>
+  </div>
+  
+  <!-- Scripts loaded after <body> so the DOM is not blocked -->
+  <script defer src="../_static/scripts/bootstrap.js?digest=8878045cc6db502f8baf"></script>
+<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=8878045cc6db502f8baf"></script>
+
+<footer class="comet-footer" role="contentinfo">
+  <div class="comet-footer__inner">
+
+    <!-- Brand: logo only — no duplicated tagline -->
+    <a class="comet-footer__brand" href="../index.html" aria-label="Apache DataFusion Comet — home">
+      <img src="../_static/images/DataFusionComet-Logo-Light.png"
+           class="comet-footer__logo only-light"
+           width="3256" height="836"
+           loading="lazy" decoding="async"
+           alt="" />
+      <img src="../_static/images/DataFusionComet-Logo-Dark.png"
+           class="comet-footer__logo only-dark pst-js-only"
+           width="3256" height="836"
+           loading="lazy" decoding="async"
+           alt="" />
+    </a>
+
+    <!-- Two compact link columns: documentation + community -->
+    <nav class="comet-footer__links" aria-label="Footer navigation">
+      <div class="comet-footer__col">
+        <div class="comet-footer__col-title">Documentation</div>
+        <a href="../user-guide/index.html">User Guide</a>
+        <a href="../contributor-guide/index.html">Contributor Guide</a>
+        <a href="index.html">Changelog</a>
+      </div>
+
+      <div class="comet-footer__col">
+        <div class="comet-footer__col-title">Community</div>
+        <a href="https://github.com/apache/datafusion-comet" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://datafusion.apache.org/contributor-guide/communication.html" target="_blank" rel="noopener">Slack &amp; Discord</a>
+        <a href="https://apache.org" target="_blank" rel="noopener">Apache Software Foundation</a>
+      </div>
+    </nav>
+  </div>
+
+  <!-- Legal: license, copyright, trademark — single quiet line -->
+  <div class="comet-footer__legal">
+    <p>
+      &copy; 2023&ndash;2026 Apache Software Foundation &nbsp;·&nbsp;
+      Licensed under the <a href="https://www.apache.org/licenses/LICENSE-2.0" target="_blank" rel="noopener">Apache License 2.0</a>
+    </p>
+    <p class="comet-footer__trademark">
+      Apache DataFusion, Apache DataFusion Comet, the Apache feather logo, and the Apache DataFusion project logo are trademarks of The Apache Software Foundation.
+    </p>
+  </div>
+</footer>
+
+  </body>
+</html>
