@@ -47,8 +47,8 @@ use datafusion::{
     },
 };
 use datafusion_comet_operators::{
-    CometFilterExec, CometProjectionExec, MembershipKeyReductionExec, SortInputCoalesceExec,
-    SortMergeFallback, SpillingHashJoinConfig, SpillingHashJoinExec,
+    CometFilterExec, CometProjectionExec, CometSortMergeJoinExec, MembershipKeyReductionExec,
+    SortInputCoalesceExec, SortMergeFallback, SpillingHashJoinConfig, SpillingHashJoinExec,
 };
 use datafusion_comet_proto::{
     spark_expression::Expr,
@@ -381,17 +381,29 @@ impl OperatorBuilder for SortMergeJoinBuilder {
             })
             .collect::<Result<Vec<_>, ExecutionError>>()?;
 
-        let join = Arc::new(SortMergeJoinExec::try_new(
-            Arc::clone(&left),
-            Arc::clone(&right),
-            join_on,
-            join_params.join_filter,
-            join_params.join_type,
-            sort_options,
-            // null doesn't equal to null in Spark join key. If the join key is
-            // `EqualNullSafe`, Spark will rewrite it during planning.
-            NullEquality::NullEqualsNothing,
-        )?);
+        // The serde asks for Comet's operator only for joins it supports, so a join it cannot
+        // build fails here rather than running DataFusion's operator unnoticed.
+        let join: Arc<dyn ExecutionPlan> = if join.comet_impl && join_params.join_filter.is_none() {
+            Arc::new(CometSortMergeJoinExec::try_new(
+                Arc::clone(&left),
+                Arc::clone(&right),
+                join_on,
+                join_params.join_type,
+                sort_options,
+            )?)
+        } else {
+            Arc::new(SortMergeJoinExec::try_new(
+                Arc::clone(&left),
+                Arc::clone(&right),
+                join_on,
+                join_params.join_filter,
+                join_params.join_type,
+                sort_options,
+                // null doesn't equal to null in Spark join key. If the join key is
+                // `EqualNullSafe`, Spark will rewrite it during planning.
+                NullEquality::NullEqualsNothing,
+            )?)
+        };
 
         Ok((
             scans,
