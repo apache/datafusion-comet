@@ -194,6 +194,10 @@ ROUTING_CASES = [
     ),
     (["contrib/delta-spark/README.md"], set()),
     (
+        ["contrib/lance/spark/src/main/scala/org/apache/comet/lance/LanceScanRuleExtension.scala"],
+        {"build_linux", "build_linux_full", "build_linux_all_profiles"},
+    ),
+    (
         ["spark/src/test/resources/pyspark/test_pyarrow_udf.py"],
         {
             "build_linux",
