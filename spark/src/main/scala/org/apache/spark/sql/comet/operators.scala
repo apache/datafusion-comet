@@ -3834,6 +3834,12 @@ case class CometBroadcastHashJoinExec(
 }
 
 object CometSortMergeJoinExec extends CometOperatorSerde[SortMergeJoinExec] {
+
+  /** The joins whose condition Comet's own sort-merge join operator can filter its pairs on. */
+  private def cometImplTakesCondition(joinType: JoinType): Boolean = joinType match {
+    case Inner | LeftOuter | RightOuter | FullOuter => true
+    case _ => false
+  }
   override def enabledConfig: Option[ConfigEntry[Boolean]] = Some(
     CometConf.COMET_EXEC_SORT_MERGE_JOIN_ENABLED)
 
@@ -3962,7 +3968,7 @@ object CometSortMergeJoinExec extends CometOperatorSerde[SortMergeJoinExec] {
           CometConf.COMET_EXEC_SORT_MERGE_JOIN_RIGHT_KEY_REDUCTION_ENABLED.get(join.conf) &&
             join.joinType == LeftSemi && join.condition.isEmpty && canReduceRightKey(join))
         .setCometImpl(CometConf.COMET_EXEC_SORT_MERGE_JOIN_COMET_IMPL_ENABLED.get(join.conf) &&
-          (join.condition.isEmpty || join.joinType == Inner))
+          (join.condition.isEmpty || cometImplTakesCondition(join.joinType)))
         .addAllSortOptions(sortOptions.map(_.get).asJava)
         .addAllLeftJoinKeys(leftKeys.map(_.get).asJava)
         .addAllRightJoinKeys(rightKeys.map(_.get).asJava)

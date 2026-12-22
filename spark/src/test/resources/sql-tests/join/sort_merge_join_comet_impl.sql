@@ -106,8 +106,8 @@ SELECT * FROM smj_kinds_l l LEFT ANTI JOIN smj_kinds_r r ON l.k = r.k
 -- Join conditions
 -- ============================================================
 
--- Comet's operator filters the pairs of an inner join before it materializes them. A condition
--- over both sides, over one side, on strings, and one whose nulls fail.
+-- Comet's operator filters the pairs of a join before it materializes them. A condition over both
+-- sides, over one side, on strings, and one whose nulls fail.
 query
 SELECT * FROM smj_kinds_l l JOIN smj_kinds_r r ON l.k = r.k AND length(l.s) > length(r.s)
 
@@ -127,9 +127,23 @@ SELECT * FROM smj_kinds_l l JOIN smj_kinds_r r ON l.k = r.k AND l.b <> r.b
 query
 SELECT l.k, r.bin FROM smj_kinds_l l JOIN smj_kinds_r r ON l.k = r.k AND l.ns < r.ns
 
--- Other joins with a condition run with DataFusion's operator.
+-- An outer join also outputs, with nulls, the rows that match on the key but whose pairs all
+-- fail: the left rows of a left join, the right rows of a right join, and both of a full join.
 query
 SELECT * FROM smj_kinds_l l LEFT OUTER JOIN smj_kinds_r r ON l.k = r.k AND l.d + r.d > 0
+
+query
+SELECT * FROM smj_kinds_l l RIGHT OUTER JOIN smj_kinds_r r ON l.k = r.k AND length(l.s) > length(r.s)
+
+query
+SELECT * FROM smj_kinds_l l FULL OUTER JOIN smj_kinds_r r ON l.k = r.k AND l.ts < r.ts
+
+query
+SELECT r.k, l.bin FROM smj_kinds_l l FULL OUTER JOIN smj_kinds_r r ON l.k = r.k AND l.b <> r.b
+
+-- Semi and anti joins with a condition run with DataFusion's operator.
+query
+SELECT * FROM smj_kinds_l l LEFT SEMI JOIN smj_kinds_r r ON l.k = r.k AND l.d + r.d > 0
 
 -- ============================================================
 -- Projections

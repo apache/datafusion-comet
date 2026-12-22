@@ -1001,8 +1001,17 @@ fn filters() -> Vec<(&'static str, JoinFilter)> {
     ]
 }
 
+/// The joins that take a filter.
+const FILTERED_JOIN_TYPES: [JoinType; 4] = [
+    JoinType::Inner,
+    JoinType::Left,
+    JoinType::Right,
+    JoinType::Full,
+];
+
 async fn run_comet_filtered(
     case: &Case,
+    join_type: JoinType,
     filter: &JoinFilter,
     projection: Option<&[usize]>,
     ctx: Arc<datafusion::execution::TaskContext>,
@@ -1012,7 +1021,7 @@ async fn run_comet_filtered(
             source(case.left.clone(), schema("l")),
             source(case.right.clone(), schema("r")),
             case.on(),
-            JoinType::Inner,
+            join_type,
             vec![SortOptions::default(); case.num_keys],
         )?
         .with_filter(Some(filter.clone()))?
@@ -1022,36 +1031,51 @@ async fn run_comet_filtered(
     Ok((out, join))
 }
 
-async fn run_datafusion_filtered(case: &Case, filter: &JoinFilter) -> Result<Vec<RecordBatch>> {
+async fn run_datafusion_filtered(
+    case: &Case,
+    join_type: JoinType,
+    filter: &JoinFilter,
+) -> Result<Vec<RecordBatch>> {
     let join = Arc::new(SortMergeJoinExec::try_new(
         source(case.left.clone(), schema("l")),
         source(case.right.clone(), schema("r")),
         case.on(),
         Some(filter.clone()),
-        JoinType::Inner,
+        join_type,
         vec![SortOptions::default(); case.num_keys],
         NullEquality::NullEqualsNothing,
     )?);
     collect(join, context(8192, None)).await
 }
 
+/// Random inputs with each filter, in every join that takes one. An outer join also outputs, with
+/// nulls, the rows that match on the keys but whose pairs all fail.
 #[tokio::test]
-async fn filtered_inner_matches_datafusion_on_random_inputs() -> Result<()> {
+async fn filtered_matches_datafusion_on_random_inputs() -> Result<()> {
     for seed in 0..120 {
         let case = random_case(seed);
         for (name, filter) in filters() {
-            let expected = sorted_rows(&run_datafusion_filtered(&case, &filter).await?);
-            for batch_size in [1, 3, 64, 8192] {
-                let (actual, _) =
-                    run_comet_filtered(&case, &filter, None, context(batch_size, None)).await?;
-                for b in &actual {
-                    assert!(b.num_rows() <= batch_size, "batch over batch_size");
+            for join_type in FILTERED_JOIN_TYPES {
+                let expected =
+                    sorted_rows(&run_datafusion_filtered(&case, join_type, &filter).await?);
+                for batch_size in [1, 3, 64, 8192] {
+                    let (actual, _) = run_comet_filtered(
+                        &case,
+                        join_type,
+                        &filter,
+                        None,
+                        context(batch_size, None),
+                    )
+                    .await?;
+                    for b in &actual {
+                        assert!(b.num_rows() <= batch_size, "batch over batch_size");
+                    }
+                    assert_eq!(
+                        sorted_rows(&actual),
+                        expected,
+                        "seed {seed} {join_type} filter {name} batch_size {batch_size}"
+                    );
                 }
-                assert_eq!(
-                    sorted_rows(&actual),
-                    expected,
-                    "seed {seed} filter {name} batch_size {batch_size}"
-                );
             }
         }
     }
@@ -1066,25 +1090,28 @@ async fn filtered_projection_matches_projected_join() -> Result<()> {
     for seed in 0..60 {
         let case = random_case(seed);
         for (name, filter) in filters() {
-            let full = run_datafusion_filtered(&case, &filter).await?;
-            for projection in projections {
-                for batch_size in [1, 64] {
-                    let (actual, join) = run_comet_filtered(
-                        &case,
-                        &filter,
-                        Some(projection),
-                        context(batch_size, None),
-                    )
-                    .await?;
-                    for b in &actual {
-                        assert_eq!(b.schema(), join.schema());
+            for join_type in FILTERED_JOIN_TYPES {
+                let full = run_datafusion_filtered(&case, join_type, &filter).await?;
+                for projection in projections {
+                    for batch_size in [1, 64] {
+                        let (actual, join) = run_comet_filtered(
+                            &case,
+                            join_type,
+                            &filter,
+                            Some(projection),
+                            context(batch_size, None),
+                        )
+                        .await?;
+                        for b in &actual {
+                            assert_eq!(b.schema(), join.schema());
+                        }
+                        assert_eq!(
+                            sorted_rows(&actual),
+                            project_rows(&full, projection),
+                            "seed {seed} {join_type} filter {name} projection {projection:?} \
+                             batch_size {batch_size}"
+                        );
                     }
-                    assert_eq!(
-                        sorted_rows(&actual),
-                        project_rows(&full, projection),
-                        "seed {seed} filter {name} projection {projection:?} batch_size \
-                         {batch_size}"
-                    );
                 }
             }
         }
@@ -1093,11 +1120,12 @@ async fn filtered_projection_matches_projected_join() -> Result<()> {
 }
 
 /// Key groups that spill under small pools, joined with a filter and a projection that leaves
-/// out the filter's columns.
+/// out the filter's columns. A full join reads a spilled group back to output the group's rows
+/// that no pair passed with.
 #[tokio::test]
 async fn filtered_matches_datafusion_under_small_pools() -> Result<()> {
     let projection = [0, 3, 5];
-    let mut spilled = false;
+    let mut spilled = std::collections::HashSet::new();
     for seed in 0..8 {
         let mut rng = Rng(seed * 7919 + 1);
         let distinct = 2 + rng.below(4);
@@ -1116,27 +1144,37 @@ async fn filtered_matches_datafusion_under_small_pools() -> Result<()> {
             key_cols: None,
         };
         for (name, filter) in filters() {
-            let expected =
-                project_rows(&run_datafusion_filtered(&case, &filter).await?, &projection);
-            for batch_size in [64, 1024] {
-                let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024));
-                let ctx = context(batch_size, Some(Arc::clone(&pool)));
-                let (actual, join) =
-                    run_comet_filtered(&case, &filter, Some(&projection), ctx).await?;
-                assert_eq!(
-                    sorted_rows(&actual),
-                    expected,
-                    "seed {seed} filter {name} batch_size {batch_size}"
+            for join_type in FILTERED_JOIN_TYPES {
+                let expected = project_rows(
+                    &run_datafusion_filtered(&case, join_type, &filter).await?,
+                    &projection,
                 );
-                drop(actual);
-                assert_eq!(pool.reserved(), 0, "seed {seed} filter {name}");
-                if join.metrics().unwrap().spill_count().unwrap_or(0) > 0 {
-                    spilled = true;
+                for batch_size in [64, 1024] {
+                    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024));
+                    let ctx = context(batch_size, Some(Arc::clone(&pool)));
+                    let (actual, join) =
+                        run_comet_filtered(&case, join_type, &filter, Some(&projection), ctx)
+                            .await?;
+                    assert_eq!(
+                        sorted_rows(&actual),
+                        expected,
+                        "seed {seed} {join_type} filter {name} batch_size {batch_size}"
+                    );
+                    drop(actual);
+                    assert_eq!(pool.reserved(), 0, "seed {seed} {join_type} filter {name}");
+                    if join.metrics().unwrap().spill_count().unwrap_or(0) > 0 {
+                        spilled.insert(join_type);
+                    }
                 }
             }
         }
     }
-    assert!(spilled, "no filtered join spilled");
+    for join_type in FILTERED_JOIN_TYPES {
+        assert!(
+            spilled.contains(&join_type),
+            "no filtered {join_type} join spilled"
+        );
+    }
     Ok(())
 }
 
@@ -1153,8 +1191,15 @@ async fn filtered_output_fills_batches() -> Result<()> {
     };
     let filter = &filters()[1].1;
     let batch_size = 64;
-    let (actual, _) = run_comet_filtered(&case, filter, None, context(batch_size, None)).await?;
-    let expected = run_datafusion_filtered(&case, filter).await?;
+    let (actual, _) = run_comet_filtered(
+        &case,
+        JoinType::Inner,
+        filter,
+        None,
+        context(batch_size, None),
+    )
+    .await?;
+    let expected = run_datafusion_filtered(&case, JoinType::Inner, filter).await?;
     assert_eq!(sorted_rows(&actual), sorted_rows(&expected));
     let rows: usize = actual.iter().map(|b| b.num_rows()).sum();
     assert!(rows > 10 * batch_size, "{rows} rows pass");
@@ -1165,7 +1210,7 @@ async fn filtered_output_fills_batches() -> Result<()> {
 }
 
 #[test]
-fn rejects_a_filter_outside_inner_joins() {
+fn rejects_a_filter_in_semi_and_anti_joins() {
     let mut rng = Rng(3);
     let l = side(&mut rng, "l", 10, 3, 0, 4);
     let r = side(&mut rng, "r", 10, 3, 0, 4);
@@ -1180,6 +1225,10 @@ fn rejects_a_filter_outside_inner_joins() {
         )
         .unwrap()
         .with_filter(Some(filter.clone()));
-        assert_eq!(join.is_ok(), join_type == JoinType::Inner, "{join_type}");
+        assert_eq!(
+            join.is_ok(),
+            FILTERED_JOIN_TYPES.contains(&join_type),
+            "{join_type}"
+        );
     }
 }

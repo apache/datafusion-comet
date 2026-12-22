@@ -35,9 +35,10 @@
 //! those columns once its keys are encoded, so neither the held batches, the spilled key groups
 //! nor the output carry the others.
 //!
-//! Only inner joins take a join filter, which drops pairs before they are materialized (see the
-//! `filter` module). The other joins have none: without a filter a key group either matches a
-//! streamed row entirely or not at all, so no per-row match state is needed.
+//! Inner, left, right and full joins take a join filter, which drops pairs before they are
+//! materialized (see the `filter` module). Semi and anti joins have none: without a filter a key
+//! group either matches a streamed row entirely or not at all, so no per-row match state is
+//! needed.
 
 mod filter;
 mod keys;
@@ -69,12 +70,12 @@ use datafusion::physical_plan::{
     PlanProperties, SendableRecordBatchStream,
 };
 
-use filter::{FilterColumn, PairFilter};
+use filter::{FilterColumn, OuterRows, PairFilter};
 use keys::KeyEncoder;
 use stream::is_supported_join_type;
 
-/// Sort-merge join on equal keys, with a join filter only for inner joins. See the module
-/// documentation.
+/// Sort-merge join on equal keys, with a join filter for inner, left, right and full joins. See the
+/// module documentation.
 #[derive(Debug)]
 pub struct CometSortMergeJoinExec {
     left: Arc<dyn ExecutionPlan>,
@@ -152,13 +153,16 @@ impl CometSortMergeJoinExec {
         })
     }
 
-    /// Keeps only the pairs for which `filter` is true. Only inner joins take a filter.
+    /// Keeps only the pairs for which `filter` is true. Semi and anti joins take no filter.
     pub fn with_filter(mut self, filter: Option<JoinFilter>) -> Result<Self> {
         if let Some(f) = &filter {
-            if self.join_type != JoinType::Inner {
+            if !matches!(
+                self.join_type,
+                JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full
+            ) {
                 return plan_err!(
-                    "CometSortMergeJoinExec supports a join filter only in inner joins, not {} \
-                     joins",
+                    "CometSortMergeJoinExec supports a join filter only in inner, left, right and \
+                     full joins, not {} joins",
                     self.join_type
                 );
             }
@@ -283,10 +287,16 @@ impl CometSortMergeJoinExec {
                 }
             })
             .collect();
+        let outer_rows = match self.join_type {
+            JoinType::Left | JoinType::Right => OuterRows::Streamed,
+            JoinType::Full => OuterRows::Both,
+            _ => OuterRows::None,
+        };
         Some(PairFilter {
             expression: Arc::clone(filter.expression()),
             schema: Arc::clone(filter.schema()),
             columns,
+            outer_rows,
         })
     }
 
