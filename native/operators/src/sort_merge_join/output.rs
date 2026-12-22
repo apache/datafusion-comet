@@ -171,8 +171,8 @@ struct SideOutput {
 impl SideOutput {
     fn new(schema: SchemaRef, batch_size: usize) -> Self {
         Self {
-            slots: Vec::new(),
-            rows: Rows::Runs(Vec::new()),
+            slots: Vec::with_capacity(MAX_SLOTS),
+            rows: Rows::Runs(Vec::with_capacity(MIN_RUNS_TO_DECIDE)),
             num_rows: 0,
             null_row: None,
             schema,
@@ -301,53 +301,58 @@ impl SideOutput {
     }
 
     fn take_columns(&mut self) -> Result<Vec<ArrayRef>> {
-        let n = self.num_rows;
-        let rows = std::mem::replace(&mut self.rows, Rows::Runs(Vec::new()));
-        let fields = self.schema.fields();
-        let columns = if self.slots.is_empty() {
-            fields
-                .iter()
-                .map(|f| new_null_array(f.data_type(), n))
-                .collect()
-        } else {
-            match rows {
-                Rows::Runs(runs) => match runs[..] {
-                    [Run::Range { slot, start, len }] => self.slots[slot as usize]
-                        .batch
-                        .columns()
-                        .iter()
-                        .map(|c| c.slice(start as usize, len as usize))
-                        .collect(),
-                    _ => {
-                        let copy = n >= runs.len() * MIN_COPIED_RUN_LEN;
-                        let mut gather = None;
-                        let mut columns = Vec::with_capacity(fields.len());
-                        for c in 0..fields.len() {
-                            let sources = self.sources(c);
-                            if copy {
-                                if let Some(column) = copy_runs(&sources, &runs, n)? {
-                                    columns.push(column);
-                                    continue;
-                                }
-                            }
-                            let gather = gather.get_or_insert_with(|| {
-                                Gather::from_runs(&runs, n, self.slots.len())
-                            });
-                            columns.push(self.gather(gather, c)?);
-                        }
-                        columns
-                    }
-                },
-                Rows::Refs { slots, rows } => {
-                    let gather = Gather::from_refs(slots, rows, self.slots.len());
-                    (0..fields.len())
-                        .map(|c| self.gather(&gather, c))
-                        .collect::<Result<_>>()?
-                }
+        let columns = match std::mem::replace(&mut self.rows, Rows::Runs(Vec::new())) {
+            Rows::Runs(mut runs) => {
+                let columns = self.run_columns(&runs)?;
+                // The next batch records its runs into the same buffer.
+                runs.clear();
+                self.rows = Rows::Runs(runs);
+                columns
+            }
+            Rows::Refs { slots, rows } => {
+                self.rows = Rows::Runs(Vec::with_capacity(MIN_RUNS_TO_DECIDE));
+                let gather = Gather::from_refs(slots, rows, self.slots.len());
+                (0..self.schema.fields().len())
+                    .map(|c| self.gather(&gather, c))
+                    .collect::<Result<_>>()?
             }
         };
         self.slots.clear();
         self.num_rows = 0;
+        Ok(columns)
+    }
+
+    fn run_columns(&mut self, runs: &[Run]) -> Result<Vec<ArrayRef>> {
+        let n = self.num_rows;
+        let fields = self.schema.fields();
+        if self.slots.is_empty() {
+            return Ok(fields
+                .iter()
+                .map(|f| new_null_array(f.data_type(), n))
+                .collect());
+        }
+        if let [Run::Range { slot, start, len }] = runs {
+            return Ok(self.slots[*slot as usize]
+                .batch
+                .columns()
+                .iter()
+                .map(|c| c.slice(*start as usize, *len as usize))
+                .collect());
+        }
+        let num_columns = fields.len();
+        let copy = n >= runs.len() * MIN_COPIED_RUN_LEN;
+        let mut gather = None;
+        let mut columns = Vec::with_capacity(num_columns);
+        for c in 0..num_columns {
+            if copy {
+                if let Some(column) = copy_runs(&self.sources(c), runs, n)? {
+                    columns.push(column);
+                    continue;
+                }
+            }
+            let gather = gather.get_or_insert_with(|| Gather::from_runs(runs, n, self.slots.len()));
+            columns.push(self.gather(gather, c)?);
+        }
         Ok(columns)
     }
 
@@ -427,30 +432,22 @@ impl Gather {
                 indices: UInt32Array::new(indices.into(), nulls),
             };
         }
-        let num_runs = 1 + runs
-            .windows(2)
-            .filter(|w| w[0].slot() != w[1].slot())
-            .count();
-        if n >= MIN_RUN_ROWS * num_runs {
-            let mut by_slot: Vec<(Option<usize>, Vec<Run>)> = Vec::with_capacity(num_runs);
-            for run in runs {
-                match by_slot.last_mut() {
-                    Some((slot, slot_runs)) if *slot == run.slot() => slot_runs.push(*run),
-                    _ => by_slot.push((run.slot(), vec![*run])),
-                }
-            }
+        let groups = runs.chunk_by(|a, b| a.slot() == b.slot());
+        let num_groups = groups.clone().count();
+        if n >= MIN_RUN_ROWS * num_groups {
             return Gather::Runs(
-                by_slot
-                    .into_iter()
-                    .map(|(slot, slot_runs)| {
-                        let rows = match (slot, &slot_runs[..]) {
-                            (None, _) => RunRows::Nulls(slot_runs.iter().map(Run::len).sum()),
+                groups
+                    .map(|group| {
+                        let slot = group[0].slot();
+                        let rows = match (slot, group) {
+                            (None, _) => RunRows::Nulls(group.iter().map(Run::len).sum()),
                             (Some(_), [Run::Range { start, len, .. }]) => {
                                 RunRows::Slice(*start as usize, *len as usize)
                             }
                             (Some(_), _) => {
-                                let mut indices = Vec::new();
-                                for run in &slot_runs {
+                                let mut indices =
+                                    Vec::with_capacity(group.iter().map(Run::len).sum());
+                                for run in group {
                                     run.extend_indices(&mut indices);
                                 }
                                 RunRows::Take(UInt32Array::from(indices))
@@ -499,35 +496,34 @@ impl Gather {
                 indices: UInt32Array::new(rows.into(), validity),
             };
         }
-        let num_runs = 1 + slots.windows(2).filter(|w| w[0] != w[1]).count();
-        if n >= MIN_RUN_ROWS * num_runs {
-            let mut runs = Vec::with_capacity(num_runs);
+        let groups = slots.chunk_by(|a, b| a == b);
+        let num_groups = groups.clone().count();
+        if n >= MIN_RUN_ROWS * num_groups {
             let mut start = 0;
-            while start < n {
-                let slot = slots[start];
-                let len = slots[start..]
-                    .iter()
-                    .position(|&s| s != slot)
-                    .unwrap_or(n - start);
-                let run_rows = &rows[start..start + len];
-                let first = run_rows[0] as usize;
-                runs.push(if slot == NULL_SLOT {
-                    (None, RunRows::Nulls(len))
-                } else if run_rows
-                    .iter()
-                    .enumerate()
-                    .all(|(i, &r)| r as usize == first + i)
-                {
-                    (Some(slot as usize), RunRows::Slice(first, len))
-                } else {
-                    (
-                        Some(slot as usize),
-                        RunRows::Take(UInt32Array::from(run_rows.to_vec())),
-                    )
-                });
-                start += len;
-            }
-            return Gather::Runs(runs);
+            return Gather::Runs(
+                groups
+                    .map(|group| {
+                        let (slot, len) = (group[0], group.len());
+                        let run_rows = &rows[start..start + len];
+                        start += len;
+                        let first = run_rows[0] as usize;
+                        if slot == NULL_SLOT {
+                            (None, RunRows::Nulls(len))
+                        } else if run_rows
+                            .iter()
+                            .enumerate()
+                            .all(|(i, &r)| r as usize == first + i)
+                        {
+                            (Some(slot as usize), RunRows::Slice(first, len))
+                        } else {
+                            (
+                                Some(slot as usize),
+                                RunRows::Take(UInt32Array::from(run_rows.to_vec())),
+                            )
+                        }
+                    })
+                    .collect(),
+            );
         }
         let indices = slots
             .iter()
@@ -619,8 +615,7 @@ fn copy_primitive_runs<T: ArrowPrimitiveType>(
             Run::Nulls { len } => values.resize(values.len() + len as usize, T::Native::default()),
         }
     }
-    let source_nulls: Vec<_> = arrays.iter().map(|a| a.nulls()).collect();
-    let nulls = copy_nulls(&source_nulls, runs, n);
+    let nulls = copy_nulls(sources, runs, n);
     Arc::new(
         PrimitiveArray::<T>::new(values.into(), nulls).with_data_type(first.data_type().clone()),
     )
@@ -643,8 +638,7 @@ fn copy_boolean_runs(sources: &[&ArrayRef], runs: &[Run], n: usize) -> ArrayRef 
             Run::Nulls { len } => values.append_n(len as usize, false),
         }
     }
-    let source_nulls: Vec<_> = arrays.iter().map(|a| a.nulls()).collect();
-    let nulls = copy_nulls(&source_nulls, runs, n);
+    let nulls = copy_nulls(sources, runs, n);
     Arc::new(BooleanArray::new(values.finish(), nulls))
 }
 
@@ -717,7 +711,7 @@ fn copy_byte_runs<T: ByteArrayType>(
             Run::Nulls { len } => offsets.resize(offsets.len() + len as usize, end),
         }
     }
-    let nulls = copy_nulls(&vec![None; arrays.len()], runs, n);
+    let nulls = copy_nulls(sources, runs, n);
     // SAFETY: the offsets start at 0 and grow by the length of each value copied, up to
     // `num_bytes`, which fits the offset type. The values are whole values of arrays of the same
     // type, so they are valid (for example UTF-8).
@@ -727,13 +721,10 @@ fn copy_byte_runs<T: ByteArrayType>(
     })))
 }
 
-/// The validity of the runs of sources with the validity `source_nulls`, or `None` if every row
-/// is valid.
-fn copy_nulls(source_nulls: &[Option<&NullBuffer>], runs: &[Run], n: usize) -> Option<NullBuffer> {
+/// The validity of the runs of `sources`, or `None` if every row is valid.
+fn copy_nulls(sources: &[&ArrayRef], runs: &[Run], n: usize) -> Option<NullBuffer> {
     if !runs.iter().any(|r| matches!(r, Run::Nulls { .. }))
-        && source_nulls
-            .iter()
-            .all(|nulls| nulls.is_none_or(|nulls| nulls.null_count() == 0))
+        && sources.iter().all(|a| a.null_count() == 0)
     {
         return None;
     }
@@ -741,7 +732,7 @@ fn copy_nulls(source_nulls: &[Option<&NullBuffer>], runs: &[Run], n: usize) -> O
     for run in runs {
         match *run {
             Run::Nulls { len } => validity.append_n(len as usize, false),
-            Run::Range { slot, start, len } => match source_nulls[slot as usize] {
+            Run::Range { slot, start, len } => match sources[slot as usize].nulls() {
                 Some(nulls) if nulls.null_count() > 0 => {
                     let bits = nulls.inner();
                     let start = bits.offset() + start as usize;
@@ -750,8 +741,7 @@ fn copy_nulls(source_nulls: &[Option<&NullBuffer>], runs: &[Run], n: usize) -> O
                 _ => validity.append_n(len as usize, true),
             },
             Run::Repeat { slot, row, len } => {
-                let valid = source_nulls[slot as usize].is_none_or(|n| n.is_valid(row as usize));
-                validity.append_n(len as usize, valid)
+                validity.append_n(len as usize, sources[slot as usize].is_valid(row as usize))
             }
         }
     }
@@ -913,8 +903,8 @@ impl OutputBuilder {
         }
     }
 
-    // Runs once per output pair, from two callers. Out of line, it made a 1:1 join 6% slower,
-    // so the flush that frees slots is in a cold function.
+    // Runs once per output pair, from two callers, so it has to inline: the flush that frees
+    // slots is in a cold function.
     #[inline]
     fn pair_slots(
         &mut self,
