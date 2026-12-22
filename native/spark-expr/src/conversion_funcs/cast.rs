@@ -1118,8 +1118,7 @@ fn cast_binary_to_string_with_limit<O: OffsetSizeTrait>(
         // upper bound also covers rows whose offsets split a code point in the valid prefix.
         if utf8_style {
             if checked {
-                let prefix = valid_prefix.len().min(live_bytes);
-                prefix + 3 * (live_bytes - prefix)
+                valid_prefix.len() + 3 * live_bytes.saturating_sub(valid_prefix.len())
             } else {
                 live_bytes
             }
@@ -1672,6 +1671,26 @@ mod tests {
         assert!(strings.nulls().is_none());
         assert_eq!(strings.value_offsets(), no_nulls.value_offsets());
         assert_eq!(strings.value(7).as_bytes(), payload);
+    }
+
+    #[test]
+    fn test_cast_binary_to_string_null_prefix_does_not_double_capacity() {
+        use arrow::buffer::{Buffer, NullBuffer};
+
+        let mut bytes = vec![b'a'; 8195];
+        bytes[8194] = 0xff;
+        let input = BinaryArray::new(
+            OffsetBuffer::new(vec![0, 3, 8195].into()),
+            Buffer::from(bytes),
+            Some(NullBuffer::from(vec![false, true])),
+        );
+        let options = SparkCastOptions::new(EvalMode::Legacy, "UTC");
+        let result = cast_binary_to_string::<i32>(&input, &options).unwrap();
+        let strings = result.as_string::<i32>();
+        assert!(strings.is_null(0));
+        assert_eq!(strings.value(1), format!("{}\u{fffd}", "a".repeat(8191)));
+        assert_eq!(strings.values().len(), 8194);
+        assert!(strings.values().capacity() < 8194 + 128);
     }
 
     #[test]

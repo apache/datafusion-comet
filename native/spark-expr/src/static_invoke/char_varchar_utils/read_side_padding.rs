@@ -395,9 +395,10 @@ fn padding_builder<
         "rpad"
     };
     // The common path uses byte offsets and target lengths without decoding any strings.
-    // Only a bound that might exceed the offset limit needs an exact preflight.
+    // Large bounds also need an exact pass to avoid retaining oversized allocations,
+    // especially when null rows or truncation make the bound loose.
     let num_rows = rows.len();
-    let capacity = match capacity.filter(|&n| n <= limit) {
+    let capacity = match capacity.filter(|&n| n <= limit && n <= 1024 * 1024) {
         Some(capacity) => capacity,
         None => {
             let mut capacity = 0usize;
@@ -655,6 +656,42 @@ mod tests {
         check_padding_byte_limits::<i64>();
         let pattern = PadPattern::new("中");
         assert_eq!(pattern.byte_len(usize::MAX), None);
+    }
+
+    #[test]
+    fn large_padding_bounds_reserve_only_output_bytes() {
+        fn check<T: OffsetSizeTrait>() {
+            let mut rows = vec![None; 8192];
+            rows[0] = Some("x");
+            let input = arrow::array::GenericStringArray::<T>::from(rows);
+            for lengths in [len_scalar(8192), len_array(&vec![Some(8192); 8192])] {
+                for truncate in [true, false] {
+                    for left in [true, false] {
+                        let out = pad_with_limit::<T>(
+                            &input,
+                            truncate,
+                            lengths.clone(),
+                            "🙂",
+                            left,
+                            i32::MAX as usize,
+                        )
+                        .unwrap();
+                        let strings = out.as_string::<T>();
+                        let expected = if left {
+                            format!("{}x", "🙂".repeat(8191))
+                        } else {
+                            format!("x{}", "🙂".repeat(8191))
+                        };
+                        assert_eq!(strings.value(0), expected);
+                        assert_eq!(strings.null_count(), 8191);
+                        assert_eq!(strings.values().len(), 32765);
+                        assert!(strings.values().capacity() < 32765 + 128);
+                    }
+                }
+            }
+        }
+        check::<i32>();
+        check::<i64>();
     }
 
     #[test]
