@@ -3882,6 +3882,20 @@ class CometJoinSuite extends CometTestBase {
 
   private val orderedBnljFallback = CometBroadcastNestedLoopJoinExec.orderedStreamedSideReason
 
+  test("BroadcastNestedLoopJoin stays in Comet when count ignores the streamed order") {
+    withSortedCache() {
+      withParquetTable(Seq(Tuple1(0), Tuple1(1)), "two") {
+        val (_, plan) = checkSparkAnswer("""SELECT /*+ BROADCAST(two) */ k, count(*)
+                                         |FROM cached JOIN two ON v % 2 <= two._1
+                                         |GROUP BY k ORDER BY k""".stripMargin)
+        val joins = collect(plan) { case j: CometBroadcastNestedLoopJoinExec => j }
+        assert(joins.size == 1 && joins.head.buildSide == BuildRight, plan)
+        assert(joins.head.left.outputOrdering.nonEmpty, plan)
+        assert(joins.head.outputOrdering.isEmpty, plan)
+      }
+    }
+  }
+
   test(
     "BroadcastNestedLoopJoin over a sorted cache falls back and keeps partition order with AQE") {
     withSortedCache() {

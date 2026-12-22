@@ -3302,8 +3302,7 @@ case class CometBroadcastNestedLoopJoinExec(
     override val serializedPlanOpt: SerializedPlan)
     extends CometBinaryExec {
 
-  // DataFusion's NestedLoopJoinExec keeps neither input's order, and the serde declines any
-  // ordered join.
+  // DataFusion's NestedLoopJoinExec does not guarantee either input's order.
   override def outputOrdering: Seq[SortOrder] = Nil
 
   // Mirror Spark's BroadcastNestedLoopJoinExec: output partitioning derives from the streamed
@@ -3360,16 +3359,16 @@ object CometBroadcastNestedLoopJoinExec extends CometOperatorSerde[BroadcastNest
       " RightOuter+BuildRight, FullOuter, LeftSemi+BuildLeft, LeftAnti+BuildLeft."
 
   private[apache] val orderedStreamedSideReason =
-    "BroadcastNestedLoopJoin over an ordered streamed side is not supported natively, " +
-      "because the native join does not keep that order"
+    "BroadcastNestedLoopJoin cannot guarantee the streamed side's order, " +
+      "which the query may rely on"
 
   override def getSupportLevel(op: BroadcastNestedLoopJoinExec): SupportLevel =
     (op.joinType, op.buildSide) match {
       case (Inner, _) | (LeftOuter, BuildRight) | (RightOuter, BuildLeft) |
           (LeftSemi, BuildRight) | (LeftAnti, BuildRight) =>
-        // DataFusion's NestedLoopJoinExec emits rows grouped by build row rather than keeping the
-        // streamed side's order, while Spark may have dropped redundant sorts above the join.
-        if (op.outputOrdering.nonEmpty) {
+        // Spark may have already removed a sort above the join based on this order.
+        if (op.outputOrdering.nonEmpty &&
+          op.getTagValue(CometExecRule.JOIN_ORDER_UNUSED_TAG).isEmpty) {
           Unsupported(Some(orderedStreamedSideReason))
         } else {
           Compatible(None)
