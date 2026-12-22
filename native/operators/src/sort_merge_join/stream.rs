@@ -593,12 +593,10 @@ impl JoinState {
                     match self.join_type {
                         JoinType::LeftSemi => self.output.push_streamed(&s.held, i..e)?,
                         JoinType::LeftAnti => {}
-                        _ if j - k == 1 => {
-                            self.output.push_rows_with_row(&s.held, i..e, &b.held, k)?
-                        }
+                        _ if j - k == 1 => self.output.push_pairs(&s.held, i..e, &b.held, k..j)?,
                         _ => {
                             for r in i..e {
-                                self.output.push_pairs(&s.held, r, &b.held, k..j)?;
+                                self.output.push_pairs(&s.held, r..r + 1, &b.held, k..j)?;
                             }
                         }
                     }
@@ -677,12 +675,11 @@ impl JoinState {
             if rows.len() * range.len() <= self.output.remaining() {
                 let (chunk, range) = (Arc::clone(chunk), range.clone());
                 if range.len() == 1 {
-                    return self
-                        .output
-                        .push_rows_with_row(streamed, rows, &chunk, range.start);
+                    return self.output.push_pairs(streamed, rows, &chunk, range);
                 }
                 for r in rows {
-                    self.output.push_pairs(streamed, r, &chunk, range.clone())?;
+                    self.output
+                        .push_pairs(streamed, r..r + 1, &chunk, range.clone())?;
                 }
                 return Ok(());
             }
@@ -723,8 +720,9 @@ impl JoinState {
             while chunk.streamed_row < cross.streamed_rows.end {
                 let n = (chunk.rows.end - chunk.next).min(self.output.remaining().max(1));
                 let rows = chunk.next..chunk.next + n;
+                let row = chunk.streamed_row;
                 self.output
-                    .push_pairs(&cross.streamed, chunk.streamed_row, &chunk.batch, rows)?;
+                    .push_pairs(&cross.streamed, row..row + 1, &chunk.batch, rows)?;
                 chunk.next += n;
                 if chunk.next == chunk.rows.end {
                     chunk.streamed_row += 1;
