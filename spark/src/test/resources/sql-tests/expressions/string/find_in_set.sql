@@ -25,6 +25,7 @@ INSERT INTO test_find_in_set VALUES
   ('z', 'a,b,c'),
   ('ab', 'abc,b,ab'),
   ('a,b', 'a,b,c'),
+  ('a,b', 'a,b'),
   ('A', 'a,b,c'),
   ('b', 'a, b,c'),
   ('', ''),
@@ -40,5 +41,5 @@ query expect_native(find_in_set)
 SELECT needle, items, find_in_set(needle, items) FROM test_find_in_set
 
 query expect_native(find_in_set)
-SELECT needle, items, find_in_set(needle, 'a,b,c'), find_in_set('b', items), find_in_set('b', 'a,b,c')
+SELECT needle, items, find_in_set(needle, 'a,b,c'), find_in_set('b', items), find_in_set('a,b', items)
 FROM test_find_in_set
