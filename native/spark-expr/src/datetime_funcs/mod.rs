@@ -30,7 +30,6 @@ mod timestamp_trunc;
 mod to_time;
 mod unix_timestamp;
 
-pub use datafusion_spark::function::datetime::make_time::SparkMakeTime;
 pub use date_diff::SparkDateDiff;
 pub use date_from_unix_date::SparkDateFromUnixDate;
 pub use date_trunc::SparkDateTrunc;
