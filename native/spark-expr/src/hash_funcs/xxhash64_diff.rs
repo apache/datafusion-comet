@@ -557,14 +557,14 @@ fn nested_date64_keeps_the_whole_expression_on_comet() {
         86_400_000,
         -86_400_000,
     ]));
-    let nested = StructArray::from(vec![(
-        Arc::new(Field::new("d", DataType::Date64, false)),
-        dates,
-    )]);
-    let arrays: [ArrayRef; 2] = [
-        Arc::new(Float64Array::from(vec![1.5, 2.5])),
-        Arc::new(nested),
-    ];
+    let dict = DictionaryArray::<Int8Type>::try_new(Int8Array::from(vec![0, 1]), dates).unwrap();
+    let nested = ListArray::new(
+        Arc::new(Field::new_list_field(dict.data_type().clone(), true)),
+        OffsetBuffer::new(vec![0i32, 1, 2].into()),
+        Arc::new(dict),
+        None,
+    );
+    let arrays: [ArrayRef; 2] = [Arc::new(Int32Array::from(vec![1, 2])), Arc::new(nested)];
     let kernel = comet_kernel(&arrays, SPARK_DEFAULT_SEED).unwrap();
     assert_ne!(kernel, spark_xxhash64_upstream(&arrays).unwrap());
     assert_eq!(comet_expr(&arrays, 42).unwrap(), kernel);
@@ -1075,18 +1075,23 @@ fn map_of_dictionary_keeps_the_running_hash() {
 
     let mut builder = MapBuilder::new(
         None,
-        Int32Builder::new(),
+        StringDictionaryBuilder::<Int8Type>::new(),
         StringDictionaryBuilder::<Int8Type>::new(),
     );
-    for key in [1, 2] {
+    for (key, value) in [("a", Some("x")), ("b", None), ("c", Some("x"))] {
         builder.keys().append_value(key);
-        builder.values().append_value("x");
+        builder.values().append_option(value);
     }
     builder.append(true).unwrap();
-    builder.append(false).unwrap();
+    builder.append(true).unwrap(); // empty map
+    builder.append(false).unwrap(); // null map
     let encoded: ArrayRef = Arc::new(builder.finish());
-    let decoded = map_i32_utf8(vec![Some(vec![(1, Some("x")), (2, Some("x"))]), None]);
-    assert_compatible("Map<Int32,Dictionary>", std::slice::from_ref(&encoded));
+    let decoded = map_utf8_utf8(vec![
+        Some(vec![("a", Some("x")), ("b", None), ("c", Some("x"))]),
+        Some(vec![]),
+        None,
+    ]);
+    assert_compatible("Map<Dictionary,Dictionary>", std::slice::from_ref(&encoded));
     assert_eq!(
         comet_expr(&[encoded], 42).unwrap(),
         comet_kernel(&[decoded], SPARK_DEFAULT_SEED).unwrap()
@@ -1202,17 +1207,27 @@ fn null_struct_expression_matches_comet_kernel() {
 }
 
 #[test]
-fn list_of_dictionary_expression_matches_comet_kernel() {
+fn list_of_dictionary_preserves_the_hash_across_null_elements() {
     let values: ArrayRef = Arc::new(Int32Array::from(vec![10, 20]));
-    let keys = Int8Array::from(vec![0i8, 1]);
+    let keys = Int8Array::from(vec![Some(1), None, Some(0), Some(1)]);
     let dict: ArrayRef = Arc::new(DictionaryArray::<Int8Type>::try_new(keys, values).unwrap());
     let list: ArrayRef = Arc::new(ListArray::new(
         Arc::new(Field::new("item", dict.data_type().clone(), true)),
-        OffsetBuffer::new(vec![0i32, 2].into()),
+        OffsetBuffer::new(vec![0i32, 3, 3, 4, 4].into()),
         dict,
-        None,
+        Some(NullBuffer::from(vec![true, true, true, false])),
     ));
-    let kernel = comet_kernel(&[Arc::clone(&list)], SPARK_DEFAULT_SEED).unwrap();
-    let expr = comet_expr(&[list], SPARK_DEFAULT_SEED as i64).unwrap();
-    assert_eq!(expr, kernel);
+    let decoded = list_i32(vec![
+        Some(vec![Some(20), None, Some(10)]),
+        Some(vec![]),
+        Some(vec![Some(20)]),
+        None,
+    ]);
+    let prefix: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3, 4]));
+    let encoded = [Arc::clone(&prefix), list];
+    assert_compatible("Int32, List<Dictionary>", &encoded);
+    assert_eq!(
+        comet_expr(&encoded, 42).unwrap(),
+        comet_kernel(&[prefix, decoded], SPARK_DEFAULT_SEED).unwrap()
+    );
 }

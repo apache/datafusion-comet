@@ -115,7 +115,7 @@ fn criterion_benchmark(c: &mut Criterion) {
             seeded_args([strings, binary], 42),
         ),
         (
-            "compatible/decimal128_narrow_wide",
+            "fallback/decimal128_narrow_wide",
             seeded_args([decimal_narrow, decimal_wide], 42),
         ),
         (
@@ -131,7 +131,7 @@ fn criterion_benchmark(c: &mut Criterion) {
             seeded_args([hash_shapes::maps(TYPE_FAMILY_ROWS, 10)], 42),
         ),
         (
-            "compatible/struct_i32_utf8",
+            "fallback/struct_i32_utf8",
             seeded_args([hash_shapes::structs(TYPE_FAMILY_ROWS)], 42),
         ),
         ("fallback/custom_seed_i64", seeded_args([primitive], 7)),
@@ -146,70 +146,125 @@ fn criterion_benchmark(c: &mut Criterion) {
     group.finish();
 }
 
-fn routing_benchmark(c: &mut Criterion) {
-    let rows = TYPE_FAMILY_ROWS;
-    let offsets = OffsetBuffer::from_lengths(std::iter::repeat_n(2, rows));
-    let list = |values: ArrayRef| -> ArrayRef {
-        Arc::new(ListArray::new(
-            Arc::new(Field::new_list_field(values.data_type().clone(), true)),
-            offsets.clone(),
-            values,
-            None,
-        ))
-    };
-    let dict: ArrayRef = Arc::new(
-        DictionaryArray::<Int32Type>::try_new(
-            Int32Array::from_iter_values((0..rows * 2).map(|i| (i % 16) as i32)),
-            hash_shapes::primitive(16),
-        )
-        .unwrap(),
-    );
+fn list(offsets: &OffsetBuffer<i32>, values: ArrayRef) -> ArrayRef {
+    Arc::new(ListArray::new(
+        Arc::new(Field::new_list_field(values.data_type().clone(), true)),
+        offsets.clone(),
+        values,
+        None,
+    ))
+}
+
+fn map(offsets: &OffsetBuffer<i32>, keys: ArrayRef, values: ArrayRef) -> ArrayRef {
     let entries = StructArray::from(vec![
         (
-            Arc::new(Field::new("key", DataType::Int32, false)),
-            hash_shapes::primitive(rows * 2),
+            Arc::new(Field::new("key", keys.data_type().clone(), false)),
+            keys,
         ),
         (
-            Arc::new(Field::new("value", dict.data_type().clone(), true)),
-            Arc::clone(&dict),
+            Arc::new(Field::new("value", values.data_type().clone(), true)),
+            values,
         ),
     ]);
-    let map = MapArray::new(
+    Arc::new(MapArray::new(
         Arc::new(Field::new("entries", entries.data_type().clone(), false)),
         offsets.clone(),
         entries,
         None,
         false,
-    );
+    ))
+}
+
+fn routing_benchmark(c: &mut Criterion) {
+    let rows = TYPE_FAMILY_ROWS;
+    let elements = rows * 2;
+    let fixed = OffsetBuffer::from_lengths(std::iter::repeat_n(2, rows));
+    // Keep the same total number of children as the fixed case, including empty rows.
+    let mut rng = StdRng::seed_from_u64(42);
+    let mut lengths: Vec<_> = [0, 1, 2, 2, 2, 2, 3, 4]
+        .into_iter()
+        .cycle()
+        .take(rows)
+        .collect();
+    lengths.shuffle(&mut rng);
+    let variable = OffsetBuffer::from_lengths(lengths);
+    let keys = Int32Array::from_iter_values((0..elements).map(|i| (i % 16) as i32));
+    let dictionary = |keys, values| -> ArrayRef {
+        Arc::new(DictionaryArray::<Int32Type>::try_new(keys, values).unwrap())
+    };
+    let dict = dictionary(keys.clone(), hash_shapes::primitive(16));
+    // Null dictionary indices represent null list elements and map values. Map keys stay valid.
+    let mut mixed: Vec<_> = (0..elements)
+        .map(|i| (i % 9 != 0).then_some((i % 16) as i32))
+        .collect();
+    mixed.shuffle(&mut rng);
+    let mixed_dict = dictionary(Int32Array::from(mixed), hash_shapes::primitive(16));
     let decimals: ArrayRef = Arc::new(
-        Decimal128Array::from_iter_values((0..rows * 2).map(|i| 10_i128.pow(28) + i as i128))
+        Decimal128Array::from_iter_values((0..elements).map(|i| 10_i128.pow(28) + i as i128))
             .with_precision_and_scale(38, 10)
             .unwrap(),
     );
+    let decimal_dict = dictionary(keys, decimals.slice(0, 16));
     let times: ArrayRef = Arc::new(Time64NanosecondArray::from_iter_values(
-        (0..rows * 2).map(|i| i as i64 * 1_000),
+        (0..elements).map(|i| i as i64 * 1_000),
     ));
-    let cases: [(&str, ArrayRef); 11] = [
-        ("float32", f32_array(rows, 0.0, |i| i as f32 * 1.5)),
-        ("float64", f64_array(rows, 0.0, |i| i as f64 * 1.5)),
+    let mut order: Vec<_> = (0..elements).collect();
+    order.shuffle(&mut rng);
+    let float64 = |i: usize| match order[i] % 17 {
+        0 => f64::from_bits(0x7ff8_0000_0000_0001),
+        1 => -0.0,
+        _ => order[i] as f64 * 1.5,
+    };
+    let cases = [
+        (
+            "float32",
+            f32_array(rows, 0.0, |i| match order[i] % 17 {
+                0 => f32::from_bits(0x7fc0_0001),
+                1 => -0.0,
+                _ => order[i] as f32 * 1.5,
+            }),
+        ),
+        ("float64", f64_array(rows, 0.0, float64)),
         ("decimal38", decimals.slice(0, rows)),
         ("time64_ns", times.slice(0, rows)),
         ("struct", hash_shapes::structs(rows)),
         ("list_struct", hash_shapes::list_of_struct(rows, 2)),
         (
             "list_float64",
-            list(f64_array(rows * 2, 0.0, |i| i as f64 * 1.5)),
+            list(&fixed, f64_array(elements, 0.0, float64)),
         ),
-        ("list_dict", list(dict)),
-        ("map_dict", Arc::new(map)),
-        ("list_decimal38", list(decimals)),
-        ("list_time64_ns", list(times)),
+        ("list_dict", list(&fixed, Arc::clone(&dict))),
+        (
+            "map_dict",
+            map(&fixed, hash_shapes::primitive(elements), Arc::clone(&dict)),
+        ),
+        (
+            "map_dict_key",
+            map(&fixed, dict, hash_shapes::primitive(elements)),
+        ),
+        ("list_dict_mixed", list(&variable, Arc::clone(&mixed_dict))),
+        (
+            "map_dict_mixed",
+            map(&variable, hash_shapes::primitive(elements), mixed_dict),
+        ),
+        ("dict_decimal38", decimal_dict.slice(0, rows)),
+        ("list_dict_decimal38", list(&fixed, decimal_dict)),
+        (
+            "map_decimal38",
+            map(
+                &fixed,
+                hash_shapes::primitive(elements),
+                Arc::clone(&decimals),
+            ),
+        ),
+        ("list_decimal38", list(&fixed, decimals)),
+        ("list_time64_ns", list(&fixed, times)),
     ];
 
     // Shuffle the same mask so branch predictability changes without changing the null count.
     let mut mask: Vec<_> = (0..rows).map(|i| i % 2 == 0).collect();
     let alternating = BooleanArray::from(mask.clone());
-    mask.shuffle(&mut StdRng::seed_from_u64(42));
+    mask.shuffle(&mut rng);
     let random = BooleanArray::from(mask);
     let sparse = BooleanArray::from((0..rows).map(|i| i % 10 == 0).collect::<Vec<_>>());
     let config = Arc::new(ConfigOptions::default());

@@ -45,7 +45,9 @@ const SPARK_DEFAULT_SEED: i64 = 42;
 /// `SparkXxhash64`. The Comet kernel is kept for:
 /// - a non-default seed (`SparkXxhash64` always starts from 42)
 /// - `Date64`, which `SparkXxhash64` hashes as days and the Comet kernel as milliseconds
-/// - inputs where Comet has a faster path for nulls or lists (see below)
+/// - floats, `Time64`, structs and wide decimals, including nested occurrences. Both kernels
+///   ignore hidden children of null structs. Comet keeps these types for performance (see
+///   the `xxhash64_routing` benchmark).
 pub fn spark_xxhash64(args: &[ColumnarValue]) -> Result<ColumnarValue, DataFusionError> {
     let length = args.len();
     let seed = &args[length - 1];
@@ -116,30 +118,25 @@ fn invoke_spark_xxhash64(
     })
 }
 
-/// `null_free` describes this column, never its children. A list with no nulls can still
-/// contain null elements. Keep Comet's fixed-width null handling and struct masking when
-/// the column can have nulls (see the `xxhash64_routing` benchmark).
-fn type_compatible_with_spark_xxhash64(dt: &DataType, null_free: bool) -> bool {
-    use arrow::datatypes::TimeUnit;
+fn type_compatible_with_spark_xxhash64(dt: &DataType) -> bool {
     use DataType::*;
     match dt {
-        Boolean | Int8 | Int16 | Int32 | Int64 | Decimal128(_, _) => true,
+        Boolean | Int8 | Int16 | Int32 | Int64 => true,
         Utf8 | LargeUtf8 | Binary | LargeBinary | FixedSizeBinary(_) => true,
         Date32 | Timestamp(_, _) => true,
-        Float32 | Float64 | Time64(TimeUnit::Nanosecond) => null_free,
-        Dictionary(_, value) => type_compatible_with_spark_xxhash64(value, false),
-        List(field) | LargeList(field) | FixedSizeList(field, _) => {
-            // Comet hashes wide decimals in place. Upstream slices an array per element.
-            !matches!(field.data_type(), Decimal128(19.., _))
-                && type_compatible_with_spark_xxhash64(field.data_type(), false)
+        Decimal128(precision, _) => *precision <= 18,
+        // Only broaden delegation through lists and maps, keeping a dictionary of
+        // dictionaries on Comet.
+        Dictionary(_, value) if !matches!(value.as_ref(), Dictionary(..)) => {
+            type_compatible_with_spark_xxhash64(value)
         }
-        Struct(fields) if null_free => fields
-            .iter()
-            .all(|f| type_compatible_with_spark_xxhash64(f.data_type(), false)),
+        List(field) | LargeList(field) | FixedSizeList(field, _) => {
+            type_compatible_with_spark_xxhash64(field.data_type())
+        }
         Map(field, _) => match field.data_type() {
             Struct(fields) if fields.len() == 2 => fields
                 .iter()
-                .all(|f| type_compatible_with_spark_xxhash64(f.data_type(), false)),
+                .all(|f| type_compatible_with_spark_xxhash64(f.data_type())),
             _ => false,
         },
         _ => false,
@@ -147,14 +144,8 @@ fn type_compatible_with_spark_xxhash64(dt: &DataType, null_free: bool) -> bool {
 }
 
 fn args_compatible_with_spark_xxhash64(args: &[ColumnarValue]) -> bool {
-    args.iter().all(|arg| match arg {
-        ColumnarValue::Array(array) => {
-            type_compatible_with_spark_xxhash64(array.data_type(), array.null_count() == 0)
-        }
-        ColumnarValue::Scalar(s) => {
-            type_compatible_with_spark_xxhash64(&s.data_type(), !s.is_null())
-        }
-    })
+    args.iter()
+        .all(|a| type_compatible_with_spark_xxhash64(&a.data_type()))
 }
 
 #[inline]
@@ -233,54 +224,64 @@ mod tests {
         use super::type_compatible_with_spark_xxhash64 as compatible;
         use arrow::datatypes::{DataType, DataType::*, Field, TimeUnit};
 
-        let dict = Dictionary(Box::new(Int32), Box::new(Utf8));
-        let map = Field::new_map(
-            "m",
-            "entries",
-            Field::new("key", Int32, false),
-            Field::new("value", dict.clone(), true),
-            false,
-            true,
-        );
+        let dict = |value| Dictionary(Box::new(Int32), Box::new(value));
+        let map = |key, value| {
+            Field::new_map(
+                "m",
+                "entries",
+                Field::new("key", key, false),
+                Field::new("value", value, true),
+                false,
+                true,
+            )
+            .data_type()
+            .clone()
+        };
         for dt in [
-            Decimal128(19, 2),
-            DataType::new_list(dict.clone(), true),
-            DataType::new_large_list(dict.clone(), true),
-            DataType::new_fixed_size_list(dict, 2, true),
-            map.data_type().clone(),
+            dict(Utf8),
+            DataType::new_list(dict(Int32), true),
+            DataType::new_large_list(dict(Utf8), true),
+            DataType::new_fixed_size_list(dict(Utf8), 2, true),
+            map(dict(Utf8), Int32),
+            map(Int32, dict(Utf8)),
+            map(dict(Utf8), dict(Utf8)),
         ] {
-            assert!(compatible(&dt, true), "{dt:?}");
-            assert!(compatible(&dt, false), "{dt:?}");
+            assert!(compatible(&dt), "{dt:?}");
         }
+        assert!(!compatible(&dict(dict(Int32))));
         for dt in [
             Float32,
             Float64,
             Time64(TimeUnit::Nanosecond),
+            Time64(TimeUnit::Microsecond),
             Struct(vec![Field::new("x", Int32, true)].into()),
+            Date64,
         ] {
-            assert!(compatible(&dt, true), "{dt:?}");
-            assert!(!compatible(&dt, false), "{dt:?}");
-            assert!(!compatible(&DataType::new_list(dt, true), true));
+            assert!(!compatible(&dt), "{dt:?}");
+            assert!(!compatible(&DataType::new_list(dt.clone(), true)), "{dt:?}");
+            assert!(
+                !compatible(&DataType::new_list(dict(dt.clone()), true)),
+                "{dt:?}"
+            );
+            assert!(!compatible(&map(Int32, dict(dt.clone()))), "{dt:?}");
         }
-        let narrow = DataType::new_list(Decimal128(18, 2), true);
-        let wide = DataType::new_list(Decimal128(19, 2), true);
-        assert!(compatible(&narrow, true));
-        assert!(!compatible(&wide, true));
-        assert!(!compatible(&DataType::new_list(Date64, true), true));
-        assert!(!compatible(&Time64(TimeUnit::Microsecond), true));
-    }
-
-    #[test]
-    fn test_xxhash64_routing_checks_batch_nulls() {
-        use super::{
-            args_compatible_with_spark_xxhash64 as compatible, ColumnarValue, ScalarValue,
-        };
-
-        let scalar = ColumnarValue::Scalar(ScalarValue::Float32(Some(1.0)));
-        let valid = ColumnarValue::Array(Arc::new(Float64Array::from(vec![1.0, 2.0])));
-        let nullable = ColumnarValue::Array(Arc::new(Float64Array::from(vec![Some(1.0), None])));
-        assert!(compatible(&[scalar.clone(), valid]));
-        assert!(!compatible(&[scalar, nullable]));
+        for (precision, delegate) in [(18, true), (19, false), (38, false)] {
+            let decimal = Decimal128(precision, 10);
+            for dt in [
+                decimal.clone(),
+                dict(decimal.clone()),
+                DataType::new_list(decimal.clone(), true),
+                DataType::new_list(dict(decimal.clone()), true),
+                DataType::new_large_list(dict(decimal.clone()), true),
+                DataType::new_fixed_size_list(dict(decimal.clone()), 2, true),
+                map(decimal.clone(), Int32),
+                map(Int32, decimal.clone()),
+                map(Int32, dict(decimal.clone())),
+                map(dict(decimal.clone()), Int32),
+            ] {
+                assert_eq!(compatible(&dt), delegate, "{dt:?}");
+            }
+        }
     }
 
     fn test_xxhash64_hash<I: Clone, T: arrow::array::Array + From<Vec<Option<I>>> + 'static>(
