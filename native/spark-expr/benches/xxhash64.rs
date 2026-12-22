@@ -20,19 +20,25 @@
 //! families and fallback paths used by `spark_xxhash64`.
 
 use arrow::array::{
-    ArrayRef, BinaryArray, Decimal128Array, DictionaryArray, Int32Array, StringArray,
+    Array, ArrayRef, BinaryArray, BooleanArray, Decimal128Array, DictionaryArray, Int32Array,
+    ListArray, MapArray, StringArray, StructArray, Time64NanosecondArray,
 };
-use arrow::datatypes::Int32Type;
+use arrow::buffer::OffsetBuffer;
+use arrow::compute::nullif;
+use arrow::datatypes::{DataType, Field, Int32Type};
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use datafusion::common::ScalarValue;
-use datafusion::physical_plan::ColumnarValue;
+use datafusion::config::ConfigOptions;
+use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl};
 use datafusion_comet_spark_expr::spark_xxhash64;
+use datafusion_spark::function::hash::xxhash64::SparkXxhash64;
+use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
 use std::hint::black_box;
 use std::sync::Arc;
 
 #[path = "common/mod.rs"]
 mod common;
-use common::{f64_array, i64_array, string_array, NULL_RATIOS, ROW_COUNTS};
+use common::{f32_array, f64_array, i64_array, string_array, NULL_RATIOS, ROW_COUNTS};
 
 #[path = "common/hash_shapes.rs"]
 mod hash_shapes;
@@ -125,7 +131,7 @@ fn criterion_benchmark(c: &mut Criterion) {
             seeded_args([hash_shapes::maps(TYPE_FAMILY_ROWS, 10)], 42),
         ),
         (
-            "fallback/struct_i32_utf8",
+            "compatible/struct_i32_utf8",
             seeded_args([hash_shapes::structs(TYPE_FAMILY_ROWS)], 42),
         ),
         ("fallback/custom_seed_i64", seeded_args([primitive], 7)),
@@ -140,5 +146,113 @@ fn criterion_benchmark(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, criterion_benchmark);
+fn routing_benchmark(c: &mut Criterion) {
+    let rows = TYPE_FAMILY_ROWS;
+    let offsets = OffsetBuffer::from_lengths(std::iter::repeat_n(2, rows));
+    let list = |values: ArrayRef| -> ArrayRef {
+        Arc::new(ListArray::new(
+            Arc::new(Field::new_list_field(values.data_type().clone(), true)),
+            offsets.clone(),
+            values,
+            None,
+        ))
+    };
+    let dict: ArrayRef = Arc::new(
+        DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from_iter_values((0..rows * 2).map(|i| (i % 16) as i32)),
+            hash_shapes::primitive(16),
+        )
+        .unwrap(),
+    );
+    let entries = StructArray::from(vec![
+        (
+            Arc::new(Field::new("key", DataType::Int32, false)),
+            hash_shapes::primitive(rows * 2),
+        ),
+        (
+            Arc::new(Field::new("value", dict.data_type().clone(), true)),
+            Arc::clone(&dict),
+        ),
+    ]);
+    let map = MapArray::new(
+        Arc::new(Field::new("entries", entries.data_type().clone(), false)),
+        offsets.clone(),
+        entries,
+        None,
+        false,
+    );
+    let decimals: ArrayRef = Arc::new(
+        Decimal128Array::from_iter_values((0..rows * 2).map(|i| 10_i128.pow(28) + i as i128))
+            .with_precision_and_scale(38, 10)
+            .unwrap(),
+    );
+    let times: ArrayRef = Arc::new(Time64NanosecondArray::from_iter_values(
+        (0..rows * 2).map(|i| i as i64 * 1_000),
+    ));
+    let cases: [(&str, ArrayRef); 11] = [
+        ("float32", f32_array(rows, 0.0, |i| i as f32 * 1.5)),
+        ("float64", f64_array(rows, 0.0, |i| i as f64 * 1.5)),
+        ("decimal38", decimals.slice(0, rows)),
+        ("time64_ns", times.slice(0, rows)),
+        ("struct", hash_shapes::structs(rows)),
+        ("list_struct", hash_shapes::list_of_struct(rows, 2)),
+        (
+            "list_float64",
+            list(f64_array(rows * 2, 0.0, |i| i as f64 * 1.5)),
+        ),
+        ("list_dict", list(dict)),
+        ("map_dict", Arc::new(map)),
+        ("list_decimal38", list(decimals)),
+        ("list_time64_ns", list(times)),
+    ];
+
+    // Shuffle the same mask so branch predictability changes without changing the null count.
+    let mut mask: Vec<_> = (0..rows).map(|i| i % 2 == 0).collect();
+    let alternating = BooleanArray::from(mask.clone());
+    mask.shuffle(&mut StdRng::seed_from_u64(42));
+    let random = BooleanArray::from(mask);
+    let sparse = BooleanArray::from((0..rows).map(|i| i % 10 == 0).collect::<Vec<_>>());
+    let config = Arc::new(ConfigOptions::default());
+    let mut group = c.benchmark_group("xxhash64_routing");
+    for (name, array) in cases {
+        for (pattern, input) in [
+            ("valid", Arc::clone(&array)),
+            ("sparse", nullif(array.as_ref(), &sparse).unwrap()),
+            ("alternating", nullif(array.as_ref(), &alternating).unwrap()),
+            ("random", nullif(array.as_ref(), &random).unwrap()),
+        ] {
+            let id = format!("{name}/{pattern}");
+            // Seed 7 forces Comet. Seed 42 exercises the actual routing decision.
+            for (kernel, seed) in [("comet", 7), ("default", 42)] {
+                let args = seeded_args([Arc::clone(&input)], seed);
+                group.bench_function(BenchmarkId::new(&id, kernel), |b| {
+                    b.iter(|| spark_xxhash64(black_box(&args)).unwrap())
+                });
+            }
+            // Invoke upstream directly so both kernels are measured even when the
+            // default route keeps the batch on Comet.
+            group.bench_function(BenchmarkId::new(&id, "spark"), |b| {
+                b.iter(|| {
+                    let array = black_box(&input);
+                    SparkXxhash64::new()
+                        .invoke_with_args(ScalarFunctionArgs {
+                            args: vec![ColumnarValue::Array(Arc::clone(array))],
+                            arg_fields: vec![Arc::new(Field::new(
+                                "arg0",
+                                array.data_type().clone(),
+                                true,
+                            ))],
+                            number_rows: rows,
+                            return_field: Arc::new(Field::new("xxhash64", DataType::Int64, false)),
+                            config_options: Arc::clone(&config),
+                        })
+                        .unwrap()
+                })
+            });
+        }
+    }
+    group.finish();
+}
+
+criterion_group!(benches, criterion_benchmark, routing_benchmark);
 criterion_main!(benches);

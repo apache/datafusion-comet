@@ -45,9 +45,7 @@ const SPARK_DEFAULT_SEED: i64 = 42;
 /// `SparkXxhash64`. The Comet kernel is kept for:
 /// - a non-default seed (`SparkXxhash64` always starts from 42)
 /// - `Date64`, which `SparkXxhash64` hashes as days and the Comet kernel as milliseconds
-/// - `Struct`, `Float32`, `Float64`, wide decimals and `Time64` (and anything containing one),
-///   and a `Dictionary` nested in a list or map. `SparkXxhash64` matches Spark for these, and
-///   #7764 tracks routing them to it.
+/// - inputs where Comet has a faster path for nulls or lists (see below)
 pub fn spark_xxhash64(args: &[ColumnarValue]) -> Result<ColumnarValue, DataFusionError> {
     let length = args.len();
     let seed = &args[length - 1];
@@ -118,27 +116,30 @@ fn invoke_spark_xxhash64(
     })
 }
 
-/// Types whose `SparkXxhash64` hashes are bit-identical to Comet at seed 42.
-///
-/// `in_list_or_map` is set when walking list/map element types, so that a dictionary nested in a
-/// list or map keeps the Comet kernel until #7764 routes it.
-fn type_compatible_with_spark_xxhash64(dt: &DataType, in_list_or_map: bool) -> bool {
+/// `null_free` describes this column, never its children. A list with no nulls can still
+/// contain null elements. Keep Comet's fixed-width null handling and struct masking when
+/// the column can have nulls (see the `xxhash64_routing` benchmark).
+fn type_compatible_with_spark_xxhash64(dt: &DataType, null_free: bool) -> bool {
+    use arrow::datatypes::TimeUnit;
     use DataType::*;
     match dt {
-        Boolean | Int8 | Int16 | Int32 | Int64 => true,
+        Boolean | Int8 | Int16 | Int32 | Int64 | Decimal128(_, _) => true,
         Utf8 | LargeUtf8 | Binary | LargeBinary | FixedSizeBinary(_) => true,
         Date32 | Timestamp(_, _) => true,
-        Decimal128(precision, _) => *precision <= 18,
-        Dictionary(_, value) if !in_list_or_map => {
-            type_compatible_with_spark_xxhash64(value.as_ref(), true)
-        }
+        Float32 | Float64 | Time64(TimeUnit::Nanosecond) => null_free,
+        Dictionary(_, value) => type_compatible_with_spark_xxhash64(value, false),
         List(field) | LargeList(field) | FixedSizeList(field, _) => {
-            type_compatible_with_spark_xxhash64(field.data_type(), true)
+            // Comet hashes wide decimals in place. Upstream slices an array per element.
+            !matches!(field.data_type(), Decimal128(19.., _))
+                && type_compatible_with_spark_xxhash64(field.data_type(), false)
         }
+        Struct(fields) if null_free => fields
+            .iter()
+            .all(|f| type_compatible_with_spark_xxhash64(f.data_type(), false)),
         Map(field, _) => match field.data_type() {
             Struct(fields) if fields.len() == 2 => fields
                 .iter()
-                .all(|f| type_compatible_with_spark_xxhash64(f.data_type(), true)),
+                .all(|f| type_compatible_with_spark_xxhash64(f.data_type(), false)),
             _ => false,
         },
         _ => false,
@@ -146,8 +147,14 @@ fn type_compatible_with_spark_xxhash64(dt: &DataType, in_list_or_map: bool) -> b
 }
 
 fn args_compatible_with_spark_xxhash64(args: &[ColumnarValue]) -> bool {
-    args.iter()
-        .all(|a| type_compatible_with_spark_xxhash64(&a.data_type(), false))
+    args.iter().all(|arg| match arg {
+        ColumnarValue::Array(array) => {
+            type_compatible_with_spark_xxhash64(array.data_type(), array.null_count() == 0)
+        }
+        ColumnarValue::Scalar(s) => {
+            type_compatible_with_spark_xxhash64(&s.data_type(), !s.is_null())
+        }
+    })
 }
 
 #[inline]
@@ -220,6 +227,61 @@ mod tests {
     use super::create_xxhash64_hashes;
     use crate::test_hashes_with_nulls;
     use datafusion::arrow::array::{ArrayRef, Int32Array, Int64Array, Int8Array, StringArray};
+
+    #[test]
+    fn test_xxhash64_routing() {
+        use super::type_compatible_with_spark_xxhash64 as compatible;
+        use arrow::datatypes::{DataType, DataType::*, Field, TimeUnit};
+
+        let dict = Dictionary(Box::new(Int32), Box::new(Utf8));
+        let map = Field::new_map(
+            "m",
+            "entries",
+            Field::new("key", Int32, false),
+            Field::new("value", dict.clone(), true),
+            false,
+            true,
+        );
+        for dt in [
+            Decimal128(19, 2),
+            DataType::new_list(dict.clone(), true),
+            DataType::new_large_list(dict.clone(), true),
+            DataType::new_fixed_size_list(dict, 2, true),
+            map.data_type().clone(),
+        ] {
+            assert!(compatible(&dt, true), "{dt:?}");
+            assert!(compatible(&dt, false), "{dt:?}");
+        }
+        for dt in [
+            Float32,
+            Float64,
+            Time64(TimeUnit::Nanosecond),
+            Struct(vec![Field::new("x", Int32, true)].into()),
+        ] {
+            assert!(compatible(&dt, true), "{dt:?}");
+            assert!(!compatible(&dt, false), "{dt:?}");
+            assert!(!compatible(&DataType::new_list(dt, true), true));
+        }
+        let narrow = DataType::new_list(Decimal128(18, 2), true);
+        let wide = DataType::new_list(Decimal128(19, 2), true);
+        assert!(compatible(&narrow, true));
+        assert!(!compatible(&wide, true));
+        assert!(!compatible(&DataType::new_list(Date64, true), true));
+        assert!(!compatible(&Time64(TimeUnit::Microsecond), true));
+    }
+
+    #[test]
+    fn test_xxhash64_routing_checks_batch_nulls() {
+        use super::{
+            args_compatible_with_spark_xxhash64 as compatible, ColumnarValue, ScalarValue,
+        };
+
+        let scalar = ColumnarValue::Scalar(ScalarValue::Float32(Some(1.0)));
+        let valid = ColumnarValue::Array(Arc::new(Float64Array::from(vec![1.0, 2.0])));
+        let nullable = ColumnarValue::Array(Arc::new(Float64Array::from(vec![Some(1.0), None])));
+        assert!(compatible(&[scalar.clone(), valid]));
+        assert!(!compatible(&[scalar, nullable]));
+    }
 
     fn test_xxhash64_hash<I: Clone, T: arrow::array::Array + From<Vec<Option<I>>> + 'static>(
         values: Vec<Option<I>>,
