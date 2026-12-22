@@ -37,8 +37,8 @@ use crate::{
     SparkArraySetOp, SparkArraySlice, SparkArraySort, SparkArraysOverlap, SparkContains,
     SparkDateDiff, SparkDateFromUnixDate, SparkDateTrunc, SparkDayOfWeek, SparkFlatten,
     SparkFloatArrayContains, SparkIcebergBucket, SparkIcebergTemporalTransform,
-    SparkIcebergTruncate, SparkMakeDate, SparkMakeInterval, SparkMapExtract,
-    SparkNextDay, SparkSecondsToTimestamp, SparkSizeFunc, SparkSortArray, SparkWeekDay,
+    SparkIcebergTruncate, SparkMakeDate, SparkMakeInterval, SparkMapExtract, SparkNextDay,
+    SparkSecondsToTimestamp, SparkSizeFunc, SparkSortArray, SparkWeekDay,
 };
 use arrow::datatypes::DataType;
 use datafusion::common::{DataFusionError, Result as DataFusionResult};

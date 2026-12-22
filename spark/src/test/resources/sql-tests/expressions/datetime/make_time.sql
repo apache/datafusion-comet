@@ -110,25 +110,6 @@ SELECT
   make_time(big_hour, tiny_minute, string_seconds)
 FROM test_make_time_coercion
 
--- A BIGINT hour outside INT range distinguishes ANSI cast overflow from legacy wrapping.
-statement
-CREATE TABLE test_make_time_bigint_overflow(hours bigint, minutes int, secs decimal(16,6)) USING parquet
-
-statement
-INSERT INTO test_make_time_bigint_overflow VALUES (2147483648, 0, 0.000000)
-
-statement
-SET spark.sql.ansi.enabled=true
-
-query expect_error(CAST_OVERFLOW)
-SELECT make_time(hours, minutes, secs) FROM test_make_time_bigint_overflow
-
-statement
-SET spark.sql.ansi.enabled=false
-
-query expect_error(HourOfDay)
-SELECT make_time(hours, minutes, secs) FROM test_make_time_bigint_overflow
-
 -- boundary valid values
 query
 SELECT make_time(0, 0, 0)
@@ -214,7 +195,7 @@ INSERT INTO test_make_time_large_seconds VALUES (0, 0, 4294967297.999999)
 query expect_error(SecondOfMinute)
 SELECT make_time(hours, minutes, secs) FROM test_make_time_large_seconds
 
--- Seconds are validated before the hour, matching Spark's check order.
+-- Negative seconds take precedence over an invalid hour.
 statement
 CREATE TABLE test_make_time_negative_seconds_bad_hour(hours int, minutes int, secs decimal(16,6)) USING parquet
 
@@ -224,7 +205,7 @@ INSERT INTO test_make_time_negative_seconds_bad_hour VALUES (24, 0, -1.000000)
 query expect_error(SecondOfMinute)
 SELECT make_time(hours, minutes, secs) FROM test_make_time_negative_seconds_bad_hour
 
--- time literal in comparison (make_time with all literals is constant-folded to a Time literal)
+-- comparisons with literal arguments
 query
 SELECT make_time(12, 30, 0) > make_time(11, 0, 0)
 
@@ -234,3 +215,23 @@ SELECT make_time(0, 0, 0) = make_time(0, 0, 0)
 -- current_time() is foldable and produces a Time literal
 query
 SELECT current_time() IS NOT NULL
+
+-- Keep these SETs last so earlier queries run in both ANSI modes.
+-- An out-of-range BIGINT hour overflows in ANSI mode and wraps in legacy mode.
+statement
+CREATE TABLE test_make_time_bigint_overflow(hours bigint, minutes int, secs decimal(16,6)) USING parquet
+
+statement
+INSERT INTO test_make_time_bigint_overflow VALUES (2147483648, 0, 0.000000)
+
+statement
+SET spark.sql.ansi.enabled=true
+
+query expect_error(CAST_OVERFLOW)
+SELECT make_time(hours, minutes, secs) FROM test_make_time_bigint_overflow
+
+statement
+SET spark.sql.ansi.enabled=false
+
+query expect_error(HourOfDay)
+SELECT make_time(hours, minutes, secs) FROM test_make_time_bigint_overflow
