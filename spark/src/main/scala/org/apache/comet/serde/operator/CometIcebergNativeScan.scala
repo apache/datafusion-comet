@@ -49,7 +49,7 @@ import org.apache.comet.iceberg.{CometIcebergNativeScanMetadata, IcebergReflecti
 import org.apache.comet.objectstore.NativeConfig
 import org.apache.comet.serde.{CometOperatorSerde, OperatorOuterClass}
 import org.apache.comet.serde.OperatorOuterClass.{Operator, SparkStructField}
-import org.apache.comet.serde.QueryPlanSerde.serializeDataType
+import org.apache.comet.serde.QueryPlanSerde.{flattenAssociative, serializeDataType}
 
 object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] with Logging {
 
@@ -920,7 +920,12 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
       icebergExpr,
       output.map(attr => attr.name -> attr).toMap,
       pageIndexUnsupportedColumns,
-      underNot = false)
+      underNot = false).map(_.predicate)
+
+  /** `predicate` and the maximum number of protobuf messages nested below it. */
+  private case class PredicateWithDepth(
+      predicate: OperatorOuterClass.IcebergPredicate,
+      depth: Int)
 
   /**
    * `underNot` is true beneath a NOT. The native side pushes that NOT down to the leaves, so a
@@ -930,7 +935,7 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
       icebergExpr: Any,
       attributes: Map[String, Attribute],
       pageIndexUnsupportedColumns: Set[String],
-      underNot: Boolean): Option[OperatorOuterClass.IcebergPredicate] = {
+      underNot: Boolean): Option[PredicateWithDepth] = {
     val exprClass = icebergExpr.getClass
     def call(method: String): Any =
       IcebergReflection.getMethod(exprClass, method).invoke(icebergExpr)
@@ -985,8 +990,7 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
       // A row whose column is NULL fails a conjunct `NOT_NULL(column)`, so the whole AND is
       // false in Spark and the native reader alike. The other conjuncts can then treat the column
       // as non-nullable. Spark infers that conjunct for the columns a filter compares, so it keeps
-      // `c = false`, which Spark rewrites to `NOT c`, pushable on a nullable boolean. This
-      // collects the `NOT_NULL` columns of the whole chain once, for every conjunct of it.
+      // `c = false`, which Spark rewrites to `NOT c`, pushable on a nullable boolean.
       val operands = chainOperands(icebergExpr, Constants.ExpressionTypes.AND)
       val nonNullAttributes = attributes ++ notNullColumns(operands).flatMap { name =>
         attributes.get(name).map(attribute => name -> attribute.withNullability(false))
@@ -1075,30 +1079,36 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
 
   private def unaryPredicate(
       column: String,
-      op: OperatorOuterClass.IcebergPredicateOperator): OperatorOuterClass.IcebergPredicate =
-    OperatorOuterClass.IcebergPredicate
-      .newBuilder()
-      .setUnary(OperatorOuterClass.IcebergUnaryPredicate.newBuilder().setColumn(column).setOp(op))
-      .build()
+      op: OperatorOuterClass.IcebergPredicateOperator): PredicateWithDepth =
+    PredicateWithDepth(
+      OperatorOuterClass.IcebergPredicate
+        .newBuilder()
+        .setUnary(
+          OperatorOuterClass.IcebergUnaryPredicate.newBuilder().setColumn(column).setOp(op))
+        .build(),
+      depth = 1)
 
   private def binaryPredicate(
       exprClass: Class[_],
       icebergExpr: Any,
       column: String,
       attribute: Attribute,
-      op: OperatorOuterClass.IcebergPredicateOperator)
-      : Option[OperatorOuterClass.IcebergPredicate] = {
+      op: OperatorOuterClass.IcebergPredicateOperator): Option[PredicateWithDepth] = {
     val literal = IcebergReflection.getMethod(exprClass, "literal").invoke(icebergExpr)
     predicateLiteralToProto(attribute.dataType, icebergLiteralValue(literal)).map { lit =>
-      OperatorOuterClass.IcebergPredicate
-        .newBuilder()
-        .setBinary(
-          OperatorOuterClass.IcebergBinaryPredicate
-            .newBuilder()
-            .setColumn(column)
-            .setOp(op)
-            .setValue(lit))
-        .build()
+      // IcebergBinaryPredicate holds its literal in one more message (decimal literals are not
+      // emitted, so IcebergLiteral nests no further messages).
+      PredicateWithDepth(
+        OperatorOuterClass.IcebergPredicate
+          .newBuilder()
+          .setBinary(
+            OperatorOuterClass.IcebergBinaryPredicate
+              .newBuilder()
+              .setColumn(column)
+              .setOp(op)
+              .setValue(lit))
+          .build(),
+        depth = 2)
     }
   }
 
@@ -1106,7 +1116,7 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
       exprClass: Class[_],
       icebergExpr: Any,
       column: String,
-      attribute: Attribute): Option[OperatorOuterClass.IcebergPredicate] = {
+      attribute: Attribute): Option[PredicateWithDepth] = {
     val literals =
       IcebergReflection
         .getMethod(exprClass, "literals")
@@ -1129,94 +1139,59 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
         .map(lit => (Base64.getEncoder.encodeToString(lit.toByteArray), lit))
         .sortBy(_._1)
         .foreach { case (_, lit) => setBuilder.addValues(lit) }
-      Some(OperatorOuterClass.IcebergPredicate.newBuilder().setSet(setBuilder).build())
+      // IcebergSetPredicate holds its literals in one more message.
+      Some(
+        PredicateWithDepth(
+          OperatorOuterClass.IcebergPredicate.newBuilder().setSet(setBuilder).build(),
+          depth = 2))
     }
   }
 
   private def logicalPredicate(
       isAnd: Boolean,
-      left: OperatorOuterClass.IcebergPredicate,
-      right: OperatorOuterClass.IcebergPredicate): OperatorOuterClass.IcebergPredicate = {
+      left: PredicateWithDepth,
+      right: PredicateWithDepth): PredicateWithDepth = {
     val logical = OperatorOuterClass.IcebergLogicalPredicate
       .newBuilder()
-      .setLeft(left)
-      .setRight(right)
+      .setLeft(left.predicate)
+      .setRight(right.predicate)
     val builder = OperatorOuterClass.IcebergPredicate.newBuilder()
     if (isAnd) builder.setAnd(logical) else builder.setOr(logical)
-    builder.build()
+    PredicateWithDepth(builder.build(), math.max(left.depth, right.depth) + 2)
   }
 
-  private def notPredicate(
-      child: OperatorOuterClass.IcebergPredicate): OperatorOuterClass.IcebergPredicate =
-    OperatorOuterClass.IcebergPredicate.newBuilder().setNot(child).build()
+  private def notPredicate(child: PredicateWithDepth): PredicateWithDepth =
+    PredicateWithDepth(
+      OperatorOuterClass.IcebergPredicate.newBuilder().setNot(child.predicate).build(),
+      child.depth + 1)
 
-  /**
-   * The operands of a chain of nested `nodeType` nodes, AND or OR, from left to right. Iceberg
-   * nests a chain as deep as it is long, so this walks it with a work stack, not by recursion.
-   */
+  /** Operands of a chain of nested `nodeType` nodes, AND or OR, from left to right. */
   private def chainOperands(icebergExpr: Any, nodeType: String): Seq[Any] = {
-    val operands = mutable.ArrayBuffer[Any]()
-    var stack: List[Any] = icebergExpr :: Nil
-    while (stack.nonEmpty) {
-      val current = stack.head
-      stack = stack.tail
-      val exprClass = current.getClass
-      if (exprClass.getName.endsWith(nodeType)) {
-        def call(method: String): Any =
-          IcebergReflection.getMethod(exprClass, method).invoke(current)
-        stack = call("left") :: call("right") :: stack
-      } else {
-        operands += current
-      }
-    }
-    operands.toSeq
+    def call(node: Any, method: String): Any =
+      IcebergReflection.getMethod(node.getClass, method).invoke(node)
+    flattenAssociative[Any](
+      icebergExpr,
+      _.getClass.getName.endsWith(nodeType),
+      node => (call(node, "left"), call(node, "right")))
   }
 
   /**
-   * Builds an AND or OR tree with the least protobuf nesting. Each AND or OR adds two messages,
-   * so a left-deep chain of about 50 predicates can exceed protobuf's limit of 100. Joining the
-   * two shallowest operands first keeps the result no deeper than the original tree, even when
-   * the operands have different depths.
+   * Joins `operands` into the AND or OR tree with the least protobuf nesting. Each AND or OR adds
+   * two messages, so a left-deep chain of about 50 predicates can exceed protobuf's limit of 100.
+   * Joining the two shallowest first keeps the tree no deeper than Iceberg built it, even when
+   * the operands have different depths. It may reorder them, which is safe because iceberg-rust
+   * evaluates both sides of an AND or OR.
    */
   private def shallowestPredicate(
       isAnd: Boolean,
-      predicates: Seq[OperatorOuterClass.IcebergPredicate])
-      : OperatorOuterClass.IcebergPredicate = {
-    // (nested messages, position of the leftmost operand, predicate), shallowest then leftmost.
-    type Entry = (Int, Int, OperatorOuterClass.IcebergPredicate)
-    val queue = mutable.PriorityQueue.empty[Entry](
-      Ordering.by[Entry, (Int, Int)](entry => (entry._1, entry._2)).reverse)
-    predicates.zipWithIndex.foreach { case (predicate, position) =>
-      queue.enqueue((nestedMessages(predicate), position, predicate))
-    }
+      operands: Seq[PredicateWithDepth]): PredicateWithDepth = {
+    val queue =
+      mutable.PriorityQueue(operands: _*)(Ordering.by[PredicateWithDepth, Int](_.depth).reverse)
     while (queue.size > 1) {
-      val first = queue.dequeue()
-      val second = queue.dequeue()
-      val (left, right) = if (first._2 < second._2) (first, second) else (second, first)
-      queue.enqueue(
-        (math.max(left._1, right._1) + 2, left._2, logicalPredicate(isAnd, left._3, right._3)))
+      queue.enqueue(logicalPredicate(isAnd, queue.dequeue(), queue.dequeue()))
     }
-    queue.dequeue()._3
+    queue.dequeue()
   }
-
-  /** How many messages `predicate` nests below itself. */
-  private def nestedMessages(predicate: OperatorOuterClass.IcebergPredicate): Int =
-    if (predicate.hasAnd) {
-      2 + math.max(
-        nestedMessages(predicate.getAnd.getLeft),
-        nestedMessages(predicate.getAnd.getRight))
-    } else if (predicate.hasOr) {
-      2 + math.max(
-        nestedMessages(predicate.getOr.getLeft),
-        nestedMessages(predicate.getOr.getRight))
-    } else if (predicate.hasNot) {
-      1 + nestedMessages(predicate.getNot)
-    } else if (predicate.hasUnary) {
-      1
-    } else {
-      // A comparison or an IN list holds its literals in one more message.
-      2
-    }
 
   /** Extracts the raw Java value from an Iceberg Literal via reflection. */
   private def icebergLiteralValue(icebergLiteral: Any): Any = {

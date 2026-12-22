@@ -37,6 +37,7 @@ import org.apache.spark.sql.types.{ArrayType, DoubleType, FloatType, IntegerType
 
 import org.apache.comet.iceberg.IcebergReflection
 import org.apache.comet.serde.OperatorOuterClass
+import org.apache.comet.serde.QueryPlanSerde.flattenAssociative
 
 /** Unit tests for Iceberg native-scan serde helpers that do not require a Spark session. */
 class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
@@ -301,12 +302,19 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
     // the limit of 100 nested messages, and an executor fails to parse the plan.
     val predicates =
       (1 to 64).map(i => Expressions.lessThan("value", Integer.valueOf(i)): Expression)
-    for (chain <- Seq(
-        predicates.reduceLeft((l, r) => Expressions.and(l, r)),
-        predicates.reduceLeft((l, r) => Expressions.or(l, r)))) {
-      val bytes = serialize(chain).get.toByteArray
-      OperatorOuterClass.IcebergPredicate.parseFrom(bytes).toByteArray shouldBe bytes
-    }
+    val expected = predicates.map(serialize(_).get)
+    def parsed(chain: Expression) =
+      OperatorOuterClass.IcebergPredicate.parseFrom(serialize(chain).get.toByteArray)
+
+    flattenAssociative[OperatorOuterClass.IcebergPredicate](
+      parsed(predicates.reduceLeft((l, r) => Expressions.and(l, r))),
+      _.hasAnd,
+      p => (p.getAnd.getLeft, p.getAnd.getRight)) should contain theSameElementsAs expected
+
+    flattenAssociative[OperatorOuterClass.IcebergPredicate](
+      parsed(predicates.reduceLeft((l, r) => Expressions.or(l, r))),
+      _.hasOr,
+      p => (p.getOr.getLeft, p.getOr.getRight)) should contain theSameElementsAs expected
   }
 
   test("alternating AND and OR levels nest no deeper than Iceberg built them") {
@@ -323,15 +331,21 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
     OperatorOuterClass.IcebergPredicate.parseFrom(bytes).toByteArray shouldBe bytes
   }
 
-  test("a comparison stays as shallow as Iceberg nested it beside null checks") {
-    // A comparison nests one message more than a null check, so the null checks are joined
-    // first and the comparison is not pushed a level down.
-    val comparison = Expressions.lessThan("value", Integer.valueOf(1))
-    val chain =
-      Expressions.or(
-        comparison,
-        Expressions.or(Expressions.isNull("value"), Expressions.notNull("value")))
-    serialize(chain).get.getOr.getLeft shouldBe serialize(comparison).get
+  test("a deeper predicate stays as shallow as Iceberg nested it beside null checks") {
+    // A comparison, IN list, or negated null check nests one message more than a bare null check,
+    // so the null checks are joined first and the deeper predicate stays a direct child of OR.
+    for (deeper <- Seq[Expression](
+        Expressions.lessThan("value", Integer.valueOf(1)),
+        Expressions.in("value", Integer.valueOf(1), Integer.valueOf(2)),
+        Expressions.not(Expressions.isNull("value")))) {
+      withClue(s"$deeper: ") {
+        val chain =
+          Expressions.or(
+            deeper,
+            Expressions.or(Expressions.isNull("value"), Expressions.notNull("value")))
+        serialize(chain).get.getOr.getLeft shouldBe serialize(deeper).get
+      }
+    }
   }
 
   test("a transform residual is declined rather than read as its source column") {
