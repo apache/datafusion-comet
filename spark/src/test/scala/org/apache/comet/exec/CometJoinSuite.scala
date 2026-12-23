@@ -2395,7 +2395,9 @@ class CometJoinSuite extends CometTestBase {
       SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
       SQLConf.SHUFFLE_PARTITIONS.key -> numPartitions.toString) {
       withParquetTable((0 until 10000).map(i => (i, i % 5)), "tbl_a") {
-        withParquetTable((0 until 10000).map(i => (i % 10, i + 2)), "tbl_b") {
+        // Unique probe keys keep the output at 10,000 rows. The answer check collects it twice
+        // on the driver, and the subclasses of this suite run the test again.
+        withParquetTable((0 until 10000).map(i => (i, i + 2)), "tbl_b") {
           // Force a shuffle on tbl_a before broadcast so the broadcast source has
           // numPartitions partitions, not just the number of parquet files.
           val query =
