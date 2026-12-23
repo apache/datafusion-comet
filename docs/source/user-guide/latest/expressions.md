@@ -277,7 +277,7 @@ The type-name conversion functions (`bigint`, `binary`, `boolean`, `date`, `deci
 | `dayofyear` | ✅ | Native |  |
 | `extract` | ✅ | — | `SECOND FROM TIME` runs in Rust for Spark 4.1+ with `Decimal(8,6)` output |
 | `from_unixtime` | ✅ | Hybrid |  |
-| `from_utc_timestamp` | ✅ | Hybrid | Routes through the JVM codegen dispatcher by default (handles all timezone forms); the native implementation is opt-in via allowIncompatible ([details](compatibility/expressions/datetime.md)) |
+| `from_utc_timestamp` | ✅ | Hybrid | Runs in Rust for every time zone form Spark accepts; a constant time zone Spark rejects runs through codegen dispatch so it raises Spark's error ([details](compatibility/expressions/datetime.md)) |
 | `hour` | ✅ | Native |  |
 | `last_day` | ✅ | Native |  |
 | `localtimestamp` | ✅ | — |  |

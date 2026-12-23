@@ -218,9 +218,9 @@ not UTC.
 ## The codegen dispatcher
 
 Several timezone-dependent expressions have no native implementation that is compatible in every
-session, including `date_trunc`, `date_format`, `from_unixtime`, `from_utc_timestamp`,
-`to_utc_timestamp`, `make_timestamp` and `to_timestamp`. Their serdes route the cases that Comet's
-Rust code cannot handle through the JVM codegen dispatcher, as they do for a session timezone that
+session, including `date_trunc`, `date_format`, `from_unixtime`, `to_utc_timestamp`,
+`make_timestamp` and `to_timestamp`. Their serdes route the cases that Comet's Rust code cannot
+handle through the JVM codegen dispatcher, as they do for a session timezone that
 `CometTimeZone.nativeId` cannot express. For `make_timestamp`, and for `to_timestamp` with a
 format, that is every case. The dispatcher runs Spark's generated code with the expression's
 `timeZoneId`, so the results match Spark. Its Arrow output follows the timestamp-labelling rules

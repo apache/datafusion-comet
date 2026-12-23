@@ -51,7 +51,8 @@
 - Spark 3.4.3 (audited 2026-05-12): identical to 3.5.8.
 - Spark 3.5.8 (audited 2026-05-12): baseline.
 - Spark 4.0.1 (audited 2026-05-12): `inputTypes` widened to `StringTypeWithCollation`; behaviour unchanged for ASCII timezone strings.
-- Marked `Incompatible`: Comet's native timezone parser only accepts IANA zone IDs (e.g. `America/Los_Angeles`) and fixed `+HH:MM` offsets, while Spark also accepts legacy forms (`GMT+1`, `UTC+1`, three-letter abbreviations like `PST`). By default it runs through the codegen dispatcher (Spark-correct) and uses the native path only when incompatible expressions are explicitly allowed, where legacy zone forms throw a native parse error at execution.
+- Was marked `Incompatible` until [#7985](https://github.com/apache/datafusion-comet/issues/7985): Comet's native timezone parser only accepted IANA zone IDs (e.g. `America/Los_Angeles`) and fixed `+HH:MM` offsets, while Spark also accepted legacy forms (`GMT+1`, `UTC+1`, three-letter abbreviations like `PST`). By default it ran through the codegen dispatcher (Spark-correct) and used the native path only when incompatible expressions were explicitly allowed, where legacy zone forms threw a native parse error at execution.
+- Compatible since datafusion-spark 56.1.0 ([#7985](https://github.com/apache/datafusion-comet/issues/7985)): the Rust kernel accepts every form Spark's `getZoneId` accepts, including `Z`, `UTC`/`GMT`/`UT` offsets, `java.time.ZoneId.SHORT_IDS` and `SystemV/*`. A constant time zone that `getZoneId` rejects runs through codegen dispatch, so it raises Spark's error even when every timestamp is NULL.
 
 ## hour
 

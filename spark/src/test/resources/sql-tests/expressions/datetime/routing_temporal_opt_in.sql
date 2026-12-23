@@ -17,7 +17,6 @@
 
 -- Config: spark.comet.exec.scalaUDF.codegen.enabled=false
 -- Config: spark.sql.session.timeZone=UTC
--- Config: spark.comet.expression.FromUTCTimestamp.allowIncompatible=true
 -- Config: spark.comet.expression.ToUTCTimestamp.allowIncompatible=true
 -- Config: spark.comet.expression.FromUnixTime.allowIncompatible=true
 -- Config: spark.comet.expression.TruncDate.allowIncompatible=true

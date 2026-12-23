@@ -25,7 +25,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.SparkThrowable
 import org.apache.spark.sql.{Column, CometTestBase, DataFrame, Row}
 import org.apache.spark.sql.catalyst.expressions.{Add, Alias, AtLeastNNonNulls, AttributeReference, Cast, Divide, FromUnixTime, GetStructField, In, InSet, IntegralDivide, Literal, Lower, Multiply, Remainder, StructsToJson, Subtract, TruncDate, TruncTimestamp, Upper}
-import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, OptimizeIn, SimplifyExtractValueOps}
+import org.apache.spark.sql.catalyst.optimizer.{ConstantFolding, ConvertToLocalRelation, OptimizeIn, SimplifyExtractValueOps}
 import org.apache.spark.sql.comet.{CometFilterExec, CometProjectExec, CometSortExec, CometTakeOrderedAndProjectExec}
 import org.apache.spark.sql.execution.{LocalTableScanExec, ProjectExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
@@ -1657,21 +1657,46 @@ class CometExpressionSuite extends CometTestBase with AdaptiveSparkPlanHelper {
   }
 
   test("native opt-in hint shown for codegen-dispatch path") {
-    withTempDir { dir =>
-      // _4 column is TIMESTAMP(MICROS,true) = TimestampType. FromUTCTimestamp is Incompatible
-      // (its native timezone parser is stricter than Spark's), so with allowIncompatible=false it
-      // rides the codegen dispatcher and surfaces the native opt-in hint.
-      val path = new Path(dir.toURI.toString, "hint_test.parquet")
-      makeRawTimeParquetFile(path, dictionaryEnabled = false, n = 5)
-      withSQLConf("spark.comet.expression.FromUTCTimestamp.allowIncompatible" -> "false") {
-        val df =
-          spark.read.parquet(path.toString).selectExpr("from_utc_timestamp(_4, 'UTC') as t")
+    // FromUnixTime with the default format in a UTC session is Incompatible (its native path
+    // narrows the supported timestamp range), so with allowIncompatible=false it rides the codegen
+    // dispatcher and surfaces the native opt-in hint.
+    withSQLConf(
+      SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
+      "spark.comet.expression.FromUnixTime.allowIncompatible" -> "false") {
+      withParquetTable(Seq(Tuple1(0L), Tuple1(1700000000L)), "tbl") {
+        val df = sql("SELECT from_unixtime(_1) AS t FROM tbl")
         val explain =
           new ExtendedExplainInfo().generateExtendedInfo(df.queryExecution.executedPlan)
         assert(explain.contains("[COMET-INFO:"), s"Expected [COMET-INFO: in: $explain")
         assert(
-          explain.contains("native implementation of FromUTCTimestamp"),
-          s"Expected 'native implementation of FromUTCTimestamp' in: $explain")
+          explain.contains("native implementation of FromUnixTime"),
+          s"Expected 'native implementation of FromUnixTime' in: $explain")
+      }
+    }
+  }
+
+  test("from_utc_timestamp with an invalid constant time zone uses codegen dispatch") {
+    // Spark's generated code parses a constant time zone before reading any row, so it raises
+    // even when every timestamp is NULL. The Rust kernel would return NULL for those rows, so the
+    // serde reports the case as Unsupported. Planning alone shows the route without executing.
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      withParquetTable(Seq(Tuple1(Option.empty[java.sql.Timestamp])), "tbl") {
+        val fn = "from_utc_timestamp"
+        Seq("ROC", "Mars/Olympus", "", "+19:00").foreach { tz =>
+          val plan = sql(s"SELECT $fn(_1, '$tz') FROM tbl").queryExecution.executedPlan
+          assertExpressionImpl(plan, native = Seq.empty, dispatched = Seq(fn))
+        }
+        val plan = sql(s"SELECT $fn(_1, 'PST') FROM tbl").queryExecution.executedPlan
+        assertExpressionImpl(plan, native = Seq(fn), dispatched = Seq.empty)
+        // With ConstantFolding excluded, a foldable time zone whose evaluation throws reaches the
+        // serde unfolded. Otherwise the optimizer raises the error before Comet sees the plan.
+        withSQLConf(
+          SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> ConstantFolding.ruleName) {
+          val failing =
+            sql(s"SELECT $fn(_1, CAST(1 / 0 AS STRING)) FROM tbl").queryExecution.executedPlan
+          assertExpressionImpl(failing, native = Seq.empty, dispatched = Seq(fn))
+        }
       }
     }
   }
