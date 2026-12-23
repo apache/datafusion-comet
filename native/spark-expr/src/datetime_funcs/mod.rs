@@ -30,7 +30,6 @@ mod timestamp_trunc;
 mod to_time;
 mod unix_timestamp;
 
-pub use datafusion_spark::function::datetime::date_from_unix_date::SparkDateFromUnixDate;
 pub use date_diff::SparkDateDiff;
 pub use date_trunc::SparkDateTrunc;
 pub use day_month_name::{spark_day_name, spark_month_name};
