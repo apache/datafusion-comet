@@ -72,7 +72,7 @@ impl SparkHllSketch {
     /// Serialize to DataSketches bytes (compact for List/Set modes, full for HLL
     /// array modes). Readable by Spark's `hll_sketch_estimate` / `hll_union_agg`.
     pub fn to_sketch_bytes(&self) -> Vec<u8> {
-        self.inner.serialize()
+        spark_layout(self.inner.serialize())
     }
 
     /// Deserialize a DataSketches sketch (either compact or updatable form).
@@ -92,13 +92,33 @@ impl SparkHllSketch {
         self.inner.estimate()
     }
 
-    /// Heap bytes the sketch currently holds, for accumulator `size()`: the coupon array in LIST
-    /// and SET mode, the `2^lgConfigK`-byte register array once dense. Most groups stay small, and
-    /// charging every group the register array makes grouped high-`lgConfigK` queries exhaust the
-    /// memory pool. The crate reads this off its containers without computing an estimate.
+    /// Heap bytes the sketch holds now, for accumulator `size()`. Most groups stay small, and
+    /// charging every group the `2^lgConfigK`-byte register array makes grouped high-`lgConfigK`
+    /// queries exhaust the memory pool.
     pub fn heap_size(&self) -> usize {
         self.inner.estimated_size()
     }
+}
+
+/// Among register images, DataSketches-Java sets the COMPACT flag only on HLL_4. An HLL_6 or HLL_8
+/// register array has the same layout either way, so the flag is cleared to match Spark's. HLL_4
+/// keeps it because it marks the auxiliary exceptions as stored compactly.
+/// The curMin and numAtCurMin header fields of a union result can still differ from Java's
+/// (<https://github.com/apache/datafusion-comet/issues/8004>).
+fn spark_layout(mut bytes: Vec<u8>) -> Vec<u8> {
+    const FLAGS: usize = 5;
+    const COMPACT_FLAG: u8 = 0x08;
+    const MODE: usize = 7;
+    const CUR_MODE_MASK: u8 = 0x3;
+    const CUR_MODE_HLL: u8 = 2;
+    const TGT_HLL4: u8 = 0;
+    if bytes.len() > MODE {
+        let mode = bytes[MODE];
+        if mode & CUR_MODE_MASK == CUR_MODE_HLL && (mode >> 2) & 0x3 != TGT_HLL4 {
+            bytes[FLAGS] &= !COMPACT_FLAG;
+        }
+    }
+    bytes
 }
 
 /// A DataSketches HLL union configured to match Spark's `HllUnionAgg`.
@@ -128,7 +148,7 @@ impl SparkHllUnion {
 
     /// The union result as an HLL_8 sketch's serialized bytes.
     pub fn to_sketch_bytes(&self) -> Vec<u8> {
-        self.inner.to_sketch(HllType::Hll8).serialize()
+        spark_layout(self.inner.to_sketch(HllType::Hll8).serialize())
     }
 
     /// Heap bytes the union's gadget currently holds, for accumulator `size()`. See
@@ -216,6 +236,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn register_images_set_the_compact_flag_as_java_does() {
+        let bytes = include_bytes!("testdata/hll_sketch_spark_lgk12.bin");
+        let sketch = SparkHllSketch::from_bytes(bytes).unwrap();
+        assert_eq!(sketch.to_sketch_bytes(), bytes.to_vec());
+
+        let mut union = SparkHllUnion::new(12);
+        union.merge(&sketch);
+        let unioned = union.to_sketch_bytes();
+        assert_eq!(
+            unioned[7] & 0x3,
+            2,
+            "the union result holds the register array"
+        );
+        assert_eq!(
+            unioned[5] & 0x08,
+            0,
+            "no COMPACT flag on an HLL_8 register image"
+        );
+
+        let hll4 = include_bytes!("testdata/hll4_compact_aux_lgk12_2000000.bin");
+        assert_ne!(hll4[5] & 0x08, 0);
+        let sketch = SparkHllSketch::from_bytes(hll4).unwrap();
+        let written = sketch.to_sketch_bytes();
+        assert_ne!(written[5] & 0x08, 0, "HLL_4 keeps the COMPACT flag");
+        let read = SparkHllSketch::from_bytes(&written).unwrap();
+        assert_eq!(read.estimate().to_bits(), sketch.estimate().to_bits());
+    }
+
     /// Sketches serialized by DataSketches-Java 6.2.0 (the version Spark 4.1 ships) with
     /// `HllSketch.update(long)` over `0..n` at lgConfigK 12, covering the layouts a third party
     /// can hand to `hll_sketch_estimate` / `hll_union` / `hll_union_agg`:
@@ -296,17 +345,16 @@ mod tests {
         );
     }
 
-    /// Heap bytes the crate allocated for an HLL_8 sketch, read back from the preamble it
-    /// serializes: `2^lgArr` four-byte slots in LIST and SET mode, one byte per register in HLL.
+    /// Heap bytes an HLL_8 sketch holds, read back from its preamble. A LIST is stored inline.
     fn allocated(bytes: &[u8]) -> usize {
         const LG_K: usize = 3;
         const LG_ARR: usize = 4;
         // The low two bits of the mode byte are the current mode: 0 LIST, 1 SET, 2 HLL.
         const MODE: usize = 7;
-        if bytes[MODE] & 0x3 == 2 {
-            1 << bytes[LG_K]
-        } else {
-            4 << bytes[LG_ARR]
+        match bytes[MODE] & 0x3 {
+            0 => 0,
+            1 => 4 << bytes[LG_ARR],
+            _ => 1 << bytes[LG_K],
         }
     }
 
@@ -343,7 +391,7 @@ mod tests {
             let actual = allocated(&sketch.to_sketch_bytes());
             assert_eq!(sketch.heap_size(), actual, "after {checkpoint} values");
             if checkpoint == 1 {
-                assert_eq!(actual, 32, "one value sits in an 8-slot LIST");
+                assert_eq!(actual, 0, "one value sits in the inline LIST");
             }
         }
         assert_eq!(sketch.heap_size(), 1 << 21);
