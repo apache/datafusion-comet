@@ -655,21 +655,10 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
   }
 
   /**
-   * Translates the Hadoop ABFS authentication resolved on the driver for `uri` into the `adls.*`
-   * properties of iceberg-rust's ADLS Gen2 (`Azdls`) backend, or the reason the native Iceberg
-   * reader cannot use it.
-   *
-   * [[AbfsAuthResolver]] has already asked hadoop-azure which mechanism applies to the URI's
-   * account, so this only renames values: `fs.azure.account.key` to `adls.account-key`,
-   * `fs.azure.sas.fixed.token` to `adls.sas-token`, and the client-credentials OAuth keys to
-   * `adls.client-id`, `adls.client-secret`, `adls.tenant-id` and `adls.authority-host` (the
-   * tenant is the first path segment of `fs.azure.account.oauth2.client.endpoint`, the authority
-   * host its scheme and host). The account comes from the first label of the URI host, which also
-   * keeps OneLake, sovereign-cloud and other non-`core.windows.net` hosts working. With no
-   * authentication configured only the account is set and iceberg-rust's own credential chain
-   * applies. Anything else (MSI, workload identity, user-password, refresh-token, custom provider
-   * classes) runs per-request JVM code or has no iceberg-rust equivalent, so it is a reason to
-   * fall back.
+   * Renames the Hadoop ABFS authentication resolved for `uri` to iceberg-rust's `adls.*`
+   * properties, or returns why native cannot use it. The account is the first label of the host,
+   * so OneLake and sovereign-cloud hosts work. Mechanisms that run Java code per request (MSI,
+   * workload identity, custom providers) have no iceberg-rust equivalent and decline.
    */
   private[comet] def abfsToIcebergAdlsProperties(
       uri: java.net.URI,
@@ -703,25 +692,15 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
         (
           values.get(Keys.CLIENT_ID),
           values.get(Keys.CLIENT_SECRET),
-          values.get(Keys.CLIENT_ENDPOINT)) match {
-          case (Some(id), Some(secret), Some(endpoint)) =>
-            val endpointUri = scala.util.Try(new java.net.URI(endpoint.trim)).toOption
-            val tenant = endpointUri
-              .flatMap(u => Option(u.getPath))
-              .flatMap(_.split("/").find(_.nonEmpty))
-            val authorityHost = endpointUri.flatMap { u =>
-              for (scheme <- Option(u.getScheme); h <- Option(u.getAuthority))
-                yield s"$scheme://$h"
-            }
-            tenant match {
-              case Some(t) =>
-                scala.util.Right(
-                  accountProps ++ Map(
-                    "adls.client-id" -> id,
-                    "adls.client-secret" -> secret,
-                    "adls.tenant-id" -> t) ++ authorityHost.map("adls.authority-host" -> _))
-              case None => unsupported("(OAuth client endpoint without a tenant)")
-            }
+          values.get(Keys.CLIENT_ENDPOINT).flatMap(oauthEndpointParts)) match {
+          case (Some(id), Some(secret), Some((tenant, authorityHost))) =>
+            scala.util.Right(
+              accountProps ++ Map(
+                "adls.client-id" -> id,
+                "adls.client-secret" -> secret,
+                "adls.tenant-id" -> tenant,
+                "adls.authority-host" -> authorityHost))
+          case (_, _, None) => unsupported("(OAuth client endpoint without a tenant)")
           case _ => unsupported("(OAuth client credentials are incomplete)")
         }
       case AbfsAuthResolver.Resolved(authType, provider, _) =>
@@ -730,6 +709,61 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
         unsupported(s"(auth type $authType${provider.map(" with provider " + _).getOrElse("")})")
       case AbfsAuthResolver.Failed(_, message) =>
         scala.util.Left(s"Hadoop ABFS authentication failed on the driver for $host: $message")
+    }
+  }
+
+  /**
+   * Tenant id and authority host of an OAuth token endpoint, by the same rule as the native
+   * Parquet path's `oauth_endpoint_parts` (`azure.rs`): the tenant is the segment before the last
+   * `oauth2`, and segments before it stay in the authority host.
+   */
+  private[comet] def oauthEndpointParts(endpoint: String): Option[(String, String)] = {
+    val uri = scala.util.Try(new java.net.URI(endpoint.trim)).toOption
+    uri.flatMap { u =>
+      for {
+        scheme <- Option(u.getScheme).map(_.toLowerCase(java.util.Locale.ROOT))
+        if scheme == "http" || scheme == "https"
+        host <- Option(u.getHost).map(_.toLowerCase(java.util.Locale.ROOT))
+        if host.nonEmpty
+        segments = Option(u.getRawPath).filter(_.nonEmpty).getOrElse("/").split("/", -1).drop(1)
+        tenantAt = Some(segments.lastIndexOf("oauth2")).filter(_ > 0).map(_ - 1).getOrElse(0)
+        tenant <- segments.lift(tenantAt).filter(_.nonEmpty)
+      } yield {
+        val defaultPort = if (scheme == "https") 443 else 80
+        val port = if (u.getPort == -1 || u.getPort == defaultPort) "" else s":${u.getPort}"
+        val origin = s"$scheme://$host$port"
+        (tenant, (origin +: segments.take(tenantAt).toSeq).mkString("/"))
+      }
+    }
+  }
+
+  /** The `adls.*` keys iceberg-rust's `azdls_config_parse` reads, spelled exactly. */
+  private val icebergRustAdlsKeys: Set[String] = Set(
+    "adls.account-name",
+    "adls.account-key",
+    "adls.sas-token",
+    "adls.tenant-id",
+    "adls.client-id",
+    "adls.client-secret",
+    "adls.authority-host")
+
+  /**
+   * Why the FileIO properties cannot be honoured, or None. `ADLSFileIO` reads credentials under
+   * its own keys (`adls.sas-token.<account>`, `adls.connection-string.<account>`,
+   * `adls.auth.shared-key.account.*`), which iceberg-rust ignores, so a claimed scan would run
+   * under the executor's ambient identity. Key names only, never values.
+   */
+  private[comet] def untranslatedAdlsKeysReason(
+      fileIOProperties: Map[String, String]): Option[String] = {
+    val untranslated = fileIOProperties.keys
+      .filter(key => key.startsWith("adls.") && !icebergRustAdlsKeys.contains(key))
+      .toSeq
+      .sorted
+    if (untranslated.isEmpty) {
+      None
+    } else {
+      Some("Iceberg FileIO carries ADLS properties that Comet's native Iceberg reader does not " +
+        s"read (${untranslated.mkString(", ")}); only HadoopFileIO ABFS settings are translated")
     }
   }
 

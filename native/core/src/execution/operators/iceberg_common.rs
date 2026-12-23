@@ -82,8 +82,6 @@ pub(crate) fn storage_factory_for(
         "memory" => Ok((Arc::new(OpenDalStorageFactory::Memory), true)),
         "gs" => Ok((Arc::new(OpenDalStorageFactory::Gcs), true)),
         "oss" => Ok((Arc::new(OpenDalStorageFactory::Oss), true)),
-        // ADLS Gen2. Built from the `adls.*` properties the JVM derives from the Hadoop ABFS
-        // authentication; the account and container come from each file's own URI.
         "abfs" | "abfss" => Ok((Arc::new(OpenDalStorageFactory::Azdls), true)),
         "hdfs" => Ok((Arc::new(OpenDalStorageFactory::HdfsNative), true)),
         // s3, s3a, and any opted-in s3-compliant alias (e.g. blob) route to the S3 backend. Listed
@@ -363,8 +361,7 @@ fn cached_file_io(
 /// mode; the JVM read and write gates load these lists over JNI. `memory` is write-only: an OpenDAL
 /// memory backend is a fresh empty in-process store the write path assembles manifests in, so a
 /// read finds nothing. `oss` is read-only: no `oss.*` property is forwarded and no test covers it.
-/// `hdfs` is read-only: the write path has not been tested against it. `abfs` and `abfss` are
-/// read-only: the write path has not been tested against ADLS Gen2.
+/// `hdfs`, `abfs` and `abfss` are read-only: the write path has not been tested against them.
 pub(crate) fn builtin_storage_schemes(access_mode: AccessMode) -> &'static [&'static str] {
     match access_mode {
         AccessMode::Read => &["abfs", "abfss", "file", "gs", "hdfs", "oss", "s3", "s3a"],
@@ -1281,9 +1278,8 @@ mod tests {
         );
     }
 
-    /// The contract `CometIcebergNativeScan.abfsToIcebergAdlsProperties` relies on: the `adls.*`
-    /// keys it derives from the Hadoop ABFS authentication are the ones iceberg-rust's ADLS Gen2
-    /// backend parses, and they survive the storage-prefix narrowing (`adls.`).
+    /// The keys `CometIcebergNativeScan.abfsToIcebergAdlsProperties` derives are the ones
+    /// iceberg-rust's ADLS backend parses.
     #[test]
     fn adls_properties_are_parsed_by_the_real_storage() {
         assert!(STORAGE_PROPERTY_PREFIXES.contains(&"adls."));

@@ -492,6 +492,66 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
     }
   }
 
+  test("ADLS: the OAuth endpoint is split like the native Parquet path does") {
+    def parts(endpoint: String) = CometIcebergNativeScan.oauthEndpointParts(endpoint)
+    parts("https://login.microsoftonline.com/t1/oauth2/token") shouldBe
+      Some(("t1", "https://login.microsoftonline.com"))
+    parts("https://login.microsoftonline.com/t1/oauth2/v2.0/token") shouldBe
+      Some(("t1", "https://login.microsoftonline.com"))
+    // A proxy path prefix stays in the authority host, and the tenant is the segment before the
+    // last `oauth2`.
+    parts("https://proxy.example/aad/t/oauth2/token") shouldBe
+      Some(("t", "https://proxy.example/aad"))
+    parts("https://h/oauth2/t/oauth2/token") shouldBe Some(("t", "https://h/oauth2"))
+    // With no `oauth2` segment the first segment is the tenant.
+    parts("https://login.example.com/tenant-only") shouldBe
+      Some(("tenant-only", "https://login.example.com"))
+    // No user info, no default port; a non-default port is kept.
+    parts("https://user:pass@login.microsoftonline.com:443/t1/oauth2/token") shouldBe
+      Some(("t1", "https://login.microsoftonline.com"))
+    parts("https://login.example.com:8443/t1/oauth2/token") shouldBe
+      Some(("t1", "https://login.example.com:8443"))
+    // No tenant, no origin.
+    parts("https://login.example.com") shouldBe None
+    parts("https://login.example.com/") shouldBe None
+    parts("login.example.com/t1/oauth2/token") shouldBe None
+    parts("ftp://login.example.com/t1/oauth2/token") shouldBe None
+  }
+
+  test("ADLS: the proxy-prefixed OAuth endpoint reaches adls.authority-host intact") {
+    val outcome = AbfsAuthResolver.Resolved(
+      "OAuth",
+      Some(AbfsAuthResolver.Providers.CLIENT_CREDS),
+      Map(
+        "fs.azure.account.oauth2.client.id" -> "cid",
+        "fs.azure.account.oauth2.client.secret" -> "sec",
+        "fs.azure.account.oauth2.client.endpoint" ->
+          "https://user:pw@proxy.example:443/aad/t/oauth2/token"))
+    val props = CometIcebergNativeScan.abfsToIcebergAdlsProperties(adlsUri, outcome).toOption.get
+    props("adls.tenant-id") shouldBe "t"
+    props("adls.authority-host") shouldBe "https://proxy.example/aad"
+    props.values.exists(_.contains("pw")) shouldBe false
+  }
+
+  test("ADLS: FileIO properties native does not read decline the scan") {
+    val reason =
+      (props: Map[String, String]) => CometIcebergNativeScan.untranslatedAdlsKeysReason(props)
+    // Iceberg Java's ADLSFileIO spellings, which iceberg-rust ignores or rejects.
+    for (key <- Seq(
+        "adls.sas-token.myaccount",
+        "adls.connection-string.myaccount",
+        "adls.auth.shared-key.account.name",
+        "adls.auth.shared-key.account.key")) {
+      val result = reason(Map(key -> "VALUE-MARKER"))
+      result.exists(_.contains(key)) shouldBe true
+      result.exists(_.contains("VALUE-MARKER")) shouldBe false
+    }
+    // The exact keys iceberg-rust parses, and unrelated keys, pass through.
+    reason(Map("adls.account-key" -> "k", "adls.sas-token" -> "t", "s3.endpoint" -> "e")) shouldBe
+      None
+    reason(Map.empty) shouldBe None
+  }
+
   test("HDFS nameservices are declared from the Hadoop configuration") {
     val conf = new Configuration(false)
     conf.set("dfs.ha.namenodes.ns1", "nn2, nn1")
