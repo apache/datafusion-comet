@@ -151,16 +151,6 @@ impl PairRun {
         }
     }
 
-    /// The streamed row and buffered row of the pair at `offset` of this run.
-    pub fn pair(&self, offset: usize) -> (u32, u32) {
-        let offset = offset as u32;
-        if self.streamed_len == 1 {
-            (self.streamed_start, self.buffered_start + offset)
-        } else {
-            (self.streamed_start + offset, self.buffered_start)
-        }
-    }
-
     /// The pairs at `offsets` of this run, as streamed rows and buffered rows.
     pub fn rows(&self, offsets: Range<usize>) -> (Range<usize>, Range<usize>) {
         let (s, b) = (self.streamed_start as usize, self.buffered_start as usize);
@@ -199,6 +189,9 @@ pub(super) struct PendingPairs {
     /// Whether a run tracks rows or an extra is pending, so that the output takes the runs one by
     /// one, in order with the extras.
     pub in_order: bool,
+    /// Whether every run holds every pair of its streamed rows, or the join is an inner join, and
+    /// no tracker ends among the extras, so that the output can take the pending pairs in bulk.
+    pub complete: bool,
     num_pairs: usize,
     /// The pairs and the rows of the extras.
     num_rows: usize,
@@ -217,6 +210,7 @@ impl PendingPairs {
             tracks_rows,
             extras: vec![],
             in_order: tracks_rows,
+            complete: true,
             num_pairs: 0,
             num_rows: 0,
             capacity,
@@ -229,6 +223,11 @@ impl PendingPairs {
 
     pub fn num_pairs(&self) -> usize {
         self.num_pairs
+    }
+
+    /// The pairs and the rows of the extras.
+    pub fn num_rows(&self) -> usize {
+        self.num_rows
     }
 
     pub fn is_empty(&self) -> bool {
@@ -260,6 +259,7 @@ impl PendingPairs {
         self.num_pairs += n;
         self.num_rows += n;
         if self.tracks_rows {
+            self.complete &= track.streamed == ROWS_COMPLETE && track.buffered == NO_TRACKER;
             self.tracks.push(track);
         } else {
             debug_assert!(track.is_none(), "a join that does not track rows");
@@ -304,6 +304,7 @@ impl PendingPairs {
 
     pub fn push_extra(&mut self, extra: Extra) {
         self.in_order = true;
+        self.complete &= !matches!(extra, Extra::End(_));
         self.extras.push((self.runs.len(), extra));
     }
 
@@ -360,6 +361,7 @@ impl PendingPairs {
         self.tracks.clear();
         self.extras.clear();
         self.in_order = self.tracks_rows;
+        self.complete = true;
         self.num_pairs = 0;
         self.num_rows = 0;
     }

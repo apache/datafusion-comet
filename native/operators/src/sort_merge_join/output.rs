@@ -842,6 +842,67 @@ pub(super) struct OutputBuilder {
     /// The buffered rows of the key group, by their position in the group, that passed with some
     /// pair (a full join with a filter).
     group_passed: Option<BooleanBufferBuilder>,
+    refs: PassingRefs,
+}
+
+/// The slot of a reference to no row in [`PassingRefs`], whose slot maps send it to `NULL_SLOT`.
+const NULL_REF: u32 = MAX_SLOTS as u32;
+
+/// Output rows as references into the slots of the pending pairs, built a set of pending pairs at
+/// a time and reused, so that its buffers are allocated once.
+#[derive(Default)]
+struct PassingRefs {
+    streamed_slots: Vec<u32>,
+    streamed_rows: Vec<u32>,
+    buffered_slots: Vec<u32>,
+    buffered_rows: Vec<u32>,
+    len: usize,
+}
+
+impl PassingRefs {
+    /// Empties the references and makes room for `capacity` rows, which [`Self::write`] fills
+    /// without growing.
+    fn reset(&mut self, capacity: usize) {
+        for v in [
+            &mut self.streamed_slots,
+            &mut self.streamed_rows,
+            &mut self.buffered_slots,
+            &mut self.buffered_rows,
+        ] {
+            v.clear();
+            v.resize(capacity, 0);
+        }
+        self.len = 0;
+    }
+
+    /// Writes a row at the end without counting it: the caller adds 1 to `len` to keep it, or 0
+    /// to let the next row overwrite it.
+    #[inline(always)]
+    fn write(&mut self, streamed: (u32, u32), buffered: (u32, u32)) {
+        let i = self.len;
+        self.streamed_slots[i] = streamed.0;
+        self.streamed_rows[i] = streamed.1;
+        self.buffered_slots[i] = buffered.0;
+        self.buffered_rows[i] = buffered.1;
+    }
+
+    fn push_extra(&mut self, extra: Extra) {
+        match extra {
+            Extra::Streamed { slot, start, len } => {
+                for row in start..start + len {
+                    self.write((slot, row), (NULL_REF, 0));
+                    self.len += 1;
+                }
+            }
+            Extra::Buffered { slot, start, len } => {
+                for row in start..start + len {
+                    self.write((NULL_REF, 0), (slot, row));
+                    self.len += 1;
+                }
+            }
+            Extra::End(_) => unreachable!("pending pairs taken in bulk end no tracker"),
+        }
+    }
 }
 
 /// Rows of one input batch, and which of them passed with some pair.
@@ -904,6 +965,7 @@ impl OutputBuilder {
             trackers: vec![],
             next_tracker: 0,
             group_passed: None,
+            refs: PassingRefs::default(),
         }
     }
 
@@ -1199,11 +1261,11 @@ impl OutputBuilder {
             return Ok(());
         }
         let passing = pending.evaluate()?;
+        if pending.complete && pending.num_pairs() < pending.runs.len() * MIN_COPIED_RUN_LEN {
+            return self.push_passing_refs(pending, &passing);
+        }
         if pending.in_order {
             return self.push_passing_in_order(pending, &passing);
-        }
-        if pending.num_pairs() < pending.runs.len() * MIN_COPIED_RUN_LEN {
-            return self.push_passing_refs(pending, &passing);
         }
         let mut runs = pending.runs.iter();
         let mut run = runs.next().expect("a pending run");
@@ -1357,32 +1419,70 @@ impl OutputBuilder {
             .start
     }
 
-    /// Outputs the passing pairs of runs too short to copy as references, a batch at a time,
-    /// rather than run by run.
+    /// Outputs runs too short to copy as references, a batch at a time, rather than run by run:
+    /// the passing pairs, and in an outer join the streamed rows whose pairs all fail, with nulls,
+    /// in order with the extras. Whether a pair passes picks what is written, or whether the next
+    /// row overwrites it, rather than which code runs, so that a filter that keeps about half of
+    /// the pairs costs no mispredicted branch per pair.
     fn push_passing_refs(&mut self, pending: &PendingPairs, passing: &BooleanBuffer) -> Result<()> {
-        let num_passing = passing.count_set_bits();
-        if num_passing == 0 {
-            return Ok(());
-        }
-        let mut streamed_slots = Vec::with_capacity(num_passing);
-        let mut streamed_rows = Vec::with_capacity(num_passing);
-        let mut buffered_slots = Vec::with_capacity(num_passing);
-        let mut buffered_rows = Vec::with_capacity(num_passing);
-        let mut pos = 0;
-        for run in &pending.runs {
-            for offset in 0..run.len() {
-                if passing.value(pos + offset) {
-                    let (s, b) = run.pair(offset);
-                    streamed_slots.push(run.streamed_slot);
-                    streamed_rows.push(s);
-                    buffered_slots.push(run.buffered_slot);
-                    buffered_rows.push(b);
+        // Every run of an outer join here holds every pair of its streamed rows.
+        let outer = !pending.tracks.is_empty();
+        let mut refs = std::mem::take(&mut self.refs);
+        refs.reset(pending.num_rows() + pending.runs.len());
+        let mut extras = pending.extras.iter().peekable();
+        let mut bits = passing.iter();
+        for (i, run) in pending.runs.iter().enumerate() {
+            while let Some(&(_, extra)) = extras.next_if(|(at, _)| *at <= i) {
+                refs.push_extra(extra);
+            }
+            let (s_slot, b_slot) = (run.streamed_slot, run.buffered_slot);
+            let (s_start, b_start) = (run.streamed_start, run.buffered_start);
+            if run.streamed_len == 1 && (run.len() > 1 || !outer) {
+                // One streamed row with buffered rows: the passing pairs, and in an outer join the
+                // streamed row with nulls if none passes.
+                let first = refs.len;
+                for b_row in b_start..b_start + run.len() as u32 {
+                    let pass = bits.next().expect("a bit per pending pair");
+                    refs.write((s_slot, s_start), (b_slot, b_row));
+                    refs.len += pass as usize;
+                }
+                if outer && refs.len == first {
+                    refs.write((s_slot, s_start), (NULL_REF, 0));
+                    refs.len += 1;
+                }
+            } else {
+                // Streamed rows with one buffered row each: in an outer join each streamed row is
+                // output once, with the buffered row if the pair passes and nulls if not.
+                for s_row in s_start..s_start + run.streamed_len {
+                    let pass = bits.next().expect("a bit per pending pair");
+                    if outer {
+                        let buffered = if pass {
+                            (b_slot, b_start)
+                        } else {
+                            (NULL_REF, 0)
+                        };
+                        refs.write((s_slot, s_row), buffered);
+                        refs.len += 1;
+                    } else {
+                        refs.write((s_slot, s_row), (b_slot, b_start));
+                        refs.len += pass as usize;
+                    }
                 }
             }
-            pos += run.len();
         }
+        for &(_, extra) in extras {
+            refs.push_extra(extra);
+        }
+        let result = self.push_refs_block(pending, &refs);
+        self.refs = refs;
+        result
+    }
+
+    /// Outputs `refs`, references into the slots of `pending`, across as many output batches as
+    /// they need.
+    fn push_refs_block(&mut self, pending: &PendingPairs, refs: &PassingRefs) -> Result<()> {
         let mut start = 0;
-        while start < num_passing {
+        while start < refs.len {
             if self.is_full() {
                 self.flush_output()?;
             }
@@ -1394,16 +1494,16 @@ impl OutputBuilder {
                         .expect("empty output has free slots")
                 }
             };
-            let end = num_passing.min(start + self.output_remaining());
+            let end = refs.len.min(start + self.output_remaining());
             self.streamed.push_refs(
-                &streamed_slots[start..end],
+                &refs.streamed_slots[start..end],
                 &streamed_map,
-                &streamed_rows[start..end],
+                &refs.streamed_rows[start..end],
             );
             self.buffered.as_mut().expect("buffered output").push_refs(
-                &buffered_slots[start..end],
+                &refs.buffered_slots[start..end],
                 &buffered_map,
-                &buffered_rows[start..end],
+                &refs.buffered_rows[start..end],
             );
             self.add_rows(end - start)?;
             start = end;
@@ -1416,13 +1516,13 @@ impl OutputBuilder {
     fn output_slots(
         &mut self,
         pending: &PendingPairs,
-    ) -> Option<([u32; MAX_SLOTS], [u32; MAX_SLOTS])> {
-        let mut streamed = [0; MAX_SLOTS];
+    ) -> Option<([u32; MAX_SLOTS + 1], [u32; MAX_SLOTS + 1])> {
+        let mut streamed = [NULL_SLOT; MAX_SLOTS + 1];
         for (i, batch) in pending.streamed.iter().enumerate() {
             streamed[i] = self.streamed.slot_of(batch)?;
         }
         let output = self.buffered.as_mut().expect("buffered output");
-        let mut buffered = [0; MAX_SLOTS];
+        let mut buffered = [NULL_SLOT; MAX_SLOTS + 1];
         for (i, batch) in pending.buffered.iter().enumerate() {
             buffered[i] = output.slot_of(batch)?;
         }
