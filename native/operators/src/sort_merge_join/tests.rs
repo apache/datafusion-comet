@@ -1121,10 +1121,11 @@ async fn filtered_projection_matches_projected_join() -> Result<()> {
 
 /// Key groups that spill under small pools, joined with a filter and a projection that leaves
 /// out the filter's columns. A full join reads a spilled group back to output the group's rows
-/// that no pair passed with.
+/// that no pair passed with. The projection keeps the string keys of both sides, so that the
+/// groups of the left side, which a right join holds, outgrow the pool too.
 #[tokio::test]
 async fn filtered_matches_datafusion_under_small_pools() -> Result<()> {
-    let projection = [0, 3, 5];
+    let projection = [0, 1, 3, 4];
     let mut spilled = std::collections::HashSet::new();
     for seed in 0..8 {
         let mut rng = Rng(seed * 7919 + 1);
@@ -1179,12 +1180,15 @@ async fn filtered_matches_datafusion_under_small_pools() -> Result<()> {
 }
 
 /// A selective filter over a large key group: the pairs that pass are output in full batches,
-/// not in one small batch per filtered set of pairs.
+/// not in one small batch per filtered set of pairs. The streamed rows are one batch, so that each
+/// buffered batch, which the source splits at `batch_size`, passes more pairs than fill an output
+/// batch. Pairs spread over more input batches than the output keeps alive flush a smaller batch.
 #[tokio::test]
 async fn filtered_output_fills_batches() -> Result<()> {
     let mut rng = Rng(5);
+    let left = side(&mut rng, "l", 50, 1, 0, 7);
     let case = Case {
-        left: side(&mut rng, "l", 50, 1, 0, 7),
+        left: vec![concat_batches(&schema("l"), &left)?],
         right: side(&mut rng, "r", 5000, 1, 0, 300),
         num_keys: 1,
         key_cols: None,
