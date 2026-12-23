@@ -400,6 +400,15 @@ fn as_join(name: &'static str, join_type: JoinType, case: FilteredCase) -> Filte
     }
 }
 
+/// `case` with `offset` in its filter.
+fn with_offset(name: &'static str, offset: i64, case: FilteredCase) -> FilteredCase {
+    FilteredCase {
+        name,
+        offset,
+        ..case
+    }
+}
+
 fn filtered_cases() -> Vec<FilteredCase> {
     const N: i64 = 1 << 18;
     vec![
@@ -437,6 +446,21 @@ fn filtered_cases() -> Vec<FilteredCase> {
             "one_to_one_half_left",
             JoinType::Left,
             keyed_case("", (0..N).collect(), (0..N).collect(), 1000),
+        ),
+        // Every pair passes, the well-predicted case of the two above.
+        with_offset(
+            "one_to_one_all",
+            1000,
+            keyed_case("", (0..N).collect(), (0..N).collect(), 1000),
+        ),
+        with_offset(
+            "one_to_one_all_left",
+            1000,
+            as_join(
+                "",
+                JoinType::Left,
+                keyed_case("", (0..N).collect(), (0..N).collect(), 1000),
+            ),
         ),
         as_join(
             "many_to_many_x100_selective_full",

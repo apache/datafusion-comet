@@ -905,6 +905,33 @@ impl PassingRefs {
     }
 }
 
+/// Whether the output takes the passing pairs as references in bulk rather than as runs: when
+/// the runs they make are too short to copy. Those are the pair runs, or, with a diagonal run,
+/// the ranges of passing pairs, since a diagonal run outputs a run per range.
+fn takes_in_bulk(pending: &PendingPairs, passing: &BooleanBuffer) -> bool {
+    if pending.diagonal {
+        passing.count_set_bits() < set_ranges(passing) * MIN_COPIED_RUN_LEN
+    } else {
+        pending.num_pairs() < pending.runs.len() * MIN_COPIED_RUN_LEN
+    }
+}
+
+/// The number of ranges of set bits in `bits`, counted a word at a time.
+fn set_ranges(bits: &BooleanBuffer) -> usize {
+    let chunks = bits.inner().bit_chunks(bits.offset(), bits.len());
+    let mut ranges = 0;
+    // The last bit of the previous word, so that a range across two words counts once.
+    let mut carry = 0;
+    for word in chunks
+        .iter()
+        .chain(std::iter::once(chunks.remainder_bits()))
+    {
+        ranges += (word & !(word << 1 | carry)).count_ones() as usize;
+        carry = word >> 63;
+    }
+    ranges
+}
+
 /// Rows of one input batch, and which of them passed with some pair.
 struct RowTracker {
     streamed: bool,
@@ -1261,7 +1288,7 @@ impl OutputBuilder {
             return Ok(());
         }
         let passing = pending.evaluate()?;
-        if pending.complete && pending.num_pairs() < pending.runs.len() * MIN_COPIED_RUN_LEN {
+        if pending.complete && takes_in_bulk(pending, &passing) {
             return self.push_passing_refs(pending, &passing);
         }
         if pending.in_order {
@@ -1342,6 +1369,9 @@ impl OutputBuilder {
         passing: &BooleanBuffer,
         start: usize,
     ) -> Result<()> {
+        if run.is_diagonal() {
+            return self.push_passing_diagonal(pending, run, track, passing, start);
+        }
         let len = run.len();
         let offset = passing.offset() + start;
         let num_passing = passing.inner().count_set_bits_offset(offset, len);
@@ -1401,6 +1431,41 @@ impl OutputBuilder {
         Ok(())
     }
 
+    /// Outputs the passing pairs of a diagonal run, and in an outer join, in their place, the
+    /// streamed rows whose pair fails, with nulls. Each pair of a diagonal run has a key of its
+    /// own, so the rows keep their order rather than the failed rows following the run.
+    fn push_passing_diagonal(
+        &mut self,
+        pending: &PendingPairs,
+        run: &PairRun,
+        track: Track,
+        passing: &BooleanBuffer,
+        start: usize,
+    ) -> Result<()> {
+        debug_assert!(track.buffered == NO_TRACKER);
+        debug_assert!(matches!(track.streamed, ROWS_COMPLETE | NO_TRACKER));
+        let outer = track.streamed == ROWS_COMPLETE;
+        let streamed = &pending.streamed[run.streamed_slot as usize];
+        let buffered = &pending.buffered[run.buffered_slot as usize];
+        let (s, b, len) = (
+            run.streamed_start as usize,
+            run.buffered_start as usize,
+            run.len(),
+        );
+        let mut end = 0;
+        for (a, e) in BitSliceIterator::new(passing.values(), passing.offset() + start, len) {
+            if outer && a > end {
+                self.push_streamed_rows(streamed, s + end..s + a)?;
+            }
+            self.push_output_diagonal(streamed, s + a..s + e, buffered, b + a..b + e)?;
+            end = e;
+        }
+        if outer && end < len {
+            self.push_streamed_rows(streamed, s + end..s + len)?;
+        }
+        Ok(())
+    }
+
     fn tracker_mut(&mut self, id: u32) -> &mut RowTracker {
         &mut self
             .trackers
@@ -1451,20 +1516,19 @@ impl OutputBuilder {
                     refs.len += 1;
                 }
             } else {
-                // Streamed rows with one buffered row each: in an outer join each streamed row is
-                // output once, with the buffered row if the pair passes and nulls if not.
-                for s_row in s_start..s_start + run.streamed_len {
+                // Streamed rows with one pair each, with the one buffered row or, in a diagonal
+                // run, the buffered row at their position: in an outer join each streamed row is
+                // output once, with its buffered row if the pair passes and nulls if not.
+                let step = u32::from(run.is_diagonal());
+                for i in 0..run.streamed_len {
                     let pass = bits.next().expect("a bit per pending pair");
+                    let b_row = b_start + i * step;
                     if outer {
-                        let buffered = if pass {
-                            (b_slot, b_start)
-                        } else {
-                            (NULL_REF, 0)
-                        };
-                        refs.write((s_slot, s_row), buffered);
+                        let buffered = if pass { (b_slot, b_row) } else { (NULL_REF, 0) };
+                        refs.write((s_slot, s_start + i), buffered);
                         refs.len += 1;
                     } else {
-                        refs.write((s_slot, s_row), (b_slot, b_start));
+                        refs.write((s_slot, s_start + i), (b_slot, b_row));
                         refs.len += pass as usize;
                     }
                 }
@@ -1529,8 +1593,8 @@ impl OutputBuilder {
         Some((streamed, buffered))
     }
 
-    /// Outputs the pairs `streamed_rows × buffered_rows`, where one side is a single row, across
-    /// as many output batches as they need.
+    /// Outputs the pairs of `streamed_rows` and `buffered_rows`, as [`PairRun::rows`] gives them,
+    /// across as many output batches as they need.
     fn push_output_run(
         &mut self,
         streamed: &Arc<HeldBatch>,
@@ -1538,6 +1602,9 @@ impl OutputBuilder {
         buffered: &Arc<HeldBatch>,
         mut buffered_rows: Range<usize>,
     ) -> Result<()> {
+        if streamed_rows.len() > 1 && buffered_rows.len() > 1 {
+            return self.push_output_diagonal(streamed, streamed_rows, buffered, buffered_rows);
+        }
         loop {
             // A full output batch is flushed as it fills, so there is room for a row.
             let room = self.output_remaining();
@@ -1567,6 +1634,35 @@ impl OutputBuilder {
                 }
             }
         }
+    }
+
+    /// Outputs each of `streamed_rows` with the row at its position of `buffered_rows`, a range
+    /// of the same length, across as many output batches as they need.
+    fn push_output_diagonal(
+        &mut self,
+        streamed: &Arc<HeldBatch>,
+        mut streamed_rows: Range<usize>,
+        buffered: &Arc<HeldBatch>,
+        mut buffered_rows: Range<usize>,
+    ) -> Result<()> {
+        debug_assert_eq!(streamed_rows.len(), buffered_rows.len());
+        while !streamed_rows.is_empty() {
+            let (s, b) = self.pair_slots(streamed, buffered)?;
+            let n = streamed_rows.len().min(self.output_remaining());
+            let (s_rows, b_rows) = (
+                streamed_rows.start..streamed_rows.start + n,
+                buffered_rows.start..buffered_rows.start + n,
+            );
+            self.streamed.push_range(s, s_rows);
+            self.buffered
+                .as_mut()
+                .expect("buffered output")
+                .push_range(b, b_rows);
+            streamed_rows.start += n;
+            buffered_rows.start += n;
+            self.add_rows(n)?;
+        }
+        Ok(())
     }
 
     fn streamed_slot(&mut self, batch: &Arc<HeldBatch>) -> Result<u32> {

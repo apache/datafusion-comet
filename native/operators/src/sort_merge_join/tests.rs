@@ -1179,6 +1179,104 @@ async fn filtered_matches_datafusion_under_small_pools() -> Result<()> {
     Ok(())
 }
 
+/// Rows with keys `0..keys`, each kept with a random probability, after a few null keys, sorted
+/// on (k1, k2, v), with random values, in batches of random sizes.
+fn unique_key_side(rng: &mut Rng, prefix: &str, keys: i32) -> Vec<RecordBatch> {
+    let keep = 60 + rng.below(41);
+    let nulls = rng.below(4) as usize;
+    let max_batch = 1 + rng.below(64);
+    let keys: Vec<Option<i32>> = std::iter::repeat_n(None, nulls)
+        .chain((0..keys).filter(|_| rng.below(100) < keep).map(Some))
+        .collect();
+    let mut rows: Vec<(Option<i32>, Option<String>, i64)> = keys
+        .into_iter()
+        .map(|k| {
+            let k2 = (rng.below(10) > 0).then(|| format!("s{}", rng.below(3)));
+            (k, k2, rng.below(1000) as i64)
+        })
+        .collect();
+    rows.sort();
+    let schema = schema(prefix);
+    let mut batches = vec![];
+    let mut start = 0;
+    while start < rows.len() {
+        let len = (1 + rng.below(max_batch) as usize).min(rows.len() - start);
+        let chunk = &rows[start..start + len];
+        batches.push(
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(chunk.iter().map(|r| r.0).collect::<Int32Array>()),
+                    Arc::new(chunk.iter().map(|r| r.1.clone()).collect::<StringArray>()),
+                    Arc::new(chunk.iter().map(|r| r.2).collect::<Int64Array>()),
+                ],
+            )
+            .unwrap(),
+        );
+        start += len;
+    }
+    batches
+}
+
+/// Unique keys on both sides, as in a 1:1 join, whose consecutive matches the pending pairs hold
+/// as diagonal runs: cut by keys on one side only, by the ends of batches and by the capacity of
+/// the pending pairs, with filters that pass every pair, none, about half at random, or long
+/// ranges of them. A diagonal run pairs rows of different keys, so the output must keep the order
+/// the join reports, which a left join's rows with nulls could break.
+#[tokio::test]
+async fn filtered_matches_datafusion_on_one_to_one_keys() -> Result<()> {
+    for seed in 0..40 {
+        let mut rng = Rng(seed * 104_729 + 1);
+        let keys = 50 + rng.below(350) as i32;
+        let case = Case {
+            left: unique_key_side(&mut rng, "l", keys),
+            right: unique_key_side(&mut rng, "r", keys),
+            num_keys: 1,
+            key_cols: None,
+        };
+        for (name, filter) in filters() {
+            for join_type in FILTERED_JOIN_TYPES {
+                let expected =
+                    sorted_rows(&run_datafusion_filtered(&case, join_type, &filter).await?);
+                for batch_size in [1, 3, 64, 8192] {
+                    let join = Arc::new(
+                        CometSortMergeJoinExec::try_new(
+                            sorted_source(case.left.clone(), "l"),
+                            sorted_source(case.right.clone(), "r"),
+                            case.on(),
+                            join_type,
+                            vec![SortOptions::default()],
+                        )?
+                        .with_filter(Some(filter.clone()))?,
+                    );
+                    let actual = collect(Arc::clone(&join) as _, context(batch_size, None)).await?;
+                    let label =
+                        format!("seed {seed} {join_type} filter {name} batch_size {batch_size}");
+                    assert_eq!(sorted_rows(&actual), expected, "{label}");
+                    let output = concat_batches(&join.schema(), &actual)?;
+                    let properties = &join.properties().eq_properties;
+                    for ordering in properties.oeq_class().iter() {
+                        assert!(
+                            is_sorted_on(ordering, &output),
+                            "{label}: the output is not in the reported order {ordering}"
+                        );
+                    }
+                    let streamed_key = match join_type {
+                        JoinType::Inner | JoinType::Left => Some(Column::new("l_k1", 0)),
+                        JoinType::Right => Some(Column::new("r_k1", 3)),
+                        _ => None,
+                    };
+                    if let Some(key) = streamed_key {
+                        let key = PhysicalSortExpr::new(Arc::new(key), SortOptions::default());
+                        assert!(properties.ordering_satisfy([key])?, "{label}: no key order");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A selective filter over a large key group: the pairs that pass are output in full batches,
 /// not in one small batch per filtered set of pairs. The streamed rows are one batch, so that each
 /// buffered batch, which the source splits at `batch_size`, passes more pairs than fill an output
