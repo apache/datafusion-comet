@@ -20,7 +20,7 @@
 package org.apache.comet.serde
 
 import org.apache.spark.sql.catalyst.expressions.{Abs, Add, Atan2, Attribute, BRound, Ceil, CheckOverflow, Conv, Expression, Floor, Greatest, Hex, Hypot, Least, Literal, Log, Log10, Log1p, Log2, Logarithm, NaNvl, Pmod, Pow, Signum, Sqrt, UnaryLogExpression, UnaryPositive, Unhex, WidthBucket}
-import org.apache.spark.sql.types.{DecimalType, DoubleType, NumericType}
+import org.apache.spark.sql.types.{CalendarIntervalType, DayTimeIntervalType, DecimalType, DoubleType, NumericType, YearMonthIntervalType}
 
 import org.apache.comet.serde.QueryPlanSerde.{exprToProtoInternal, scalarFunctionExprToProto, scalarFunctionExprToProtoWithReturnType, serializeDataType}
 
@@ -300,7 +300,19 @@ object CometPmod extends CometCodegenDispatch[Pmod]
 
 object CometWidthBucket extends CometCodegenDispatch[WidthBucket]
 
-object CometUnaryPositive extends CometCodegenDispatch[UnaryPositive]
+object CometUnaryPositive
+    extends CometScalarFunction[UnaryPositive]("positive")
+    with CodegenDispatchFallback {
+
+  override def getSupportLevel(expr: UnaryPositive): SupportLevel =
+    expr.child.dataType match {
+      case _: NumericType | _: YearMonthIntervalType | _: DayTimeIntervalType |
+          CalendarIntervalType =>
+        Compatible()
+      case other =>
+        Unsupported(Some(s"positive on $other is not supported"))
+    }
+}
 
 /**
  * `greatest` and `least` order string inputs by raw bytes natively, while Spark orders them under

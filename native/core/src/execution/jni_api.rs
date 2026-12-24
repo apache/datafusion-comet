@@ -83,6 +83,7 @@ use datafusion_spark::function::math::bin::SparkBin;
 use datafusion_spark::function::math::expm1::SparkExpm1;
 use datafusion_spark::function::math::factorial::SparkFactorial;
 use datafusion_spark::function::math::hex::SparkHex;
+use datafusion_spark::function::math::positive::SparkPositive;
 use datafusion_spark::function::math::rint::SparkRint;
 use datafusion_spark::function::math::trigonometry::SparkCsc;
 use datafusion_spark::function::math::trigonometry::SparkSec;
@@ -1215,6 +1216,7 @@ fn register_datafusion_spark_function(session_ctx: &SessionContext) {
     // every input reaching expressions as plain Utf8 or Binary: ScanExec and the shuffle scan
     // unpack dictionaries and the Parquet adapter casts to the required Spark type.
     session_ctx.register_udf(ScalarUDF::new_from_impl(SparkLengthFunc::default()));
+    session_ctx.register_udf(ScalarUDF::new_from_impl(SparkPositive::default()));
 }
 
 /// Prepares arrow arrays for output.
