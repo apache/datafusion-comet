@@ -124,36 +124,10 @@ case class CometScanRule(session: SparkSession)
     }
   }
 
-  /**
-   * Whether this V2 scan reads an Iceberg metadata table, which Comet does not support.
-   *
-   * Matches on the table-name suffix, so it is only meaningful once contribs have had their turn
-   * -- see the call site in `transformV2Scan`.
-   */
-  private def isIcebergMetadataTable(scanExec: BatchScanExec): Boolean = {
-    // List of Iceberg metadata tables:
-    // https://iceberg.apache.org/docs/latest/spark-queries/#inspecting-tables
-    val metadataTableSuffix = Set(
-      "history",
-      "metadata_log_entries",
-      "snapshots",
-      "entries",
-      "files",
-      "manifests",
-      "partitions",
-      "position_deletes",
-      "all_data_files",
-      "all_delete_files",
-      "all_entries",
-      "all_manifests")
-
-    // Match case-insensitively: metadata tables surface lowercase via the path form
-    // (...metadata.json#all_manifests) but uppercase via the catalog-identifier form
-    // (db.table.ALL_DATA_FILES), and the latter must hit this gate too rather than fall through
-    // to reflection that fails on the metadata-table class.
-    val name = scanExec.table.name().toLowerCase(Locale.ROOT)
-    metadataTableSuffix.exists(name.endsWith)
-  }
+  /** Whether this V2 scan reads an Iceberg metadata table, which Comet does not support. */
+  private def isIcebergMetadataTable(scanExec: BatchScanExec): Boolean =
+    IcebergReflection.isIcebergScanClass(scanExec.scan.getClass.getName) &&
+      IcebergReflection.getTable(scanExec.scan).exists(IcebergReflection.isMetadataTable)
 
   private def transformV1Scan(
       plan: SparkPlan,
@@ -341,10 +315,6 @@ case class CometScanRule(session: SparkSession)
       case None => // proceed with vanilla logic
     }
 
-    // Iceberg metadata tables are matched by table-name suffix (`files`, `snapshots`, ...), which
-    // a contrib's own table could legitimately end with. Running the check here -- after the
-    // contrib hook has declined -- means a contrib that owns such a table still gets to claim it,
-    // while the fallback for a genuine Iceberg metadata table is unchanged.
     if (isIcebergMetadataTable(scanExec)) {
       return withFallbackReason(scanExec, "Iceberg Metadata tables are not supported")
     }
