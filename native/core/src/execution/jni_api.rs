@@ -89,6 +89,7 @@ use datafusion_spark::function::math::trigonometry::SparkSec;
 use datafusion_spark::function::math::width_bucket::SparkWidthBucket;
 use datafusion_spark::function::string::char::CharFunc;
 use datafusion_spark::function::string::concat::SparkConcat;
+use datafusion_spark::function::string::contains::SparkContains;
 use datafusion_spark::function::string::length::SparkLengthFunc;
 use datafusion_spark::function::string::luhn_check::SparkLuhnCheck;
 use datafusion_spark::function::string::soundex::SparkSoundex;
@@ -1186,6 +1187,7 @@ fn register_datafusion_spark_function(session_ctx: &SessionContext) {
     session_ctx.register_udf(ScalarUDF::new_from_impl(SparkToUtcTimestamp::default()));
     session_ctx.register_udf(ScalarUDF::new_from_impl(SparkSha1::default()));
     session_ctx.register_udf(ScalarUDF::new_from_impl(SparkConcat::default()));
+    session_ctx.register_udf(ScalarUDF::new_from_impl(SparkContains::default()));
     session_ctx.register_udf(ScalarUDF::new_from_impl(SparkBitwiseNot::default()));
     session_ctx.register_udf(ScalarUDF::new_from_impl(SparkHex::default()));
     session_ctx.register_udf(ScalarUDF::new_from_impl(SparkWidthBucket::default()));
@@ -3051,6 +3053,15 @@ mod tests {
             !probe.read_under_registry_lock.load(Relaxed),
             "a pool's reservation was read while the registry lock was held"
         );
+    }
+
+    #[test]
+    fn contains_resolves_to_spark_contains_after_comet_registration() {
+        let mut ctx = SessionContext::new();
+        register_datafusion_spark_function(&ctx);
+        datafusion_comet_spark_expr::register_all_comet_functions(&mut ctx).unwrap();
+        let udf = ctx.udf("contains").unwrap();
+        assert!(udf.inner().is::<SparkContains>());
     }
 
     #[test]

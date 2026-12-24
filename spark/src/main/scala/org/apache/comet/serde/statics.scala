@@ -25,6 +25,7 @@ import org.apache.spark.sql.catalyst.expressions.objects.{Invoke, StaticInvoke}
 import org.apache.spark.sql.catalyst.util.CharVarcharCodegenUtils
 import org.apache.spark.sql.connector.catalog.functions.ScalarFunction
 import org.apache.spark.sql.types.{BooleanType, ObjectType, StringType}
+import org.apache.spark.unsafe.array.ByteArrayMethods
 
 import org.apache.comet.CometExplainInfo
 import org.apache.comet.CometSparkSessionExtensions.withFallbackReason
@@ -44,6 +45,7 @@ object CometStaticInvoke extends CometExpressionSerde[StaticInvoke] {
       ("readSidePadding", classOf[CharVarcharCodegenUtils].getName) -> CometScalarFunction(
         "read_side_padding"),
       ("isLuhnNumber", classOf[ExpressionImplUtils].getName) -> CometScalarFunction("luhn_check"),
+      ("contains", classOf[ByteArrayMethods].getName) -> CometScalarFunction("contains"),
       ("encode", UrlCodec.getClass.getName) -> CometUrlEncodeStaticInvoke,
       ("decode", UrlCodec.getClass.getName) -> CometUrlDecodeStaticInvoke,
       ("aesEncrypt", classOf[ExpressionImplUtils].getName) -> CometStaticInvokeCodegenDispatch,
