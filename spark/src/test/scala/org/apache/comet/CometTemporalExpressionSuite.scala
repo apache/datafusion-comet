@@ -389,10 +389,11 @@ class CometTemporalExpressionSuite extends CometTestBase with AdaptiveSparkPlanH
 
   test("date_trunc - non-UTC timezone takes native path when allowIncompatible is enabled") {
     // With the schema and DST fixes (#2649), the native path produces Spark-identical results
-    // for any non-UTC timezone whose DST transitions are 1-hour and whose dates fall within
-    // chrono-tz's precomputed DST horizon (currently ~year 2100). A base date in 2024 keeps the
-    // generator well inside that window.
-    createTimestampTestData(dataFusionRangeBaseDate).createOrReplaceTempView("tbl")
+    // for any non-UTC timezone whose DST transitions are 1-hour. The default base date is past the
+    // end of chrono-tz's transition table, where Comet applies the zone's rules itself.
+    createTimestampTestData(dataFusionRangeBaseDate)
+      .union(createTimestampTestData(FuzzDataGenerator.defaultBaseDate))
+      .createOrReplaceTempView("tbl")
 
     val nonUtcTimezones = Seq("America/New_York", "Europe/London", "Asia/Tokyo")
     for (tz <- nonUtcTimezones) {
@@ -473,15 +474,8 @@ class CometTemporalExpressionSuite extends CometTestBase with AdaptiveSparkPlanH
     // and must match Spark.
     val r = new Random(42)
     val ntzSchema = StructType(Seq(StructField("ts_ntz", DataTypes.TimestampNTZType, true)))
-    // Use a reasonable date range (around year 2024) to avoid chrono-tz DST calculation
-    // issues with far-future dates. The default baseDate is year 3333 which is beyond
-    // the range where chrono-tz can reliably calculate DST transitions.
-    val ntzDF = FuzzDataGenerator.generateDataFrame(
-      r,
-      spark,
-      ntzSchema,
-      100,
-      DataGenOptions(baseDate = dataFusionRangeBaseDate))
+    val ntzDF =
+      FuzzDataGenerator.generateDataFrame(r, spark, ntzSchema, 100, DataGenOptions())
     ntzDF.createOrReplaceTempView("ntz_tbl")
     for (tz <- crossTimezones) {
       withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> tz) {

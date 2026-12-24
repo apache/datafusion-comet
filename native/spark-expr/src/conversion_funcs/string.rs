@@ -16,8 +16,8 @@
 // under the License.
 
 use crate::conversion_funcs::trim::{trim_all, trim_all_bytes, trim_all_range, trim_java_string};
+use crate::timezone::Tz;
 use crate::{EvalMode, SparkError, SparkResult};
-use arrow::array::timezone::Tz;
 use arrow::array::{
     Array, ArrayRef, ArrowPrimitiveType, BooleanArray, Decimal128Builder, GenericStringArray,
     OffsetSizeTrait, PrimitiveArray, PrimitiveBuilder, StringArray,
@@ -27,7 +27,9 @@ use arrow::datatypes::{
     Float64Type, Int16Type, Int32Type, Int64Type, Int8Type, TimestampMicrosecondType,
     DECIMAL128_MAX_PRECISION,
 };
-use chrono::{LocalResult, NaiveDate, NaiveTime, Offset, TimeZone, Timelike};
+use chrono::{
+    Datelike, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone, Timelike,
+};
 use datafusion_comet_common::days_from_civil;
 use num::traits::CheckedNeg;
 use num::{CheckedSub, Integer};
@@ -1477,6 +1479,34 @@ pub(crate) fn ymd_to_epoch_day(year: i64, month: i64, day: i64) -> Option<i64> {
     Some(days_from_civil(year, month, day))
 }
 
+/// Resolves a local datetime with no sub-second component to UTC microseconds, handling DST
+/// transitions.
+///
+/// The caller adds the microseconds, to avoid with_nanosecond(), which internally calls
+/// from_local_datetime().single() and returns None for ambiguous (fall-back) times.
+fn resolve_local_micros<T: TimeZone>(local_naive: &NaiveDateTime, tz: &T) -> Option<i64> {
+    match tz.from_local_datetime(local_naive) {
+        // Unambiguous local time.
+        LocalResult::Single(dt) => Some(dt.timestamp_micros()),
+        // DST fall-back overlap: Spark picks the earlier UTC instant (pre-transition offset).
+        LocalResult::Ambiguous(earlier, _) => Some(earlier.timestamp_micros()),
+        // DST spring-forward gap: the local time does not exist.
+        // Java's ZonedDateTime.of() advances by the gap length, which is equivalent to
+        //   utc = local_naive − pre_gap_offset
+        LocalResult::None => {
+            let probe = *local_naive - chrono::Duration::hours(3);
+            let pre_offset = match tz.from_local_datetime(&probe) {
+                LocalResult::Single(dt) => dt.offset().fix(),
+                LocalResult::Ambiguous(dt, _) => dt.offset().fix(),
+                LocalResult::None => return None,
+            };
+            let offset_secs = pre_offset.local_minus_utc() as i64;
+            let utc_naive = *local_naive - chrono::Duration::seconds(offset_secs);
+            Some(utc_naive.and_utc().timestamp_micros())
+        }
+    }
+}
+
 fn parse_timestamp_to_micros<T: TimeZone>(
     timestamp_info: &TimeStampInfo,
     tz: &T,
@@ -1502,40 +1532,32 @@ fn parse_timestamp_to_micros<T: TimeZone>(
     if let Some(naive_date) = naive_date_opt {
         let local_naive = naive_date.and_time(naive_time);
 
-        // Resolve local datetime to UTC, handling DST transitions.
-        // We compute base_micros with second precision (local_naive has no sub-second component),
-        // then add microseconds at the end to avoid calling with_nanosecond(), which internally
-        // calls from_local_datetime().single() and returns None for ambiguous (fall-back) times.
-        let base_micros: Option<i64> = match tz.from_local_datetime(&local_naive) {
-            // Unambiguous local time.
-            LocalResult::Single(dt) => Some(dt.timestamp_micros()),
-            // DST fall-back overlap: Spark picks the earlier UTC instant (pre-transition offset).
-            LocalResult::Ambiguous(earlier, _) => Some(earlier.timestamp_micros()),
-            // DST spring-forward gap: the local time does not exist.
-            // Java's ZonedDateTime.of() advances by the gap length, which is equivalent to
-            //   utc = local_naive − pre_gap_offset
-            LocalResult::None => {
-                let probe = local_naive - chrono::Duration::hours(3);
-                let pre_offset = match tz.from_local_datetime(&probe) {
-                    LocalResult::Single(dt) => dt.offset().fix(),
-                    LocalResult::Ambiguous(dt, _) => dt.offset().fix(),
-                    LocalResult::None => return Ok(None),
-                };
-                let offset_secs = pre_offset.local_minus_utc() as i64;
-                let utc_naive = local_naive - chrono::Duration::seconds(offset_secs);
-                Some(utc_naive.and_utc().timestamp_micros())
-            }
-        };
-
+        let base_micros = resolve_local_micros(&local_naive, tz);
         Ok(base_micros.map(|m| m + timestamp_info.microsecond as i64))
     } else {
+        // Past chrono's last year, resolve the same date and time a multiple of 400 years earlier.
+        // The calendar and the zone's rules both repeat every 400 years, so the offset is the same.
+        if timestamp_info.year > NaiveDate::MAX.year() {
+            const CYCLES: i32 = 100;
+            const MICROS_PER_CYCLE: i64 = 146_097 * 86_400_000_000;
+            let earlier = NaiveDate::from_ymd_opt(
+                timestamp_info.year - 400 * CYCLES,
+                timestamp_info.month,
+                timestamp_info.day,
+            );
+            return Ok(earlier
+                .and_then(|date| resolve_local_micros(&date.and_time(naive_time), tz))
+                .and_then(|micros| {
+                    (micros + timestamp_info.microsecond as i64)
+                        .checked_add(i64::from(CYCLES) * MICROS_PER_CYCLE)
+                }));
+        }
         // NaiveDate::from_ymd_opt returned None. This means either:
         //   (a) invalid calendar date (Feb 29 on non-leap year, month 13, etc.)
-        //   (b) year outside chrono's representable range (> 262143 or < -262144)
+        //   (b) year before chrono's representable range (< -262144)
         //
         // For case (b) we fall back to Howard Hinnant's direct arithmetic, which works
-        // past chrono's range.  This covers the Long.MaxValue / Long.MinValue
-        // boundary timestamps (year 294247 / -290308).
+        // past chrono's range.  This covers the Long.MinValue boundary timestamp (year -290308).
         let year = timestamp_info.year as i64;
         if (-262144..=262143).contains(&year) {
             // Year is in chrono's range but date was rejected -> truly invalid date.

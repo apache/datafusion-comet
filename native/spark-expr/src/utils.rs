@@ -29,7 +29,7 @@ use arrow::{
 use datafusion::logical_expr::EmitTo;
 use std::sync::Arc;
 
-use arrow::array::timezone::Tz;
+use crate::timezone::Tz;
 use arrow::array::types::TimestampMillisecondType;
 use arrow::error::ArrowError;
 use arrow::{
