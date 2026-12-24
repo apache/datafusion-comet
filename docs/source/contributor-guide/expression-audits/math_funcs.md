@@ -191,8 +191,8 @@ Internal fused expression that replaces the `CheckOverflow(Cast(expr, Decimal128
 
 ## positive
 
-- Spark 3.4.3, 3.5.8 (audited 2026-05-27): `UnaryPositive(child)` is a regular expression. There is no Comet serde for `UnaryPositive`, so projections containing `+col` silently disable Comet for the projection on 3.4/3.5.
-- Spark 4.0.1, 4.1.1 (audited 2026-05-27): `UnaryPositive` is `RuntimeReplaceable` with `replacement = child`; the optimizer removes it before Comet sees the plan, so the gap is transparent on 4.x.
+- Spark 3.4.3, 3.5.8 (audited 2026-05-27): `UnaryPositive(child)` is a regular expression. The default optimizer rule `RemoveDispensableExpressions` removes it, so Comet sees it only when that rule is excluded. `CometUnaryPositive` routes numeric and interval inputs to datafusion-spark's `SparkPositive` (registered in `jni_api.rs`) and leaves any other input type to codegen dispatch.
+- Spark 4.0.1, 4.1.1 (audited 2026-05-27): `UnaryPositive` is `RuntimeReplaceable` with `replacement = child`; the optimizer removes it before Comet sees the plan.
 
 ## pow
 

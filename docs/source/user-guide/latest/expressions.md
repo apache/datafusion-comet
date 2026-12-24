@@ -467,7 +467,7 @@ Spark uses for code generation. Enabled by default via
 | `negative` | ✅ | Native |  |
 | `pi` | ✅ | Native |  |
 | `pmod` | ✅ | Codegen dispatch |  |
-| `positive` | ✅ | Codegen dispatch |  |
+| `positive` | ✅ | Hybrid | Numeric and interval inputs run in Rust. Spark 4.0+ removes `positive` before Comet sees the plan. |
 | `pow` | ✅ | Native |  |
 | `power` | ✅ | Native |  |
 | `radians` | ✅ | Native |  |
