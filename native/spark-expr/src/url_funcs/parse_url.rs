@@ -37,37 +37,111 @@ use regex::Regex;
 
 use crate::SparkError;
 
-fn extract_host(authority: &str) -> Option<&str> {
-    let host_port = match authority.rfind('@') {
-        Some(pos) => &authority[pos + 1..],
-        None => authority,
+// Splits a server-based authority, [userinfo@]host[:port], into its user info and host as
+// java.net.URI does. Returns None for any other authority, such as "a_b.com" or "u@v@h".
+fn parse_server_authority(authority: &str) -> Option<(Option<&str>, &str)> {
+    let (userinfo, host_port) = match authority.split_once('@') {
+        Some((userinfo, host_port)) => (Some(userinfo), host_port),
+        None => (None, authority),
     };
-    if host_port.is_empty() {
+    if userinfo.is_some_and(|u| u.contains(['[', ']'])) {
         return None;
     }
-    if host_port.starts_with('[') {
-        // IPv6: [::1] or [::1]:8080
-        let bracket_end = host_port.find(']')?;
-        Some(&host_port[..=bracket_end])
+    let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
+        let (reference, rest) = rest.split_once(']')?;
+        if !is_ipv6_reference(reference) {
+            return None;
+        }
+        let port = match rest {
+            "" => "",
+            _ => rest.strip_prefix(':')?,
+        };
+        (&host_port[..reference.len() + 2], port)
     } else {
-        // host or host:port - strip port
-        match host_port.rfind(':') {
-            Some(colon_pos) => {
-                let after_colon = &host_port[colon_pos + 1..];
-                if after_colon.is_empty() || after_colon.bytes().all(|b| b.is_ascii_digit()) {
-                    Some(&host_port[..colon_pos])
-                } else {
-                    // java.net.URI rejects non-digit ports
-                    None
+        let (host, port) = host_port.split_once(':').unwrap_or((host_port, ""));
+        if !is_hostname(host) && !is_ipv4_address(host) {
+            return None;
+        }
+        (host, port)
+    };
+    // java.net.URI stores the port in an int; an empty port is allowed.
+    let valid_port = port.is_empty()
+        || (port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<i32>().is_ok());
+    valid_port.then_some((userinfo, host))
+}
+
+// Dot-separated labels of ASCII letters, digits and inner dashes, with an optional trailing dot.
+// When there are several labels, the last one must start with a letter.
+fn is_hostname(host: &str) -> bool {
+    let mut last_label_start = 0;
+    let mut prev = b'.';
+    for (i, b) in host.bytes().enumerate() {
+        match b {
+            b'-' if prev != b'.' => {}
+            b'.' if prev != b'.' && prev != b'-' => {}
+            _ if b.is_ascii_alphanumeric() => {
+                if prev == b'.' {
+                    last_label_start = i;
                 }
             }
-            None => Some(host_port),
+            _ => return false,
         }
+        prev = b;
+    }
+    !host.is_empty()
+        && prev != b'-'
+        && (last_label_start == 0 || host.as_bytes()[last_label_start].is_ascii_alphabetic())
+}
+
+fn is_ipv4_address(address: &str) -> bool {
+    let is_octet = |octet: &str| {
+        octet.bytes().all(|b| b.is_ascii_digit()) && octet.parse::<u32>().is_ok_and(|n| n <= 255)
+    };
+    address.split('.').count() == 4 && address.split('.').all(is_octet)
+}
+
+// The text between the brackets of an IPv6 host: an address and an optional "%scope".
+// Ipv6Addr::from_str is stricter: it rejects leading zeros in an embedded IPv4 address.
+fn is_ipv6_reference(reference: &str) -> bool {
+    let (address, scope) = match reference.split_once('%') {
+        Some((address, scope)) => (address, Some(scope)),
+        None => (reference, None),
+    };
+    let is_scope_id = |scope: &str| {
+        !scope.is_empty()
+            && scope
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+    };
+    if scope.is_some_and(|scope| !is_scope_id(scope)) {
+        return false;
+    }
+    match address.split_once("::") {
+        Some((head, tail)) => matches!(
+            (ipv6_groups(head, false), ipv6_groups(tail, true)),
+            (Some(head), Some(tail)) if head + tail < 8
+        ),
+        None => ipv6_groups(address, true) == Some(8),
     }
 }
 
-fn extract_userinfo(authority: &str) -> Option<&str> {
-    authority.rfind('@').map(|pos| &authority[..pos])
+// Counts colon-separated groups of 16 bits. An IPv4 address counts as two and may only come last.
+fn ipv6_groups(groups: &str, allow_ipv4: bool) -> Option<usize> {
+    if groups.is_empty() {
+        return Some(0);
+    }
+    let mut count = 0;
+    let mut groups = groups.split(':').peekable();
+    while let Some(group) = groups.next() {
+        if (1..=4).contains(&group.len()) && group.bytes().all(|b| b.is_ascii_hexdigit()) {
+            count += 1;
+        } else if allow_ipv4 && groups.peek().is_none() && is_ipv4_address(group) {
+            count += 2;
+        } else {
+            return None;
+        }
+    }
+    Some(count)
 }
 
 thread_local! {
@@ -113,6 +187,21 @@ fn has_invalid_uri_chars(s: &str) -> bool {
     });
     // Non-ASCII characters are allowed unless they are control or space characters.
     bad_byte || (!s.is_ascii() && s.chars().any(|c| c.is_control() || c.is_whitespace()))
+}
+
+// The '%' that starts an IPv6 scope ID ("[fe80::1%eth0]") is not an escape, so this checks the text
+// on either side of it. parse_server_authority rejects a '%' that is not in that position.
+fn has_invalid_uri_chars_around_scope_id(value: &str, authority: &str) -> bool {
+    let percent = authority
+        .find('[')
+        .and_then(|open| authority[open..].find('%').map(|i| open + i));
+    match (value.find("//"), percent) {
+        (Some(slashes), Some(percent)) => {
+            let percent = slashes + 2 + percent;
+            has_invalid_uri_chars(&value[..percent]) || has_invalid_uri_chars(&value[percent + 1..])
+        }
+        _ => true,
+    }
 }
 
 fn invalid_url_err(value: &str) -> datafusion::common::DataFusionError {
@@ -179,10 +268,6 @@ fn parse_url_component<'a>(
         };
     }
 
-    if has_invalid_uri_chars(value) {
-        return Err(invalid_url_err(value));
-    }
-
     let UriParts {
         scheme,
         authority,
@@ -191,6 +276,12 @@ fn parse_url_component<'a>(
         query,
         fragment,
     } = decompose_uri(value);
+
+    if has_invalid_uri_chars(value)
+        && authority.is_none_or(|a| has_invalid_uri_chars_around_scope_id(value, a))
+    {
+        return Err(invalid_url_err(value));
+    }
 
     // A value without a scheme is a relative reference; a leading ':' is an empty
     // scheme name, which java.net.URI rejects ("Expected scheme name at index 0").
@@ -236,17 +327,20 @@ fn parse_url_component<'a>(
         return Err(invalid_url_err(value));
     }
 
-    // java.net.URI rejects unbalanced brackets in authority
-    if let Some(auth) = authority {
-        let has_open = auth.contains('[');
-        let has_close = auth.contains(']');
-        if has_open != has_close {
-            return Err(invalid_url_err(value));
-        }
+    // java.net.URI treats an authority that is not server-based as registry-based, which has no
+    // host or user info. Brackets are only legal in a server-based one.
+    let has_bracket = authority.is_some_and(|a| a.bytes().any(|b| matches!(b, b'[' | b']')));
+    let server = if has_bracket || matches!(part, "HOST" | "USERINFO") {
+        authority.and_then(parse_server_authority)
+    } else {
+        None
+    };
+    if has_bracket && server.is_none() {
+        return Err(invalid_url_err(value));
     }
 
     match part {
-        "HOST" => Ok(authority.and_then(extract_host)),
+        "HOST" => Ok(server.map(|(_, host)| host)),
         "PATH" => Ok(Some(path)),
         "QUERY" => match key {
             None => Ok(query),
@@ -256,7 +350,7 @@ fn parse_url_component<'a>(
         "PROTOCOL" => Ok(scheme),
         "FILE" => Ok(Some(file)),
         "AUTHORITY" => Ok(authority.filter(|a| !a.is_empty())),
-        "USERINFO" => Ok(authority.and_then(extract_userinfo)),
+        "USERINFO" => Ok(server.and_then(|(userinfo, _)| userinfo)),
         _ => Ok(None),
     }
 }
@@ -855,5 +949,144 @@ mod tests {
             Some("/p\u{e9}q")
         );
         Ok(())
+    }
+
+    // The expected values in the next three tests are the output of java.net.URI on JDK 17.
+    #[test]
+    fn server_based_authority_matches_java_uri() -> Result<()> {
+        for (authority, host, userinfo) in [
+            ("a.b.", "a.b.", None),
+            ("1a", "1a", None),
+            ("123", "123", None),
+            ("@h", "h", Some("")),
+            ("u%41:p@h", "h", Some("u%41:p")),
+            ("é@h", "h", Some("é")),
+            ("h:2147483647", "h", None),
+            ("h:000000000000080", "h", None),
+            ("1.2.3.4:80", "1.2.3.4", None),
+            ("001.2.3.0004", "001.2.3.0004", None),
+            ("[1:2:3:4:5:6:7:8]:80", "[1:2:3:4:5:6:7:8]", None),
+            ("u@[::1]:", "[::1]", Some("u")),
+            ("[::ffff:1.2.3.4]", "[::ffff:1.2.3.4]", None),
+            ("[1:2:3:4:5:6:1.2.3.4]", "[1:2:3:4:5:6:1.2.3.4]", None),
+            ("[1::]", "[1::]", None),
+            ("[::]", "[::]", None),
+            ("[fe80::1%eth0]:80", "[fe80::1%eth0]", None),
+            ("[fe80::1%25en_0.1]", "[fe80::1%25en_0.1]", None),
+        ] {
+            let url = format!("http://{authority}/p");
+            for (part, expected) in [
+                ("HOST", Some(host)),
+                ("USERINFO", userinfo),
+                ("AUTHORITY", Some(authority)),
+                ("PATH", Some("/p")),
+            ] {
+                assert_eq!(
+                    parse_url_component(&url, part, None)?,
+                    expected,
+                    "{part} of {url}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn registry_based_authority_has_no_host_or_userinfo() -> Result<()> {
+        for authority in [
+            "a_b.com",
+            "u@v@h",
+            "u@a_b.com:80",
+            "-a.com",
+            "a-.com",
+            "a..b",
+            ".a",
+            "a.1",
+            "a.1b",
+            "é.com",
+            "%41.com",
+            "a~b",
+            "a,b",
+            "u@",
+            "@",
+            ":80",
+            "u@:80",
+            "h:80:90",
+            "h:-1",
+            "h:2147483648",
+            "1.2.3",
+            "1.2.3.4.5",
+            "1.2.3.256",
+            "1.2.3.4a",
+        ] {
+            let url = format!("http://{authority}/p?q=1#f");
+            for (part, expected) in [
+                ("HOST", None),
+                ("USERINFO", None),
+                ("AUTHORITY", Some(authority)),
+                ("PROTOCOL", Some("http")),
+                ("PATH", Some("/p")),
+                ("QUERY", Some("q=1")),
+                ("FILE", Some("/p?q=1")),
+                ("REF", Some("f")),
+            ] {
+                assert_eq!(
+                    parse_url_component(&url, part, None)?,
+                    expected,
+                    "{part} of {url}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn urls_java_uri_rejects_are_errors_for_every_part() {
+        for url in [
+            "http://[]/p",
+            "http://[g]/p",
+            "http://[1.2.3.4]/p",
+            "http://[1:2:3]/p",
+            "http://[12345::]/p",
+            "http://[1:2:3:4:5:6:7::8]/p",
+            "http://[1::2::3]/p",
+            "http://[:::1]/p",
+            "http://[::1.2.3]/p",
+            "http://[::1]x/p",
+            "http://[::1]:x/p",
+            "http://[::1]:2147483648/p",
+            "http://[::1]]/p",
+            "http://a[::1]/p",
+            "http://u@v@[::1]/p",
+            "http://u[x]@h/p",
+            "http://]/p",
+            "http://[fe80::1%]/p",
+            "http://[fe80::1%a-b]/p",
+            "http://[fe80::1%é]/p",
+            "http://[fe80::1%a%b]/p",
+            "http://[%eth0]/p",
+            "http://u%zz@[fe80::1%eth0]/p",
+            "http://[fe80::1%eth0]/%zz",
+            "http://[fe80::1%eth0]/?a=%zz",
+            "http://h/[fe80::1%eth0]",
+            "http://h?[fe80::1%eth0]",
+            "http://h%eth0/p",
+        ] {
+            for part in [
+                "HOST",
+                "PATH",
+                "QUERY",
+                "REF",
+                "PROTOCOL",
+                "FILE",
+                "AUTHORITY",
+                "USERINFO",
+            ] {
+                assert!(
+                    parse_url_component(url, part, None).is_err(),
+                    "{part} of {url}"
+                );
+            }
+        }
     }
 }
