@@ -47,4 +47,36 @@ crate-type = ["rlib"]
 datafusion-comet-proto = { path = "../../../native/proto" }
 # For `ExecutionPlan` (return type), `SchemaRef` (the shim hands these in), and `DataFusionError`
 # (the not-implemented error). Versions/features mirror core so the shared lockfile resolves cleanly.
-datafusion = { version = "56.0.0", default-features = false, features = ["parquet"] }
+datafusion = { version = "56.1.0", default-features = false, features = ["parquet"] }
+
+# Keep the standalone Delta lockfile on the same fork-only RC1 as native/.
+[patch.crates-io]
+datafusion = { git = "https://github.com/apache/datafusion", rev = "f473f56dcbd4247c8c1ce38c42f674e1d58a5496" }
+datafusion-catalog = { git = "https://github.com/apache/datafusion", rev = "f473f56dcbd4247c8c1ce38c42f674e1d58a5496" }
+datafusion-catalog-listing = { git = "https://github.com/apache/datafusion", rev = "f473f56dcbd4247c8c1ce38c42f674e1d58a5496" }
+datafusion-common = { git = "https://github.com/apache/datafusion", rev = "f473f56dcbd4247c8c1ce38c42f674e1d58a5496" }
+datafusion-common-runtime = { git = "https://github.com/apache/datafusion", rev = "f473f56dcbd4247c8c1ce38c42f674e1d58a5496" }
+datafusion-datasource = { git = "https://github.com/apache/datafusion", rev = "f473f56dcbd4247c8c1ce38c42f674e1d58a5496" }
+datafusion-datasource-arrow = { git = "https://github.com/apache/datafusion", rev = "f473f56dcbd4247c8c1ce38c42f674e1d58a5496" }
+datafusion-datasource-csv = { git = "https://github.com/apache/datafusion", rev = "f473f56dcbd4247c8c1ce38c42f674e1d58a5496" }
+datafusion-datasource-json = { git = "https://github.com/apache/datafusion", rev = "f473f56dcbd4247c8c1ce38c42f674e1d58a5496" }
+datafusion-datasource-parquet = { git = "https://github.com/apache/datafusion", rev = "f473f56dcbd4247c8c1ce38c42f674e1d58a5496" }
+datafusion-doc = { git = "https://github.com/apache/datafusion", rev = "f473f56dcbd4247c8c1ce38c42f674e1d58a5496" }
+datafusion-execution = { git = "https://github.com/apache/datafusion", rev = "f473f56dcbd4247c8c1ce38c42f674e1d58a5496" }
+datafusion-expr = { git = "https://github.com/apache/datafusion", rev = "f473f56dcbd4247c8c1ce38c42f674e1d58a5496" }
+datafusion-expr-common = { git = "https://github.com/apache/datafusion", rev = "f473f56dcbd4247c8c1ce38c42f674e1d58a5496" }
+datafusion-functions = { git = "https://github.com/apache/datafusion", rev = "f473f56dcbd4247c8c1ce38c42f674e1d58a5496" }
+datafusion-functions-aggregate = { git = "https://github.com/apache/datafusion", rev = "f473f56dcbd4247c8c1ce38c42f674e1d58a5496" }
+datafusion-functions-aggregate-common = { git = "https://github.com/apache/datafusion", rev = "f473f56dcbd4247c8c1ce38c42f674e1d58a5496" }
+datafusion-functions-table = { git = "https://github.com/apache/datafusion", rev = "f473f56dcbd4247c8c1ce38c42f674e1d58a5496" }
+datafusion-functions-window = { git = "https://github.com/apache/datafusion", rev = "f473f56dcbd4247c8c1ce38c42f674e1d58a5496" }
+datafusion-functions-window-common = { git = "https://github.com/apache/datafusion", rev = "f473f56dcbd4247c8c1ce38c42f674e1d58a5496" }
+datafusion-macros = { git = "https://github.com/apache/datafusion", rev = "f473f56dcbd4247c8c1ce38c42f674e1d58a5496" }
+datafusion-optimizer = { git = "https://github.com/apache/datafusion", rev = "f473f56dcbd4247c8c1ce38c42f674e1d58a5496" }
+datafusion-physical-expr = { git = "https://github.com/apache/datafusion", rev = "f473f56dcbd4247c8c1ce38c42f674e1d58a5496" }
+datafusion-physical-expr-adapter = { git = "https://github.com/apache/datafusion", rev = "f473f56dcbd4247c8c1ce38c42f674e1d58a5496" }
+datafusion-physical-expr-common = { git = "https://github.com/apache/datafusion", rev = "f473f56dcbd4247c8c1ce38c42f674e1d58a5496" }
+datafusion-physical-optimizer = { git = "https://github.com/apache/datafusion", rev = "f473f56dcbd4247c8c1ce38c42f674e1d58a5496" }
+datafusion-physical-plan = { git = "https://github.com/apache/datafusion", rev = "f473f56dcbd4247c8c1ce38c42f674e1d58a5496" }
+datafusion-pruning = { git = "https://github.com/apache/datafusion", rev = "f473f56dcbd4247c8c1ce38c42f674e1d58a5496" }
+datafusion-session = { git = "https://github.com/apache/datafusion", rev = "f473f56dcbd4247c8c1ce38c42f674e1d58a5496" }
