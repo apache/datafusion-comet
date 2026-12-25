@@ -360,6 +360,30 @@ object CometMetricNode {
         "total time (in ms) spent in this operator"))
   }
 
+  def rollupMetrics(sc: SparkContext): Map[String, SQLMetric] = {
+    Map(
+      "rollup_tasks" -> SQLMetrics.createMetric(sc, "hierarchical rollup executions"),
+      "rollup_deferred_columns" -> SQLMetrics.createMetric(
+        sc,
+        "deferred string keys across tasks"),
+      "rollup_deferred_rows" -> SQLMetrics.createMetric(sc, "matches carrying encoded strings"),
+      "rollup_decoded_rows" -> SQLMetrics.createMetric(sc, "matches decoding string keys"),
+      "rollup_pruned_rows" -> SQLMetrics.createMetric(
+        sc,
+        "input rows used only for the grand total"),
+      "rollup_proofs" -> SQLMetrics.createMetric(sc, "tasks proving the ordered limit"),
+      "rollup_witness_rows" -> SQLMetrics.createMetric(sc, "rows checked for distinct groups"),
+      "rollup_side_states" -> SQLMetrics.createMetric(sc, "additional grand totals"),
+      "rollup_input_rows" -> SQLMetrics.createMetric(sc, "rows entering the rollup"),
+      "rollup_merge_rows" -> SQLMetrics.createMetric(sc, "child states merged into subtotals"),
+      "rollup_flushes" -> SQLMetrics.createMetric(sc, "rollup flushes before end of input"),
+      "rollup_compact_ns" -> SQLMetrics.createNanoTimingMetric(sc, "time copying rollup output"),
+      "rollup_compact_rows" -> SQLMetrics.createMetric(sc, "rollup rows copied"),
+      "rollup_compact_bytes" -> SQLMetrics.createMetric(sc, "rollup payload bytes copied"),
+      "rollup_slice_rows" -> SQLMetrics.createMetric(sc, "rollup rows sliced"),
+      "rollup_fallbacks" -> SQLMetrics.createMetric(sc, "rollups resuming ordered aggregation"))
+  }
+
   def aggregateMetrics(sc: SparkContext): Map[String, SQLMetric] = {
     Map(
       "skipped_aggregation_rows" -> SQLMetrics.createMetric(

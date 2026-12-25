@@ -67,7 +67,8 @@ case class CometShuffleExchangeExec(
     originalPlan: ShuffleExchangeLike,
     shuffleOrigin: ShuffleOrigin = ENSURE_REQUIREMENTS,
     shuffleType: ShuffleType = CometNativeShuffle,
-    advisoryPartitionSize: Option[Long] = None)
+    advisoryPartitionSize: Option[Long] = None,
+    orderedRollupLimit: Int = 0)
     extends ShuffleExchangeLike
     with CometPlan
     with ShimCometShuffleExchangeExec {
@@ -232,7 +233,7 @@ case class CometShuffleExchangeExec(
             serializer,
             metrics,
             NativeShuffleSpec(
-              nativeChild.nativeOp,
+              org.apache.spark.sql.comet.RollupSafety.certify(nativeChild, orderedRollupLimit),
               nativeChildMetricNode,
               ctx,
               CapturedSQLConf.capture(),
@@ -327,17 +328,26 @@ case class CometShuffleExchangeExec(
         this.outputPartitioning == other.outputPartitioning &&
         this.shuffleOrigin == other.shuffleOrigin && this.child == other.child &&
         this.shuffleType == other.shuffleType &&
-        this.advisoryPartitionSize == other.advisoryPartitionSize
+        this.advisoryPartitionSize == other.advisoryPartitionSize &&
+        this.orderedRollupLimit == other.orderedRollupLimit
       case _ =>
         false
     }
   }
 
   override def hashCode(): Int =
-    Objects.hashCode(outputPartitioning, shuffleOrigin, shuffleType, advisoryPartitionSize, child)
+    Objects.hashCode(
+      outputPartitioning,
+      shuffleOrigin,
+      shuffleType,
+      advisoryPartitionSize,
+      child,
+      Int.box(orderedRollupLimit))
 
   override def stringArgs: Iterator[Any] =
-    Iterator(outputPartitioning, shuffleOrigin, shuffleType, child) ++ Iterator(s"[plan_id=$id]")
+    Iterator(outputPartitioning, shuffleOrigin, shuffleType, child) ++
+      (if (orderedRollupLimit > 0) Iterator(s"orderedRollupLimit=$orderedRollupLimit")
+       else Iterator.empty) ++ Iterator(s"[plan_id=$id]")
 }
 
 object CometShuffleExchangeExec

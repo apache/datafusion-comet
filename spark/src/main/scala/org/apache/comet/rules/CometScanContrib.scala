@@ -21,6 +21,7 @@ package org.apache.comet.rules
 
 import scala.util.control.NonFatal
 
+import org.apache.hadoop.fs.Path
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
@@ -62,6 +63,12 @@ import org.apache.comet.serde.CometOperatorSerde
 trait CometScanContrib {
 
   /**
+   * Return a physical row bound for this exact V1 file listing, including duplicate paths. Return
+   * None for other formats or incomplete metadata. Estimates can change decimal overflow.
+   */
+  def rowUpperBound(relation: HadoopFsRelation, files: Seq[Path]): Option[BigInt] = None
+
+  /**
    * V1 (`FileSourceScanExec`) hook. Return `Some(plan)` to claim the scan -- either a transformed
    * plan node or an explicit fallback the contrib produced via `withFallbackReason`. Return
    * `None` to pass, letting Comet's generic V1 handling proceed; see the ownership contract
@@ -82,6 +89,12 @@ trait CometScanContrib {
 }
 
 object CometScanContrib extends Logging {
+
+  def rowUpperBound(relation: HadoopFsRelation, files: Seq[Path]): Option[BigInt] =
+    contribs.iterator.flatMap(_.rowUpperBound(relation, files)).take(2).toList match {
+      case List(n) if n >= 0 => Some(n)
+      case _ => None
+    }
 
   // Discovered contrib scan handlers, via the thread context ClassLoader (see
   // `ClassLoaders.contextOrDefault`): Comet usually sits on the driver's extraClassPath while a
