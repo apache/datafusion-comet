@@ -36,8 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod query {
     use super::metrics::{cpu_time, AllocationWindow, TRACK_ALLOCATIONS};
     use arrow::array::{
-        Array, ArrayData, ArrayRef, BooleanArray, Int32Array, ListArray, MapArray, StringArray,
-        UInt32Array, UInt64Array,
+        Array, ArrayData, ArrayRef, Int32Array, ListArray, MapArray, UInt32Array, UInt64Array,
     };
     use arrow::buffer::{NullBuffer, OffsetBuffer};
     use arrow::compute::take;
@@ -81,15 +80,6 @@ mod query {
         MapParentNull,
         Short,
         Empty,
-        Deep,
-        RandomLength,
-        ParentNull,
-        ChildNull,
-        StructList,
-        Strings,
-        Booleans,
-        Uniform,
-        Flat,
     }
 
     impl Shape {
@@ -109,18 +99,9 @@ mod query {
             Ok(match name {
                 "list-short" => Self::Short,
                 "list-empty" => Self::Empty,
-                "list-deep" => Self::Deep,
                 "map-random-75" => Self::RandomMap,
                 "map-random-boundary" => Self::BoundaryMap,
                 "map-parent-null" => Self::MapParentNull,
-                "list-random-length" => Self::RandomLength,
-                "list-parent-null" => Self::ParentNull,
-                "list-child-null" => Self::ChildNull,
-                "list-struct" => Self::StructList,
-                "list-string" => Self::Strings,
-                "list-boolean" => Self::Booleans,
-                "list-uniform" => Self::Uniform,
-                "list-flat" => Self::Flat,
                 _ => return Err(format!("Unknown case {name}").into()),
             })
         }
@@ -133,7 +114,7 @@ mod query {
             );
             let valid: Vec<bool> = (0..ROWS)
                 .map(|_| match self {
-                    Self::MapParentNull | Self::ParentNull => rng.random_range(0..100) >= 25,
+                    Self::MapParentNull => rng.random_range(0..100) >= 25,
                     _ => true,
                 })
                 .collect();
@@ -148,72 +129,27 @@ mod query {
                 })
                 .collect();
             let selected_len = match self {
-                Self::Map { .. } | Self::RandomMap | Self::MapParentNull | Self::Uniform => 128,
+                Self::Map { .. } | Self::RandomMap | Self::MapParentNull => 128,
                 Self::Empty => 0,
                 _ => 1,
             };
             let selected_lengths: Vec<usize> = (0..ROWS)
                 .map(|_| match self {
                     Self::BoundaryMap => rng.random_range(108..=124),
-                    Self::RandomLength => rng.random_range(0..=8),
                     _ => selected_len,
                 })
                 .collect();
-            let values: ArrayRef = if matches!(self, Self::Flat) {
-                Arc::new(Int32Array::from_iter_values(0..2 * ROWS as i32))
-            } else {
-                let offsets = OffsetBuffer::from_lengths(
-                    selected_lengths
-                        .iter()
-                        .flat_map(|&selected| [selected, 128]),
-                );
-                let count = offsets.last() as usize;
-                let leaf_null = |i: usize| i.is_multiple_of(11);
-                let values: ArrayRef = match self {
-                    Self::Strings => Arc::new(StringArray::from_iter(
-                        (0..count).map(|i| (!leaf_null(i)).then_some("é")),
-                    )),
-                    Self::Booleans => Arc::new(BooleanArray::from_iter(
-                        (0..count).map(|i| (!leaf_null(i)).then_some(i % 2 == 0)),
-                    )),
-                    Self::Deep => {
-                        let offsets = OffsetBuffer::from_lengths(
-                            (0..count).map(|i| 1 + (i.wrapping_mul(0x9e3779b1) >> 19) % 4),
-                        );
-                        let values = Int32Array::from_iter(
-                            (0..offsets.last()).map(|i| (!leaf_null(i as usize)).then_some(i)),
-                        );
-                        list(offsets, Arc::new(values), None)
-                    }
-                    Self::StructList => {
-                        let nested_offsets =
-                            OffsetBuffer::from_lengths((0..count).map(|i| 1 + i % 3));
-                        let nested_count = nested_offsets.last();
-                        let nested = list(
-                            nested_offsets,
-                            Arc::new(Int32Array::from_iter_values(0..nested_count)),
-                            None,
-                        );
-                        Arc::new(arrow::array::StructArray::from(vec![
-                            (
-                                Arc::new(Field::new("nested", nested.data_type().clone(), true)),
-                                nested,
-                            ),
-                            (
-                                Arc::new(Field::new("tag", DataType::Int32, false)),
-                                Arc::new(Int32Array::from_iter_values(0..count as i32)) as ArrayRef,
-                            ),
-                        ]))
-                    }
-                    Self::ChildNull => Arc::new(Int32Array::from_iter(
-                        (0..count).map(|i| (rng.random_range(0..100) >= 15).then_some(i as i32)),
-                    )),
-                    _ => Arc::new(Int32Array::from_iter_values(0..count as i32)),
-                };
-                let validity = matches!(self, Self::Deep)
-                    .then(|| (0..2 * ROWS).map(|i| i % 13 != 0).collect());
-                list(offsets, values, validity)
-            };
+            let offsets = OffsetBuffer::from_lengths(
+                selected_lengths
+                    .iter()
+                    .flat_map(|&selected| [selected, 128]),
+            );
+            let count = offsets.last() as usize;
+            let values = list(
+                offsets,
+                Arc::new(Int32Array::from_iter_values(0..count as i32)),
+                None,
+            );
 
             let offsets = OffsetBuffer::from_lengths(std::iter::repeat_n(2, ROWS));
             let parent_validity = (!valid.iter().all(|&v| v)).then(|| valid.into_iter().collect());

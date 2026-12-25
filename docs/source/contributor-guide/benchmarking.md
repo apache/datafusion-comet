@@ -108,13 +108,11 @@ launch libtest harnesses, which reject Criterion options such as `--save-baselin
 The values after `--case` are the fixture, DataFusion memory budget in MiB, measured samples, and batches.
 `map-75` looks up key 1 in non-null maps with two 128-element array values and about 75% missing
 keys. Use `map-0`, `map-25`, or another percentage to vary the hit rate. The array fixtures are
-`list-short`, `list-empty`, `list-deep`, `list-string`, `list-boolean`, `list-uniform`, and
-`list-flat`. Additional fixed-seed (`7145`) cases cover randomized keys (`map-random-75`),
-randomized selected lengths around the 4× boundary (`map-random-boundary`), randomized short
-lengths (`list-random-length`), parent nulls (`map-parent-null`, `list-parent-null`), child nulls
-(`list-child-null`), and struct/list payloads (`list-struct`). Each policy receives the same
-input for a given case. Set `COMET_BENCH_SPILL_DIR` to an existing directory on the filesystem
-you want to measure, or use the system temporary directory.
+`list-short` and `list-empty`. Additional fixed-seed (`7145`) cases cover randomized keys
+(`map-random-75`), randomized selected lengths around the 4× boundary (`map-random-boundary`), and
+parent nulls (`map-parent-null`). Each policy receives the same input for a given case. Set
+`COMET_BENCH_SPILL_DIR` to an existing directory on the filesystem you want to measure, or use the
+system temporary directory.
 
 The diagnostic compares the projection to an independent selection of fixture positions with
 Arrow take and checks every sorted row. `raw_take_payload_capacity_bytes` measures the raw payload
