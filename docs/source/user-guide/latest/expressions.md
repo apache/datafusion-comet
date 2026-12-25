@@ -336,19 +336,22 @@ The type-name conversion functions (`bigint`, `binary`, `boolean`, `date`, `deci
 
 ## generator_funcs
 
-`explode`, `explode_outer`, `posexplode`, and `posexplode_outer` are supported via
-`CometExplodeExec` for array and map inputs (operator-level, not expression-level). Enabled by default via
+`explode`, `explode_outer`, `posexplode`, `posexplode_outer`, `inline`, `inline_outer`, and
+`stack` are supported via `CometExplodeExec` (operator-level, not expression-level). `explode` and
+`posexplode` support array and map input. `inline` and `inline_outer` over an array of structs with
+no fields fall back to Spark. `stack` with more than 50 rows falls back to Spark, the same limit
+Spark uses for code generation. Enabled by default via
 `spark.comet.exec.explode.enabled`.
 
 | Function | Status | Implementation | Notes |
 | --- | --- | --- | --- |
 | `explode` | ✅ | — | via `CometExplodeExec` |
 | `explode_outer` | ✅ | — | via `CometExplodeExec` ([audit](../../contributor-guide/expression-audits/generator_funcs.md#explode_outer)) |
-| `inline` | 🔜 | — | Operator-level generator (like `explode`) |
-| `inline_outer` | 🔜 | — | Operator-level generator (like `explode`) |
+| `inline` | ✅ | — | via `CometExplodeExec`; structs with no fields fall back ([audit](../../contributor-guide/expression-audits/generator_funcs.md#inline)) |
+| `inline_outer` | ✅ | — | via `CometExplodeExec`; structs with no fields fall back ([audit](../../contributor-guide/expression-audits/generator_funcs.md#inline_outer)) |
 | `posexplode` | ✅ | — | via `CometExplodeExec` |
 | `posexplode_outer` | ✅ | — | via `CometExplodeExec` ([audit](../../contributor-guide/expression-audits/generator_funcs.md#posexplode_outer)) |
-| `stack` | 🔜 | — | Operator-level generator |
+| `stack` | ✅ | — | via `CometExplodeExec`, planned as `inline`; more than 50 rows falls back ([audit](../../contributor-guide/expression-audits/generator_funcs.md#stack)) |
 
 ---
 
@@ -589,7 +592,7 @@ The type-name conversion functions (`bigint`, `binary`, `boolean`, `date`, `deci
 | `levenshtein` | ✅ | Hybrid | Non-UTF8_BINARY collated input routes through the JVM codegen dispatcher; other input runs in Rust |
 | `locate` | ✅ | Codegen dispatch |  |
 | `lower` | ✅ | Hybrid |  |
-| `lpad` | ✅ | Hybrid | String inputs run in Rust with a column string and literal padding; literal strings and column padding use codegen dispatch. Binary inputs use codegen dispatch. |
+| `lpad` | ✅ | Hybrid | String inputs run in Rust with literal padding; column padding uses codegen dispatch. Binary inputs use codegen dispatch. |
 | `ltrim` | ✅ | Hybrid | Non-UTF8_BINARY collated input with a trim string routes through the JVM codegen dispatcher; other input runs in Rust |
 | `luhn_check` | ✅ | — | Runs in Rust via `StaticInvoke` (tests: luhn_check.sql) |
 | `mask` | ✅ | — | Routed through the JVM codegen dispatcher |
@@ -606,7 +609,7 @@ The type-name conversion functions (`bigint`, `binary`, `boolean`, `date`, `deci
 | `repeat` | ✅ | Native |  |
 | `replace` | ✅ | Hybrid | Runs in Rust by default for a direct string column with a non-empty, valid UTF-8 search literal and either a replacement literal (both at most 64 KiB) or a replacement column (search at most 256 bytes and at most 8 MiB when broadcast per batch), under UTF8_BINARY collation; other cases use the JVM codegen dispatcher by default |
 | `right` | ✅ | Native |  |
-| `rpad` | ✅ | Hybrid | String inputs run in Rust with a column string and literal padding; literal strings and column padding use codegen dispatch. Binary inputs use codegen dispatch. |
+| `rpad` | ✅ | Hybrid | String inputs run in Rust with literal padding; column padding uses codegen dispatch. Binary inputs use codegen dispatch. |
 | `rtrim` | ✅ | Hybrid | Non-UTF8_BINARY collated input with a trim string routes through the JVM codegen dispatcher; other input runs in Rust |
 | `soundex` | ✅ | Native |  |
 | `space` | ✅ | Native |  |
