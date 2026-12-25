@@ -402,13 +402,23 @@ class CometShuffleInputConversionSuite extends CometTestBase {
       .add("payload", new StructType().add("v", LongType).add("s", StringType))
       .add("xs", ArrayType(StringType))
       .add("m", MapType(StringType, StringType))
+      .add("ls", ArrayType(LongType))
+      .add("ds", ArrayType(DecimalType(38, 10), containsNull = false))
+      .add("inner", new StructType().add("fs", ArrayType(DoubleType)))
     val data = (0 until 24).map { i =>
       Row(
         i,
         if (i % 5 == 4) null else Row(i.toLong, if (i % 3 == 0) null else s"s$i"),
         if (i % 6 == 5) null else Seq.tabulate(i % 4)(j => if (j == 1) null else s"x$i-$j"),
         if (i % 7 == 6) null
-        else Seq.tabulate(i % 3)(j => s"k$j" -> (if (j == 1) null else s"v$i-$j")).toMap)
+        else Seq.tabulate(i % 3)(j => s"k$j" -> (if (j == 1) null else s"v$i-$j")).toMap,
+        if (i % 4 == 3) null
+        else Seq.tabulate(i % 5)(j => if (j == 2) null else Long.MaxValue - i * j),
+        Seq.tabulate(i % 3)(j =>
+          if (j == 1) new java.math.BigDecimal("-9999999999999999999999999999.9999999999")
+          else new java.math.BigDecimal(s"-$i.0000000001")),
+        if (i % 8 == 7) null
+        else Row(if (i % 2 == 0) Seq(Double.NaN, -0.0, i.toDouble) else Seq.empty[Double]))
     }
     Seq("false", "true").foreach { leafConversion =>
       withSQLConf(
