@@ -452,8 +452,9 @@ the same tiers the user guide's "accepted divergences" section uses:
    readers prune on it. There are two documented exceptions, both analyzed as unable to change a
    pruning decision.
 2. **Physical file layout may differ** where no reader bases a decision on it: footer key-value
-   metadata, `created_by`, encodings, compressed bytes, row-group and file roll points, file names,
-   and fanout file order.
+   metadata, `created_by`, encodings, compressed bytes, row-group and file roll points, file names
+   and fanout file order. Which column chunks carry statistics may differ too: it changes which row
+   groups a reader skips, never a query result.
 3. **Anything else is a fallback.** If the native writer cannot match tier 1 for some table or
    setting, add a gate rule rather than documenting a new divergence.
 
@@ -463,7 +464,8 @@ observe it, not only in a code comment.
 Useful places to look when checking parity:
 
 - `CometIcebergWriteActionSuite` writes the same data through both writers into sibling tables and
-  compares rows, `readable_metrics` and partition paths.
+  compares rows, partition paths and the manifest metrics of each data file
+  (`manifestMetricsMismatches`).
 - iceberg-rust's own code, at the pinned revision. iceberg-rust makes different choices from
   iceberg-java in places that matter to the table's contents. For example, until
   [apache/iceberg-rust#3327](https://github.com/apache/iceberg-rust/pull/3327) it grouped
@@ -509,9 +511,10 @@ which the `parquet.*` classification test does not cover.
 When writing a native-write test:
 
 - **Assert that the native writer ran.** Every fallback is silent to the query, so a passing
-  comparison can mean both sides used iceberg-java. Use `assertNativeWriteEngages`, or collect
-  `CometIcebergWriteExec` from the captured plans. Enable the writer with `withNativeEnabled`, which
-  also turns on `localTableScan` so `INSERT ... VALUES` input runs in Comet.
+  comparison can mean both sides used iceberg-java. Use `assertNativeWriteEngages`, or
+  `assertSingleNativeCommit` when the test checks the rows another way. Enable the writer with
+  `withNativeEnabled`, which also turns on `localTableScan` so `INSERT ... VALUES` input runs in
+  Comet.
 - **Compare against iceberg-java, not against expected literals.** Write the same rows through the
   JVM writer into a sibling table and compare.
 - **Run plan-shape and transition changes with AQE off as well as on.** The suites run with AQE on
