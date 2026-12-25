@@ -46,7 +46,7 @@ import com.google.protobuf.ByteString
 import org.apache.comet.{CometConf, ConfigEntry}
 import org.apache.comet.DataTypeSupport.isComplexType
 import org.apache.comet.iceberg.{CometIcebergNativeScanMetadata, IcebergReflection}
-import org.apache.comet.objectstore.NativeConfig
+import org.apache.comet.objectstore.{AbfsAuthResolver, NativeConfig}
 import org.apache.comet.serde.{CometOperatorSerde, OperatorOuterClass}
 import org.apache.comet.serde.OperatorOuterClass.{Operator, SparkStructField}
 import org.apache.comet.serde.QueryPlanSerde.serializeDataType
@@ -652,6 +652,119 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
     }
 
     global.result() ++ promoted.result()
+  }
+
+  /**
+   * Renames the Hadoop ABFS authentication resolved for `uri` to iceberg-rust's `adls.*`
+   * properties, or returns why native cannot use it. The account is the first label of the host,
+   * so OneLake and sovereign-cloud hosts work. Mechanisms that run Java code per request (MSI,
+   * workload identity, custom providers) have no iceberg-rust equivalent and decline.
+   */
+  private[comet] def abfsToIcebergAdlsProperties(
+      uri: java.net.URI,
+      outcome: AbfsAuthResolver.Outcome): Either[String, Map[String, String]] = {
+    import AbfsAuthResolver.{Keys, Providers}
+    val host = Option(uri.getHost).getOrElse("")
+    val account = host.takeWhile(_ != '.')
+    val accountProps: Map[String, String] =
+      if (account.nonEmpty) Map("adls.account-name" -> account) else Map.empty
+    def unsupported(what: String): Either[String, Map[String, String]] =
+      scala.util.Left(s"Native Iceberg scan cannot use the ABFS authentication $what for $host")
+    outcome match {
+      case AbfsAuthResolver.Unconfigured => scala.util.Right(accountProps)
+      case AbfsAuthResolver.Resolved("SharedKey", _, values) =>
+        values
+          .get(Keys.ACCOUNT_KEY)
+          .map(key =>
+            scala.util.Right(accountProps + ("adls.account-key" -> key)): Either[
+              String,
+              Map[String, String]])
+          .getOrElse(unsupported("(SharedKey without an account key)"))
+      case AbfsAuthResolver.Resolved("SAS", _, values) =>
+        values
+          .get(Keys.SAS_FIXED_TOKEN)
+          .map(token =>
+            scala.util.Right(accountProps + ("adls.sas-token" -> token)): Either[
+              String,
+              Map[String, String]])
+          .getOrElse(unsupported("(SAS without a fixed token)"))
+      case AbfsAuthResolver.Resolved("OAuth", Some(Providers.CLIENT_CREDS), values) =>
+        (
+          values.get(Keys.CLIENT_ID),
+          values.get(Keys.CLIENT_SECRET),
+          values.get(Keys.CLIENT_ENDPOINT).flatMap(oauthEndpointParts)) match {
+          case (Some(id), Some(secret), Some((tenant, authorityHost))) =>
+            scala.util.Right(
+              accountProps ++ Map(
+                "adls.client-id" -> id,
+                "adls.client-secret" -> secret,
+                "adls.tenant-id" -> tenant,
+                "adls.authority-host" -> authorityHost))
+          case (_, _, None) => unsupported("(OAuth client endpoint without a tenant)")
+          case _ => unsupported("(OAuth client credentials are incomplete)")
+        }
+      case AbfsAuthResolver.Resolved(authType, provider, _) =>
+        unsupported(s"(auth type $authType${provider.map(" with provider " + _).getOrElse("")})")
+      case AbfsAuthResolver.Declined(authType, provider, _) =>
+        unsupported(s"(auth type $authType${provider.map(" with provider " + _).getOrElse("")})")
+      case AbfsAuthResolver.Failed(_, message) =>
+        scala.util.Left(s"Hadoop ABFS authentication failed on the driver for $host: $message")
+    }
+  }
+
+  /**
+   * Tenant id and authority host of an OAuth token endpoint, by the same rule as the native
+   * Parquet path's `oauth_endpoint_parts` (`azure.rs`): the tenant is the segment before the last
+   * `oauth2`, and segments before it stay in the authority host.
+   */
+  private[comet] def oauthEndpointParts(endpoint: String): Option[(String, String)] = {
+    val uri = scala.util.Try(new java.net.URI(endpoint.trim)).toOption
+    uri.flatMap { u =>
+      for {
+        scheme <- Option(u.getScheme).map(_.toLowerCase(java.util.Locale.ROOT))
+        if scheme == "http" || scheme == "https"
+        host <- Option(u.getHost).map(_.toLowerCase(java.util.Locale.ROOT))
+        if host.nonEmpty
+        segments = Option(u.getRawPath).filter(_.nonEmpty).getOrElse("/").split("/", -1).drop(1)
+        tenantAt = Some(segments.lastIndexOf("oauth2")).filter(_ > 0).map(_ - 1).getOrElse(0)
+        tenant <- segments.lift(tenantAt).filter(_.nonEmpty)
+      } yield {
+        val defaultPort = if (scheme == "https") 443 else 80
+        val port = if (u.getPort == -1 || u.getPort == defaultPort) "" else s":${u.getPort}"
+        val origin = s"$scheme://$host$port"
+        (tenant, (origin +: segments.take(tenantAt).toSeq).mkString("/"))
+      }
+    }
+  }
+
+  /** The `adls.*` keys iceberg-rust's `azdls_config_parse` reads, spelled exactly. */
+  private val icebergRustAdlsKeys: Set[String] = Set(
+    "adls.account-name",
+    "adls.account-key",
+    "adls.sas-token",
+    "adls.tenant-id",
+    "adls.client-id",
+    "adls.client-secret",
+    "adls.authority-host")
+
+  /**
+   * Why the FileIO properties cannot be honoured, or None. `ADLSFileIO` reads credentials under
+   * its own keys (`adls.sas-token.<account>`, `adls.connection-string.<account>`,
+   * `adls.auth.shared-key.account.*`), which iceberg-rust ignores, so a claimed scan would run
+   * under the executor's ambient identity. Key names only, never values.
+   */
+  private[comet] def untranslatedAdlsKeysReason(
+      fileIOProperties: Map[String, String]): Option[String] = {
+    val untranslated = fileIOProperties.keys
+      .filter(key => key.startsWith("adls.") && !icebergRustAdlsKeys.contains(key))
+      .toSeq
+      .sorted
+    if (untranslated.isEmpty) {
+      None
+    } else {
+      Some("Iceberg FileIO carries ADLS properties that Comet's native Iceberg reader does not " +
+        s"read (${untranslated.mkString(", ")}); only HadoopFileIO ABFS settings are translated")
+    }
   }
 
   /**
