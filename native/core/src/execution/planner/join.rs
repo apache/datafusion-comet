@@ -164,7 +164,7 @@ impl OperatorBuilder for HashJoinBuilder {
         // (which matches DataFusion's default), and swap_inputs would turn LeftAnti
         // into RightAnti, which DataFusion rejects with null_aware=true.
         if join.build_side == BuildSide::BuildLeft as i32 || join.null_aware_anti_join {
-            let hash_join = PhysicalPlanner::apply_join_dynamic_filter(
+            let hash_join = planner.apply_join_dynamic_filter(
                 hash_join,
                 join.dynamic_filter_enabled && !join.null_aware_anti_join,
                 planner.session_ctx.copied_config().options(),
@@ -181,7 +181,7 @@ impl OperatorBuilder for HashJoinBuilder {
             ))
         } else {
             let swapped_hash_join = hash_join.as_ref().swap_inputs(PartitionMode::Partitioned)?;
-            let swapped_hash_join = PhysicalPlanner::apply_join_dynamic_filter(
+            let swapped_hash_join = planner.apply_join_dynamic_filter(
                 swapped_hash_join,
                 join.dynamic_filter_enabled,
                 planner.session_ctx.copied_config().options(),
@@ -704,6 +704,7 @@ impl PhysicalPlanner {
     /// Attach after choosing the final build side, including the projection emitted
     /// by `swap_inputs`, without running DataFusion's physical optimizer.
     pub(crate) fn apply_join_dynamic_filter(
+        &self,
         plan: Arc<dyn ExecutionPlan>,
         enabled: bool,
         config: &ConfigOptions,
@@ -713,7 +714,7 @@ impl PhysicalPlanner {
         }
         if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
             let child =
-                Self::apply_join_dynamic_filter(Arc::clone(projection.input()), enabled, config)?;
+                self.apply_join_dynamic_filter(Arc::clone(projection.input()), enabled, config)?;
             return if !Arc::ptr_eq(&child, projection.input()) {
                 Ok(plan.replace_children(
                     vec![child],
@@ -731,7 +732,9 @@ impl PhysicalPlanner {
             return Ok(plan);
         };
         match DynamicFilterJoinExec::try_new(join, config)? {
-            Some(wrapper) => Ok(Arc::new(wrapper)),
+            Some(wrapper) => Ok(Arc::new(
+                wrapper.with_merge_filtering(self.allow_merge_filtering),
+            )),
             None => Ok(plan),
         }
     }

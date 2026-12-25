@@ -823,11 +823,13 @@ object CometConf extends ShimCometConf {
     conf(s"$COMET_EXEC_CONFIG_PREFIX.join.dynamicFilter.enabled")
       .category(CATEGORY_EXEC)
       .doc("Experimental opt-in: use a completed Comet hash join build's key domain to prune " +
-        "eligible row groups in native Parquet scans and filter probe batches before the hash " +
-        "probe. Supports inner joins with one direct signed integer key and one DataFusion " +
-        "partition per input, including both Spark build sides. The probe filter remains " +
-        "active when reader pruning is unavailable. Unsupported joins retain their existing " +
-        "execution path. Filters do not cross Spark exchanges or JVM/Arrow boundaries.")
+        "eligible row groups in native Parquet scans, filter probe batches before the hash " +
+        "probe, and filter eligible intermediate joins on the probe path (including before the " +
+        "sorts of an inner sort-merge join below a native shuffle write). Supports inner joins " +
+        "with one direct signed integer key and one DataFusion partition per input, including " +
+        "both Spark build sides. The probe filter remains active when reader pruning is " +
+        "unavailable. Unsupported joins retain their existing execution path. Filters do not " +
+        "cross Spark exchanges or JVM/Arrow boundaries.")
       .booleanConf
       .createWithDefault(false)
 

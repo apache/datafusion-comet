@@ -161,11 +161,15 @@ eligibility and reader restrictions.
 | `dynamic_filter_early_rows_pruned`     | Rows rejected there before the intermediate join does its probe work.                                         |
 | `dynamic_filter_early_rows_bypassed`   | Rows passed through while early filtering is inactive or has stopped after two nonempty all-matching batches. |
 | `dynamic_filter_early_eval_time`       | Time evaluating that early filter.                                                                            |
+| `dynamic_filter_merge_rows_evaluated`  | Buffered rows of an intermediate sort-merge join evaluated by the streamed-side upper bound.                  |
+| `dynamic_filter_merge_rows_pruned`     | Buffered sort-merge rows rejected before sorting.                                                             |
+| `dynamic_filter_merge_rows_bypassed`   | Buffered sort-merge rows passed through while the merge bound is inactive.                                    |
+| `dynamic_filter_merge_eval_time`       | Time evaluating that sort-merge bound filter.                                                                 |
 
 See [early filtering in join chains](tuning/operators.md#early-filtering-in-join-chains)
 for placement and adaptive bypass behavior.
 
-The row counters measure residual filtering of decoded probe batches. They exclude rows skipped
+The row counters measure residual filtering of decoded probe or buffered batches. They exclude rows skipped
 by the reader. An attached filter does not guarantee that any row groups are pruned: compare the
 probe scan's `bytes_scanned` and `row_groups_pruned_statistics` with filtering disabled to assess
 reader savings. Existing join, scan, and intervening filter metrics retain their own meanings.

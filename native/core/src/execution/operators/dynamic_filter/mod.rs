@@ -86,6 +86,8 @@ pub(crate) struct DynamicFilterExec {
     metrics: ExecutionPlanMetricsSet,
     metric_prefix: &'static str,
     adaptive: bool,
+    preserve_nonempty: bool,
+    merge_bound: Option<early::MergeBound>,
 }
 
 impl DynamicFilterExec {
@@ -101,6 +103,8 @@ impl DynamicFilterExec {
             metrics,
             metric_prefix,
             adaptive: false,
+            preserve_nonempty: false,
+            merge_bound: None,
         }
     }
 
@@ -173,6 +177,7 @@ impl ExecutionPlan for DynamicFilterExec {
         Ok(Arc::new(Self {
             input: children.remove(0),
             metrics: ExecutionPlanMetricsSet::new(),
+            merge_bound: None,
             ..self.as_ref().clone()
         }))
     }
@@ -188,6 +193,7 @@ impl ExecutionPlan for DynamicFilterExec {
         Ok(Arc::new(Self {
             predicate,
             metrics: ExecutionPlanMetricsSet::new(),
+            merge_bound: None,
             ..self.as_ref().clone()
         }))
     }
@@ -227,10 +233,17 @@ impl ExecutionPlan for DynamicFilterExec {
         // pruning, but the final consumer preserves correctness. Resampling and
         // ratio thresholds would need workload evidence before adding more policy.
         // Keep this decision per stream; an inactive TRUE placeholder is not a sample.
+        // An inner merge join never polls the buffered sort if its streamed
+        // side is empty. Keep one otherwise rejected
+        // row if necessary so the sort still reports input errors. The final
+        // hash join checks that row like any other false positive.
+        let mut preserve_nonempty = self.preserve_nonempty;
         let adaptive = self.adaptive;
         let mut unselective_batches = 0;
         let stream = input.map(move |batch| {
             let batch = batch?;
+            let retain_one = preserve_nonempty && batch.num_rows() != 0;
+            preserve_nonempty &= batch.num_rows() == 0;
             if adaptive && unselective_batches >= 2 {
                 bypassed.add(batch.num_rows());
                 return Ok(batch);
@@ -252,11 +265,15 @@ impl ExecutionPlan for DynamicFilterExec {
                         unselective_batches = 0;
                     }
                     evaluated.add(batch.num_rows());
-                    pruned.add(batch.num_rows());
-                    Ok(batch.slice(0, 0))
+                    let kept = usize::from(retain_one);
+                    pruned.add(batch.num_rows() - kept);
+                    Ok(batch.slice(0, kept))
                 }
                 ColumnarValue::Array(mask) => {
-                    let filtered = filter_record_batch(&batch, as_boolean_array(&mask)?)?;
+                    let mut filtered = filter_record_batch(&batch, as_boolean_array(&mask)?)?;
+                    if retain_one && filtered.num_rows() == 0 {
+                        filtered = batch.slice(0, 1);
+                    }
                     if adaptive && batch.num_rows() > 0 {
                         unselective_batches = if filtered.num_rows() == batch.num_rows() {
                             unselective_batches + 1
@@ -273,10 +290,12 @@ impl ExecutionPlan for DynamicFilterExec {
         });
         // Return even empty batches. Each poll consumes at most one input batch,
         // so a selective filter cannot drain a ready input in an unbounded loop.
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            self.schema(),
-            stream,
-        )))
+        let stream: SendableRecordBatchStream =
+            Box::pin(RecordBatchStreamAdapter::new(self.schema(), stream));
+        Ok(match &self.merge_bound {
+            Some(bound) => bound.track(stream),
+            None => stream,
+        })
     }
 
     fn metrics(&self) -> Option<MetricsSet> {

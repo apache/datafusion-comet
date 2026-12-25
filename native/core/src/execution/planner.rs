@@ -213,6 +213,11 @@ pub struct PhysicalPlanner {
     /// Whether a boundary that would cast a timestamp's timezone label to the declared one fails
     /// instead. Test-only; see `spark.comet.testing.strictTimestampLabels.enabled`.
     strict_timestamp_labels: bool,
+    /// Whether a boundary above this subtree (currently a `ShuffleWriter`) guarantees the subtree
+    /// is drained to completion, with no intervening limit, sample, or sort-merge join. External
+    /// callers such as a root `LIMIT` or `take` can stop reading a plan root early, so this starts
+    /// `false`.
+    allow_merge_filtering: bool,
 }
 
 impl Default for PhysicalPlanner {
@@ -235,6 +240,7 @@ impl PhysicalPlanner {
             output_stream: None,
             float_operands: FloatOperands::Normalize,
             strict_timestamp_labels: false,
+            allow_merge_filtering: false,
         }
     }
 
@@ -1630,6 +1636,28 @@ impl PhysicalPlanner {
         inputs: &mut Vec<Arc<Global<JObject<'static>>>>,
         partition_count: usize,
     ) -> PlanCreationResult {
+        // Pre-sort merge filtering can change which rows land in the first batch. Only allow it
+        // inside a subtree whose output is drained to completion (a native shuffle write), with no
+        // intervening limit, sample, or enclosing sort-merge join.
+        let child_allow_merge = match spark_plan.op_struct.as_ref() {
+            Some(OpStruct::ShuffleWriter(_)) => true,
+            Some(
+                OpStruct::Limit(_)
+                | OpStruct::SortMergeJoin(_)
+                | OpStruct::WindowGroupLimit(_)
+                | OpStruct::Sample(_)
+                | OpStruct::Sort(spark_operator::Sort { fetch: Some(_), .. }),
+            ) => false,
+            _ => self.allow_merge_filtering,
+        };
+        if child_allow_merge != self.allow_merge_filtering {
+            return Self {
+                allow_merge_filtering: child_allow_merge,
+                ..self.clone()
+            }
+            .create_plan(spark_plan, inputs, partition_count);
+        }
+
         // Try to use the modular registry first - this automatically handles any registered operator types
         if OperatorRegistry::global().can_handle(spark_plan) {
             return OperatorRegistry::global().create_plan(

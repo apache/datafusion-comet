@@ -328,12 +328,13 @@ async fn completed_build_filters_both_sides_and_session_inlist_settings() {
                     let build = input(build_values.clone(), &key_type, 1);
                     let probe = input((-100..=100).map(Some).chain([None]).collect(), &key_type, 0);
                     let plain = join(Arc::clone(&build), Arc::clone(&probe), swap);
-                    let attached = PhysicalPlanner::apply_join_dynamic_filter(
-                        join(build, probe, swap),
-                        true,
-                        session.copied_config().options(),
-                    )
-                    .unwrap();
+                    let attached = PhysicalPlanner::default()
+                        .apply_join_dynamic_filter(
+                            join(build, probe, swap),
+                            true,
+                            session.copied_config().options(),
+                        )
+                        .unwrap();
                     let native_join =
                         if let Some(projection) = attached.downcast_ref::<ProjectionExec>() {
                             projection.input()
@@ -383,8 +384,9 @@ fn plain_join() -> HashJoinExec {
 
 fn assert_skipped(join: HashJoinExec, config: &ConfigOptions) {
     let plain: Arc<dyn ExecutionPlan> = Arc::new(join);
-    let attached =
-        PhysicalPlanner::apply_join_dynamic_filter(Arc::clone(&plain), true, config).unwrap();
+    let attached = PhysicalPlanner::default()
+        .apply_join_dynamic_filter(Arc::clone(&plain), true, config)
+        .unwrap();
     assert!(
         Arc::ptr_eq(&plain, &attached),
         "fallback must preserve the original plan"
@@ -473,12 +475,9 @@ fn skips_unsupported_keys_and_multiple_native_partitions() {
             input(vec![Some(10)], &key_type, 0),
             false,
         );
-        let same = PhysicalPlanner::apply_join_dynamic_filter(
-            Arc::clone(&plan),
-            true,
-            &ConfigOptions::default(),
-        )
-        .unwrap();
+        let same = PhysicalPlanner::default()
+            .apply_join_dynamic_filter(Arc::clone(&plan), true, &ConfigOptions::default())
+            .unwrap();
         assert!(Arc::ptr_eq(&plan, &same));
     }
     let plain = plain_join();
@@ -538,12 +537,9 @@ async fn independent_attempts_do_not_share_build_domains() {
             input(vec![Some(5), Some(90)], &DataType::Int32, 0),
             false,
         );
-        let attached = PhysicalPlanner::apply_join_dynamic_filter(
-            plan,
-            true,
-            session.copied_config().options(),
-        )
-        .unwrap();
+        let attached = PhysicalPlanner::default()
+            .apply_join_dynamic_filter(plan, true, session.copied_config().options())
+            .unwrap();
         let output = collect(Arc::clone(&attached), session.task_ctx())
             .await
             .unwrap();
@@ -928,12 +924,13 @@ async fn reader_filter_does_not_cross_fetch_limits() {
             .unwrap()]);
             let join = single_key_join_plans(build, probe, PartitionMode::Partitioned);
             let plan: Arc<dyn ExecutionPlan> = if enabled {
-                PhysicalPlanner::apply_join_dynamic_filter(
-                    Arc::new(join),
-                    true,
-                    session.copied_config().options(),
-                )
-                .unwrap()
+                PhysicalPlanner::default()
+                    .apply_join_dynamic_filter(
+                        Arc::new(join),
+                        true,
+                        session.copied_config().options(),
+                    )
+                    .unwrap()
             } else {
                 Arc::new(join)
             };
@@ -991,12 +988,9 @@ async fn reader_filter_does_not_cross_seeded_rand_probe_filter() {
             PartitionMode::Partitioned,
         );
         let plan: Arc<dyn ExecutionPlan> = if enabled {
-            PhysicalPlanner::apply_join_dynamic_filter(
-                Arc::new(join),
-                true,
-                session.copied_config().options(),
-            )
-            .unwrap()
+            PhysicalPlanner::default()
+                .apply_join_dynamic_filter(Arc::new(join), true, session.copied_config().options())
+                .unwrap()
         } else {
             Arc::new(join)
         };
@@ -1078,12 +1072,9 @@ async fn run_parquet_join(values: Vec<i32>, enabled: bool) -> (usize, usize, usi
     let probe = Arc::clone(&filter) as Arc<dyn ExecutionPlan>;
     let join = single_key_join_plans(two_batch_build(), probe, PartitionMode::Partitioned);
     let plan: Arc<dyn ExecutionPlan> = if enabled {
-        PhysicalPlanner::apply_join_dynamic_filter(
-            Arc::new(join),
-            true,
-            session.copied_config().options(),
-        )
-        .unwrap()
+        PhysicalPlanner::default()
+            .apply_join_dynamic_filter(Arc::new(join), true, session.copied_config().options())
+            .unwrap()
     } else {
         Arc::new(join)
     };
@@ -1805,12 +1796,13 @@ async fn early_filter_does_not_hide_computed_projection_errors() {
     ));
     let outer = chain_join(input(vec![Some(2)], &DataType::Int32, 0), projection, 0, 1);
     for enabled in [false, true] {
-        let plan = PhysicalPlanner::apply_join_dynamic_filter(
-            Arc::new(outer.builder().reset_state().build().unwrap()),
-            enabled,
-            ctx.copied_config().options(),
-        )
-        .unwrap();
+        let plan = PhysicalPlanner::default()
+            .apply_join_dynamic_filter(
+                Arc::new(outer.builder().reset_state().build().unwrap()),
+                enabled,
+                ctx.copied_config().options(),
+            )
+            .unwrap();
         let error = collect(plan, ctx.task_ctx()).await.unwrap_err();
         assert!(error.to_string().to_lowercase().contains("zero"), "{error}");
     }
@@ -1835,7 +1827,7 @@ fn early_filter_stops_at_build_columns_and_join_residuals() {
     ));
     assert!(Arc::ptr_eq(
         &wrapped,
-        &place_early_filter(&wrapped, predicate, &metrics).unwrap()
+        &place_early_filter(&wrapped, predicate, &metrics, true).unwrap()
     ));
     let filtered = inner
         .builder()
@@ -1857,7 +1849,7 @@ fn early_filter_stops_at_build_columns_and_join_residuals() {
     ));
     assert!(Arc::ptr_eq(
         &wrapped,
-        &place_early_filter(&wrapped, predicate, &metrics).unwrap()
+        &place_early_filter(&wrapped, predicate, &metrics, true).unwrap()
     ));
 }
 
@@ -2012,6 +2004,937 @@ fn early_filter_stops_at_intermediate_join_fetch() {
     ));
     assert!(Arc::ptr_eq(
         &wrapped,
-        &place_early_filter(&wrapped, predicate, &ExecutionPlanMetricsSet::new()).unwrap()
+        &place_early_filter(&wrapped, predicate, &ExecutionPlanMetricsSet::new(), true).unwrap()
     ));
+}
+
+mod filtered_merge {
+    use super::*;
+    use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+    use datafusion::physical_plan::joins::{utils::JoinFilter, SortMergeJoinExec};
+    use datafusion::physical_plan::sorts::sort::SortExec;
+    use datafusion_comet_spark_expr::{Cast, EvalMode, SparkCastOptions};
+
+    fn sorted() -> Arc<dyn ExecutionPlan> {
+        Arc::new(SortExec::new(
+            LexOrdering::from([PhysicalSortExpr::new_default(Arc::new(Column::new(
+                "key", 0,
+            )))]),
+            input(
+                vec![Some(1), Some(1), Some(1), Some(2), None],
+                &DataType::Int32,
+                0,
+            ),
+        ))
+    }
+    fn residual(widen: bool, divide: bool) -> JoinFilter {
+        let l = Arc::new(Column::new("l", 0)) as Arc<dyn PhysicalExpr>;
+        let r = Arc::new(Column::new("r", 1)) as Arc<dyn PhysicalExpr>;
+        let operand = |e: Arc<dyn PhysicalExpr>| -> Arc<dyn PhysicalExpr> {
+            if widen {
+                Arc::new(Cast::new(
+                    e,
+                    DataType::Int64,
+                    SparkCastOptions::new_without_timezone(EvalMode::Ansi),
+                    None,
+                    None,
+                ))
+            } else {
+                e
+            }
+        };
+        let rhs = if divide {
+            Arc::new(BinaryExpr::new(Arc::clone(&r), Operator::Divide, l)) as Arc<dyn PhysicalExpr>
+        } else {
+            l
+        };
+        JoinFilter::new(
+            Arc::new(BinaryExpr::new(operand(r), Operator::Lt, operand(rhs))),
+            JoinFilter::build_column_indices(vec![1], vec![1]),
+            Arc::new(Schema::new(vec![
+                Field::new("l", DataType::Int32, false),
+                Field::new("r", DataType::Int32, false),
+            ])),
+        )
+    }
+    fn merge(
+        kind: JoinType,
+        right: Arc<dyn ExecutionPlan>,
+        filter: Option<JoinFilter>,
+    ) -> SortMergeJoinExec {
+        let right_key = Arc::new(Column::new(right.schema().field(0).name(), 0));
+        SortMergeJoinExec::try_new(
+            sorted(),
+            right,
+            vec![(Arc::new(Column::new("key", 0)), right_key)],
+            filter,
+            kind,
+            vec![Default::default()],
+            NullEquality::NullEqualsNothing,
+        )
+        .unwrap()
+        .with_projection(Some(vec![1, 3]))
+        .unwrap()
+    }
+    fn wrap(join: HashJoinExec) -> Arc<dyn ExecutionPlan> {
+        Arc::new(
+            DynamicFilterJoinExec::try_new(&join, &ConfigOptions::default())
+                .unwrap()
+                .unwrap()
+                .with_merge_filtering(true),
+        )
+    }
+    fn quantities(values: ArrayRef) -> Arc<dyn ExecutionPlan> {
+        let keys = Arc::new(Int32Array::from(vec![1; values.len()])) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("item", keys), ("quantity", values)]).unwrap();
+        Arc::new(SortExec::new(
+            LexOrdering::from([PhysicalSortExpr::new_default(Arc::new(Column::new(
+                "item", 0,
+            )))]),
+            memory_exec(vec![
+                batch.slice(0, 2),
+                batch.slice(2, batch.num_rows() - 2),
+            ]),
+        ))
+    }
+
+    #[tokio::test]
+    async fn buffered_sort_uses_only_the_complete_widened_quantity_bound() {
+        let ctx = SessionContext::new();
+        for (last, sorted_rows, matches) in [
+            (Some(4_i64), 3, 6),
+            (Some(i64::from(i32::MAX) + 1), 5, 8),
+            (None, 5, 0),
+        ] {
+            let first = last.map(|_| 1);
+            let left = quantities(Arc::new(Int64Array::from(vec![first, None, last, last])));
+            let right = quantities(Arc::new(Int32Array::from(vec![
+                Some(1),
+                Some(3),
+                Some(4),
+                None,
+                Some(3),
+            ])));
+            let inv = Arc::new(Cast::new(
+                Arc::new(Column::new("inventory", 1)),
+                DataType::Int64,
+                SparkCastOptions::new_without_timezone(EvalMode::Ansi),
+                None,
+                None,
+            ));
+            let filter = JoinFilter::new(
+                Arc::new(BinaryExpr::new(
+                    inv,
+                    Operator::Lt,
+                    Arc::new(Column::new("sales", 0)),
+                )),
+                JoinFilter::build_column_indices(vec![1], vec![1]),
+                Arc::new(Schema::new(vec![
+                    Field::new("sales", DataType::Int64, true),
+                    Field::new("inventory", DataType::Int32, true),
+                ])),
+            );
+            let key = || Arc::new(Column::new("item", 0)) as Arc<dyn PhysicalExpr>;
+            let join = SortMergeJoinExec::try_new(
+                left,
+                Arc::clone(&right),
+                vec![(key(), key())],
+                Some(filter),
+                JoinType::Inner,
+                vec![Default::default()],
+                NullEquality::NullEqualsNothing,
+            )
+            .unwrap();
+            let outer = chain_join(
+                input(vec![Some(1)], &DataType::Int32, 0),
+                Arc::new(join),
+                0,
+                0,
+            );
+            let expected = collect(
+                Arc::new(outer.builder().reset_state().build().unwrap()),
+                ctx.task_ctx(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(row_count(&expected), matches);
+            let wrapped = wrap(outer);
+            let result = collect(Arc::clone(&wrapped), ctx.task_ctx()).await.unwrap();
+            assert_eq!(
+                batches_to_sort_string(&result),
+                batches_to_sort_string(&expected)
+            );
+            assert_eq!(
+                right.metrics().unwrap().output_rows(),
+                Some(5 + sorted_rows)
+            );
+            assert_eq!(
+                metric(&wrapped, "dynamic_filter_merge_rows_pruned"),
+                5 - sorted_rows
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_probes_publish_separate_bounds_only_at_eof() {
+        use super::super::super::early::place_early_filter;
+        use futures::TryStreamExt;
+
+        let ctx = SessionContext::new();
+        let template = Arc::new(merge(
+            JoinType::Inner,
+            sorted(),
+            Some(residual(false, false)),
+        )) as Arc<dyn ExecutionPlan>;
+        let runtime = |limit: i32| {
+            let key = Arc::new(Column::new("payload", 0)) as Arc<dyn PhysicalExpr>;
+            let predicate = Arc::new(DynamicFilterPhysicalExpr::new(
+                vec![Arc::clone(&key)],
+                lit(true),
+            ));
+            predicate
+                .update(Arc::new(BinaryExpr::new(key, Operator::Eq, lit(limit))))
+                .unwrap();
+            let plan = place_early_filter(
+                &template,
+                Arc::clone(&predicate),
+                &ExecutionPlanMetricsSet::new(),
+                true,
+            )
+            .unwrap();
+            let join = plan.downcast_ref::<SortMergeJoinExec>().unwrap();
+            let input = join.left().downcast_ref::<SortExec>().unwrap().input();
+            (
+                input.execute(0, ctx.task_ctx()).unwrap(),
+                Arc::clone(join.right()),
+                predicate,
+            )
+        };
+        let (mut first, a, _) = runtime(2_i32);
+        let (mut second, b, _) = runtime(4_i32);
+        // The first batch holds the protected payload 0. Its partial maximum
+        // cannot rule out any buffered row, even if another probe finishes.
+        assert_eq!(second.try_next().await.unwrap().unwrap().num_rows(), 1);
+        while first.try_next().await.unwrap().is_some() {}
+        assert_eq!(row_count(&collect(a, ctx.task_ctx()).await.unwrap()), 2);
+        assert_eq!(
+            row_count(&collect(Arc::clone(&b), ctx.task_ctx()).await.unwrap()),
+            5
+        );
+        while second.try_next().await.unwrap().is_some() {}
+        assert_eq!(row_count(&collect(b, ctx.task_ctx()).await.unwrap()), 4);
+
+        let (mut failed, right, predicate) = runtime(2);
+        assert!(failed.try_next().await.unwrap().is_some());
+        predicate.update(lit(1i32)).unwrap();
+        assert!(failed.try_next().await.is_err());
+        assert_eq!(row_count(&collect(right, ctx.task_ctx()).await.unwrap()), 5);
+    }
+
+    #[tokio::test]
+    async fn reversed_comparison_does_not_apply_an_upper_bound() {
+        let ctx = SessionContext::new();
+        let filter = residual(false, false);
+        let reversed = JoinFilter::new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("l", 0)),
+                Operator::Lt,
+                Arc::new(Column::new("r", 1)),
+            )),
+            filter.column_indices().to_vec(),
+            Arc::clone(filter.schema()),
+        );
+        let right = sorted();
+        let join = merge(JoinType::Inner, Arc::clone(&right), Some(reversed));
+        let dim = input(vec![Some(0)], &DataType::Int32, 0);
+        let wrapped = wrap(chain_join(dim, Arc::new(join), 0, 0));
+        assert_eq!(
+            row_count(&collect(wrapped, ctx.task_ctx()).await.unwrap()),
+            2
+        );
+        assert_eq!(right.metrics().unwrap().output_rows(), Some(5));
+    }
+
+    #[tokio::test]
+    async fn preserves_multiplicity_and_merge_metrics() {
+        let ctx = SessionContext::new();
+        let inner = Arc::new(merge(
+            JoinType::Inner,
+            sorted(),
+            Some(residual(false, false)),
+        )) as Arc<dyn ExecutionPlan>;
+        let dim = input(vec![Some(2), Some(2), None], &DataType::Int32, 0);
+        let outer = chain_join(dim, Arc::clone(&inner), 0, 0);
+        let expected = collect(
+            Arc::new(outer.builder().reset_state().build().unwrap()),
+            ctx.task_ctx(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(row_count(&expected), 4);
+        let baseline = inner.metrics().unwrap().output_rows().unwrap();
+        assert_eq!(baseline, 3);
+        let wrapped = wrap(outer);
+        for n in 1..=2 {
+            let actual = collect(Arc::clone(&wrapped), ctx.task_ctx()).await.unwrap();
+            assert_eq!(
+                batches_to_sort_string(&actual),
+                batches_to_sort_string(&expected)
+            );
+            assert_eq!(
+                inner.metrics().unwrap().output_rows().unwrap(),
+                baseline + 2 * n
+            );
+            // The first input batch has no match. Keep one row to force
+            // the buffered sort to run, then retain payload 2 in batch two.
+            assert_eq!(metric(&wrapped, "dynamic_filter_early_rows_pruned"), 3 * n);
+            let sort = inner.downcast_ref::<SortMergeJoinExec>().unwrap().left();
+            assert_eq!(sort.metrics().unwrap().output_rows(), Some(5 + 2 * n));
+            let right = inner.downcast_ref::<SortMergeJoinExec>().unwrap().right();
+            assert_eq!(right.metrics().unwrap().output_rows(), Some(5 + 2 * n));
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_sort_filter_checks_late_batches_after_two_small_matches() {
+        let ctx = SessionContext::new();
+        let inner = Arc::new(merge(
+            JoinType::Inner,
+            sorted(),
+            Some(residual(false, false)),
+        )) as Arc<dyn ExecutionPlan>;
+        // Payloads 0..3 fill two matching batches. Only the last batch is rejected.
+        let dim = input((0..4).map(Some).collect(), &DataType::Int32, 0);
+        let outer = wrap(chain_join(dim, Arc::clone(&inner), 0, 0));
+        let out = collect(Arc::clone(&outer), ctx.task_ctx()).await.unwrap();
+        assert_eq!(row_count(&out), 3);
+        let sort = inner.downcast_ref::<SortMergeJoinExec>().unwrap().left();
+        assert_eq!(sort.metrics().unwrap().output_rows(), Some(4));
+        assert_eq!(metric(&outer, "dynamic_filter_early_rows_pruned"), 1);
+    }
+
+    #[tokio::test]
+    async fn stacks_ancestor_filters_across_a_widening_comparison() {
+        let ctx = SessionContext::new();
+        // A retained payload of 1 produces an extra merge match, which
+        // the downstream hash join must reject. Payload 0 produces none.
+        for (first_payload, merge_rows) in [(0, 2), (1, 3)] {
+            let inner = Arc::new(merge(
+                JoinType::Inner,
+                sorted(),
+                Some(residual(true, false)),
+            )) as Arc<dyn ExecutionPlan>;
+            let first = wrap(chain_join(
+                input(vec![Some(2), Some(3)], &DataType::Int32, 0),
+                Arc::clone(&inner),
+                0,
+                0,
+            ));
+            let outer = wrap(chain_join(
+                input(
+                    vec![Some(first_payload), Some(2), Some(4)],
+                    &DataType::Int32,
+                    0,
+                ),
+                first,
+                0,
+                2,
+            ));
+            let out = collect(outer, ctx.task_ctx()).await.unwrap();
+            assert_eq!(row_count(&out), 2);
+            let sort = inner.downcast_ref::<SortMergeJoinExec>().unwrap().left();
+            assert_eq!(sort.metrics().unwrap().output_rows(), Some(2));
+            assert_eq!(inner.metrics().unwrap().output_rows().unwrap(), merge_rows);
+            // The first filter admits 4, the second drops it. The bound
+            // computed over the first filter's superset must still be safe.
+            let right = inner.downcast_ref::<SortMergeJoinExec>().unwrap().right();
+            assert_eq!(right.metrics().unwrap().output_rows(), Some(4));
+        }
+    }
+    #[tokio::test]
+    async fn disjoint_domain_preserves_buffered_scan_errors() {
+        let ctx = SessionContext::new();
+        for enabled in [false, true] {
+            use crate::execution::operators::{scan::InputBatch, ScanExec};
+            use crate::execution::planner::TEST_EXEC_CONTEXT_ID;
+            use arrow::array::TimestampMicrosecondArray;
+            use arrow::datatypes::TimeUnit;
+            let mut scan = ScanExec::new(
+                TEST_EXEC_CONTEXT_ID,
+                None,
+                "smj-right",
+                vec![
+                    DataType::Int32,
+                    DataType::Int32,
+                    DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                ],
+            )
+            .unwrap()
+            .with_strict_timestamp_labels(true);
+            scan.set_input_batch(InputBatch::new(
+                vec![
+                    Arc::new(Int32Array::from(vec![1])),
+                    Arc::new(Int32Array::from(vec![0])),
+                    Arc::new(TimestampMicrosecondArray::from(vec![1_i64]).with_timezone("Etc/UTC")),
+                ],
+                Some(1),
+            ));
+            let right = Arc::new(SortExec::new(
+                LexOrdering::from([PhysicalSortExpr::new_default(Arc::new(Column::new(
+                    "col_0", 0,
+                )))]),
+                Arc::new(scan),
+            ));
+
+            let plan = Arc::new(merge(JoinType::Inner, right, Some(residual(false, false))));
+            let outer = chain_join(input(vec![Some(99)], &DataType::Int32, 0), plan, 0, 0);
+            let tested: Arc<dyn ExecutionPlan> = if enabled {
+                wrap(outer)
+            } else {
+                Arc::new(outer)
+            };
+            let err = collect(tested, ctx.task_ctx())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("smj-right"), "{err}");
+        }
+    }
+    #[tokio::test]
+    async fn never_skips_a_fallible_residual() {
+        let ctx = SessionContext::new();
+        for enabled in [false, true] {
+            let plan = Arc::new(merge(
+                JoinType::Inner,
+                sorted(),
+                Some(residual(false, true)),
+            ));
+            let outer = chain_join(input(vec![Some(1)], &DataType::Int32, 0), plan, 0, 0);
+            let tested: Arc<dyn ExecutionPlan> = if enabled {
+                wrap(outer)
+            } else {
+                Arc::new(outer)
+            };
+            let err = collect(tested, ctx.task_ctx())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.to_lowercase().contains("zero"), "{err}");
+        }
+    }
+    #[test]
+    fn respects_merge_boundaries() {
+        let safe = || Some(residual(false, false));
+        let limited = Arc::new(
+            sorted()
+                .downcast_ref::<SortExec>()
+                .unwrap()
+                .clone()
+                .with_fetch(Some(1)),
+        );
+        let sort = sorted();
+        let sort = sort.downcast_ref::<SortExec>().unwrap();
+        let ordered = sort
+            .input()
+            .downcast_ref::<DataSourceExec>()
+            .unwrap()
+            .data_source()
+            .downcast_ref::<MemorySourceConfig>()
+            .unwrap()
+            .clone()
+            .try_with_sort_information(vec![sort.expr().clone()])
+            .unwrap();
+        let passthrough = Arc::new(SortExec::new(
+            sort.expr().clone(),
+            DataSourceExec::from_data_source(ordered),
+        ));
+        let mut null_safe = merge(JoinType::Inner, sorted(), safe());
+        null_safe.null_equality = NullEquality::NullEqualsNull;
+        let mut multiple = merge(JoinType::Inner, sorted(), safe());
+        multiple.on.push(multiple.on[0].clone());
+        for (join, index) in [
+            (null_safe, 0),
+            (multiple, 0),
+            (merge(JoinType::Inner, passthrough, safe()), 0),
+            (merge(JoinType::Inner, sorted(), safe()), 1),
+            (merge(JoinType::Left, sorted(), safe()), 0),
+            (merge(JoinType::Inner, sorted(), None), 0),
+            (merge(JoinType::Inner, limited, safe()), 0),
+            (
+                merge(JoinType::Inner, sorted(), Some(residual(false, true))),
+                0,
+            ),
+        ] {
+            let plan = Arc::new(join) as Arc<dyn ExecutionPlan>;
+            let pred = Arc::new(DynamicFilterPhysicalExpr::new(
+                vec![Arc::new(Column::new("payload", index))],
+                lit(true),
+            ));
+            let result =
+                place_early_filter(&plan, pred, &ExecutionPlanMetricsSet::new(), true).unwrap();
+            assert!(Arc::ptr_eq(&plan, &result));
+        }
+    }
+
+    #[test]
+    fn rejects_residuals_other_than_a_strict_integer_comparison() {
+        let l = Arc::new(Column::new("l", 0)) as Arc<dyn PhysicalExpr>;
+        let r = Arc::new(Column::new("r", 1)) as Arc<dyn PhysicalExpr>;
+        let to_double = |e: &Arc<dyn PhysicalExpr>| -> Arc<dyn PhysicalExpr> {
+            Arc::new(Cast::new(
+                Arc::clone(e),
+                DataType::Float64,
+                SparkCastOptions::new_without_timezone(EvalMode::Ansi),
+                None,
+                None,
+            ))
+        };
+        let strict = Arc::new(BinaryExpr::new(
+            Arc::clone(&r),
+            Operator::Lt,
+            Arc::clone(&l),
+        )) as Arc<dyn PhysicalExpr>;
+        let place = |expression: Arc<dyn PhysicalExpr>| {
+            let filter = JoinFilter::new(
+                expression,
+                JoinFilter::build_column_indices(vec![1], vec![1]),
+                Arc::new(Schema::new(vec![
+                    Field::new("l", DataType::Int32, false),
+                    Field::new("r", DataType::Int32, false),
+                ])),
+            );
+            let plan =
+                Arc::new(merge(JoinType::Inner, sorted(), Some(filter))) as Arc<dyn ExecutionPlan>;
+            let pred = Arc::new(DynamicFilterPhysicalExpr::new(
+                vec![Arc::new(Column::new("payload", 0))],
+                lit(true),
+            ));
+            let result =
+                place_early_filter(&plan, pred, &ExecutionPlanMetricsSet::new(), true).unwrap();
+            Arc::ptr_eq(&plan, &result)
+        };
+        assert!(!place(Arc::clone(&strict)));
+        for expression in [
+            Arc::new(BinaryExpr::new(
+                Arc::clone(&r),
+                Operator::LtEq,
+                Arc::clone(&l),
+            )) as Arc<dyn PhysicalExpr>,
+            Arc::new(BinaryExpr::new(
+                Arc::clone(&strict),
+                Operator::Or,
+                Arc::clone(&strict),
+            )),
+            Arc::new(BinaryExpr::new(to_double(&r), Operator::Lt, to_double(&l))),
+        ] {
+            assert!(place(expression));
+        }
+    }
+
+    #[tokio::test]
+    async fn limited_hash_residual_preserves_both_error_outcomes() {
+        use datafusion::physical_plan::limit::LocalLimitExec;
+        let ctx = SessionContext::new_with_config(SessionConfig::new().with_batch_size(3));
+        // The limit must see the same first probe batch. Key 5 raises a
+        // divide-by-zero error only if it arrives with the first matches.
+        for (keys, fails) in [(vec![0, 1, 2, 3, 4, 5], true), (vec![0, 3, 4, 5], false)] {
+            let sort = |values: Vec<i32>| -> Arc<dyn ExecutionPlan> {
+                Arc::new(SortExec::new(
+                    LexOrdering::from([PhysicalSortExpr::new_default(Arc::new(Column::new(
+                        "key", 0,
+                    )))]),
+                    input(values.into_iter().map(Some).collect(), &DataType::Int32, 0),
+                ))
+            };
+            let key = || Arc::new(Column::new("key", 0)) as Arc<dyn PhysicalExpr>;
+            let smj = SortMergeJoinExec::try_new(
+                sort(keys),
+                sort(vec![3, 4, 5]),
+                vec![(key(), key())],
+                Some(residual(false, false)),
+                JoinType::Inner,
+                vec![Default::default()],
+                NullEquality::NullEqualsNothing,
+            )
+            .unwrap();
+            let denominator = BinaryExpr::new(
+                lit(5i32),
+                Operator::Minus,
+                Arc::new(Column::new("probe", 1)),
+            );
+            let quotient = BinaryExpr::new(
+                Arc::new(Column::new("build", 0)),
+                Operator::Divide,
+                Arc::new(denominator),
+            );
+            let filter = JoinFilter::new(
+                Arc::new(BinaryExpr::new(Arc::new(quotient), Operator::Gt, lit(0i32))),
+                JoinFilter::build_column_indices(vec![0], vec![0]),
+                Arc::new(Schema::new(vec![
+                    Field::new("build", DataType::Int32, true),
+                    Field::new("probe", DataType::Int32, true),
+                ])),
+            );
+            let dim = input(vec![Some(3), Some(4), Some(5)], &DataType::Int32, 0);
+            let outer = chain_join(dim, Arc::new(smj), 0, 0)
+                .builder()
+                .with_filter(Some(filter))
+                .build()
+                .unwrap();
+            for limited in [false, true] {
+                let plain = Arc::new(outer.builder().reset_state().build().unwrap())
+                    as Arc<dyn ExecutionPlan>;
+                let wrapped = wrap(outer.builder().reset_state().build().unwrap());
+                for mut plan in [plain, wrapped] {
+                    if limited {
+                        plan = Arc::new(LocalLimitExec::new(plan, 1));
+                    }
+                    let result = collect(plan, ctx.task_ctx()).await;
+                    if fails || !limited {
+                        assert!(result
+                            .unwrap_err()
+                            .to_string()
+                            .to_lowercase()
+                            .contains("zero"));
+                    } else {
+                        let rows = result.unwrap();
+                        assert_eq!(row_count(&rows), 1);
+                        assert_eq!(
+                            rows[0]
+                                .column(0)
+                                .as_any()
+                                .downcast_ref::<Int32Array>()
+                                .unwrap()
+                                .value(0),
+                            3
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_sort_filters_sit_below_sort_input_coalesce() {
+        use datafusion_comet_operators::SortInputCoalesceExec;
+
+        let ctx = SessionContext::new();
+        let coalesced_sort =
+            |keys: Vec<Option<i32>>| -> (Arc<SortInputCoalesceExec>, Arc<dyn ExecutionPlan>) {
+                let src = input(keys, &DataType::Int32, 0);
+                // gate_bytes = 0 forces the grouper to combine small surviving batches.
+                let coalescer = Arc::new(SortInputCoalesceExec::new(src, 8192, 0));
+                let sort = Arc::new(SortExec::new(
+                    LexOrdering::from([PhysicalSortExpr::new_default(Arc::new(Column::new(
+                        "key", 0,
+                    )))]),
+                    Arc::clone(&coalescer) as Arc<dyn ExecutionPlan>,
+                )) as Arc<dyn ExecutionPlan>;
+                (coalescer, sort)
+            };
+        let key = || Arc::new(Column::new("key", 0)) as Arc<dyn PhysicalExpr>;
+        // Multiple two-row batches so surviving rows span batches and coalesce.
+        let left_keys = vec![
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(2),
+            Some(3),
+            None,
+        ];
+        let right_keys = vec![
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(2),
+            Some(3),
+            None,
+        ];
+        let (left_coalescer, left_sort) = coalesced_sort(left_keys);
+        let (right_coalescer, right_sort) = coalesced_sort(right_keys);
+        let smj = SortMergeJoinExec::try_new(
+            left_sort,
+            right_sort,
+            vec![(key(), key())],
+            Some(residual(false, false)),
+            JoinType::Inner,
+            vec![Default::default()],
+            NullEquality::NullEqualsNothing,
+        )
+        .unwrap()
+        .with_projection(Some(vec![1, 3]))
+        .unwrap();
+        let first_join = chain_join(
+            input(
+                vec![Some(0), Some(1), Some(2), Some(3)],
+                &DataType::Int32,
+                0,
+            ),
+            Arc::new(smj),
+            0,
+            0,
+        );
+        let expected_first = Arc::new(first_join.builder().reset_state().build().unwrap());
+        let outer_baseline = chain_join(
+            input(vec![Some(0), Some(2), Some(3)], &DataType::Int32, 0),
+            expected_first,
+            0,
+            2,
+        );
+        let expected = collect(Arc::new(outer_baseline), ctx.task_ctx())
+            .await
+            .unwrap();
+
+        let first_wrapped = wrap(first_join);
+        let outer_join = chain_join(
+            input(vec![Some(0), Some(2), Some(3)], &DataType::Int32, 0),
+            first_wrapped,
+            0,
+            2,
+        );
+        let outer_wrapper = DynamicFilterJoinExec::try_new(&outer_join, &ConfigOptions::default())
+            .unwrap()
+            .unwrap()
+            .with_merge_filtering(true);
+        let runtime_outer = outer_wrapper.build_runtime_join().unwrap();
+        let inner_wrapper = runtime_outer
+            .join
+            .right()
+            .downcast_ref::<DynamicFilterExec>()
+            .unwrap()
+            .children()[0]
+            .downcast_ref::<DynamicFilterJoinExec>()
+            .unwrap();
+        let runtime_inner = inner_wrapper.build_runtime_join().unwrap();
+        let filtered_smj = runtime_inner
+            .join
+            .right()
+            .downcast_ref::<DynamicFilterExec>()
+            .unwrap()
+            .children()[0]
+            .downcast_ref::<SortMergeJoinExec>()
+            .unwrap();
+
+        // Both stacked left filters sit below the left coalescer; the merge bound sits below
+        // the right coalescer.
+        let left_coalescer_plan = filtered_smj
+            .left()
+            .downcast_ref::<SortExec>()
+            .unwrap()
+            .input()
+            .downcast_ref::<SortInputCoalesceExec>()
+            .expect("left coalescer should remain directly below SortExec");
+        let left_top_filter = left_coalescer_plan
+            .input()
+            .downcast_ref::<DynamicFilterExec>()
+            .expect("inner filter should sit below left coalescer");
+        assert!(
+            left_top_filter.children()[0].is::<DynamicFilterExec>(),
+            "stacked outer filter should also sit below left coalescer"
+        );
+        let right_coalescer_plan = filtered_smj
+            .right()
+            .downcast_ref::<SortExec>()
+            .unwrap()
+            .input()
+            .downcast_ref::<SortInputCoalesceExec>()
+            .expect("right coalescer should remain directly below SortExec");
+        assert!(
+            right_coalescer_plan.input().is::<DynamicFilterExec>(),
+            "merge bound filter should sit below right coalescer"
+        );
+
+        let coalesced_count = |coalescer: &Arc<SortInputCoalesceExec>| {
+            coalescer
+                .metrics()
+                .unwrap()
+                .sum_by_name("coalesced_input_batches")
+                .unwrap()
+                .as_usize()
+        };
+        let left_before = coalesced_count(&left_coalescer);
+        let right_before = coalesced_count(&right_coalescer);
+        assert_eq!(left_before, 4);
+        assert_eq!(right_before, 4);
+
+        let wrapped = Arc::new(outer_wrapper) as Arc<dyn ExecutionPlan>;
+        let actual = collect(Arc::clone(&wrapped), ctx.task_ctx()).await.unwrap();
+        assert_eq!(
+            batches_to_sort_string(&actual),
+            batches_to_sort_string(&expected)
+        );
+        assert!(metric(&wrapped, "dynamic_filter_early_rows_pruned") > 0);
+        assert!(metric(&wrapped, "dynamic_filter_merge_rows_pruned") > 0);
+        // The filters sit below the coalescers, so only the two surviving non-empty batches
+        // reach each coalescer instead of all four unfiltered batches.
+        assert_eq!(coalesced_count(&left_coalescer) - left_before, 2);
+        assert_eq!(coalesced_count(&right_coalescer) - right_before, 2);
+    }
+
+    #[test]
+    fn short_circuiting_ancestors_restrict_only_their_subtree() {
+        use datafusion_comet_proto::{
+            spark_expression::{self as ex, expr::ExprStruct},
+            spark_operator::{self as op, operator::OpStruct},
+            spark_partitioning::{partitioning::PartitioningStruct, Partitioning, SinglePartition},
+        };
+        let int = ex::DataType {
+            type_id: 3,
+            type_info: None,
+        };
+        let key = ex::Expr {
+            expr_struct: Some(ExprStruct::Bound(ex::BoundReference {
+                index: 0,
+                datatype: Some(int.clone()),
+            })),
+            ..Default::default()
+        };
+        let node = |op, children| op::Operator {
+            op_struct: Some(op),
+            children,
+            ..Default::default()
+        };
+        let scan = node(
+            OpStruct::Scan(op::Scan {
+                fields: vec![int],
+                ..Default::default()
+            }),
+            vec![],
+        );
+        let join = node(
+            OpStruct::HashJoin(op::HashJoin {
+                left_join_keys: vec![key.clone()],
+                right_join_keys: vec![key.clone()],
+                join_type: op::JoinType::Inner as i32,
+                build_side: op::BuildSide::BuildLeft as i32,
+                dynamic_filter_enabled: true,
+                ..Default::default()
+            }),
+            vec![scan.clone(), scan.clone()],
+        );
+        let project = node(
+            OpStruct::Projection(op::Projection {
+                project_list: vec![key.clone()],
+            }),
+            vec![join],
+        );
+        let order = ex::Expr {
+            expr_struct: Some(ExprStruct::SortOrder(Box::new(ex::SortOrder {
+                child: Some(Box::new(key.clone())),
+                ..Default::default()
+            }))),
+            ..Default::default()
+        };
+        let sort = |fetch| {
+            OpStruct::Sort(op::Sort {
+                sort_orders: vec![order.clone()],
+                fetch,
+                ..Default::default()
+            })
+        };
+        let shuffle_writer = |child| {
+            node(
+                OpStruct::ShuffleWriter(op::ShuffleWriter {
+                    partitioning: Some(Partitioning {
+                        partitioning_struct: Some(PartitioningStruct::SinglePartition(
+                            SinglePartition {},
+                        )),
+                    }),
+                    output_data_file: "/tmp/unused".to_string(),
+                    ..Default::default()
+                }),
+                vec![child],
+            )
+        };
+        let planner = PhysicalPlanner::default();
+        // Without a ShuffleWriter root, external consumers (root LIMIT, take) can stop early.
+        let unshuffled_root = node(sort(None), vec![project.clone()]);
+        let (_, _, unshuffled_plan) = planner
+            .create_plan(&unshuffled_root, &mut vec![], 1)
+            .unwrap();
+        let mut unshuffled_join = unshuffled_plan.native_plan.children()[0];
+        while unshuffled_join.children().len() == 1 {
+            unshuffled_join = unshuffled_join.children()[0];
+        }
+        assert_eq!(unshuffled_join.name(), "CometDynamicFilterJoinExec");
+        assert!(
+            !unshuffled_join
+                .downcast_ref::<DynamicFilterJoinExec>()
+                .unwrap()
+                .allow_merge
+        );
+
+        for (parent, allowed) in [
+            (
+                OpStruct::Limit(op::Limit {
+                    limit: 1,
+                    offset: 0,
+                }),
+                false,
+            ),
+            (sort(Some(1)), false),
+            (
+                OpStruct::SortMergeJoin(op::SortMergeJoin {
+                    left_join_keys: vec![key.clone()],
+                    right_join_keys: vec![key.clone()],
+                    join_type: op::JoinType::Inner as i32,
+                    sort_options: vec![order.clone()],
+                    ..Default::default()
+                }),
+                false,
+            ),
+            (
+                OpStruct::WindowGroupLimit(op::WindowGroupLimit {
+                    partition_by_list: vec![key.clone()],
+                    order_by_list: vec![order.clone()],
+                    limit: 1,
+                    rank_like_function: op::RankLikeFunction::RowNumber as i32,
+                }),
+                false,
+            ),
+            (
+                OpStruct::Sample(op::Sample {
+                    lower_bound: 0.0,
+                    upper_bound: 0.5,
+                    seed: 13,
+                }),
+                false,
+            ),
+            (sort(None), true),
+        ] {
+            let mut inputs = vec![project.clone()];
+            if matches!(parent, OpStruct::SortMergeJoin(_)) {
+                inputs.push(scan.clone());
+            }
+            let root = shuffle_writer(node(parent, inputs));
+            let (_, _, plan) = planner.create_plan(&root, &mut vec![], 1).unwrap();
+            let mut join = plan.native_plan.children()[0].children()[0];
+            while join.children().len() == 1 {
+                join = join.children()[0];
+            }
+            assert_eq!(join.name(), "CometDynamicFilterJoinExec");
+            let children = join.children().into_iter().cloned().collect();
+            for p in [
+                Arc::clone(join),
+                Arc::clone(join).reset_state().unwrap(),
+                Arc::clone(join)
+                    .replace_children(
+                        children,
+                        ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+                    )
+                    .unwrap(),
+            ] {
+                assert_eq!(
+                    p.downcast_ref::<DynamicFilterJoinExec>()
+                        .unwrap()
+                        .allow_merge,
+                    allowed
+                );
+            }
+        }
+    }
 }

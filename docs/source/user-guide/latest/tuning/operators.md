@@ -177,22 +177,32 @@ join. For example, when a final join accepts only customer 42, it can remove oth
 customers before an earlier join looks up their orders. This reduces intermediate
 join work while the final join still checks every match and preserves duplicates.
 
-Placement follows direct probe-side columns through ordinary inner joins already
+Placement follows direct probe-side columns through ordinary inner hash joins already
 eligible for runtime filtering (a single signed-integer key),
 column-only projections, and direct column null checks above the first intermediate join.
-After crossing a join, the early consumer stays above inferred null checks so null
-keys do not prevent adaptive bypass. It stops at computed
-expressions, other predicates, limits, unsupported joins, and execution boundaries.
-These early filters operate on decoded batches; they do not introduce additional
-Parquet pruning or skip schema conversions. Each intermediate join retains its
+After crossing a hash join, the early consumer stays above inferred null checks so null
+keys do not prevent adaptive bypass. Below a native shuffle write (`CometExchange`), when the
+hash join has no residual condition and there is no intervening limit, sample, or another
+sort-merge join above it, the filter can also cross an inner sort-merge join with one
+signed-integer key and a strict `<` condition (not `>`) between signed integer columns of the
+same type, or `INT` widened to `BIGINT`. Both of that join's sorts must read directly from a
+shuffle read or JVM-fed scan (a native Parquet scan directly under a sort does not qualify).
+The hash join's key filter runs before the streamed input's blocking sort, and when that
+condition compares an `INT` buffered column `<` an `INT` or `BIGINT` streamed column, the
+streamed input's end-of-stream maximum also filters the buffered input before its sort
+(`dynamic_filter_merge_*` metrics).
+Placement stops at computed expressions, other predicates, limits, unsupported joins, and
+execution boundaries. These early filters operate on decoded batches; they do not introduce
+additional Parquet pruning or skip schema conversions. Each intermediate join retains its
 existing reader-filter checks.
 
-Early filtering stops evaluating after two consecutive nonempty evaluated batches
-remove no rows, avoiding repeated membership checks on unselective inputs. That
-decision is local to one execution. The final join remains responsible for matching
-rows, including if later batches become more selective. The `dynamic_filter_early_*`
-metrics belong to the join supplying the filter; intermediate joins and projections
-retain their own input/output metrics.
+Early filtering before an intermediate hash join stops evaluating after two consecutive nonempty
+evaluated batches remove no rows, avoiding repeated membership checks on unselective inputs. That
+decision is local to one execution. Pre-sort filtering before a sort-merge join does not use that
+two-batch cutoff. The final join remains responsible for matching rows, including if later batches
+become more selective. The `dynamic_filter_early_*` and `dynamic_filter_merge_*` metrics belong
+to the join supplying the filter; intermediate joins and projections retain their own
+input/output metrics.
 
 #### Join runtime filters through residual predicates
 
