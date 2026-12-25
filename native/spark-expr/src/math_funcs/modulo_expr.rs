@@ -16,7 +16,10 @@
 // under the License.
 
 use super::create_null_if_zero_expr;
-use crate::{create_comet_physical_fun, remainder_by_zero_error, Cast, EvalMode, SparkCastOptions};
+use crate::{
+    create_comet_physical_fun, remainder_by_zero_error, Cast, EvalMode, NullShortCircuit,
+    SparkCastOptions,
+};
 use arrow::array::{ArrayRef, ArrowNativeTypeOp, AsArray, PrimitiveArray};
 use arrow::compute::kernels::arity::try_binary;
 use arrow::compute::kernels::numeric::rem;
@@ -141,6 +144,7 @@ pub fn create_modulo_expr(
     data_type: DataType,
     input_schema: SchemaRef,
     fail_on_error: bool,
+    null_short_circuit: bool,
     registry: &dyn FunctionRegistry,
 ) -> Result<Arc<dyn PhysicalExpr>, DataFusionError> {
     // For non-ANSI mode, wrap the right expression such that any zero value is replaced with `NULL`
@@ -188,6 +192,7 @@ pub fn create_modulo_expr(
                 &decimal256_return_type,
                 registry,
                 fail_on_error,
+                null_short_circuit.then_some(input_schema.as_ref()),
             )?;
 
             Ok(Arc::new(Cast::new(
@@ -204,6 +209,7 @@ pub fn create_modulo_expr(
             &data_type,
             registry,
             fail_on_error,
+            null_short_circuit.then_some(input_schema.as_ref()),
         ),
     }
 }
@@ -214,17 +220,22 @@ fn create_modulo_scalar_function(
     data_type: &DataType,
     registry: &dyn FunctionRegistry,
     fail_on_error: bool,
+    null_short_circuit_schema: Option<&Schema>,
 ) -> Result<Arc<dyn PhysicalExpr>, DataFusionError> {
     let func_name = "spark_modulo";
     let modulo_expr =
         create_comet_physical_fun(func_name, data_type.clone(), registry, Some(fail_on_error))?;
-    Ok(Arc::new(ScalarFunctionExpr::new(
+    let modulo: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
         func_name,
         modulo_expr,
         vec![left, right],
         Arc::new(Field::new(func_name, data_type.clone(), true)),
         Arc::new(ConfigOptions::default()),
-    )))
+    ));
+    match null_short_circuit_schema {
+        Some(schema) => NullShortCircuit::wrap_in_order(modulo, &[1, 0], schema),
+        None => Ok(modulo),
+    }
 }
 
 #[cfg(test)]
@@ -324,6 +335,7 @@ mod tests {
                 DataType::Int32,
                 schema,
                 fail_on_error,
+                false,
                 &session_ctx.state(),
             )
             .unwrap();
@@ -371,6 +383,7 @@ mod tests {
             DataType::Decimal128(10, -1),
             Arc::clone(&schema),
             false,
+            false,
             &SessionContext::new().state(),
         )
         .unwrap();
@@ -411,6 +424,7 @@ mod tests {
                 DataType::Decimal128(18, 4),
                 schema,
                 fail_on_error,
+                false,
                 &session_ctx.state(),
             )
             .unwrap();
@@ -447,6 +461,7 @@ mod tests {
                 DataType::Int32,
                 schema,
                 fail_on_error,
+                false,
                 &session_ctx.state(),
             )
             .unwrap();
@@ -491,6 +506,7 @@ mod tests {
                 DataType::Int32,
                 schema,
                 fail_on_error,
+                false,
                 &session_ctx.state(),
             )
             .unwrap();
@@ -522,6 +538,7 @@ mod tests {
             data_type,
             schema,
             fail_on_error,
+            false,
             &session_ctx.state(),
         )
         .unwrap();
@@ -617,6 +634,7 @@ mod tests {
             DataType::Float32,
             schema,
             false,
+            false,
             &SessionContext::new().state(),
         )
         .unwrap();
@@ -686,6 +704,7 @@ mod tests {
             DataType::Float64,
             schema,
             fail_on_error,
+            false,
             &session_ctx.state(),
         )
         .unwrap();
@@ -761,6 +780,7 @@ mod tests {
             DataType::Float64,
             schema,
             fail_on_error,
+            false,
             &session_ctx.state(),
         )
         .unwrap();
@@ -812,6 +832,7 @@ mod tests {
             DataType::Float64,
             schema,
             true,
+            false,
             &session_ctx.state(),
         )
         .unwrap();
@@ -836,6 +857,7 @@ mod tests {
             DataType::Float64,
             schema,
             true,
+            false,
             &session_ctx.state(),
         )
         .unwrap();
@@ -891,6 +913,7 @@ mod tests {
             DataType::Float64,
             schema,
             fail_on_error,
+            false,
             &session_ctx.state(),
         )
         .unwrap();
