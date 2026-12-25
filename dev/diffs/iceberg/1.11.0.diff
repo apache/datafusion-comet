@@ -96,6 +96,26 @@ index af065451ab..68e6dcadaf 100644
              .config(TestBase.DISABLE_UI)
              .enableHiveSupport()
              .getOrCreate();
+diff --git a/spark/v4.1/spark-extensions/src/test/java/org/apache/iceberg/spark/extensions/TestRewriteDataFilesProcedure.java b/spark/v4.1/spark-extensions/src/test/java/org/apache/iceberg/spark/extensions/TestRewriteDataFilesProcedure.java
+index b37422beac..fecf683fb7 100644
+--- a/spark/v4.1/spark-extensions/src/test/java/org/apache/iceberg/spark/extensions/TestRewriteDataFilesProcedure.java
++++ b/spark/v4.1/spark-extensions/src/test/java/org/apache/iceberg/spark/extensions/TestRewriteDataFilesProcedure.java
+@@ -46,6 +46,7 @@ import org.apache.iceberg.io.CloseableIterable;
+ import org.apache.iceberg.relocated.com.google.common.collect.ImmutableList;
+ import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
+ import org.apache.iceberg.relocated.com.google.common.collect.Lists;
++import org.apache.iceberg.spark.CometRewriteCheck;
+ import org.apache.iceberg.spark.ExtendedParser;
+ import org.apache.iceberg.spark.SparkCatalogConfig;
+ import org.apache.iceberg.spark.SparkTableCache;
+@@ -63,6 +64,7 @@ import org.junit.jupiter.api.TestTemplate;
+ import org.junit.jupiter.api.extension.ExtendWith;
+ 
+ @ExtendWith(ParameterizedTestExtension.class)
++@ExtendWith(CometRewriteCheck.class)
+ public class TestRewriteDataFilesProcedure extends ExtensionsTestBase {
+ 
+   private static final String QUOTED_SPECIAL_CHARS_TABLE_NAME = "`table:with.special:chars`";
 diff --git a/spark/v4.1/spark-extensions/src/test/java/org/apache/iceberg/spark/extensions/TestSystemFunctionPushDownInRowLevelOperations.java b/spark/v4.1/spark-extensions/src/test/java/org/apache/iceberg/spark/extensions/TestSystemFunctionPushDownInRowLevelOperations.java
 index 934220e5d3..56e375e430 100644
 --- a/spark/v4.1/spark-extensions/src/test/java/org/apache/iceberg/spark/extensions/TestSystemFunctionPushDownInRowLevelOperations.java
@@ -327,6 +347,192 @@ index e6f3c75475..44a3e15688 100644
              .config(TestBase.DISABLE_UI)
              .getOrCreate();
    }
+diff --git a/spark/v4.1/spark/src/test/java/org/apache/iceberg/spark/CometRewriteCheck.java b/spark/v4.1/spark/src/test/java/org/apache/iceberg/spark/CometRewriteCheck.java
+new file mode 100644
+index 0000000000..85b8729e9a
+--- /dev/null
++++ b/spark/v4.1/spark/src/test/java/org/apache/iceberg/spark/CometRewriteCheck.java
+@@ -0,0 +1,180 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one
++ * or more contributor license agreements.  See the NOTICE file
++ * distributed with this work for additional information
++ * regarding copyright ownership.  The ASF licenses this file
++ * to you under the Apache License, Version 2.0 (the
++ * "License"); you may not use this file except in compliance
++ * with the License.  You may obtain a copy of the License at
++ *
++ *   http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing,
++ * software distributed under the License is distributed on an
++ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
++ * KIND, either express or implied.  See the License for the
++ * specific language governing permissions and limitations
++ * under the License.
++ */
++package org.apache.iceberg.spark;
++
++import java.util.List;
++import java.util.Map;
++import java.util.Properties;
++import java.util.Set;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.TimeoutException;
++import org.apache.iceberg.relocated.com.google.common.collect.ImmutableSet;
++import org.apache.iceberg.relocated.com.google.common.collect.Lists;
++import org.apache.spark.scheduler.SparkListener;
++import org.apache.spark.scheduler.SparkListenerEvent;
++import org.apache.spark.scheduler.SparkListenerJobStart;
++import org.apache.spark.scheduler.StageInfo;
++import org.apache.spark.sql.execution.SparkPlanInfo;
++import org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionStart;
++import org.apache.spark.storage.RDDInfo;
++import org.junit.jupiter.api.extension.AfterTestExecutionCallback;
++import org.junit.jupiter.api.extension.BeforeTestExecutionCallback;
++import org.junit.jupiter.api.extension.ExtensionContext;
++import org.slf4j.Logger;
++import org.slf4j.LoggerFactory;
++import scala.collection.JavaConverters;
++
++/**
++ * Comet: checks the file group rewrites a test runs. When Comet's native Iceberg writer writes a
++ * group without a shuffle or sort before it, the native scan of the group must run inside the
++ * write's native plan, which Comet runs as CometIcebergScanWriteRDD. Every test logs how many of
++ * its rewrites ran on the native and on the JVM writer. With COMET_REWRITE_CHECK=report a test that
++ * breaks the rule only logs it.
++ */
++public class CometRewriteCheck implements BeforeTestExecutionCallback, AfterTestExecutionCallback {
++
++  private static final Logger LOG = LoggerFactory.getLogger(CometRewriteCheck.class);
++  private static final ExtensionContext.Namespace NAMESPACE =
++      ExtensionContext.Namespace.create(CometRewriteCheck.class);
++  private static final String NATIVE_WRITE = "spark.comet.write.iceberg.enabled";
++  private static final String REWRITE_JOB_GROUP = "REWRITE-DATA-FILES-";
++  private static final String SCAN_IN_WRITE_RDD = "CometIcebergScanWriteRDD";
++  private static final Set<String> WRITES = ImmutableSet.of("IcebergCommit", "AppendData");
++  private static final Set<String> SHUFFLES_OR_SORTS =
++      ImmutableSet.of("Exchange", "CometExchange", "CometColumnarExchange", "Sort", "CometSort");
++
++  @Override
++  public void beforeTestExecution(ExtensionContext context) {
++    // Runs after the @BeforeEach methods, which may turn the native writer off for the test.
++    boolean nativeWrite = Boolean.parseBoolean(TestBase.spark.conf().get(NATIVE_WRITE, "false"));
++    Recorder recorder = new Recorder(nativeWrite);
++    drainListenerBus();
++    TestBase.spark.sparkContext().addSparkListener(recorder);
++    context.getStore(NAMESPACE).put(Recorder.class, recorder);
++  }
++
++  @Override
++  public void afterTestExecution(ExtensionContext context) {
++    Recorder recorder = context.getStore(NAMESPACE).remove(Recorder.class, Recorder.class);
++    if (recorder == null) {
++      return;
++    }
++    drainListenerBus();
++    TestBase.spark.sparkContext().removeSparkListener(recorder);
++
++    List<String> problems = Lists.newArrayList();
++    int rewrites = 0;
++    int nativeWrites = 0;
++    int scanInWrite = 0;
++    for (Map.Entry<Long, Set<String>> entry : recorder.nodesByExecution.entrySet()) {
++      long id = entry.getKey();
++      Set<String> nodes = entry.getValue();
++      if (!recorder.rewriteExecutions.contains(id) || nodes.stream().noneMatch(WRITES::contains)) {
++        continue;
++      }
++      rewrites += 1;
++      boolean isNative = nodes.contains("CometIcebergWrite");
++      boolean fused =
++          recorder.rddsByExecution.getOrDefault(id, ImmutableSet.of()).contains(SCAN_IN_WRITE_RDD);
++      nativeWrites += isNative ? 1 : 0;
++      scanInWrite += fused ? 1 : 0;
++      boolean expected = isNative && nodes.stream().noneMatch(SHUFFLES_OR_SORTS::contains);
++      if (expected && !fused) {
++        problems.add(
++            String.format(
++                "execution %d: plan %s, RDDs %s", id, nodes, recorder.rddsByExecution.get(id)));
++      }
++    }
++
++    String test = context.getRequiredTestMethod().getName() + " " + context.getDisplayName();
++    LOG.warn(
++        "Comet rewrite check {}: native write {}, {} rewrite writes, {} native, {} scan in write,"
++            + " {} unexpected",
++        test,
++        recorder.nativeWrite ? "on" : "off",
++        rewrites,
++        nativeWrites,
++        scanInWrite,
++        problems.size());
++    if (!problems.isEmpty()
++        && !context.getExecutionException().isPresent()
++        && !"report".equals(System.getenv("COMET_REWRITE_CHECK"))) {
++      throw new AssertionError(
++          "A native bin-pack rewrite did not run its scan inside the write's native plan: "
++              + String.join("; ", problems));
++    }
++  }
++
++  private static void drainListenerBus() {
++    try {
++      TestBase.spark.sparkContext().listenerBus().waitUntilEmpty();
++    } catch (TimeoutException e) {
++      throw new RuntimeException("Timeout while waiting for processing events", e);
++    }
++  }
++
++  private static class Recorder extends SparkListener {
++    private final boolean nativeWrite;
++    private final Map<Long, Set<String>> nodesByExecution = new ConcurrentHashMap<>();
++    private final Map<Long, Set<String>> rddsByExecution = new ConcurrentHashMap<>();
++    private final Set<Long> rewriteExecutions = ConcurrentHashMap.newKeySet();
++
++    Recorder(boolean nativeWrite) {
++      this.nativeWrite = nativeWrite;
++    }
++
++    @Override
++    public void onOtherEvent(SparkListenerEvent event) {
++      if (event instanceof SparkListenerSQLExecutionStart) {
++        SparkListenerSQLExecutionStart start = (SparkListenerSQLExecutionStart) event;
++        Set<String> nodes = ConcurrentHashMap.newKeySet();
++        collectNodeNames(start.sparkPlanInfo(), nodes);
++        nodesByExecution.put(start.executionId(), nodes);
++      }
++    }
++
++    @Override
++    public void onJobStart(SparkListenerJobStart jobStart) {
++      Properties properties = jobStart.properties();
++      String executionId =
++          properties == null ? null : properties.getProperty("spark.sql.execution.id");
++      if (executionId == null) {
++        return;
++      }
++      long id = Long.parseLong(executionId);
++      String jobGroup = properties.getProperty("spark.jobGroup.id");
++      if (jobGroup != null && jobGroup.startsWith(REWRITE_JOB_GROUP)) {
++        rewriteExecutions.add(id);
++      }
++      Set<String> rdds = rddsByExecution.computeIfAbsent(id, key -> ConcurrentHashMap.newKeySet());
++      for (StageInfo stage : JavaConverters.seqAsJavaList(jobStart.stageInfos())) {
++        for (RDDInfo rdd : JavaConverters.seqAsJavaList(stage.rddInfos())) {
++          rdds.add(rdd.name());
++        }
++      }
++    }
++
++    private static void collectNodeNames(SparkPlanInfo info, Set<String> names) {
++      names.add(info.nodeName());
++      for (SparkPlanInfo child : JavaConverters.seqAsJavaList(info.children())) {
++        collectNodeNames(child, names);
++      }
++    }
++  }
++}
 diff --git a/spark/v4.1/spark/src/test/java/org/apache/iceberg/spark/TestBase.java b/spark/v4.1/spark/src/test/java/org/apache/iceberg/spark/TestBase.java
 index 507d7b313b..cea692da3f 100644
 --- a/spark/v4.1/spark/src/test/java/org/apache/iceberg/spark/TestBase.java
@@ -350,10 +556,18 @@ index 507d7b313b..cea692da3f 100644
              .config(DISABLE_UI)
              .enableHiveSupport()
 diff --git a/spark/v4.1/spark/src/test/java/org/apache/iceberg/spark/actions/TestRewriteDataFilesAction.java b/spark/v4.1/spark/src/test/java/org/apache/iceberg/spark/actions/TestRewriteDataFilesAction.java
-index 110e43ede1..bcd3b318b8 100644
+index 110e43ede1..6de0c9b5f9 100644
 --- a/spark/v4.1/spark/src/test/java/org/apache/iceberg/spark/actions/TestRewriteDataFilesAction.java
 +++ b/spark/v4.1/spark/src/test/java/org/apache/iceberg/spark/actions/TestRewriteDataFilesAction.java
-@@ -130,6 +130,7 @@ import org.apache.spark.sql.Row;
+@@ -109,6 +109,7 @@ import org.apache.iceberg.relocated.com.google.common.collect.Iterables;
+ import org.apache.iceberg.relocated.com.google.common.collect.Lists;
+ import org.apache.iceberg.relocated.com.google.common.collect.Sets;
+ import org.apache.iceberg.relocated.com.google.common.collect.Streams;
++import org.apache.iceberg.spark.CometRewriteCheck;
+ import org.apache.iceberg.spark.FileRewriteCoordinator;
+ import org.apache.iceberg.spark.ScanTaskSetManager;
+ import org.apache.iceberg.spark.SparkReadConf;
+@@ -130,6 +131,7 @@ import org.apache.spark.sql.Row;
  import org.apache.spark.sql.catalyst.analysis.NoSuchTableException;
  import org.apache.spark.sql.internal.SQLConf;
  import org.apache.spark.sql.types.DataTypes;
@@ -361,8 +575,11 @@ index 110e43ede1..bcd3b318b8 100644
  import org.junit.jupiter.api.BeforeAll;
  import org.junit.jupiter.api.BeforeEach;
  import org.junit.jupiter.api.TestTemplate;
-@@ -141,6 +142,9 @@ import org.mockito.Mockito;
+@@ -139,8 +141,12 @@ import org.mockito.ArgumentMatcher;
+ import org.mockito.Mockito;
+ 
  @ExtendWith(ParameterizedTestExtension.class)
++@ExtendWith(CometRewriteCheck.class)
  public class TestRewriteDataFilesAction extends TestBase {
  
 +  private static final String COMET_NATIVE_ICEBERG_WRITE_ENABLED =
@@ -371,7 +588,7 @@ index 110e43ede1..bcd3b318b8 100644
    @TempDir private File tableDir;
    private static final int SCALE = 400000;
  
-@@ -173,6 +177,15 @@ public class TestRewriteDataFilesAction extends TestBase {
+@@ -173,6 +179,15 @@ public class TestRewriteDataFilesAction extends TestBase {
    @BeforeEach
    public void setupTableLocation() {
      this.tableLocation = tableDir.toURI().toString();

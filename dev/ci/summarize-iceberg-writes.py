@@ -21,7 +21,8 @@ The Iceberg Spark test jobs set COMET_ICEBERG_WRITE_REPORT_DIR, so Comet's
 IcebergWriteReportListener appends one JSON line per Iceberg write to a file
 in that directory. This prints how many writes ran on Comet's native writer,
 how many Comet's split operator left on Iceberg's JVM writer and why, and how
-many Spark planned without Comet's split operator:
+many Spark planned without Comet's split operator. For the native writes it
+also prints how each native plan read its input:
 
     python3 dev/ci/summarize-iceberg-writes.py --title "iceberg-spark shard 1" DIR...
 
@@ -47,6 +48,12 @@ WRITERS = [
     ("native", "Comet native writer"),
     ("jvm", "Iceberg JVM writer under Comet's split operator"),
     ("spark", "Spark V2 write, not planned by Comet's split operator"),
+]
+# The leaf of a native write's plan, as IcebergWriteReportListener records it in "input".
+INPUTS = [
+    ("iceberg_scan", "Ran the native Iceberg scan in the write's plan"),
+    ("shuffle_scan", "Read a Comet shuffle in the write's plan"),
+    ("scan", "Imported its input batches over Arrow FFI"),
 ]
 TOP_REASONS = 20
 
@@ -121,6 +128,22 @@ def summarize(title, writes, missing=()):
     failed = sum(1 for w in writes if w.get("failed"))
     if failed:
         lines += [f"{failed} of the {total} writes ran in queries that failed.", ""]
+
+    native = by_writer.get("native", 0)
+    if native:
+        inputs = Counter(w.get("input") for w in writes if w["writer"] == "native")
+        lines += [
+            "#### How the native writes read their input",
+            "",
+            "| Input | Writes | Share |",
+            "| --- | ---: | ---: |",
+        ]
+        rows = [(label, inputs.pop(key, 0)) for key, label in INPUTS]
+        rows += [(cell(key) if key else "(not recorded)", count)
+                 for key, count in sorted(inputs.items(), key=lambda item: item[0] or "")]
+        for label, count in rows:
+            lines.append(f"| {label} | {count} | {100.0 * count / native:.1f}% |")
+        lines.append("")
 
     reasons = Counter()
     for w in writes:
