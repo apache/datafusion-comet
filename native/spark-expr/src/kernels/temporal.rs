@@ -1118,7 +1118,8 @@ fn timestamp_trunc_upstream(
         // First aligned microsecond value that can be represented after truncation.
         let lower = i64::MIN + (unit - i64::MIN.rem_euclid(unit)).rem_euclid(unit);
         // Check physical values too: DataFusion processes NULL slots before restoring validity.
-        if array.values().iter().any(|micros| *micros < lower) {
+        let min_micros = array.values().iter().copied().fold(i64::MAX, i64::min);
+        if min_micros < lower {
             return timestamp_trunc_fine_boundary(
                 array,
                 granularity,
@@ -1348,7 +1349,7 @@ mod tests {
     use super::{
         naive_to_micros, normalize_timestamp_trunc_format, ntz_trunc_fn_for_format,
         timestamp_trunc_coarse_micros, timestamp_trunc_dictionary_needs_mask, timestamp_trunc_ntz,
-        MICROS_PER_DAY, TIMESTAMP_TRUNC_ALIASES,
+        MICROS_PER_DAY, MICROS_PER_MINUTE, TIMESTAMP_TRUNC_ALIASES,
     };
     use crate::kernels::temporal::{
         date_trunc, date_trunc_array_fmt_dyn, date_trunc_dyn, timestamp_trunc,
@@ -2223,6 +2224,68 @@ mod tests {
                         timestamp_trunc(&slice, format.into(), wrap).unwrap(),
                         timestamp_trunc(&clean.slice(2, 2), format.into(), wrap).unwrap()
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_timestamp_trunc_fine_empty_and_all_null() {
+        for timezone in [None, Some("UTC")] {
+            for wrap in [true, false] {
+                for format in ["MILLISECOND", "SECOND", "MINUTE", "HOUR", "DAY"] {
+                    for rows in [0, 1, 8, 64, 65] {
+                        let input = TimestampMicrosecondArray::new(
+                            vec![i64::MIN; rows].into(),
+                            Some(arrow::buffer::NullBuffer::new_null(rows)),
+                        )
+                        .with_timezone_opt(timezone);
+                        let result = timestamp_trunc(&input, format.into(), wrap).unwrap();
+                        assert_eq!(result.len(), rows);
+                        assert_eq!(result.data_type(), input.data_type());
+                        assert_eq!(result.nulls(), input.nulls());
+                        assert!(result.values().iter().all(|value| *value == 0));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_timestamp_trunc_fine_slice_excludes_extremes() {
+        let micros = instant_micros("2024-05-17T12:34:56.123456Z");
+        for timezone in [None, Some("UTC")] {
+            for rows in [2, 64, 65] {
+                let mut values = vec![micros; rows + 2];
+                values[0] = i64::MIN;
+                values[rows + 1] = i64::MIN;
+                let mut valid = vec![true; rows + 2];
+                valid[2] = false;
+                let backing = TimestampMicrosecondArray::new(
+                    values.into(),
+                    Some(arrow::buffer::NullBuffer::from(valid)),
+                )
+                .with_timezone_opt(timezone);
+                let input = backing.slice(1, rows);
+                for wrap in [true, false] {
+                    for (format, unit) in [
+                        ("MILLISECOND", 1_000),
+                        ("SECOND", 1_000_000),
+                        ("MINUTE", MICROS_PER_MINUTE),
+                        ("HOUR", 3_600_000_000),
+                        ("DAY", MICROS_PER_DAY),
+                    ] {
+                        let result = timestamp_trunc(&input, format.into(), wrap).unwrap();
+                        let truncated = micros - micros.rem_euclid(unit);
+                        assert_eq!(result.values().as_ref(), vec![truncated; rows].as_slice());
+                        assert_eq!(result.nulls(), input.nulls());
+                        assert_eq!(result.data_type(), input.data_type());
+
+                        let empty = backing.slice(rows + 1, 0);
+                        let result = timestamp_trunc(&empty, format.into(), wrap).unwrap();
+                        assert!(result.is_empty());
+                        assert_eq!(result.data_type(), empty.data_type());
+                    }
                 }
             }
         }
