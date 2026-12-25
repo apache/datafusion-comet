@@ -59,6 +59,11 @@ case class CometDeltaNativeScanExec(
 
   override val nodeName: String = s"CometDeltaNativeScan $relation"
 
+  @transient override lazy val rowUpperBound: Option[BigInt] =
+    ScanRowUpperBound(
+      relation,
+      scanHelper.selectedPartitions.iterator.flatMap(_.files).map(_.getPath).toVector)
+
   override def sparkFallback(newChildren: Seq[SparkPlan]): SparkPlan = {
     // AQE rewrites DPP placeholders in runtimeFilters, not in originalPlan, so restore the scan
     // with the live partition filters. dataFilters stays as Spark planned it: the live list also
