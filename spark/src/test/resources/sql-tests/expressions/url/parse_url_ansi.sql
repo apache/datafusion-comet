@@ -41,6 +41,16 @@ SELECT parse_url('https://user:pass@host:8080/p?k=v#ref', 'REF')
 query
 SELECT parse_url(NULL, 'HOST')
 
+-- so does a NULL key, even when the URL is invalid
+statement
+CREATE TABLE test_parse_url_ansi_null_key(url string, key string) USING parquet
+
+statement
+INSERT INTO test_parse_url_ansi_null_key VALUES ('user_id:5', NULL)
+
+query
+SELECT parse_url(url, 'QUERY', key) FROM test_parse_url_ansi_null_key
+
 -- invalid URL throws in ANSI mode
 query expect_error(not a url at all)
 SELECT parse_url('not a url at all', 'HOST')

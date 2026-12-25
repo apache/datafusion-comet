@@ -114,7 +114,7 @@ query
 SELECT parse_url(url, part) FROM test_parse_url_parts
 
 query
-SELECT parse_url(url, 'QUERY', key) FROM test_parse_url_parts WHERE key IS NOT NULL
+SELECT parse_url(url, 'QUERY', key) FROM test_parse_url_parts
 
 -- previously divergent edge cases (now fixed)
 query

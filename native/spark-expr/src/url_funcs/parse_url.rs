@@ -24,9 +24,7 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use arrow::array::{
-    Array, ArrayRef, LargeStringArray, StringArray, StringArrayType, StringViewArray,
-};
+use arrow::array::{Array, ArrayAccessor, ArrayRef, StringArrayType};
 use arrow::datatypes::DataType;
 use datafusion::common::cast::{as_large_string_array, as_string_array, as_string_view_array};
 use datafusion::common::{exec_err, Result, ScalarValue};
@@ -365,30 +363,24 @@ fn dispatch_parse_url(
     if args.len() == 3 {
         let key = &args[2];
         match (url.data_type(), part.data_type(), key.data_type()) {
-            (DataType::Utf8, DataType::Utf8, DataType::Utf8) => {
-                process_parse_url::<_, _, _, StringArray>(
-                    as_string_array(url)?,
-                    as_string_array(part)?,
-                    as_string_array(key)?,
-                    handle,
-                )
-            }
-            (DataType::Utf8View, DataType::Utf8View, DataType::Utf8View) => {
-                process_parse_url::<_, _, _, StringViewArray>(
-                    as_string_view_array(url)?,
-                    as_string_view_array(part)?,
-                    as_string_view_array(key)?,
-                    handle,
-                )
-            }
-            (DataType::LargeUtf8, DataType::LargeUtf8, DataType::LargeUtf8) => {
-                process_parse_url::<_, _, _, LargeStringArray>(
-                    as_large_string_array(url)?,
-                    as_large_string_array(part)?,
-                    as_large_string_array(key)?,
-                    handle,
-                )
-            }
+            (DataType::Utf8, DataType::Utf8, DataType::Utf8) => process_parse_url(
+                as_string_array(url)?,
+                as_string_array(part)?,
+                Some(as_string_array(key)?),
+                handle,
+            ),
+            (DataType::Utf8View, DataType::Utf8View, DataType::Utf8View) => process_parse_url(
+                as_string_view_array(url)?,
+                as_string_view_array(part)?,
+                Some(as_string_view_array(key)?),
+                handle,
+            ),
+            (DataType::LargeUtf8, DataType::LargeUtf8, DataType::LargeUtf8) => process_parse_url(
+                as_large_string_array(url)?,
+                as_large_string_array(part)?,
+                Some(as_large_string_array(key)?),
+                handle,
+            ),
             _ => exec_err!(
                 "parse_url expects STRING arguments, got ({}, {}, {})",
                 url.data_type(),
@@ -397,31 +389,22 @@ fn dispatch_parse_url(
             ),
         }
     } else {
-        let null_keys = StringArray::new_null(url.len());
-
         match (url.data_type(), part.data_type()) {
-            (DataType::Utf8, DataType::Utf8) => process_parse_url::<_, _, _, StringArray>(
-                as_string_array(url)?,
-                as_string_array(part)?,
-                &null_keys,
+            (DataType::Utf8, DataType::Utf8) => {
+                process_parse_url(as_string_array(url)?, as_string_array(part)?, None, handle)
+            }
+            (DataType::Utf8View, DataType::Utf8View) => process_parse_url(
+                as_string_view_array(url)?,
+                as_string_view_array(part)?,
+                None,
                 handle,
             ),
-            (DataType::Utf8View, DataType::Utf8View) => {
-                process_parse_url::<_, _, _, StringViewArray>(
-                    as_string_view_array(url)?,
-                    as_string_view_array(part)?,
-                    &null_keys,
-                    handle,
-                )
-            }
-            (DataType::LargeUtf8, DataType::LargeUtf8) => {
-                process_parse_url::<_, _, _, LargeStringArray>(
-                    as_large_string_array(url)?,
-                    as_large_string_array(part)?,
-                    &null_keys,
-                    handle,
-                )
-            }
+            (DataType::LargeUtf8, DataType::LargeUtf8) => process_parse_url(
+                as_large_string_array(url)?,
+                as_large_string_array(part)?,
+                None,
+                handle,
+            ),
             _ => exec_err!(
                 "parse_url expects STRING arguments, got ({}, {})",
                 url.data_type(),
@@ -431,36 +414,39 @@ fn dispatch_parse_url(
     }
 }
 
-fn process_parse_url<'a, A, B, C, T>(
+fn process_parse_url<'a, A>(
     url_array: &'a A,
-    part_array: &'a B,
-    key_array: &'a C,
+    part_array: &'a A,
+    key_array: Option<&'a A>,
     handle: impl for<'s> Fn(Result<Option<&'s str>>) -> Result<Option<&'s str>>,
 ) -> Result<ArrayRef>
 where
+    A: Array + FromIterator<Option<&'a str>> + 'static,
     &'a A: StringArrayType<'a>,
-    &'a B: StringArrayType<'a>,
-    &'a C: StringArrayType<'a>,
-    T: Array + FromIterator<Option<&'a str>> + 'static,
 {
     url_array
         .iter()
         .zip(part_array.iter())
-        .zip(key_array.iter())
-        .map(|((url, part), key)| {
-            if let (Some(url), Some(part)) = (url, part) {
-                handle(parse_url_component(url, part, key))
-            } else {
-                Ok(None)
+        .enumerate()
+        .map(|(i, (url, part))| {
+            // A NULL key makes the result NULL, unlike a missing one
+            let null_key = key_array.is_some_and(|keys| keys.is_null(i));
+            match (url, part) {
+                (Some(url), Some(part)) if !null_key => {
+                    let key = key_array.map(|keys| keys.value(i));
+                    handle(parse_url_component(url, part, key))
+                }
+                _ => Ok(None),
             }
         })
-        .collect::<Result<T>>()
+        .collect::<Result<A>>()
         .map(|array| Arc::new(array) as ArrayRef)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::array::{StringArray, StringViewArray};
 
     fn sa(vals: &[Option<&str>]) -> ArrayRef {
         Arc::new(StringArray::from(vals.to_vec())) as ArrayRef
