@@ -257,17 +257,22 @@ SELECT some_expression(v) FROM test_table
 Checks results with a numeric tolerance. Useful for floating-point functions where small
 differences are acceptable.
 
-The comparison ignores the sign of zero (`+0.0` matches `-0.0`) and the sign of infinity
-(`+Infinity` matches `-Infinity`). Keep tolerance for ordinary values and add a plain
-`query` for cases whose expected result is signed zero or signed infinity.
+The value is an absolute tolerance and must be greater than 0 and at most `1e-6`. It applies to
+`float` and `double` output columns. `NaN` matches only `NaN`, and an infinity matches only an
+infinity of the same sign.
+
+The comparison ignores the sign of zero (`+0.0` matches `-0.0`), so add a plain `query` for
+cases whose expected result is a signed zero. It also compares rows in the order each engine
+returns them, so add an `ORDER BY` when that order is not fixed, such as after a grouped
+aggregation.
 
 ```sql
-query tolerance=0.0001
-SELECT cos(v) FROM test_trig
+query tolerance=1e-6
+SELECT cos(v) FROM test_trig ORDER BY v
 
--- csc(-0.0) == -Infinity; a tolerance check would also accept +Infinity
+-- sin(-0.0) is -0.0; a tolerance check would also accept +0.0
 query
-SELECT csc(double('-0.0'))
+SELECT sin(double('-0.0'))
 ```
 
 #### `query expect_fallback(<reason>)`
@@ -393,7 +398,8 @@ operators and needs no additional successful query.
    directives speculatively.
 
 4. Create tables and insert test data using `statement` blocks. Include edge cases such as
-   `NULL`, boundary values, and negative numbers.
+   `NULL`, boundary values, and negative numbers. If the test depends on row order or on
+   batches with more than one row, write the data as [one file](#small-inserts-write-many-files).
 
 5. Add `query` blocks for each expression or behavior to test. Use the default `query` mode
    when you expect the query to run in Comet. Use `query spark_answer_only` when Comet is not
@@ -437,7 +443,7 @@ SELECT ascii(s) FROM test_ascii
 
 -- literal arguments
 query
-SELECT ascii('A'), ascii(''), ascii(NULL)
+SELECT ascii('A'), ascii('')
 ```
 
 For a multi-argument function like `concat_ws(sep, str1, str2, ...)`, test with the separator
@@ -470,7 +476,8 @@ enabled` opts out of the default exclusion for fixtures that deliberately test f
 Include edge-case values in your test data. The exact cases depend on the function, but
 common ones include:
 
-- **NULL values** -- every test should include NULLs
+- **NULL values** -- every test should include NULLs, read from a column (see
+  [Traps](#null-literals-can-be-folded-away))
 - **Empty strings** -- for string functions
 - **Zero, negative, and very large numbers** -- for numeric functions
 - **Boundary values** -- `INT_MIN`, `INT_MAX`, `NaN`, `Infinity`, `-Infinity` for numeric
@@ -484,8 +491,8 @@ common ones include:
   equal, so `sort_array(...)` is not a unique projection when both signs are present
   (the SQL test comparator distinguishes the bits). Prefer a sign-aware form such as
   `sort_array(transform(arr, x -> cast(x AS string)))`. A `query tolerance=...` check
-  likewise treats the two zero signs as equal, and `+Infinity` / `-Infinity` as equal,
-  so signed-zero and signed-infinity results need a separate plain `query`.
+  likewise treats the two zero signs as equal, so signed-zero results need a separate plain
+  `query`.
 - **Special characters and multibyte UTF-8** -- for string functions (e.g. `'é'`, `'中文'`,
   `'\t'`)
 - **Empty arrays/maps** -- for collection functions
@@ -527,6 +534,60 @@ and the documentation in docs/source/contributor-guide/sql-file-tests.md.
 Then write a similar test file for the `reverse` function, covering column arguments,
 literal arguments, NULLs, empty strings, and multibyte characters.
 ```
+
+## Traps
+
+A fixture can pass without running the code you meant to test. Check for these cases.
+
+### NULL literals can be folded away
+
+The suite excludes `ConstantFolding`, but not `NullPropagation`. That rule replaces an
+expression that returns NULL for any NULL input, such as `ascii(NULL)` or
+`datediff(NULL, d)`, with a NULL literal, so Comet never evaluates the expression. Read the
+NULL from a column, or add
+[`ExcludeRules`](#excluderules) for `org.apache.spark.sql.catalyst.optimizer.NullPropagation`.
+
+### Casts of literals run on the JVM
+
+Comet evaluates a cast of a literal while it serializes the plan, and passes the result to
+Rust as a literal. A query such as `SELECT CAST('1' AS INT)` therefore never runs a Rust cast
+kernel, although `query expect_native(cast)` still passes on it. To test a cast, read its input
+from a Parquet table.
+
+### Expressions over inline `VALUES` are folded
+
+Spark's `ConvertToLocalRelation` rule evaluates a projection or filter over inline data during
+optimization, in both the Spark and Comet runs. In
+`SELECT abs(x) FROM VALUES (-1), (2) AS t(x)`, Comet never runs `abs`. A plain `query` fails
+here, because the remaining `LocalTableScan` is not a Comet operator by default. With
+`spark.comet.exec.localTableScan.enabled=true` it passes, although `abs` still does not run. Read
+the expression inputs from a Parquet table.
+
+### Small inserts write many files
+
+The test session uses a `local[5]` master, so `INSERT INTO t VALUES ...` spreads the rows over
+up to five partitions, and each partition writes its own file. With five rows or fewer, every
+file holds one row. To write a single file, use one of these forms:
+
+```sql
+statement
+INSERT INTO t SELECT /*+ COALESCE(1) */ * FROM VALUES (1), (2), (3) AS v(x)
+
+statement
+INSERT INTO t SELECT id FROM range(0, 10000, 1, 1)
+```
+
+### Backslashes are removed from string literals
+
+Spark unescapes string literals before the expression sees them, so in a regular expression
+`'\d'` is the letter `d` and `'\1'` is `1`. Write `'\\d'`, or use a raw string such as
+`r'\d'`.
+
+### The session time zone is not UTC by default
+
+A fixture that does not set `spark.sql.session.timeZone` runs in `America/Los_Angeles`, which
+Spark's test base class sets as the JVM default. When a result depends on the time zone, set it
+with [`Config`](#config), or cover several with [`ConfigMatrix`](#configmatrix).
 
 ## Handling test failures
 

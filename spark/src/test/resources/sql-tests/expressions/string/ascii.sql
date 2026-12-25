@@ -26,4 +26,4 @@ SELECT ascii(s) FROM test_ascii
 
 -- literal arguments
 query
-SELECT ascii('A'), ascii(''), ascii(NULL)
+SELECT ascii('A'), ascii('')
