@@ -19,19 +19,25 @@
 
 package org.apache.comet.serde.operator
 
-import java.io.File
+import java.io.{File, IOException}
 import java.lang.reflect.InvocationTargetException
 import java.net.URI
 import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicInteger
 
+import scala.collection.mutable.ArrayBuffer
+
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.{FileStatus, Path, RawLocalFileSystem}
+import org.apache.hadoop.fs.{FileStatus, FsServerDefaults, Path, RawLocalFileSystem}
 import org.apache.iceberg.{DeleteFile, FileContent}
 import org.apache.iceberg.expressions.{Expression, Expressions}
+import org.apache.logging.log4j.{Level, LogManager}
+import org.apache.logging.log4j.core.{LogEvent, Logger => CoreLogger}
+import org.apache.logging.log4j.core.appender.AbstractAppender
+import org.apache.logging.log4j.core.config.Property
 import org.apache.spark.sql.catalyst.expressions.AttributeReference
 import org.apache.spark.sql.types.{ArrayType, DoubleType, FloatType, IntegerType, MapType, StringType, StructType}
 
@@ -83,6 +89,17 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
   /** Same shape, but the accessor is not declared at all. */
   class AccessorlessUnboundPredicate
 
+  /**
+   * Same shape, but the operation it returns cannot be rendered, failing with a location in the
+   * message outside the reflective call, so the exception reaches serde unwrapped.
+   */
+  class LocationReadingUnboundPredicate {
+    def op(): AnyRef = new Object {
+      override def toString: String =
+        throw new IllegalStateException("cannot read s3://alice:SECRET@bucket/t?sig=TOKEN")
+    }
+  }
+
   // Serde keeps its two ways of not pushing a residual apart. A reflection failure fails the
   // query: serde runs after CometScanRule has committed the scan to native execution, so there
   // is no fallback left. A residual the converter declines on purpose is left to the post-scan
@@ -97,6 +114,12 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
   test("a residual whose accessor is missing is fatal, not a silent drop") {
     val thrown = intercept[RuntimeException](serialize(new AccessorlessUnboundPredicate))
     causes(thrown).exists(_.isInstanceOf[NoSuchMethodException]) shouldBe true
+  }
+
+  test("a residual failure that quotes a location is raised with a message without its secrets") {
+    val thrown = intercept[RuntimeException](serialize(new LocationReadingUnboundPredicate))
+    thrown.getMessage should include("cannot read s3://***@bucket/t")
+    Seq("alice", "SECRET", "TOKEN").foreach(marker => thrown.getMessage should not include marker)
   }
 
   test("residuals the converter declines are still dropped rather than raised") {
@@ -617,6 +640,72 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
     }
   }
 
+  /** The WARN messages CometIcebergNativeScan logs while `f` runs. */
+  private def capturedWarnings(f: => Unit): Seq[String] = {
+    val logger = LogManager
+      .getLogger(CometIcebergNativeScan.getClass.getName.stripSuffix("$"))
+      .asInstanceOf[CoreLogger]
+    val messages = ArrayBuffer[String]()
+    val appender =
+      new AbstractAppender("CometIcebergNativeScan", null, null, false, Property.EMPTY_ARRAY) {
+        override def append(event: LogEvent): Unit = messages.synchronized {
+          if (event.getLevel == Level.WARN) messages += event.getMessage.getFormattedMessage
+        }
+      }
+    appender.start()
+    val originalLevel = logger.getLevel
+    logger.addAppender(appender)
+    logger.setLevel(Level.WARN)
+    try f
+    finally {
+      logger.removeAppender(appender)
+      logger.setLevel(originalLevel)
+      appender.stop()
+    }
+    messages.synchronized(messages.toList)
+  }
+
+  test("encryption-zone reason and warning messages name HDFS directories without secrets") {
+    val parent = "hdfs://alice:SECRET@nn/warehouse/t/data"
+    val shown = "hdfs://***@nn/warehouse/t/data"
+    // `p=a b` is the encrypted one, so the reason names a directory with a space.
+    val dirs = Set(s"$parent/p=1", s"$parent/p=a b")
+    val unkeyed = new Configuration(false)
+    unkeyed.set("fs.hdfs.impl", classOf[EncryptedListingHdfsFileSystem].getName)
+    unkeyed.set("fs.hdfs.impl.disable.cache", "true")
+    val keyed = new Configuration(unkeyed)
+    keyed.set("hadoop.security.key.provider.path", "kms://http@kms.example.com:9600/kms")
+
+    val encrypted = CometIcebergNativeScan.hdfsEncryptionZoneFallback(
+      keyed,
+      dirs,
+      tableUuid = Some("secret-encrypted"))
+    val overBudget = CometIcebergNativeScan.hdfsEncryptionZoneFallback(
+      keyed,
+      dirs,
+      tableUuid = Some("secret-over-budget"),
+      maxEntries = 0)
+    // With no key provider configured, the probe asks the NameNode, which fails here.
+    var unreadable: Option[String] = None
+    val warnings = capturedWarnings {
+      unreadable = CometIcebergNativeScan.hdfsEncryptionZoneFallback(
+        unkeyed,
+        dirs,
+        tableUuid = Some("secret-unreadable"))
+    }
+
+    assert(encrypted.exists(_.contains(s"HDFS directory '$shown/p=a%20b', which")), encrypted)
+    assert(overBudget.exists(_.contains(s"directories under '$shown' and beyond")), overBudget)
+    val unreadableReason =
+      s"directories under '$shown', whose status could not be read " +
+        s"(IOException: server defaults of $shown are unavailable)"
+    assert(unreadable.exists(_.contains(unreadableReason)), unreadable)
+    assert(warnings.exists(_.contains(s"directories under $shown are encrypted")), warnings)
+    (encrypted.toSeq ++ overBudget ++ unreadable ++ warnings).foreach { text =>
+      Seq("alice", "SECRET", "TOKEN").foreach(marker => text should not include marker)
+    }
+  }
+
   private def keyMetadataMethod(clazz: Class[_]) = clazz.getMethod("keyMetadata")
 
   private def serializeDeleteFileWithPath(file: AnyRef) =
@@ -668,6 +757,14 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
       intercept[IllegalStateException](serializeDeleteFile(new EqualityDeleteFileWithEmptyIds))
     ex.getMessage shouldBe
       "Iceberg equality delete file 's3://bucket/eq-empty-ids.parquet' has no equality field IDs"
+  }
+
+  test("equality-delete file without ids is named without its user info or query") {
+    val ex = intercept[IllegalStateException](
+      serializeDeleteFile(new EqualityDeleteFileWithSecretLocation))
+    Seq("alice", "SECRET", "TOKEN").foreach(marker => ex.getMessage should not include marker)
+    ex.getMessage shouldBe
+      "Iceberg equality delete file 's3://***@bucket/eq.parquet' has no equality field IDs"
   }
 
   test("content invocation failure propagates instead of defaulting to position deletes") {
@@ -737,6 +834,13 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
     def equalityFieldIds(): java.util.List[Integer] = java.util.List.of[Integer]()
   }
 
+  private class EqualityDeleteFileWithSecretLocation extends BaseDeleteFile {
+    override def location(): String = "s3://alice:SECRET@bucket/eq.parquet?sig=TOKEN"
+    def content(): String = "EQUALITY_DELETES"
+    def specId(): Int = 0
+    def equalityFieldIds(): java.util.List[Integer] = null
+  }
+
   private class ThrowingContentDeleteFile extends BaseDeleteFile {
     override def location(): String = "s3://bucket/d.parquet"
     def content(): String = throw new RuntimeException("content boom")
@@ -801,6 +905,22 @@ class CountingHdfsFileSystem extends RawLocalFileSystem {
     if (!listing) CountingHdfsFileSystem.getFileStatusCalls.incrementAndGet()
     super.getFileStatus(path)
   }
+}
+
+/**
+ * An `hdfs://` filesystem whose listings hold a `p=1` directory and an encrypted `p=a b`, and
+ * whose server defaults cannot be read, failing with the path in the message as HDFS clients do.
+ */
+class EncryptedListingHdfsFileSystem extends RawLocalFileSystem {
+  override def getScheme: String = "hdfs"
+  override def listStatus(path: Path): Array[FileStatus] =
+    Array(
+      new FileStatus(0, true, 0, 0, 0, new Path(path, "p=1")),
+      new FileStatus(0, true, 0, 0, 0, new Path(path, "p=a b")) {
+        override def isEncrypted: Boolean = true
+      })
+  override def getServerDefaults(path: Path): FsServerDefaults =
+    throw new IOException(s"server defaults of $path?sig=TOKEN are unavailable")
 }
 
 object CountingHdfsFileSystem {

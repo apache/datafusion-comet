@@ -21,10 +21,13 @@ package org.apache.comet.objectstore
 
 import java.net.URI
 
+import org.scalatest.concurrent.TimeLimits.failAfter
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
+import org.scalatest.time.{Seconds, Span}
 
 import org.apache.hadoop.conf.Configuration
+import org.apache.hadoop.fs.Path
 
 import org.apache.comet.CometConf.{COMET_LIBHDFS_SCHEMES_KEY, COMET_S3_COMPLIANT_SCHEMES_KEY}
 import org.apache.comet.objectstore.AbfsAuthResolver.{Keys, Markers, Providers}
@@ -768,6 +771,158 @@ class NativeConfigSuite extends AnyFunSuite with Matchers {
       new URI("ABFSS://data:SECRET@acct.dfs.core.windows.net:8443/p?sig=SAS-MARKER")) shouldBe
       "abfss://data@acct.dfs.core.windows.net:8443"
     NativeConfig.displayAuthority(new URI("/tmp/t/k.parquet")) shouldBe "file://"
+  }
+
+  test("displayPath - no password, query or fragment, and user info masked outside ABFS") {
+    val cases = Seq(
+      "s3a://alice:SECRET@bucket:9000/dir%0A/data?sig=SAS-MARKER#f" ->
+        "s3a://***@bucket:9000/dir%0A/data",
+      "s3a://alice@bucket/k.parquet" -> "s3a://***@bucket/k.parquet",
+      // The ABFS user is the container, which names the store, so it stays.
+      "abfss://data:SECRET@acct.dfs.core.windows.net/p%0A?sig=SAS-MARKER#f" ->
+        "abfss://data@acct.dfs.core.windows.net/p%0A",
+      "file:///tmp/dir%0A/data?sig=SAS-MARKER#f" -> "file:///tmp/dir%0A/data",
+      "s3a://alice:SECRET@[::1]:9000/p?sig=SAS-MARKER" -> "s3a://***@[::1]:9000/p",
+      // Opaque: there is no authority or path to tell apart from a secret.
+      "s3a:alice:SECRET@bucket/p?sig=SAS-MARKER" -> "s3a:")
+    for ((raw, shown) <- cases) {
+      val display = NativeConfig.displayPath(new URI(raw))
+      Seq("alice", "SECRET", "SAS-MARKER").foreach(marker => display should not include marker)
+      display shouldBe shown
+    }
+
+    // An underscore makes the authority registry-based: no parsed user info, but the raw
+    // authority still holds it.
+    val registryBased = new URI("s3a://alice:SECRET@my_bucket/p?sig=SAS-MARKER")
+    registryBased.getRawUserInfo shouldBe null
+    NativeConfig.displayPath(registryBased) shouldBe "s3a://***@my_bucket/p"
+
+    // Nothing to hide: the URI reads as before, spelling included.
+    val plain = Seq(
+      new URI("file:///tmp/dir%0A/data"),
+      new URI("hdfs://nn:8020/t"),
+      new URI("abfss://data@acct.dfs.core.windows.net/p"),
+      new Path(new Path("file:/tmp/table"), "part-00000\n.snappy.parquet").toUri)
+    plain.foreach(uri => NativeConfig.displayPath(uri) shouldBe uri.toString)
+    NativeConfig.displayPath(plain.last) shouldBe "file:/tmp/table/part-00000%0A.snappy.parquet"
+
+    // Hadoop's Path has no query: it encodes `?` into the path, which is kept like any path.
+    NativeConfig.displayPath(new Path("s3a://bucket/dir\n/data?sig=X").toUri) shouldBe
+      "s3a://bucket/dir%0A/data%3Fsig=X"
+  }
+
+  test("displayPath - a password whose `/`, `?` or `#` ends the authority early is not shown") {
+    val hidden = "s3a://<unparseable>"
+    // `URI` ends the authority at the first `/`, `?` or `#`, so the rest of the user info lands
+    // in the path, query or fragment. `Path` ends it only at `/` and quotes `?` and `#`.
+    val cases = Seq(
+      new URI("s3a://alice:/SECRET@bucket/p") -> hidden,
+      new Path("s3a://alice:/SECRET@bucket/p").toUri -> hidden,
+      new URI("s3a://alice:123/SECRET@bucket/p") -> hidden,
+      new Path("s3a://alice:123/SECRET@bucket/p").toUri -> hidden,
+      new URI("s3a://alice:SEC/RET@bucket/p") -> hidden,
+      new URI("s3a://alice:?SECRET@bucket/p") -> hidden,
+      new Path("s3a://alice:?SECRET@bucket/p").toUri -> "s3a://***@bucket/p",
+      new URI("s3a://alice:#SECRET@bucket/p") -> hidden,
+      new Path("s3a://alice:#SECRET@bucket/p").toUri -> "s3a://***@bucket/p",
+      new URI("s3a://alice:p@ss@bucket/p") -> "s3a://***@bucket/p",
+      new Path("s3a://alice:p@ss@bucket/p").toUri -> "s3a://***@bucket/p",
+      // A real `@` after the authority cannot be told apart from one of these.
+      new URI("s3a://bucket/a@b/p") -> hidden,
+      new Path("s3a://bucket/a@b/p").toUri -> hidden,
+      new URI("a@b/p") -> "<unparseable>",
+      // An encoded `@` is not one.
+      new URI("s3a://bucket/a%40b/p") -> "s3a://bucket/a%40b/p")
+    for ((uri, shown) <- cases) {
+      val display = NativeConfig.displayPath(uri)
+      withClue(s"$uri: ") {
+        Seq("alice", "SEC", "p@ss").foreach(marker => display should not include marker)
+        display shouldBe shown
+      }
+    }
+  }
+
+  test("displayLocation - shows a location as displayPath does, or only its scheme") {
+    val cases = Seq(
+      "s3a://alice:SECRET@bucket/warehouse/db/t?sig=SAS-MARKER#FRAG-MARKER" ->
+        "s3a://***@bucket/warehouse/db/t",
+      "s3a://alice@bucket/warehouse/db/t" -> "s3a://***@bucket/warehouse/db/t",
+      "abfss://data:SECRET@acct.dfs.core.windows.net/warehouse?sig=SAS-MARKER" ->
+        "abfss://data@acct.dfs.core.windows.net/warehouse",
+      "s3a://alice:/SECRET@bucket/p" -> "s3a://<unparseable>",
+      "s3a://alice:?SECRET@bucket/p" -> "s3a://<unparseable>",
+      // `URI` rejects a space or a bad escape, which an Iceberg location may still hold.
+      "s3a://alice:SECRET@bucket/dir with space/t?sig=SAS-MARKER" -> "s3a://<unparseable>",
+      "S3A://alice:SECRET@bucket/bad%zzescape?sig=SAS-MARKER" -> "s3a://<unparseable>",
+      "alice:SECRET@bucket/dir with space?sig=SAS-MARKER" -> "<unparseable>",
+      "not a scheme://alice:SECRET@bucket/t?sig=SAS-MARKER" -> "<unparseable>",
+      "1s3://alice:SECRET@bucket/dir with space" -> "<unparseable>")
+    for ((location, shown) <- cases) {
+      val display = NativeConfig.displayLocation(location)
+      withClue(s"$location: ") {
+        Seq("alice", "SECRET", "SAS-MARKER", "FRAG-MARKER").foreach(marker =>
+          display should not include marker)
+        display shouldBe shown
+      }
+    }
+
+    Seq(
+      "s3://bucket/warehouse/db/t",
+      "gs://bucket/warehouse/db/t",
+      "abfss://data@acct.dfs.core.windows.net/warehouse",
+      "file:/tmp/warehouse/db/t",
+      "/tmp/warehouse/db/t").foreach(location =>
+      NativeConfig.displayLocation(location) shouldBe location)
+  }
+
+  test("redactLocations - shows each location in free text as displayLocation does") {
+    NativeConfig.redactLocations(null) shouldBe null
+    val plain = Seq("", "no location here", "at 10:30, ratio 3:1", "a :// b", "open s3:// failed")
+    plain.foreach(text => NativeConfig.redactLocations(text) shouldBe text)
+
+    val cases = Seq(
+      "open s3a://alice:SECRET@bucket/t/f.parquet?sig=TOKEN failed" ->
+        "open s3a://***@bucket/t/f.parquet failed",
+      "copy s3://alice:SECRET@a/k to gs://bob:SECRET@b/k#TOKEN" ->
+        "copy s3://***@a/k to gs://***@b/k",
+      "https://host/p?sig=TOKEN" -> "https://host/p",
+      "S3A://alice:SECRET@bucket/k" -> "S3A://***@bucket/k",
+      // The token runs to whitespace or a quote, so punctuation after it stays in the path.
+      "(s3://alice:SECRET@bucket/k), next" -> "(s3://***@bucket/k), next",
+      "s3a://alice:SECRET@bucket/k: No such file" -> "s3a://***@bucket/k: No such file",
+      "cannot read s3a://alice:SECRET@bucket/k." -> "cannot read s3a://***@bucket/k.",
+      "path 's3://alice:SECRET@bucket/k' and \"gs://alice:SECRET@b/k?sig=TOKEN\"" ->
+        "path 's3://***@bucket/k' and \"gs://***@b/k\"",
+      // A `)` or `,` is legal in user info, so it does not end the token.
+      "at s3://alice:SE)C,RET@bucket/k" -> "at s3://***@bucket/k",
+      "bad s3://alice:SECRET@bucket/a|b{c} here" -> "bad s3://<unparseable> here",
+      "s3a://alice:/SECRET@bucket/p?sig=TOKEN" -> "s3a://<unparseable>")
+    for ((text, shown) <- cases) {
+      val redacted = NativeConfig.redactLocations(text)
+      withClue(s"$text: ") {
+        Seq("alice", "bob", "SECRET", "C,RET", "TOKEN").foreach(marker =>
+          redacted should not include marker)
+        redacted shouldBe shown
+        NativeConfig.redactLocations(redacted) shouldBe redacted
+      }
+    }
+
+    // A location is cut at unencoded whitespace, and the rest of it passes through.
+    NativeConfig.redactLocations("s3://alice:SECRET@bucket/my file?sig=TOKEN") shouldBe
+      "s3://***@bucket/my file?sig=TOKEN"
+  }
+
+  test("redactLocations - a long run of scheme characters takes linear time") {
+    val letters = "a" * 200000
+    val digits = "1" * 200000
+    failAfter(Span(30, Seconds)) {
+      NativeConfig.redactLocations(s"$letters s3://alice:SECRET@b/k") shouldBe
+        s"$letters s3://***@b/k"
+      // No letter starts the run, so this `://` is not a location.
+      NativeConfig.redactLocations(s"$digits://x s3://alice:SECRET@b/k") shouldBe
+        s"$digits://x s3://***@b/k"
+      NativeConfig.redactLocations(s"$letters://alice:SECRET@b/k") shouldBe s"$letters://***@b/k"
+    }
   }
 
   test("extractScanObjectStoreOptions - files in one container keep the first file's options") {
