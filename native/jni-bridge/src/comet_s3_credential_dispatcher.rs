@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use jni::{
+use crate::bindings::{
     errors::Result as JniResult,
     objects::{JClass, JFieldID, JStaticMethodID},
     signature::{Primitive, ReturnType},
@@ -58,49 +58,49 @@ impl<'a> CometS3CredentialDispatcher<'a> {
         Ok(CometS3CredentialDispatcher {
             method_ensure_initialized: env.get_static_method_id(
                 JNIString::new(Self::JVM_CLASS),
-                jni::jni_str!("ensureInitialized"),
-                jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;)J"),
+                crate::bindings::jni_str!("ensureInitialized"),
+                crate::bindings::jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;)J"),
             )?,
             method_ensure_initialized_ret: ReturnType::Primitive(Primitive::Long),
             method_get_credentials_for_path: env.get_static_method_id(
                 JNIString::new(Self::JVM_CLASS),
-                jni::jni_str!("getCredentialsForPath"),
-                jni::jni_sig!(
+                crate::bindings::jni_str!("getCredentialsForPath"),
+                crate::bindings::jni_sig!(
                     "(JLjava/lang/String;Ljava/lang/String;I)Lorg/apache/comet/cloud/s3/CometS3Credentials;"
                 ),
             )?,
             method_get_credentials_for_path_ret: ReturnType::Object,
             method_get_policy_locations: env.get_static_method_id(
                 JNIString::new(Self::JVM_CLASS),
-                jni::jni_str!("getPolicyLocations"),
-                jni::jni_sig!("(JLjava/lang/String;)[Ljava/lang/String;"),
+                crate::bindings::jni_str!("getPolicyLocations"),
+                crate::bindings::jni_sig!("(JLjava/lang/String;)[Ljava/lang/String;"),
             )?,
             method_get_policy_locations_ret: ReturnType::Array,
             method_release: env.get_static_method_id(
                 JNIString::new(Self::JVM_CLASS),
-                jni::jni_str!("release"),
-                jni::jni_sig!("(J)V"),
+                crate::bindings::jni_str!("release"),
+                crate::bindings::jni_sig!("(J)V"),
             )?,
             method_release_ret: ReturnType::Primitive(Primitive::Void),
             field_access_key_id: env.get_field_id(
                 &credentials_class,
-                jni::jni_str!("accessKeyId"),
-                jni::jni_sig!("Ljava/lang/String;"),
+                crate::bindings::jni_str!("accessKeyId"),
+                crate::bindings::jni_sig!("Ljava/lang/String;"),
             )?,
             field_secret_access_key: env.get_field_id(
                 &credentials_class,
-                jni::jni_str!("secretAccessKey"),
-                jni::jni_sig!("Ljava/lang/String;"),
+                crate::bindings::jni_str!("secretAccessKey"),
+                crate::bindings::jni_sig!("Ljava/lang/String;"),
             )?,
             field_session_token: env.get_field_id(
                 &credentials_class,
-                jni::jni_str!("sessionToken"),
-                jni::jni_sig!("Ljava/lang/String;"),
+                crate::bindings::jni_str!("sessionToken"),
+                crate::bindings::jni_sig!("Ljava/lang/String;"),
             )?,
             field_expiration_epoch_millis: env.get_field_id(
                 &credentials_class,
-                jni::jni_str!("expirationEpochMillis"),
-                jni::jni_sig!("J"),
+                crate::bindings::jni_str!("expirationEpochMillis"),
+                crate::bindings::jni_sig!("J"),
             )?,
             class,
             credentials_class,

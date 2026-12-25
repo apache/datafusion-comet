@@ -17,11 +17,11 @@
 
 use std::fmt::{self, Debug, Formatter};
 
+use crate::bindings::objects::{Global, JByteArray, JMethodID, JObject, JValue};
+use crate::bindings::signature::{Primitive, ReturnType};
+use crate::bindings::Env;
 use crate::{check_exception, errors::CometError, JVMClasses};
 use datafusion::common::{DataFusionError, Result};
-use jni::objects::{Global, JByteArray, JMethodID, JObject, JValue};
-use jni::signature::{Primitive, ReturnType};
-use jni::Env;
 
 /// Receives the bytes of a file that the JVM created, in order.
 ///
@@ -92,8 +92,8 @@ impl JavaOutputStreamSink {
         let write_method = env
             .get_method_id(
                 &output_class,
-                jni::jni_str!("write"),
-                jni::jni_sig!("([BI)V"),
+                crate::bindings::jni_str!("write"),
+                crate::bindings::jni_sig!("([BI)V"),
             )
             .map_err(CometError::from)?;
         let buffer = env
@@ -155,8 +155,8 @@ impl OutputStreamSink for JavaOutputStreamSink {
 #[cfg(test)]
 mod tests {
     use super::JavaOutputStreamSink;
+    use crate::bindings::objects::JObject;
     use datafusion::common::DataFusionError;
-    use jni::objects::JObject;
 
     #[test]
     fn accepts_writes_up_to_the_limit() {

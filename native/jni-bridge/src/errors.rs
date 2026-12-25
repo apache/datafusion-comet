@@ -17,10 +17,10 @@
 
 //! Common Parquet errors and macros.
 
+use crate::bindings::errors::{Exception, ToException};
 use arrow::error::ArrowError;
 use datafusion::common::DataFusionError;
 use datafusion_comet_common::{error_chain, SparkError, SparkErrorWithContext};
-use jni::errors::{Exception, ToException};
 use regex::Regex;
 
 use std::{any::Any, convert, panic::UnwindSafe, result, str, str::Utf8Error};
@@ -28,10 +28,10 @@ use std::{any::Any, convert, panic::UnwindSafe, result, str, str::Utf8Error};
 // This is just a pointer. We'll be returning it from our function. We
 // can't return one of the objects with lifetime information because the
 // lifetime checker won't let us.
-use jni::sys::{jboolean, jbyte, jchar, jdouble, jfloat, jint, jlong, jobject, jshort};
+use crate::bindings::sys::{jboolean, jbyte, jchar, jdouble, jfloat, jint, jlong, jobject, jshort};
 
-use jni::objects::{Global, JThrowable};
-use jni::{strings::JNIString, Env, EnvUnowned, Outcome};
+use crate::bindings::objects::{Global, JThrowable};
+use crate::bindings::{strings::JNIString, Env, EnvUnowned};
 use lazy_static::lazy_static;
 use parquet::errors::ParquetError;
 
@@ -157,7 +157,7 @@ pub enum CometError {
     #[error(transparent)]
     JNI {
         #[from]
-        source: jni::errors::Error,
+        source: crate::bindings::errors::Error,
     },
 
     #[error("{msg}")]
@@ -337,7 +337,7 @@ impl From<ExpressionError> for DataFusionError {
     }
 }
 
-impl jni::errors::ToException for CometError {
+impl crate::bindings::errors::ToException for CometError {
     fn to_exception(&self) -> Exception {
         match self {
             CometError::IndexOutOfBounds(..) => Exception {
@@ -438,6 +438,10 @@ macro_rules! general_err {
 /// crates.
 /// See [Rust Compiler Error Index - E0117](https://doc.rust-lang.org/error-index.html#E0117)
 pub trait JNIDefault {
+    #[cfg(not(feature = "jni-api"))]
+    fn returned_handle(&self) -> i64 {
+        0
+    }
     fn default() -> Self;
 }
 
@@ -485,8 +489,12 @@ impl JNIDefault for jlong {
 
 /// The "default value" for all returned objects, such as [jstring], [jlongArray], etc.
 impl JNIDefault for jobject {
+    #[cfg(not(feature = "jni-api"))]
+    fn returned_handle(&self) -> i64 {
+        self.0
+    }
     fn default() -> jobject {
-        std::ptr::null_mut()
+        std::default::Default::default()
     }
 }
 
@@ -694,13 +702,16 @@ fn throw_native_error(env: &mut Env, error: &NativeError) {
     // (to signal the pending exception to Rust callers via `?`). We discard the
     // result here because we're in an error-handling path and just need the
     // exception to be pending in the JVM.
-    let _ = match &error.exception {
-        JvmException::Rethrow { throwable, .. } => env.throw(*throwable),
-        JvmException::New { class, message } => env.throw_new(
+    let _ = match error.exception {
+        JvmException::Rethrow { throwable, .. } => env.throw(throwable),
+        JvmException::New {
+            ref class,
+            ref message,
+        } => env.throw_new(
             JNIString::new(class.as_str()),
             JNIString::new(message.as_str()),
         ),
-        JvmException::Spark { json } => env.throw_new(
+        JvmException::Spark { ref json } => env.throw_new(
             JNIString::new(COMET_QUERY_EXECUTION_EXCEPTION),
             JNIString::new(json.as_str()),
         ),
@@ -1113,22 +1124,35 @@ where
     T: JNIDefault,
     F: FnOnce(&mut Env) -> Result<T, CometError> + UnwindSafe,
 {
-    let raw = env.as_raw();
-    let mut env1 = unsafe { EnvUnowned::from_raw(raw) };
-    match env1.with_env(f).into_outcome() {
-        Outcome::Ok(value) => value,
-        Outcome::Err(err) => {
-            let mut guard = unsafe { jni::AttachGuard::from_unowned(raw) };
-            unwrap_or_throw_default(guard.borrow_env_mut(), Err(err))
-        }
-        Outcome::Panic(payload) => {
-            let mut guard = unsafe { jni::AttachGuard::from_unowned(raw) };
-            unwrap_or_throw_default(guard.borrow_env_mut(), Err(CometError::from(payload)))
+    #[cfg(not(feature = "jni-api"))]
+    {
+        let mut scope = env.frame();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut scope)))
+            .unwrap_or_else(|panic| Err(CometError::from(panic)));
+        let value = unwrap_or_throw_default(&mut scope, result);
+        scope.finish(value.returned_handle());
+        value
+    }
+    #[cfg(feature = "jni-api")]
+    {
+        use crate::bindings::Outcome;
+        let raw = env.as_raw();
+        let mut env1 = unsafe { EnvUnowned::from_raw(raw) };
+        match env1.with_env(f).into_outcome() {
+            Outcome::Ok(value) => value,
+            Outcome::Err(err) => {
+                let mut guard = unsafe { crate::bindings::AttachGuard::from_unowned(raw) };
+                unwrap_or_throw_default(guard.borrow_env_mut(), Err(err))
+            }
+            Outcome::Panic(payload) => {
+                let mut guard = unsafe { crate::bindings::AttachGuard::from_unowned(raw) };
+                unwrap_or_throw_default(guard.borrow_env_mut(), Err(CometError::from(payload)))
+            }
         }
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "jni-api"))]
 mod tests {
     use super::*;
     use std::{

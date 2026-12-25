@@ -20,6 +20,7 @@
 
 use std::sync::Arc;
 
+use crate::jvm_bridge::bindings::objects::{Global, JObject};
 use arrow::datatypes::{DataType, IntervalDayTime, SchemaRef};
 use datafusion::{
     arrow::compute::SortOptions,
@@ -52,7 +53,6 @@ use datafusion_comet_proto::{
     },
 };
 use datafusion_comet_spark_expr::{Avg, AvgDecimal, EvalMode, SumDecimal, SumInteger};
-use jni::objects::{Global, JObject};
 use num::{BigInt, ToPrimitive};
 
 use super::{

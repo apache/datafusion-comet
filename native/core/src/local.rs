@@ -25,6 +25,11 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
+use crate::jvm_bridge::bindings::objects::{
+    JByteArray, JLongArray, JObject, JObjectArray, JString, ReleaseMode,
+};
+use crate::jvm_bridge::bindings::sys::{jboolean, jint, jlong, JNI_FALSE};
+use crate::jvm_bridge::bindings::{Env, EnvUnowned};
 use arrow::datatypes::SchemaRef;
 use datafusion::common::DataFusionError;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
@@ -32,9 +37,6 @@ use datafusion_comet_jni_bridge::{jni_new_global_ref, JVMClasses};
 use datafusion_comet_local::handle::{QueryHandle, QueryPoll};
 use datafusion_comet_local::{LocalQuery, PartitionStart};
 use datafusion_comet_proto::spark_operator::Operator;
-use jni::objects::{JByteArray, JLongArray, JObject, JObjectArray, JString, ReleaseMode};
-use jni::sys::{jboolean, jint, jlong, JNI_FALSE};
-use jni::{Env, EnvUnowned};
 use log::warn;
 use parking_lot::Mutex;
 
@@ -88,7 +90,12 @@ fn close(id: i64) {
 /// Creates and starts a local query over `partitions` partitions of a serialized Comet plan
 /// without JVM inputs. Its memory pool and DataFusion session are those `Native.createPlan`
 /// creates for a plan of the calling Spark task.
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(
+    not(feature = "jni-api"),
+    export_name = "comet_NativeLocal_createQuery_v1"
+)]
+#[allow(non_snake_case)]
 pub extern "system" fn Java_org_apache_comet_local_NativeLocal_createQuery(
     e: EnvUnowned,
     _: JObject,
@@ -295,7 +302,12 @@ fn next(env: &mut Env, id: i64, arrays: JLongArray, schemas: JLongArray) -> Come
 }
 
 /// -2 means pending, -1 means EOF; nonnegative values are exported row counts.
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(
+    not(feature = "jni-api"),
+    export_name = "comet_NativeLocal_nextBatch_v1"
+)]
+#[allow(non_snake_case)]
 pub extern "system" fn Java_org_apache_comet_local_NativeLocal_nextBatch(
     e: EnvUnowned,
     _: JObject,
@@ -312,7 +324,9 @@ pub extern "system" fn Java_org_apache_comet_local_NativeLocal_nextBatch(
     })
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(not(feature = "jni-api"), export_name = "comet_NativeLocal_close_v1")]
+#[allow(non_snake_case)]
 pub extern "system" fn Java_org_apache_comet_local_NativeLocal_close(
     e: EnvUnowned,
     _: JObject,
@@ -324,7 +338,12 @@ pub extern "system" fn Java_org_apache_comet_local_NativeLocal_close(
     })
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(
+    not(feature = "jni-api"),
+    export_name = "comet_NativeLocal_activeQueries_v1"
+)]
+#[allow(non_snake_case)]
 pub extern "system" fn Java_org_apache_comet_local_NativeLocal_activeQueries(
     e: EnvUnowned,
     _: JObject,

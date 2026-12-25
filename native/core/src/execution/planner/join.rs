@@ -20,6 +20,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
+use crate::jvm_bridge::bindings::objects::{Global, JObject, JValue};
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion::{
     arrow::compute::SortOptions,
@@ -56,7 +57,6 @@ use datafusion_comet_proto::{
 };
 use datafusion_datasource::{file_scan_config::FileScanConfig, source::DataSourceExec};
 use itertools::Itertools;
-use jni::objects::{Global, JObject, JValue};
 
 use super::{operator_registry::OperatorBuilder, PhysicalPlanner, PlanCreationResult};
 use crate::{
@@ -224,9 +224,9 @@ pub(super) fn other_spark_consumer_holds_memory(
     };
     JVMClasses::with_env(|env| -> Result<bool, CometError> {
         let result = env.call_static_method(
-            jni::jni_str!("org/apache/comet/CometExecIterator"),
-            jni::jni_str!("hasOtherExecutionMemory"),
-            jni::jni_sig!("(Lorg/apache/spark/TaskContext;)Z"),
+            crate::jvm_bridge::bindings::jni_str!("org/apache/comet/CometExecIterator"),
+            crate::jvm_bridge::bindings::jni_str!("hasOtherExecutionMemory"),
+            crate::jvm_bridge::bindings::jni_sig!("(Lorg/apache/spark/TaskContext;)Z"),
             &[JValue::Object(context.as_obj())],
         );
         if let Some(error) = check_exception(env)? {

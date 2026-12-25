@@ -19,8 +19,8 @@
 
 use std::{collections::HashMap, sync::Arc};
 
+use crate::jvm_bridge::bindings::objects::{Global, JObject};
 use datafusion_comet_proto::spark_operator::{CompressionCodec as SparkCompressionCodec, Operator};
-use jni::objects::{Global, JObject};
 
 use super::{
     convert_spark_types_to_arrow_schema, operator_registry::OperatorBuilder, PhysicalPlanner,

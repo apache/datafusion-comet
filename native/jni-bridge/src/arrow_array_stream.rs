@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use jni::{
+use crate::bindings::{
     errors::Result as JniResult,
     objects::{JClass, JMethodID},
     signature::{Primitive, ReturnType},
@@ -42,8 +42,8 @@ impl<'a> ArrowArrayStream<'a> {
         Ok(ArrowArrayStream {
             method_memory_address: env.get_method_id(
                 JNIString::new(Self::JVM_CLASS),
-                jni::jni_str!("memoryAddress"),
-                jni::jni_sig!("()J"),
+                crate::bindings::jni_str!("memoryAddress"),
+                crate::bindings::jni_sig!("()J"),
             )?,
             method_memory_address_ret: ReturnType::Primitive(Primitive::Long),
             class,

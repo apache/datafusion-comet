@@ -16,6 +16,7 @@
 // under the License.
 
 use crate::execution::operators::ExecutionError;
+use crate::jvm_bridge::bindings::objects::{Global, JMethodID, JObject};
 use crate::jvm_bridge::{check_exception, JVMClasses};
 use arrow::datatypes::SchemaRef;
 use async_trait::async_trait;
@@ -23,7 +24,6 @@ use datafusion::common::{extensions_options, Result as DataFusionResult};
 use datafusion::config::EncryptionFactoryOptions;
 use datafusion::error::DataFusionError;
 use datafusion::execution::parquet_encryption::EncryptionFactory;
-use jni::objects::{Global, JMethodID, JObject};
 use object_store::path::Path;
 use parquet::encryption::decrypt::{FileDecryptionProperties, KeyRetriever};
 use parquet::encryption::encrypt::FileEncryptionProperties;
@@ -98,9 +98,11 @@ impl CometKeyRetriever {
                 key_unwrapper,
                 get_key_method_id: env
                     .get_method_id(
-                        jni::jni_str!("org/apache/comet/parquet/CometFileKeyUnwrapper"),
-                        jni::jni_str!("getKey"),
-                        jni::jni_sig!("(Ljava/lang/String;[B)[B"),
+                        crate::jvm_bridge::bindings::jni_str!(
+                            "org/apache/comet/parquet/CometFileKeyUnwrapper"
+                        ),
+                        crate::jvm_bridge::bindings::jni_str!("getKey"),
+                        crate::jvm_bridge::bindings::jni_sig!("(Ljava/lang/String;[B)[B"),
                     )
                     .map_err(|e| {
                         ExecutionError::GeneralError(format!("Failed to get JNI method ID: {}", e))
@@ -113,7 +115,7 @@ impl CometKeyRetriever {
 impl KeyRetriever for CometKeyRetriever {
     /// Get a data encryption key using the metadata stored in the Parquet file.
     fn retrieve_key(&self, key_metadata: &[u8]) -> datafusion::parquet::errors::Result<Vec<u8>> {
-        use jni::signature::ReturnType;
+        use crate::jvm_bridge::bindings::signature::ReturnType;
 
         JVMClasses::with_env(|env| {
             // Get the key unwrapper instance from Global
@@ -136,8 +138,10 @@ impl KeyRetriever for CometKeyRetriever {
                     self.get_key_method_id,
                     ReturnType::Array,
                     &[
-                        jni::objects::JValue::from(&file_path_jstring).as_jni(),
-                        jni::objects::JValue::from(&key_metadata_array).as_jni(),
+                        crate::jvm_bridge::bindings::objects::JValue::from(&file_path_jstring)
+                            .as_jni(),
+                        crate::jvm_bridge::bindings::objects::JValue::from(&key_metadata_array)
+                            .as_jni(),
                     ],
                 )
             };
@@ -161,8 +165,12 @@ impl KeyRetriever for CometKeyRetriever {
                 .map_err(|e| ParquetError::General(format!("Failed to extract result: {}", e)))?;
 
             // Convert JObject to JByteArray and then to Vec<u8>
-            let byte_array =
-                unsafe { jni::objects::JByteArray::from_raw(env, result_array.into_raw()) };
+            let byte_array = unsafe {
+                crate::jvm_bridge::bindings::objects::JByteArray::from_raw(
+                    env,
+                    result_array.into_raw(),
+                )
+            };
 
             let result_vec = env.convert_byte_array(&byte_array).map_err(|e| {
                 ParquetError::General(format!("Failed to convert byte array: {}", e))

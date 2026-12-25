@@ -22,7 +22,14 @@ $(shell ./mvnw help:evaluate -q -DforceStdout -Dexpression=extraJavaTestArgs $(P
 endef
 
 # Build optional Comet native features (like hdfs-opendal e.g)
-FEATURES_ARG := $(shell ! [ -z $(COMET_FEATURES) ] && echo '--features=$(COMET_FEATURES)')
+ifneq (,$(findstring java25-ffm,$(PROFILES)))
+comma := ,
+# Select the core package so the bridge workspace member's default JNI binding
+# stays off. The HDFS client still uses libhdfs in both builds.
+COMET_BINDING_ARGS := -p datafusion-comet --no-default-features
+override COMET_FEATURES := $(if $(COMET_FEATURES),$(COMET_FEATURES)$(comma))java25-ffm
+endif
+FEATURES_ARG := $(COMET_BINDING_ARGS) $(shell ! [ -z $(COMET_FEATURES) ] && echo '--features=$(COMET_FEATURES)')
 
 # JVM max heap for the benchmark targets. Lower this when benchmarking on a
 # machine with less memory, for example BENCH_HEAP=8g on a 16 GiB instance.

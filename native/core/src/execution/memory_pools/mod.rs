@@ -26,9 +26,9 @@ mod task_shared;
 pub(crate) mod testing;
 mod unified_pool;
 
+use crate::jvm_bridge::bindings::objects::{Global, JObject};
 use datafusion::execution::memory_pool::{MemoryPool, TrackConsumersPool, UnboundedMemoryPool};
 use fair_pool::CometFairMemoryPool;
-use jni::objects::{Global, JObject};
 use spark_memory::SparkMemory;
 use spill_replay::SpillReplayPool;
 use std::num::NonZeroUsize;

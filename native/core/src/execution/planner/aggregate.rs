@@ -20,6 +20,7 @@
 
 use std::sync::Arc;
 
+use crate::jvm_bridge::bindings::objects::{Global, JObject};
 use arrow::datatypes::{DataType, Field, FieldRef, SchemaRef};
 use datafusion::{
     arrow::compute::SortOptions,
@@ -57,7 +58,6 @@ use datafusion_comet_spark_expr::{
     SparkPercentile, SparkPivotFirst, SparkStructMinMax, Stddev, SumDecimal, SumInteger, Variance,
     ZeroOrder,
 };
-use jni::objects::{Global, JObject};
 
 use super::{
     from_protobuf_eval_mode, operator_registry::OperatorBuilder, PhysicalPlanner,

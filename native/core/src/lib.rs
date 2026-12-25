@@ -26,10 +26,17 @@
 #![deny(clippy::clone_on_ref_ptr)]
 extern crate core;
 
+#[cfg(not(any(feature = "jni-api", feature = "java25-ffm")))]
+compile_error!(
+    "With --no-default-features, select either --features jni-api or --features java25-ffm"
+);
+#[cfg(all(feature = "jni-api", feature = "java25-ffm"))]
+compile_error!("Use --no-default-features --features java25-ffm for an FFM build");
+
 #[macro_use]
 extern crate datafusion_comet_jni_bridge;
 
-use jni::{
+use crate::jvm_bridge::bindings::{
     objects::{JClass, JObjectArray, JString},
     sys::{jboolean, jstring, JNI_FALSE},
     EnvUnowned,
@@ -119,17 +126,17 @@ pub use backend::{
 static GLOBAL: alloc_accounting::AccountingAllocator<backend::Backend> =
     alloc_accounting::AccountingAllocator::new(backend::BACKEND);
 
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(not(feature = "jni-api"), export_name = "comet_NativeBase_init_v1")]
+#[allow(non_snake_case)]
 pub extern "system" fn Java_org_apache_comet_NativeBase_init(
     e: EnvUnowned,
     _: JClass,
     log_conf_path: JString,
     log_level: JString,
 ) {
-    // Install the panic hook, which logs each native panic with its backtrace
-    errors::init();
-
     try_unwrap_or_throw(&e, |env| {
+        errors::init();
         let path: String = log_conf_path.try_to_string(env)?;
 
         // The log level only applies without a custom log4rs config file.
@@ -175,11 +182,16 @@ fn logger_config(log_conf_path: &str, log_level: &str) -> CometResult<Config> {
     }
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(
+    not(feature = "jni-api"),
+    export_name = "comet_NativeBase_nativeSupportsPythonUdf_v1"
+)]
+#[allow(non_snake_case)]
 pub extern "system" fn Java_org_apache_comet_NativeBase_nativeSupportsPythonUdf(
     _: EnvUnowned,
     _: JClass,
-) -> jni::sys::jboolean {
+) -> crate::jvm_bridge::bindings::sys::jboolean {
     cfg!(feature = "python-udf")
 }
 
@@ -187,11 +199,16 @@ pub extern "system" fn Java_org_apache_comet_NativeBase_nativeSupportsPythonUdf(
 /// libcomet was built without the `python-udf` feature. The interpreter is the `libpython` that
 /// libcomet was linked against, so its version is fixed when libcomet is built, while PySpark's
 /// workers may run another Python.
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(
+    not(feature = "jni-api"),
+    export_name = "comet_NativeBase_nativePythonUdfVersion_v1"
+)]
+#[allow(non_snake_case)]
 pub extern "system" fn Java_org_apache_comet_NativeBase_nativePythonUdfVersion(
     env: EnvUnowned,
     _: JClass,
-) -> jni::sys::jstring {
+) -> crate::jvm_bridge::bindings::sys::jstring {
     #[cfg(feature = "python-udf")]
     let version = execution::python_udf::embedded_python_version();
     #[cfg(not(feature = "python-udf"))]
@@ -199,10 +216,15 @@ pub extern "system" fn Java_org_apache_comet_NativeBase_nativePythonUdfVersion(
     try_unwrap_or_throw(&env, |env| Ok(env.new_string(version)?.into_raw()))
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(not(feature = "jni-api"), export_name = "comet_NativeBase_release_v1")]
+#[allow(non_snake_case)]
 /// Releases the global Tokio runtime used by Comet native execution.
-pub extern "system" fn Java_org_apache_comet_NativeBase_release(_e: EnvUnowned, _class: JClass) {
-    execution::jni_api::release_runtime();
+pub extern "system" fn Java_org_apache_comet_NativeBase_release(e: EnvUnowned, _class: JClass) {
+    try_unwrap_or_throw(&e, |_| {
+        execution::jni_api::release_runtime();
+        Ok(())
+    });
 }
 
 const LOG_PATTERN: &str = "{d(%y/%m/%d %H:%M:%S)} {l} {f}: {m}{n}";
@@ -215,12 +237,17 @@ const LOG_PATTERN: &str = "{d(%y/%m/%d %H:%M:%S)} {l} {f}: {m}{n}";
 /// # Returns
 /// * `1` (true) if the feature is enabled
 /// * `0` (false) if the feature is disabled or unknown
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(
+    not(feature = "jni-api"),
+    export_name = "comet_NativeBase_isFeatureEnabled_v1"
+)]
+#[allow(non_snake_case)]
 pub extern "system" fn Java_org_apache_comet_NativeBase_isFeatureEnabled(
     env: EnvUnowned,
     _: JClass,
     feature_name: JString,
-) -> jni::sys::jboolean {
+) -> crate::jvm_bridge::bindings::sys::jboolean {
     try_unwrap_or_throw(&env, |env| {
         let feature: String = feature_name.try_to_string(env)?;
         Ok(is_feature_enabled(&feature))
@@ -253,12 +280,17 @@ pub fn is_feature_enabled(feature: &str) -> bool {
 /// in the JVM `CometScanRule` via `fs.comet.s3Compliant.schemes`; natively they are rewritten to
 /// `s3://` by `normalize_object_store_url`, the first step of
 /// `prepare_object_store_with_configs`.
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(
+    not(feature = "jni-api"),
+    export_name = "comet_NativeBase_isObjectStoreSchemeSupported_v1"
+)]
+#[allow(non_snake_case)]
 pub extern "system" fn Java_org_apache_comet_NativeBase_isObjectStoreSchemeSupported(
     env: EnvUnowned,
     _: JClass,
     url: JString,
-) -> jni::sys::jboolean {
+) -> crate::jvm_bridge::bindings::sys::jboolean {
     try_unwrap_or_throw(&env, |env| {
         let url_str: String = url.try_to_string(env)?;
         Ok(is_object_store_scheme_supported(&url_str))
@@ -277,11 +309,16 @@ pub fn is_object_store_scheme_supported(url: &str) -> bool {
 /// JNI: the version of the IANA timezone database native code uses, such as `2025b`. chrono-tz
 /// compiles the database into libcomet, so it can differ from the JVM's `tzdb.dat`, and then local
 /// times computed natively can differ from Spark's.
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(
+    not(feature = "jni-api"),
+    export_name = "comet_NativeBase_getTzdataVersion_v1"
+)]
+#[allow(non_snake_case)]
 pub extern "system" fn Java_org_apache_comet_NativeBase_getTzdataVersion(
     env: EnvUnowned,
     _: JClass,
-) -> jni::sys::jstring {
+) -> crate::jvm_bridge::bindings::sys::jstring {
     try_unwrap_or_throw(&env, |env| Ok(env.new_string(tzdata_version())?.into_raw()))
 }
 
@@ -295,7 +332,12 @@ pub fn tzdata_version() -> &'static str {
 /// write (`for_write` true) path admits. This is the source of truth the JVM read and write gates
 /// load. Opt-in S3-compliant alias schemes are not answered here; the JVM adds them from catalog
 /// properties.
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(
+    not(feature = "jni-api"),
+    export_name = "comet_NativeBase_icebergStorageSchemes_v1"
+)]
+#[allow(non_snake_case)]
 pub extern "system" fn Java_org_apache_comet_NativeBase_icebergStorageSchemes(
     env: EnvUnowned,
     _: JClass,
@@ -316,7 +358,12 @@ pub extern "system" fn Java_org_apache_comet_NativeBase_icebergStorageSchemes(
 /// properties uses, and keeps it in the `FileIO` cache as a read would. Building it registers the
 /// configured S3 credential provider and makes no storage request, so a JVM test can check which
 /// providers the cache holds without an S3 server.
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(
+    not(feature = "jni-api"),
+    export_name = "comet_NativeBase_loadIcebergFileIOForTesting_v1"
+)]
+#[allow(non_snake_case)]
 pub extern "system" fn Java_org_apache_comet_NativeBase_loadIcebergFileIOForTesting(
     env: EnvUnowned,
     _: JClass,
@@ -348,19 +395,32 @@ pub extern "system" fn Java_org_apache_comet_NativeBase_loadIcebergFileIOForTest
 
 /// JNI, for tests: drops every cached Iceberg `FileIO`, as `release` does before it stops the
 /// runtime, so the providers they hold are released.
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(
+    not(feature = "jni-api"),
+    export_name = "comet_NativeBase_clearIcebergFileIOCacheForTesting_v1"
+)]
+#[allow(non_snake_case)]
 pub extern "system" fn Java_org_apache_comet_NativeBase_clearIcebergFileIOCacheForTesting(
-    _env: EnvUnowned,
+    env: EnvUnowned,
     _: JClass,
 ) {
-    execution::operators::clear_file_io_cache();
+    try_unwrap_or_throw(&env, |_| {
+        execution::operators::clear_file_io_cache();
+        Ok(())
+    });
 }
 
 /// JNI: why the native scan cannot build its ABFS store for `url` from the object store options
 /// `keys`/`values`, or null when it can. The driver asks this when it plans a scan whose ABFS
 /// authentication resolved, so a store native would reject falls back to Spark instead of every
 /// task failing. See `azure::store_error`.
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(
+    not(feature = "jni-api"),
+    export_name = "comet_NativeBase_abfsStoreError_v1"
+)]
+#[allow(non_snake_case)]
 pub extern "system" fn Java_org_apache_comet_NativeBase_abfsStoreError(
     env: EnvUnowned,
     _: JClass,
@@ -378,7 +438,7 @@ pub extern "system" fn Java_org_apache_comet_NativeBase_abfsStoreError(
         }
         match parquet::objectstore::azure::store_error(&url, &configs) {
             Some(message) => Ok(env.new_string(message)?.into_raw()),
-            None => Ok(std::ptr::null_mut()),
+            None => Ok(std::default::Default::default()),
         }
     })
 }

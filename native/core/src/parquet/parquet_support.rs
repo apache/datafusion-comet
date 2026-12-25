@@ -833,10 +833,42 @@ impl ObjectStoreRegistry for CometObjectStoreRegistry {
     }
 }
 
+// AIDEV-NOTE: libhdfs caches Hadoop classes on its first JNI call. Under an FFM
+// downcall FindClass sees the bootstrap loader. A fresh thread sees the system
+// loader. Keep the actual connection on the caller's thread for Hadoop identity.
+#[cfg(all(feature = "java25-ffm", feature = "hdfs-opendal"))]
+fn initialize_libhdfs() -> std::io::Result<()> {
+    static READY: once_cell::sync::OnceCell<()> = once_cell::sync::OnceCell::new();
+    READY
+        .get_or_try_init(|| {
+            std::thread::Builder::new()
+                .spawn(|| {
+                    crate::jvm_bridge::bindings::check_libhdfs_classpath()?;
+                    let mut value = 0;
+                    // SAFETY: the key is NUL-terminated and the output lives through the call.
+                    let code = unsafe {
+                        hdfs_sys::hdfsConfGetInt(c"io.file.buffer.size".as_ptr(), &mut value)
+                    };
+                    match code {
+                        0 => Ok(()),
+                        _ => Err(std::io::Error::from_raw_os_error(code)),
+                    }
+                })?
+                .join()
+                .map_err(|_| std::io::Error::other("libhdfs initialization panicked"))?
+        })
+        .copied()
+}
+
 // Creates an OpenDAL HDFS Operator from a URL with optional configuration
 #[cfg(feature = "hdfs-opendal")]
 pub(crate) fn create_hdfs_operator(url: &Url) -> Result<opendal::Operator, object_store::Error> {
     let name_node = get_name_node_uri(url)?;
+    #[cfg(feature = "java25-ffm")]
+    initialize_libhdfs().map_err(|error| object_store::Error::Generic {
+        store: "hdfs-opendal",
+        source: error.into(),
+    })?;
     let builder = opendal::services::Hdfs::default().name_node(&name_node);
 
     opendal::Operator::new(builder).map_err(|error| object_store::Error::Generic {
