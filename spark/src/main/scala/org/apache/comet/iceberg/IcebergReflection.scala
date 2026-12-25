@@ -59,6 +59,9 @@ object IcebergReflection extends Logging {
     val SPARK_STAGED_SCAN = "org.apache.iceberg.spark.source.SparkStagedScan"
     val SPARK_SCHEMA_UTIL = "org.apache.iceberg.spark.SparkSchemaUtil"
     val TABLE = "org.apache.iceberg.Table"
+    val BASE_METADATA_TABLE = "org.apache.iceberg.BaseMetadataTable"
+    val SERIALIZABLE_METADATA_TABLE =
+      "org.apache.iceberg.SerializableTable$SerializableMetadataTable"
     val DEFAULT_LOCATION_PROVIDER =
       "org.apache.iceberg.LocationProviders$DefaultLocationProvider"
     val RESOLVING_FILE_IO = "org.apache.iceberg.io.ResolvingFileIO"
@@ -412,6 +415,16 @@ object IcebergReflection extends Logging {
    */
   def getFileFormat(contentFileClass: Class[_], file: Any): Option[String] =
     findMethod(contentFileClass, "format").map(_.invoke(file).toString)
+
+  /**
+   * True if `table` is an Iceberg metadata table (`history`, `snapshots`, `files`, ...) rather
+   * than a data table. Decided by class, not by name, because a data table may be named like a
+   * metadata table (e.g. `orders_history`, or a table literally called `history`).
+   */
+  def isMetadataTable(table: Any): Boolean =
+    classNameInHierarchy(
+      table.getClass,
+      Set(ClassNames.BASE_METADATA_TABLE, ClassNames.SERIALIZABLE_METADATA_TABLE))
 
   /**
    * Gets the Iceberg Table from a SparkScan.

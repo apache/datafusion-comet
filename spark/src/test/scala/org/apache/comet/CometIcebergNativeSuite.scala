@@ -206,6 +206,32 @@ class CometIcebergNativeSuite
     }
   }
 
+  test("data table named like a metadata table is scanned natively") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+
+    withTempIcebergDir { warehouseDir =>
+      withSQLConf(
+        "spark.sql.catalog.metadata_name_cat" -> "org.apache.iceberg.spark.SparkCatalog",
+        "spark.sql.catalog.metadata_name_cat.type" -> "hadoop",
+        "spark.sql.catalog.metadata_name_cat.warehouse" -> warehouseDir.getAbsolutePath,
+        CometConf.COMET_ENABLED.key -> "true",
+        CometConf.COMET_EXEC_ENABLED.key -> "true",
+        CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "true") {
+
+        val table = "metadata_name_cat.db.history"
+        spark.sql(s"CREATE TABLE $table (id INT, name STRING) USING iceberg")
+        spark.sql(s"INSERT INTO $table VALUES (1, 'a'), (2, 'b')")
+
+        checkIcebergNativeScan(s"SELECT * FROM $table ORDER BY id")
+        checkSparkAnswerAndFallbackReason(
+          s"SELECT name, type FROM $table.refs",
+          "Iceberg Metadata tables are not supported")
+
+        spark.sql(s"DROP TABLE $table")
+      }
+    }
+  }
+
   test("filter pushdown - equality predicates") {
     assume(icebergAvailable, "Iceberg not available in classpath")
 
