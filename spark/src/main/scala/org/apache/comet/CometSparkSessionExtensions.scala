@@ -64,7 +64,7 @@ import org.apache.comet.shims.ShimCometSparkSessionExtensions
  *   Initial plan:
  *     PlanAdaptiveSubqueries:       creates SubqueryAdaptiveBroadcastExec (SAB) for AQE DPP
  *     queryStagePreparationRules:   CometRule (CometScanRule then CometExecRule)
- *       - CometExecRule.convertSubqueryBroadcasts wraps SABs in
+ *       - CometExecRule.wrapAdaptivePruningSubqueries wraps SABs in
  *         CometSubqueryAdaptiveBroadcastExec to prevent Spark's
  *         PlanAdaptiveDynamicPruningFilters from replacing DPP with Literal.TrueLiteral
  *
