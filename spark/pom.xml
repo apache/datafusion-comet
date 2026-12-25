@@ -815,13 +815,11 @@ under the License.
                   <pattern>org.apache.arrow</pattern>
                   <shadedPattern>${comet.shade.packageName}.arrow</shadedPattern>
                   <excludes>
-                    <!-- Keep the entire C Data Interface unshaded. Spark does not ship
-                       arrow-c-data, so no classpath clash is possible. Shading a subset
-                       splits package-private access between the shaded and original
-                       packages (e.g. Data -> ArrayStreamExporter constructor) and breaks
-                       JNI lookups in jni_wrapper.cc that reference these classes by literal
-                       name. -->
+                    <!-- JNI looks up C Data classes by their original names. Keep the whole
+                         package together: Data needs package-private access to the
+                         ArrayStreamExporter constructor. -->
                     <exclude>org/apache/arrow/c/**</exclude>
+                    <exclude>${comet.arrow.relocation.exclude}</exclude>
                   </excludes>
                 </relocation>
                 <relocation>

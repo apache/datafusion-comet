@@ -18,7 +18,7 @@
 
 # Borrowed from Hadoop
 
-# Usage: $0 'main.jar;other.jar' [sources.jar] [skip-sources=false]
+# Usage: $0 'main.jar;other.jar' [sources.jar] [skip-sources=false] [arrow-relocation-exclude]
 #
 # The first argument is a semicolon-separated list of JARs to check. An optional
 # sources JAR is also checked unless the third argument is true (maven.source.skip).
@@ -119,7 +119,12 @@ allowed_expr="(^org/$|^org/apache/$"
 allowed_expr+="|^org/apache/comet/"
 allowed_expr+="|^org/apache/spark/comet/"
 allowed_expr+="|^org/apache/spark/sql/comet/"
-allowed_expr+="|^org/apache/arrow/c/"
+arrow_exclude=${4:-org/apache/arrow/c/**}
+if [[ "${arrow_exclude}" == 'org/apache/arrow/**' ]]; then
+  allowed_expr+="|^org/apache/arrow/"
+else
+  allowed_expr+="|^org/apache/arrow/c/"
+fi
 #   * whatever in the "META-INF" directory
 allowed_expr+="|^META-INF/"
 #   * whatever under the "conf" directory
@@ -241,6 +246,11 @@ for artifact_index in "${!artifact_list[@]}"; do
     for bad_line in "${bad_contents[@]}"; do
       echo "    ${bad_line}"
     done
+    bad_artifacts=${bad_artifacts}+1
+  elif [[ "${arrow_exclude}" == 'org/apache/arrow/**' ]] &&
+      grep -q -E '^(META-INF/versions/[0-9]+/)?org/apache/comet/shaded/arrow/' <<< "${entries}"; then
+    echo "[ERROR] Found relocated Arrow entries in '${artifact}' with Arrow relocation disabled."
+    echo "Run a clean build when switching Arrow relocation settings."
     bad_artifacts=${bad_artifacts}+1
   else
     echo "[INFO] Artifact looks correct: '$(basename "${artifact}")'"
