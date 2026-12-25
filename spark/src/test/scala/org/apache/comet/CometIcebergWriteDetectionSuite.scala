@@ -19,7 +19,7 @@
 
 package org.apache.comet
 
-import java.io.File
+import java.io.{ByteArrayOutputStream, File, ObjectOutputStream}
 
 import org.scalactic.source.Position
 import org.scalatest.Tag
@@ -2097,6 +2097,36 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
             "(1, 'us', 1.0, 'f47ac10b-58cc-4372-a567-0e02b2c3d479')")
       }
       assertUnsupportedContains(writeExec, "uuid_col", "column u has Iceberg type uuid")
+    }
+  }
+
+  test("native Iceberg write tasks do not serialize the writer and its child plan") {
+    withSQLConf(
+      "spark.sql.adaptive.enabled" -> "false",
+      CometConf.COMET_EXEC_LOCAL_TABLE_SCAN_ENABLED.key -> "true") {
+      withDetectionCatalog { _ =>
+        createTable("task_closure", partitionSpec = "")
+        val insert = spark.sessionState.sqlParser.parsePlan(
+          s"INSERT INTO $catalog.$ns.task_closure VALUES (1, 'us', 1.0)")
+        val plan = spark.sessionState.executePlan(insert, CommandExecutionMode.SKIP).executedPlan
+        val writer = findCometWriteExec(plan)
+          .getOrElse(fail(s"expected CometIcebergWriteExec in:\n$plan"))
+
+        // Check the actual task object graph without depending on a serialized byte threshold.
+        val out = new ObjectOutputStream(new ByteArrayOutputStream()) {
+          enableReplaceObject(true)
+
+          override protected def replaceObject(obj: AnyRef): AnyRef = {
+            assert(!obj.isInstanceOf[CometIcebergWriteExec], "write task captured the driver plan")
+            obj
+          }
+        }
+        try {
+          out.writeObject(writer.execute())
+        } finally {
+          out.close()
+        }
+      }
     }
   }
 
