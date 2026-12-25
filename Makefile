@@ -69,11 +69,11 @@ format:
 
 # build native libs for amd64 architecture Linux on a Linux/amd64 machine/container
 core-amd64-libs:
-	cd native && RUSTFLAGS="-Ctarget-cpu=x86-64-v3" cargo build --release $(FEATURES_ARG)
+	cd native && RUSTFLAGS="-Ctarget-cpu=x86-64-v3" cargo build --locked --release -p datafusion-comet $(FEATURES_ARG)
 
 # build native libs for arm64 architecture Linux on a Linux/arm64 machine/container
 core-arm64-libs:
-	cd native && RUSTFLAGS="-Ctarget-cpu=neoverse-n1" cargo build --release $(FEATURES_ARG)
+	cd native && RUSTFLAGS="-Ctarget-cpu=neoverse-n1" cargo build --locked --release -p datafusion-comet $(FEATURES_ARG)
 
 release:
 	cd native && RUSTFLAGS="$(RUSTFLAGS) -Ctarget-cpu=native" cargo build --release $(FEATURES_ARG)

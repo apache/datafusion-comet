@@ -746,6 +746,39 @@ under the License.
         <artifactId>scalatest-maven-plugin</artifactId>
       </plugin>
       <plugin>
+        <groupId>org.codehaus.mojo</groupId>
+        <artifactId>exec-maven-plugin</artifactId>
+        <version>${exec-maven-plugin.version}</version>
+        <executions>
+          <execution>
+            <id>generate-binary-license</id>
+            <phase>prepare-package</phase>
+            <goals>
+              <goal>exec</goal>
+            </goals>
+            <configuration>
+              <executable>${comet.python.executable}</executable>
+              <arguments>
+                <argument>${project.basedir}/../dev/generate-binary-license.py</argument>
+                <argument>--output-dir</argument>
+                <argument>${comet.binary.legal.dir}</argument>
+                <argument>--classes-dir</argument>
+                <argument>${project.build.outputDirectory}</argument>
+                <argument>--offline=${session.request.offline}</argument>
+              </arguments>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-jar-plugin</artifactId>
+        <configuration>
+          <!-- Generate the shade input from the same staging tree as the binary LICENSE. -->
+          <forceCreation>true</forceCreation>
+        </configuration>
+      </plugin>
+      <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-shade-plugin</artifactId>
         <executions>
@@ -849,7 +882,7 @@ under the License.
                 <transformer
                   implementation="org.apache.maven.plugins.shade.resource.IncludeResourceTransformer">
                   <resource>META-INF/LICENSE</resource>
-                  <file>${project.basedir}/../dev/licenses/LICENSE-binary.txt</file>
+                  <file>${comet.binary.legal.dir}/LICENSE-binary.txt</file>
                 </transformer>
                 <!-- The ASF parent POM generates a META-INF/NOTICE holding only the ASF boilerplate,
                      and shade kept that one, so the attributions in NOTICE.txt (Apache Gluten) never
