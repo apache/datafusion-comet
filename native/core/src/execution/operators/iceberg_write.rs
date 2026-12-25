@@ -6291,7 +6291,7 @@ mod iceberg_rust_transform_parity {
     /// `years` and `months` agree over the dates iceberg-rust can represent, apart from the
     /// pre-epoch timestamps where it parts from iceberg-java (see `PartitionValueCalculator`). It
     /// splits the calendar with `chrono`, so anything past year 262142 comes back NULL there while
-    /// Comet and the JVM keep going (apache/iceberg-rust#3142; see the kernel's own unit tests for
+    /// Comet and the JVM keep going (apache/iceberg-rust#3637; see the kernel's own unit tests for
     /// those). That is why the writer computes these two with the Comet kernels itself
     /// (apache/datafusion-comet#6145); agreeing here means the switch changed no other value.
     #[test]
@@ -6331,33 +6331,5 @@ mod iceberg_rust_transform_parity {
                 &input,
             );
         }
-    }
-
-    /// Why `years` and `months` are not delegated to iceberg-rust even though `bucket` could be:
-    /// its kernels go through Arrow's `date_part`, which honours the array's timezone tag, while
-    /// Iceberg's Java `DateTimeUtil` is always UTC. Comet only ever produces `UTC` and untagged
-    /// timestamps today, so the parity above holds; this pins one reason the local kernel exists.
-    /// Reported as apache/iceberg-rust#3142; if this ever fails, iceberg-rust dropped the tag
-    /// dependency. Delegating is still unsafe until it also covers dates past `chrono`'s calendar,
-    /// which the writer's own partition values depend on too: see
-    /// `years_and_months_past_chronos_calendar_match_iceberg_java` (`iceberg_partition_value`).
-    /// Nor can `days` and `hours` be delegated: all four time transforms place some pre-epoch
-    /// timestamps differently from iceberg-java, see
-    /// `pre_epoch_timestamps_partition_like_iceberg_java` there.
-    #[test]
-    fn iceberg_rust_years_follow_the_timezone_tag() {
-        // 1969-12-31T23:59:59.999999Z, which is 1970-01-01T05:44:59.999999 in Kathmandu.
-        let tagged: ArrayRef =
-            Arc::new(TimestampMicrosecondArray::from(vec![-1i64]).with_timezone("Asia/Kathmandu"));
-        let comet_years = comet(&SparkIcebergTemporalTransform::years(), None, &tagged);
-        let iceberg_years = iceberg_rust(Transform::Year, &tagged);
-        assert_eq!(
-            comet_years.as_ref(),
-            &Int32Array::from(vec![-1]) as &dyn arrow::array::Array
-        );
-        assert_eq!(
-            iceberg_years.as_ref(),
-            &Int32Array::from(vec![0]) as &dyn arrow::array::Array
-        );
     }
 }

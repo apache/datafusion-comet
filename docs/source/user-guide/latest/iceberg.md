@@ -98,6 +98,7 @@ The native Iceberg reader supports the following features:
 
 - All primitive types including UUID
 - Complex types: arrays, maps, and structs
+- `variant` at any depth, shredded or not (Spark 4.0+)
 - Schema evolution (adding and dropping columns)
 
 **Time travel and branching:**
@@ -277,9 +278,7 @@ The following scenarios will fall back to the JVM Iceberg reader:
 
 - Iceberg table spec v4 or newer
 - v3 tables with columns that declare an initial default value
-- v3 column types the native reader cannot read (`geometry`, `geography`, `unknown`), and
-  `variant` columns the query reads (on Spark 4.0+, a table whose `variant` columns are not
-  projected is read by the native reader)
+- v3 column types the native reader cannot read (`geometry`, `geography`, `unknown`)
 - Encrypted tables with 192-bit data keys (no AES-192-GCM in the underlying crypto)
 - Delete files in a format other than Parquet or Puffin (Avro or ORC positional/equality deletes)
 - Equality deletes keyed on a field nested in a struct
@@ -313,13 +312,18 @@ The following scenarios will fall back to the JVM Iceberg reader:
   Parquet legacy setting; [#6934](https://github.com/apache/datafusion-comet/issues/6934) tracks
   the reader update and review of this fallback
 - Scans that read a `TIMESTAMP` column from a table with `schema.name-mapping.default`
-  ([#7212](https://github.com/apache/datafusion-comet/issues/7212)). The native reader can drop
-  INT96 `TIMESTAMP` columns when projecting them alongside other columns through a name mapping,
-  returning NULLs instead of the stored values. Because the check runs at planning time, the
-  fallback applies whenever `schema.name-mapping.default` is set, regardless of whether the data
-  files encode timestamps as INT96 or `TIMESTAMP_MICROS`, and remains even after
-  `rewrite_data_files` rewrites the files. Queries that do not read `TIMESTAMP` columns can still
-  run in Comet (`TIMESTAMP_NTZ` is not affected)
+  ([#7212](https://github.com/apache/datafusion-comet/issues/7212)). Through a name mapping, the
+  native reader returns NULLs for a `TIMESTAMP` column that a data file stores as `TIMESTAMP_NTZ`
+  when the query also reads another column, and it fails on a `TIMESTAMP(MILLIS)` column. Because
+  the check runs at planning time, the fallback applies whenever `schema.name-mapping.default` is
+  set, whatever timestamp type the data files use, and remains even after `rewrite_data_files`
+  rewrites the files. Queries that do not read `TIMESTAMP` columns can still run in Comet
+- Scans that read a `VARIANT` column together with a `TIMESTAMP` or `TIMESTAMP_NTZ` column,
+  including one nested in a struct, array, or map
+  ([#8005](https://github.com/apache/datafusion-comet/issues/8005)). The native reader returns NULL
+  for a timestamp that a data file stores with the opposite `isAdjustedToUTC` flag, as described in
+  [Reads that differ from Spark](#reads-that-differ-from-spark). Queries that read a `VARIANT`
+  column without a timestamp column can still run in Comet
 - Scans where no schema in the table's history gives a partition source or equality-delete key a
   name that the scan's other columns don't use (every task of a native scan must give such a
   column the same name)
@@ -1043,15 +1047,15 @@ Which entries apply depends on which of these features are enabled:
   metadata through reflection, it continues with an empty or partial result instead of falling
   back, which can resolve a column to a different field id
   ([#5257](https://github.com/apache/datafusion-comet/issues/5257)).
-- **INT96 `TIMESTAMP` columns in data files with embedded field ids and no name mapping.** When
-  the `TIMESTAMP` column in such a file is projected alongside another surviving column, the native
-  scan drops the `TIMESTAMP` column during field-id projection and can return NULL for an optional
-  column (or fail if the column is required and has no default). Comet does not detect this case
-  when planning the scan, so these scans do not fall back. The iceberg-rust revision Comet uses
-  lacks the [upstream fix](https://github.com/apache/iceberg-rust/pull/3632) for both this case and
-  the [name-mapping case](#current-limitations), and
-  [#7212](https://github.com/apache/datafusion-comet/issues/7212) tracks the iceberg-rust upgrade
-  for both.
+- **Timestamp columns that a data file stores with the opposite `isAdjustedToUTC` flag.** When a
+  file stores a `TIMESTAMP` column with `isAdjustedToUTC=false` (as `TIMESTAMP_NTZ`), or a
+  `TIMESTAMP_NTZ` column with `isAdjustedToUTC=true`, the native scan returns NULL for that column
+  when the query also reads another column. Comet does not detect this case when planning the scan,
+  so these scans do not fall back. The exceptions are a `TIMESTAMP` column in a table with a name
+  mapping and a scan that also reads a `VARIANT` column, which fall back to Spark as
+  [Current limitations](#current-limitations) describes
+  ([#8005](https://github.com/apache/datafusion-comet/issues/8005),
+  [apache/iceberg-rust#3899](https://github.com/apache/iceberg-rust/issues/3899)).
 
 ### Writes that differ from Spark
 
@@ -1068,6 +1072,15 @@ are listed in [Accepted divergences](#accepted-divergences).
 - **Iceberg tables whose metadata location has no host.** The native Iceberg scan skips the
   credential provider configured with `s3.comet.credential.provider.class`
   ([#6536](https://github.com/apache/datafusion-comet/issues/6536)).
+- **Shredded `variant` columns holding an object that Spark wrote in UTF-16 key order.** Spark
+  before [SPARK-58949](https://issues.apache.org/jira/browse/SPARK-58949) orders object keys in
+  Java UTF-16 order, which the
+  [Variant spec](https://github.com/apache/parquet-format/blob/c71c5eff3c6c9a1ce9352b83693bc589cf299b74/VariantEncoding.md?plain=1#L454-L456)
+  does not allow. When iceberg-java stores such an object in a shredded column's `value` field,
+  the native scan fails with `field names not sorted`. The two orders differ only for keys that
+  compare a character above U+FFFF with one from U+E000 to U+FFFF. To read such a table, set
+  `spark.comet.scan.icebergNative.enabled=false` for the query
+  ([#7992](https://github.com/apache/datafusion-comet/issues/7992)).
 
 ### Writes that fail where Spark succeeds
 
@@ -1080,6 +1093,18 @@ With `spark.comet.write.iceberg.enabled=true`:
 
 ### Differences that are not Comet bugs
 
+- **Spark before 4.4: a key lookup in a shredded `variant` object with 32 or more keys.**
+  iceberg-rust rebuilds shredded objects in the
+  [Variant spec](https://github.com/apache/parquet-format/blob/c71c5eff3c6c9a1ce9352b83693bc589cf299b74/VariantEncoding.md?plain=1#L454-L456)'s
+  UTF-8 key order. Spark before [SPARK-58949](https://issues.apache.org/jira/browse/SPARK-58949)
+  searches objects with 32 or more keys in UTF-16 order, so a lookup such as `try_variant_get`
+  can miss a key that exists and return NULL without an error. The two orders differ only for keys
+  that compare a character above U+FFFF with one from U+E000 to U+FFFF. Spark's own reader finds
+  the key with iceberg-java 1.11 and 1.12, which rebuild objects in UTF-16 order, and returns the
+  same NULL with an iceberg-java release that includes
+  [apache/iceberg#17726](https://github.com/apache/iceberg/pull/17726). To get iceberg-java 1.11
+  and 1.12's result, set `spark.comet.scan.icebergNative.enabled=false` for the query
+  ([#7990](https://github.com/apache/datafusion-comet/issues/7990)).
 - **iceberg-java 1.9 and later: `IS NULL` on a float or double field under a NULL struct.**
   iceberg-java leaves the rows where the struct is NULL out of the field's null count, so a filter
   such as `WHERE s.x IS NULL` can skip data files that hold matching rows, with or without Comet

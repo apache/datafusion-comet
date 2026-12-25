@@ -627,7 +627,16 @@ case class CometScanRule(session: SparkSession)
           return withFallbackReasons(scanExec, fallbackReasons.toSet)
         }
 
-        val typeChecker = CometScanTypeChecker()
+        // iceberg-rust reads shredded and unshredded Variant columns at any depth. DataTypeSupport
+        // recursively dispatches back to this override for struct fields, array elements, and map
+        // entries.
+        val typeChecker = new CometScanTypeChecker() {
+          override def isTypeSupported(
+              dt: DataType,
+              name: String,
+              reasons: ListBuffer[String]): Boolean =
+            isVariantType(dt) || super.isTypeSupported(dt, name, reasons)
+        }
         // Filter out metadata columns from schema check -- their types are handled
         // by iceberg-rust directly (e.g., _partition can be an empty struct for
         // unpartitioned tables which the general type checker rejects).
@@ -858,8 +867,8 @@ case class CometScanRule(session: SparkSession)
 
         // Check Iceberg table format version
 
-        // V3 adds column types iceberg-rust cannot read (variant, geometry, geography, unknown)
-        // and column default values; those are handled by the allow-list and default-value checks
+        // V3 adds column types iceberg-rust cannot read (geometry, geography, unknown) and
+        // column default values; those are handled by the allow-list and default-value checks
         // below, which fall back per-table. This gate only bounds the format version. Deletion
         // vectors (a V3 delete feature) are read natively; the delete-file gate accepts their
         // Puffin format.
@@ -939,17 +948,17 @@ case class CometScanRule(session: SparkSession)
             "by Comet's native reader (#6790)"
         }
 
-        // iceberg-rust coerces INT96 timestamps to timezone-less microseconds even for
-        // `timestamptz` (Spark `TIMESTAMP`) columns, so field-ID projection drops the column
-        // when other columns are also projected and fills it with NULLs (#7212). Files with
-        // INT96 timestamps typically enter Iceberg via `add_files`, `migrate`, or `snapshot`
-        // with `schema.name-mapping.default` (external INT96 files with embedded field IDs and
-        // no name mapping are not detected at planning time).
-        // TODO(#7212): Remove this fallback together with the #7212 doc notes in
-        // docs/source/user-guide/latest/iceberg.md (both bullets and the non-TIMESTAMP
-        // qualifier on #6790) in the same change that pins an iceberg-rust revision containing
-        // https://github.com/apache/iceberg-rust/pull/3632, which needs Arrow 60 (after #7249
-        // and #7798).
+        // Through a name mapping, iceberg-rust drops a TIMESTAMP column from files that store it
+        // with the opposite isAdjustedToUTC flag (TIMESTAMP_NTZ) and fills it with NULLs when
+        // another column is also projected, and it fails on TIMESTAMP(MILLIS) files (#7892).
+        // DataFile carries no Parquet physical type, so the check covers every TIMESTAMP column
+        // of a table with a name mapping. The isAdjustedToUTC case also reaches files with
+        // embedded field ids and TIMESTAMP_NTZ columns stored with isAdjustedToUTC=true, which
+        // don't fall back (#8005).
+        // TODO(#7212): Remove this fallback and its notes in
+        // docs/source/user-guide/latest/iceberg.md once the iceberg-rust pin includes fixes for
+        // https://github.com/apache/iceberg-rust/issues/3617 and
+        // https://github.com/apache/iceberg-rust/issues/3899.
         val timestampNameMappingSupported = !(metadata.nameMapping.isDefined &&
           projectedDataColumns.exists(_.dataType == TimestampType))
         if (!timestampNameMappingSupported) {
@@ -957,34 +966,27 @@ case class CometScanRule(session: SparkSession)
             "supported by Comet's native reader (#7212)"
         }
 
-        // The full task schema can be serialized to native, but iceberg-rust can represent
-        // Variant in that schema as long as no projected field contains one. Check projected
-        // roots strictly, and allow Variant only under entirely unprojected roots. Other
-        // unsupported types still fail closed everywhere. An empty data projection is also strict
-        // because iceberg-rust currently interprets an empty field-id list as a request for every
-        // column.
+        // Planning can't see a file's isAdjustedToUTC flag, so other scans that read a timestamp
+        // can still return the NULLs above (#8005). Scans that also read a Variant stay on Spark,
+        // so that reading Variant natively doesn't widen the set of queries that do.
+        // TODO(#8005): Remove this fallback once the iceberg-rust pin includes a fix for
+        // https://github.com/apache/iceberg-rust/issues/3899.
+        val variantTimestampSupported = !(projectedDataColumns.exists(attr =>
+          containsVariantType(attr.dataType)) && projectedDataColumns.exists(attr =>
+          SupportLevel
+            .containsType(attr.dataType, classOf[TimestampType], classOf[TimestampNTZType])))
+        if (!variantTimestampSupported) {
+          fallbackReasons += "Variant columns read together with TIMESTAMP or TIMESTAMP_NTZ " +
+            "columns are not yet supported by Comet's native reader (#8005)"
+        }
+
+        // The full task schema is serialized to native, so its types must be supported too.
         val fullTaskSchema = metadata.fullTaskSchema.getOrElse(metadata.tableSchema)
         val schemaTypesSupported =
           try {
             val fullSchema = IcebergReflection.toSparkSchema(fullTaskSchema)
-            // DataTypeSupport recursively dispatches back to this override for struct fields,
-            // array elements, and map entries, so Variant is allowed at any nesting depth only
-            // when its entire top-level Iceberg field is unprojected.
-            val unprojectedTypeChecker = new CometScanTypeChecker() {
-              override def isTypeSupported(
-                  dt: DataType,
-                  name: String,
-                  reasons: ListBuffer[String]): Boolean =
-                isVariantType(dt) || super.isTypeSupported(dt, name, reasons)
-            }
-            val tableFieldIds = IcebergReflection.buildFieldIdMapping(fullTaskSchema)
-
             fullSchema.fields.forall { field =>
-              val isProjected = projectedDataColumns.isEmpty ||
-                hasUnresolvedProjectedFieldIds ||
-                tableFieldIds.get(field.name).forall(resolvedProjectedFieldIds.contains)
-              val checker = if (isProjected) typeChecker else unprojectedTypeChecker
-              checker.isTypeSupported(field.dataType, field.name, fallbackReasons)
+              typeChecker.isTypeSupported(field.dataType, field.name, fallbackReasons)
             }
           } catch {
             case e: Exception =>
@@ -1359,7 +1361,8 @@ case class CometScanRule(session: SparkSession)
           unifiedPartitionTypeSupported &&
           transformFunctionsSupported && deleteFileTypesSupported && dppSubqueriesSupported &&
           nestedFieldsSupported && taskSchemaNamesSupported && hdfsSupported &&
-          nestedNameMappingSupported && timestampNameMappingSupported) {
+          nestedNameMappingSupported && timestampNameMappingSupported &&
+          variantTimestampSupported) {
           CometBatchScanExec(
             scanExec.clone().asInstanceOf[BatchScanExec],
             runtimeFilters = scanExec.runtimeFilters,
