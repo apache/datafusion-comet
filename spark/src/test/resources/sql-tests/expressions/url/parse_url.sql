@@ -274,10 +274,12 @@ CREATE TABLE test_parse_url_authority(url string) USING parquet
 statement
 INSERT INTO test_parse_url_authority VALUES
   ('http://a_b.com/p'),
+  ('http://a_b.com/p?id=1#f'),
   ('http://u@v@h/p'),
   ('http://u@a_b.com:80/p'),
   ('http://-a.com/p'),
   ('http://a-.com/p'),
+  ('http://a-/p'),
   ('http://a..b/p'),
   ('http://.a/p'),
   ('http://a.b./p'),
