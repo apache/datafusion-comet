@@ -172,10 +172,11 @@ object CometConf extends ShimCometConf {
       .category(CATEGORY_SCAN)
       .doc(
         "Whether the native Iceberg scan checks a data file's column types before it pushes a " +
-          "range, `IN`, or `!=` filter on an `int`, `long`, or `double` column into the file " +
-          "read. A file can store such a column with a narrower type, for example when it was " +
-          "written before a type promotion or added by `add_files`. For such a file, the scan " +
-          "applies the filter only after reading, because pushing it can drop matching rows. " +
+          "range, `IN`, or `!=` residual on an `int`, `long`, `double`, or `decimal` column. " +
+          "A file can store such a column with a narrower type, including a smaller decimal " +
+          "precision, if it was written before a type promotion or added by `add_files`. For " +
+          "an affected split, the scan skips the residual for pruning and row filtering. " +
+          "The filter above the scan still applies the full predicate. " +
           "The check decodes the file's Parquet footer one extra time, which takes longer for " +
           "files with many columns. Disable it only for tables whose data files all store each " +
           "column with the table's type.")
