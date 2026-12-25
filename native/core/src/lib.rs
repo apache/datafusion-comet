@@ -212,6 +212,7 @@ const LOG_PATTERN: &str = "{d(%y/%m/%d %H:%M:%S)} {l} {f}: {m}{n}";
 /// * `feature_name` - The name of the feature to check. Supported features:
 ///   - "jemalloc" - tikv-jemallocator memory allocator
 ///   - "hdfs-opendal" - HDFS support via OpenDAL
+///   - capabilities of scan providers linked into this library
 /// # Returns
 /// * `1` (true) if the feature is enabled
 /// * `0` (false) if the feature is disabled or unknown
@@ -233,7 +234,7 @@ pub fn is_feature_enabled(feature: &str) -> bool {
     match feature {
         "jemalloc" => cfg!(feature = "jemalloc"),
         "hdfs-opendal" => cfg!(feature = "hdfs-opendal"),
-        _ => false, // Unknown features return false
+        _ => execution::contrib_scan::supports(feature),
     }
 }
 
