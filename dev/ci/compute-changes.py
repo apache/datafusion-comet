@@ -80,6 +80,44 @@ FILTERS = {
     # runs every Spark profile or only the PR-tier one. ci.yml folds it into
     # the reusable workflow's `profiles` input. Populated below as well.
     "build_linux_all_profiles": [],
+    "legacy_iceberg_writes": [
+        "spark/src/main/**/org/apache/comet/iceberg/**",
+        "spark/src/main/**/org/apache/spark/sql/comet/*Iceberg*",
+        "spark/src/main/**/org/apache/comet/serde/operator/*Iceberg*",
+        "spark/src/main/**/org/apache/comet/serde/QueryPlanSerde.scala",
+        "spark/src/main/**/org/apache/comet/CometConf.scala",
+        "spark/src/test/**/org/apache/comet/*Iceberg*",
+        "spark/src/test/**/org/apache/comet/iceberg/**",
+        "spark/src/test/**/org/apache/comet/serde/operator/*Iceberg*",
+        "spark/src/test/**/org/apache/spark/sql/CometTestBase.scala",
+        "native/core/src/lib.rs",
+        "native/core/src/execution/operators/iceberg_*",
+        "native/core/src/execution/operators/parquet_writer.rs",
+        "native/core/src/execution/memory_pools/**",
+        "native/core/src/execution/serde.rs",
+        "native/core/src/execution/planner.rs",
+        "native/core/src/execution/planner/write.rs",
+        "native/proto/**",
+        "native/**/Cargo.toml",
+        "native/Cargo.lock",
+        "common/src/main/**",
+        "common/pom.xml",
+        "spark/pom.xml",
+        "pom.xml",
+        "rust-toolchain.toml",
+        ".mvn/**",
+        "mvnw",
+        "dev/ci/compute-changes.py",
+        "dev/ci/check-ci-config.py",
+        "dev/ci/mvn-retry.sh",
+        ".github/workflows/ci.yml",
+        ".github/workflows/pr_build_linux.yml",
+        ".github/actions/setup-builder/**",
+        ".github/actions/java-test/**",
+        ".github/actions/maven-bootstrap/**",
+        ".github/actions/upload-artifact-retry/**",
+        ".github/actions/download-artifact-retry/**",
+    ],
     "build_macos": [
         "native/**",
         "common/**",
@@ -491,6 +529,7 @@ POLICY = {
     # input, so dropping "push" here is what trims the push tier down to the
     # jobs that write an actions/cache entry. See issue #5929.
     "build_linux_full": ["pr", "queue"],
+    "legacy_iceberg_writes": ["pr", "queue"],
     # The linux-test matrix's Spark profiles other than the default one. The
     # five profiles cost about the same each, roughly 2,300 runner-minutes a
     # day apiece on pull requests in mid-September 2026, and together they
