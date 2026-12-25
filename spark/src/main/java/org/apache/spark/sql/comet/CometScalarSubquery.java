@@ -47,7 +47,7 @@ public class CometScalarSubquery {
   }
 
   /** Retrieve the result of subquery. */
-  private static Object getSubquery(Long planId, Long id) {
+  private static Object getSubquery(long planId, long id) {
     ScalarSubquery subquery = subqueryMap.get(planId, id);
     if (subquery == null) {
       throw new CometRuntimeException("Subquery " + id + " not found for plan " + planId + ".");

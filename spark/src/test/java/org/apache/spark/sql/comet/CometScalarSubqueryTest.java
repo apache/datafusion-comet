@@ -21,18 +21,43 @@ package org.apache.spark.sql.comet;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 
 import org.junit.Test;
 
+import org.apache.spark.sql.catalyst.expressions.ExprId;
+import org.apache.spark.sql.execution.ScalarSubquery;
+
+import org.apache.comet.CometRuntimeException;
+
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 public class CometScalarSubqueryTest {
+
+  @Test
+  public void missingSubqueryReportsNotFound() {
+    long planId = -1001L;
+    ScalarSubquery registered = new ScalarSubquery(null, new ExprId(10L, UUID.randomUUID()));
+    CometScalarSubquery.setSubquery(planId, registered);
+    try {
+      CometRuntimeException missingId =
+          assertThrows(CometRuntimeException.class, () -> CometScalarSubquery.isNull(planId, 11L));
+      assertEquals("Subquery 11 not found for plan " + planId + ".", missingId.getMessage());
+    } finally {
+      CometScalarSubquery.removeSubquery(planId, registered);
+    }
+
+    CometRuntimeException afterRemove =
+        assertThrows(CometRuntimeException.class, () -> CometScalarSubquery.isNull(planId, 10L));
+    assertEquals("Subquery 10 not found for plan " + planId + ".", afterRemove.getMessage());
+  }
 
   @Test
   public void removeKeepsOtherSubqueriesOfThePlan() {
