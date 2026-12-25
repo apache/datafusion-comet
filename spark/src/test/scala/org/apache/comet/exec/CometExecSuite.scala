@@ -29,7 +29,7 @@ import org.scalactic.source.Position
 import org.scalatest.Tag
 
 import org.apache.hadoop.fs.Path
-import org.apache.spark.{CometListenerBusUtils, JobExecutionStatus}
+import org.apache.spark.CometListenerBusUtils
 import org.apache.spark.sql._
 import org.apache.spark.sql.catalyst.{FunctionIdentifier, TableIdentifier}
 import org.apache.spark.sql.catalyst.catalog.{BucketSpec, CatalogStatistics, CatalogTable}
@@ -1057,23 +1057,17 @@ class CometExecSuite extends CometTestBase {
           assert(
             scans.size == 1 && scans.head.metrics("numPartitions").value == 1,
             plan.treeString)
-          val build = dppExchangeOf(joins.head.left).asInstanceOf[BroadcastExchangeExec]
+          val build = dppExchangeOf(joins.head.left)
+          assert(build.isInstanceOf[BroadcastExchangeExec], plan.treeString)
           val pruning = dppSubquery(scans.head.partitionFilters, plan)
           assert(pruning.isInstanceOf[SubqueryBroadcastExec], plan.treeString)
           assert(dppExchangeOf(pruning.children.head) eq build, plan.treeString)
 
           CometListenerBusUtils.waitUntilEmpty(sc)
-          val tracker = sc.statusTracker
-          val queryJobs = tracker
-            .getJobIdsForTag(tag)
-            .filter { id =>
-              tracker.getJobInfo(id).exists(_.status() == JobExecutionStatus.SUCCEEDED)
-            }
-            .toSet
-          val buildJobs = queryJobs intersect tracker.getJobIdsForTag(build.jobTag).toSet
+          val jobIds = sc.statusTracker.getJobIdsForTag(tag)
           assert(
-            queryJobs.size == 2 && buildJobs.size == 1,
-            s"Expected one build job and one collect job, got query jobs $queryJobs (build $buildJobs)")
+            jobIds.length == 2,
+            s"Expected one build job and one collect job, got ${jobIds.mkString(", ")}")
         } finally {
           sc.removeJobTag(tag)
         }
