@@ -52,6 +52,10 @@ class CometTemporalExpressionSuite extends CometTestBase with AdaptiveSparkPlanH
   private val dataFusionRangeBaseDate: Long =
     new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss").parse("2024-06-15 12:00:00").getTime
 
+  // `FuzzDataGenerator.defaultBaseDate` falls in December, when a zone is on standard time.
+  private val farFutureSummerBaseDate: Long =
+    new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss").parse("3333-07-01 12:00:00").getTime
+
   private def deepestSparkThrowable(error: Throwable): SparkThrowable with Throwable =
     causeChain(error)
       .collect { case e: SparkThrowable with Throwable => e }
@@ -389,10 +393,10 @@ class CometTemporalExpressionSuite extends CometTestBase with AdaptiveSparkPlanH
 
   test("date_trunc - non-UTC timezone takes native path when allowIncompatible is enabled") {
     // With the schema and DST fixes (#2649), the native path produces Spark-identical results
-    // for any non-UTC timezone whose DST transitions are 1-hour. The default base date is past the
+    // for any non-UTC timezone whose DST transitions are 1-hour. The far-future rows are past the
     // end of chrono-tz's transition table, where Comet applies the zone's rules itself.
     createTimestampTestData(dataFusionRangeBaseDate)
-      .union(createTimestampTestData(FuzzDataGenerator.defaultBaseDate))
+      .union(createTimestampTestData(farFutureSummerBaseDate))
       .createOrReplaceTempView("tbl")
 
     val nonUtcTimezones = Seq("America/New_York", "Europe/London", "Asia/Tokyo")

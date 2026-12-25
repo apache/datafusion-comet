@@ -73,10 +73,18 @@ fn micros_past_table(micros: i64) -> i64 {
     }
 }
 
+#[inline]
 fn move_into_table(datetime: &NaiveDateTime) -> NaiveDateTime {
     if datetime.year() < FIRST_UNCOVERED_YEAR {
-        return *datetime;
+        *datetime
+    } else {
+        move_past_table(datetime)
     }
+}
+
+// Kept out of line so that lookups inside the table stay as cheap as arrow's own.
+#[cold]
+fn move_past_table(datetime: &NaiveDateTime) -> NaiveDateTime {
     let epoch_day = datetime.and_utc().timestamp_micros() / MICROS_PER_DAY;
     *datetime - Duration::days(days_past_table(epoch_day))
 }
@@ -140,26 +148,31 @@ impl FromStr for Tz {
 impl TimeZone for Tz {
     type Offset = <ArrowTz as TimeZone>::Offset;
 
+    #[inline]
     fn from_offset(offset: &Self::Offset) -> Self {
         Self(ArrowTz::from_offset(offset))
     }
 
+    #[inline]
     fn offset_from_local_date(&self, local: &NaiveDate) -> LocalResult<Self::Offset> {
         let local = move_into_table(&local.and_time(NaiveTime::MIN));
         #[allow(deprecated)]
         self.0.offset_from_local_date(&local.date())
     }
 
+    #[inline]
     fn offset_from_local_datetime(&self, local: &NaiveDateTime) -> LocalResult<Self::Offset> {
         self.0.offset_from_local_datetime(&move_into_table(local))
     }
 
+    #[inline]
     fn offset_from_utc_date(&self, utc: &NaiveDate) -> Self::Offset {
         let utc = move_into_table(&utc.and_time(NaiveTime::MIN));
         #[allow(deprecated)]
         self.0.offset_from_utc_date(&utc.date())
     }
 
+    #[inline]
     fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> Self::Offset {
         self.0.offset_from_utc_datetime(&move_into_table(utc))
     }
@@ -180,52 +193,9 @@ mod tests {
     use arrow::array::{Int32Array, StringArray};
     use arrow::datatypes::Field;
     use chrono::Offset;
+    use chrono_tz::TZ_VARIANTS;
     use datafusion::config::ConfigOptions;
     use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl};
-
-    /// One zone for each distinct set of rules in the table, and zones with none.
-    const ZONES: [&str; 40] = [
-        "Africa/Cairo",
-        "Africa/Casablanca",
-        "America/Adak",
-        "America/Anchorage",
-        "America/Asuncion",
-        "America/Chicago",
-        "America/Denver",
-        "America/Halifax",
-        "America/Havana",
-        "America/Los_Angeles",
-        "America/Miquelon",
-        "America/New_York",
-        "America/Nuuk",
-        "America/Phoenix",
-        "America/Santiago",
-        "America/Sao_Paulo",
-        "America/St_Johns",
-        "Antarctica/Troll",
-        "Asia/Beirut",
-        "Asia/Gaza",
-        "Asia/Jerusalem",
-        "Asia/Kolkata",
-        "Asia/Tokyo",
-        "Atlantic/Azores",
-        "Australia/Adelaide",
-        "Australia/Lord_Howe",
-        "Australia/Sydney",
-        "Europe/Berlin",
-        "Europe/Chisinau",
-        "Europe/Dublin",
-        "Europe/Istanbul",
-        "Europe/Kyiv",
-        "Europe/London",
-        "Pacific/Apia",
-        "Pacific/Auckland",
-        "Pacific/Chatham",
-        "Pacific/Easter",
-        "Pacific/Norfolk",
-        "UTC",
-        "+05:30",
-    ];
 
     fn local(value: &str) -> i64 {
         NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S")
@@ -262,8 +232,7 @@ mod tests {
         let start = days_from_civil(FIRST_SETTLED_YEAR, 3, 1);
         // The table's last transitions are in 2099, so it is still right in February 2100.
         let end = days_from_civil(2100, 3, 1);
-        for zone in ZONES {
-            let tz: ArrowTz = zone.parse().unwrap();
+        for tz in TZ_VARIANTS {
             let offset = |seconds: i64| {
                 let utc = DateTime::from_timestamp(seconds, 0).unwrap().naive_utc();
                 tz.offset_from_utc_datetime(&utc).fix().local_minus_utc()
@@ -276,7 +245,7 @@ mod tests {
                     assert_eq!(
                         offset(day * 86_400 + second),
                         offset(moved * 86_400 + second),
-                        "{zone} day {day} second {second}"
+                        "{tz} day {day} second {second}"
                     );
                 }
             }
