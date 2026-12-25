@@ -37,16 +37,20 @@ use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{
     Accumulator, AggregateUDFImpl, EmitTo, GroupsAccumulator, Signature,
 };
+use datafusion::physical_expr::expressions::format_state_name;
 use datafusion_spark::function::aggregate::collect::{SparkCollectList, SparkCollectSet};
-use std::mem::{size_of, take as take_field};
+use std::mem::{size_of, size_of_val, take as take_field};
 use std::ops::Range;
 use std::sync::Arc;
 use twox_hash::XxHash64;
 
+use super::list_item;
+
 /// Spark's `collect_list`.
 ///
-/// Everything except grouped aggregation is delegated to [`SparkCollectList`]; this type only
-/// adds the [`CollectListGroupsAccumulator`].
+/// The signature and the ungrouped accumulator come from [`SparkCollectList`]. The fields are
+/// declared here so that the list item keeps the collected value's metadata, and grouped
+/// aggregation runs through [`CollectListGroupsAccumulator`].
 #[derive(Debug, PartialEq, Eq, Hash, Default)]
 pub struct CometCollectList {
     inner: SparkCollectList,
@@ -71,16 +75,38 @@ impl AggregateUDFImpl for CometCollectList {
         self.inner.return_type(arg_types)
     }
 
+    fn return_field(&self, arg_fields: &[FieldRef]) -> DFResult<FieldRef> {
+        Ok(Arc::new(Field::new(
+            self.name(),
+            DataType::List(item_field(&arg_fields[0])),
+            true,
+        )))
+    }
+
     fn state_fields(&self, args: StateFieldsArgs) -> DFResult<Vec<FieldRef>> {
-        self.inner.state_fields(args)
+        Ok(vec![Arc::new(Field::new(
+            format_state_name(args.name, self.name()),
+            args.return_field.data_type().clone(),
+            true,
+        ))])
     }
 
     fn accumulator(&self, acc_args: AccumulatorArgs) -> DFResult<Box<dyn Accumulator>> {
-        self.inner.accumulator(acc_args)
+        let item = list_item(acc_args.return_field.data_type())?;
+        Ok(Box::new(RelabelledList {
+            inner: self.inner.accumulator(acc_args)?,
+            item,
+        }))
     }
 
     fn default_value(&self, data_type: &DataType) -> DFResult<ScalarValue> {
-        self.inner.default_value(data_type)
+        let item = list_item(data_type)?;
+        Ok(ScalarValue::List(Arc::new(ListArray::new(
+            Arc::clone(&item),
+            OffsetBuffer::from_lengths([0]),
+            new_empty_array(item.data_type()),
+            None,
+        ))))
     }
 
     fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
@@ -91,15 +117,17 @@ impl AggregateUDFImpl for CometCollectList {
         &self,
         args: AccumulatorArgs,
     ) -> DFResult<Box<dyn GroupsAccumulator>> {
-        Ok(Box::new(CollectListGroupsAccumulator::new(
-            args.expr_fields[0].data_type().clone(),
-        )))
+        Ok(Box::new(CollectListGroupsAccumulator::new(list_item(
+            args.return_field.data_type(),
+        )?)))
     }
 }
 
 /// Spark's `collect_set`.
 ///
-/// Everything except grouped aggregation is delegated to [`SparkCollectSet`].
+/// The signature and the ungrouped accumulator come from [`SparkCollectSet`]. The fields are
+/// declared here so that the list item keeps the collected value's metadata, and grouped
+/// aggregation runs through [`CollectSetGroupsAccumulator`].
 #[derive(Debug, PartialEq, Eq, Hash, Default)]
 pub struct CometCollectSet {
     inner: SparkCollectSet,
@@ -124,16 +152,38 @@ impl AggregateUDFImpl for CometCollectSet {
         self.inner.return_type(arg_types)
     }
 
+    fn return_field(&self, arg_fields: &[FieldRef]) -> DFResult<FieldRef> {
+        Ok(Arc::new(Field::new(
+            self.name(),
+            DataType::List(item_field(&arg_fields[0])),
+            true,
+        )))
+    }
+
     fn state_fields(&self, args: StateFieldsArgs) -> DFResult<Vec<FieldRef>> {
-        self.inner.state_fields(args)
+        Ok(vec![Arc::new(Field::new(
+            format_state_name(args.name, self.name()),
+            args.return_field.data_type().clone(),
+            true,
+        ))])
     }
 
     fn accumulator(&self, acc_args: AccumulatorArgs) -> DFResult<Box<dyn Accumulator>> {
-        self.inner.accumulator(acc_args)
+        let item = list_item(acc_args.return_field.data_type())?;
+        Ok(Box::new(RelabelledList {
+            inner: self.inner.accumulator(acc_args)?,
+            item,
+        }))
     }
 
     fn default_value(&self, data_type: &DataType) -> DFResult<ScalarValue> {
-        self.inner.default_value(data_type)
+        let item = list_item(data_type)?;
+        Ok(ScalarValue::List(Arc::new(ListArray::new(
+            Arc::clone(&item),
+            OffsetBuffer::from_lengths([0]),
+            new_empty_array(item.data_type()),
+            None,
+        ))))
     }
 
     fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
@@ -144,9 +194,9 @@ impl AggregateUDFImpl for CometCollectSet {
         &self,
         args: AccumulatorArgs,
     ) -> DFResult<Box<dyn GroupsAccumulator>> {
-        Ok(Box::new(CollectSetGroupsAccumulator::try_new(
-            args.expr_fields[0].data_type().clone(),
-        )?))
+        Ok(Box::new(CollectSetGroupsAccumulator::try_new(list_item(
+            args.return_field.data_type(),
+        )?)?))
     }
 }
 
@@ -161,10 +211,72 @@ fn coerce(array: &ArrayRef, datatype: &DataType) -> DFResult<ArrayRef> {
     }
 }
 
-/// The list field a `collect_list` / `collect_set` state or result is built from. Spark's element
-/// type is always nullable, and the group's own list entry is never null.
-fn list_field(element_type: &DataType) -> FieldRef {
-    Arc::new(Field::new_list_field(element_type.clone(), true))
+/// The item field of a `collect_list` / `collect_set` list: the collected value's field, metadata
+/// included, under the list item name. Spark's element type is always nullable, and the group's
+/// own list entry is never null.
+fn item_field(value: &Field) -> FieldRef {
+    Arc::new(value.clone().with_name("item").with_nullable(true))
+}
+
+/// Gives the lists `datafusion_spark`'s accumulator produces the item field the plan declares.
+#[derive(Debug)]
+struct RelabelledList {
+    inner: Box<dyn Accumulator>,
+    item: FieldRef,
+}
+
+fn relabel(value: ScalarValue, item: &FieldRef) -> DFResult<ScalarValue> {
+    match value {
+        ScalarValue::List(list) => {
+            let (_, offsets, values, nulls) = Arc::unwrap_or_clone(list).into_parts();
+            // The values keep their own type: nested nullability is normalized by the planner
+            // before it reaches the accumulator, and a list cannot be built over values of
+            // another type.
+            let item = Arc::new(
+                item.as_ref()
+                    .clone()
+                    .with_data_type(values.data_type().clone()),
+            );
+            Ok(ScalarValue::List(Arc::new(ListArray::try_new(
+                item, offsets, values, nulls,
+            )?)))
+        }
+        other => Ok(other),
+    }
+}
+
+impl Accumulator for RelabelledList {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> DFResult<()> {
+        self.inner.update_batch(values)
+    }
+
+    fn evaluate(&mut self) -> DFResult<ScalarValue> {
+        relabel(self.inner.evaluate()?, &self.item)
+    }
+
+    fn size(&self) -> usize {
+        size_of_val(self) + self.inner.size()
+    }
+
+    fn state(&mut self) -> DFResult<Vec<ScalarValue>> {
+        self.inner
+            .state()?
+            .into_iter()
+            .map(|state| relabel(state, &self.item))
+            .collect()
+    }
+
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> DFResult<()> {
+        self.inner.merge_batch(states)
+    }
+
+    fn retract_batch(&mut self, values: &[ArrayRef]) -> DFResult<()> {
+        self.inner.retract_batch(values)
+    }
+
+    fn supports_retract_batch(&self) -> bool {
+        self.inner.supports_retract_batch()
+    }
 }
 
 /// `GroupsAccumulator` for Spark's `collect_list`.
@@ -175,8 +287,8 @@ fn list_field(element_type: &DataType) -> FieldRef {
 /// proportional to the data rather than to the number of groups.
 #[derive(Debug)]
 struct CollectListGroupsAccumulator {
-    /// The element type as declared by the plan.
-    datatype: DataType,
+    /// The list item field as declared by the plan.
+    item: FieldRef,
     /// Source arrays: input arrays from `update_batch`, list values arrays from `merge_batch`.
     batches: Vec<ArrayRef>,
     /// Contributions of each retained batch, in the order they were seen.
@@ -207,9 +319,9 @@ impl RowRange {
 const CONCAT_MIN_RANGE_LEN: usize = 4;
 
 impl CollectListGroupsAccumulator {
-    fn new(datatype: DataType) -> Self {
+    fn new(item: FieldRef) -> Self {
         Self {
-            datatype,
+            item,
             batches: Vec::new(),
             ranges: Vec::new(),
             retained_bytes: 0,
@@ -306,7 +418,7 @@ impl GroupsAccumulator for CollectListGroupsAccumulator {
         total_num_groups: usize,
     ) -> DFResult<()> {
         self.num_groups = self.num_groups.max(total_num_groups);
-        let input = coerce(&values[0], &self.datatype)?;
+        let input = coerce(&values[0], self.item.data_type())?;
         // Spark's collect_list drops null inputs.
         let nulls = input.logical_nulls();
         let mut ranges = Vec::with_capacity(group_indices.len());
@@ -338,7 +450,7 @@ impl GroupsAccumulator for CollectListGroupsAccumulator {
                 values[0].data_type()
             );
         };
-        let elements = coerce(lists.values(), &self.datatype)?;
+        let elements = coerce(lists.values(), self.item.data_type())?;
         let offsets = lists.offsets();
         let mut ranges = Vec::with_capacity(group_indices.len());
         for (row_idx, &group_idx) in group_indices.iter().enumerate() {
@@ -382,7 +494,7 @@ impl GroupsAccumulator for CollectListGroupsAccumulator {
         let offsets = OffsetBuffer::<i32>::from_lengths(row_counts.iter().map(|c| *c as usize));
 
         let values = if num_rows == 0 {
-            new_empty_array(&self.datatype)
+            new_empty_array(self.item.data_type())
         } else if num_rows >= num_ranges * CONCAT_MIN_RANGE_LEN {
             // Long runs: scatter the ranges themselves into group order, then copy each one
             // whole. `concat` preallocates and does a single copy per run.
@@ -435,7 +547,7 @@ impl GroupsAccumulator for CollectListGroupsAccumulator {
 
         // A group that collected nothing gets an empty list, not a null one, matching Spark.
         Ok(Arc::new(ListArray::new(
-            list_field(&self.datatype),
+            Arc::clone(&self.item),
             offsets,
             values,
             None,
@@ -451,14 +563,14 @@ impl GroupsAccumulator for CollectListGroupsAccumulator {
         values: &[ArrayRef],
         opt_filter: Option<&BooleanArray>,
     ) -> DFResult<Vec<ArrayRef>> {
-        single_row_lists(&values[0], opt_filter, &self.datatype)
+        single_row_lists(&values[0], opt_filter, &self.item)
     }
 
     fn size(&self) -> usize {
         self.retained_bytes
             + self.batches.capacity() * size_of::<ArrayRef>()
             + self.ranges.capacity() * size_of::<Vec<RowRange>>()
-            + self.datatype.size()
+            + self.item.data_type().size()
     }
 }
 
@@ -491,12 +603,12 @@ fn filter_to_nulls(filter: &BooleanArray) -> NullBuffer {
 fn single_row_lists(
     input: &ArrayRef,
     opt_filter: Option<&BooleanArray>,
-    datatype: &DataType,
+    item: &FieldRef,
 ) -> DFResult<Vec<ArrayRef>> {
     let filter_nulls = opt_filter.map(filter_to_nulls);
     let nulls = NullBuffer::union(filter_nulls.as_ref(), input.logical_nulls().as_ref());
     Ok(vec![Arc::new(ListArray::new(
-        list_field(datatype),
+        Arc::clone(item),
         OffsetBuffer::from_repeated_length(1, input.len()),
         Arc::clone(input),
         nulls,
@@ -557,8 +669,8 @@ fn entry_range(start: u64, len: u32) -> Range<usize> {
 /// state is flat rather than one hash table plus one `IndexSet` per group.
 #[derive(Debug)]
 struct CollectSetGroupsAccumulator {
-    /// The element type as declared by the plan.
-    datatype: DataType,
+    /// The list item field as declared by the plan.
+    item: FieldRef,
     converter: RowConverter,
     /// Row-encoded bytes of every distinct `(group, value)` pair, in insertion order.
     arena: Vec<u8>,
@@ -568,10 +680,10 @@ struct CollectSetGroupsAccumulator {
 }
 
 impl CollectSetGroupsAccumulator {
-    fn try_new(datatype: DataType) -> DFResult<Self> {
-        let converter = RowConverter::new(vec![SortField::new(datatype.clone())])?;
+    fn try_new(item: FieldRef) -> DFResult<Self> {
+        let converter = RowConverter::new(vec![SortField::new(item.data_type().clone())])?;
         Ok(Self {
-            datatype,
+            item,
             converter,
             arena: Vec::new(),
             entries: Vec::new(),
@@ -652,7 +764,7 @@ impl GroupsAccumulator for CollectSetGroupsAccumulator {
         total_num_groups: usize,
     ) -> DFResult<()> {
         self.num_groups = self.num_groups.max(total_num_groups);
-        let input = coerce(&values[0], &self.datatype)?;
+        let input = coerce(&values[0], self.item.data_type())?;
         let rows = self.converter.convert_columns(&[Arc::clone(&input)])?;
         // Spark's collect_set drops null inputs.
         let nulls = input.logical_nulls();
@@ -684,7 +796,7 @@ impl GroupsAccumulator for CollectSetGroupsAccumulator {
                 values[0].data_type()
             );
         };
-        let elements = coerce(lists.values(), &self.datatype)?;
+        let elements = coerce(lists.values(), self.item.data_type())?;
         let rows = self.converter.convert_columns(&[elements])?;
         let offsets = lists.offsets();
         for (row_idx, &group_idx) in group_indices.iter().enumerate() {
@@ -718,7 +830,7 @@ impl GroupsAccumulator for CollectSetGroupsAccumulator {
         let mut cursors = prefix_sum(&counts);
 
         let values = if total == 0 {
-            new_empty_array(&self.datatype)
+            new_empty_array(self.item.data_type())
         } else {
             let mut ordered = vec![0u32; total as usize];
             for (entry_idx, entry) in self.entries.iter().enumerate() {
@@ -740,7 +852,7 @@ impl GroupsAccumulator for CollectSetGroupsAccumulator {
                 .ok_or_else(|| internal_datafusion_err!("collect_set decoded no columns"))?;
             // `RowConverter` always decodes to the physical type, so a dictionary element type
             // has to be restored.
-            coerce(&decoded, &self.datatype)?
+            coerce(&decoded, self.item.data_type())?
         };
 
         match emit_to {
@@ -749,7 +861,7 @@ impl GroupsAccumulator for CollectSetGroupsAccumulator {
         }
 
         Ok(Arc::new(ListArray::new(
-            list_field(&self.datatype),
+            Arc::clone(&self.item),
             offsets,
             values,
             None,
@@ -766,14 +878,14 @@ impl GroupsAccumulator for CollectSetGroupsAccumulator {
         opt_filter: Option<&BooleanArray>,
     ) -> DFResult<Vec<ArrayRef>> {
         // A single-element list is trivially deduplicated; `merge_batch` does the real work.
-        single_row_lists(&values[0], opt_filter, &self.datatype)
+        single_row_lists(&values[0], opt_filter, &self.item)
     }
 
     fn size(&self) -> usize {
         self.arena.capacity()
             + self.entries.capacity() * size_of::<SetEntry>()
             + self.index.size()
-            + self.datatype.size()
+            + self.item.data_type().size()
     }
 }
 
@@ -846,9 +958,16 @@ impl RowIndex {
 mod tests {
     use super::*;
     use arrow::array::{
-        Int32Array, Int32Builder, ListBuilder, StringArray, StringBuilder, StructArray,
+        BinaryArray, Int32Array, Int32Builder, ListBuilder, StringArray, StringBuilder, StructArray,
     };
-    use arrow::datatypes::{Fields, Int32Type};
+    use arrow::datatypes::{Fields, Int32Type, Schema};
+    use datafusion::physical_expr::expressions::Column;
+    use datafusion::physical_expr::PhysicalExpr;
+    use std::collections::HashMap;
+
+    fn untagged(element: DataType) -> FieldRef {
+        Arc::new(Field::new_list_field(element, true))
+    }
 
     /// The collected values of every group, which are never null lists.
     fn int_groups(array: &ArrayRef) -> Vec<Vec<Option<i32>>> {
@@ -901,11 +1020,108 @@ mod tests {
     }
 
     fn collect_list() -> CollectListGroupsAccumulator {
-        CollectListGroupsAccumulator::new(DataType::Int32)
+        CollectListGroupsAccumulator::new(untagged(DataType::Int32))
     }
 
     fn collect_set() -> CollectSetGroupsAccumulator {
-        CollectSetGroupsAccumulator::try_new(DataType::Int32).unwrap()
+        CollectSetGroupsAccumulator::try_new(untagged(DataType::Int32)).unwrap()
+    }
+
+    fn tagged_value() -> (FieldRef, HashMap<String, String>) {
+        let tag = HashMap::from([(
+            "ARROW:extension:name".to_string(),
+            "geoarrow.wkb".to_string(),
+        )]);
+        let value = Arc::new(Field::new("g", DataType::Binary, false).with_metadata(tag.clone()));
+        (value, tag)
+    }
+
+    fn udfs() -> [(Box<dyn AggregateUDFImpl>, &'static str); 2] {
+        [
+            (Box::new(CometCollectList::new()), "collect_list"),
+            (Box::new(CometCollectSet::new()), "collect_set"),
+        ]
+    }
+
+    #[test]
+    fn declared_fields_keep_item_metadata() -> DFResult<()> {
+        let (value, tag) = tagged_value();
+        for (udf, name) in udfs() {
+            let field = udf.return_field(&[Arc::clone(&value)])?;
+            assert_eq!(field.name(), name);
+            assert!(field.is_nullable());
+            let DataType::List(item) = field.data_type() else {
+                panic!("expected a list, got {}", field.data_type());
+            };
+            assert_eq!(item.name(), "item");
+            assert_eq!(item.data_type(), &DataType::Binary);
+            assert!(item.is_nullable());
+            assert_eq!(item.metadata(), &tag);
+
+            let state = udf.state_fields(StateFieldsArgs {
+                name,
+                input_fields: &[Arc::clone(&value)],
+                return_field: Arc::clone(&field),
+                ordering_fields: &[],
+                is_distinct: false,
+            })?;
+            assert_eq!(state.len(), 1);
+            assert_eq!(state[0].data_type(), field.data_type());
+
+            let ScalarValue::List(empty) = udf.default_value(field.data_type())? else {
+                panic!("expected a list scalar");
+            };
+            assert_eq!(empty.data_type(), field.data_type());
+            assert_eq!(empty.len(), 1);
+            assert_eq!(empty.value(0).len(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn accumulators_produce_the_declared_list_type() -> DFResult<()> {
+        let (value, _) = tagged_value();
+        let schema = Schema::new(vec![value.as_ref().clone()]);
+        let exprs: Vec<Arc<dyn PhysicalExpr>> = vec![Arc::new(Column::new("g", 0))];
+        let input: ArrayRef = Arc::new(BinaryArray::from_vec(vec![b"a", b"a", b"b"]));
+        for (udf, name) in udfs() {
+            let field = udf.return_field(&[Arc::clone(&value)])?;
+            let args = || AccumulatorArgs {
+                return_field: Arc::clone(&field),
+                schema: &schema,
+                expr_fields: std::slice::from_ref(&value),
+                ignore_nulls: false,
+                order_bys: &[],
+                is_reversed: false,
+                name,
+                is_distinct: false,
+                exprs: &exprs,
+            };
+
+            let mut grouped = udf.create_groups_accumulator(args())?;
+            grouped.update_batch(&[Arc::clone(&input)], &[0, 0, 1], None, 2)?;
+            assert_eq!(
+                grouped.state(EmitTo::All)?[0].data_type(),
+                field.data_type()
+            );
+            grouped.update_batch(&[Arc::clone(&input)], &[0, 0, 1], None, 2)?;
+            assert_eq!(
+                grouped.evaluate(EmitTo::All)?.data_type(),
+                field.data_type()
+            );
+
+            let mut acc = udf.accumulator(args())?;
+            acc.update_batch(&[Arc::clone(&input)])?;
+            let ScalarValue::List(state) = acc.state()?.remove(0) else {
+                panic!("expected a list state");
+            };
+            assert_eq!(state.data_type(), field.data_type());
+            let ScalarValue::List(list) = acc.evaluate()? else {
+                panic!("expected a list result");
+            };
+            assert_eq!(list.data_type(), field.data_type());
+        }
+        Ok(())
     }
 
     #[test]
@@ -1126,7 +1342,7 @@ mod tests {
 
     #[test]
     fn collect_set_deduplicates_strings() {
-        let mut acc = CollectSetGroupsAccumulator::try_new(DataType::Utf8).unwrap();
+        let mut acc = CollectSetGroupsAccumulator::try_new(untagged(DataType::Utf8)).unwrap();
         let values: ArrayRef = Arc::new(StringArray::from(vec![
             Some("a"),
             Some("b"),
@@ -1166,7 +1382,8 @@ mod tests {
         ));
 
         let mut acc =
-            CollectSetGroupsAccumulator::try_new(DataType::Struct(fields.clone())).unwrap();
+            CollectSetGroupsAccumulator::try_new(untagged(DataType::Struct(fields.clone())))
+                .unwrap();
         acc.update_batch(&[values], &[0, 0, 0], None, 1).unwrap();
         let emitted = acc.evaluate(EmitTo::All).unwrap();
         let list = emitted.as_list::<i32>();
@@ -1228,7 +1445,7 @@ mod tests {
     /// The ordinary path still round-trips through the widened representation.
     #[test]
     fn entry_bytes_round_trip_through_the_arena() {
-        let mut acc = CollectSetGroupsAccumulator::try_new(DataType::Int32).unwrap();
+        let mut acc = CollectSetGroupsAccumulator::try_new(untagged(DataType::Int32)).unwrap();
         acc.insert(0, 1, &[1, 2, 3]).unwrap();
         acc.insert(1, 2, &[4, 5]).unwrap();
         acc.insert(0, 1, &[1, 2, 3]).unwrap(); // duplicate, not stored again
@@ -1248,7 +1465,7 @@ mod tests {
             assert!(name == "collect_list" || name == "collect_set", "{name}");
             assert_eq!(
                 udf.return_type(&[DataType::Int32]).unwrap(),
-                DataType::List(list_field(&DataType::Int32))
+                DataType::List(untagged(DataType::Int32))
             );
         }
     }
