@@ -2371,4 +2371,41 @@ mod tests {
             try_classify_file_read_error(&DataFusionError::Internal("bug".to_string())).is_none()
         );
     }
+
+    /// A `CannotReadFile` the scan attached as `External` keeps its structured exception under the
+    /// `Context` and `Shared` wrappers a repartition or a hash join build side adds, as it does bare.
+    #[test]
+    fn external_cannot_read_file_survives_context_and_shared() {
+        let external = || {
+            DataFusionError::External(Box::new(SparkError::CannotReadFile {
+                file_path: "file:/tmp/part-0.parquet".to_string(),
+                message: "corrupt footer".to_string(),
+            }))
+        };
+        let cases = [
+            ("bare", external()),
+            (
+                "context",
+                DataFusionError::Context("repartition".to_string(), Box::new(external())),
+            ),
+            ("shared", DataFusionError::Shared(Arc::new(external()))),
+            (
+                "shared context",
+                DataFusionError::Shared(Arc::new(DataFusionError::Context(
+                    "repartition".to_string(),
+                    Box::new(external()),
+                ))),
+            ),
+        ];
+        for (label, source) in cases {
+            let error = CometError::from(source);
+            match jvm_exception(&error) {
+                JvmException::Spark { json } => {
+                    assert!(json.contains("CannotReadFile"), "{label}: {json}");
+                    assert!(json.contains("part-0.parquet"), "{label}: {json}");
+                }
+                other => panic!("{label}: expected a Spark exception, got {other:?}"),
+            }
+        }
+    }
 }
