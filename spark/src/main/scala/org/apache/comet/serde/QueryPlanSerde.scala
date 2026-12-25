@@ -1271,19 +1271,16 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
   /**
    * Flatten an associative binary chain into its leaf operands, in left-to-right order. `matches`
    * identifies the same operator (e.g. `case _: And => true`) and `children` extracts its two
-   * operands. Used to rebalance deep `And`/`Or` chains before serialization (see
-   * [[createBalancedBinaryExpr]]).
+   * operands. Used to rebalance deep chains before serialization (see
+   * [[createBalancedBinaryExpr]] and Iceberg residual pushdown).
    *
    * Implemented with an explicit work stack and an accumulating buffer rather than recursion: the
    * chains that trigger this are left-deep and `O(n)` deep, so a recursive walk could itself
    * overflow the JVM stack, and `++`-accumulating the results would be `O(n^2)`.
    */
-  def flattenAssociative(
-      expr: Expression,
-      matches: Expression => Boolean,
-      children: Expression => (Expression, Expression)): Seq[Expression] = {
-    val operands = ArrayBuffer.empty[Expression]
-    var stack: List[Expression] = expr :: Nil
+  def flattenAssociative[T](expr: T, matches: T => Boolean, children: T => (T, T)): Seq[T] = {
+    val operands = ArrayBuffer.empty[T]
+    var stack: List[T] = expr :: Nil
     while (stack.nonEmpty) {
       val current = stack.head
       stack = stack.tail
