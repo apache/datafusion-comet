@@ -99,3 +99,8 @@ trait ShimCometScanExec extends ShimStreamSourceAwareSparkPlan {
   }
 
 }
+
+private[comet] object ShimCometScanExec {
+  def filePaths(scan: FileSourceScanExec): Seq[Path] =
+    scan.selectedPartitions.toPartitionArray.iterator.map(_.toPath).toVector
+}
