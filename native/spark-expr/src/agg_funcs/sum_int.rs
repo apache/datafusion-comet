@@ -30,6 +30,7 @@ use datafusion::logical_expr::{
     Accumulator, AggregateUDFImpl, EmitTo, GroupsAccumulator, ReversedUDAF, Signature,
 };
 use std::collections::VecDeque;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 /// Spark's integral `SUM` always returns `LONG` and adds through `Add` in both its update and
@@ -78,8 +79,8 @@ impl AggregateUDFImpl for SumInteger {
 
     fn accumulator(&self, _acc_args: AccumulatorArgs) -> DFResult<Box<dyn Accumulator>> {
         match self.eval_mode {
-            EvalMode::Legacy => Ok(Box::new(SumIntegerAccumulatorLegacy::new())),
-            EvalMode::Ansi => Ok(Box::new(SumIntegerAccumulatorAnsi::new())),
+            EvalMode::Legacy => Ok(Box::new(SumIntegerAccumulator::<LegacyMode>::new())),
+            EvalMode::Ansi => Ok(Box::new(SumIntegerAccumulator::<AnsiMode>::new())),
             EvalMode::Try => Ok(Box::new(SumIntegerAccumulatorTry::new())),
         }
     }
@@ -108,8 +109,8 @@ impl AggregateUDFImpl for SumInteger {
         _args: AccumulatorArgs,
     ) -> DFResult<Box<dyn GroupsAccumulator>> {
         match self.eval_mode {
-            EvalMode::Legacy => Ok(Box::new(SumIntGroupsAccumulatorLegacy::new())),
-            EvalMode::Ansi => Ok(Box::new(SumIntGroupsAccumulatorAnsi::new())),
+            EvalMode::Legacy => Ok(Box::new(SumIntGroupsAccumulator::<LegacyMode>::new())),
+            EvalMode::Ansi => Ok(Box::new(SumIntGroupsAccumulator::<AnsiMode>::new())),
             EvalMode::Try => Ok(Box::new(SumIntGroupsAccumulatorTry::new())),
         }
     }
@@ -285,127 +286,120 @@ impl Accumulator for SlidingSumIntegerAccumulator {
     }
 }
 
-#[derive(Debug)]
-struct SumIntegerAccumulatorLegacy {
-    sum: Option<i64>,
+trait OverflowMode: Send + Sync + std::fmt::Debug {
+    fn add(lhs: i64, rhs: i64) -> DFResult<Option<i64>>;
 }
 
-impl SumIntegerAccumulatorLegacy {
-    fn new() -> Self {
-        Self { sum: None }
+#[derive(Debug)]
+struct LegacyMode;
+
+impl OverflowMode for LegacyMode {
+    fn add(lhs: i64, rhs: i64) -> DFResult<Option<i64>> {
+        Ok(Some(lhs.add_wrapping(rhs)))
     }
 }
 
-impl Accumulator for SumIntegerAccumulatorLegacy {
-    fn update_batch(&mut self, values: &[ArrayRef]) -> DFResult<()> {
-        fn update_sum<T>(int_array: &PrimitiveArray<T>, mut sum: i64) -> DFResult<i64>
-        where
-            T: ArrowPrimitiveType,
-        {
-            for i in 0..int_array.len() {
-                if !int_array.is_null(i) {
-                    let v = int_array.value(i).to_i64().ok_or_else(|| {
-                        DataFusionError::Internal(format!(
-                            "Failed to convert value {:?} to i64",
-                            int_array.value(i)
-                        ))
-                    })?;
-                    sum = v.add_wrapping(sum);
-                }
-            }
-            Ok(sum)
-        }
+#[derive(Debug)]
+struct AnsiMode;
 
+impl OverflowMode for AnsiMode {
+    fn add(lhs: i64, rhs: i64) -> DFResult<Option<i64>> {
+        lhs.add_checked(rhs)
+            .map(Some)
+            .map_err(|_| sum_overflow_error())
+    }
+}
+
+#[derive(Debug)]
+struct TryMode;
+
+impl OverflowMode for TryMode {
+    fn add(lhs: i64, rhs: i64) -> DFResult<Option<i64>> {
+        Ok(lhs.add_checked(rhs).ok())
+    }
+}
+
+trait IntArrayOp {
+    type Output;
+    fn call<T: ArrowPrimitiveType>(self, array: &PrimitiveArray<T>) -> DFResult<Self::Output>;
+}
+
+fn dispatch_int_array<O: IntArrayOp>(values: &ArrayRef, op: O) -> DFResult<O::Output> {
+    match values.data_type() {
+        DataType::Int64 => op.call(as_primitive_array::<Int64Type>(values)),
+        DataType::Int32 => op.call(as_primitive_array::<Int32Type>(values)),
+        DataType::Int16 => op.call(as_primitive_array::<Int16Type>(values)),
+        DataType::Int8 => op.call(as_primitive_array::<Int8Type>(values)),
+        other => Err(DataFusionError::Internal(format!(
+            "Unsupported data type for SumInteger: {other:?}"
+        ))),
+    }
+}
+
+fn sum_int_array<T: ArrowPrimitiveType, M: OverflowMode>(
+    int_array: &PrimitiveArray<T>,
+    mut sum: i64,
+) -> DFResult<Option<i64>> {
+    for i in 0..int_array.len() {
+        if !int_array.is_null(i) {
+            let v = int_array.value(i).to_i64().ok_or_else(|| {
+                DataFusionError::Internal(format!(
+                    "Failed to convert value {:?} to i64",
+                    int_array.value(i)
+                ))
+            })?;
+            match M::add(sum, v)? {
+                Some(new_sum) => sum = new_sum,
+                None => return Ok(None),
+            }
+        }
+    }
+    Ok(Some(sum))
+}
+
+struct RowSumOp<M> {
+    running_sum: i64,
+    _mode: PhantomData<M>,
+}
+
+impl<M: OverflowMode> IntArrayOp for RowSumOp<M> {
+    type Output = Option<i64>;
+
+    fn call<T: ArrowPrimitiveType>(self, array: &PrimitiveArray<T>) -> DFResult<Option<i64>> {
+        sum_int_array::<T, M>(array, self.running_sum)
+    }
+}
+
+#[derive(Debug)]
+struct SumIntegerAccumulator<M> {
+    sum: Option<i64>,
+    _mode: PhantomData<M>,
+}
+
+impl<M> SumIntegerAccumulator<M> {
+    fn new() -> Self {
+        Self {
+            sum: None,
+            _mode: PhantomData,
+        }
+    }
+}
+
+impl<M: OverflowMode> Accumulator for SumIntegerAccumulator<M> {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> DFResult<()> {
         let values = &values[0];
         if values.len() == values.null_count() {
             return Ok(());
         }
 
         let running_sum = self.sum.unwrap_or(0);
-        let sum = match values.data_type() {
-            DataType::Int64 => update_sum(as_primitive_array::<Int64Type>(values), running_sum)?,
-            DataType::Int32 => update_sum(as_primitive_array::<Int32Type>(values), running_sum)?,
-            DataType::Int16 => update_sum(as_primitive_array::<Int16Type>(values), running_sum)?,
-            DataType::Int8 => update_sum(as_primitive_array::<Int8Type>(values), running_sum)?,
-            _ => {
-                return Err(DataFusionError::Internal(format!(
-                    "unsupported data type: {:?}",
-                    values.data_type()
-                )));
-            }
-        };
-        self.sum = Some(sum);
-        Ok(())
-    }
-
-    fn evaluate(&mut self) -> DFResult<ScalarValue> {
-        Ok(ScalarValue::Int64(self.sum))
-    }
-
-    fn size(&self) -> usize {
-        std::mem::size_of_val(self)
-    }
-
-    fn state(&mut self) -> DFResult<Vec<ScalarValue>> {
-        Ok(vec![ScalarValue::Int64(self.sum)])
-    }
-
-    fn merge_batch(&mut self, states: &[ArrayRef]) -> DFResult<()> {
-        // Merging partial sums is the same as summing values
-        self.update_batch(states)
-    }
-}
-
-#[derive(Debug)]
-struct SumIntegerAccumulatorAnsi {
-    sum: Option<i64>,
-}
-
-impl SumIntegerAccumulatorAnsi {
-    fn new() -> Self {
-        Self { sum: None }
-    }
-}
-
-impl Accumulator for SumIntegerAccumulatorAnsi {
-    fn update_batch(&mut self, values: &[ArrayRef]) -> DFResult<()> {
-        fn update_sum<T>(int_array: &PrimitiveArray<T>, mut sum: i64) -> DFResult<i64>
-        where
-            T: ArrowPrimitiveType,
-        {
-            for i in 0..int_array.len() {
-                if !int_array.is_null(i) {
-                    let v = int_array.value(i).to_i64().ok_or_else(|| {
-                        DataFusionError::Internal(format!(
-                            "Failed to convert value {:?} to i64",
-                            int_array.value(i)
-                        ))
-                    })?;
-                    sum = v.add_checked(sum).map_err(|_| sum_overflow_error())?;
-                }
-            }
-            Ok(sum)
-        }
-
-        let values = &values[0];
-        if values.len() == values.null_count() {
-            return Ok(());
-        }
-
-        let running_sum = self.sum.unwrap_or(0);
-        let sum = match values.data_type() {
-            DataType::Int64 => update_sum(as_primitive_array::<Int64Type>(values), running_sum)?,
-            DataType::Int32 => update_sum(as_primitive_array::<Int32Type>(values), running_sum)?,
-            DataType::Int16 => update_sum(as_primitive_array::<Int16Type>(values), running_sum)?,
-            DataType::Int8 => update_sum(as_primitive_array::<Int8Type>(values), running_sum)?,
-            _ => {
-                return Err(DataFusionError::Internal(format!(
-                    "unsupported data type: {:?}",
-                    values.data_type()
-                )));
-            }
-        };
-        self.sum = Some(sum);
+        self.sum = dispatch_int_array(
+            values,
+            RowSumOp::<M> {
+                running_sum,
+                _mode: PhantomData,
+            },
+        )?;
         Ok(())
     }
 
@@ -449,28 +443,6 @@ impl SumIntegerAccumulatorTry {
 
 impl Accumulator for SumIntegerAccumulatorTry {
     fn update_batch(&mut self, values: &[ArrayRef]) -> DFResult<()> {
-        /// Returns Ok(Some(sum)) on success, Ok(None) on overflow
-        fn update_sum<T>(int_array: &PrimitiveArray<T>, mut sum: i64) -> DFResult<Option<i64>>
-        where
-            T: ArrowPrimitiveType,
-        {
-            for i in 0..int_array.len() {
-                if !int_array.is_null(i) {
-                    let v = int_array.value(i).to_i64().ok_or_else(|| {
-                        DataFusionError::Internal(format!(
-                            "Failed to convert value {:?} to i64",
-                            int_array.value(i)
-                        ))
-                    })?;
-                    match v.add_checked(sum) {
-                        Ok(new_sum) => sum = new_sum,
-                        Err(_) => return Ok(None),
-                    }
-                }
-            }
-            Ok(Some(sum))
-        }
-
         // Skip if we already saw an overflow
         if self.overflowed() {
             return Ok(());
@@ -482,19 +454,13 @@ impl Accumulator for SumIntegerAccumulatorTry {
         }
 
         let running_sum = self.sum.unwrap_or(0);
-        let sum = match values.data_type() {
-            DataType::Int64 => update_sum(as_primitive_array::<Int64Type>(values), running_sum)?,
-            DataType::Int32 => update_sum(as_primitive_array::<Int32Type>(values), running_sum)?,
-            DataType::Int16 => update_sum(as_primitive_array::<Int16Type>(values), running_sum)?,
-            DataType::Int8 => update_sum(as_primitive_array::<Int8Type>(values), running_sum)?,
-            _ => {
-                return Err(DataFusionError::Internal(format!(
-                    "unsupported data type: {:?}",
-                    values.data_type()
-                )));
-            }
-        };
-        self.sum = sum;
+        self.sum = dispatch_int_array(
+            values,
+            RowSumOp::<TryMode> {
+                running_sum,
+                _mode: PhantomData,
+            },
+        )?;
         self.has_all_nulls = false;
         Ok(())
     }
@@ -570,17 +536,61 @@ impl Accumulator for SumIntegerAccumulatorTry {
     }
 }
 
-struct SumIntGroupsAccumulatorLegacy {
-    sums: Vec<Option<i64>>,
+fn sum_int_groups<T: ArrowPrimitiveType>(
+    int_array: &PrimitiveArray<T>,
+    group_indices: &[usize],
+    opt_filter: Option<&BooleanArray>,
+    mut on_value: impl FnMut(usize, i64) -> DFResult<()>,
+) -> DFResult<()> {
+    for (i, &group_index) in group_indices.iter().enumerate() {
+        if let Some(f) = opt_filter {
+            if !f.is_valid(i) || !f.value(i) {
+                continue;
+            }
+        }
+        if !int_array.is_null(i) {
+            let v = int_array.value(i).to_i64().ok_or_else(|| {
+                DataFusionError::Internal("Failed to convert value to i64".to_string())
+            })?;
+            on_value(group_index, v)?;
+        }
+    }
+    Ok(())
 }
 
-impl SumIntGroupsAccumulatorLegacy {
-    fn new() -> Self {
-        Self { sums: Vec::new() }
+struct GroupSumOp<'a, M> {
+    group_indices: &'a [usize],
+    sums: &'a mut [Option<i64>],
+    opt_filter: Option<&'a BooleanArray>,
+    _mode: PhantomData<M>,
+}
+
+impl<M: OverflowMode> IntArrayOp for GroupSumOp<'_, M> {
+    type Output = ();
+
+    fn call<T: ArrowPrimitiveType>(self, array: &PrimitiveArray<T>) -> DFResult<()> {
+        sum_int_groups(array, self.group_indices, self.opt_filter, |group_index, v| {
+            self.sums[group_index] = M::add(self.sums[group_index].unwrap_or(0), v)?;
+            Ok(())
+        })
     }
 }
 
-impl GroupsAccumulator for SumIntGroupsAccumulatorLegacy {
+struct SumIntGroupsAccumulator<M> {
+    sums: Vec<Option<i64>>,
+    _mode: PhantomData<M>,
+}
+
+impl<M> SumIntGroupsAccumulator<M> {
+    fn new() -> Self {
+        Self {
+            sums: Vec::new(),
+            _mode: PhantomData,
+        }
+    }
+}
+
+impl<M: OverflowMode> GroupsAccumulator for SumIntGroupsAccumulator<M> {
     fn update_batch(
         &mut self,
         values: &[ArrayRef],
@@ -588,68 +598,18 @@ impl GroupsAccumulator for SumIntGroupsAccumulatorLegacy {
         opt_filter: Option<&BooleanArray>,
         total_num_groups: usize,
     ) -> DFResult<()> {
-        fn update_groups_sum<T>(
-            int_array: &PrimitiveArray<T>,
-            group_indices: &[usize],
-            sums: &mut [Option<i64>],
-            opt_filter: Option<&BooleanArray>,
-        ) -> DFResult<()>
-        where
-            T: ArrowPrimitiveType,
-            T::Native: ArrowNativeType,
-        {
-            for (i, &group_index) in group_indices.iter().enumerate() {
-                if let Some(f) = opt_filter {
-                    if !f.is_valid(i) || !f.value(i) {
-                        continue;
-                    }
-                }
-                if !int_array.is_null(i) {
-                    let v = int_array.value(i).to_i64().ok_or_else(|| {
-                        DataFusionError::Internal("Failed to convert value to i64".to_string())
-                    })?;
-                    sums[group_index] = Some(sums[group_index].unwrap_or(0).add_wrapping(v));
-                }
-            }
-            Ok(())
-        }
-
         let values = &values[0];
         self.sums.resize(total_num_groups, None);
 
-        match values.data_type() {
-            DataType::Int64 => update_groups_sum(
-                as_primitive_array::<Int64Type>(values),
+        dispatch_int_array(
+            values,
+            GroupSumOp::<M> {
                 group_indices,
-                &mut self.sums,
+                sums: &mut self.sums,
                 opt_filter,
-            )?,
-            DataType::Int32 => update_groups_sum(
-                as_primitive_array::<Int32Type>(values),
-                group_indices,
-                &mut self.sums,
-                opt_filter,
-            )?,
-            DataType::Int16 => update_groups_sum(
-                as_primitive_array::<Int16Type>(values),
-                group_indices,
-                &mut self.sums,
-                opt_filter,
-            )?,
-            DataType::Int8 => update_groups_sum(
-                as_primitive_array::<Int8Type>(values),
-                group_indices,
-                &mut self.sums,
-                opt_filter,
-            )?,
-            _ => {
-                return Err(DataFusionError::Internal(format!(
-                    "Unsupported data type for SumIntGroupsAccumulatorLegacy: {:?}",
-                    values.data_type()
-                )))
-            }
-        };
-        Ok(())
+                _mode: PhantomData,
+            },
+        )
     }
 
     fn evaluate(&mut self, emit_to: EmitTo) -> DFResult<ArrayRef> {
@@ -696,8 +656,7 @@ impl GroupsAccumulator for SumIntGroupsAccumulatorLegacy {
             if self.sums[group_index].is_none() {
                 self.sums[group_index] = Some(that_sum);
             } else {
-                self.sums[group_index] =
-                    Some(self.sums[group_index].unwrap().add_wrapping(that_sum));
+                self.sums[group_index] = M::add(self.sums[group_index].unwrap(), that_sum)?;
             }
         }
         Ok(())
@@ -716,158 +675,26 @@ impl GroupsAccumulator for SumIntGroupsAccumulatorLegacy {
     }
 }
 
-struct SumIntGroupsAccumulatorAnsi {
-    sums: Vec<Option<i64>>,
+struct TryGroupSumOp<'a> {
+    group_indices: &'a [usize],
+    sums: &'a mut [Option<i64>],
+    has_all_nulls: &'a mut [bool],
+    opt_filter: Option<&'a BooleanArray>,
 }
 
-impl SumIntGroupsAccumulatorAnsi {
-    fn new() -> Self {
-        Self { sums: Vec::new() }
-    }
-}
+impl IntArrayOp for TryGroupSumOp<'_> {
+    type Output = ();
 
-impl GroupsAccumulator for SumIntGroupsAccumulatorAnsi {
-    fn update_batch(
-        &mut self,
-        values: &[ArrayRef],
-        group_indices: &[usize],
-        opt_filter: Option<&BooleanArray>,
-        total_num_groups: usize,
-    ) -> DFResult<()> {
-        fn update_groups_sum<T>(
-            int_array: &PrimitiveArray<T>,
-            group_indices: &[usize],
-            sums: &mut [Option<i64>],
-            opt_filter: Option<&BooleanArray>,
-        ) -> DFResult<()>
-        where
-            T: ArrowPrimitiveType,
-            T::Native: ArrowNativeType,
-        {
-            for (i, &group_index) in group_indices.iter().enumerate() {
-                if let Some(f) = opt_filter {
-                    if !f.is_valid(i) || !f.value(i) {
-                        continue;
-                    }
-                }
-                if !int_array.is_null(i) {
-                    let v = int_array.value(i).to_i64().ok_or_else(|| {
-                        DataFusionError::Internal("Failed to convert value to i64".to_string())
-                    })?;
-                    sums[group_index] = Some(
-                        sums[group_index]
-                            .unwrap_or(0)
-                            .add_checked(v)
-                            .map_err(|_| sum_overflow_error())?,
-                    );
-                }
+    fn call<T: ArrowPrimitiveType>(self, array: &PrimitiveArray<T>) -> DFResult<()> {
+        sum_int_groups(array, self.group_indices, self.opt_filter, |group_index, v| {
+            // Skip if this group already overflowed
+            if !self.has_all_nulls[group_index] && self.sums[group_index].is_none() {
+                return Ok(());
             }
+            self.sums[group_index] = TryMode::add(self.sums[group_index].unwrap_or(0), v)?;
+            self.has_all_nulls[group_index] = false;
             Ok(())
-        }
-
-        let values = &values[0];
-        self.sums.resize(total_num_groups, None);
-
-        match values.data_type() {
-            DataType::Int64 => update_groups_sum(
-                as_primitive_array::<Int64Type>(values),
-                group_indices,
-                &mut self.sums,
-                opt_filter,
-            )?,
-            DataType::Int32 => update_groups_sum(
-                as_primitive_array::<Int32Type>(values),
-                group_indices,
-                &mut self.sums,
-                opt_filter,
-            )?,
-            DataType::Int16 => update_groups_sum(
-                as_primitive_array::<Int16Type>(values),
-                group_indices,
-                &mut self.sums,
-                opt_filter,
-            )?,
-            DataType::Int8 => update_groups_sum(
-                as_primitive_array::<Int8Type>(values),
-                group_indices,
-                &mut self.sums,
-                opt_filter,
-            )?,
-            _ => {
-                return Err(DataFusionError::Internal(format!(
-                    "Unsupported data type for SumIntGroupsAccumulatorAnsi: {:?}",
-                    values.data_type()
-                )))
-            }
-        };
-        Ok(())
-    }
-
-    fn evaluate(&mut self, emit_to: EmitTo) -> DFResult<ArrayRef> {
-        match emit_to {
-            EmitTo::All => {
-                let result = Arc::new(Int64Array::from(std::mem::take(&mut self.sums))) as ArrayRef;
-                Ok(result)
-            }
-            EmitTo::First(n) => {
-                let result = Arc::new(Int64Array::from(self.sums.drain(..n).collect::<Vec<_>>()))
-                    as ArrayRef;
-                Ok(result)
-            }
-        }
-    }
-
-    fn state(&mut self, emit_to: EmitTo) -> DFResult<Vec<ArrayRef>> {
-        let sums = emit_to.take_needed(&mut self.sums);
-        Ok(vec![Arc::new(Int64Array::from(sums))])
-    }
-
-    fn merge_batch(
-        &mut self,
-        values: &[ArrayRef],
-        group_indices: &[usize],
-        total_num_groups: usize,
-    ) -> DFResult<()> {
-        if values.len() != 1 {
-            return Err(DataFusionError::Internal(format!(
-                "Invalid state while merging batch. Expected 1 element but found {}",
-                values.len()
-            )));
-        }
-        let that_sums = values[0].as_primitive::<Int64Type>();
-
-        self.sums.resize(total_num_groups, None);
-
-        for (idx, &group_index) in group_indices.iter().enumerate() {
-            if that_sums.is_null(idx) {
-                continue;
-            }
-            let that_sum = that_sums.value(idx);
-
-            if self.sums[group_index].is_none() {
-                self.sums[group_index] = Some(that_sum);
-            } else {
-                self.sums[group_index] = Some(
-                    self.sums[group_index]
-                        .unwrap()
-                        .add_checked(that_sum)
-                        .map_err(|_| sum_overflow_error())?,
-                );
-            }
-        }
-        Ok(())
-    }
-
-    fn convert_to_state(
-        &self,
-        _values: &[ArrayRef],
-        _opt_filter: Option<&BooleanArray>,
-    ) -> DFResult<Vec<ArrayRef>> {
-        not_impl_err!("Input batch conversion to state not implemented")
-    }
-
-    fn size(&self) -> usize {
-        self.sums.capacity() * std::mem::size_of::<Option<i64>>()
+        })
     }
 }
 
@@ -897,81 +724,19 @@ impl GroupsAccumulator for SumIntGroupsAccumulatorTry {
         opt_filter: Option<&BooleanArray>,
         total_num_groups: usize,
     ) -> DFResult<()> {
-        fn update_groups_sum<T>(
-            int_array: &PrimitiveArray<T>,
-            group_indices: &[usize],
-            sums: &mut [Option<i64>],
-            has_all_nulls: &mut [bool],
-            opt_filter: Option<&BooleanArray>,
-        ) -> DFResult<()>
-        where
-            T: ArrowPrimitiveType,
-            T::Native: ArrowNativeType,
-        {
-            for (i, &group_index) in group_indices.iter().enumerate() {
-                if let Some(f) = opt_filter {
-                    if !f.is_valid(i) || !f.value(i) {
-                        continue;
-                    }
-                }
-                if !int_array.is_null(i) {
-                    // Skip if this group already overflowed
-                    if !has_all_nulls[group_index] && sums[group_index].is_none() {
-                        continue;
-                    }
-                    let v = int_array.value(i).to_i64().ok_or_else(|| {
-                        DataFusionError::Internal("Failed to convert value to i64".to_string())
-                    })?;
-                    match sums[group_index].unwrap_or(0).add_checked(v) {
-                        Ok(new_sum) => sums[group_index] = Some(new_sum),
-                        Err(_) => sums[group_index] = None,
-                    };
-                    has_all_nulls[group_index] = false;
-                }
-            }
-            Ok(())
-        }
         let values = &values[0];
         self.sums.resize(total_num_groups, Some(0));
         self.has_all_nulls.resize(total_num_groups, true);
 
-        match values.data_type() {
-            DataType::Int64 => update_groups_sum(
-                as_primitive_array::<Int64Type>(values),
+        dispatch_int_array(
+            values,
+            TryGroupSumOp {
                 group_indices,
-                &mut self.sums,
-                &mut self.has_all_nulls,
+                sums: &mut self.sums,
+                has_all_nulls: &mut self.has_all_nulls,
                 opt_filter,
-            )?,
-            DataType::Int32 => update_groups_sum(
-                as_primitive_array::<Int32Type>(values),
-                group_indices,
-                &mut self.sums,
-                &mut self.has_all_nulls,
-                opt_filter,
-            )?,
-            DataType::Int16 => update_groups_sum(
-                as_primitive_array::<Int16Type>(values),
-                group_indices,
-                &mut self.sums,
-                &mut self.has_all_nulls,
-                opt_filter,
-            )?,
-            DataType::Int8 => update_groups_sum(
-                as_primitive_array::<Int8Type>(values),
-                group_indices,
-                &mut self.sums,
-                &mut self.has_all_nulls,
-                opt_filter,
-            )?,
-            _ => {
-                return Err(DataFusionError::Internal(format!(
-                    "Unsupported data type for SumIntGroupsAccumulatorTry: {:?}",
-                    values.data_type()
-                )))
-            }
-        };
-        Ok(())
+            },
+        )
     }
 
     fn evaluate(&mut self, emit_to: EmitTo) -> DFResult<ArrayRef> {
@@ -1299,7 +1064,7 @@ mod tests {
 
     #[test]
     fn test_legacy_update_batch_with_filter() {
-        let mut acc = SumIntGroupsAccumulatorLegacy::new();
+        let mut acc = SumIntGroupsAccumulator::<LegacyMode>::new();
         // values: [1, 2, 3, 4, 5], filter: [T, F, T, F, T] => sum = 1+3+5 = 9
         let result = run_update_batch_with_filter(
             &mut acc,
@@ -1313,7 +1078,7 @@ mod tests {
 
     #[test]
     fn test_legacy_update_batch_filter_null_treated_as_exclude() {
-        let mut acc = SumIntGroupsAccumulatorLegacy::new();
+        let mut acc = SumIntGroupsAccumulator::<LegacyMode>::new();
         let values: ArrayRef = Arc::new(Int64Array::from(vec![10i64, 20, 30]));
         // null filter entry should be treated as exclude
         let filter = BooleanArray::from(vec![Some(true), None, Some(true)]);
@@ -1330,7 +1095,7 @@ mod tests {
 
     #[test]
     fn test_ansi_update_batch_with_filter() {
-        let mut acc = SumIntGroupsAccumulatorAnsi::new();
+        let mut acc = SumIntGroupsAccumulator::<AnsiMode>::new();
         let result = run_update_batch_with_filter(
             &mut acc,
             vec![10, 20, 30, 40],
@@ -1357,7 +1122,7 @@ mod tests {
 
     #[test]
     fn test_no_filter_still_works() {
-        let mut acc = SumIntGroupsAccumulatorLegacy::new();
+        let mut acc = SumIntGroupsAccumulator::<LegacyMode>::new();
         let values: ArrayRef = Arc::new(Int64Array::from(vec![1i64, 2, 3]));
         acc.update_batch(&[values], &[0, 0, 0], None, 1).unwrap();
         let result: Vec<Option<i64>> = acc
@@ -1375,7 +1140,7 @@ mod tests {
     /// whenever the MergeAsPartial operator handed us a state batch with more than one row.
     #[test]
     fn test_legacy_accumulator_merge_batch_multi_row() {
-        let mut acc = SumIntegerAccumulatorLegacy::new();
+        let mut acc = SumIntegerAccumulator::<LegacyMode>::new();
         let states: ArrayRef = Arc::new(Int64Array::from(vec![Some(1i64), Some(2), None, Some(3)]));
         acc.merge_batch(&[states]).unwrap();
         assert_eq!(acc.evaluate().unwrap(), ScalarValue::Int64(Some(6)));
@@ -1383,7 +1148,7 @@ mod tests {
 
     #[test]
     fn test_ansi_accumulator_merge_batch_multi_row() {
-        let mut acc = SumIntegerAccumulatorAnsi::new();
+        let mut acc = SumIntegerAccumulator::<AnsiMode>::new();
         let states: ArrayRef = Arc::new(Int64Array::from(vec![
             Some(10i64),
             Some(20),
@@ -1412,7 +1177,7 @@ mod tests {
     #[test]
     fn test_legacy_size_counts_group_state() {
         assert_size_covers_group_state(
-            &mut SumIntGroupsAccumulatorLegacy::new(),
+            &mut SumIntGroupsAccumulator::<LegacyMode>::new(),
             std::mem::size_of::<Option<i64>>(),
         );
     }
@@ -1420,7 +1185,7 @@ mod tests {
     #[test]
     fn test_ansi_size_counts_group_state() {
         assert_size_covers_group_state(
-            &mut SumIntGroupsAccumulatorAnsi::new(),
+            &mut SumIntGroupsAccumulator::<AnsiMode>::new(),
             std::mem::size_of::<Option<i64>>(),
         );
     }
@@ -1457,16 +1222,16 @@ mod tests {
             sliding.update_batch(&[batch()]).unwrap();
             assert_spark_long_add_overflow(sliding.evaluate().unwrap_err());
 
-            let mut acc = SumIntegerAccumulatorAnsi::new();
+            let mut acc = SumIntegerAccumulator::<AnsiMode>::new();
             assert_spark_long_add_overflow(acc.update_batch(&[batch()]).unwrap_err());
-            let mut acc = SumIntegerAccumulatorAnsi::new();
+            let mut acc = SumIntegerAccumulator::<AnsiMode>::new();
             assert_spark_long_add_overflow(acc.merge_batch(&[batch()]).unwrap_err());
 
-            let mut acc = SumIntGroupsAccumulatorAnsi::new();
+            let mut acc = SumIntGroupsAccumulator::<AnsiMode>::new();
             assert_spark_long_add_overflow(
                 acc.update_batch(&[batch()], &[0, 0], None, 1).unwrap_err(),
             );
-            let mut acc = SumIntGroupsAccumulatorAnsi::new();
+            let mut acc = SumIntGroupsAccumulator::<AnsiMode>::new();
             assert_spark_long_add_overflow(acc.merge_batch(&[batch()], &[0, 0], 1).unwrap_err());
         }
     }
