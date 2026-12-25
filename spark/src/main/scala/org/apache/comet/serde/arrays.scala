@@ -346,6 +346,20 @@ object CometSortArray extends CometExpressionSerde[SortArray] with CodegenDispat
   }
 }
 
+/**
+ * Native array_except and array_intersect need both operands to have one Arrow type, nullability
+ * included. Spark compares them ignoring nullability, so an array whose elements are declared not
+ * null can meet one whose elements may be null. Casting both to a fully nullable type only
+ * changes metadata, never values.
+ */
+private object ArraySetOperands {
+  def unify(left: Expression, right: Expression): (Expression, Expression) = {
+    val common = deepNullable(left.dataType)
+    def widen(e: Expression): Expression = if (e.dataType == common) e else Cast(e, common)
+    (widen(left), widen(right))
+  }
+}
+
 object CometArrayIntersect
     extends CometExpressionSerde[ArrayIntersect]
     with CometTypeShim
@@ -378,8 +392,9 @@ object CometArrayIntersect
       expr: ArrayIntersect,
       inputs: Seq[Attribute],
       binding: Boolean): Option[ExprOuterClass.Expr] = {
-    val leftArrayExprProto = exprToProtoInternal(expr.children.head, inputs, binding)
-    val rightArrayExprProto = exprToProtoInternal(expr.children(1), inputs, binding)
+    val (left, right) = ArraySetOperands.unify(expr.children.head, expr.children(1))
+    val leftArrayExprProto = exprToProtoInternal(left, inputs, binding)
+    val rightArrayExprProto = exprToProtoInternal(right, inputs, binding)
 
     val arraysIntersectScalarExpr =
       scalarFunctionExprToProto("array_intersect", leftArrayExprProto, rightArrayExprProto)
@@ -545,8 +560,9 @@ object CometArrayExcept
         return None
       case None =>
     }
-    val leftArrayExprProto = exprToProtoInternal(expr.left, inputs, binding)
-    val rightArrayExprProto = exprToProtoInternal(expr.right, inputs, binding)
+    val (left, right) = ArraySetOperands.unify(expr.left, expr.right)
+    val leftArrayExprProto = exprToProtoInternal(left, inputs, binding)
+    val rightArrayExprProto = exprToProtoInternal(right, inputs, binding)
 
     val arrayExceptScalarExpr =
       scalarFunctionExprToProto("array_except", leftArrayExprProto, rightArrayExprProto)
@@ -1486,6 +1502,9 @@ trait ArraysBase {
    * Spark's Catalyst nullability, so for a complex element type the two disagree. Casting only
    * widens metadata, and lands on both expressions' declared `asNullable` output element type.
    * Primitive element types already agree, so the gate leaves them untouched.
+   *
+   * Native array_insert makes only the top-level element nullable and relies on this cast for
+   * nested element types.
    */
   def widenElementInLockstep(srcArray: Expression, item: Expression): (Expression, Expression) = {
     val srcType = srcArray.dataType.asInstanceOf[ArrayType]

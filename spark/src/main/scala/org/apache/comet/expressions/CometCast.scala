@@ -285,8 +285,10 @@ object CometCast
         Unsupported(Some(s"Decimal scale ${d.scale} does not fit in a signed byte"))
       case (NullType, _) => Compatible()
       case (dt: ArrayType, _: ArrayType) if dt.elementType == NullType => Compatible()
+      // A date array cast to a date array changes only element nullability.
       case (ArrayType(DataTypes.DateType, _), ArrayType(toElementType, _))
-          if toElementType != DataTypes.IntegerType && toElementType != DataTypes.StringType =>
+          if toElementType != DataTypes.IntegerType && toElementType != DataTypes.StringType &&
+            toElementType != DataTypes.DateType =>
         unsupported(fromType, toType)
       case (dt: ArrayType, DataTypes.StringType) =>
         isSupported(dt.elementType, DataTypes.StringType, timeZoneId, evalMode)

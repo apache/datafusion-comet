@@ -35,7 +35,7 @@ query
 SELECT array_except(array(1, 2, 3), b) FROM test_array_except
 
 -- literal + literal
-query ignore(https://github.com/apache/datafusion-comet/issues/3646)
+query
 SELECT array_except(array(1, 2, 3), array(2, 3, 4)), array_except(array(1, 2), array()), array_except(array(), array(1)), array_except(cast(NULL as array<int>), array(1))
 
 -- double arrays with NaN/Infinity
@@ -71,3 +71,35 @@ INSERT INTO test_except_float VALUES
 
 query
 SELECT a, b, array_except(a, b) FROM test_except_float
+
+-- sequence() declares its elements not null, and array() with a NULL or a column does not. The
+-- native function needs both operands of one type, so these mix the two in both orders.
+statement
+CREATE TABLE test_array_except_nullability(n int, v int) USING parquet
+
+statement
+INSERT INTO test_array_except_nullability VALUES (1, 1), (3, NULL), (0, 2), (NULL, 3)
+
+query expect_native(array_except)
+SELECT n, array_except(sequence(1, n), array(v, 2)), array_except(array(v, 2, NULL), sequence(1, n)) FROM test_array_except_nullability
+
+query expect_native(array_except)
+SELECT n, array_except(transform(sequence(1, n), x -> sequence(1, x)), array(array(1), array(v))) FROM test_array_except_nullability
+
+-- Native array_except does not take struct elements, so this checks the fallback still matches
+-- Spark when the struct fields differ in nullability.
+query expect_fallback(data type not supported)
+SELECT n, array_except(transform(sequence(1, n), x -> named_struct('a', x)), array(named_struct('a', v), named_struct('a', 2), NULL)), array_except(array(named_struct('a', v), named_struct('a', 2)), transform(sequence(1, n), x -> named_struct('a', x))) FROM test_array_except_nullability
+
+-- A non-null sibling through coalesce, so a native consumer sees the result next to an array
+-- whose elements are declared not null. The first query has operands of one type, the second
+-- mixes the two.
+query expect_native(array_except)
+SELECT n, coalesce(array_except(sequence(1, n), sequence(1, 2)), sequence(1, n)), coalesce(array_except(sequence(1, n), array(v, 2)), sequence(1, n)) FROM test_array_except_nullability
+
+-- Date arrays: sequence() of dates declares its elements not null.
+query expect_native(array_except)
+SELECT n, array_except(sequence(DATE'2024-01-01', date_add(DATE'2024-01-01', n)), array(DATE'2024-01-02', CAST(NULL AS DATE))), array_except(array(date_add(DATE'2024-01-01', v), CAST(NULL AS DATE)), sequence(DATE'2024-01-01', date_add(DATE'2024-01-01', n))) FROM test_array_except_nullability
+
+query expect_native(array_except)
+SELECT n, array_except(transform(sequence(1, n), x -> sequence(DATE'2024-01-01', date_add(DATE'2024-01-01', x))), array(array(DATE'2024-01-01', DATE'2024-01-02'), array(CAST(NULL AS DATE)))) FROM test_array_except_nullability

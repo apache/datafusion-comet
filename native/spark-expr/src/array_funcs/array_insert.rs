@@ -17,7 +17,7 @@
 
 use arrow::array::{make_array, Array, ArrayRef, GenericListArray, Int32Array, OffsetSizeTrait};
 use arrow::compute::{and, is_not_null};
-use arrow::datatypes::{DataType, Schema};
+use arrow::datatypes::{DataType, FieldRef, Schema};
 use arrow::{
     array::{as_primitive_array, Capacities, MutableArrayData},
     buffer::{NullBuffer, OffsetBuffer},
@@ -80,14 +80,25 @@ impl ArrayInsert {
         }
     }
 
+    /// Spark declares the result's elements nullable even when the input's are not, because a
+    /// position past either end pads the array with NULLs. Only the top-level element changes
+    /// here. The serde already makes nested element types fully nullable.
     pub fn array_type(&self, data_type: &DataType) -> DataFusionResult<DataType> {
         match data_type {
-            DataType::List(field) => Ok(DataType::List(Arc::clone(field))),
-            DataType::LargeList(field) => Ok(DataType::LargeList(Arc::clone(field))),
+            DataType::List(field) => Ok(DataType::List(nullable_element(field))),
+            DataType::LargeList(field) => Ok(DataType::LargeList(nullable_element(field))),
             data_type => Err(DataFusionError::Internal(format!(
                 "Unexpected src array type in ArrayInsert: {data_type:?}"
             ))),
         }
+    }
+}
+
+fn nullable_element(field: &FieldRef) -> FieldRef {
+    if field.is_nullable() {
+        Arc::clone(field)
+    } else {
+        Arc::new(field.as_ref().clone().with_nullable(true))
     }
 }
 
@@ -120,10 +131,13 @@ impl PhysicalExpr for ArrayInsert {
             .evaluate(batch)?
             .into_array(batch.num_rows())?;
 
-        let src_element_type = match self.array_type(src_value.data_type())? {
-            DataType::List(field) => &field.data_type().clone(),
-            DataType::LargeList(field) => &field.data_type().clone(),
-            _ => unreachable!(),
+        let src_element_type = match src_value.data_type() {
+            DataType::List(field) | DataType::LargeList(field) => field.data_type(),
+            data_type => {
+                return Err(DataFusionError::Internal(format!(
+                    "Unexpected src array type in ArrayInsert: {data_type:?}"
+                )))
+            }
         };
 
         let evaluate_pos = is_not_null(&src_value)?;
@@ -311,10 +325,11 @@ fn array_insert<O: OffsetSizeTrait>(
 
     let child = make_array(mutable_values.freeze());
 
-    // Reuse the original list element field (name/type/nullability)
+    // Keep the element field's name and type, but let it hold the NULLs that padding or a NULL
+    // item adds.
     let elem_field = match list_array.data_type() {
-        DataType::List(field) => Arc::clone(field),
-        DataType::LargeList(field) => Arc::clone(field),
+        DataType::List(field) => nullable_element(field),
+        DataType::LargeList(field) => nullable_element(field),
         _ => unreachable!(),
     };
 
@@ -342,9 +357,11 @@ impl Display for ArrayInsert {
 #[cfg(test)]
 mod test {
     use super::*;
-    use arrow::array::{Array, ArrayRef, Int32Array, ListArray};
+    use arrow::array::{Array, ArrayRef, Int32Array, LargeListArray, ListArray};
+    use arrow::datatypes::Field;
     use arrow::datatypes::Int32Type;
     use datafusion::common::Result;
+    use datafusion::physical_expr::expressions::Column;
     use datafusion::physical_plan::ColumnarValue;
     use std::sync::Arc;
 
@@ -494,6 +511,85 @@ mod test {
             Some(vec![None, Some(1), None, Some(1)]),
         ]);
         assert_eq!(&result.to_data(), &expected.to_data());
+        Ok(())
+    }
+
+    // Spark declares the result's elements nullable, because a position past either end pads with
+    // NULLs. An input whose element field is not nullable must still give a valid result.
+    #[test]
+    fn test_array_insert_pads_non_null_elements() -> Result<()> {
+        let element = Arc::new(Field::new("item", DataType::Int32, false));
+        let list = ListArray::new(
+            Arc::clone(&element),
+            OffsetBuffer::from_lengths([2, 0, 1]),
+            Arc::new(Int32Array::from(vec![1, 2, 3])),
+            None,
+        );
+        let positions = Int32Array::from(vec![4, 2, -3]);
+        let items = Int32Array::from(vec![10, 20, 30]);
+
+        let ColumnarValue::Array(result) = array_insert(
+            &list,
+            &(Arc::new(items) as ArrayRef),
+            &(Arc::new(positions) as ArrayRef),
+            false,
+        )?
+        else {
+            unreachable!()
+        };
+
+        let expected = ListArray::from_iter_primitive::<Int32Type, _, _>(vec![
+            Some(vec![Some(1), Some(2), None, Some(10)]),
+            Some(vec![None, Some(20)]),
+            Some(vec![Some(30), None, Some(3)]),
+        ]);
+        assert_eq!(&result.to_data(), &expected.to_data());
+        Ok(())
+    }
+
+    // `evaluate` must return the type that `data_type` declares, for List and LargeList inputs
+    // whose element field is not nullable.
+    #[test]
+    fn test_array_insert_evaluate_matches_declared_type() -> Result<()> {
+        let element = Arc::new(Field::new("item", DataType::Int32, false));
+        let values: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
+        let lists: Vec<ArrayRef> = vec![
+            Arc::new(ListArray::new(
+                Arc::clone(&element),
+                OffsetBuffer::from_lengths([2, 1]),
+                Arc::clone(&values),
+                None,
+            )),
+            Arc::new(LargeListArray::new(
+                Arc::clone(&element),
+                OffsetBuffer::from_lengths([2, 1]),
+                values,
+                None,
+            )),
+        ];
+        for list in lists {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("src", list.data_type().clone(), true),
+                Field::new("pos", DataType::Int32, true),
+                Field::new("item", DataType::Int32, true),
+            ]));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    list,
+                    Arc::new(Int32Array::from(vec![5, -4])),
+                    Arc::new(Int32Array::from(vec![Some(9), None])),
+                ],
+            )?;
+            let expr = ArrayInsert::new(
+                Arc::new(Column::new("src", 0)),
+                Arc::new(Column::new("pos", 1)),
+                Arc::new(Column::new("item", 2)),
+                false,
+            );
+            let result = expr.evaluate(&batch)?.into_array(batch.num_rows())?;
+            assert_eq!(result.data_type(), &expr.data_type(&schema)?);
+        }
         Ok(())
     }
 
