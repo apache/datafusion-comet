@@ -486,6 +486,10 @@ object CometEndsWith
     extends CometScalarFunction[EndsWith]("ends_with")
     with CollationAwareBinaryPredicate[EndsWith]
 
+object CometFindInSet
+    extends CometScalarFunction[FindInSet]("find_in_set")
+    with CollationAwareBinaryPredicate[FindInSet]
+
 /**
  * `rlike` uses a plan-time whitelist ([[org.apache.comet.expressions.CometRegex]]) to decide the
  * engine. A `UTF8_BINARY` literal pattern that the analyzer proves equivalent to Java regex runs
@@ -850,8 +854,6 @@ object CometGetJsonObject
 // Expressions routed through the JVM codegen dispatcher: no native implementation, so Spark's own
 // doGenCode runs inside the Comet pipeline, matching Spark exactly.
 object CometElt extends CometCodegenDispatch[Elt]
-
-object CometFindInSet extends CometCodegenDispatch[FindInSet]
 
 object CometFormatNumber extends CometCodegenDispatch[FormatNumber]
 

@@ -580,7 +580,7 @@ Spark uses for code generation. Enabled by default via
 | `elt` | ✅ | Codegen dispatch |  |
 | `encode` | ✅ | — |  |
 | `endswith` | ✅ | — |  |
-| `find_in_set` | ✅ | Codegen dispatch |  |
+| `find_in_set` | ✅ | Hybrid | Comet uses Rust for `UTF8_BINARY` and codegen dispatch for other collations |
 | `format_number` | ✅ | Codegen dispatch |  |
 | `format_string` | ✅ | Codegen dispatch |  |
 | `initcap` | ✅ | Hybrid |  |

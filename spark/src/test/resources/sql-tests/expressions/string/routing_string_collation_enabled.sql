@@ -19,6 +19,7 @@
 -- Config: spark.comet.exec.scalaUDF.codegen.enabled=true
 -- Config: spark.comet.expression.Concat.allowIncompatible=false
 -- Config: spark.comet.expression.Reverse.allowIncompatible=false
+-- Config: spark.comet.expression.FindInSet.allowIncompatible=true
 
 statement
 CREATE TABLE routing_string_collation(s STRING, plain STRING) USING parquet
@@ -43,3 +44,6 @@ SELECT (s COLLATE UTF8_LCASE) LIKE 'H_llo' FROM routing_string_collation
 
 query expect_dispatch(levenshtein)
 SELECT levenshtein(s COLLATE UTF8_LCASE, 'HELLO') FROM routing_string_collation
+
+query expect_dispatch(find_in_set)
+SELECT find_in_set(s COLLATE UTF8_LCASE, 'other,HELLO') FROM routing_string_collation
