@@ -994,7 +994,7 @@ fn timestamp_trunc_coarse_tz(
         |dt| {
             let truncated_local = trunc_fn(dt.naive_local())
                 .expect("truncated coarse local datetime must be a valid datetime");
-            resolve_start_of_day(&tz, truncated_local.date()).timestamp_micros()
+            resolve_start_of_day(&tz, truncated_local.date()) * 1_000_000
         },
     )
 }

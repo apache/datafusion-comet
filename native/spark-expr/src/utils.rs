@@ -208,22 +208,33 @@ pub(crate) fn resolve_local_datetime(tz: &Tz, local_datetime: NaiveDateTime) -> 
     }
 }
 
-/// Resolves a local date's start of day in the given timezone, matching Java's
-/// `LocalDate.atStartOfDay(ZoneId)` semantics: an overlap picks the earlier occurrence,
-/// and a midnight inside a spring-forward gap resolves to the first valid instant after
-/// the gap even when the gap starts before midnight.
-pub(crate) fn resolve_start_of_day(tz: &Tz, date: NaiveDate) -> DateTime<Tz> {
+/// Resolves a local date's start of day in the given timezone to UTC epoch seconds, matching
+/// Java's `LocalDate.atStartOfDay(ZoneId)` semantics: an overlap picks the earlier occurrence,
+/// and a midnight inside a spring-forward gap resolves to the first valid instant after the gap
+/// even when the gap starts before midnight.
+pub(crate) fn resolve_start_of_day(tz: &Tz, date: NaiveDate) -> i64 {
     let local_midnight = date.and_time(NaiveTime::MIN);
     match tz.from_local_datetime(&local_midnight) {
-        LocalResult::Single(dt) | LocalResult::Ambiguous(dt, _) => dt,
+        LocalResult::Single(dt) | LocalResult::Ambiguous(dt, _) => dt.timestamp(),
         LocalResult::None => {
-            // `chrono::FixedOffset` is strictly within (-86400, 86400), so local time is
-            // strictly before midnight at `low` and strictly after midnight at `high`.
-            // Transitions have whole-second precision; binary search for the first UTC second
-            // whose local time reaches or passes midnight (the gap-end instant).
             let midnight_secs = local_midnight.and_utc().timestamp();
+            if date == NaiveDate::MIN {
+                // `from_local_datetime` returns `None` when subtracting a positive offset
+                // underflows `NaiveDateTime::MIN`, not because of a DST gap.
+                return midnight_secs
+                    - i64::from(
+                        tz.offset_from_utc_datetime(&local_midnight)
+                            .fix()
+                            .local_minus_utc(),
+                    );
+            }
+            // `chrono::FixedOffset` is strictly within (-86400, 86400), so local time is
+            // strictly before midnight at `low` and at or after midnight at `high`. For
+            // `NaiveDate::MIN < date <= NaiveDate::MAX`, both bounds lie in
+            // `[DateTime::MIN_UTC, DateTime::MAX_UTC]`. Transitions have whole-second precision;
+            // binary search for the first UTC second whose local time reaches or passes midnight.
             let mut low = midnight_secs - 86_400;
-            let mut high = midnight_secs + 86_400;
+            let mut high = midnight_secs + 86_399;
             while high - low > 1 {
                 let mid = low + (high - low) / 2;
                 let utc = DateTime::from_timestamp(mid, 0)
@@ -237,9 +248,7 @@ pub(crate) fn resolve_start_of_day(tz: &Tz, date: NaiveDate) -> DateTime<Tz> {
                     high = mid;
                 }
             }
-            DateTime::from_timestamp(high, 0)
-                .expect("resolved start-of-day instant must be a valid datetime")
-                .with_timezone(tz)
+            high
         }
     }
 }

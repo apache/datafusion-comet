@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::conversion_funcs::utils::MICROS_PER_SECOND;
 use crate::utils::resolve_start_of_day;
 use crate::{EvalMode, SparkCastOptions, SparkResult};
 use arrow::array::timezone::Tz;
@@ -73,7 +74,7 @@ pub(crate) fn cast_date_to_timestamp(
                 // convert date in session timezone to timestamp in UTC
                 let naive_date = epoch + chrono::Duration::days(d as i64);
                 let local_midnight_in_microsec =
-                    resolve_start_of_day(&tz, naive_date).timestamp_micros();
+                    resolve_start_of_day(&tz, naive_date) * MICROS_PER_SECOND;
                 builder.append_value(local_midnight_in_microsec);
             }
             None => {
@@ -186,6 +187,27 @@ mod tests {
                 "tz={tz}, date={date_str}"
             );
             assert!(ts.is_null(1), "tz={tz}, null preserved");
+        }
+
+        let min_day = Date32Type::from_naive_date(NaiveDate::MIN);
+        for (tz, expected_secs) in [
+            ("+05:30", -8_334_601_248_600i64),
+            ("Asia/Kolkata", -8_334_601_250_008i64),
+        ] {
+            let dates: ArrayRef = Arc::new(Date32Array::from(vec![Some(min_day), None]));
+            let result = cast_date_to_timestamp(
+                &dates,
+                &SparkCastOptions::new(EvalMode::Legacy, tz),
+                &target_tz,
+            )
+            .unwrap();
+            let ts = result.as_primitive::<TimestampMicrosecondType>();
+            assert_eq!(
+                ts.value(0),
+                expected_secs * MICROS_PER_SECOND,
+                "NaiveDate::MIN, tz={tz}"
+            );
+            assert!(ts.is_null(1), "NaiveDate::MIN, tz={tz}, null preserved");
         }
     }
 

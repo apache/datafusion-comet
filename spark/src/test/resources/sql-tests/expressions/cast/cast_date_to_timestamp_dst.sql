@@ -15,7 +15,7 @@
 -- specific language governing permissions and limitations
 -- under the License.
 
--- Midnight resolution for CAST(date AS TIMESTAMP) across UTC and DST transitions:
+-- Midnight resolution for CAST(date AS TIMESTAMP) and unix_timestamp(date) across UTC and DST transitions:
 --   Etc/UTC: no DST transitions (plain Single path)
 --   America/Toronto 1919-03-31: gap straddling midnight (atStartOfDay 00:30 vs NTZ atZone 01:00)
 --   America/Sao_Paulo 2018-11-04: gap starting at midnight
@@ -50,7 +50,7 @@ SELECT
 FROM test_date_dst
 ORDER BY d
 
-query expect_native(try_cast)
-SELECT d, TRY_CAST(d AS TIMESTAMP)
+query expect_native(unix_timestamp)
+SELECT d, unix_timestamp(d)
 FROM test_date_dst
 ORDER BY d

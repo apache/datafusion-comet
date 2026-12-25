@@ -15,10 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::utils::array_with_timezone;
+use crate::utils::{array_with_timezone, resolve_start_of_day};
+use arrow::array::timezone::Tz;
 use arrow::array::{Array, AsArray, PrimitiveArray};
-use arrow::compute::cast;
-use arrow::datatypes::{DataType, Int64Type, TimeUnit::Microsecond};
+use arrow::datatypes::{DataType, Date32Type, Int64Type, TimeUnit::Microsecond};
+use arrow::error::ArrowError;
 use datafusion::common::{internal_datafusion_err, DataFusionError};
 use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
@@ -26,6 +27,14 @@ use datafusion::logical_expr::{
 use std::{fmt::Debug, sync::Arc};
 
 const MICROS_PER_SECOND: i64 = 1_000_000;
+const SECONDS_PER_DAY: i64 = 86_400;
+
+fn is_utc_timezone(timezone: &str) -> bool {
+    matches!(
+        timezone,
+        "UTC" | "Etc/UTC" | "Etc/GMT" | "GMT" | "Z" | "+00:00" | "-00:00" | "00:00"
+    )
+}
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct SparkUnixTimestamp {
@@ -85,8 +94,7 @@ impl ScalarUDFImpl for SparkUnixTimestamp {
                     Ok(ColumnarValue::Array(Arc::new(result)))
                 }
                 DataType::Timestamp(_, _) => {
-                    let is_utc = self.timezone == "UTC";
-                    let array = if is_utc
+                    let array = if is_utc_timezone(&self.timezone)
                         && matches!(array.data_type(), DataType::Timestamp(Microsecond, Some(tz)) if tz.as_ref() == "UTC")
                     {
                         array
@@ -107,24 +115,20 @@ impl ScalarUDFImpl for SparkUnixTimestamp {
                     Ok(ColumnarValue::Array(Arc::new(result)))
                 }
                 DataType::Date32 => {
-                    let timestamp_array = cast(&array, &DataType::Timestamp(Microsecond, None))?;
-
-                    let is_utc = self.timezone == "UTC";
-                    let array = if is_utc {
-                        timestamp_array
+                    let date_array = array.as_primitive::<Date32Type>();
+                    let result: PrimitiveArray<Int64Type> = if is_utc_timezone(&self.timezone) {
+                        date_array.unary(|days| i64::from(days) * SECONDS_PER_DAY)
                     } else {
-                        array_with_timezone(
-                            timestamp_array,
-                            self.timezone.clone(),
-                            Some(&DataType::Timestamp(Microsecond, Some("UTC".into()))),
-                        )?
+                        let tz: Tz = self.timezone.parse()?;
+                        date_array.try_unary(|days| {
+                            let date = Date32Type::to_naive_date_opt(days).ok_or_else(|| {
+                                ArrowError::CastError(format!(
+                                    "Cannot convert Date32 {days} to date. Comet only supports dates between Jan 1, 262145 BCE and Dec 31, 262143 CE"
+                                ))
+                            })?;
+                            Ok::<_, ArrowError>(resolve_start_of_day(&tz, date))
+                        })?
                     };
-
-                    let timestamp_array =
-                        array.as_primitive::<arrow::datatypes::TimestampMicrosecondType>();
-
-                    let result: PrimitiveArray<Int64Type> =
-                        timestamp_array.unary(|micros| micros / MICROS_PER_SECOND);
 
                     Ok(ColumnarValue::Array(Arc::new(result)))
                 }
@@ -251,6 +255,80 @@ mod tests {
         } else {
             panic!("Expected array result");
         }
+    }
+
+    #[test]
+    fn test_unix_timestamp_from_date_dst_midnight_transitions() {
+        use chrono::{DateTime, NaiveDate};
+
+        let day = |s: &str| {
+            Date32Type::from_naive_date(NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap())
+        };
+        let utc_secs = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().timestamp();
+
+        let cases = [
+            ("America/Toronto", "1919-03-31", "1919-03-31T04:30:00Z"),
+            ("America/Sao_Paulo", "2018-11-04", "2018-11-04T03:00:00Z"),
+            ("Pacific/Apia", "2011-12-30", "2011-12-30T10:00:00Z"),
+            ("America/Havana", "2020-11-01", "2020-11-01T04:00:00Z"),
+            ("+05:30", "2020-01-01", "2019-12-31T18:30:00Z"),
+            ("Etc/UTC", "2020-01-01", "2020-01-01T00:00:00Z"),
+        ];
+
+        for (tz, date_str, expected_utc) in cases {
+            let input = Date32Array::from(vec![Some(day(date_str)), None]);
+            let udf = SparkUnixTimestamp::new(tz.to_string());
+            let args = ScalarFunctionArgs {
+                args: vec![ColumnarValue::Array(Arc::new(input))],
+                number_rows: 2,
+                return_field: Arc::new(Field::new("unix_timestamp", DataType::Int64, true)),
+                config_options: Arc::new(ConfigOptions::default()),
+                arg_fields: vec![],
+            };
+            let ColumnarValue::Array(result) = udf.invoke_with_args(args).unwrap() else {
+                panic!("Expected array result");
+            };
+            let actual = result.as_primitive::<Int64Type>();
+            assert_eq!(
+                actual.value(0),
+                utc_secs(expected_utc),
+                "tz={tz}, date={date_str}"
+            );
+            assert!(actual.is_null(1), "tz={tz}, null preserved");
+        }
+
+        let min_day = Date32Type::from_naive_date(NaiveDate::MIN);
+        for (tz, expected_secs) in [
+            ("+05:30", -8_334_601_248_600i64),
+            ("Asia/Kolkata", -8_334_601_250_008i64),
+        ] {
+            let input = Date32Array::from(vec![Some(min_day), None]);
+            let udf = SparkUnixTimestamp::new(tz.to_string());
+            let args = ScalarFunctionArgs {
+                args: vec![ColumnarValue::Array(Arc::new(input))],
+                number_rows: 2,
+                return_field: Arc::new(Field::new("unix_timestamp", DataType::Int64, true)),
+                config_options: Arc::new(ConfigOptions::default()),
+                arg_fields: vec![],
+            };
+            let ColumnarValue::Array(result) = udf.invoke_with_args(args).unwrap() else {
+                panic!("Expected array result");
+            };
+            let actual = result.as_primitive::<Int64Type>();
+            assert_eq!(actual.value(0), expected_secs, "NaiveDate::MIN, tz={tz}");
+            assert!(actual.is_null(1), "NaiveDate::MIN, tz={tz}, null preserved");
+        }
+
+        let out_of_range = Date32Array::from(vec![Some(i32::MAX)]);
+        let udf = SparkUnixTimestamp::new("America/Toronto".to_string());
+        let args = ScalarFunctionArgs {
+            args: vec![ColumnarValue::Array(Arc::new(out_of_range))],
+            number_rows: 1,
+            return_field: Arc::new(Field::new("unix_timestamp", DataType::Int64, true)),
+            config_options: Arc::new(ConfigOptions::default()),
+            arg_fields: vec![],
+        };
+        assert!(udf.invoke_with_args(args).is_err());
     }
 
     #[test]
