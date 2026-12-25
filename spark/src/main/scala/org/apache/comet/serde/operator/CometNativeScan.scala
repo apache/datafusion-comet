@@ -164,13 +164,30 @@ object CometNativeScan extends CometOperatorSerde[CometScanExec] with CometTypeS
       withFallbackReason(scanExec, unsupportedDefaultReason)
     }
 
+    // The native scan serializes whole schemas rather than just the required columns, so every
+    // field it serializes must have a proto representation. Types that have none (e.g. GEOMETRY /
+    // GEOGRAPHY) would otherwise crash schema serialization; fall back instead. Validate the same
+    // pruned data schema `convert` serializes, and the full partition schema, which is never
+    // pruned.
+    val serializedDataSchema =
+      nativeDataSchema(
+        scanExec.relation.dataSchema,
+        scanExec.requiredSchema,
+        relationConf.resolver)
+    val requiredRootNames = scanExec.requiredSchema.fieldNames.toSet
+
     // Spark's reader raises when a requested field folds to more than one file field. The native
     // scan resolves nested names only while casting, so a column whose file type equals the
     // requested one, and whose siblings are therefore the requested ones, is read positionally.
-    // A DataFrame analyzed case-sensitively gets such a schema past the analyzer (#6136). Not in
+    // Spark also clips only required roots while native root remapping sees every serialized root,
+    // so an unread root whose name folds to a required root can take its value. A DataFrame
+    // analyzed case-sensitively gets such a schema past the analyzer (#6136). Not in
     // CometScanTypeChecker, which also gates Iceberg scans that resolve fields by id.
     if (!relationConf.caseSensitiveAnalysis &&
-      DataTypeSupport.hasCaseInsensitiveDuplicateFieldNames(scanExec.requiredSchema)) {
+      (DataTypeSupport.hasCaseInsensitiveDuplicateFieldNames(scanExec.requiredSchema) ||
+        DataTypeSupport.hasCaseInsensitiveDuplicateFieldNames(
+          serializedDataSchema.fields,
+          requiredRootNames))) {
       withFallbackReason(
         scanExec,
         "Native Parquet scan does not support a read schema whose field names collide " +
@@ -197,24 +214,11 @@ object CometNativeScan extends CometOperatorSerde[CometScanExec] with CometTypeS
       }
     }
 
-    // The native scan serializes whole schemas rather than just the required columns, so every
-    // field it serializes must have a proto representation. Types that have none (e.g. GEOMETRY /
-    // GEOGRAPHY) would otherwise crash schema serialization; fall back instead. Validate the same
-    // pruned data schema `convert` serializes, and the full partition schema, which is never
-    // pruned.
-    val serializedDataSchema =
-      nativeDataSchema(
-        scanExec.relation.dataSchema,
-        scanExec.requiredSchema,
-        relationConf.resolver)
-
     // Spark clips only required roots, but native root remapping sees every serialized root.
     // An unread alias with the same id can take a required root's value. The type checker only
     // sees requiredSchema, so also check the required roots against the actual serialized schema.
     if (CometParquetUtils.readFieldId(relationConf) &&
-      DataTypeSupport.hasDuplicateFieldIds(
-        serializedDataSchema.fields,
-        scanExec.requiredSchema.fieldNames.toSet)) {
+      DataTypeSupport.hasDuplicateFieldIds(serializedDataSchema.fields, requiredRootNames)) {
       withFallbackReason(
         scanExec,
         "Native Parquet scan does not support duplicate Parquet field ids shared by " +

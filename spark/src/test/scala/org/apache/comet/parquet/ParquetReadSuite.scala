@@ -3217,7 +3217,7 @@ abstract class ParquetReadSuite extends CometTestBase {
 
   // Spark and Comet both raise the missing field ids error for `df`, and Comet plans the read
   // natively, so the error comes from the native check rather than from a fallback to Spark.
-  private def assertMissingFieldIds(df: => DataFrame): Unit = {
+  protected final def assertMissingFieldIds(df: => DataFrame): Unit = {
     checkCometOperators(stripAQEPlan(df.queryExecution.executedPlan))
     val (sparkError, cometError) = checkSparkAnswerMaybeThrows(df)
     Seq("Spark" -> sparkError, "Comet" -> cometError).foreach { case (engine, error) =>
@@ -3563,6 +3563,47 @@ class ParquetReadV1Suite extends ParquetReadSuite with AdaptiveSparkPlanHelper {
     }
   }
 
+  test("global temp view Parquet case-insensitive fallback checks unread serialized roots") {
+    withTempDir { dir =>
+      val path = new Path(dir.toURI.toString, "unread_root_case.parquet")
+      val caseKey = SQLConf.CASE_SENSITIVE.key
+      withSQLConf(CometConf.COMET_ENABLED.key -> "false", caseKey -> "true") {
+        spark.sql("SELECT 42 AS `V`, 99 AS tail").write.parquet(path.toString)
+      }
+
+      val owner = newV1OwnerSession()
+      owner.conf.set(caseKey, "true")
+
+      withGlobalTempView("v_unread_alias", "v_unread_tail") {
+        val base = owner.read.schema("v int, V int, tail int").parquet(path.toString)
+        val chosenView = base.selectExpr("V AS chosen")
+        assert(chosenView.queryExecution.analyzed.resolved)
+        chosenView.createOrReplaceGlobalTempView("v_unread_alias")
+        val tailView = base.select("tail")
+        assert(tailView.queryExecution.analyzed.resolved)
+        tailView.createOrReplaceGlobalTempView("v_unread_tail")
+
+        withSQLConf(caseKey -> "true") {
+          val dfSens = spark.sql("SELECT chosen FROM global_temp.v_unread_alias")
+          checkSparkAnswerAndOperator(dfSens, Seq(classOf[CometNativeScanExec]))
+          checkAnswer(dfSens, Seq(Row(42)))
+        }
+
+        owner.conf.set(caseKey, "false")
+        withSQLConf(caseKey -> "true") {
+          val dfColliding = spark.sql("SELECT chosen FROM global_temp.v_unread_alias")
+          assertPlanFallbackReason(dfColliding, "field names collide case-insensitively")
+          checkAnswer(dfColliding, Seq(Row(42)))
+          checkSparkAnswer(dfColliding)
+
+          val dfNonColliding = spark.sql("SELECT tail FROM global_temp.v_unread_tail")
+          checkSparkAnswerAndOperator(dfNonColliding, Seq(classOf[CometNativeScanExec]))
+          checkAnswer(dfNonColliding, Seq(Row(99)))
+        }
+      }
+    }
+  }
+
   test("global temp view Parquet reader honors owner static filterPushdown") {
     val errorClass =
       if (isSpark40Plus) "FAILED_READ_FILE.NO_HINT" else "_LEGACY_ERROR_TEMP_2064"
@@ -3759,6 +3800,7 @@ class ParquetReadV1Suite extends ParquetReadSuite with AdaptiveSparkPlanHelper {
 
       Seq(
         (dupFields, "b", "duplicate Parquet field ids"),
+        (dupFields, "a, b", "Unsupported schema"),
         (dupNestedSchema, "s", "Unsupported schema")).zipWithIndex.foreach {
         case ((schema, colName, reason), idx) =>
           withOwnerViews(fieldIdKey, s"v_fid_dup_$idx")(
@@ -3807,26 +3849,33 @@ class ParquetReadV1Suite extends ParquetReadSuite with AdaptiveSparkPlanHelper {
           .write
           .parquet(dir.getCanonicalPath)
       }
-      val nanosKey = SQLConf.LEGACY_PARQUET_NANOS_AS_LONG.key
+      Seq(
+        (SQLConf.LEGACY_PARQUET_NANOS_AS_LONG.key, false),
+        (SQLConf.PARQUET_INFER_TIMESTAMP_NTZ_ENABLED.key, true)).zipWithIndex.foreach {
+        case ((confKey, ownerTrueIsNative), idx) =>
+          withOwnerViews(confKey, s"v_var_$idx")(_.read.parquet(dir.getCanonicalPath)) {
+            (vTrue, vFalse) =>
+              val (vNative, qForNative, vFallback, qForFallback) =
+                if (ownerTrueIsNative) (vTrue, "false", vFalse, "true")
+                else (vFalse, "true", vTrue, "false")
 
-      withOwnerViews(nanosKey, "v_var")(_.read.parquet(dir.getCanonicalPath)) {
-        (vLegacy, vDefault) =>
-          withSQLConf(
-            "spark.sql.variant.allowReadingShredded" -> "true",
-            "spark.sql.variant.pushVariantIntoScan" -> "false",
-            nanosKey -> "true") {
-            checkSparkAnswerAndOperator(
-              spark.sql(s"SELECT v FROM $vDefault"),
-              Seq(classOf[CometNativeScanExec]))
-          }
+              withSQLConf(
+                "spark.sql.variant.allowReadingShredded" -> "true",
+                "spark.sql.variant.pushVariantIntoScan" -> "false",
+                confKey -> qForNative) {
+                checkSparkAnswerAndOperator(
+                  spark.sql(s"SELECT v FROM $vNative"),
+                  Seq(classOf[CometNativeScanExec]))
+              }
 
-          withSQLConf(
-            "spark.sql.variant.allowReadingShredded" -> "true",
-            "spark.sql.variant.pushVariantIntoScan" -> "false",
-            nanosKey -> "false") {
-            assertPlanFallbackReason(
-              spark.sql(s"SELECT v FROM $vLegacy"),
-              "Native Variant scans require default Parquet timestamp inference")
+              withSQLConf(
+                "spark.sql.variant.allowReadingShredded" -> "true",
+                "spark.sql.variant.pushVariantIntoScan" -> "false",
+                confKey -> qForFallback) {
+                assertPlanFallbackReason(
+                  spark.sql(s"SELECT v FROM $vFallback"),
+                  "Native Variant scans require default Parquet timestamp inference")
+              }
           }
       }
     }
@@ -3876,6 +3925,139 @@ class ParquetReadV1Suite extends ParquetReadSuite with AdaptiveSparkPlanHelper {
               s
             }.size == 1)
           }
+      }
+    }
+  }
+
+  test("global temp view Parquet reader honors owner fieldId.read.ignoreMissing") {
+    withTempDir { dir =>
+      val path = new Path(dir.toURI.toString, "no_field_ids.parquet")
+      withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+        spark.sql("SELECT 100 AS a").write.parquet(path.toString)
+      }
+      val readIdKey = SQLConf.PARQUET_FIELD_ID_READ_ENABLED.key
+      val ignoreMissingKey = SQLConf.IGNORE_MISSING_PARQUET_FIELD_ID.key
+      val schemaWithId = StructType(
+        Seq(
+          StructField(
+            "a",
+            IntegerType,
+            nullable = true,
+            new MetadataBuilder().putLong("parquet.field.id", 1L).build())))
+
+      Seq(true, false).zipWithIndex.foreach { case (readIdEnabled, idx) =>
+        withOwnerViews(ignoreMissingKey, s"v_fid_ign_$idx") { owner =>
+          owner.conf.set(readIdKey, readIdEnabled.toString)
+          owner.read.schema(schemaWithId).parquet(path.toString)
+        } { (vIgnoreOn, vIgnoreOff) =>
+          withSQLConf(readIdKey -> readIdEnabled.toString, ignoreMissingKey -> "false") {
+            val df = spark.sql(s"SELECT a FROM $vIgnoreOn")
+            checkSparkAnswerAndOperator(df, Seq(classOf[CometNativeScanExec]))
+            checkAnswer(df, Seq(Row(if (readIdEnabled) null else 100)))
+          }
+
+          withSQLConf(readIdKey -> readIdEnabled.toString, ignoreMissingKey -> "true") {
+            assertMissingFieldIds(spark.sql(s"SELECT a FROM $vIgnoreOff"))
+          }
+        }
+      }
+    }
+  }
+
+  test("global temp view Parquet reader honors owner int96TimestampConversion") {
+    withTempDir { dir =>
+      val impalaFile = new File(dir, "impala_timestamp.parq")
+      val resStream = Thread
+        .currentThread()
+        .getContextClassLoader
+        .getResourceAsStream("test-data/impala_timestamp.parq")
+      assert(resStream != null, "Missing test-data/impala_timestamp.parq resource")
+      try {
+        val copied = java.nio.file.Files
+          .copy(resStream, impalaFile.toPath, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        assert(copied > 0L)
+      } finally {
+        resStream.close()
+      }
+      val impalaPath = impalaFile.getCanonicalPath
+
+      val nestedPath = new Path(dir.toURI.toString, "nested_ts.parquet")
+      withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+        spark
+          .sql(
+            "SELECT 7 AS id, " +
+              "array(TIMESTAMP '2020-01-01 00:00:00') AS arr, " +
+              "map(1, TIMESTAMP '2020-01-01 00:00:00') AS mp")
+          .write
+          .parquet(nestedPath.toString)
+      }
+
+      val int96Key = SQLConf.PARQUET_INT96_TIMESTAMP_CONVERSION.key
+      val tzKey = SQLConf.SESSION_LOCAL_TIMEZONE.key
+
+      Seq("Asia/Taipei", "America/Los_Angeles").zipWithIndex.foreach { case (ownerTz, idx) =>
+        withOwnerViews(int96Key, s"v_int96_$idx") { owner =>
+          owner.conf.set(tzKey, ownerTz)
+          owner.read.parquet(impalaPath)
+        } { (vConvOn, vConvOff) =>
+          withSQLConf(int96Key -> "false", tzKey -> "UTC") {
+            val dfOn = spark.sql(s"SELECT unix_timestamp(ts) FROM $vConvOn")
+            assertPlanFallbackReason(dfOn, s"$int96Key=true")
+            checkSparkAnswer(dfOn)
+
+            val dfFilterCount = spark.sql(
+              s"SELECT count(*) FROM $vConvOn WHERE ts < TIMESTAMP '2001-01-01 00:00:00'")
+            assertPlanFallbackReason(dfFilterCount, s"$int96Key=true")
+            checkSparkAnswer(dfFilterCount)
+
+            // Projections that do not read TimestampType stay native.
+            val dfCountOnly = spark.sql(s"SELECT count(*) FROM $vConvOn")
+            checkSparkAnswerAndOperator(dfCountOnly, Seq(classOf[CometNativeScanExec]))
+
+            val dfOff = spark.sql(s"SELECT unix_timestamp(ts) FROM $vConvOff")
+            val (_, cometPlanOff) = checkSparkAnswerAndOperator(dfOff)
+            assert(collect(cometPlanOff) { case s: CometNativeScanExec => s }.size == 1)
+
+            val unionDf = spark.sql(
+              s"SELECT 0 AS src, unix_timestamp(ts) AS u FROM $vConvOn " +
+                "UNION ALL " +
+                s"SELECT 1 AS src, unix_timestamp(ts) AS u FROM $vConvOff")
+            checkSparkAnswer(unionDf)
+            val unionPlan = unionDf.queryExecution.executedPlan
+            assert(collect(unionPlan) { case s: CometNativeScanExec => s }.size == 1)
+            assert(collect(unionPlan) {
+              case f: org.apache.spark.sql.execution.FileSourceScanExec => f
+            }.size == 1)
+          }
+        }
+      }
+
+      // Nested Array/Map TimestampType columns fall back when owner conversion is enabled,
+      // while integer-only projections and Spark 4.0+ TIMESTAMP_NTZ reads stay native.
+      withOwnerViews(int96Key, "v_int96_nested") { owner =>
+        owner.conf.set(tzKey, "Asia/Taipei")
+        owner.read.parquet(nestedPath.toString)
+      } { (vNestedOn, _) =>
+        withSQLConf(int96Key -> "false", tzKey -> "UTC") {
+          assertPlanFallbackReason(spark.sql(s"SELECT arr FROM $vNestedOn"), s"$int96Key=true")
+          assertPlanFallbackReason(spark.sql(s"SELECT mp FROM $vNestedOn"), s"$int96Key=true")
+          checkSparkAnswerAndOperator(
+            spark.sql(s"SELECT id FROM $vNestedOn"),
+            Seq(classOf[CometNativeScanExec]))
+        }
+      }
+
+      if (isSpark40Plus) {
+        withOwnerViews(int96Key, "v_int96_ntz") { owner =>
+          owner.conf.set(tzKey, "Asia/Taipei")
+          owner.read.schema("ts timestamp_ntz").parquet(impalaPath)
+        } { (vNtzOn, _) =>
+          withSQLConf(int96Key -> "false", tzKey -> "UTC") {
+            checkSparkAnswerAndOperator(
+              spark.sql(s"SELECT ts FROM $vNtzOn"),
+              Seq(classOf[CometNativeScanExec]))
+          }
+        }
       }
     }
   }

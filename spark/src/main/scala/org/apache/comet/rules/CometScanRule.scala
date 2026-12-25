@@ -266,6 +266,16 @@ case class CometScanRule(session: SparkSession)
           s"${COMET_SCAN_ALLOW_DISABLED_PARQUET_VECTORIZED_READER.key}=true to opt in")
       return None
     }
+    // Spark converts INT96 timestamps using the relation session's timezone only when reading
+    // non-parquet-mr files as TimestampType.
+    if (r.sparkSession.sessionState.conf.isParquetINT96TimestampConversion &&
+      SupportLevel.containsType(scanExec.requiredSchema, classOf[TimestampType])) {
+      withFallbackReason(
+        scanExec,
+        "Native Parquet scan is incompatible with " +
+          s"${SQLConf.PARQUET_INT96_TIMESTAMP_CONVERSION.key}=true")
+      return None
+    }
     // Check the projected and partition schemas before the scan-level checks so that an
     // unsupported column type is reported as such (e.g. "Unsupported s of type VariantType")
     // rather than as the coarser serialization failure that CometNativeScan.isSupported would
