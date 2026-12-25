@@ -245,10 +245,9 @@ object CometExecRule {
     org.apache.spark.sql.catalyst.trees.TreeNodeTag[Unit]("comet.broadcastBuildSideLeaf")
 
   /**
-   * Tag set on a shuffled hash join whose output order no operator above it relies on. The
-   * spilling join emits the rows of spilled buckets after the others, so its serde runs a join
-   * that Spark reports an output order for with spilling only when it carries this tag. See
-   * `tagJoinsWhoseOrderIsUnused`.
+   * A spilling shuffled hash join or a broadcast nested loop join can reorder rows. When Spark
+   * reports an output order, Comet can use these implementations only if the join carries this
+   * tag. See `tagJoinsWhoseOrderIsUnused`.
    */
   val JOIN_ORDER_UNUSED_TAG: org.apache.spark.sql.catalyst.trees.TreeNodeTag[Unit] =
     org.apache.spark.sql.catalyst.trees.TreeNodeTag[Unit]("comet.joinOrderUnused")
@@ -1225,9 +1224,9 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
   /**
    * Sorts the input of a window that runs in Spark, a Python one included, when its order may be
    * false. Spark plans no sort below a window whose child reports the order it needs, and its
-   * window trusts that order. A Comet operator that may not keep the order it reports, such as a
-   * native nested loop join (#6898), then hands the window rows out of order, and it groups them
-   * wrongly.
+   * window trusts that order. A Comet operator or unchecked leaf that may not keep the order it
+   * reports, such as a checkpointed RDD or a cache written by an outer hash join whose probe was
+   * not a scan (#6922), then hands the window rows out of order, and it groups them wrongly.
    *
    * The sort is by the whole order the child reports, not only by the part the window needs, or
    * by the window's own keys when the reported order does not cover them. The window passes that
@@ -1284,13 +1283,13 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
       // during the bottom-up conversion. Tags persist through AQE stage creation.
       tagUnsafePartialAggregates(planWithJoinRewritten)
 
+      // Broadcast build-side tagging checks whether the join can run in Comet, which depends
+      // on whether anything above a nested loop join relies on its order.
+      tagJoinsWhoseOrderIsUnused(planWithJoinRewritten)
+
       // Tag leaves on broadcast join build sides so shouldApplySparkToColumnar can bridge an
       // unsupported build-side scan (e.g. ORC) to Arrow and let the join run natively (#6008).
       tagBroadcastBuildSideLeaves(planWithJoinRewritten)
-
-      // Tag shuffled hash joins whose output order nothing above relies on, so that they can
-      // spill even when Spark reports an order for them.
-      tagJoinsWhoseOrderIsUnused(planWithJoinRewritten)
 
       var transformed = transform(planWithJoinRewritten)
       // A build-side bridge is only worth keeping when its broadcast join went native. Where the
@@ -1856,7 +1855,7 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
       op.getTagValue(CometExecRule.BROADCAST_BUILD_SIDE_TAG).isDefined
 
   /**
-   * Tags each shuffled hash join whose output order no operator above it relies on. A join
+   * Tags shuffled hash and broadcast nested loop joins whose output order is unused. A join
    * reports its streamed side's order, for example when it probes the sorted output of a
    * sort-merge join below it, but that order matters only if an operator above uses it. One does
    * if it requires a child ordering, which `EnsureRequirements` may have left without a sort
@@ -1875,7 +1874,7 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
   private def tagJoinsWhoseOrderIsUnused(plan: SparkPlan): Unit = {
     def visit(node: SparkPlan, orderRelied: Boolean): Unit = {
       node match {
-        case join: ShuffledHashJoinExec =>
+        case join @ (_: ShuffledHashJoinExec | _: BroadcastNestedLoopJoinExec) =>
           if (orderRelied) {
             join.unsetTagValue(CometExecRule.JOIN_ORDER_UNUSED_TAG)
           } else {
@@ -1962,7 +1961,8 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
           j.left,
           j.right,
           CometConf.COMET_EXEC_BROADCAST_HASH_JOIN_ENABLED)
-      case j: BroadcastNestedLoopJoinExec =>
+      case j: BroadcastNestedLoopJoinExec
+          if CometBroadcastNestedLoopJoinExec.getSupportLevel(j).isInstanceOf[Compatible] =>
         tagBuildIfProbeNative(
           j.buildSide,
           j.left,
