@@ -30,13 +30,6 @@ of the versioning policy.
 
 Spark 3.5.9 is supported with Java 17 and Scala 2.12/2.13.
 
-### Known Limitations
-
-- **Extra `SparkException` layer in Parquet schema mismatch errors**: when a Parquet read is
-  rejected because a file's type cannot be converted to the requested type, the error's cause chain
-  has one more `SparkException` layer than Spark's own reader produces.
-  See [Parquet](../parquet.md#schema-mismatch-handling) for details.
-
 ## Spark 4.0
 
 Spark 4.0.4 is supported with Java 17/21 and Scala 2.13.
