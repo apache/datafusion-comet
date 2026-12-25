@@ -22,7 +22,7 @@ package org.apache.comet.serde
 import org.apache.spark.sql.catalyst.expressions.{Abs, Add, Atan2, Attribute, BRound, Ceil, CheckOverflow, Conv, Expression, Floor, Greatest, Hex, Hypot, Least, Literal, Log, Log10, Log1p, Log2, Logarithm, NaNvl, Pmod, Pow, Signum, Sqrt, UnaryLogExpression, UnaryPositive, Unhex, WidthBucket}
 import org.apache.spark.sql.types.{DecimalType, DoubleType, NumericType}
 
-import org.apache.comet.serde.QueryPlanSerde.{exprToProtoInternal, scalarFunctionExprToProto, scalarFunctionExprToProtoWithReturnType, serializeDataType}
+import org.apache.comet.serde.QueryPlanSerde.{cannotFail, exprToProtoInternal, scalarFunctionExprToProto, scalarFunctionExprToProtoWithReturnType, serializeDataType}
 
 object CometAtan2 extends CometExpressionSerde[Atan2] {
   override def convert(
@@ -288,7 +288,32 @@ object CometCheckOverflow extends CometExpressionSerde[CheckOverflow] {
 
 object CometHypot extends CometCodegenDispatch[Hypot]
 
-object CometNaNvl extends CometCodegenDispatch[NaNvl]
+/**
+ * Spark evaluates the second argument only for the rows whose first argument is NaN, but
+ * `SparkNanvl` evaluates both over the whole batch. Its short-circuiting comes from
+ * `ScalarUDFImpl::simplify`, which Comet never calls because it plans physical expressions
+ * directly.
+ */
+object CometNaNvl extends CometExpressionSerde[NaNvl] with CodegenDispatchFallback {
+
+  private val lazyArgumentReason: String =
+    "A second argument that may raise an error or is nondeterministic, because Spark evaluates " +
+      "it only for the rows whose first argument is `NaN`"
+
+  override def getUnsupportedReasons(): Seq[String] = Seq(lazyArgumentReason)
+
+  override def getSupportLevel(expr: NaNvl): SupportLevel =
+    if (cannotFail(expr.right)) Compatible() else Unsupported(Some(lazyArgumentReason))
+
+  override def convert(
+      expr: NaNvl,
+      inputs: Seq[Attribute],
+      binding: Boolean): Option[ExprOuterClass.Expr] = {
+    val leftExpr = exprToProtoInternal(expr.left, inputs, binding)
+    val rightExpr = exprToProtoInternal(expr.right, inputs, binding)
+    scalarFunctionExprToProto("nanvl", leftExpr, rightExpr)
+  }
+}
 
 object CometBRound extends CometCodegenDispatch[BRound]
 

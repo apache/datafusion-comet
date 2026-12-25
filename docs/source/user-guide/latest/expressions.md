@@ -219,7 +219,7 @@ The tables below list every Spark built-in expression with its current status.
 | `coalesce` | ✅ | Native |  |
 | `if` | ✅ | Native |  |
 | `ifnull` | ✅ | — |  |
-| `nanvl` | ✅ | Codegen dispatch |  |
+| `nanvl` | ✅ | Hybrid | A second argument that may raise an error or is nondeterministic routes through the JVM codegen dispatcher |
 | `nullif` | ✅ | — |  |
 | `nullifzero` | ✅ | — | Lowers to `if`/`=` (Spark 4.0+) |
 | `nvl` | ✅ | — |  |
