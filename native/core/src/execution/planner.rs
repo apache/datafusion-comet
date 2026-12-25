@@ -122,7 +122,7 @@ use datafusion_comet_proto::{
 };
 use datafusion_comet_spark_expr::{
     coerce_to_common_type, create_case_when, create_if_expr, create_null_if_zero_expr,
-    decimal128_add_sub_width, jvm_udf::JvmScalarUdfExpr, spark_in_list, ArrayInsert,
+    decimal128_add_sub_width, jvm_udf::JvmScalarUdfExpr, spark_in_list, ArrayInsert, AssertNotNull,
     AtLeastNNonNulls, Cast, CheckOverflow, CreateNamedStruct, DecimalRescaleCheckOverflow,
     FloatOperands, GetArrayStructFields, GetStructField, IfExpr, ListExtract, MakeDateExpr,
     NormalizeNaNAndZero, NormalizeNestedFloats, NullShortCircuit, SparkCastOptions, ToJson,
@@ -1053,6 +1053,17 @@ impl PhysicalPlanner {
                     .map(|child| self.create_expr(child, Arc::clone(&input_schema)))
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(Arc::new(AtLeastNNonNulls::new(expr.n, children)))
+            }
+            ExprStruct::AssertNotNull(expr) => {
+                let child = expr
+                    .child
+                    .as_ref()
+                    .ok_or_else(|| GeneralError("AssertNotNull has no child".to_string()))?;
+                let child = self.create_expr(child, input_schema)?;
+                Ok(Arc::new(AssertNotNull::new(
+                    child,
+                    expr.walked_type_path.clone(),
+                )))
             }
             ExprStruct::ArraysZip(expr) => {
                 if expr.values.is_empty() {

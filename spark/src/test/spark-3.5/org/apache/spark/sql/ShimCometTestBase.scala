@@ -43,6 +43,8 @@ trait ShimCometTestBase {
     new Column(expr)
   }
 
+  def columnExpression(column: Column): Expression = column.expr
+
   def extractLogicalPlan(df: DataFrame): LogicalPlan = {
     df.logicalPlan
   }
