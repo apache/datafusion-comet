@@ -207,7 +207,7 @@ impl Accumulator for HllSketchAccumulator {
         let union = self.union_mut();
         for i in 0..arr.len() {
             if !arr.is_null(i) {
-                union.merge(&SparkHllSketch::from_bytes(arr.value(i))?);
+                union.merge_into_result(&SparkHllSketch::from_bytes(arr.value(i))?);
             }
         }
         Ok(())
