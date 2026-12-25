@@ -91,8 +91,13 @@ pub(crate) fn parse_memory_pool_config(
             )))
         }
     };
+    let acquire_chunk_size = usize::try_from(acquire_chunk_size).map_err(|_| {
+        CometError::Config(format!(
+            "Invalid acquire_chunk_size (must be >= 0): {acquire_chunk_size}"
+        ))
+    })?;
     Ok(MemoryPoolConfig {
-        acquire_chunk_size: acquire_chunk_size as usize,
+        acquire_chunk_size,
         ..config
     })
 }
@@ -120,5 +125,6 @@ mod tests {
             parse_memory_pool_config(false, "fair_unified".to_string(), 100, 1000, 4096).unwrap();
         assert!(on_heap.pool_type == MemoryPoolType::Unbounded);
         assert_eq!(on_heap.acquire_chunk_size, 0);
+        assert!(parse_memory_pool_config(true, "fair_unified".to_string(), 100, 1000, -1).is_err());
     }
 }

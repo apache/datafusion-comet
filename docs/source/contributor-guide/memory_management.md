@@ -107,8 +107,8 @@ allocates the bytes and in who is able to see them.
 
 **The budget is shared even though the memory is not.** `memory_limit` is derived from
 `spark.memory.offHeap.size` (see [Where Comet's budget comes from](#where-comets-budget-comes-from)),
-and in both off-heap pool types every native reservation is forwarded to Spark's off-heap execution
-pool over JNI. A native allocation therefore consumes the same accounting budget as a Tungsten page
+and in both off-heap pool types every native reservation draws on Spark's off-heap execution
+pool over JNI (either per call at `acquireChunkSize = 0`, or from kept chunks when above 0). A native allocation therefore consumes the same accounting budget as a Tungsten page
 while occupying entirely different memory. Raising `spark.memory.offHeap.size` raises the ceiling
 for both at once, and raises the pod's memory request by the same amount.
 
@@ -258,13 +258,14 @@ a waiting task in `ExecutionMemoryPool` ([apache/spark#58747](https://github.com
 
 **A consumer whose `spill` returns zero takes budget it can never give back.**
 `NativeMemoryConsumer.spill` returns `0`, so Spark can select it as a spill victim and reclaim
-nothing from it; it is only ever a spill trigger. The bytes it holds are real, so other consumers in
+nothing from it; it is only ever a spill trigger. The bytes it holds are charged against the task
+(including any unused kept chunks when `acquireChunkSize` is above 0), so other consumers in
 the same task see correspondingly less headroom and can spill earlier than they otherwise would.
 
 ## Where Comet's budget comes from
 
-`CometExecIterator.getMemoryConfig` computes the budget once per executor and passes it across JNI
-to `Java_org_apache_comet_Native_createPlan` as `memory_limit`, along with
+`CometExecIterator.getMemoryConfig` computes the budget for each native plan and passes it across
+JNI to `Java_org_apache_comet_Native_createPlan` as `memory_limit`, along with
 `spark.memory.offHeap.size` itself as `off_heap_size` and
 `spark.comet.exec.memoryPool.acquireChunkSize` as `acquire_chunk_size`. Comet shares Spark's
 off-heap pool rather than asking for a separate allocation:
@@ -348,10 +349,14 @@ bytes. That means:
 With `spark.comet.exec.memoryPool.acquireChunkSize` above 0, `SparkMemory` puts a `ChunkedManager`
 between the pool and Spark (`spark_memory.rs`). It asks Spark for at least one chunk at a time,
 serves later grows from the bytes it keeps without a JNI call, and keeps at most two chunks. After
-Spark grants less than asked, it keeps nothing and asks for exactly what is needed until Spark
-grants a whole request. When the pool has given back everything it took, the kept bytes go back to
-Spark at once: the plan that drops the manager can outlive the task, and Spark counts bytes still
-held when the task ends as leaked. At 0 the pools call Spark for every change.
+Spark grants less than asked, it keeps nothing and asks for exactly what is needed until whole
+grants since the short one add up to a chunk. Refills are serialized so concurrent grows reuse the
+first chunk rather than overlapping Spark calls. Under `greedy_unified`, while a refill waits on
+Spark, kept bytes stay visible in `Held` and concurrent releases go straight back to Spark so the
+waiting call can see freed memory (`fair_unified` holds its own lock across the call). When the
+pool has given back everything it took, the kept bytes go back to Spark at once, even while a
+refill is waiting: the plan that drops the manager can outlive the task, and Spark counts bytes
+still held when the task ends as leaked. At 0 the pools call Spark for every change.
 
 `CometFairMemoryPool` exists because Spark cannot ask a Rust-implemented operator to spill. Spark
 limits each task to an even share of its off-heap pool among the tasks that hold memory from it.

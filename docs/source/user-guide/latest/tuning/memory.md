@@ -99,13 +99,14 @@ need to spill or have a single spillable operator.
 
 Both pool types call Spark over JNI for almost every change to their reservations, and with many tasks running at
 once these calls wait on the lock of Spark's memory manager. `spark.comet.exec.memoryPool.acquireChunkSize` (default 0) makes the
-pools ask Spark for at least that many bytes at a time and keep up to two chunks that Comet has not used yet, so most
-reservation changes don't call Spark. Spark counts the kept memory as used by the task and can't reclaim it, and a
-chunk-sized request can make Spark spill the task's other consumers, or wait for other tasks to free memory, where the
-exact request would not. A query that runs close to Spark's per-task limit can also need more off-heap memory with
-chunks. After Spark grants less than
-asked, the pools ask for exactly what they need until Spark grants a whole request again, and once a task's pool has
-given back everything it took, the kept chunks go back to Spark.
+pools ask Spark for at least that many bytes at a time and keep up to two unused chunks per task to serve later
+reservations without calling Spark. Spark counts the kept memory as used by the task and cannot reclaim it, and a
+chunk-sized request can make Spark spill the task's other consumers, evict cached off-heap storage blocks, or wait for
+other tasks to free memory where an exact request would not. A query that runs close to Spark's per-task off-heap
+limit can need more off-heap memory or fail with out-of-memory errors when chunks are enabled, even when the chunk
+size is a small fraction of the task's share. After Spark grants less than asked, the pools back off to exact requests
+until whole grants add up to a chunk, and once a task's pool has given back everything it took, any kept bytes go back
+to Spark.
 
 ## Configuring Executor Memory Overhead
 
@@ -253,7 +254,8 @@ then needs to be at least 1638 + 1737 = 3375 MiB before any margin, so
 
 The executor also logs a warning when its native memory looks larger than its container allows:
 when the untracked memory, plus everything in use in Spark's off-heap memory pool (which includes
-Comet's reservations), exceeds `spark.memory.offHeap.size` plus the memory overhead. This counts the
+Comet's reservations and any unused chunks kept when `spark.comet.exec.memoryPool.acquireChunkSize`
+is above 0), exceeds `spark.memory.offHeap.size` plus the memory overhead. This counts the
 part of the off-heap pool that nothing has acquired at that moment, which untracked memory can
 occupy until Spark hands it out, so a quiet log is not a sign that the overhead is large enough:
 size it from the most untracked memory as described above. The overhead also has to hold the JVM's

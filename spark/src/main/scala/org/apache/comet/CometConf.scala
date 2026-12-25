@@ -1504,15 +1504,13 @@ object CometConf extends ShimCometConf {
   val COMET_OFFHEAP_MEMORY_POOL_ACQUIRE_CHUNK_SIZE: ConfigEntry[Long] =
     conf("spark.comet.exec.memoryPool.acquireChunkSize")
       .category(CATEGORY_TUNING)
-      .doc(
-        "When Comet's memory pools need more memory from Spark in off-heap mode, they ask " +
-          "for at least this many bytes and keep up to two such chunks that Comet has not " +
-          "used yet, so most reservation changes don't call Spark. Spark counts the kept " +
-          "memory as used by the task and can't reclaim it, and a larger request can make " +
-          "Spark spill the task's other consumers or wait for other tasks to free memory. " +
-          "After Spark grants less than asked, the pools ask for exactly what they need until " +
-          "it grants a whole request. 0 asks Spark for exactly what each reservation needs. " +
-          s"$TUNING_GUIDE.")
+      .doc("Chunk size Comet's off-heap memory pools request from Spark when acquiring memory, " +
+        "keeping up to two unused chunks per task to serve later reservations without calling " +
+        "Spark over JNI. Spark counts kept bytes as used by the task and cannot reclaim them; " +
+        "larger requests can spill the task's other consumers, evict cached off-heap storage " +
+        "blocks, wait for other tasks, or cause queries running near the per-task off-heap " +
+        "limit to fail. 0 asks Spark for exactly what each reservation needs. " +
+        s"$TUNING_GUIDE.")
       .bytesConf(ByteUnit.BYTE)
       .checkValue(_ >= 0, "Must be >= 0.")
       .createWithDefault(0)
