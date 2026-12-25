@@ -23,7 +23,7 @@ use std::fmt::Display;
 use std::hash::{Hash, Hasher};
 
 use crate::execution::planner::PhysicalPlanner;
-use crate::parquet::parquet_exec::init_datasource_exec;
+use crate::parquet::parquet_exec::{init_datasource_exec, ParquetScanFilters};
 use crate::parquet::parquet_support::ObjectStoreBackend;
 use arrow::array::{ArrayRef, BooleanArray, Int32Array, Int64Array, Int8Array, RecordBatch};
 use arrow::compute::{cast, filter_record_batch};
@@ -658,7 +658,7 @@ fn parquet_probe(
         )
         .unwrap()]],
         Some(vec![1]),
-        Some(vec![non_null]),
+        Some(ParquetScanFilters::pushed(vec![non_null])),
         None,
         "UTC",
         true,

@@ -60,7 +60,7 @@ fn partitioned_scan(
             })
             .collect()],
         Some(projection),
-        filters,
+        filters.map(ParquetScanFilters::pushed),
         None,
         "UTC",
         true,

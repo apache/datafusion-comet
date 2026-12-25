@@ -2989,6 +2989,32 @@ class CometInMemoryCacheSuite extends CometTestBase {
     assert(zstdSize == plainSize, s"the relation size should not depend on the codec: $sizes")
   }
 
+  test("filtered Parquet timestamp queries still build the cache from columnar batches") {
+    withTempPath { path =>
+      spark
+        .range(2)
+        .selectExpr("id", "0L as match_id", "cast(id as timestamp) as ts")
+        .write
+        .parquet(path.toString)
+      Seq(true, false).foreach { codegen =>
+        withSQLConf(
+          SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString) {
+          val df = spark.read.parquet(path.toString).where("id <=> match_id").select("ts").cache()
+          try {
+            val cached = spark.sharedState.cacheManager.lookupCachedData(df).get
+            val plan = cached.cachedRepresentation.cacheBuilder.cachedPlan
+            assert(plan.supportsColumnar, plan.treeString)
+            assert(df.collect().toSeq == Seq(Row(new java.sql.Timestamp(0L))))
+          } finally {
+            df.unpersist()
+          }
+        }
+      }
+    }
+  }
+
   test("Comet in-memory cache is built from rows under AQE before Spark 4.0") {
     // Spark builds a cache from the batches of its plan only when the plan reports that it
     // supports columnar output. A cached AdaptiveSparkPlanExec does not before Spark 4.0, so there
