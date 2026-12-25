@@ -24,6 +24,7 @@ import scala.util.Random
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.CometTestBase
 import org.apache.spark.sql.catalyst.expressions.ArrayContains
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.BinaryType
@@ -123,6 +124,38 @@ class CometMapExpressionSuite extends CometTestBase {
       spark.read.parquet(filename).createOrReplaceTempView("t1")
       val df = spark.sql("SELECT map_from_arrays(array(c12), array(c3)) FROM t1")
       checkSparkAnswerAndOperator(df)
+    }
+  }
+
+  test("map_from_arrays matches Spark's NaN bits for scalar and folded array literals") {
+    val f = lit(java.lang.Float.intBitsToFloat(0xffc00001))
+    val d = lit(java.lang.Double.longBitsToDouble(0xfff8000000000001L))
+    withParquetTable(Seq((1.0f, 2)), "float_keys") {
+      val df = spark
+        .table("float_keys")
+        .select(
+          map_keys(map_from_arrays(array(col("_1"), f), array(lit(1), lit(2)))),
+          map_keys(map_from_arrays(array(d), array(col("_2")))))
+      assertExpressionImpl(df.queryExecution.executedPlan, Seq.empty, Seq("map_from_arrays"))
+      val row = df.collect().head
+      assert(java.lang.Float.floatToRawIntBits(row.getSeq[Float](0)(1)) == 0x7fc00000)
+      assert(
+        java.lang.Double.doubleToRawLongBits(row.getSeq[Double](1)(0)) == 0x7ff8000000000000L)
+    }
+  }
+
+  test("map_from_arrays reports duplicate floating-point keys using the JVM's formatting") {
+    val f = java.lang.Float.intBitsToFloat(2)
+    val d = java.lang.Double.longBitsToDouble(2L)
+    withParquetTable(Seq((f, d)), "float_keys") {
+      for ((column, key) <- Seq("_1" -> f.toString, "_2" -> d.toString)) {
+        val df =
+          sql(s"SELECT map_from_arrays(array($column, $column), array(1, 2)) FROM float_keys")
+        val plan = df.queryExecution.executedPlan
+        assert(new ExtendedExplainInfo().getNativeExpressions(plan).contains("map_from_arrays"))
+        val error = checkSparkError(df, "DUPLICATED_MAP_KEY")
+        assert(error.getMessageParameters.get("key") == key)
+      }
     }
   }
 
@@ -257,6 +290,38 @@ class CometMapExpressionSuite extends CometTestBase {
               sql("SELECT size(CASE WHEN id < 50 THEN map1 ELSE map2 END) FROM t1"))
           }
         }
+      }
+    }
+  }
+
+  test("float map builders honor the normalization setting under LAST_WIN") {
+    assume(isSpark40Plus)
+    withParquetTable(Seq((Seq(0.0, -0.0), Seq(1, 2))), "zero_keys") {
+      for (disabled <- Seq("false", "true")) {
+        withSQLConf(
+          SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN",
+          "spark.sql.legacy.disableMapKeyNormalization" -> disabled) {
+          checkSparkAnswerAndImpl(
+            sql(
+              "SELECT map_values(map_from_arrays(_1, _2)), " +
+                "map_values(map_from_entries(arrays_zip(_1, _2))) FROM zero_keys"),
+            native = Seq("map_from_arrays", "map_from_entries"))
+        }
+      }
+    }
+  }
+
+  test("map_from_arrays runs in Rust on collect_list results with AQE") {
+    withParquetTable(Seq((0, 1.0, 7), (0, 1.0, 7), (1, 2.0, 8)), "map_inputs") {
+      withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
+        val (_, plan) = checkSparkAnswerAndImpl(
+          sql(
+            "SELECT _1, map_from_arrays(collect_list(_2), collect_list(_3)) " +
+              "FROM map_inputs GROUP BY _1"),
+          native = Seq("map_from_arrays"))
+        assert(plan.isInstanceOf[AdaptiveSparkPlanExec])
       }
     }
   }

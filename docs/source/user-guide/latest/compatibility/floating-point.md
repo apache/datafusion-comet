@@ -178,8 +178,32 @@ array whose elements cannot be null in ascending order, Spark's generated code p
 
 ## Map construction
 
-`map_from_arrays` and `map_from_entries` don't build a map in Rust when its key type holds a
-`FLOAT` or `DOUBLE` at any depth. They run Spark's code through the codegen dispatcher instead, so
-duplicate keys, including NaNs and zeros of either sign, behave as in Spark. `FLOAT` and `DOUBLE`
-values don't affect either function. The expressions' entries in the
-[expression compatibility guide](expressions/map.md) give the reason.
+`map_from_arrays` and `map_from_entries` support `FLOAT` and `DOUBLE` keys in Rust under both
+`spark.sql.mapKeyDedupPolicy` settings. All NaNs represent the same key. On Spark 4.0 and later,
+the builders also treat `-0.0` and `0.0` as the same key unless
+`spark.sql.legacy.disableMapKeyNormalization=true`.
+
+With normalization enabled, `map_from_entries` stores `0.0` for a `-0.0` key and the canonical
+NaN for any NaN key. Like Spark, `map_from_arrays` preserves the original keys when they are
+distinct. When `LAST_WIN` removes a duplicate, it stores normalized keys throughout that map.
+
+Set both options before planning the query. The Rust builders keep these settings for the
+life of the plan, including with adaptive query execution enabled. Changes after planning
+and task-local overrides are unsupported. To use different settings, plan a new query.
+
+The Rust builders accept array columns, including arrays with variable-width values. They also
+accept directly supported array literals and simple constructors with fixed-width fields.
+`arrays_zip` can combine array columns and these constructors. It copies the input values
+before `LAST_WIN` discards duplicates. This can temporarily duplicate a large string column.
+Passing array columns directly to `map_from_arrays` avoids that copy, but the two builders
+differ in how they store distinct keys, as described above.
+
+If Spark folds one zip argument to an array literal, Comet dispatches the whole builder to
+avoid broadcasting the list across the batch. Comet also uses
+[codegen dispatch](expressions/map.md) for literals whose NaN bits Spark canonicalizes, other
+computed inputs, and struct or array keys containing a `FLOAT` or `DOUBLE`.
+
+If a values expression shares work with the rest of the projection, dispatching
+`map_from_arrays` alone can skip that work when the keys are null. In that case the projection
+falls back to Spark. The same applies when a dispatched `map_from_arrays` would return a calendar
+interval that the dispatcher cannot represent safely.
