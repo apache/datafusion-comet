@@ -173,6 +173,10 @@ Internal fused expression that replaces the `CheckOverflow(Cast(expr, Decimal128
 
 - Spark 3.4.3, 3.5.8, 4.0.1, 4.1.1 (audited 2026-05-27): `UnaryLogExpression(StrictMath.log10, "LOG10")`; returns NULL for `x <= 0`. Possible ULP differences from `StrictMath`.
 
+## log1p
+
+- Spark 3.5.9, 4.0.4, 4.1.3, 4.2.0, 4.3.0 (audited 2026-12-21): `Log1p` coerces its input to DOUBLE and returns NULL for `x <= -1`. Comet uses `SparkLog1p` from datafusion-spark to match `StrictMath.log1p`, including signed zero and NaN. Other input types use codegen dispatch.
+
 ## log2
 
 - Spark 3.4.3, 3.5.8, 4.0.1, 4.1.1 (audited 2026-05-27): `UnaryLogExpression(StrictMath.log(x) / StrictMath.log(2), "LOG2")`; returns NULL for `x <= 0`.
