@@ -23,8 +23,8 @@ Comet accelerates Iceberg tables whose data files are Parquet, in two ways:
 
 - **[Reading](#native-reader)**: the native Iceberg reader scans the table's data and delete
   files in Rust. It is enabled by default.
-- **[Writing](#writes)**: with `spark.comet.write.iceberg.enabled=true`, Comet writes the data
-  files of eligible writes in Rust. It is disabled by default.
+- **[Writing](#writes)**: Comet writes the data files of eligible writes in Rust. It is enabled
+  by default (`spark.comet.write.iceberg.enabled`).
 
 This page covers both, followed by the [known issues](#known-issues). Behavior that applies to
 Parquet files in general is documented on the [Parquet](parquet.md) page.
@@ -327,10 +327,10 @@ The following scenarios will fall back to the JVM Iceberg reader:
 The cases in which the native reader returns different results from Spark, or fails where Spark
 succeeds, without falling back are listed under [Known Issues](#known-issues).
 
-Writes are not covered by this list. By default Spark plans Iceberg writes with its own V2 write
-operator, and iceberg-java writes the data files. With `spark.comet.write.iceberg.enabled=true`,
-Comet plans an Iceberg write with its split-operator plan and writes eligible data files in Rust;
-see [Writes](#writes) for the plan, the native writer, and when each applies.
+Writes are not covered by this list. By default Comet plans an Iceberg write with its
+split-operator plan and writes eligible data files in Rust. With
+`spark.comet.write.iceberg.enabled=false`, Spark plans its own V2 write operator, and iceberg-java
+writes the data files. See [Writes](#writes) for the plan, the native writer, and when each applies.
 
 ### Iceberg UDFs
 
@@ -395,15 +395,17 @@ Iceberg Java does not explicitly report `bytesRead` to Spark's task input metric
 
 ## Writes
 
-With `spark.comet.write.iceberg.enabled=true`, Comet plans Iceberg writes with the split-operator
-plan described below, and writes the data files of each eligible write with iceberg-rust.
-A write that is not eligible falls back to iceberg-java's writer. The native writer's files differ
-from iceberg-java's in the ways listed under [Accepted divergences](#accepted-divergences).
+By default (`spark.comet.write.iceberg.enabled=true`), Comet plans Iceberg writes with the
+split-operator plan described below, and writes the data files of each eligible write with
+iceberg-rust. A write that is not eligible falls back to iceberg-java's writer. The native writer's
+files differ from iceberg-java's in the ways listed under
+[Accepted divergences](#accepted-divergences), and the open bugs that affect it are listed under
+[Known Issues](#known-issues).
 
-The setting is off by default, so Spark plans its own write operator and iceberg-java writes every
-data file. Validate the native writer against your own workloads before enabling it, including
-the costs described under [Native Parquet write eligibility](#native-parquet-write-eligibility)
-and [Failure handling](#failure-handling).
+Before upgrading a workload that writes Iceberg tables, review the costs described under
+[Native Parquet write eligibility](#native-parquet-write-eligibility) and
+[Failure handling](#failure-handling). Set `spark.comet.write.iceberg.enabled=false` to plan
+Spark's own write operator, so that iceberg-java writes every data file.
 
 ### Overview
 
@@ -464,8 +466,8 @@ already has, even if they do not fill its first page.
 
 ### Configuration
 
-Standard Comet + Iceberg setup (see [Native Reader](#native-reader)) plus the write setting, which is
-off by default:
+Standard Comet + Iceberg setup (see [Native Reader](#native-reader)). The write setting is on by
+default and is shown here for completeness:
 
 ```
 # Standard Comet / Iceberg wiring
@@ -475,7 +477,7 @@ spark.sql.catalog.<name>=org.apache.iceberg.spark.SparkCatalog
 spark.sql.catalog.<name>.type=hadoop                          # or hive / glue / rest / ...
 spark.sql.catalog.<name>.warehouse=...
 
-# Split-operator plan and native Parquet writer
+# Split-operator plan and native Parquet writer (the default)
 spark.comet.write.iceberg.enabled=true
 
 # Lets writes whose input is a local relation (INSERT ... VALUES, a local DataFrame) use the
@@ -519,7 +521,7 @@ changes.
 
 The rewrite is skipped — and the write runs through Spark's stock combined operator — when:
 
-- `spark.comet.write.iceberg.enabled` is `false` (the default) and the testing setting
+- `spark.comet.write.iceberg.enabled` is `false` and the testing setting
   `spark.comet.write.iceberg.splitOperator.enabled`, which Comet 1.1.0 documented as a user setting,
   is not on;
 - Comet is disabled (`spark.comet.enabled=false`), or its operators are
@@ -883,11 +885,11 @@ unchanged.
 ### Accepted divergences
 
 Some differences between parquet-mr and the pinned parquet-rs / iceberg-rust are unconditional —
-they apply to every native write and cannot be configured away. Enabling
-`spark.comet.write.iceberg.enabled` accepts them. They fall into two classes with very
-different blast radius: differences confined to the physical bytes of a data file (cosmetic —
-no reader decision is based on them), and differences visible in manifest metadata (these
-outlive the write and feed later readers' pruning decisions, so each one is analyzed
+they apply to every native write and cannot be configured away. Leaving
+`spark.comet.write.iceberg.enabled` on, as it is by default, accepts them. They fall into two
+classes with very different blast radius: differences confined to the physical bytes of a data
+file (cosmetic — no reader decision is based on them), and differences visible in manifest metadata
+(these outlive the write and feed later readers' pruning decisions, so each one is analyzed
 individually below).
 
 #### Physical file layout only (cosmetic)
@@ -904,6 +906,13 @@ a data file but not what any reader computes from it:
   Neither writer puts statistics in page headers; page pruning uses the column index, which both
   writers produce.
 - Dictionary-encoded pages are labeled `RLE_DICTIONARY` (parquet-mr v1 files: `PLAIN_DICTIONARY`).
+- Data pages can hold more rows than `write.parquet.page-row-limit`. parquet-rs checks the limit
+  every 1024 values for a required column and for a nullable column that holds nulls, so such a
+  column's page ends at the first multiple of 1024 rows at or past the limit. At the default limit
+  of 20,000 a page holds 20,480 rows, and with a limit below 1024 every page holds 1024 rows.
+  iceberg-java ends the page at the limit. Larger pages make page-index pruning coarser, as a
+  larger limit would, but do not change what a reader returns
+  ([#7994](https://github.com/apache/datafusion-comet/issues/7994)).
 - The native writer uses parquet-mr's size accounting to choose dictionary encoding: a column
   whose sampled rows show the dictionary saving no space is written plain, with no dictionary page,
   instead of carrying a dictionary page that every selective read of it would have to fetch
@@ -1026,7 +1035,7 @@ Which entries apply depends on which of these features are enabled:
 | -------------------- | --------------------------------------------- | ------- |
 | Iceberg scan         | `spark.comet.scan.icebergNative.enabled`      | `true`  |
 | Iceberg scan of HDFS | `spark.comet.scan.icebergNative.hdfs.enabled` | `true`  |
-| Iceberg writer       | `spark.comet.write.iceberg.enabled`           | `false` |
+| Iceberg writer       | `spark.comet.write.iceberg.enabled`           | `true`  |
 
 ### Reads that differ from Spark
 
@@ -1055,8 +1064,18 @@ Which entries apply depends on which of these features are enabled:
 
 ### Writes that differ from Spark
 
-The native Iceberg writer is disabled by default. With `spark.comet.write.iceberg.enabled=true`,
-no known native write differs from Spark.
+- **`truncate[W]` partitions of integer columns with `W` above 2^30.** iceberg-java's integer
+  truncation overflows at these widths, and the native writer does not, so the native writer
+  records the partition value the Iceberg spec requires where iceberg-java records a different one.
+  The same row then lands in a different partition depending on which writer wrote it.
+  apache/iceberg-rust#3141 reports the same mismatch failing a clustered write with
+  `The input is not sorted!`
+  ([#7442](https://github.com/apache/datafusion-comet/issues/7442)).
+- **`file` data locations with a host, such as `file://localhost/...`.** Hadoop rejects such a
+  location, so the write fails with or without Comet. The native writer first writes its data files
+  under `/localhost/...` on the local file system, outside the table's directory, where orphan-file
+  cleanup does not look. Without Comet the write leaves no files
+  ([#7745](https://github.com/apache/datafusion-comet/issues/7745)).
 
 The physical differences that every data file from the native writer has, and why they are safe,
 are listed in [Accepted divergences](#accepted-divergences).
@@ -1070,8 +1089,6 @@ are listed in [Accepted divergences](#accepted-divergences).
   ([#6536](https://github.com/apache/datafusion-comet/issues/6536)).
 
 ### Writes that fail where Spark succeeds
-
-With `spark.comet.write.iceberg.enabled=true`:
 
 - **A write that keeps one file open and outgrows the off-heap pool.** An unpartitioned or
   clustered write fails its task when its open file outgrows the pool, where iceberg-java writes

@@ -364,7 +364,7 @@ through a single-partition Comet shuffle.
 | `CometTakeOrderedAndProject`   | `TakeOrderedAndProjectExec`                                                                                          |
 | `CometWriteFiles`              | `WriteFilesExec` (Spark 4.0 and later, experimental Rust Parquet writer)                                             |
 | `CometNativeWrite`             | `DataWritingCommandExec` (Spark 3.x, experimental Rust Parquet writer)                                               |
-| `CometIcebergWrite`            | `IcebergWrite` (native Iceberg data-file writes, opt-in)                                                             |
+| `CometIcebergWrite`            | `IcebergWrite` (native Iceberg data-file writes)                                                                     |
 
 ### JVM-Side Operators
 
