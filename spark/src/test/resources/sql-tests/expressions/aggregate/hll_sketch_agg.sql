@@ -18,6 +18,7 @@
 -- MinSparkVersion: 4.0
 -- Config: spark.comet.expression.HllSketchAgg.allowIncompatible=true
 -- Config: spark.comet.expression.HllSketchEstimate.allowIncompatible=true
+-- Config: spark.comet.expression.HllUnion.allowIncompatible=true
 -- Config: spark.sql.files.openCostInBytes=134217728
 
 -- Until a group's sketch holds the register array, its estimate depends only on the coupons it
@@ -76,6 +77,20 @@ SELECT g, hll_sketch_estimate(hll_sketch_agg(v, 12)) FROM hll_partials GROUP BY 
 
 query
 SELECT hll_sketch_estimate(hll_sketch_agg(v, 12)) FROM hll_partials
+
+-- Only the first INSERT's rows pass the filter, so each group's Final aggregation merges a single
+-- partial, and the sketch bytes match Spark's. The union of the two groups covers hll_union.
+query
+SELECT g, hll_sketch_agg(v, 12) FROM hll_partials WHERE v < 20000 GROUP BY g ORDER BY g
+
+query
+WITH s AS (SELECT g, hll_sketch_agg(v, 12) AS sk FROM hll_partials WHERE v < 20000 GROUP BY g)
+SELECT hll_union(a.sk, b.sk) FROM s a JOIN s b ON a.g + 1 = b.g
+
+-- Merging all four partials leaves no register empty in group 0, where Spark writes the smallest
+-- register value and its count in the header and Comet writes 0, 0.
+query ignore(https://github.com/apache/datafusion-comet/issues/8004)
+SELECT g, hll_sketch_agg(v, 12) FROM hll_partials GROUP BY g ORDER BY g
 
 -- At lgConfigK 18 the partials are coupon sets, and a group's union moves to the register array
 -- during the third merge, past 24,576 coupons. From there the estimate depends on the order the
