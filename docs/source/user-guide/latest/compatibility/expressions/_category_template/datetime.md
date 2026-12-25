@@ -21,22 +21,10 @@ under the License.
 
 - **TruncTimestamp (date_trunc)**: In non-UTC sessions, `date_trunc` uses codegen dispatch by
   default, producing Spark-identical results. For supported inputs, set `spark.comet.expression.TruncTimestamp.allowIncompatible=true`
-  to opt in to the Rust implementation; see "Date and Time Functions" and "Timezone Database
-  Versions" below for where its results can differ.
+  to opt in to the Rust implementation; see "Timezone Database Versions" below
+  for where its results can differ.
 
-## Date and Time Functions
-
-Comet's native implementation of date and time functions may produce different results than Spark for dates
-far in the future (approximately beyond year 2100). This is because Comet uses the chrono-tz library for
-timezone calculations, which has limited support for Daylight Saving Time (DST) rules beyond the IANA
-time zone database's explicit transitions.
-
-If you need to process dates far in the future with accurate timezone handling, consider:
-
-- Using timezone-naive types (`timestamp_ntz`) when timezone conversion is not required
-- Falling back to Spark for these specific operations
-
-### Timezone Database Versions
+## Timezone Database Versions
 
 Comet's Rust code converts between instants and local time with the IANA timezone database that
 chrono-tz compiles into the Comet library. Spark uses the JVM's timezone database (`tzdb.dat`), whose

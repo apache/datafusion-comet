@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::datetime_funcs::spark_seconds_of_time;
+use crate::datetime_funcs::{spark_seconds_of_time, SparkUtcTimestamp};
 use crate::hash_funcs::*;
 use crate::hll_scalar::{spark_hll_sketch_estimate, spark_hll_union};
 use crate::json_funcs::JsonArrayLength;
@@ -389,6 +389,9 @@ fn all_scalar_functions() -> Vec<Arc<ScalarUDF>> {
         Arc::new(ScalarUDF::new_from_impl(SparkNextDay::default())),
         Arc::new(ScalarUDF::new_from_impl(SparkSecondsToTimestamp::default())),
         Arc::new(ScalarUDF::new_from_impl(SparkSizeFunc::default())),
+        // Override datafusion-spark's functions to keep applying DST after 2099.
+        Arc::new(ScalarUDF::new_from_impl(SparkUtcTimestamp::from_utc())),
+        Arc::new(ScalarUDF::new_from_impl(SparkUtcTimestamp::to_utc())),
         Arc::new(ScalarUDF::new_from_impl(JsonArrayLength::default())),
     ]
 }

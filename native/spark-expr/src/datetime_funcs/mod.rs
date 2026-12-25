@@ -30,6 +30,7 @@ mod seconds_to_timestamp;
 mod timestamp_trunc;
 mod to_time;
 mod unix_timestamp;
+mod utc_timestamp;
 
 pub use date_diff::SparkDateDiff;
 pub use date_from_unix_date::SparkDateFromUnixDate;
@@ -49,3 +50,4 @@ pub use seconds_to_timestamp::SparkSecondsToTimestamp;
 pub use timestamp_trunc::TimestampTruncExpr;
 pub use to_time::spark_to_time;
 pub use unix_timestamp::SparkUnixTimestamp;
+pub use utc_timestamp::SparkUtcTimestamp;

@@ -19,8 +19,9 @@
 
 package org.apache.comet.serde
 
-import org.apache.spark.sql.catalyst.expressions.{Attribute, FromUnixTime, Literal}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Cast, FromUnixTime, Literal, SecondsToTimestamp}
 import org.apache.spark.sql.catalyst.util.TimestampFormatter
+import org.apache.spark.sql.types.TimestampNTZType
 
 import org.apache.comet.serde.QueryPlanSerde.{exprToProtoInternal, scalarFunctionExprToProto}
 
@@ -68,25 +69,15 @@ object CometFromUnixTime extends CometExpressionSerde[FromUnixTime] with Codegen
       binding: Boolean): Option[ExprOuterClass.Expr] = {
     // getSupportLevel reports a non-default format as `Unsupported`, so it is routed to the
     // codegen dispatcher (or falls back) before reaching here; only the default pattern arrives.
-    val secExpr = exprToProtoInternal(expr.sec, inputs, binding)
+    // `to_char` cannot find the local time of an instant past chrono-tz's transition table, so
+    // give it a local time that Comet's cast has already resolved.
+    val localTime = Cast(SecondsToTimestamp(expr.sec), TimestampNTZType, expr.timeZoneId)
+    val localTimeExpr = exprToProtoInternal(localTime, inputs, binding)
     // TODO: DataFusion toChar does not support Spark datetime pattern format
     // https://github.com/apache/datafusion/issues/16577
     // https://github.com/apache/datafusion/issues/14536
     // After fixing these issues, use provided `format` instead of the manual replacement below
     val formatExpr = exprToProtoInternal(Literal("%Y-%m-%d %H:%M:%S"), inputs, binding)
-    val timeZone =
-      exprToProtoInternal(
-        Literal(CometTimeZone.nativeId(expr.timeZoneId).orNull),
-        inputs,
-        binding)
-
-    if (secExpr.isDefined && formatExpr.isDefined) {
-      val timestampExpr =
-        scalarFunctionExprToProto("from_unixtime", Seq(secExpr, timeZone): _*)
-      val optExpr = scalarFunctionExprToProto("to_char", Seq(timestampExpr, formatExpr): _*)
-      optExpr
-    } else {
-      None
-    }
+    scalarFunctionExprToProto("to_char", localTimeExpr, formatExpr)
   }
 }
