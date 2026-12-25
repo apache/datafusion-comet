@@ -163,11 +163,12 @@ second row in the same batch and raise `CAST_INVALID_INPUT`. SQL without `ORDER 
 guarantee this input order; the example describes a physical scan order that exposes the difference.
 
 With `spark.comet.exec.localLimit.enabled=true` (the default), Comet caps projection input at the
-limit when `CollectLimit`, `LocalLimit`, or `GlobalLimit` directly consumes the projection. This
-protects the projection's expressions from evaluating rows beyond the limit, but does not bound
-evaluation inside its child operators. Throwing filter predicates and a second projection below
-the first remain affected. These limitations and the investigation of already-ordered
-`TakeOrderedAndProject` inputs are tracked in
+limit in each partition when `CollectLimit`, `LocalLimit`, or `GlobalLimit` directly consumes the
+projection. The cap also covers projections stacked directly below that one. This protects their
+expressions from evaluating rows beyond the limit in each partition read, but does not bound
+evaluation inside the operators below them. Other plan shapes remain affected, such as throwing
+filter predicates and a projection below one that falls back to Spark. These limitations and the
+investigation of already-ordered `TakeOrderedAndProject` inputs are tracked in
 [#7147](https://github.com/apache/datafusion-comet/issues/7147).
 
 An error on a row absent from the final result is not always a mismatch: Spark can also need to
