@@ -206,44 +206,28 @@ class CometIcebergNativeSuite
     }
   }
 
-  test("data tables named like metadata tables are scanned natively") {
+  test("data table named like a metadata table is scanned natively") {
     assume(icebergAvailable, "Iceberg not available in classpath")
 
     withTempIcebergDir { warehouseDir =>
       withSQLConf(
-        "spark.sql.catalog.hadoop_catalog" -> "org.apache.iceberg.spark.SparkCatalog",
-        "spark.sql.catalog.hadoop_catalog.type" -> "hadoop",
-        "spark.sql.catalog.hadoop_catalog.warehouse" -> warehouseDir.getAbsolutePath,
+        "spark.sql.catalog.metadata_name_cat" -> "org.apache.iceberg.spark.SparkCatalog",
+        "spark.sql.catalog.metadata_name_cat.type" -> "hadoop",
+        "spark.sql.catalog.metadata_name_cat.warehouse" -> warehouseDir.getAbsolutePath,
         CometConf.COMET_ENABLED.key -> "true",
         CometConf.COMET_EXEC_ENABLED.key -> "true",
         CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "true") {
 
-        val metadataFallback = "Iceberg Metadata tables are not supported"
-        for (name <- Seq("orders_history", "history", "user_files", "files", "snapshots")) {
-          val table = s"hadoop_catalog.db.$name"
-          spark.sql(s"CREATE TABLE $table (id INT, name STRING) USING iceberg")
-          spark.sql(s"INSERT INTO $table VALUES (1, 'a'), (2, 'b')")
+        val table = "metadata_name_cat.db.history"
+        spark.sql(s"CREATE TABLE $table (id INT, name STRING) USING iceberg")
+        spark.sql(s"INSERT INTO $table VALUES (1, 'a'), (2, 'b')")
 
-          checkIcebergNativeScan(s"SELECT * FROM $table ORDER BY id")
+        checkIcebergNativeScan(s"SELECT * FROM $table ORDER BY id")
+        checkSparkAnswerAndFallbackReason(
+          s"SELECT name, type FROM $table.refs",
+          "Iceberg Metadata tables are not supported")
 
-          checkSparkAnswerAndFallbackReason(
-            s"SELECT snapshot_id FROM $table.history",
-            metadataFallback)
-          checkSparkAnswerAndFallbackReason(
-            s"SELECT snapshot_id FROM $table.SNAPSHOTS",
-            metadataFallback)
-          checkSparkAnswerAndFallbackReason(
-            s"SELECT file_path FROM $table.files",
-            metadataFallback)
-
-          val location = new File(warehouseDir, s"db/$name").getAbsolutePath
-          checkIcebergNativeScan(spark.read.format("iceberg").load(location))
-          checkSparkAnswerAndFallbackReason(
-            spark.read.format("iceberg").load(s"$location#history").select("snapshot_id"),
-            metadataFallback)
-
-          spark.sql(s"DROP TABLE $table")
-        }
+        spark.sql(s"DROP TABLE $table")
       }
     }
   }

@@ -109,12 +109,6 @@ case class CometScanRule(session: SparkSession)
         transformV1Scan(fullPlan, scanExec, libhdfsSchemesOf)
 
       // data source V2
-      //
-      // NOTE: the Iceberg metadata-table bailout is NOT here either, for the same reason. It
-      // matches on a table-name suffix (`files`, `snapshots`, ...), which a contrib's own table
-      // could legitimately end with; rejecting here would decline such a scan before the contrib
-      // is ever offered it. `transformV2Scan` applies the guard right after its contrib hook
-      // declines.
       case scanExec: BatchScanExec =>
         transformV2Scan(fullPlan, scanExec)
     }
@@ -123,11 +117,6 @@ case class CometScanRule(session: SparkSession)
       case scan if isSupportedScanNode(scan) => transformScan(scan)
     }
   }
-
-  /** Whether this V2 scan reads an Iceberg metadata table, which Comet does not support. */
-  private def isIcebergMetadataTable(scanExec: BatchScanExec): Boolean =
-    IcebergReflection.isIcebergScanClass(scanExec.scan.getClass.getName) &&
-      IcebergReflection.getTable(scanExec.scan).exists(IcebergReflection.isMetadataTable)
 
   private def transformV1Scan(
       plan: SparkPlan,
@@ -313,10 +302,6 @@ case class CometScanRule(session: SparkSession)
     CometScanContrib.tryTransformV2(scanExec) match {
       case Some(handled) => return handled
       case None => // proceed with vanilla logic
-    }
-
-    if (isIcebergMetadataTable(scanExec)) {
-      return withFallbackReason(scanExec, "Iceberg Metadata tables are not supported")
     }
 
     // As in transformV1Scan: these expressions read InputFileBlockHolder, which the source's own
@@ -556,6 +541,11 @@ case class CometScanRule(session: SparkSession)
       // RewriteDataFiles (and similar maintenance actions) where the planner has already
       // staged FileScanTasks via ScanTaskSetManager.
       case _ if IcebergReflection.isIcebergScanClass(scanExec.scan.getClass.getName) =>
+        val tableOpt = IcebergReflection.getTable(scanExec.scan)
+        if (tableOpt.exists(IcebergReflection.isMetadataTable)) {
+          return withFallbackReason(scanExec, "Iceberg Metadata tables are not supported")
+        }
+
         val fallbackReasons = new ListBuffer[String]()
 
         // Native Iceberg scan requires both configs to be enabled
@@ -658,8 +648,6 @@ case class CometScanRule(session: SparkSession)
         // Extract all Iceberg metadata once using reflection.
         // If any required reflection fails, this returns None, and we fall back to Spark.
         // First get metadataLocation and catalogProperties which are needed by the factory.
-        val tableOpt = IcebergReflection.getTable(scanExec.scan)
-
         val metadataLocationOpt = tableOpt.flatMap { table =>
           IcebergReflection.getMetadataLocation(table)
         }
