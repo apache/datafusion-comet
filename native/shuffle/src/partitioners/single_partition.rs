@@ -29,8 +29,8 @@ use tokio::time::Instant;
 /// batches into `batch_size`-row IPC blocks across calls. A batch that is already `>= batch_size`
 /// and lands on an empty coalescer buffer is passed through and written verbatim as a single
 /// block, which may exceed `batch_size` (see the `BatchCoalescer` bypass in `BufBatchWriter`).
-/// Remote output instead sends each encoded batch directly to its task-owned callback. In either
-/// case every row is written exactly once in order.
+/// The remote writer may combine small batches before sending a frame to its task owned
+/// callback. Both destinations preserve row order.
 ///
 /// The partitioner does no buffering or concatenation of its own. For local output, a concat
 /// layer here would be redundant with the coalescer, and actively wasteful whenever its output

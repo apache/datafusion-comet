@@ -46,3 +46,11 @@ executor memory use.
 Native shuffle frames use Comet's [shuffle compression settings](shuffle.md#shuffle-compression).
 The raw Celeborn path bypasses Celeborn's additional row compression and decompression, so
 frames are not compressed twice.
+
+The writer can combine small batches for the same partition into one frame. It reserves
+memory from the task's DataFusion pool for the buffered batches and their concatenation,
+up to one effective frame limit **across all partitions**, not per partition. When that limit
+is reached, the writer sends the incoming partition's buffered rows before the incoming batch.
+When the pool refuses the reservation, the writer sends every partition's buffered rows, so
+memory pressure does not leave them held. Schemas with dictionary columns use the existing per
+batch encoding path.
