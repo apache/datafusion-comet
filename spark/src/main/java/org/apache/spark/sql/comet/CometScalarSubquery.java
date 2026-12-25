@@ -19,7 +19,7 @@
 
 package org.apache.spark.sql.comet;
 
-import java.util.HashMap;
+import java.util.concurrent.ConcurrentHashMap;
 
 import org.apache.spark.sql.execution.ScalarSubquery;
 import org.apache.spark.sql.types.Decimal;
@@ -36,33 +36,24 @@ public class CometScalarSubquery {
    * execution, the second execution will fail to find the ScalarSubquery if the native code is
    * still running.
    */
-  private static final HashMap<Long, HashMap<Long, ScalarSubquery>> subqueryMap = new HashMap<>();
+  private static final SubqueryMap<ScalarSubquery> subqueryMap = new SubqueryMap<>();
 
-  public static synchronized void setSubquery(long planId, ScalarSubquery subquery) {
-    if (!subqueryMap.containsKey(planId)) {
-      subqueryMap.put(planId, new HashMap<>());
-    }
-
-    subqueryMap.get(planId).put(subquery.exprId().id(), subquery);
+  public static void setSubquery(long planId, ScalarSubquery subquery) {
+    subqueryMap.put(planId, subquery.exprId().id(), subquery);
   }
 
-  public static synchronized void removeSubquery(long planId, ScalarSubquery subquery) {
-    if (subqueryMap.containsKey(planId)) {
-      subqueryMap.get(planId).remove(subquery.exprId().id());
-
-      if (subqueryMap.get(planId).isEmpty()) {
-        subqueryMap.remove(planId);
-      }
-    }
+  public static void removeSubquery(long planId, ScalarSubquery subquery) {
+    subqueryMap.remove(planId, subquery.exprId().id());
   }
 
   /** Retrieve the result of subquery. */
   private static Object getSubquery(Long planId, Long id) {
-    if (!subqueryMap.containsKey(planId)) {
+    ScalarSubquery subquery = subqueryMap.get(planId, id);
+    if (subquery == null) {
       throw new CometRuntimeException("Subquery " + id + " not found for plan " + planId + ".");
     }
 
-    return subqueryMap.get(planId).get(id).eval(null);
+    return subquery.eval(null);
   }
 
   /** Check if the result of a subquery is null. Called from native code. */
@@ -118,5 +109,34 @@ public class CometScalarSubquery {
   /** Get the result of a subquery as a binary. Called from native code. */
   public static byte[] getBinary(long planId, long id) {
     return (byte[]) getSubquery(planId, id);
+  }
+
+  /**
+   * Native code reads this map without a lock while tasks add and remove their subqueries, so both
+   * levels are concurrent maps. Writes keep the lock so that the emptiness check and the plan
+   * removal in remove stay atomic with put.
+   */
+  static final class SubqueryMap<V> {
+    private final ConcurrentHashMap<Long, ConcurrentHashMap<Long, V>> plans =
+        new ConcurrentHashMap<>();
+
+    synchronized void put(long planId, long id, V value) {
+      plans.computeIfAbsent(planId, k -> new ConcurrentHashMap<>()).put(id, value);
+    }
+
+    synchronized void remove(long planId, long id) {
+      ConcurrentHashMap<Long, V> subqueries = plans.get(planId);
+      if (subqueries != null) {
+        subqueries.remove(id);
+        if (subqueries.isEmpty()) {
+          plans.remove(planId);
+        }
+      }
+    }
+
+    V get(long planId, long id) {
+      ConcurrentHashMap<Long, V> subqueries = plans.get(planId);
+      return subqueries == null ? null : subqueries.get(id);
+    }
   }
 }
