@@ -31,6 +31,9 @@ pub(crate) struct MemoryPoolConfig {
     pub(crate) pool_size: usize,
     /// `spark.memory.offHeap.size`, which the executor's tasks share.
     pub(crate) off_heap_size: usize,
+    /// `spark.comet.exec.memoryPool.acquireChunkSize`: the chunk size a pool asks Spark for. Zero
+    /// asks for exactly what each reservation needs.
+    pub(crate) acquire_chunk_size: usize,
 }
 
 impl MemoryPoolConfig {
@@ -48,6 +51,7 @@ impl MemoryPoolConfig {
             pool_type,
             pool_size,
             off_heap_size,
+            acquire_chunk_size: 0,
         }
     }
 }
@@ -57,6 +61,7 @@ pub(crate) fn parse_memory_pool_config(
     memory_pool_type: String,
     memory_limit: i64,
     off_heap_size: i64,
+    acquire_chunk_size: i64,
 ) -> CometResult<MemoryPoolConfig> {
     if !off_heap_mode {
         // On-heap mode exists so that the Spark SQL tests can run against Comet without changing
@@ -68,22 +73,28 @@ pub(crate) fn parse_memory_pool_config(
     }
 
     let pool_size = memory_limit as usize;
-    match memory_pool_type.as_str() {
-        "fair_unified" => Ok(MemoryPoolConfig::with_off_heap_size(
+    let config = match memory_pool_type.as_str() {
+        "fair_unified" => MemoryPoolConfig::with_off_heap_size(
             MemoryPoolType::FairUnified,
             pool_size,
             off_heap_size as usize,
-        )),
+        ),
         "greedy_unified" => {
             // the `unified` memory pool interacts with Spark's memory pool to allocate
             // memory therefore does not need a size to be explicitly set. The pool size
             // shared with Spark is set by `spark.memory.offHeap.size`.
-            Ok(MemoryPoolConfig::new(MemoryPoolType::GreedyUnified, 0))
+            MemoryPoolConfig::new(MemoryPoolType::GreedyUnified, 0)
         }
-        _ => Err(CometError::Config(format!(
-            "Unsupported memory pool type: {memory_pool_type}"
-        ))),
-    }
+        _ => {
+            return Err(CometError::Config(format!(
+                "Unsupported memory pool type: {memory_pool_type}"
+            )))
+        }
+    };
+    Ok(MemoryPoolConfig {
+        acquire_chunk_size: acquire_chunk_size as usize,
+        ..config
+    })
 }
 
 #[cfg(test)]
@@ -92,8 +103,22 @@ mod tests {
 
     #[test]
     fn fair_unified_is_sized_from_the_limit_and_the_off_heap_size() {
-        let config = parse_memory_pool_config(true, "fair_unified".to_string(), 100, 1000).unwrap();
+        let config =
+            parse_memory_pool_config(true, "fair_unified".to_string(), 100, 1000, 0).unwrap();
         assert!(config.pool_type == MemoryPoolType::FairUnified);
         assert_eq!((config.pool_size, config.off_heap_size), (100, 1000));
+    }
+
+    #[test]
+    fn the_unified_pools_take_the_acquire_chunk_size() {
+        for pool_type in ["fair_unified", "greedy_unified"] {
+            let config =
+                parse_memory_pool_config(true, pool_type.to_string(), 100, 1000, 4096).unwrap();
+            assert_eq!(config.acquire_chunk_size, 4096);
+        }
+        let on_heap =
+            parse_memory_pool_config(false, "fair_unified".to_string(), 100, 1000, 4096).unwrap();
+        assert!(on_heap.pool_type == MemoryPoolType::Unbounded);
+        assert_eq!(on_heap.acquire_chunk_size, 0);
     }
 }

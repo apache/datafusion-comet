@@ -49,7 +49,11 @@ pub(crate) fn create_memory_pool(
     task_attempt_id: i64,
 ) -> Arc<dyn MemoryPool> {
     create_executor_pool(memory_pool_config, task_attempt_id, || {
-        SparkMemory::new(comet_task_memory_manager, task_attempt_id)
+        SparkMemory::new(
+            comet_task_memory_manager,
+            task_attempt_id,
+            memory_pool_config.acquire_chunk_size,
+        )
     })
 }
 

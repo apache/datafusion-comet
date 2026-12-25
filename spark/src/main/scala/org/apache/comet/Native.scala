@@ -55,6 +55,9 @@ class Native extends NativeBase {
    * @param offHeapSize
    *   `spark.memory.offHeap.size`, which the `fair_unified` pool shares among the tasks running
    *   native plans.
+   * @param acquireChunkSize
+   *   `spark.comet.exec.memoryPool.acquireChunkSize`, the chunk size the pool asks Spark for, or
+   *   0 to ask for exactly what each reservation needs.
    * @param taskContext
    *   the driving Spark task's `TaskContext`, propagated to Tokio workers running JVM UDFs.
    * @param classLoader
@@ -79,6 +82,7 @@ class Native extends NativeBase {
       memoryPoolType: String,
       memoryLimit: Long,
       offHeapSize: Long,
+      acquireChunkSize: Long,
       taskAttemptId: Long,
       taskCPUs: Long,
       keyUnwrapper: CometFileKeyUnwrapper,

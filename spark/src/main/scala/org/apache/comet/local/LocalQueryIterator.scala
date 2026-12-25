@@ -62,6 +62,7 @@ private[local] class LocalQueryIterator(spec: LocalQuerySpec, context: TaskConte
       memory.memoryPoolType,
       memory.memoryLimit,
       memory.offHeapSize,
+      memory.acquireChunkSize,
       context.taskAttemptId(),
       context.cpus().toLong,
       if (maxResultSize > 0) maxResultSize else Long.MaxValue)

@@ -39,6 +39,16 @@ class CometSpillingHashJoinGreedyPoolSuite extends CometTestBase {
       .set(CometConf.COMET_OFFHEAP_MEMORY_POOL_TYPE.key, "greedy_unified")
 
   test("a shuffled hash join spills when Spark refuses it memory") {
+    joinSpillsWhenSparkRefusesMemory()
+  }
+
+  test("a shuffled hash join spills when Spark refuses chunked requests") {
+    withSQLConf(CometConf.COMET_OFFHEAP_MEMORY_POOL_ACQUIRE_CHUNK_SIZE.key -> "1m") {
+      joinSpillsWhenSparkRefusesMemory()
+    }
+  }
+
+  private def joinSpillsWhenSparkRefusesMemory(): Unit = {
     // The join builds on the smaller table. Each of its two tasks builds on about 20 MB of
     // rows, and holding them, their concatenation and the table takes more than the whole
     // off-heap pool.

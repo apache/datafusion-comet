@@ -626,6 +626,7 @@ pub unsafe extern "system" fn Java_org_apache_comet_Native_createPlan(
     memory_pool_type: JString,
     memory_limit: jlong,
     off_heap_size: jlong,
+    acquire_chunk_size: jlong,
     task_attempt_id: jlong,
     task_cpus: jlong,
     key_unwrapper_obj: JObject,
@@ -702,6 +703,7 @@ pub unsafe extern "system" fn Java_org_apache_comet_Native_createPlan(
                 memory_pool_type,
                 memory_limit,
                 off_heap_size,
+                acquire_chunk_size,
                 task_attempt_id,
                 task_cpus: task_cpus as usize,
                 local_dirs: local_dirs_vec,
@@ -785,6 +787,7 @@ pub(crate) struct PlanInputs {
     pub(crate) memory_pool_type: String,
     pub(crate) memory_limit: i64,
     pub(crate) off_heap_size: i64,
+    pub(crate) acquire_chunk_size: i64,
     pub(crate) task_attempt_id: i64,
     pub(crate) task_cpus: usize,
     pub(crate) local_dirs: Vec<String>,
@@ -826,6 +829,7 @@ pub(crate) fn create_execution_context(
         memory_pool_type,
         memory_limit,
         off_heap_size,
+        acquire_chunk_size,
         task_attempt_id,
         task_cpus,
         local_dirs,
@@ -838,8 +842,13 @@ pub(crate) fn create_execution_context(
     let spark_plan = serde::deserialize_op(serialized_plan.as_slice())?;
 
     // Create DataFusion memory pool
-    let memory_pool_config =
-        parse_memory_pool_config(off_heap_mode, memory_pool_type, memory_limit, off_heap_size)?;
+    let memory_pool_config = parse_memory_pool_config(
+        off_heap_mode,
+        memory_pool_type,
+        memory_limit,
+        off_heap_size,
+        acquire_chunk_size,
+    )?;
     let memory_pool = memory_pool_for(&memory_pool_config);
 
     // Register the shared base pool before wrapping it for per-plan debug logging. The
@@ -4300,6 +4309,7 @@ mod tests {
             memory_pool_type: "greedy_unified".to_string(),
             memory_limit: 1 << 30,
             off_heap_size: 1 << 30,
+            acquire_chunk_size: 0,
             task_attempt_id: -6201,
             task_cpus: 1,
             local_dirs: vec![std::env::temp_dir().to_str().unwrap().to_string()],

@@ -16,12 +16,13 @@
 // under the License.
 
 use std::sync::{
-    atomic::{AtomicUsize, Ordering::Relaxed},
+    atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
     Arc,
 };
 
 use jni::objects::{Global, JObject};
 use log::warn;
+use parking_lot::Mutex;
 
 use crate::{errors::CometResult, jvm_bridge::JVMClasses};
 
@@ -30,6 +31,149 @@ pub(super) trait SparkMemoryManager: Send + Sync {
     /// Asks Spark for `size` bytes and returns how many it granted.
     fn acquire(&self, size: usize) -> CometResult<i64>;
     fn release(&self, size: usize) -> CometResult<()>;
+
+    /// Grants `size` bytes without calling Spark if the manager already holds them.
+    fn acquire_cached(&self, _size: usize) -> Option<i64> {
+        None
+    }
+}
+
+/// Bytes a [`ChunkedManager`] holds on its pool's behalf.
+#[derive(Default)]
+struct Held {
+    /// Granted by Spark and not yet handed to the pool.
+    kept: usize,
+    /// Handed to the pool and not yet given back.
+    lent: usize,
+}
+
+/// Puts a chunk between a pool and Spark. It asks Spark for at least `chunk` bytes at a time and
+/// keeps up to two chunks that Spark granted but the pool has not taken, so most reservation
+/// changes are served without a JNI call. Once Spark grants less than asked, the task is short of
+/// memory: it then keeps nothing, handing every release straight back and asking only for what is
+/// needed, until Spark grants a whole request again. When the pool has given back everything it
+/// took, the kept bytes go back to Spark at once: the plan that drops the manager can outlive the
+/// task, and Spark counts bytes still held when the task ends as leaked.
+struct ChunkedManager {
+    inner: Box<dyn SparkMemoryManager>,
+    chunk: usize,
+    held: Mutex<Held>,
+    short: AtomicBool,
+    task_attempt_id: i64,
+}
+
+impl ChunkedManager {
+    fn new(inner: Box<dyn SparkMemoryManager>, chunk: usize, task_attempt_id: i64) -> Self {
+        Self {
+            inner,
+            chunk,
+            held: Mutex::new(Held::default()),
+            short: AtomicBool::new(false),
+            task_attempt_id,
+        }
+    }
+
+    /// Adds `size` bytes to those kept, then hands Spark back what the rules above don't let the
+    /// manager keep.
+    fn keep(&self, size: usize, lend: usize, returned: usize) -> CometResult<()> {
+        let to_release = {
+            let mut held = self.held.lock();
+            held.lent = (held.lent + lend).saturating_sub(returned);
+            held.kept += size;
+            let keep = if self.short.load(Relaxed) || held.lent == 0 {
+                0
+            } else if held.kept > 2 * self.chunk {
+                self.chunk
+            } else {
+                held.kept
+            };
+            let to_release = held.kept - keep;
+            held.kept = keep;
+            to_release
+        };
+        if to_release > 0 {
+            self.inner.release(to_release)?;
+        }
+        Ok(())
+    }
+}
+
+impl SparkMemoryManager for ChunkedManager {
+    fn acquire_cached(&self, size: usize) -> Option<i64> {
+        let mut held = self.held.lock();
+        if held.kept < size {
+            return None;
+        }
+        held.kept -= size;
+        held.lent += size;
+        Some(size as i64)
+    }
+
+    fn acquire(&self, size: usize) -> CometResult<i64> {
+        let have = std::mem::take(&mut self.held.lock().kept);
+        if have >= size {
+            self.keep(have - size, size, 0)?;
+            return Ok(size as i64);
+        }
+        let need = size - have;
+        let ask = if self.short.load(Relaxed) {
+            need
+        } else {
+            need.max(self.chunk)
+        };
+        let got = match self.inner.acquire(ask) {
+            Ok(acquired) => granted(ask, acquired),
+            Err(e) => {
+                // The pool may have given everything back while this call waited on Spark.
+                if let Err(release) = self.keep(have, 0, 0) {
+                    warn!(
+                        "Task {} failed to hand back {have} kept bytes to Spark: {release:?}",
+                        self.task_attempt_id
+                    );
+                }
+                return Err(e);
+            }
+        };
+        self.short.store(got < ask, Relaxed);
+        let available = have + got;
+        if available < size {
+            self.held.lock().lent += available;
+            return Ok(available as i64);
+        }
+        self.keep(available - size, size, 0)?;
+        Ok(size as i64)
+    }
+
+    fn release(&self, size: usize) -> CometResult<()> {
+        self.keep(size, 0, size)
+    }
+}
+
+impl Drop for ChunkedManager {
+    fn drop(&mut self) {
+        let kept = std::mem::take(&mut self.held.get_mut().kept);
+        if kept > 0 {
+            if let Err(e) = self.inner.release(kept) {
+                warn!(
+                    "Task {} failed to hand back {kept} kept bytes to Spark: {e:?}",
+                    self.task_attempt_id
+                );
+            }
+        }
+    }
+}
+
+/// `manager`, behind a [`ChunkedManager`] when `chunk` is above zero.
+fn with_chunks(
+    manager: Box<dyn SparkMemoryManager>,
+    chunk: usize,
+    task_attempt_id: i64,
+) -> Box<dyn SparkMemoryManager> {
+    if chunk == 0 {
+        manager
+    } else {
+        Box::new(ChunkedManager::new(manager, chunk, task_attempt_id))
+    }
 }
 
 /// Calls [`crate::jvm_bridge::CometTaskMemoryManager`] over JNI.
@@ -90,8 +234,18 @@ pub(super) struct Refusal {
 }
 
 impl SparkMemory {
-    pub(super) fn new(handle: Arc<Global<JObject<'static>>>, task_attempt_id: i64) -> Self {
-        Self::with_manager(Box::new(JniMemoryManager(handle)), task_attempt_id)
+    /// `acquire_chunk_size` is `spark.comet.exec.memoryPool.acquireChunkSize`; zero calls Spark
+    /// for every reservation change.
+    pub(super) fn new(
+        handle: Arc<Global<JObject<'static>>>,
+        task_attempt_id: i64,
+        acquire_chunk_size: usize,
+    ) -> Self {
+        let jni = Box::new(JniMemoryManager(handle));
+        Self::with_manager(
+            with_chunks(jni, acquire_chunk_size, task_attempt_id),
+            task_attempt_id,
+        )
     }
 
     pub(super) fn with_manager(manager: Box<dyn SparkMemoryManager>, task_attempt_id: i64) -> Self {
@@ -168,8 +322,12 @@ impl SparkMemory {
     /// Spark can block the call until other tasks release memory, so it runs in `block_in_place`.
     /// On a Tokio worker that hands the worker's other tasks to another thread while the call
     /// blocks, so they keep running. One of them may be what would release the memory, such as a
-    /// task of a released plan that only needs to be cancelled.
+    /// task of a released plan that only needs to be cancelled. Bytes the manager already holds
+    /// are handed over without calling Spark, so without `block_in_place`.
     fn ask_spark(&self, size: usize) -> CometResult<i64> {
+        if let Some(acquired) = self.manager.acquire_cached(size) {
+            return Ok(acquired);
+        }
         tokio::task::block_in_place(|| self.manager.acquire(size))
     }
 
@@ -201,7 +359,8 @@ pub(super) mod fake {
         limit: Mutex<usize>,
         held: Mutex<usize>,
         released: Mutex<Vec<usize>>,
-        fail: bool,
+        acquires: AtomicUsize,
+        fail: AtomicBool,
         during_acquire: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
@@ -215,9 +374,13 @@ pub(super) mod fake {
 
         pub(in crate::execution::memory_pools) fn failing() -> Arc<Self> {
             Arc::new(Self {
-                fail: true,
+                fail: AtomicBool::new(true),
                 ..Default::default()
             })
+        }
+
+        pub(in crate::execution::memory_pools) fn set_failing(&self, fail: bool) {
+            self.fail.store(fail, Relaxed);
         }
 
         pub(in crate::execution::memory_pools) fn set_limit(&self, limit: usize) {
@@ -242,6 +405,11 @@ pub(super) mod fake {
             self.released.lock().clone()
         }
 
+        /// Calls to `acquire`.
+        pub(in crate::execution::memory_pools) fn acquires(&self) -> usize {
+            self.acquires.load(Relaxed)
+        }
+
         pub(in crate::execution::memory_pools) fn memory(self: &Arc<Self>) -> SparkMemory {
             SparkMemory::with_manager(Box::new(Arc::clone(self)), 0)
         }
@@ -254,7 +422,8 @@ pub(super) mod fake {
             if let Some(f) = during {
                 f();
             }
-            if self.fail {
+            self.acquires.fetch_add(1, Relaxed);
+            if self.fail.load(Relaxed) {
                 return Err(CometError::Internal("jni".to_string()));
             }
             let limit = *self.limit.lock();
@@ -371,6 +540,246 @@ mod tests {
         assert_eq!(granted(100, 40), 40);
         assert_eq!(granted(100, 150), 100);
         assert_eq!(granted(100, -1), 0);
+    }
+
+    fn chunked(fake: &Arc<FakeSpark>, chunk: usize) -> ChunkedManager {
+        ChunkedManager::new(Box::new(Arc::clone(fake)), chunk, 0)
+    }
+
+    #[test]
+    fn chunk_zero_calls_spark_for_every_change() {
+        let fake = FakeSpark::with(1000);
+        let m = with_chunks(Box::new(Arc::clone(&fake)), 0, 0);
+        assert_eq!(m.acquire_cached(10), None);
+        assert_eq!(m.acquire(10).unwrap(), 10);
+        assert_eq!(fake.held(), 10);
+        m.release(10).unwrap();
+        assert_eq!(fake.released(), vec![10]);
+        assert_eq!(fake.acquires(), 1);
+        drop(m);
+        assert_eq!(fake.released(), vec![10]);
+    }
+
+    #[test]
+    fn a_positive_chunk_asks_spark_for_a_whole_chunk() {
+        let fake = FakeSpark::with(1000);
+        let m = with_chunks(Box::new(Arc::clone(&fake)), 100, 0);
+        assert_eq!(m.acquire(10).unwrap(), 10);
+        assert_eq!(fake.held(), 100);
+        assert_eq!(m.acquire_cached(90), Some(90));
+    }
+
+    #[test]
+    fn small_acquires_are_served_from_one_chunk() {
+        let fake = FakeSpark::with(1 << 30);
+        let m = chunked(&fake, 1000);
+        assert_eq!(m.acquire(10).unwrap(), 10);
+        assert_eq!(fake.held(), 1000);
+        for _ in 0..99 {
+            assert_eq!(m.acquire_cached(10), Some(10));
+        }
+        assert_eq!(m.acquire_cached(10), None);
+        assert_eq!(fake.acquires(), 1);
+    }
+
+    #[test]
+    fn releases_keep_at_most_two_chunks_and_drop_hands_back_the_rest() {
+        let fake = FakeSpark::with(1 << 30);
+        let m = chunked(&fake, 1000);
+        // More than a chunk is asked for as is.
+        assert_eq!(m.acquire(5000).unwrap(), 5000);
+        assert_eq!(fake.held(), 5000);
+        m.release(1500).unwrap();
+        assert!(fake.released().is_empty());
+        m.release(1000).unwrap();
+        assert_eq!(fake.released(), vec![1500]);
+        // The pool still holds 100, so one chunk is kept.
+        m.release(2400).unwrap();
+        assert_eq!(fake.released(), vec![1500, 2400]);
+        assert_eq!(fake.held(), 1100);
+        drop(m);
+        assert_eq!(fake.released(), vec![1500, 2400, 1000]);
+        assert_eq!(fake.held(), 100);
+    }
+
+    #[test]
+    fn exactly_two_chunks_are_kept() {
+        let fake = FakeSpark::with(1 << 30);
+        let m = chunked(&fake, 1000);
+        assert_eq!(m.acquire(3000).unwrap(), 3000);
+        m.release(2000).unwrap();
+        assert!(fake.released().is_empty());
+        m.release(1).unwrap();
+        assert_eq!(fake.released(), vec![1001]);
+    }
+
+    #[test]
+    fn a_failed_acquire_hands_kept_bytes_back_once_the_pool_holds_nothing() {
+        let fake = FakeSpark::with(1 << 30);
+        let m = Arc::new(chunked(&fake, 1000));
+        assert_eq!(m.acquire(10).unwrap(), 10);
+        assert_eq!(fake.held(), 1000);
+        // Another thread gives everything back while this acquire waits on Spark, which then
+        // fails. The 990 kept bytes the acquire took must not stay with the manager.
+        let other = Arc::clone(&m);
+        fake.during_next_acquire(move || other.release(10).unwrap());
+        fake.set_failing(true);
+        assert!(m.acquire(2000).is_err());
+        assert_eq!(fake.held(), 0);
+    }
+
+    #[test]
+    fn kept_bytes_go_back_to_spark_once_the_pool_holds_nothing() {
+        let fake = FakeSpark::with(1 << 30);
+        let m = chunked(&fake, 1000);
+        assert_eq!(m.acquire(10).unwrap(), 10);
+        assert_eq!(m.acquire_cached(20), Some(20));
+        assert_eq!(fake.held(), 1000);
+        m.release(10).unwrap();
+        assert_eq!(fake.held(), 1000);
+        // Spark counts bytes a task still holds when it ends as leaked, and the manager can be
+        // dropped after that, so they go back as soon as the pool has given everything back.
+        m.release(20).unwrap();
+        assert_eq!(fake.held(), 0);
+        assert_eq!(fake.released(), vec![1000]);
+        assert_eq!(m.acquire(10).unwrap(), 10);
+        assert_eq!(fake.held(), 1000);
+        drop(m);
+        assert_eq!(fake.held(), 10);
+    }
+
+    #[test]
+    fn a_short_grant_stops_keeping_bytes() {
+        let fake = FakeSpark::with(500);
+        let m = chunked(&fake, 1000);
+        // A chunk is asked for and 500 granted: enough for the request, but Spark is short, so
+        // the other 400 go back at once.
+        assert_eq!(m.acquire(100).unwrap(), 100);
+        assert_eq!(fake.held(), 100);
+        assert_eq!(fake.released(), vec![400]);
+        m.release(100).unwrap();
+        assert_eq!(fake.held(), 0);
+        // Only what is needed is asked for, and a partial grant is passed on whole.
+        fake.set_limit(50);
+        assert_eq!(m.acquire(100).unwrap(), 50);
+        assert_eq!(fake.held(), 50);
+        // A whole grant ends the shortage.
+        fake.set_limit(1 << 30);
+        m.release(50).unwrap();
+        assert_eq!(m.acquire(100).unwrap(), 100);
+        assert_eq!(fake.held(), 100);
+        assert_eq!(m.acquire(10).unwrap(), 10);
+        assert_eq!(fake.held(), 1100);
+    }
+
+    /// Counts the acquires that may block on Spark.
+    struct CountedAcquires(ChunkedManager, Arc<AtomicUsize>);
+
+    impl SparkMemoryManager for CountedAcquires {
+        fn acquire(&self, size: usize) -> CometResult<i64> {
+            self.1.fetch_add(1, Relaxed);
+            self.0.acquire(size)
+        }
+
+        fn release(&self, size: usize) -> CometResult<()> {
+            self.0.release(size)
+        }
+
+        fn acquire_cached(&self, size: usize) -> Option<i64> {
+            self.0.acquire_cached(size)
+        }
+    }
+
+    #[test]
+    fn spark_memory_takes_kept_bytes_without_a_blocking_call() {
+        let fake = FakeSpark::with(1 << 20);
+        let blocking = Arc::new(AtomicUsize::new(0));
+        let manager = CountedAcquires(chunked(&fake, 4096), Arc::clone(&blocking));
+        let spark = SparkMemory::with_manager(Box::new(manager), 0);
+        for _ in 0..8 {
+            assert_eq!(spark.try_acquire(512).unwrap(), Ok(()));
+        }
+        assert_eq!(blocking.load(Relaxed), 1);
+        assert_eq!(fake.held(), 4096);
+        for _ in 0..7 {
+            spark.release(512).unwrap();
+        }
+        assert_eq!(fake.held(), 4096);
+        spark.release(512).unwrap();
+        assert_eq!(fake.held(), 0);
+    }
+
+    #[test]
+    fn spark_memory_overcommit_still_works_through_chunks() {
+        let fake = FakeSpark::with(40);
+        let spark = SparkMemory::with_manager(Box::new(chunked(&fake, 4096)), 0);
+        spark.acquire(100);
+        assert_eq!(spark.overcommit(), 60);
+        assert_eq!(fake.held(), 40);
+        spark.release(100).unwrap();
+        assert_eq!(spark.overcommit(), 0);
+        assert_eq!(fake.held(), 0);
+        assert_eq!(
+            spark.try_acquire(100).unwrap(),
+            Err(Refusal {
+                overcommit: 0,
+                granted: 40
+            })
+        );
+        assert_eq!(fake.held(), 0);
+    }
+
+    #[test]
+    fn concurrent_changes_through_chunks_hand_spark_back_exactly_what_it_granted() {
+        concurrent_changes_through_chunks(1 << 20);
+    }
+
+    /// The same with Spark short of memory, so short grants, overcommit and its repayment run
+    /// concurrently too.
+    #[test]
+    fn concurrent_changes_through_chunks_while_spark_is_short() {
+        concurrent_changes_through_chunks(64 << 10);
+    }
+
+    fn concurrent_changes_through_chunks(limit: usize) {
+        let fake = FakeSpark::with(limit);
+        let spark = Arc::new(SparkMemory::with_manager(Box::new(chunked(&fake, 4096)), 0));
+        let threads: Vec<_> = (0..8u64)
+            .map(|t| {
+                let spark = Arc::clone(&spark);
+                std::thread::spawn(move || {
+                    let mut held = Vec::new();
+                    let mut x = 13 + t;
+                    for i in 0..20_000u64 {
+                        x = x
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(1442695040888963407);
+                        let size = 1 + (x >> 33) as usize % 3000;
+                        if i % 3 == 2 {
+                            spark.acquire(size);
+                            held.push(size);
+                        } else if spark.try_acquire(size).unwrap().is_ok() {
+                            held.push(size);
+                        }
+                        if held.len() > 20 || (x >> 20) % 2 == 0 {
+                            if let Some(n) = held.pop() {
+                                spark.release(n).unwrap();
+                            }
+                        }
+                    }
+                    for n in held {
+                        spark.release(n).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(spark.overcommit(), 0);
+        assert_eq!(fake.held(), 0);
+        drop(Arc::into_inner(spark).unwrap());
+        assert_eq!(fake.held(), 0);
     }
 
     /// Spark can block an acquire until another task releases memory, and Comet acquires on Tokio

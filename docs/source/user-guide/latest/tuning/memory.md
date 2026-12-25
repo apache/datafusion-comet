@@ -97,6 +97,16 @@ every limit to Spark.
 The `greedy_unified` pool type implements a greedy first-come first-serve limit. This pool works well for queries that do not
 need to spill or have a single spillable operator.
 
+Both pool types call Spark over JNI for almost every change to their reservations, and with many tasks running at
+once these calls wait on the lock of Spark's memory manager. `spark.comet.exec.memoryPool.acquireChunkSize` (default 0) makes the
+pools ask Spark for at least that many bytes at a time and keep up to two chunks that Comet has not used yet, so most
+reservation changes don't call Spark. Spark counts the kept memory as used by the task and can't reclaim it, and a
+chunk-sized request can make Spark spill the task's other consumers, or wait for other tasks to free memory, where the
+exact request would not. A query that runs close to Spark's per-task limit can also need more off-heap memory with
+chunks. After Spark grants less than
+asked, the pools ask for exactly what they need until Spark grants a whole request again, and once a task's pool has
+given back everything it took, the kept chunks go back to Spark.
+
 ## Configuring Executor Memory Overhead
 
 Enabling off-heap memory is not sufficient on its own. The cluster manager sizes the executor

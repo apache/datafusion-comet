@@ -265,8 +265,9 @@ the same task see correspondingly less headroom and can spill earlier than they 
 
 `CometExecIterator.getMemoryConfig` computes the budget once per executor and passes it across JNI
 to `Java_org_apache_comet_Native_createPlan` as `memory_limit`, along with
-`spark.memory.offHeap.size` itself as `off_heap_size`. Comet shares Spark's off-heap pool rather
-than asking for a separate allocation:
+`spark.memory.offHeap.size` itself as `off_heap_size` and
+`spark.comet.exec.memoryPool.acquireChunkSize` as `acquire_chunk_size`. Comet shares Spark's
+off-heap pool rather than asking for a separate allocation:
 
 ```text
 memory_limit = spark.memory.offHeap.size * spark.comet.exec.memoryPool.fraction
@@ -321,11 +322,13 @@ reports the base pool's number. `SpillReplayPool` also turns one kind of refused
 
 `CometUnifiedMemoryPool` and `CometFairMemoryPool` (`unified_pool.rs`, `fair_pool.rs`) are the
 bridge to Spark. Their `try_grow` and `grow` both call `CometTaskMemoryManager.acquireMemory` over
-JNI, which goes through Spark's ordinary `TaskMemoryManager`. That means:
+JNI, which goes through Spark's ordinary `TaskMemoryManager`, unless chunks (below) already hold the
+bytes. That means:
 
 - Comet competes with Spark's own off-heap consumers (Tungsten sorters, `BytesToBytesMap`, and so
   on) for the same `spark.memory.offHeap.size`, and Spark's unified memory manager arbitrates.
-- Spark can force _Spark's_ consumers in the same task to spill to satisfy Comet's request.
+- Spark can force _Spark's_ consumers in the same task to spill to satisfy Comet's request. With
+  chunks (below), that request can be a whole chunk, more than the reservation needs.
 - The reverse does not hold. Comet registers a `NativeMemoryConsumer` with the `TaskMemoryManager`
   so that Spark has something to charge, but its `spill()` always returns `0`
   (`CometTaskMemoryManager.java`). A Spark allocation can therefore never make a Comet sorter or
@@ -333,13 +336,22 @@ JNI, which goes through Spark's ordinary `TaskMemoryManager`. That means:
   `try_grow` fails, so a JVM consumer that is blocked behind Comet's reservations has no way to
   reclaim them.
 - In `try_grow`, a partial grant (`acquired < additional`) is released immediately and reported as
-  `ResourcesExhausted`, which is the signal DataFusion uses to spill.
+  `ResourcesExhausted`, which is the signal DataFusion uses to spill. With chunks, the kept bytes
+  go back to Spark with it.
 - `grow` cannot fail, so when Spark grants less than asked the pool records the full amount anyway
   and carries the shortfall as _overcommit_ (`spark_memory.rs`). A later `shrink` repays the
   overcommit before returning anything to Spark, so Spark is never handed back more than it
   granted. While overcommit is outstanding, `try_grow` asks Spark for it on top of the request and
   is refused unless Spark can cover both, so operators spill until the debt is repaid. Both pools'
   `Display` output and their `try_grow` errors report the current overcommit.
+
+With `spark.comet.exec.memoryPool.acquireChunkSize` above 0, `SparkMemory` puts a `ChunkedManager`
+between the pool and Spark (`spark_memory.rs`). It asks Spark for at least one chunk at a time,
+serves later grows from the bytes it keeps without a JNI call, and keeps at most two chunks. After
+Spark grants less than asked, it keeps nothing and asks for exactly what is needed until Spark
+grants a whole request. When the pool has given back everything it took, the kept bytes go back to
+Spark at once: the plan that drops the manager can outlive the task, and Spark counts bytes still
+held when the task ends as leaked. At 0 the pools call Spark for every change.
 
 `CometFairMemoryPool` exists because Spark cannot ask a Rust-implemented operator to spill. Spark
 limits each task to an even share of its off-heap pool among the tasks that hold memory from it.

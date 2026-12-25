@@ -114,6 +114,7 @@ class CometExecIteratorLifecycleSuite extends CometTestBase {
             "fair_unified",
             64L << 20,
             64L << 20,
+            0L,
             taskAttemptId,
             1L,
             null,
@@ -727,6 +728,21 @@ class CometExecIteratorLifecycleSuite extends CometTestBase {
       val config = getMemoryConfig(offHeap)
       assert(config.memoryLimit == fourGiB / 2)
       assert(config.offHeapSize == fourGiB)
+    }
+  }
+
+  test("the acquire chunk size reaches the memory config only in off-heap mode") {
+    import CometExecIterator.getMemoryConfig
+    val offHeap = new SparkConf(false)
+      .set("spark.master", "local[4]")
+      .set("spark.memory.offHeap.enabled", "true")
+      .set("spark.memory.offHeap.size", "4g")
+    assert(getMemoryConfig(offHeap).acquireChunkSize == 0)
+    // withSQLConf returns Unit before Spark 4.0, so the assertions run inside it.
+    withSQLConf(CometConf.COMET_OFFHEAP_MEMORY_POOL_ACQUIRE_CHUNK_SIZE.key -> "8m") {
+      assert(getMemoryConfig(offHeap).acquireChunkSize == 8L * 1024 * 1024)
+      val onHeap = offHeap.clone.set("spark.memory.offHeap.enabled", "false")
+      assert(getMemoryConfig(onHeap).acquireChunkSize == 0)
     }
   }
 
