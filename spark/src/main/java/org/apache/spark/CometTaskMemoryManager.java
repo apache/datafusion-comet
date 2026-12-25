@@ -62,7 +62,8 @@ public class CometTaskMemoryManager {
 
   /**
    * Bytes of the executor's off-heap memory pool in use, for execution and storage. In off-heap
-   * mode this includes every reservation Comet's memory pools have acquired from Spark. Spark's
+   * mode this includes every reservation Comet's memory pools have acquired from Spark, as well as
+   * any unused chunks kept when `spark.comet.exec.memoryPool.acquireChunkSize` is above 0. Spark's
    * memory manager is private to Spark, which is why this lives here.
    */
   public static long sparkOffHeapUsed() {

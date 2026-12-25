@@ -114,6 +114,7 @@ class CometExecIteratorLifecycleSuite extends CometTestBase {
             "fair_unified",
             64L << 20,
             64L << 20,
+            0L,
             taskAttemptId,
             1L,
             null,
@@ -327,6 +328,15 @@ class CometExecIteratorLifecycleSuite extends CometTestBase {
     assertMemoryReturnedWhenTheConsumerStopsEarly(expectSpill = false)
   }
 
+  test("chunked off-heap acquisitions reach the pool and return all bytes on early close") {
+    val chunkBytes = 64L << 20
+    withSQLConf(CometConf.COMET_OFFHEAP_MEMORY_POOL_ACQUIRE_CHUNK_SIZE.key -> s"${chunkBytes}b") {
+      assertMemoryReturnedWhenTheConsumerStopsEarly(
+        expectSpill = false,
+        minHeldWhileReading = chunkBytes)
+    }
+  }
+
   test("a plan fed only by native scans returns its memory when it spilled and stops early") {
     // With a tiny pool the sort spills, and the merge that reads the spill files back holds its
     // memory in the plan's own stream. The sort's share is the 2 MiB pool less its merge's
@@ -348,7 +358,9 @@ class CometExecIteratorLifecycleSuite extends CometTestBase {
    * counted it as free, and Spark logs "release called on N bytes but task only has 0 bytes" when
    * it arrives.
    */
-  private def assertMemoryReturnedWhenTheConsumerStopsEarly(expectSpill: Boolean): Unit = {
+  private def assertMemoryReturnedWhenTheConsumerStopsEarly(
+      expectSpill: Boolean,
+      minHeldWhileReading: Long = 1L): Unit = {
     withTempPath { path =>
       // One file keeps every row in one task, so the sort still holds most of them when the
       // consumer stops.
@@ -403,7 +415,9 @@ class CometExecIteratorLifecycleSuite extends CometTestBase {
           val spilled = sorts.map(_.metrics("spilled_bytes").value).sum
           assert((spilled > 0) == expectSpill, s"The sort spilled $spilled bytes")
           // Guards against a vacuous pass: the sort must hold memory when the consumer stops.
-          assert(heldWhileReading.value > 0, "The native sort held no memory while it was read")
+          assert(
+            heldWhileReading.value >= minHeldWhileReading,
+            s"Expected at least $minHeldWhileReading bytes held while reading, got ${heldWhileReading.value}")
           assert(
             heldOnceClosed.value == 0,
             s"The task still held ${heldOnceClosed.value} bytes after its native plan was closed")
@@ -727,6 +741,21 @@ class CometExecIteratorLifecycleSuite extends CometTestBase {
       val config = getMemoryConfig(offHeap)
       assert(config.memoryLimit == fourGiB / 2)
       assert(config.offHeapSize == fourGiB)
+    }
+  }
+
+  test("the acquire chunk size reaches the memory config only in off-heap mode") {
+    import CometExecIterator.getMemoryConfig
+    val offHeap = new SparkConf(false)
+      .set("spark.master", "local[4]")
+      .set("spark.memory.offHeap.enabled", "true")
+      .set("spark.memory.offHeap.size", "4g")
+    assert(getMemoryConfig(offHeap).acquireChunkSize == 0)
+    // withSQLConf returns Unit before Spark 4.0, so the assertions run inside it.
+    withSQLConf(CometConf.COMET_OFFHEAP_MEMORY_POOL_ACQUIRE_CHUNK_SIZE.key -> "8m") {
+      assert(getMemoryConfig(offHeap).acquireChunkSize == 8L * 1024 * 1024)
+      val onHeap = offHeap.clone.set("spark.memory.offHeap.enabled", "false")
+      assert(getMemoryConfig(onHeap).acquireChunkSize == 0)
     }
   }
 

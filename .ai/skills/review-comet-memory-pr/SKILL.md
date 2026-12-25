@@ -159,9 +159,10 @@ reclamation, that is a significant change and needs to say what it does to in-fl
 
 ## 5. Budget and Configuration
 
-`CometExecIterator.getMemoryConfig` computes the budget once per executor and passes it across JNI
-as `memory_limit`, along with `spark.memory.offHeap.size` itself as `off_heap_size`, which
-`fair_unified` divides among the tasks running native plans:
+`CometExecIterator.getMemoryConfig` computes the budget for each native plan and passes it across JNI
+as `memory_limit`, along with `spark.memory.offHeap.size` itself as `off_heap_size` (which
+`fair_unified` divides among the tasks running native plans) and
+`spark.comet.exec.memoryPool.acquireChunkSize` as `acquire_chunk_size`:
 
 ```text
 memory_limit = spark.memory.offHeap.size * spark.comet.exec.memoryPool.fraction

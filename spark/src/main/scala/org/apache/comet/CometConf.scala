@@ -1501,6 +1501,20 @@ object CometConf extends ShimCometConf {
       .doubleConf
       .createWithDefault(1.0)
 
+  val COMET_OFFHEAP_MEMORY_POOL_ACQUIRE_CHUNK_SIZE: ConfigEntry[Long] =
+    conf("spark.comet.exec.memoryPool.acquireChunkSize")
+      .category(CATEGORY_TUNING)
+      .doc("Chunk size Comet's off-heap memory pools request from Spark when acquiring memory, " +
+        "keeping up to two unused chunks per task to serve later reservations without calling " +
+        "Spark over JNI. Spark counts kept bytes as used by the task and cannot reclaim them; " +
+        "larger requests can spill the task's other consumers, evict cached off-heap storage " +
+        "blocks, wait for other tasks, or cause queries running near the per-task off-heap " +
+        "limit to fail. 0 asks Spark for exactly what each reservation needs. " +
+        s"$TUNING_GUIDE.")
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(_ >= 0, "Must be >= 0.")
+      .createWithDefault(0)
+
   val COMET_NATIVE_LOAD_REQUIRED: ConfigEntry[Boolean] = conf("spark.comet.nativeLoadRequired")
     .category(CATEGORY_EXEC)
     .doc(
