@@ -55,12 +55,7 @@ SELECT grp, corr(y, x), corr(x, y) FROM test_corr_const GROUP BY grp ORDER BY gr
 statement
 SET spark.sql.ansi.enabled=true
 
-query expect_error_class(DIVIDE_BY_ZERO)
-SELECT corr(y, x) FROM test_corr_const WHERE grp = 'a'
-
-query expect_error_class(DIVIDE_BY_ZERO)
-SELECT grp, corr(x, y) FROM test_corr_const GROUP BY grp
-
+-- Zero-variance ANSI DIVIDE_BY_ZERO cases live in corr_zero_variance_4_2.sql (SPARK-58213, #7919).
 -- Spark checks for zero and one rows before dividing, even in ANSI mode
 query
 SELECT grp, corr(y, x) FROM test_corr_const WHERE grp <> 'a' GROUP BY grp ORDER BY grp

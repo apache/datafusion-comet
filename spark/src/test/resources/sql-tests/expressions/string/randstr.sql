@@ -80,8 +80,9 @@ SELECT randstr(8, -1) = randstr(8, -1L) FROM test_randstr
 query
 SELECT id FROM (SELECT id, randstr(1, 7) AS r FROM test_randstr) t WHERE r RLIKE '^[a-m]$'
 
--- negative length: Comet falls back to Spark, which raises INVALID_PARAMETER_VALUE.LENGTH
-query expect_error(INVALID_PARAMETER_VALUE)
+-- negative length: Comet falls back to Spark, which raises INVALID_PARAMETER_VALUE.LENGTH (<= 4.2)
+-- or DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE (4.3+) referencing `length`
+query expect_error(length)
 SELECT randstr(-1, 0)
 
 -- ===== No-seed form: deterministic properties (identical on both engines) =====

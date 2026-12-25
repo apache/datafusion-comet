@@ -17,19 +17,15 @@
  * under the License.
  */
 
-package org.apache.spark.sql.comet.shims
+package org.apache.comet.shims
 
-import org.apache.spark.shuffle.{ShuffleBlockResolver, ShuffleManager}
+import org.apache.spark.sql.execution.{SparkPlan, StreamSourceAwareSparkPlan}
+import org.apache.spark.sql.execution.datasources.v2.RealTimeStreamScanExec
 
-/**
- * Base type for Comet's shuffle managers. Before Spark 4.3 every [[ShuffleManager]] provides a
- * [[ShuffleBlockResolver]], so this is the plain trait.
- */
-private[spark] trait ShimBlockingShuffleManager extends ShuffleManager
-
-object ShimBlockingShuffleManager {
-
-  /** The resolver of a shuffle manager, which Spark 4.3 only defines on blocking managers. */
-  def blockResolver(manager: ShuffleManager): ShuffleBlockResolver =
-    manager.shuffleBlockResolver
+object ShimCometStreaming {
+  def isStreamingPlan(plan: SparkPlan): Boolean = plan.exists {
+    case p: StreamSourceAwareSparkPlan => p.getStream.isDefined
+    case _: RealTimeStreamScanExec => true
+    case _ => false
+  }
 }

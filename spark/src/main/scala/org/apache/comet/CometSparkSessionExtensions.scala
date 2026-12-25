@@ -29,6 +29,7 @@ import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.{TreeNode, TreeNodeTag}
 import org.apache.spark.sql.comet._
 import org.apache.spark.sql.comet.execution.shuffle.{CometCelebornShuffleManager, CometShuffleManager}
+import org.apache.spark.sql.comet.shims.ShimBlockingShuffleManager
 import org.apache.spark.sql.execution._
 import org.apache.spark.sql.internal.SQLConf
 
@@ -222,9 +223,11 @@ object CometSparkSessionExtensions extends Logging {
       cometCelebornShuffleFallbackReason(conf, numPartitions = 1).isEmpty
 
   private def activeCelebornShuffleManager: Option[CometCelebornShuffleManager] =
-    Option(SparkEnv.get).flatMap(env => Option(env.shuffleManager)).collect {
-      case manager: CometCelebornShuffleManager => manager
-    }
+    Option(SparkEnv.get)
+      .flatMap(env => Option(ShimBlockingShuffleManager.blockingShuffleManager(env)))
+      .collect { case manager: CometCelebornShuffleManager =>
+        manager
+      }
 
   def isCometCelebornShuffleManagerEnabled(conf: SQLConf): Boolean =
     activeCelebornShuffleManager.isDefined ||
@@ -235,10 +238,12 @@ object CometSparkSessionExtensions extends Logging {
   // SQLConf. The manager is created once for the application, and when the SparkContext already
   // exists, SparkSession.Builder copies core configs into the SQLConf without applying them.
   def isCometShuffleManagerEnabled: Boolean =
-    Option(SparkEnv.get).flatMap(env => Option(env.shuffleManager)).exists {
-      case _: CometShuffleManager | _: CometCelebornShuffleManager => true
-      case _ => false
-    }
+    Option(SparkEnv.get)
+      .flatMap(env => Option(ShimBlockingShuffleManager.blockingShuffleManager(env)))
+      .exists {
+        case _: CometShuffleManager | _: CometCelebornShuffleManager => true
+        case _ => false
+      }
 
   /**
    * Native mode and execution can be chosen per query. Encryption, stage recovery, and Celeborn

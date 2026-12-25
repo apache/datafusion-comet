@@ -679,6 +679,8 @@ class CometCollectMetricsSuite extends CometTestBase {
   test("transition reversion restores Spark observation with its child") {
     withSQLConf(
       SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      // Spark 4.3 (SPARK-58099) strips local sorts directly below an ordering-destroying shuffle.
+      SQLConf.REMOVE_REDUNDANT_SORTS_ENABLED.key -> "false",
       CometConf.COMET_EXEC_SORT_ENABLED.key -> "false",
       CometConf.COMET_EXEC_TRANSITION_REVERT_MAX_TRANSITIONS.key -> "0") {
       withParquetTable(Seq((1, 2), (3, 4)), "observed_input") {

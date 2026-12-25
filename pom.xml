@@ -175,6 +175,12 @@ under the License.
          defaults to an empty placeholder (spark-none); spark-4.2 and later profiles set it to
          spark-4.2+. -->
     <shims.spark42PlusVerSrc>spark-none</shims.spark42PlusVerSrc>
+    <!-- Source root shared by all Spark versions before 4.3 (3.5 through 4.2); spark-4.3
+         overrides it to spark-none. -->
+    <shims.preSpark43VerSrc>spark-pre-4.3</shims.preSpark43VerSrc>
+    <!-- Source root shared by Spark 4.0 through 4.2; spark-3.5 and spark-4.3 override it to
+         spark-none. -->
+    <shims.spark4Pre43VerSrc>spark-4.0-4.2</shims.spark4Pre43VerSrc>
   </properties>
 
   <dependencyManagement>
@@ -786,6 +792,7 @@ under the License.
         <shims.majorVerSrc>spark-3.x</shims.majorVerSrc>
         <shims.minorVerSrc>spark-3.5</shims.minorVerSrc>
         <shims.minorPlusVerSrc>spark-none</shims.minorPlusVerSrc>
+        <shims.spark4Pre43VerSrc>spark-none</shims.spark4Pre43VerSrc>
         <delta.spark.version>3.3.2</delta.spark.version>
         <java.version>17</java.version>
         <maven.compiler.source>${java.version}</maven.compiler.source>
@@ -886,6 +893,8 @@ under the License.
         <shims.majorVerSrc>spark-4.x</shims.majorVerSrc>
         <shims.minorPlusVerSrc>spark-4.1+</shims.minorPlusVerSrc>
         <shims.spark42PlusVerSrc>spark-4.2+</shims.spark42PlusVerSrc>
+        <shims.preSpark43VerSrc>spark-none</shims.preSpark43VerSrc>
+        <shims.spark4Pre43VerSrc>spark-none</shims.spark4Pre43VerSrc>
         <shims.minorVerSrc>spark-4.3</shims.minorVerSrc>
         <!-- No Delta release targets Spark 4.3. This keeps the property resolvable;
              contrib/delta-spark is not built or tested on this profile. -->

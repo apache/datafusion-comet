@@ -173,6 +173,12 @@ abstract class CometTestBase
     conf.set(
       "spark.sql.resultQueryStage.maxThreadThreshold",
       sys.env.getOrElse("SPARK_TEST_SQL_RESULT_QUERY_STAGE_MAX_THREAD_THRESHOLD", "1024"))
+    if (CometSparkSessionExtensions.isSpark43Plus) {
+      // Spark 4.3 (SPARK-58210) enabled these by default, turning single-stage aggregates into
+      // Complete mode that Comet does not yet support natively (#7919).
+      conf.set("spark.sql.execution.replaceHashWithSortAgg", "false")
+      conf.set("spark.sql.execution.combineAdjacentAggregation", "false")
+    }
     conf
   }
 
