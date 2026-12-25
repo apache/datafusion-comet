@@ -551,14 +551,17 @@ NULL from a column, or add
 
 Comet evaluates a cast of a literal while it serializes the plan, and passes the result to
 Rust as a literal. A query such as `SELECT CAST('1' AS INT)` therefore never runs a Rust cast
-kernel. To test a cast, read its input from a Parquet table.
+kernel, although `query expect_native(cast)` still passes on it. To test a cast, read its input
+from a Parquet table.
 
 ### Expressions over inline `VALUES` are folded
 
 Spark's `ConvertToLocalRelation` rule evaluates a projection or filter over inline data during
 optimization, in both the Spark and Comet runs. In
-`SELECT abs(x) FROM VALUES (-1), (2) AS t(x)`, Comet never runs `abs`. Read the expression
-inputs from a Parquet table.
+`SELECT abs(x) FROM VALUES (-1), (2) AS t(x)`, Comet never runs `abs`. A plain `query` fails
+here, because the remaining `LocalTableScan` is not a Comet operator by default. With
+`spark.comet.exec.localTableScan.enabled=true` it passes, although `abs` still does not run. Read
+the expression inputs from a Parquet table.
 
 ### Small inserts write many files
 
