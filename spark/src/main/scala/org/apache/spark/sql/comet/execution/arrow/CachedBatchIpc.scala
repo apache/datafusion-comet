@@ -662,7 +662,7 @@ private[comet] object CachedBatchIpc {
   private def decodeDictionaries(
       batch: ColumnarBatch,
       allocator: BufferAllocator): (Seq[FieldVector], Seq[ValueVector]) = {
-    val columns = Utils.getBatchFieldVectorsWithProviders(batch)
+    val columns = Utils.getBatchFieldVectorsWithProviders(batch, allocator)
     val allocated = mutable.ArrayBuffer.empty[ValueVector]
     allocated ++= Utils.allocatedFor(batch, columns.map(_._1))
     try {
