@@ -19,7 +19,10 @@
 //!
 //! This is decoded-batch filtering only. It leaves scan/schema conversion and
 //! arbitrary expressions in place, and never propagates into an intermediate
-//! build side. The downstream join remains the authority for matching rows.
+//! hash-join build side. For an eligible inner sort-merge join, it can filter
+//! the streamed input before its sort and publish that input's end-of-stream
+//! upper bound to filter the buffered input before its sort. The downstream
+//! join remains the authority for matching rows.
 
 use std::any::Any;
 use std::sync::Arc;
@@ -83,7 +86,7 @@ pub(super) struct MergeBound {
 
 impl MergeBound {
     fn try_new(join: &SortMergeJoinExec, sort: &SortExec) -> Option<Self> {
-        if sort.input().is::<DynamicFilterExec>()
+        if SortInputCoalesceExec::unwrap_input(sort.input()).is::<DynamicFilterExec>()
             || sort.input().output_partitioning().partition_count() != 1
         {
             return None;
@@ -149,7 +152,7 @@ impl MergeBound {
 // Filtering before the merge can suppress evaluation of a residual, or end
 // the other input early. Admit only a total comparison over sorted inputs
 // with no user expressions left to evaluate.
-fn merge_probe(join: &SortMergeJoinExec, output: usize) -> Option<(&SortExec, &SortExec, usize)> {
+fn merge_probe(join: &SortMergeJoinExec, output: usize) -> Option<(&SortExec, usize)> {
     if join.join_type() != JoinType::Inner || join.null_equality != NullEquality::NullEqualsNothing
     {
         return None;
@@ -161,7 +164,7 @@ fn merge_probe(join: &SortMergeJoinExec, output: usize) -> Option<(&SortExec, &S
     let right_sort = join.right().downcast_ref::<SortExec>()?;
     let mut bound = None;
     for (sort, key, probe) in [(left_sort, left, true), (right_sort, right, false)] {
-        let mut input = sort.input();
+        let mut input = SortInputCoalesceExec::unwrap_input(sort.input());
         while let Some(previous) = input.downcast_ref::<DynamicFilterExec>() {
             if probe && previous.preserve_nonempty {
                 if let Some(producer) = &previous.merge_bound {
@@ -176,7 +179,7 @@ fn merge_probe(join: &SortMergeJoinExec, output: usize) -> Option<(&SortExec, &S
             }
             input = &previous.input;
         }
-        let source = SortInputCoalesceExec::unwrap_input(input);
+        let source = input;
         // SortExec can pass an already ordered stream through without
         // consuming it. Only a blocking sort surfaces all input errors.
         if sort
@@ -225,7 +228,32 @@ fn merge_probe(join: &SortMergeJoinExec, output: usize) -> Option<(&SortExec, &S
         Some(cols) => *cols.get(output)?,
         None => output,
     };
-    (index < join.left().schema().fields().len()).then_some((left_sort, right_sort, index))
+    (index < join.left().schema().fields().len()).then_some((left_sort, index))
+}
+
+fn wrap_sort_input(
+    sort: &Arc<dyn ExecutionPlan>,
+    wrap: impl FnOnce(Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let sort_exec = sort
+        .downcast_ref::<SortExec>()
+        .ok_or_else(|| datafusion::common::DataFusionError::Internal("Expected SortExec".into()))?;
+    let sort_input = sort_exec.input();
+    // Keep any input coalescer above the filter so dropped rows are not copied
+    // and surviving rows can still be coalesced before sorting.
+    let new_input = if sort_input.is::<SortInputCoalesceExec>() {
+        let inner = Arc::clone(SortInputCoalesceExec::unwrap_input(sort_input));
+        Arc::clone(sort_input).replace_children(
+            vec![wrap(inner)],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep),
+        )?
+    } else {
+        wrap(Arc::clone(sort_input))
+    };
+    Arc::clone(sort).replace_children(
+        vec![new_input],
+        ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep),
+    )
 }
 
 fn place(
@@ -267,39 +295,40 @@ fn place(
             .downcast_ref::<SortMergeJoinExec>()
             .filter(|_| allow_merge)
         {
-            if let Some((sort, right, index)) = merge_probe(join, key.index()) {
+            if let Some((sort, index)) = merge_probe(join, key.index()) {
                 let schema = join.left().schema();
                 let column = Arc::new(Column::new(schema.field(index).name(), index));
                 let mapped = remap(Arc::clone(&predicate), column)?;
-                // Clone the merge to preserve its Spark counters. SortExec
-                // already shares counters when replacing its input.
+                // Clone the merge to preserve its Spark counters. SortExec and
+                // SortInputCoalesceExec already share counters when replacing their input.
                 let mut filtered = join.clone();
-                // Tiny shuffle batches can match twice before selective batches
-                // arrive. Do not use the two-batch bypass before a blocking sort.
-                let mut consumer = DynamicFilterExec::new(
-                    Arc::clone(sort.input()),
-                    mapped,
-                    metrics.clone(),
-                    "dynamic_filter_early",
-                );
-                consumer.preserve_nonempty = true;
-                if let Some(bound) = MergeBound::try_new(join, sort) {
-                    let buffered = DynamicFilterExec::new(
-                        Arc::clone(right.input()),
-                        Arc::clone(&bound.predicate),
-                        metrics.clone(),
-                        "dynamic_filter_merge",
-                    );
-                    filtered.right = Arc::clone(join.right()).replace_children(
-                        vec![Arc::new(buffered)],
-                        ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep),
-                    )?;
-                    consumer.merge_bound = Some(bound);
+                let merge_bound = MergeBound::try_new(join, sort);
+                if let Some(bound) = &merge_bound {
+                    let bound_pred = Arc::clone(&bound.predicate);
+                    let bound_metrics = metrics.clone();
+                    filtered.right = wrap_sort_input(join.right(), |inner| {
+                        Arc::new(DynamicFilterExec::new(
+                            inner,
+                            bound_pred,
+                            bound_metrics,
+                            "dynamic_filter_merge",
+                        ))
+                    })?;
                 }
-                filtered.left = Arc::clone(join.left()).replace_children(
-                    vec![Arc::new(consumer)],
-                    ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep),
-                )?;
+                let consumer_metrics = metrics.clone();
+                filtered.left = wrap_sort_input(join.left(), |inner| {
+                    // Tiny shuffle batches can match twice before selective batches
+                    // arrive. Do not use the two-batch bypass before a blocking sort.
+                    let mut consumer = DynamicFilterExec::new(
+                        inner,
+                        mapped,
+                        consumer_metrics,
+                        "dynamic_filter_early",
+                    );
+                    consumer.preserve_nonempty = true;
+                    consumer.merge_bound = merge_bound;
+                    Arc::new(consumer)
+                })?;
                 return Ok(Some(Arc::new(filtered)));
             }
         } else if let Some(projection) = input.downcast_ref::<CometProjectionExec>() {

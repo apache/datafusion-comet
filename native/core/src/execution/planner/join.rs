@@ -733,7 +733,7 @@ impl PhysicalPlanner {
         };
         match DynamicFilterJoinExec::try_new(join, config)? {
             Some(wrapper) => Ok(Arc::new(
-                wrapper.with_merge_filtering(!self.under_short_circuit),
+                wrapper.with_merge_filtering(self.allow_merge_filtering),
             )),
             None => Ok(plan),
         }

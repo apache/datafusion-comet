@@ -86,7 +86,7 @@ impl DynamicFilterJoinExec {
             template: join.builder().reset_state().build()?,
             config,
             metrics: ExecutionPlanMetricsSet::new(),
-            allow_merge: true,
+            allow_merge: false,
         })
     }
 

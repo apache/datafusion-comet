@@ -2080,7 +2080,8 @@ mod filtered_merge {
         Arc::new(
             DynamicFilterJoinExec::try_new(&join, &ConfigOptions::default())
                 .unwrap()
-                .unwrap(),
+                .unwrap()
+                .with_merge_filtering(true),
         )
     }
     fn quantities(values: ArrayRef) -> Arc<dyn ExecutionPlan> {
@@ -2613,11 +2614,173 @@ mod filtered_merge {
         }
     }
 
+    #[tokio::test]
+    async fn pre_sort_filters_sit_below_sort_input_coalesce() {
+        use datafusion_comet_operators::SortInputCoalesceExec;
+
+        let ctx = SessionContext::new();
+        let coalesced_sort =
+            |keys: Vec<Option<i32>>| -> (Arc<SortInputCoalesceExec>, Arc<dyn ExecutionPlan>) {
+                let src = input(keys, &DataType::Int32, 0);
+                // gate_bytes = 0 forces the grouper to combine small surviving batches.
+                let coalescer = Arc::new(SortInputCoalesceExec::new(src, 8192, 0));
+                let sort = Arc::new(SortExec::new(
+                    LexOrdering::from([PhysicalSortExpr::new_default(Arc::new(Column::new(
+                        "key", 0,
+                    )))]),
+                    Arc::clone(&coalescer) as Arc<dyn ExecutionPlan>,
+                )) as Arc<dyn ExecutionPlan>;
+                (coalescer, sort)
+            };
+        let key = || Arc::new(Column::new("key", 0)) as Arc<dyn PhysicalExpr>;
+        // Multiple two-row batches so surviving rows span batches and coalesce.
+        let left_keys = vec![
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(2),
+            Some(3),
+            None,
+        ];
+        let right_keys = vec![
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(2),
+            Some(3),
+            None,
+        ];
+        let (left_coalescer, left_sort) = coalesced_sort(left_keys);
+        let (right_coalescer, right_sort) = coalesced_sort(right_keys);
+        let smj = SortMergeJoinExec::try_new(
+            left_sort,
+            right_sort,
+            vec![(key(), key())],
+            Some(residual(false, false)),
+            JoinType::Inner,
+            vec![Default::default()],
+            NullEquality::NullEqualsNothing,
+        )
+        .unwrap()
+        .with_projection(Some(vec![1, 3]))
+        .unwrap();
+        let first_join = chain_join(
+            input(
+                vec![Some(0), Some(1), Some(2), Some(3)],
+                &DataType::Int32,
+                0,
+            ),
+            Arc::new(smj),
+            0,
+            0,
+        );
+        let expected_first = Arc::new(first_join.builder().reset_state().build().unwrap());
+        let outer_baseline = chain_join(
+            input(vec![Some(0), Some(2), Some(3)], &DataType::Int32, 0),
+            expected_first,
+            0,
+            2,
+        );
+        let expected = collect(Arc::new(outer_baseline), ctx.task_ctx())
+            .await
+            .unwrap();
+
+        let first_wrapped = wrap(first_join);
+        let outer_join = chain_join(
+            input(vec![Some(0), Some(2), Some(3)], &DataType::Int32, 0),
+            first_wrapped,
+            0,
+            2,
+        );
+        let outer_wrapper = DynamicFilterJoinExec::try_new(&outer_join, &ConfigOptions::default())
+            .unwrap()
+            .unwrap()
+            .with_merge_filtering(true);
+        let runtime_outer = outer_wrapper.build_runtime_join().unwrap();
+        let inner_wrapper = runtime_outer
+            .join
+            .right()
+            .downcast_ref::<DynamicFilterExec>()
+            .unwrap()
+            .children()[0]
+            .downcast_ref::<DynamicFilterJoinExec>()
+            .unwrap();
+        let runtime_inner = inner_wrapper.build_runtime_join().unwrap();
+        let filtered_smj = runtime_inner
+            .join
+            .right()
+            .downcast_ref::<DynamicFilterExec>()
+            .unwrap()
+            .children()[0]
+            .downcast_ref::<SortMergeJoinExec>()
+            .unwrap();
+
+        // Both stacked left filters sit below the left coalescer; the merge bound sits below
+        // the right coalescer.
+        let left_coalescer_plan = filtered_smj
+            .left()
+            .downcast_ref::<SortExec>()
+            .unwrap()
+            .input()
+            .downcast_ref::<SortInputCoalesceExec>()
+            .expect("left coalescer should remain directly below SortExec");
+        let left_top_filter = left_coalescer_plan
+            .input()
+            .downcast_ref::<DynamicFilterExec>()
+            .expect("inner filter should sit below left coalescer");
+        assert!(
+            left_top_filter.children()[0].is::<DynamicFilterExec>(),
+            "stacked outer filter should also sit below left coalescer"
+        );
+        let right_coalescer_plan = filtered_smj
+            .right()
+            .downcast_ref::<SortExec>()
+            .unwrap()
+            .input()
+            .downcast_ref::<SortInputCoalesceExec>()
+            .expect("right coalescer should remain directly below SortExec");
+        assert!(
+            right_coalescer_plan.input().is::<DynamicFilterExec>(),
+            "merge bound filter should sit below right coalescer"
+        );
+
+        let coalesced_count = |coalescer: &Arc<SortInputCoalesceExec>| {
+            coalescer
+                .metrics()
+                .unwrap()
+                .sum_by_name("coalesced_input_batches")
+                .unwrap()
+                .as_usize()
+        };
+        let left_before = coalesced_count(&left_coalescer);
+        let right_before = coalesced_count(&right_coalescer);
+        assert_eq!(left_before, 4);
+        assert_eq!(right_before, 4);
+
+        let wrapped = Arc::new(outer_wrapper) as Arc<dyn ExecutionPlan>;
+        let actual = collect(Arc::clone(&wrapped), ctx.task_ctx()).await.unwrap();
+        assert_eq!(
+            batches_to_sort_string(&actual),
+            batches_to_sort_string(&expected)
+        );
+        assert!(metric(&wrapped, "dynamic_filter_early_rows_pruned") > 0);
+        assert!(metric(&wrapped, "dynamic_filter_merge_rows_pruned") > 0);
+        // The filters sit below the coalescers, so only the two surviving non-empty batches
+        // reach each coalescer instead of all four unfiltered batches.
+        assert_eq!(coalesced_count(&left_coalescer) - left_before, 2);
+        assert_eq!(coalesced_count(&right_coalescer) - right_before, 2);
+    }
+
     #[test]
     fn short_circuiting_ancestors_restrict_only_their_subtree() {
         use datafusion_comet_proto::{
             spark_expression::{self as ex, expr::ExprStruct},
             spark_operator::{self as op, operator::OpStruct},
+            spark_partitioning::{partitioning::PartitioningStruct, Partitioning, SinglePartition},
         };
         let int = ex::DataType {
             type_id: 3,
@@ -2673,7 +2836,38 @@ mod filtered_merge {
                 ..Default::default()
             })
         };
+        let shuffle_writer = |child| {
+            node(
+                OpStruct::ShuffleWriter(op::ShuffleWriter {
+                    partitioning: Some(Partitioning {
+                        partitioning_struct: Some(PartitioningStruct::SinglePartition(
+                            SinglePartition {},
+                        )),
+                    }),
+                    output_data_file: "/tmp/unused".to_string(),
+                    ..Default::default()
+                }),
+                vec![child],
+            )
+        };
         let planner = PhysicalPlanner::default();
+        // Without a ShuffleWriter root, external consumers (root LIMIT, take) can stop early.
+        let unshuffled_root = node(sort(None), vec![project.clone()]);
+        let (_, _, unshuffled_plan) = planner
+            .create_plan(&unshuffled_root, &mut vec![], 1)
+            .unwrap();
+        let mut unshuffled_join = unshuffled_plan.native_plan.children()[0];
+        while unshuffled_join.children().len() == 1 {
+            unshuffled_join = unshuffled_join.children()[0];
+        }
+        assert_eq!(unshuffled_join.name(), "CometDynamicFilterJoinExec");
+        assert!(
+            !unshuffled_join
+                .downcast_ref::<DynamicFilterJoinExec>()
+                .unwrap()
+                .allow_merge
+        );
+
         for (parent, allowed) in [
             (
                 OpStruct::Limit(op::Limit {
@@ -2693,15 +2887,32 @@ mod filtered_merge {
                 }),
                 false,
             ),
+            (
+                OpStruct::WindowGroupLimit(op::WindowGroupLimit {
+                    partition_by_list: vec![key.clone()],
+                    order_by_list: vec![order.clone()],
+                    limit: 1,
+                    rank_like_function: op::RankLikeFunction::RowNumber as i32,
+                }),
+                false,
+            ),
+            (
+                OpStruct::Sample(op::Sample {
+                    lower_bound: 0.0,
+                    upper_bound: 0.5,
+                    seed: 13,
+                }),
+                false,
+            ),
             (sort(None), true),
         ] {
             let mut inputs = vec![project.clone()];
             if matches!(parent, OpStruct::SortMergeJoin(_)) {
                 inputs.push(scan.clone());
             }
-            let root = node(parent, inputs);
+            let root = shuffle_writer(node(parent, inputs));
             let (_, _, plan) = planner.create_plan(&root, &mut vec![], 1).unwrap();
-            let mut join = plan.native_plan.children()[0];
+            let mut join = plan.native_plan.children()[0].children()[0];
             while join.children().len() == 1 {
                 join = join.children()[0];
             }
