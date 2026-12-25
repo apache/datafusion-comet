@@ -62,6 +62,12 @@ second into the workflow's `cache-refresh-only` input and the third into its
 `pr_build_linux.yml` without either the guard or an entry in
 `CACHE_REFRESH_JOBS` naming the cache it writes. See issue #5929.
 
+The two TPC jobs build with `-DskipTests`, which never loads the JUnit 4
+providers Surefire and Failsafe use at test time, so before saving
+`Linux-java-maven-*` they also resolve those with
+`dev/ci/resolve-test-providers.sh` (issue #7933). Saved entries are immutable,
+so the providers reach the cache with the next `pom.xml` change.
+
 `pr_build_macos` has the same split, through `build_macos` and
 `build_macos_full`, for the one entry it owns: main's macOS cargo cache. On
 push only its `build-native` job runs, and it looks the entry up first and
