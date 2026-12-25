@@ -22,7 +22,6 @@
 -- ConfigMatrix: spark.sql.session.timeZone=UTC,Etc/UTC,America/Los_Angeles
 -- Config: spark.comet.exec.scalaUDF.codegen.enabled=true
 -- Config: spark.comet.expression.TruncTimestamp.allowIncompatible=true
--- Config: spark.comet.expression.FromUTCTimestamp.allowIncompatible=true
 -- Config: spark.comet.expression.ToUTCTimestamp.allowIncompatible=true
 
 statement
@@ -96,7 +95,7 @@ SELECT
   CAST(date_trunc('DAY', ts) AS STRING)
 FROM timestamp_labels
 
--- The opt-in native timezone conversion must also return a UTC-labelled TIMESTAMP.
+-- The native timezone conversion must also return a UTC-labelled TIMESTAMP.
 query expect_native(from_utc_timestamp, equalto, lessthan, hour, cast)
 SELECT
   from_utc_timestamp(ts, 'America/Los_Angeles') = ts,
