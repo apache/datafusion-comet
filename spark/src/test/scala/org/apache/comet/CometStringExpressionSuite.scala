@@ -134,7 +134,7 @@ class CometStringExpressionSuite extends CometTestBase with CometCodegenAssertio
             // all arguments are literal, so Spark constant folding will kick in
             // and pad function will not be evaluated by Comet
             checkSparkAnswerAndOperator(sql)
-          } else if (isLiteralStr || !isLiteralPad) {
+          } else if (!isLiteralPad) {
             assertCodegenRan {
               checkSparkAnswerAndOperator(sql)
             }
