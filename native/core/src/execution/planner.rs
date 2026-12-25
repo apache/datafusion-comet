@@ -213,6 +213,7 @@ pub struct PhysicalPlanner {
     /// Whether a boundary that would cast a timestamp's timezone label to the declared one fails
     /// instead. Test-only; see `spark.comet.testing.strictTimestampLabels.enabled`.
     strict_timestamp_labels: bool,
+    under_short_circuit: bool,
 }
 
 impl Default for PhysicalPlanner {
@@ -235,6 +236,7 @@ impl PhysicalPlanner {
             output_stream: None,
             float_operands: FloatOperands::Normalize,
             strict_timestamp_labels: false,
+            under_short_circuit: false,
         }
     }
 
@@ -1630,6 +1632,26 @@ impl PhysicalPlanner {
         inputs: &mut Vec<Arc<Global<JObject<'static>>>>,
         partition_count: usize,
     ) -> PlanCreationResult {
+        // A limit or an exhausted merge input can hide a later probe error.
+        // Keep the restriction on this subtree, including through projections.
+        if !self.under_short_circuit
+            && matches!(
+                spark_plan.op_struct.as_ref(),
+                Some(
+                    OpStruct::Limit(_)
+                        | OpStruct::SortMergeJoin(_)
+                        | OpStruct::WindowGroupLimit(_)
+                        | OpStruct::Sort(spark_operator::Sort { fetch: Some(_), .. })
+                )
+            )
+        {
+            return Self {
+                under_short_circuit: true,
+                ..self.clone()
+            }
+            .create_plan(spark_plan, inputs, partition_count);
+        }
+
         // Try to use the modular registry first - this automatically handles any registered operator types
         if OperatorRegistry::global().can_handle(spark_plan) {
             return OperatorRegistry::global().create_plan(

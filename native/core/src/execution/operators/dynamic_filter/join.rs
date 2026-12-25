@@ -61,6 +61,7 @@ pub(crate) struct DynamicFilterJoinExec {
     template: HashJoinExec,
     config: ConfigOptions,
     metrics: ExecutionPlanMetricsSet,
+    allow_merge: bool,
 }
 
 /// Per-execution join state. The permanent plan keeps no live filter; this value
@@ -85,7 +86,13 @@ impl DynamicFilterJoinExec {
             template: join.builder().reset_state().build()?,
             config,
             metrics: ExecutionPlanMetricsSet::new(),
+            allow_merge: true,
         })
+    }
+
+    pub(crate) fn with_merge_filtering(mut self, enabled: bool) -> Self {
+        self.allow_merge = enabled;
+        self
     }
 
     pub(super) fn template(&self) -> &HashJoinExec {
@@ -105,6 +112,7 @@ impl DynamicFilterJoinExec {
                 .build()?,
             config: self.config.clone(),
             metrics: self.metrics.clone(),
+            allow_merge: self.allow_merge,
         }))
     }
 
@@ -113,8 +121,13 @@ impl DynamicFilterJoinExec {
             vec![Arc::clone(&self.template.on()[0].1)],
             lit(true),
         ));
-        let probe =
-            place_early_filter(self.template.right(), Arc::clone(&predicate), &self.metrics)?;
+        // Changing merge batches changes which residuals run before a consumer stops.
+        let probe = place_early_filter(
+            self.template.right(),
+            Arc::clone(&predicate),
+            &self.metrics,
+            self.allow_merge && self.template.filter().is_none(),
+        )?;
         let reader =
             try_attach_parquet_reader_filter(&probe, Arc::clone(&predicate), &self.config)?;
         let reader_filter_attached = reader.is_some();
@@ -252,13 +265,15 @@ impl ExecutionPlan for DynamicFilterJoinExec {
             .with_new_children(children)?
             .build()?;
         match Self::try_new(&join, &self.config)? {
-            Some(wrapper) => Ok(Arc::new(wrapper)),
+            Some(wrapper) => Ok(Arc::new(wrapper.with_merge_filtering(self.allow_merge))),
             None => Ok(Arc::new(join)),
         }
     }
 
     fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(Self::new(&self.template, self.config.clone())?))
+        Ok(Arc::new(
+            Self::new(&self.template, self.config.clone())?.with_merge_filtering(self.allow_merge),
+        ))
     }
 
     fn execute(

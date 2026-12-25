@@ -104,12 +104,9 @@ fn filtered_join(
     )
     .unwrap()]);
     let join = single_key_join_plans(build, scan, PartitionMode::Partitioned);
-    PhysicalPlanner::apply_join_dynamic_filter(
-        Arc::new(join),
-        enabled,
-        session.copied_config().options(),
-    )
-    .unwrap()
+    PhysicalPlanner::default()
+        .apply_join_dynamic_filter(Arc::new(join), enabled, session.copied_config().options())
+        .unwrap()
 }
 
 /// A nonmatching file still has to raise its projected payload conversion error.
