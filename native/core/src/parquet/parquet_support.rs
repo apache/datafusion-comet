@@ -127,8 +127,7 @@ pub struct SparkParquetOptions {
     /// When true, resolve each file's datetime calendar-rebase policy from its parquet footer
     /// metadata (`org.apache.spark.legacyDateTime` and friends) and rebase -- or refuse --
     /// affected values, mirroring Spark's per-file `DataSourceUtils.datetimeRebaseSpec`
-    /// resolution. Enabled by the Delta scan arm; the plain NativeScan keeps its documented
-    /// no-rebase behavior (#5010). See `datetime_rebase.rs`.
+    /// resolution. Enabled by NativeScan and the Delta scan arm. See `datetime_rebase.rs`.
     pub rebase_from_file_metadata: bool,
     /// Effective `spark.sql.parquet.datetimeRebaseModeInRead` (a `LegacyBehaviorPolicy` value),
     /// forwarded from the JVM at planning time. Consulted -- exactly like Spark's

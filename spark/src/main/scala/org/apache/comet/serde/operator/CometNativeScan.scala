@@ -26,10 +26,11 @@ import org.apache.hadoop.conf.Configuration
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.analysis.Resolver
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, Literal}
+import org.apache.spark.sql.catalyst.util.CaseInsensitiveMap
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns.getExistenceDefaultValues
 import org.apache.spark.sql.comet.{CometNativeExec, CometNativeScanExec, CometScanExec, CometScanUtils}
 import org.apache.spark.sql.execution.FileSourceScanExec
-import org.apache.spark.sql.execution.datasources.parquet.ParquetUtils
+import org.apache.spark.sql.execution.datasources.parquet.{ParquetOptions, ParquetUtils}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{StructField, StructType}
 
@@ -286,6 +287,12 @@ object CometNativeScan extends CometOperatorSerde[CometScanExec] with CometTypeS
       hadoopConf = hadoopConf,
       conf = scan.conf) match {
       case Some(commonBuilder) =>
+        // The modes Spark's reader falls back to for a file whose metadata does not say which
+        // calendar its dates and timestamps were written in.
+        val parquetOptions =
+          new ParquetOptions(CaseInsensitiveMap(scan.relation.options), scan.conf)
+        commonBuilder.setDatetimeRebaseModeInRead(parquetOptions.datetimeRebaseModeInRead)
+        commonBuilder.setInt96RebaseModeInRead(parquetOptions.int96RebaseModeInRead)
         // Sink operators don't have children
         builder.clearChildren()
         val nativeScanBuilder = OperatorOuterClass.NativeScan.newBuilder()

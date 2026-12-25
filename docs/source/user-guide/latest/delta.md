@@ -37,7 +37,7 @@ Unsupported tables and features fall back to Spark's reader. See the
 [contrib module README](https://github.com/apache/datafusion-comet/blob/main/contrib/delta-spark/README.md)
 for the supported Spark/Delta version matrix and build instructions.
 
-Unlike the core native scan, the Delta scan resolves each data file's datetime
+Like the core native scan, the Delta scan resolves each data file's datetime
 calendar-rebase policy from the file's own writer metadata
 (`org.apache.spark.legacyDateTime` and friends), the same way Spark's reader
 does, selecting the `datetimeRebaseModeInRead` spec for dates and INT64
