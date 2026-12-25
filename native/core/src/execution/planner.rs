@@ -2026,14 +2026,7 @@ impl PhysicalPlanner {
                 ))
             }
             OpStruct::ContribScan(contrib) => {
-                // Extension point for optional, out-of-tree contrib scans (Delta, Lance, ...). The
-                // concrete scan message is packed into the `ContribScan` envelope on the JVM side;
-                // here we route by `type_url` to whichever contrib was compiled in. Core names no
-                // specific contrib: the type_url match + decode lives entirely inside each
-                // contrib's gated module, so a default build carries zero contrib surface. The arm
-                // itself is unconditional so a default build that receives a contrib-shaped plan
-                // from a misconfigured driver gets a clear error instead of a "no match" decode
-                // failure.
+                // Built-in handlers take precedence over providers installed by the distribution.
                 #[cfg(feature = "contrib-delta")]
                 if let Some(result) = delta_scan::try_plan_contrib_scan(self, spark_plan, contrib) {
                     return result;
@@ -2044,10 +2037,18 @@ impl PhysicalPlanner {
                 {
                     return result;
                 }
+                if let Some(provider) = super::contrib_scan::lookup(&contrib.type_url) {
+                    let exec = (provider.plan)(&contrib.value)?;
+                    return Ok((
+                        vec![],
+                        vec![],
+                        Arc::new(SparkPlan::new(spark_plan.plan_id, exec, vec![])),
+                    ));
+                }
                 Err(GeneralError(format!(
                     "Received a contrib_scan operator (type_url: {}) but core was built without a \
-                     contrib that handles it. Rebuild with the matching Maven profile and Cargo \
-                     feature.",
+                     contrib that handles it. Enable the matching Cargo feature or install a \
+                     native scan provider for this type URL.",
                     contrib.type_url
                 )))
             }

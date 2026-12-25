@@ -73,14 +73,9 @@ message Operator {
     ArrowPythonUdf arrow_python_udf = 123;
     CrossJoin cross_join = 124;
     TextScan text_scan = 125;
-    // Extension point for optional, out-of-tree contrib scans (Delta, Lance, ...). The concrete
-    // scan message (e.g. `DeltaScan`) is packed into this envelope on the JVM side and dispatched
-    // by `type_url` on the native side. Using a single permanent field -- rather than a new oneof
-    // variant per format -- means core's proto never has to change when a contrib is added, and
-    // avoids field-number collisions between independent contrib PRs. Only decoded when core is
-    // built with the matching contrib Cargo feature (e.g. `--features contrib-delta`); default
-    // builds reject any `contrib_scan` with a clear "not compiled in" error, so the contrib has
-    // zero runtime cost.
+    // The JVM packs a scan message into this envelope. The native planner tries
+    // built-in handlers first, then providers installed by the enclosing library.
+    // A new provider can use its own type URL without adding a oneof variant.
     ContribScan contrib_scan = 200;
   }
 }
