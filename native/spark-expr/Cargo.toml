@@ -428,10 +428,6 @@ name = "regexp_extract_all"
 harness = false
 
 [[bench]]
-name = "contains"
-harness = false
-
-[[bench]]
 name = "sequence"
 harness = false
 
