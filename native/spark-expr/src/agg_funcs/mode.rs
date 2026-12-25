@@ -134,6 +134,13 @@ impl AggregateUDFImpl for Mode {
         Ok(self.data_type.clone())
     }
 
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        Ok(Arc::new(
+            Field::new(self.name(), self.data_type.clone(), true)
+                .with_metadata(arg_fields[0].metadata().clone()),
+        ))
+    }
+
     fn accumulator(&self, _acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
         Ok(Box::new(ModeAccumulator::new(
             self.data_type.clone(),
@@ -442,6 +449,7 @@ mod tests {
     use super::*;
     use arrow::array::{Float64Array, Int32Array};
     use arrow::datatypes::Int32Type;
+    use std::collections::HashMap;
 
     fn i32_array(values: Vec<Option<i32>>) -> ArrayRef {
         Arc::new(Int32Array::from(values))
@@ -449,6 +457,19 @@ mod tests {
 
     fn eval_acc(acc: &mut ModeAccumulator) -> ScalarValue {
         acc.evaluate().unwrap()
+    }
+
+    #[test]
+    fn return_field_keeps_input_metadata() {
+        let tag = HashMap::from([("ARROW:extension:name".to_string(), "arrow.json".to_string())]);
+        let input = Arc::new(Field::new("j", DataType::Utf8, true).with_metadata(tag.clone()));
+        let field = Mode::new(DataType::Utf8, false)
+            .return_field(&[input])
+            .unwrap();
+        assert_eq!(field.name(), "mode");
+        assert_eq!(field.data_type(), &DataType::Utf8);
+        assert!(field.is_nullable());
+        assert_eq!(field.metadata(), &tag);
     }
 
     #[test]
