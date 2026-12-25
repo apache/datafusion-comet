@@ -22,6 +22,7 @@
 //! This module splits raw URI components at the RFC 3986 Appendix B delimiters.
 
 use std::cell::RefCell;
+use std::net::Ipv6Addr;
 use std::sync::Arc;
 
 use arrow::array::{
@@ -37,37 +38,96 @@ use regex::Regex;
 
 use crate::SparkError;
 
-fn extract_host(authority: &str) -> Option<&str> {
-    let host_port = match authority.rfind('@') {
-        Some(pos) => &authority[pos + 1..],
-        None => authority,
+// Splits a server-based authority, [userinfo@]host[:port], into its user info and host as
+// java.net.URI does. Returns None for any other authority, such as "a_b.com" or "u@v@h".
+fn parse_server_authority(authority: &str) -> Option<(Option<&str>, &str)> {
+    let (userinfo, host_port) = match authority.split_once('@') {
+        Some((userinfo, host_port)) => (Some(userinfo), host_port),
+        None => (None, authority),
     };
-    if host_port.is_empty() {
+    if userinfo.is_some_and(|u| u.contains(['[', ']'])) {
         return None;
     }
-    if host_port.starts_with('[') {
-        // IPv6: [::1] or [::1]:8080
-        let bracket_end = host_port.find(']')?;
-        Some(&host_port[..=bracket_end])
-    } else {
-        // host or host:port - strip port
-        match host_port.rfind(':') {
-            Some(colon_pos) => {
-                let after_colon = &host_port[colon_pos + 1..];
-                if after_colon.is_empty() || after_colon.bytes().all(|b| b.is_ascii_digit()) {
-                    Some(&host_port[..colon_pos])
-                } else {
-                    // java.net.URI rejects non-digit ports
-                    None
-                }
-            }
-            None => Some(host_port),
+    let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
+        let (reference, rest) = rest.split_once(']')?;
+        if !is_ipv6_reference(reference) {
+            return None;
         }
-    }
+        let port = match rest {
+            "" => "",
+            _ => rest.strip_prefix(':')?,
+        };
+        (&host_port[..reference.len() + 2], port)
+    } else {
+        let (host, port) = host_port.split_once(':').unwrap_or((host_port, ""));
+        if !is_hostname(host) && !is_ipv4_address(host) {
+            return None;
+        }
+        (host, port)
+    };
+    // java.net.URI stores the port in an int; an empty port is allowed.
+    let valid_port = port.is_empty()
+        || (port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<i32>().is_ok());
+    valid_port.then_some((userinfo, host))
 }
 
-fn extract_userinfo(authority: &str) -> Option<&str> {
-    authority.rfind('@').map(|pos| &authority[..pos])
+// Dot-separated labels of ASCII letters, digits and inner dashes, with an optional trailing dot.
+// When there are several labels, the last one must start with a letter.
+fn is_hostname(host: &str) -> bool {
+    let mut last_label_start = 0;
+    let mut prev = b'.';
+    for (i, b) in host.bytes().enumerate() {
+        match b {
+            b'-' if prev != b'.' => {}
+            b'.' if prev != b'.' && prev != b'-' => {}
+            _ if b.is_ascii_alphanumeric() => {
+                if prev == b'.' {
+                    last_label_start = i;
+                }
+            }
+            _ => return false,
+        }
+        prev = b;
+    }
+    !host.is_empty()
+        && prev != b'-'
+        && (last_label_start == 0 || host.as_bytes()[last_label_start].is_ascii_alphabetic())
+}
+
+fn is_ipv4_address(address: &str) -> bool {
+    let is_octet = |octet: &str| {
+        octet.bytes().all(|b| b.is_ascii_digit()) && octet.parse::<u32>().is_ok_and(|n| n <= 255)
+    };
+    let mut octets = 0;
+    address.split('.').all(|octet| {
+        octets += 1;
+        is_octet(octet)
+    }) && octets == 4
+}
+
+// The text between the brackets of an IPv6 host: an address and an optional "%scope".
+fn is_ipv6_reference(reference: &str) -> bool {
+    let (address, scope) = match reference.split_once('%') {
+        Some((address, scope)) => (address, Some(scope)),
+        None => (reference, None),
+    };
+    let is_scope_id = |scope: &str| {
+        !scope.is_empty()
+            && scope
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+    };
+    if scope.is_some_and(|scope| !is_scope_id(scope)) {
+        return false;
+    }
+    // Ipv6Addr rejects leading zeros in an embedded IPv4 address, which java.net.URI allows, so
+    // check that address separately and parse two zero groups in its place.
+    match address.rsplit_once(':') {
+        Some((head, last)) if is_ipv4_address(last) => {
+            format!("{head}:0:0").parse::<Ipv6Addr>().is_ok()
+        }
+        _ => address.parse::<Ipv6Addr>().is_ok(),
+    }
 }
 
 thread_local! {
@@ -113,6 +173,21 @@ fn has_invalid_uri_chars(s: &str) -> bool {
     });
     // Non-ASCII characters are allowed unless they are control or space characters.
     bad_byte || (!s.is_ascii() && s.chars().any(|c| c.is_control() || c.is_whitespace()))
+}
+
+// The '%' that starts an IPv6 scope ID ("[fe80::1%eth0]") is not an escape, so this checks the text
+// on either side of it. parse_server_authority rejects a '%' that is not in that position.
+fn has_invalid_uri_chars_around_scope_id(value: &str, authority: &str) -> bool {
+    let percent = authority
+        .find('[')
+        .and_then(|open| authority[open..].find('%').map(|i| open + i));
+    match (value.find("//"), percent) {
+        (Some(slashes), Some(percent)) => {
+            let percent = slashes + 2 + percent;
+            has_invalid_uri_chars(&value[..percent]) || has_invalid_uri_chars(&value[percent + 1..])
+        }
+        _ => true,
+    }
 }
 
 fn invalid_url_err(value: &str) -> datafusion::common::DataFusionError {
@@ -179,10 +254,6 @@ fn parse_url_component<'a>(
         };
     }
 
-    if has_invalid_uri_chars(value) {
-        return Err(invalid_url_err(value));
-    }
-
     let UriParts {
         scheme,
         authority,
@@ -191,6 +262,12 @@ fn parse_url_component<'a>(
         query,
         fragment,
     } = decompose_uri(value);
+
+    if has_invalid_uri_chars(value)
+        && authority.is_none_or(|a| has_invalid_uri_chars_around_scope_id(value, a))
+    {
+        return Err(invalid_url_err(value));
+    }
 
     // A value without a scheme is a relative reference; a leading ':' is an empty
     // scheme name, which java.net.URI rejects ("Expected scheme name at index 0").
@@ -236,17 +313,20 @@ fn parse_url_component<'a>(
         return Err(invalid_url_err(value));
     }
 
-    // java.net.URI rejects unbalanced brackets in authority
-    if let Some(auth) = authority {
-        let has_open = auth.contains('[');
-        let has_close = auth.contains(']');
-        if has_open != has_close {
-            return Err(invalid_url_err(value));
-        }
+    // java.net.URI treats an authority that is not server-based as registry-based, which has no
+    // host or user info. Brackets are only legal in a server-based one.
+    let has_bracket = authority.is_some_and(|a| a.bytes().any(|b| matches!(b, b'[' | b']')));
+    let server = if has_bracket || matches!(part, "HOST" | "USERINFO") {
+        authority.and_then(parse_server_authority)
+    } else {
+        None
+    };
+    if has_bracket && server.is_none() {
+        return Err(invalid_url_err(value));
     }
 
     match part {
-        "HOST" => Ok(authority.and_then(extract_host)),
+        "HOST" => Ok(server.map(|(_, host)| host)),
         "PATH" => Ok(Some(path)),
         "QUERY" => match key {
             None => Ok(query),
@@ -256,7 +336,7 @@ fn parse_url_component<'a>(
         "PROTOCOL" => Ok(scheme),
         "FILE" => Ok(Some(file)),
         "AUTHORITY" => Ok(authority.filter(|a| !a.is_empty())),
-        "USERINFO" => Ok(authority.and_then(extract_userinfo)),
+        "USERINFO" => Ok(server.and_then(|(userinfo, _)| userinfo)),
         _ => Ok(None),
     }
 }
