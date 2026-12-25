@@ -43,6 +43,64 @@ These can also be run as a suite on a dedicated machine, see
 [Micro Benchmarking on AWS EC2](benchmarking_micro_ec2.md). Published results are in
 [benchmarks/results/micro](https://github.com/apache/datafusion-comet/tree/main/benchmarks/results/micro).
 
+## Map lookup dispatch
+
+`CometCodegenDispatchBenchmark --map-lookups` compares the JVM codegen dispatcher, a Spark
+projection over a Comet scan, and pure Spark. It checks results and the executing lookup route
+for `m[k]` and `element_at(m, k)` over persisted DOUBLE and STRUCT keys, 4- and 64-entry
+maps, and lookup-only and mixed projections.
+
+Use a supported `JAVA_HOME` for the selected Spark profile. For an answer and route check through
+the Make entry point, run:
+
+```shell
+make benchmark-org.apache.spark.sql.benchmark.CometCodegenDispatchBenchmark PROFILES=-Pspark-4.1 -- --map-lookups --check-only
+```
+
+Use bare benchmark flags after `--` with Make. GNU Make treats selectors such as `--case=…` and
+`--first-use=…` as variable assignments. To select a case or measure first use, run this block
+from the repository root. It reuses one release build and launches a separate JVM for each
+invocation:
+
+```shell
+make release PROFILES=-Pspark-4.1
+comet_bench_opts=$(make -s print-benchmark-args BENCH_HEAP=4g PROFILES=-Pspark-4.1 | sed -n 's/^MAVEN_OPTS=//p')
+export COMET_CONF_DIR="$PWD/conf"
+
+run_map_lookup_benchmark() (
+  cd spark &&
+    ../mvnw exec:exec -Pspark-4.1 -Dexec.classpathScope=test \
+      -Dexec.executable="$JAVA_HOME/bin/java" \
+      -Dexec.args="$comet_bench_opts -classpath %classpath org.apache.spark.sql.benchmark.CometCodegenDispatchBenchmark --map-lookups $*"
+)
+
+run_map_lookup_benchmark --case=get_map_value-double-4-lookup --check-only
+for arm in dispatch fallback spark; do
+  run_map_lookup_benchmark --case=get_map_value-double-4-lookup "--first-use=$arm"
+done
+```
+
+The check-only run prints `PASS map answers/routes` for the selected case at 1,024 and 65,536 rows,
+once per arm and row count. Each first-use JVM prints two `FIRST_USE` lines with the selected
+`case` and `arm` and `run=1` and `run=2` for the first and second executions. It then validates all
+three arms at 1,024 rows. Check-only and first-use runs produce no warmed timing tables.
+
+Case IDs combine
+`get_map_value` or `element_at`, `double` or `struct`, `4` or `64`, and `lookup` or `mixed`.
+For first use, the harness warms common machinery on an unrelated regex and verifies that the
+regex dispatched before timing the two lookup executions.
+Discard measurements from failed runs. Spark's source cache is shared within each JVM.
+Wall time, JVM-wide Spark compilation metrics, and task kernel initializations measure different
+costs. The timing difference between the two executions also includes effects from I/O,
+class loading, JIT compilation, and scheduling.
+
+For warmed timing, call `run_map_lookup_benchmark` with no additional flags for the full matrix
+or with only `--case=get_map_value-double-4-lookup` to time that case. Warmed tables use 1,024 and
+65,536 rows, two seconds of untimed warmup and at least two seconds of timing per arm, with a
+repeated dispatcher-off baseline to show drift. The harness reports individual samples and
+creates new tasks for each query. Map generation runs outside the timed queries, which include
+planning, the Parquet scan, projection, and the noop sink.
+
 ## MIN/MAX Reader Filtering
 
 `CometMinMaxBenchmark` compares one `MIN(k)` or `MAX(k)` over an `INT` Parquet column with
