@@ -2194,16 +2194,14 @@ impl PhysicalPlanner {
                         scalar_arguments: &arguments,
                     };
 
-                    let return_field = Arc::new(
-                        func.inner()
-                            .return_field_from_args(args)?
-                            .as_ref()
-                            .clone()
-                            .with_name(fun_name)
-                            .with_nullable(true),
-                    );
+                    let inferred_field = func.inner().return_field_from_args(args)?;
+                    let mut return_field =
+                        Field::new(fun_name, inferred_field.data_type().clone(), true);
+                    if fun_name == "map_extract" {
+                        return_field.set_metadata(inferred_field.metadata().clone());
+                    }
 
-                    (return_field, coerced_types)
+                    (Arc::new(return_field), coerced_types)
                 }
             };
 
