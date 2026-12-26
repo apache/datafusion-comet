@@ -123,6 +123,7 @@ BUILD_JOBS = {
     "build_linux",
     "build_linux_full",
     "build_linux_all_profiles",
+    "legacy_iceberg_writes",
     "build_macos",
     "build_macos_full",
     "spark_3_5",
@@ -296,7 +297,7 @@ ROUTING_CASES = [
 # profile, catalyst and sql_core only) and one Iceberg version (1.11, the only
 # Spark 4.1 coverage). Every other Spark SQL and Iceberg suite waits for the
 # nightly run, or for its label.
-PR_TIER = {"build_linux", "build_linux_full", "spark_4_1", "iceberg_1_11"}
+PR_TIER = {"build_linux", "build_linux_full", "spark_4_1", "iceberg_1_11", "legacy_iceberg_writes"}
 # The queue runs the same Spark and Iceberg versions as the PR tier, adds the
 # Spark 4.1 sql_hive shards, and adds the build-level gates.
 QUEUE_TIER = PR_TIER | {
@@ -965,6 +966,51 @@ def check_compute():
             )
     for failure in failures:
         print(f"compute: {failure}")
+    return not failures
+
+
+def check_legacy_iceberg_scope():
+    module = load_filters()
+    failures = []
+    paths = [
+        "spark/src/main/scala/org/apache/comet/serde/operator/CometIcebergNativeWrite.scala",
+        "spark/src/main/scala/org/apache/comet/iceberg/IcebergReflection.scala",
+        "spark/src/main/spark-3.x/org/apache/spark/sql/comet/IcebergDataWriterShim.scala",
+        "spark/src/test/scala/org/apache/comet/CometIcebergWriteActionSuite.scala",
+        "spark/src/test/scala/org/apache/comet/serde/operator/IcebergWriteProtoTranslationSuite.scala",
+        "native/core/src/execution/operators/iceberg_write.rs",
+        "native/core/src/execution/operators/parquet_writer.rs",
+        "native/core/src/execution/memory_pools/task_shared.rs",
+        "native/core/src/execution/planner/write.rs",
+        "native/proto/src/proto/operator.proto",
+        "spark/src/main/scala/org/apache/comet/CometConf.scala",
+        "pom.xml",
+        "native/Cargo.lock",
+    ]
+    for event in (FORK_BRANCH_PUSH, {"name": "merge_group"}):
+        for path in paths:
+            outputs = module.compute([path], event)
+            if not outputs["legacy_iceberg_writes"] or not outputs["build_linux"]:
+                failures.append(f"{event['name']}: {path} must run the legacy write suites")
+        for path in (
+            "spark/src/main/scala/org/apache/comet/expressions/CometAdd.scala",
+            "native/spark-expr/src/math_expressions/mod.rs",
+            "docs/source/user-guide/latest/iceberg.md",
+        ):
+            if module.compute([path], event)["legacy_iceberg_writes"]:
+                failures.append(f"{event['name']}: {path} must not run the legacy write suites")
+    ci = CI_WORKFLOW.read_text(encoding="utf-8")
+    for line in (
+        "legacy_iceberg_writes: ${{ steps.compute.outputs.legacy_iceberg_writes }}",
+        "legacy-iceberg-writes: ${{ needs.changes.outputs.legacy_iceberg_writes == 'true' }}",
+    ):
+        if line not in ci:
+            failures.append(f"ci.yml must pass the legacy write routing decision: {line}")
+    workflow = CACHE_REFRESH_WORKFLOW.read_text(encoding="utf-8")
+    if "&& inputs.legacy-iceberg-writes }}" not in workflow:
+        failures.append("the legacy write job must be guarded by its routing input")
+    for failure in failures:
+        print(f"legacy Iceberg scope: {failure}")
     return not failures
 
 
@@ -2123,6 +2169,7 @@ if __name__ == "__main__":
     ok = check_change_filters()
     ok = check_event_policy() and ok
     ok = check_compute() and ok
+    ok = check_legacy_iceberg_scope() and ok
     ok = check_event_env() and ok
     ok = check_docs_deploy_guard() and ok
     ok = check_docs_permission_boundary() and ok

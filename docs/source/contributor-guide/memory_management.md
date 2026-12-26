@@ -562,7 +562,7 @@ the executor.
   parquet-rs's `memory_size`, only every byte the file has written, its in-progress row group's
   encoded size included. So each file's writer counts the bytes that leave memory on their way to
   storage, and the file reports what it has written less those. A local file writes a flushed row
-  group out at once, so it reports its in-progress row group and the few KiB parquet-rs buffers in
+  group out at once, so it reports its in-progress row group, a fixed Bloom allowance, and the few KiB parquet-rs buffers in
   front of storage. S3 and GCS take a file in parts of at least 5 MiB, and OpenDAL holds each part
   in memory until the next one is complete or the file closes, so there a file also reports what
   it has flushed since its last part was uploaded. At the default row-group size
@@ -573,8 +573,9 @@ the executor.
   and held rows together, until the resize succeeds, so the write ends with more files rather than
   failing. Each file also reports to its partition's total, which is how the writer finds them.
   The reservation does not cover what parquet-rs holds beyond the encoded size: dictionary hash
-  tables, unencoded dictionary indices and buffer capacity. Native writes decline Bloom filters
-  today, and neither figure would include them.
+  tables, unencoded dictionary indices and buffer capacity. Each open file additionally reserves
+  a fixed allowance equal to the sum of its configured Bloom filter targets. That allowance is
+  included in both the file's reservation and its partition's total until the file closes.
 
 The writers register one consumer per task rather than one per open file. A fanout write registers
 it as a consumer that can spill, because the writer answers a refusal by closing partitions, so
