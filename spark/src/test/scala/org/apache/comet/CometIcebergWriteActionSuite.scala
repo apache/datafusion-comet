@@ -23,6 +23,7 @@ import java.io.File
 import java.lang.reflect.Modifier
 import java.nio.file.{FileAlreadyExistsException, Files}
 import java.sql.Timestamp
+import java.util.Locale
 import java.util.concurrent.{ConcurrentHashMap, ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicReference
 
@@ -48,7 +49,7 @@ import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.Attribute
-import org.apache.spark.sql.comet.{CometExec, CometIcebergWriteExec, CometMergeRowsExec, IcebergCommitExec, IcebergSchedulerTestProbe, IcebergWriteExec}
+import org.apache.spark.sql.comet.{CometExec, CometIcebergNativeScanExec, CometIcebergWriteExec, CometMergeRowsExec, IcebergCommitExec, IcebergSchedulerTestProbe, IcebergWriteExec}
 import org.apache.spark.sql.comet.execution.arrow.CometNativeArrowSource
 import org.apache.spark.sql.connector.catalog.InMemoryTableCatalog
 import org.apache.spark.sql.connector.write.{BatchWrite, DataWriterFactory, PhysicalWriteInfo, Write, WriterCommitMessage}
@@ -769,6 +770,140 @@ class CometIcebergWriteActionSuite
       assertExactlyOneCommit(snapshot)
       assertRows("cow_merge", expectedIds = Seq(1, 2, 3))
     }
+  }
+
+  // Copy-on-write DML reads its target table through Iceberg's SparkCopyOnWriteScan. Every file
+  // below spans the id being changed, so min/max statistics cannot prune any of them and only
+  // Spark's runtime group filter on `_file` narrows the rewrite to one file. A scan that ignored
+  // that filter, or disagreed with the commit about it, would duplicate or lose rows.
+  for {
+    adaptive <- Seq(false, true)
+    partitioned <- Seq(false, true)
+    command <- Seq("DELETE", "UPDATE", "MERGE")
+  } {
+    test(s"CoW $command scans natively with AQE=$adaptive, partitioned=$partitioned") {
+      assume(icebergAvailable, "Iceberg not available in classpath")
+      withIcebergCatalog { _ =>
+        val suffix = s"${command.toLowerCase(Locale.ROOT)}_${adaptive}_$partitioned"
+        val cometTable = s"cow_scan_comet_$suffix"
+        val sparkTable = s"cow_scan_spark_$suffix"
+        val spec = if (partitioned) "PARTITIONED BY (region)" else ""
+        val props = Some(
+          "'write.delete.mode'='copy-on-write','write.update.mode'='copy-on-write'," +
+            "'write.merge.mode'='copy-on-write'")
+
+        Seq(cometTable, sparkTable).foreach { table =>
+          createTable(table, spec, props)
+          coalesceInsert(table, Seq((1, "us-east", 10.0), (7, "us-east", 70.0)))
+          coalesceInsert(
+            table,
+            Seq((2, "us-west", 20.0), (5, "us-west", 50.0), (8, "us-west", 80.0)))
+          coalesceInsert(table, Seq((3, "eu", 30.0), (9, "eu", 90.0)))
+        }
+
+        def run(table: String): Unit = {
+          val target = s"$catalog.$ns.$table"
+          command match {
+            case "DELETE" => spark.sql(s"DELETE FROM $target WHERE id = 5")
+            case "UPDATE" => spark.sql(s"UPDATE $target SET amount = -1.0 WHERE id = 5")
+            case "MERGE" =>
+              spark.sql(s"""
+                |MERGE INTO $target t
+                |USING (SELECT 5 AS id, 'us-west' AS region, 500.0 AS amount UNION ALL
+                |       SELECT 10 AS id, 'mea' AS region, 100.0 AS amount) s
+                |ON t.id = s.id
+                |WHEN MATCHED THEN UPDATE SET t.amount = s.amount
+                |WHEN NOT MATCHED THEN INSERT *
+                |""".stripMargin)
+          }
+        }
+
+        def files(table: String): Set[String] =
+          spark
+            .sql(s"SELECT file_path FROM $catalog.$ns.$table.files")
+            .collect()
+            .map(_.getString(0))
+            .toSet
+
+        def rows(table: String): Seq[Row] =
+          spark.sql(s"SELECT * FROM $catalog.$ns.$table ORDER BY id").collect().toSeq
+
+        val cometBefore = files(cometTable)
+        val sparkBefore = files(sparkTable)
+        assert(cometBefore.size == 3, s"expected three data files, got $cometBefore")
+
+        withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString) {
+          val snapshot = captureWrite(cometTable)(run(cometTable))
+          assert(snapshot.snapshotDelta == 1L, s"expected one commit, got $snapshot")
+          assertNativeCopyOnWriteScan(snapshot.plans)
+          withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+            run(sparkTable)
+          }
+        }
+
+        assert(rows(cometTable) == rows(sparkTable))
+        assert(
+          (cometBefore intersect files(cometTable)).size == 2,
+          "expected only the file holding id 5 to be rewritten")
+        assert((sparkBefore intersect files(sparkTable)).size == 2)
+      }
+    }
+  }
+
+  test("CoW DELETE scans natively after nested schema evolution") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    withIcebergCatalog { _ =>
+      val cometTable = "cow_scan_nested_comet"
+      val sparkTable = "cow_scan_nested_spark"
+
+      Seq(cometTable, sparkTable).foreach { table =>
+        val target = s"$catalog.$ns.$table"
+        spark.sql(s"""
+          |CREATE TABLE $target (id INT, info STRUCT<a: INT, b: STRING>)
+          |USING iceberg
+          |TBLPROPERTIES ('write.delete.mode'='copy-on-write')
+          |""".stripMargin)
+        spark.sql(s"""
+          |INSERT INTO $target
+          |SELECT /*+ COALESCE(1) */ col1, named_struct('a', col2, 'b', col3)
+          |FROM VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z')
+          |""".stripMargin)
+        // The existing data file now differs from the table by name, order and field count, so
+        // its nested fields can only be matched by field id.
+        spark.sql(s"ALTER TABLE $target ADD COLUMN info.c INT")
+        spark.sql(s"ALTER TABLE $target ALTER COLUMN info.c FIRST")
+        spark.sql(s"ALTER TABLE $target RENAME COLUMN info.a TO renamed")
+      }
+
+      def delete(table: String): Unit =
+        spark.sql(s"DELETE FROM $catalog.$ns.$table WHERE id = 2")
+
+      def rows(table: String): Seq[Row] =
+        spark.sql(s"SELECT * FROM $catalog.$ns.$table ORDER BY id").collect().toSeq
+
+      val snapshot = captureWrite(cometTable)(delete(cometTable))
+      assert(snapshot.snapshotDelta == 1L, s"expected one commit, got $snapshot")
+      assertNativeCopyOnWriteScan(snapshot.plans)
+      withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+        delete(sparkTable)
+      }
+      assert(rows(cometTable) == rows(sparkTable))
+    }
+  }
+
+  /**
+   * Asserts that the copy-on-write target scan itself ran natively. The runtime group filter's
+   * subquery reads the same table through a batch query scan, so matching on the operator alone
+   * would pass even if the target scan fell back to Spark.
+   */
+  private def assertNativeCopyOnWriteScan(plans: Seq[SparkPlan]): Unit = {
+    val scans = plans.flatMap { plan =>
+      collectWithSubqueries(plan) { case s: CometIcebergNativeScanExec => s }
+    }
+    val cowScan = IcebergReflection.ClassNames.SPARK_COPY_ON_WRITE_SCAN
+    assert(
+      scans.exists(_.originalPlan.scan.getClass.getName == cowScan),
+      s"expected a native SparkCopyOnWriteScan. Plans:\n${plans.mkString("\n--\n")}")
   }
 
   test("native CoW MERGE preserves Spark summary counters with AQE on and off") {
