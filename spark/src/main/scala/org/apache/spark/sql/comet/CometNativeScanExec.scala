@@ -39,7 +39,7 @@ import com.google.common.base.Objects
 
 import org.apache.comet.parquet.CometParquetUtils
 import org.apache.comet.serde.OperatorOuterClass.Operator
-import org.apache.comet.serde.QueryPlanSerde.exprToProto
+import org.apache.comet.serde.operator.CometNativeScan
 import org.apache.comet.shims.ShimFileFormat
 
 /**
@@ -182,32 +182,37 @@ case class CometNativeScanExec(
     // (DataSourceScanExec.scala), which resolves ScalarSubquery -> Literal at execution time.
     val commonBytes = {
       val base = nativeOp.getNativeScan.getCommon
-      val scalarSubqueryFilters = dataFilters
-        .filter(_.exists(_.isInstanceOf[ExecScalarSubquery]))
-      scalarSubqueryFilters.foreach { f =>
-        f.foreach {
-          case s: ExecScalarSubquery =>
-            s.updateResult()
-          case _ =>
+      val pushDown = relation.sparkSession.sessionState.conf.parquetFilterPushDown
+      if (!pushDown) {
+        if (base.getHasDataFilters) {
+          base.toBuilder.clearDataFilters().setHasDataFilters(false).build().toByteArray
+        } else {
+          base.toByteArray
         }
-      }
-      val resolvedFilters = scalarSubqueryFilters
-        .map(_.transform { case s: ExecScalarSubquery =>
-          Literal.create(s.eval(null), s.dataType)
-        })
-      if (resolvedFilters.nonEmpty) {
-        val commonBuilder = base.toBuilder
-        commonBuilder.setHasDataFilters(true)
-        for (filter <- resolvedFilters) {
-          exprToProto(filter, output) match {
-            case Some(proto) => commonBuilder.addDataFilters(proto)
+      } else {
+        val scalarSubqueryFilters = dataFilters
+          .filter(_.exists(_.isInstanceOf[ExecScalarSubquery]))
+        scalarSubqueryFilters.foreach { f =>
+          f.foreach {
+            case s: ExecScalarSubquery =>
+              s.updateResult()
             case _ =>
-              logWarning(s"Could not serialize resolved scalar subquery filter: $filter")
           }
         }
-        commonBuilder.build().toByteArray
-      } else {
-        base.toByteArray
+        val resolvedFilters = scalarSubqueryFilters
+          .map(_.transform { case s: ExecScalarSubquery =>
+            Literal.create(s.eval(null), s.dataType)
+          })
+        val filtersToAdd =
+          (if (!base.getHasDataFilters) scan.supportedDataFilters else Seq.empty) ++
+            resolvedFilters
+        if (filtersToAdd.isEmpty) {
+          base.toByteArray
+        } else {
+          val commonBuilder = base.toBuilder
+          CometNativeScan.addDataFilters(commonBuilder, filtersToAdd, output)
+          commonBuilder.build().toByteArray
+        }
       }
     }
 

@@ -127,6 +127,21 @@ object DataTypeSupport {
   }
 
   /**
+   * True when a field named in `requiredFieldNames` folds under `toLowerCase(Locale.ROOT)` to the
+   * same name as another field in `fields`.
+   */
+  def hasCaseInsensitiveDuplicateFieldNames(
+      fields: Array[StructField],
+      requiredFieldNames: Set[String]): Boolean = {
+    val requiredFolded = requiredFieldNames.map(_.toLowerCase(Locale.ROOT))
+    val seen = mutable.HashSet.empty[String]
+    fields.exists { field =>
+      val folded = field.name.toLowerCase(Locale.ROOT)
+      requiredFolded.contains(folded) && !seen.add(folded)
+    }
+  }
+
+  /**
    * True when two of `fields` declare the same Parquet field id.
    *
    * Deliberately not Spark's check: `ParquetReadSupport.matchIdField` raises when one *requested*

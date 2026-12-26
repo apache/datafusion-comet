@@ -3217,7 +3217,7 @@ abstract class ParquetReadSuite extends CometTestBase {
 
   // Spark and Comet both raise the missing field ids error for `df`, and Comet plans the read
   // natively, so the error comes from the native check rather than from a fallback to Spark.
-  private def assertMissingFieldIds(df: => DataFrame): Unit = {
+  protected final def assertMissingFieldIds(df: => DataFrame): Unit = {
     checkCometOperators(stripAQEPlan(df.queryExecution.executedPlan))
     val (sparkError, cometError) = checkSparkAnswerMaybeThrows(df)
     Seq("Spark" -> sparkError, "Comet" -> cometError).foreach { case (engine, error) =>
@@ -3402,4 +3402,663 @@ class ParquetReadV1Suite extends ParquetReadSuite with AdaptiveSparkPlanHelper {
     }
   }
 
+  private def writeMillisFixture(path: Path, secondRowMillis: Long): Unit = {
+    val schema = MessageTypeParser.parseMessageType("""
+      |message root {
+      |  optional int64 id;
+      |  optional int64 match_id;
+      |  optional int64 ts(TIMESTAMP_MILLIS);
+      |  optional group s {
+      |    optional int32 k;
+      |    optional int64 ts(TIMESTAMP_MILLIS);
+      |  }
+      |}
+      |""".stripMargin)
+    val writer = createParquetWriter(schema, path)
+    Seq(0L, secondRowMillis).zipWithIndex.foreach { case (millis, k) =>
+      val record = new SimpleGroup(schema)
+      record.add(0, k.toLong)
+      record.add(1, 0L)
+      record.add(2, millis)
+      val nested = record.addGroup(3)
+      nested.add(0, k)
+      nested.add(1, millis)
+      writer.write(record)
+    }
+    writer.close()
+  }
+
+  private def writeFieldIdFixture(path: Path): Unit = {
+    val schema = MessageTypeParser.parseMessageType("""
+      |message root {
+      |  optional int64 a = 1;
+      |  optional int64 b = 2;
+      |  optional group s = 3 {
+      |    optional int32 k = 4;
+      |  }
+      |}
+      |""".stripMargin)
+    val writer = createParquetWriter(schema, path)
+    val rec = new SimpleGroup(schema)
+    rec.add(0, 10L)
+    rec.add(1, 20L)
+    rec.addGroup(2).add(0, 1)
+    writer.write(rec)
+    writer.close()
+  }
+
+  private def newV1OwnerSession(): org.apache.spark.sql.SparkSession = {
+    val owner = spark.newSession()
+    owner.conf.set(SQLConf.USE_V1_SOURCE_LIST.key, "parquet")
+    owner
+  }
+
+  private def withOwnerViews(key: String, viewPrefix: String)(
+      read: org.apache.spark.sql.SparkSession => DataFrame)(
+      check: (String, String) => Unit): Unit = {
+    val viewTrue = s"${viewPrefix}_true"
+    val viewFalse = s"${viewPrefix}_false"
+    val ownerTrue = newV1OwnerSession()
+    ownerTrue.conf.set(key, "true")
+    val ownerFalse = newV1OwnerSession()
+    ownerFalse.conf.set(key, "false")
+    withGlobalTempView(viewTrue, viewFalse) {
+      read(ownerTrue).createOrReplaceGlobalTempView(viewTrue)
+      read(ownerFalse).createOrReplaceGlobalTempView(viewFalse)
+      check(s"global_temp.$viewTrue", s"global_temp.$viewFalse")
+    }
+  }
+
+  private def assertPlanFallbackReason(df: DataFrame, expectedSubstring: String): Unit = {
+    val plan = df.queryExecution.executedPlan
+    assert(collect(plan) { case s: CometNativeScanExec => s }.isEmpty)
+    val reasons = new org.apache.comet.ExtendedExplainInfo().getFallbackReasons(plan)
+    assert(
+      reasons.exists(_.contains(expectedSubstring)),
+      s"Expected fallback containing '$expectedSubstring', got: ${reasons.mkString(", ")}")
+  }
+
+  test(
+    "global temp view Parquet reader honors owner caseSensitivity and retains query SQL analysis") {
+    withTempDir { dir =>
+      val path = new Path(dir.toURI.toString, "safe_millis.parquet")
+      writeMillisFixture(path, secondRowMillis = 1000L)
+      val caseKey = SQLConf.CASE_SENSITIVE.key
+
+      withOwnerViews(caseKey, "v_case")(
+        _.read.schema("id long, match_id long, TS timestamp").parquet(path.toString)) {
+        (vSens, vInsens) =>
+          withSQLConf(caseKey -> "false") {
+            checkSparkAnswerAndOperator(
+              spark.sql(s"SELECT TS FROM $vSens WHERE id <=> match_id"),
+              Seq(classOf[CometNativeScanExec]))
+          }
+
+          withSQLConf(caseKey -> "true") {
+            checkSparkAnswerAndOperator(
+              spark.sql(s"SELECT TS FROM $vInsens WHERE id <=> match_id"),
+              Seq(classOf[CometNativeScanExec]))
+            val err = intercept[org.apache.spark.sql.AnalysisException] {
+              spark.sql(s"SELECT ts FROM $vInsens WHERE id <=> match_id")
+            }
+            assert(err.getMessage.contains("ts"))
+          }
+
+          Seq("false", "true").foreach { queryCase =>
+            withSQLConf(caseKey -> queryCase) {
+              val unionDf = spark.sql(
+                s"SELECT 0 AS b, TS FROM $vSens WHERE id <=> match_id " +
+                  "UNION ALL " +
+                  s"SELECT 1 AS b, TS FROM $vInsens WHERE id <=> match_id")
+              val (_, cometPlan) = checkSparkAnswerAndOperator(unionDf)
+              assert(collect(cometPlan) { case s: CometNativeScanExec => s }.size == 2)
+            }
+          }
+      }
+    }
+  }
+
+  test("global temp view Parquet duplicate-field fallback honors owner caseSensitivity") {
+    withTempDir { dir =>
+      val dupPath = new Path(dir.toURI.toString, "dup_struct.parquet")
+      val dupSchema = MessageTypeParser.parseMessageType("""
+        |message root {
+        |  optional group s {
+        |    optional int64 a;
+        |    optional int64 A;
+        |  }
+        |}
+        |""".stripMargin)
+      val dupWriter = createParquetWriter(dupSchema, dupPath)
+      val rec = new SimpleGroup(dupSchema)
+      val grp = rec.addGroup(0)
+      grp.add(0, 1L)
+      grp.add(1, 2L)
+      dupWriter.write(rec)
+      dupWriter.close()
+
+      val caseKey = SQLConf.CASE_SENSITIVE.key
+      val owner = newV1OwnerSession()
+      owner.conf.set(caseKey, "true")
+
+      withGlobalTempView("v_dup_struct") {
+        owner.read
+          .schema("s struct<a: long, A: long>")
+          .parquet(dupPath.toString)
+          .createOrReplaceGlobalTempView("v_dup_struct")
+
+        withSQLConf(caseKey -> "false") {
+          val df = spark.sql("SELECT s FROM global_temp.v_dup_struct")
+          val (_, cometPlan) = checkSparkAnswerAndOperator(df)
+          assert(collect(cometPlan) { case s: CometNativeScanExec => s }.size == 1)
+        }
+
+        owner.conf.set(caseKey, "false")
+        withSQLConf(caseKey -> "true") {
+          assertPlanFallbackReason(
+            spark.sql("SELECT s FROM global_temp.v_dup_struct"),
+            "field names collide case-insensitively")
+        }
+      }
+    }
+  }
+
+  test("global temp view Parquet case-insensitive fallback checks unread serialized roots") {
+    withTempDir { dir =>
+      val path = new Path(dir.toURI.toString, "unread_root_case.parquet")
+      val caseKey = SQLConf.CASE_SENSITIVE.key
+      withSQLConf(CometConf.COMET_ENABLED.key -> "false", caseKey -> "true") {
+        spark.sql("SELECT 42 AS `V`, 99 AS tail").write.parquet(path.toString)
+      }
+
+      val owner = newV1OwnerSession()
+      owner.conf.set(caseKey, "true")
+
+      withGlobalTempView("v_unread_alias", "v_unread_tail") {
+        val base = owner.read.schema("v int, V int, tail int").parquet(path.toString)
+        val chosenView = base.selectExpr("V AS chosen")
+        assert(chosenView.queryExecution.analyzed.resolved)
+        chosenView.createOrReplaceGlobalTempView("v_unread_alias")
+        val tailView = base.select("tail")
+        assert(tailView.queryExecution.analyzed.resolved)
+        tailView.createOrReplaceGlobalTempView("v_unread_tail")
+
+        withSQLConf(caseKey -> "true") {
+          val dfSens = spark.sql("SELECT chosen FROM global_temp.v_unread_alias")
+          checkSparkAnswerAndOperator(dfSens, Seq(classOf[CometNativeScanExec]))
+          checkAnswer(dfSens, Seq(Row(42)))
+        }
+
+        owner.conf.set(caseKey, "false")
+        withSQLConf(caseKey -> "true") {
+          val dfColliding = spark.sql("SELECT chosen FROM global_temp.v_unread_alias")
+          assertPlanFallbackReason(dfColliding, "field names collide case-insensitively")
+          checkAnswer(dfColliding, Seq(Row(42)))
+          checkSparkAnswer(dfColliding)
+
+          val dfNonColliding = spark.sql("SELECT tail FROM global_temp.v_unread_tail")
+          checkSparkAnswerAndOperator(dfNonColliding, Seq(classOf[CometNativeScanExec]))
+          checkAnswer(dfNonColliding, Seq(Row(99)))
+        }
+      }
+    }
+  }
+
+  test("global temp view Parquet reader honors owner static filterPushdown") {
+    val errorClass =
+      if (isSpark40Plus) "FAILED_READ_FILE.NO_HINT" else "_LEGACY_ERROR_TEMP_2064"
+    withTempDir { dir =>
+      val path = new Path(dir.toURI.toString, "overflow_static.parquet")
+      writeMillisFixture(path, secondRowMillis = Long.MaxValue / 1000 + 1)
+      val pushKey = SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key
+
+      withOwnerViews(pushKey, "v_push")(_.read.parquet(path.toString)) { (vPushOn, vPushOff) =>
+        withSQLConf(pushKey -> "false") {
+          checkSparkAnswerAndOperator(
+            spark.sql(s"SELECT s.ts FROM $vPushOn WHERE s.k < 0"),
+            Seq(classOf[CometNativeScanExec]))
+          checkSparkAnswerAndOperator(spark.sql(s"SELECT max(s.ts) FROM $vPushOn WHERE s.k < 0"))
+        }
+
+        withSQLConf(pushKey -> "true") {
+          val errAgg = checkSparkError(
+            spark.sql(s"SELECT max(s.ts) FROM $vPushOff WHERE s.k < 0"),
+            errorClass)
+          assert(errAgg.getCause.isInstanceOf[ArithmeticException])
+          assert(errAgg.getCause.getMessage == "long overflow")
+
+          val errProj =
+            checkSparkError(spark.sql(s"SELECT s.ts FROM $vPushOff WHERE s.k < 0"), errorClass)
+          assert(errProj.getCause.isInstanceOf[ArithmeticException])
+          assert(errProj.getCause.getMessage == "long overflow")
+
+          val intDf = spark.sql(s"SELECT id FROM $vPushOff WHERE s.k < 0")
+          val (_, cometIntPlan) = checkSparkAnswerAndOperator(intDf)
+          val scans = collect(cometIntPlan) { case s: CometNativeScanExec => s }
+          assert(scans.size == 1 && scans.head.metrics("output_rows").value == 2)
+        }
+      }
+    }
+  }
+
+  test("global temp view Parquet reader honors owner scalar-subquery filterPushdown") {
+    assume(isSpark40Plus)
+    withTempDir { dir =>
+      val path = new Path(dir.toURI.toString, "overflow_subq.parquet")
+      writeMillisFixture(path, secondRowMillis = Long.MaxValue / 1000 + 1)
+      val pushKey = SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key
+
+      withOwnerViews(pushKey, "v_subq")(_.read.parquet(path.toString)) { (vSubqOn, vSubqOff) =>
+        withSQLConf(pushKey -> "false") {
+          checkSparkAnswerAndOperator(
+            spark.sql(s"SELECT s.ts FROM $vSubqOn " +
+              "WHERE s.k < (SELECT min(cast(id as int)) FROM range(2))"))
+        }
+
+        withSQLConf(pushKey -> "true") {
+          val errSubq = checkSparkError(
+            spark.sql(s"SELECT s.ts FROM $vSubqOff " +
+              "WHERE s.k < (SELECT min(cast(id as int)) FROM range(2))"),
+            "FAILED_READ_FILE.NO_HINT")
+          assert(errSubq.getCause.isInstanceOf[ArithmeticException])
+          assert(errSubq.getCause.getMessage == "long overflow")
+        }
+      }
+    }
+  }
+
+  test("global temp view Parquet pushdown honors owner setting at reader construction") {
+    assume(isSpark40Plus)
+    withTempDir { dir =>
+      val path = new Path(dir.toURI.toString, "timing_millis.parquet")
+      writeMillisFixture(path, secondRowMillis = Long.MaxValue / 1000 + 1)
+      val pushKey = SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key
+
+      // When pushdown is unchanged and there are no scalar subqueries, commonData must preserve
+      // the exact NativeScanCommon bytes serialized during planning (without bumping expr_id).
+      val ownerKeep = newV1OwnerSession()
+      ownerKeep.conf.set(pushKey, "true")
+      withGlobalTempView("v_keep") {
+        ownerKeep.read.parquet(path.toString).createOrReplaceGlobalTempView("v_keep")
+        withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false", pushKey -> "false") {
+          val staticDf = spark.sql("SELECT s.ts FROM global_temp.v_keep WHERE s.k < 0")
+          val staticScan =
+            collect(staticDf.queryExecution.executedPlan) { case s: CometNativeScanExec =>
+              s
+            }.head
+          val plannedCommon = staticScan.nativeOp.getNativeScan.getCommon
+          assert(plannedCommon.getHasDataFilters && plannedCommon.getDataFiltersCount > 0)
+          val plannedBytes = plannedCommon.toByteArray
+          assert(staticDf.collect().isEmpty)
+          assert(java.util.Arrays.equals(plannedBytes, staticScan.commonData))
+          assert(staticDf.collect().isEmpty)
+          assert(java.util.Arrays.equals(plannedBytes, staticScan.commonData))
+
+          val mixedDf = spark.sql(
+            "SELECT s.ts FROM global_temp.v_keep " +
+              "WHERE id >= 0 AND s.k < (SELECT min(cast(id as int)) FROM range(2))")
+          val mixedScan =
+            collect(mixedDf.queryExecution.executedPlan) { case s: CometNativeScanExec => s }.head
+          val mixedPlanned = mixedScan.nativeOp.getNativeScan.getCommon
+          val staticCount = mixedPlanned.getDataFiltersCount
+          assert(staticCount > 0)
+          assert(mixedDf.collect().isEmpty)
+          val firstMixedBytes = mixedScan.commonData
+          val mixedParsed =
+            org.apache.comet.serde.OperatorOuterClass.NativeScanCommon.parseFrom(firstMixedBytes)
+          assert(mixedParsed.getDataFiltersCount == staticCount + 1)
+          assert((0 until staticCount).forall(i =>
+            mixedParsed.getDataFilters(i) == mixedPlanned.getDataFilters(i)))
+          assert(mixedDf.collect().isEmpty)
+          assert(java.util.Arrays.equals(firstMixedBytes, mixedScan.commonData))
+        }
+      }
+
+      Seq(
+        "SELECT s.ts FROM global_temp.v_timing WHERE s.k < 0",
+        "SELECT s.ts FROM global_temp.v_timing " +
+          "WHERE s.k < (SELECT min(cast(id as int)) FROM range(2))")
+        .foreach { querySql =>
+          Seq(("false", "true"), ("true", "false")).foreach { case (planPush, execPush) =>
+            Seq("false", "true").foreach { queryPush =>
+              val owner = newV1OwnerSession()
+              owner.conf.set(pushKey, planPush)
+              withGlobalTempView("v_timing") {
+                owner.read.parquet(path.toString).createOrReplaceGlobalTempView("v_timing")
+                withSQLConf(
+                  SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+                  pushKey -> queryPush) {
+                  val sparkDf = {
+                    var d: DataFrame = null
+                    withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+                      d = spark.sql(querySql)
+                      d.queryExecution.executedPlan
+                    }
+                    d
+                  }
+                  val cometDf = spark.sql(querySql)
+                  assert(collect(cometDf.queryExecution.executedPlan) {
+                    case s: CometNativeScanExec =>
+                      s
+                  }.size == 1)
+
+                  owner.conf.set(pushKey, execPush)
+                  if (execPush == "true") {
+                    assert(sparkDf.collect().isEmpty)
+                    assert(cometDf.collect().isEmpty)
+                    owner.conf.set(pushKey, "false")
+                    assert(cometDf.collect().isEmpty)
+                  } else {
+                    val sparkErr = intercept[SparkException](sparkDf.collect())
+                    val cometErr = intercept[SparkException](cometDf.collect())
+                    assert(causeChain(sparkErr).exists(_.getMessage == "long overflow"))
+                    assert(causeChain(cometErr).exists(_.getMessage == "long overflow"))
+                  }
+                }
+              }
+            }
+          }
+        }
+    }
+  }
+
+  test("global temp view Parquet reader honors owner fieldId matching") {
+    withTempDir { dir =>
+      val path = new Path(dir.toURI.toString, "field_id.parquet")
+      writeFieldIdFixture(path)
+      val fieldIdKey = SQLConf.PARQUET_FIELD_ID_READ_ENABLED.key
+      val metaId1 = new MetadataBuilder().putLong("parquet.field.id", 1L).build()
+      val readByIdSchema = StructType(Seq(StructField("b", LongType, nullable = true, metaId1)))
+
+      withOwnerViews(fieldIdKey, "v_fid")(_.read.schema(readByIdSchema).parquet(path.toString)) {
+        (vIdOn, vIdOff) =>
+          withSQLConf(fieldIdKey -> "false") {
+            checkSparkAnswerAndOperator(
+              spark.sql(s"SELECT b FROM $vIdOn"),
+              Seq(classOf[CometNativeScanExec]))
+          }
+          withSQLConf(fieldIdKey -> "true") {
+            checkSparkAnswerAndOperator(
+              spark.sql(s"SELECT b FROM $vIdOff"),
+              Seq(classOf[CometNativeScanExec]))
+          }
+      }
+    }
+  }
+
+  test("global temp view Parquet duplicate fieldId fallback honors owner setting") {
+    withTempDir { dir =>
+      val path = new Path(dir.toURI.toString, "field_id_dup.parquet")
+      writeFieldIdFixture(path)
+      val fieldIdKey = SQLConf.PARQUET_FIELD_ID_READ_ENABLED.key
+      val metaId1 = new MetadataBuilder().putLong("parquet.field.id", 1L).build()
+      val dupFields = StructType(
+        Seq(
+          StructField("a", LongType, nullable = true, metaId1),
+          StructField("b", LongType, nullable = true, metaId1)))
+      val dupNestedSchema = StructType(Seq(StructField("s", dupFields, nullable = true)))
+
+      Seq(
+        (dupFields, "b", "duplicate Parquet field ids"),
+        (dupFields, "a, b", "Unsupported schema"),
+        (dupNestedSchema, "s", "Unsupported schema")).zipWithIndex.foreach {
+        case ((schema, colName, reason), idx) =>
+          withOwnerViews(fieldIdKey, s"v_fid_dup_$idx")(
+            _.read.schema(schema).parquet(path.toString)) { (vIdOn, vIdOff) =>
+            withSQLConf(fieldIdKey -> "false") {
+              assertPlanFallbackReason(spark.sql(s"SELECT $colName FROM $vIdOn"), reason)
+            }
+            withSQLConf(fieldIdKey -> "true") {
+              checkSparkAnswerAndOperator(
+                spark.sql(s"SELECT $colName FROM $vIdOff"),
+                Seq(classOf[CometNativeScanExec]))
+            }
+          }
+      }
+    }
+  }
+
+  test("global temp view Parquet reader honors owner missing-struct nullness setting") {
+    assume(isSpark41Plus)
+    withTempDir { dir =>
+      val path = new Path(dir.toURI.toString, "missing_struct.parquet")
+      writeFieldIdFixture(path)
+      val nullStructKey = "spark.sql.legacy.parquet.returnNullStructIfAllFieldsMissing"
+      val missingLeafSchema = StructType(
+        Seq(StructField("s", StructType(Seq(StructField("zz", IntegerType, nullable = true))))))
+
+      withOwnerViews(nullStructKey, "v_struct")(
+        _.read.schema(missingLeafSchema).parquet(path.toString)) { (vNull, vNonNull) =>
+        withSQLConf(nullStructKey -> "false") {
+          checkSparkAnswerAndOperator(spark.sql(s"SELECT s IS NULL FROM $vNull"))
+        }
+        withSQLConf(nullStructKey -> "true") {
+          checkSparkAnswerAndOperator(spark.sql(s"SELECT s IS NULL FROM $vNonNull"))
+        }
+      }
+    }
+  }
+
+  test("global temp view Parquet Variant scan honors owner timestamp inference settings") {
+    assume(Utils.variantType.isDefined, "VariantType requires Spark 4.0+")
+    withTempPath { dir =>
+      withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+        spark
+          .sql("""SELECT parse_json('{"a":1}') AS v""")
+          .coalesce(1)
+          .write
+          .parquet(dir.getCanonicalPath)
+      }
+      Seq(
+        (SQLConf.LEGACY_PARQUET_NANOS_AS_LONG.key, false),
+        (SQLConf.PARQUET_INFER_TIMESTAMP_NTZ_ENABLED.key, true)).zipWithIndex.foreach {
+        case ((confKey, ownerTrueIsNative), idx) =>
+          withOwnerViews(confKey, s"v_var_$idx")(_.read.parquet(dir.getCanonicalPath)) {
+            (vTrue, vFalse) =>
+              val (vNative, qForNative, vFallback, qForFallback) =
+                if (ownerTrueIsNative) (vTrue, "false", vFalse, "true")
+                else (vFalse, "true", vTrue, "false")
+
+              withSQLConf(
+                "spark.sql.variant.allowReadingShredded" -> "true",
+                "spark.sql.variant.pushVariantIntoScan" -> "false",
+                confKey -> qForNative) {
+                checkSparkAnswerAndOperator(
+                  spark.sql(s"SELECT v FROM $vNative"),
+                  Seq(classOf[CometNativeScanExec]))
+              }
+
+              withSQLConf(
+                "spark.sql.variant.allowReadingShredded" -> "true",
+                "spark.sql.variant.pushVariantIntoScan" -> "false",
+                confKey -> qForFallback) {
+                assertPlanFallbackReason(
+                  spark.sql(s"SELECT v FROM $vFallback"),
+                  "Native Variant scans require default Parquet timestamp inference")
+              }
+          }
+      }
+    }
+  }
+
+  test("global temp view Parquet reader honors owner enableVectorizedReader") {
+    withTempDir { dir =>
+      val path = new Path(dir.toURI.toString, "dec_narrow.parquet")
+      withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+        spark.sql("SELECT CAST(123456 AS DECIMAL(9, 0)) AS x").write.parquet(path.toString)
+      }
+      val vecKey = SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key
+      val allowKey = CometConf.COMET_SCAN_ALLOW_DISABLED_PARQUET_VECTORIZED_READER.key
+
+      withOwnerViews(vecKey, "v_vec")(_.read.schema("x decimal(4, 0)").parquet(path.toString)) {
+        (vVecOn, vVecOff) =>
+          // CometTestBase sets allowDisabledParquetVectorizedReader=true; restore the false
+          // default so the vectorized-reader gate is exercised.
+          withSQLConf(vecKey -> "true", allowKey -> "false") {
+            val df = spark.sql(s"SELECT x FROM $vVecOff")
+            assertPlanFallbackReason(df, s"$vecKey=false")
+            checkAnswer(df, Seq(Row(null)))
+            checkSparkAnswer(df)
+          }
+
+          withSQLConf(vecKey -> "false", allowKey -> "false") {
+            val df = spark.sql(s"SELECT x FROM $vVecOn")
+            assert(collect(df.queryExecution.executedPlan) { case s: CometNativeScanExec =>
+              s
+            }.size == 1)
+            var sparkErr: SparkException = null
+            withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+              sparkErr = intercept[SparkException](spark.sql(s"SELECT x FROM $vVecOn").collect())
+            }
+            val cometErr = intercept[SparkException](df.collect())
+            assert(
+              causeChain(sparkErr).exists(
+                _.isInstanceOf[SchemaColumnConvertNotSupportedException]))
+            assert(
+              causeChain(cometErr).exists(
+                _.isInstanceOf[SchemaColumnConvertNotSupportedException]))
+          }
+
+          withSQLConf(vecKey -> "true", allowKey -> "true") {
+            val df = spark.sql(s"SELECT x FROM $vVecOff")
+            assert(collect(df.queryExecution.executedPlan) { case s: CometNativeScanExec =>
+              s
+            }.size == 1)
+          }
+      }
+    }
+  }
+
+  test("global temp view Parquet reader honors owner fieldId.read.ignoreMissing") {
+    withTempDir { dir =>
+      val path = new Path(dir.toURI.toString, "no_field_ids.parquet")
+      withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+        spark.sql("SELECT 100 AS a").write.parquet(path.toString)
+      }
+      val readIdKey = SQLConf.PARQUET_FIELD_ID_READ_ENABLED.key
+      val ignoreMissingKey = SQLConf.IGNORE_MISSING_PARQUET_FIELD_ID.key
+      val schemaWithId = StructType(
+        Seq(
+          StructField(
+            "a",
+            IntegerType,
+            nullable = true,
+            new MetadataBuilder().putLong("parquet.field.id", 1L).build())))
+
+      Seq(true, false).zipWithIndex.foreach { case (readIdEnabled, idx) =>
+        withOwnerViews(ignoreMissingKey, s"v_fid_ign_$idx") { owner =>
+          owner.conf.set(readIdKey, readIdEnabled.toString)
+          owner.read.schema(schemaWithId).parquet(path.toString)
+        } { (vIgnoreOn, vIgnoreOff) =>
+          withSQLConf(readIdKey -> readIdEnabled.toString, ignoreMissingKey -> "false") {
+            val df = spark.sql(s"SELECT a FROM $vIgnoreOn")
+            checkSparkAnswerAndOperator(df, Seq(classOf[CometNativeScanExec]))
+            checkAnswer(df, Seq(Row(if (readIdEnabled) null else 100)))
+          }
+
+          withSQLConf(readIdKey -> readIdEnabled.toString, ignoreMissingKey -> "true") {
+            assertMissingFieldIds(spark.sql(s"SELECT a FROM $vIgnoreOff"))
+          }
+        }
+      }
+    }
+  }
+
+  test("global temp view Parquet reader honors owner int96TimestampConversion") {
+    withTempDir { dir =>
+      val impalaFile = new File(dir, "impala_timestamp.parq")
+      val resStream = Thread
+        .currentThread()
+        .getContextClassLoader
+        .getResourceAsStream("test-data/impala_timestamp.parq")
+      assert(resStream != null, "Missing test-data/impala_timestamp.parq resource")
+      try {
+        val copied = java.nio.file.Files
+          .copy(resStream, impalaFile.toPath, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        assert(copied > 0L)
+      } finally {
+        resStream.close()
+      }
+      val impalaPath = impalaFile.getCanonicalPath
+
+      val nestedPath = new Path(dir.toURI.toString, "nested_ts.parquet")
+      withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+        spark
+          .sql(
+            "SELECT 7 AS id, " +
+              "array(TIMESTAMP '2020-01-01 00:00:00') AS arr, " +
+              "map(1, TIMESTAMP '2020-01-01 00:00:00') AS mp")
+          .write
+          .parquet(nestedPath.toString)
+      }
+
+      val int96Key = SQLConf.PARQUET_INT96_TIMESTAMP_CONVERSION.key
+      val tzKey = SQLConf.SESSION_LOCAL_TIMEZONE.key
+
+      Seq("Asia/Taipei", "America/Los_Angeles").zipWithIndex.foreach { case (ownerTz, idx) =>
+        withOwnerViews(int96Key, s"v_int96_$idx") { owner =>
+          owner.conf.set(tzKey, ownerTz)
+          owner.read.parquet(impalaPath)
+        } { (vConvOn, vConvOff) =>
+          withSQLConf(int96Key -> "false", tzKey -> "UTC") {
+            val dfOn = spark.sql(s"SELECT unix_timestamp(ts) FROM $vConvOn")
+            assertPlanFallbackReason(dfOn, s"$int96Key=true")
+            checkSparkAnswer(dfOn)
+
+            val dfFilterCount = spark.sql(
+              s"SELECT count(*) FROM $vConvOn WHERE ts < TIMESTAMP '2001-01-01 00:00:00'")
+            assertPlanFallbackReason(dfFilterCount, s"$int96Key=true")
+            checkSparkAnswer(dfFilterCount)
+
+            // Projections that do not read TimestampType stay native.
+            val dfCountOnly = spark.sql(s"SELECT count(*) FROM $vConvOn")
+            checkSparkAnswerAndOperator(dfCountOnly, Seq(classOf[CometNativeScanExec]))
+
+            val dfOff = spark.sql(s"SELECT unix_timestamp(ts) FROM $vConvOff")
+            val (_, cometPlanOff) = checkSparkAnswerAndOperator(dfOff)
+            assert(collect(cometPlanOff) { case s: CometNativeScanExec => s }.size == 1)
+
+            val unionDf = spark.sql(
+              s"SELECT 0 AS src, unix_timestamp(ts) AS u FROM $vConvOn " +
+                "UNION ALL " +
+                s"SELECT 1 AS src, unix_timestamp(ts) AS u FROM $vConvOff")
+            checkSparkAnswer(unionDf)
+            val unionPlan = unionDf.queryExecution.executedPlan
+            assert(collect(unionPlan) { case s: CometNativeScanExec => s }.size == 1)
+            assert(collect(unionPlan) {
+              case f: org.apache.spark.sql.execution.FileSourceScanExec => f
+            }.size == 1)
+          }
+        }
+      }
+
+      // Nested Array/Map TimestampType columns fall back when owner conversion is enabled,
+      // while integer-only projections and Spark 4.0+ TIMESTAMP_NTZ reads stay native.
+      withOwnerViews(int96Key, "v_int96_nested") { owner =>
+        owner.conf.set(tzKey, "Asia/Taipei")
+        owner.read.parquet(nestedPath.toString)
+      } { (vNestedOn, _) =>
+        withSQLConf(int96Key -> "false", tzKey -> "UTC") {
+          assertPlanFallbackReason(spark.sql(s"SELECT arr FROM $vNestedOn"), s"$int96Key=true")
+          assertPlanFallbackReason(spark.sql(s"SELECT mp FROM $vNestedOn"), s"$int96Key=true")
+          checkSparkAnswerAndOperator(
+            spark.sql(s"SELECT id FROM $vNestedOn"),
+            Seq(classOf[CometNativeScanExec]))
+        }
+      }
+
+      if (isSpark40Plus) {
+        withOwnerViews(int96Key, "v_int96_ntz") { owner =>
+          owner.conf.set(tzKey, "Asia/Taipei")
+          owner.read.schema("ts timestamp_ntz").parquet(impalaPath)
+        } { (vNtzOn, _) =>
+          withSQLConf(int96Key -> "false", tzKey -> "UTC") {
+            checkSparkAnswerAndOperator(
+              spark.sql(s"SELECT ts FROM $vNtzOn"),
+              Seq(classOf[CometNativeScanExec]))
+          }
+        }
+      }
+    }
+  }
 }
