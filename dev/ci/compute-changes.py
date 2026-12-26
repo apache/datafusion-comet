@@ -46,6 +46,8 @@ FILTERS = {
         "spark-integration/**",
         # The strict warnings job compiles the Delta contrib against Spark 3.5.
         "contrib/delta-spark/**",
+        # The Spark 4.1 scans job builds and tests the Lance driver.
+        "contrib/lance/spark/**",
         "pom.xml",
         "**/pom.xml",
         ".mvn/**",

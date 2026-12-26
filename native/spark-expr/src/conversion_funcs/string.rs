@@ -701,30 +701,27 @@ fn is_special_value(trimmed: &str) -> bool {
             .any(|v| trimmed.eq_ignore_ascii_case(v))
 }
 
-/// Parse a decimal string into mantissa and scale
-/// e.g., "123.45" -> (12345, 2), "-0.001" -> (-1, 3) , 0e50 -> (0,50) etc
-/// Parse a string to decimal following Spark's behavior
+/// Parse a string into the unscaled integer for the target decimal type.
+///
+/// The full coefficient can overflow an i128 even when the result fits. Validate every
+/// digit, apply Spark's integral-digit limit, then round once at the target scale before
+/// checking precision. For example, `1.` followed by 50 zeros needs only `100` at scale 2.
 ///
 /// `zero_any_exponent` selects how a zero with a large exponent ("0e39") is cast. Spark used to
 /// apply the integral-digit limit to zero too, so such a string returned NULL (or raised
 /// NUMERIC_OUT_OF_SUPPORTED_RANGE under ANSI). Since SPARK-60118 Spark skips that limit for zero,
 /// which fits any decimal type, and casts it to 0.
 ///
-/// `tiny_to_zero` selects how a value far below the target scale's ulp is cast when the difference
-/// to the target scale does not fit in an int ("1e-2147483647" to a negative target scale). Spark
-/// used to rescale with `BigDecimal.setScale`, which throws a raw `ArithmeticException` there in
-/// every eval mode, so such a string is an error here too. Since SPARK-60119 Spark skips
-/// `setScale` when the magnitude already decides the result, and casts the value to 0.
+/// `tiny_to_zero` selects how a tiny value is cast when `BigDecimal.setScale` would need a
+/// divisor beyond the JDK's limit. Since SPARK-60119 Spark rounds it to zero. Earlier releases
+/// throw a raw `ArithmeticException` in every eval mode (see Comet issue #6966).
 ///
 /// Spark rejects a string whose integral part has more than 38 digits as soon as it has parsed it,
 /// with NUMERIC_OUT_OF_SUPPORTED_RANGE under ANSI, whatever the target type. It does not with
 /// `spark.sql.legacy.allowNegativeScaleOfDecimal`, and `skip_integral_digit_limit` is set then.
 /// Spark rescales the value like any other, and it fails the target type's precision check if it
-/// is too large, with NUMERIC_VALUE_OUT_OF_RANGE under ANSI. Two shapes still report
-/// CAST_INVALID_INPUT under ANSI instead: a scale adjustment to the target type over 38, which
-/// returns `Ok(None)` below (https://github.com/apache/datafusion-comet/issues/7576), and more
-/// digits than an i128 holds, which `parse_decimal_str` rejects
-/// (https://github.com/apache/datafusion-comet/issues/7581).
+/// is too large, with NUMERIC_VALUE_OUT_OF_RANGE under ANSI. A scale increase over 38 still
+/// reports CAST_INVALID_INPUT under ANSI (https://github.com/apache/datafusion-comet/issues/7576).
 fn parse_string_to_decimal(
     input_str: &str,
     precision: u8,
@@ -758,83 +755,12 @@ fn parse_string_to_decimal(
         return Ok(None);
     }
 
-    // validate and parse mantissa and exponent or bubble up the error
     let limit = if skip_integral_digit_limit {
         IntegralDigitLimit::Skipped
     } else {
         IntegralDigitLimit::Applied { zero_any_exponent }
     };
-    let (mantissa, exponent) = parse_decimal_str(trimmed, input_str, precision, scale, limit)?;
-
-    // Early return mantissa 0, which fits any decimal type.
-    if mantissa == 0 {
-        return Ok(Some(0));
-    }
-
-    // scale adjustment, in i64 so that an exponent near the i32 bounds cannot wrap
-    let target_scale = scale as i64;
-    let scale_adjustment = target_scale - exponent as i64;
-    // `BigDecimal.setScale`, which Spark rescales with, fails when the scale difference does not
-    // fit in an int (e.g. "1e-2147483647" to a negative target scale), so do not round to zero.
-    // Spark raises a raw `ArithmeticException` there in every eval mode. Spark 4.0.5, 4.1.4 and
-    // 4.2.1 skip `setScale` when the value is far below the target scale's ulp (SPARK-60119) and
-    // return 0 for that example; see https://github.com/apache/datafusion-comet/issues/6966 and
-    // https://github.com/apache/datafusion-comet/issues/7187. A difference below the int range
-    // puts a value of at most 38 digits more than 2^31 places below the target scale, so it
-    // rounds to 0 whatever its sign. A difference above the int range is a value too large for
-    // any precision, which stays an error.
-    if i32::try_from(scale_adjustment).is_err() {
-        if tiny_to_zero && scale_adjustment < 0 {
-            return Ok(Some(0));
-        }
-        return Err(invalid_decimal_cast(input_str, precision, scale));
-    }
-
-    let scaled_value = if scale_adjustment >= 0 {
-        // Need to multiply (increase scale) but return None if scale is too high to fit i128
-        if scale_adjustment > 38 {
-            return Ok(None);
-        }
-        // Bounded above, so pow10_i128 always returns Some.
-        mantissa.checked_mul(pow10_i128(scale_adjustment as u32).unwrap())
-    } else {
-        // Need to divide (decrease scale)
-        // Before SPARK-60119 (Spark 4.0.5, 4.1.4 and 4.2.1), Spark's `BigDecimal.setScale` also
-        // fails for a very large difference that still fits in an int, while this rounds to zero
-        // as those releases do: https://github.com/apache/datafusion-comet/issues/6966
-        if -scale_adjustment > 38 {
-            return Ok(Some(0));
-        }
-        let abs_scale_adjustment = (-scale_adjustment) as u32;
-
-        // Bounded above, so pow10_i128 always returns Some. The adjustment is at least 1
-        // here, so the divisor is a power of ten no smaller than 10.
-        let divisor = pow10_i128(abs_scale_adjustment).unwrap();
-        Some(div_round_half_up_i128(mantissa, divisor))
-    };
-
-    match scaled_value {
-        Some(value) => {
-            if is_validate_decimal_precision(value, precision) {
-                Ok(Some(value))
-            } else {
-                // Value ok but exceeds precision mentioned . THrow error
-                Err(SparkError::NumericValueOutOfRange {
-                    value: trimmed.to_string(),
-                    precision,
-                    scale,
-                })
-            }
-        }
-        None => {
-            // Overflow when scaling raise exception
-            Err(SparkError::NumericValueOutOfRange {
-                value: trimmed.to_string(),
-                precision,
-                scale,
-            })
-        }
-    }
+    parse_decimal_str(trimmed, input_str, precision, scale, limit, tiny_to_zero)
 }
 
 fn invalid_decimal_cast(value: &str, precision: u8, scale: i8) -> SparkError {
@@ -879,6 +805,15 @@ fn exceeds_integral_digit_limit(
         )
 }
 
+fn significant_digits(integral_part: &[u8], fractional_part: &[u8]) -> usize {
+    let leading_zeros = integral_part
+        .iter()
+        .chain(fractional_part)
+        .take_while(|&&digit| digit == b'0')
+        .count();
+    integral_part.len() + fractional_part.len() - leading_zeros
+}
+
 /// [`exceeds_integral_digit_limit`] for a string that may be over the limit, counting its digits.
 #[cold]
 #[inline(never)]
@@ -888,12 +823,7 @@ fn counted_digits_exceed_integral_digit_limit(
     scale: i32,
     zero_any_exponent: bool,
 ) -> bool {
-    let leading_zeros = integral_part
-        .iter()
-        .chain(fractional_part)
-        .take_while(|&&digit| digit == b'0')
-        .count();
-    let digits = integral_part.len() + fractional_part.len() - leading_zeros;
+    let digits = significant_digits(integral_part, fractional_part);
     if digits == 0 {
         // Spark counts integral digits for zero too, so "0e38" (scale -38) has 39 and is over the
         // limit. Spark stopped applying the limit to zero in SPARK-60118. Before that it counted
@@ -910,15 +840,42 @@ fn counted_digits_exceed_integral_digit_limit(
     }
 }
 
-/// Parse a decimal string into mantissa and scale
-/// e.g., "123.45" -> (12345, 2), "-0.001" -> (-1, 3) , 0e50 -> (0,50) etc
+// OpenJDK 17–24 reject (4 * n) / 32 > 2^26 in BigInteger.TEN.pow(n).
+// JDK-8355719 raises this limit on newer JDKs (Comet #6966).
+const MAX_DECIMAL_DIVISOR_EXPONENT: i64 = 536_870_919;
+
+// SPARK-60119 skips the divisor below 0.01 ulp or above the target precision.
+fn needs_decimal_divisor(digits: i64, adjustment: i64, precision: u8, tiny_to_zero: bool) -> bool {
+    digits != 0 && (!tiny_to_zero || (-1..=i64::from(precision)).contains(&(digits + adjustment)))
+}
+
+/// Multiply validated digits by `10^shift` and round HALF_UP to an integer magnitude.
+fn rescale_digits(digits: &[u8], shift: i64) -> Option<i128> {
+    if shift < 0 {
+        let keep = digits.len() as i64 + shift;
+        if keep < 0 {
+            return Some(0);
+        }
+        let keep = keep as usize;
+        let prefix = digits_to_i128(&digits[..keep])?;
+        prefix.checked_add(i128::from(digits[keep] >= b'5'))
+    } else {
+        let value = digits_to_i128(digits)?;
+        if value == 0 {
+            return Some(0);
+        }
+        value.checked_mul(pow10_i128(shift as u32)?)
+    }
+}
+
 fn parse_decimal_str(
     s: &str,
     original_str: &str,
     precision: u8,
     scale: i8,
     limit: IntegralDigitLimit,
-) -> SparkResult<(i128, i32)> {
+    tiny_to_zero: bool,
+) -> SparkResult<Option<i128>> {
     let bytes = s.as_bytes();
 
     let mut pos = 0;
@@ -986,8 +943,7 @@ fn parse_decimal_str(
         .map_err(|_| invalid_decimal_cast(original_str, precision, scale))?;
 
     // Spark checks the integral-digit limit right after `BigDecimal` has parsed the string, before
-    // it rescales the value to the target type. `BigDecimal` has no limit on its digits, so this
-    // also comes before the errors below for digits that do not fit in an i128.
+    // it rescales the value to the target type.
     if let IntegralDigitLimit::Applied { zero_any_exponent } = limit {
         if exceeds_integral_digit_limit(
             integral_part,
@@ -1002,22 +958,42 @@ fn parse_decimal_str(
         }
     }
 
-    let integral_value = digits_to_i128(integral_part)
-        .ok_or_else(|| invalid_decimal_cast(original_str, precision, scale))?;
+    let adjustment = i64::from(scale) - i64::from(final_scale);
+    let digits = || significant_digits(integral_part, fractional_part) as i64;
+    if adjustment > 38 {
+        return Ok((digits() == 0).then_some(0));
+    }
+    if -adjustment > MAX_DECIMAL_DIVISOR_EXPONENT
+        && needs_decimal_divisor(digits(), adjustment, precision, tiny_to_zero)
+    {
+        return Err(invalid_decimal_cast(original_str, precision, scale));
+    }
 
-    let fractional_value = digits_to_i128(fractional_part)
-        .ok_or_else(|| invalid_decimal_cast(original_str, precision, scale))?;
-
-    // Combine: value = integral * 10^fractional_scale + fractional.
-    // A fractional_scale beyond 38 cannot fit in an i128, so pow10_i128 returns None and this
-    // maps to the invalid-decimal error path instead of panicking.
-    let mantissa = pow10_i128(fractional_scale as u32)
-        .and_then(|p| integral_value.checked_mul(p))
-        .and_then(|v| v.checked_add(fractional_value))
-        .ok_or_else(|| invalid_decimal_cast(original_str, precision, scale))?;
-
-    let final_mantissa = if negative { -mantissa } else { mantissa };
-    Ok((final_mantissa, final_scale))
+    let magnitude = if adjustment >= 0 && integral_part.len() + fractional_part.len() <= 19 {
+        // No rounding is needed and every 19-digit coefficient fits in a u64.
+        let coefficient = integral_part
+            .iter()
+            .chain(fractional_part)
+            .fold(0_u64, |n, &digit| n * 10 + u64::from(digit - b'0'));
+        i128::from(coefficient).checked_mul(POW10_I128[adjustment as usize])
+    } else {
+        // The fractional slice retains fractional_scale + adjustment digits, exactly
+        // integral_shift. If this is negative, the fraction contributes zero and only
+        // the integral slice rounds. Otherwise the integral slice is exact.
+        let integral_shift = i64::from(exponent) + i64::from(scale);
+        rescale_digits(integral_part, integral_shift)
+            .and_then(|whole| whole.checked_add(rescale_digits(fractional_part, adjustment)?))
+    };
+    match magnitude {
+        Some(value) if value == 0 || is_validate_decimal_precision(value, precision) => {
+            Ok(Some(if negative { -value } else { value }))
+        }
+        _ => Err(SparkError::NumericValueOutOfRange {
+            value: s.to_string(),
+            precision,
+            scale,
+        }),
+    }
 }
 
 pub(crate) fn cast_string_to_date(
@@ -2670,6 +2646,13 @@ mod tests {
 
     #[test]
     fn test_parse_string_to_decimal_boundary() {
+        // The same coefficient on either side of the 19-digit fast path.
+        for s in ["-99999999999999999.99e1", "-099999999999999999.99e1"] {
+            assert_eq!(
+                parse_string_to_decimal(s, 38, 2, false, false, false).unwrap(),
+                Some(-99_999_999_999_999_999_990)
+            );
+        }
         // 38-digit integral parses (fits i128).
         let s38 = "9".repeat(38);
         assert!(parse_string_to_decimal(&s38, 38, 0, false, false, false)
@@ -2683,10 +2666,28 @@ mod tests {
             err.to_string().contains("NUMERIC_OUT_OF_SUPPORTED_RANGE"),
             "{err}"
         );
-        // Very long fractional part now returns Err via the invalid_decimal_cast path instead
-        // of panicking on 10_i128.pow(fractional_scale).
-        let over_long = format!("0.{}", "0".repeat(40));
-        assert!(parse_string_to_decimal(&over_long, 38, 10, false, false, false).is_err());
+    }
+
+    #[test]
+    fn test_parse_string_to_decimal_rounds_long_mantissa() {
+        let parse = |s: &str, scale| parse_string_to_decimal(s, 38, scale, false, false, false);
+        let zeros = "0".repeat(40);
+        let nines = "9".repeat(38);
+        for (s, scale, expected) in [
+            (format!("0.{zeros}"), 10, 0),
+            (format!("0.{zeros}12e42"), 2, 1200),
+            (format!("-125{zeros}.9e-42"), 1, -13),
+            (format!("-0.{zeros}5e40"), 0, -1),
+            (format!("0.{nines}49"), 38, 10i128.pow(38) - 1),
+        ] {
+            assert_eq!(parse(&s, scale).unwrap(), Some(expected), "{s}");
+        }
+        // Rounding carries into the 39th digit.
+        let err = parse(&format!("0.{nines}5"), 38).unwrap_err();
+        assert!(matches!(err, SparkError::NumericValueOutOfRange { .. }));
+        // Validate even the digits past the rounding position.
+        let err = parse(&format!("0.{nines}5x"), 38).unwrap_err();
+        assert!(err.to_string().contains("CAST_INVALID_INPUT"), "{err}");
     }
 
     #[test]
@@ -2993,7 +2994,7 @@ mod tests {
             assert!(err.to_string().contains("CAST_INVALID_INPUT"), "{s}: {err}");
         }
         // The parsed scale fits in an int, but rescaling it to a negative target scale does not.
-        // `test_parse_string_to_decimal_tiny_value_to_negative_scale` covers it from here.
+        // `test_parse_string_to_decimal_extreme_scale_drop` covers it from here.
         let err =
             parse_string_to_decimal("1e-2147483647", 10, -2, false, false, false).unwrap_err();
         assert!(err.to_string().contains("CAST_INVALID_INPUT"), "{err}");
@@ -3007,24 +3008,28 @@ mod tests {
         );
     }
 
-    /// `BigDecimal.setScale` fails when the difference to the target scale does not fit in an int,
-    /// so Spark used to raise a raw `ArithmeticException` for a string such as "1e-2147483647" cast
-    /// to a negative-scale decimal, in every eval mode. Since SPARK-60119 Spark skips `setScale`
-    /// for a value far below the target scale's ulp and casts it to 0, whatever its sign.
+    /// Before SPARK-60119, `BigDecimal.setScale` could fail for a nonzero value when the
+    /// drop exceeded the int range or the divisor exceeded `BigInteger`'s range.
     #[test]
-    fn test_parse_string_to_decimal_tiny_value_to_negative_scale() {
+    fn test_parse_string_to_decimal_extreme_scale_drop() {
+        let long = "9999999999999999999999999999999999999999e-2147483647";
         // A target with a negative scale exists only with
         // `spark.sql.legacy.allowNegativeScaleOfDecimal`, which also lifts the limit on integral
         // digits, so both settings of the limit are checked.
         for skip_integral_digit_limit in [false, true] {
-            for s in [
-                "1e-2147483647",
-                "-1e-2147483647",
-                "12e-2147483647",
-                "99999999999999999999999999999999999999e-2147483647",
+            for (s, scale) in [
+                ("1e-2147483647", -2),
+                ("-1e-2147483647", -2),
+                ("12e-2147483647", -2),
+                ("99999999999999999999999999999999999999e-2147483647", -2),
+                (long, -1), // drop 2^31
+                (long, 2),  // drop 2^31 - 3
+                ("1e-2147483646", -1),
+                ("1e-536870922", 2), // first drop rejected by BigInteger.TEN.pow on JDK 17/21
+                ("1e-536870923", 2),
             ] {
                 let err =
-                    parse_string_to_decimal(s, 10, -2, false, false, skip_integral_digit_limit)
+                    parse_string_to_decimal(s, 10, scale, false, false, skip_integral_digit_limit)
                         .unwrap_err();
                 assert!(err.to_string().contains("CAST_INVALID_INPUT"), "{s}: {err}");
                 for zero_any_exponent in [false, true] {
@@ -3032,7 +3037,7 @@ mod tests {
                         parse_string_to_decimal(
                             s,
                             10,
-                            -2,
+                            scale,
                             zero_any_exponent,
                             true,
                             skip_integral_digit_limit
@@ -3045,16 +3050,15 @@ mod tests {
                 }
             }
         }
-        // The option only changes a difference below the int range. One above it is a value too
-        // large for any precision, so it stays an error once the limit on integral digits is
-        // skipped (without that, the limit rejects the string first), and a difference that fits
-        // in an int gives the same result either way.
+        // Scale increases, zero and drops within the divisor limit behave the same either way.
         for tiny_to_zero in [false, true] {
-            let err = parse_string_to_decimal("1e2147483647", 10, 2, true, tiny_to_zero, true)
-                .unwrap_err();
-            assert!(err.to_string().contains("CAST_INVALID_INPUT"), "{err}");
+            assert_eq!(
+                parse_string_to_decimal("1e2147483647", 10, 2, true, tiny_to_zero, true).unwrap(),
+                None
+            );
             for (s, scale) in [
-                ("1e-2147483646", -1),
+                ("0e-2147483647", 2),
+                ("1e-536870921", 2), // last drop accepted by BigInteger.TEN.pow on JDK 17/21
                 ("1e-100000000", 2),
                 ("-1e-100000000", -2),
                 ("123", -2),
@@ -3067,6 +3071,16 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_decimal_divisor_at_magnitude_boundaries() {
+        let drop = 536_870_920;
+        let needs_divisor = |digits| needs_decimal_divisor(digits, -drop, 10, true);
+        assert!(!needs_divisor(drop - 2));
+        assert!(needs_divisor(drop - 1));
+        assert!(needs_divisor(drop + 10));
+        assert!(!needs_divisor(drop + 11));
     }
 
     /// The option reaches both decimal widths from `SparkCastOptions`, and the result is the same
@@ -3198,10 +3212,7 @@ mod tests {
     }
 
     /// Without `spark.sql.legacy.allowNegativeScaleOfDecimal`, Spark rejects such a string before it
-    /// rescales it, whatever the target type, so the error is NUMERIC_OUT_OF_SUPPORTED_RANGE and
-    /// not the one the digits would give when the cast goes on: an invalid input for digits or a
-    /// scale adjustment that do not fit an i128, or NUMERIC_VALUE_OUT_OF_RANGE for a value that
-    /// does not fit the target type. A string with up to 38 integral digits goes on as before.
+    /// rescales it, whatever the target type, so the error is NUMERIC_OUT_OF_SUPPORTED_RANGE.
     #[test]
     fn test_parse_string_to_decimal_integral_digit_limit() {
         for s in over_integral_digit_limit() {
@@ -3277,9 +3288,11 @@ mod tests {
     #[test]
     fn test_parse_string_to_decimal_skip_integral_digit_limit() {
         let one_and_38_zeros = format!("1{}", "0".repeat(38));
+        let forty_digits = format!("1{}", "0".repeat(39));
         for (s, precision, scale) in [
             (one_and_38_zeros.as_str(), 10, 2),
             (one_and_38_zeros.as_str(), 38, 0),
+            (forty_digits.as_str(), 10, 2),
         ] {
             let err = parse_string_to_decimal(s, precision, scale, false, false, true).unwrap_err();
             assert!(
@@ -3296,17 +3309,11 @@ mod tests {
                 );
             }
         }
-        // Two shapes that are too large for the target type but still do not report
-        // NUMERIC_VALUE_OUT_OF_RANGE as Spark does: a scale adjustment over 38 returns `None`,
-        // which the cast reports as CAST_INVALID_INPUT under ANSI (#7576), and more digits than
-        // an i128 holds are rejected as an invalid input (#7581).
+        // A scale increase over 38 still returns None (#7576).
         assert_eq!(
             parse_string_to_decimal("6E+38", 10, 2, false, false, true).unwrap(),
             None
         );
-        let forty_digits = format!("1{}", "0".repeat(39));
-        let err = parse_string_to_decimal(&forty_digits, 10, 2, false, false, true).unwrap_err();
-        assert!(err.to_string().contains("CAST_INVALID_INPUT"), "{err}");
         // The scale adjustment of "6E+38" to a negative-scale target is 8, so it is a value.
         assert_eq!(
             parse_string_to_decimal("6E+38", 10, -30, false, false, true).unwrap(),
@@ -3424,7 +3431,7 @@ mod tests {
 
         // A string over the limit, and one the setting lets through that is too large for the target.
         let over_the_limit = "6E+38".to_string();
-        let too_large = format!("1{}", "0".repeat(38));
+        let too_large = format!("1{}", "0".repeat(39));
         for to_type in [DataType::Decimal128(10, 2), DataType::Decimal256(10, 2)] {
             for eval_mode in [EvalMode::Legacy, EvalMode::Try, EvalMode::Ansi] {
                 for (s, skip_integral_digit_limit, ansi_error) in [
