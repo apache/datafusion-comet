@@ -467,7 +467,7 @@ Spark uses for code generation. Enabled by default via
 | `negative` | ✅ | Native |  |
 | `pi` | ✅ | Native |  |
 | `pmod` | ✅ | Codegen dispatch |  |
-| `positive` | ✅ | Codegen dispatch |  |
+| `positive` | ✅ | Native | Returns its input unchanged, so Comet evaluates only the input. Spark 4.0+ removes `positive` before Comet sees the plan. |
 | `pow` | ✅ | Native |  |
 | `power` | ✅ | Native |  |
 | `radians` | ✅ | Native |  |
