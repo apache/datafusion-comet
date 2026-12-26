@@ -98,6 +98,7 @@ message Expr {
     AtLeastNNonNulls at_least_n_non_nulls = 76;
     HigherOrderFunc higher_order_func = 77;
     LambdaVariable lambda_variable = 78;
+    AssertNotNull assert_not_null = 79;
   }
 
   reserved 20;
@@ -813,4 +814,11 @@ message NativeScalarUdf {
 message AtLeastNNonNulls {
   int32 n = 1;
   repeated Expr children = 2;
+}
+
+// Fails with NOT_NULL_ASSERT_VIOLATION if the child is NULL for any row.
+message AssertNotNull {
+  Expr child = 1;
+  // Spark's walkedTypePath already joined as walkedTypePath.mkString("\n", "\n", "\n").
+  string walked_type_path = 2;
 }
