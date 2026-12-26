@@ -2117,7 +2117,9 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
           enableReplaceObject(true)
 
           override protected def replaceObject(obj: AnyRef): AnyRef = {
-            assert(!obj.isInstanceOf[CometIcebergWriteExec], "write task captured the driver plan")
+            assert(
+              !obj.isInstanceOf[CometIcebergWriteExec],
+              "write task captured the driver plan")
             obj
           }
         }
