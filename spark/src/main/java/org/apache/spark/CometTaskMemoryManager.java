@@ -117,6 +117,8 @@ public class CometTaskMemoryManager {
 
   // Called by Comet native through JNI
   public void releaseMemory(long size) {
+    // Release in Spark first so a throwing release does not lower our accounting.
+    internal.releaseExecutionMemory(size, nativeMemoryConsumer);
     if (logger.isTraceEnabled()) {
       logger.trace("Task {} released {} bytes", taskAttemptId, size);
     }
@@ -128,7 +130,6 @@ public class CometTaskMemoryManager {
           newUsed,
           size);
     }
-    internal.releaseExecutionMemory(size, nativeMemoryConsumer);
   }
 
   public long getUsed() {

@@ -83,8 +83,9 @@ private[local] class LocalQueryIterator(spec: LocalQuerySpec, context: TaskConte
   }
 
   private def executionFailure(failure: Throwable): Throwable = {
-    // A file read error that does not name its file names the failing partition's files, as
-    // ordinary execution names its task's. Read before close, which forgets the partition.
+    // A file read error that does not name its file names the failing partition's file when it
+    // has only one, as ordinary execution names its task's. Read before close, which forgets the
+    // partition.
     val filePaths = failure match {
       case _: CometQueryExecutionException if id != 0L =>
         val partition =

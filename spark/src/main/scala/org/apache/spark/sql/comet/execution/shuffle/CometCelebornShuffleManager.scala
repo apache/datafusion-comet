@@ -35,6 +35,7 @@ import org.apache.spark.rpc.{RpcCallContext, RpcEndpointRef, RpcEnv, ThreadSafeR
 import org.apache.spark.scheduler.OutputCommitCoordinator
 import org.apache.spark.shuffle.{BaseShuffleHandle, ShuffleBlockResolver, ShuffleHandle, ShuffleManager, ShuffleReader, ShuffleReadMetricsReporter, ShuffleWriteMetricsReporter, ShuffleWriter}
 import org.apache.spark.sql.comet.PlanDataInjector
+import org.apache.spark.sql.comet.shims.ShimBlockingShuffleManager
 import org.apache.spark.util.RpcUtils
 
 import org.apache.comet.CometConf
@@ -57,7 +58,7 @@ class CometCelebornShuffleManager private[shuffle] (
     planningSupportFactory: SparkConf => CelebornNativeShufflePlanningSupport = conf =>
       CometCelebornShuffleManager.nativeShufflePlanningSupport(conf),
     localManagerFactory: SparkConf => ShuffleManager = conf => new CometShuffleManager(conf))
-    extends ShuffleManager {
+    extends ShimBlockingShuffleManager {
 
   /** Constructor used by Spark on both the driver and executors. */
   def this(conf: SparkConf, isDriver: Boolean) =
@@ -283,7 +284,8 @@ class CometCelebornShuffleManager private[shuffle] (
     }
   }
 
-  override def shuffleBlockResolver: ShuffleBlockResolver = backend.shuffleBlockResolver
+  override def shuffleBlockResolver: ShuffleBlockResolver =
+    ShimBlockingShuffleManager.blockResolver(backend)
 
   override def unregisterShuffle(shuffleId: Int): Boolean = {
     sizeLimitFallbacks.remove(shuffleId)
@@ -821,7 +823,7 @@ private[shuffle] final class CelebornShuffleGenerationCoordinator(
       taskAttempt: Int): Boolean =
     outputCommitCoordinator.synchronized {
       // Spark records task failures here even when no file-output commit was requested. Read that
-      // record without acquiring its commit slot: Spark 3.4 aborts the whole stage if an authorized
+      // record without acquiring its commit slot: Spark aborts the whole stage if an authorized
       // file committer fails, including executor loss before native map output has been written.
       val stageStatesField = classOf[OutputCommitCoordinator].getDeclaredField("stageStates")
       stageStatesField.setAccessible(true)

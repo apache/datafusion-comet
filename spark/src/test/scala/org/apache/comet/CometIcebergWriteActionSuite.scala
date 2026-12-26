@@ -49,6 +49,7 @@ import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.comet.{CometExec, CometIcebergWriteExec, CometMergeRowsExec, IcebergCommitExec, IcebergSchedulerTestProbe, IcebergWriteExec}
+import org.apache.spark.sql.comet.execution.arrow.CometNativeArrowSource
 import org.apache.spark.sql.connector.catalog.InMemoryTableCatalog
 import org.apache.spark.sql.connector.write.{BatchWrite, DataWriterFactory, PhysicalWriteInfo, Write, WriterCommitMessage}
 import org.apache.spark.sql.execution.{ColumnarToRowTransition, LeafExecNode, SparkPlan}
@@ -58,7 +59,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.Trigger
 import org.apache.spark.sql.types.{DoubleType, IntegerType, StringType, StructField, StructType}
 
-import org.apache.comet.CometSparkSessionExtensions.{isSpark35Plus, isSpark41Plus, isSpark42Plus}
+import org.apache.comet.CometSparkSessionExtensions.{isSpark41Plus, isSpark42Plus}
 import org.apache.comet.iceberg.{IcebergReflection, IcebergWriteReportListener, PositionDeltaWrite}
 import org.apache.comet.serde.Unsupported
 import org.apache.comet.serde.operator.CometIcebergNativeWrite
@@ -272,7 +273,6 @@ class CometIcebergWriteActionSuite
   // https://github.com/apache/datafusion-comet/issues/6240
   test("a merge-on-read write keeps Spark's own write plan when only the write flag is set") {
     assume(icebergAvailable, "Iceberg not available in classpath")
-    assume(isSpark35Plus, "WriteDelta interception starts with Spark 3.5")
     withIcebergCatalog { _ =>
       createTable(
         "mor_defaults",
@@ -444,6 +444,87 @@ class CometIcebergWriteActionSuite
         commitNodes.exists(_.metrics("numCommittedMessages").value == 1),
         "expected the dummy single-partition write task to produce one commit message")
       assertRows("zero_part", expectedIds = Seq.empty)
+    }
+  }
+
+  // https://github.com/apache/datafusion-comet/issues/7239. A conversion of Spark rows writes
+  // every batch into the same vectors, and closing a struct vector drops its children. The write
+  // reads the conversion's Arrow stream, as native shuffle does, rather than batches it would
+  // close once native had them, which left the second batch of a partition without them.
+  test("native write reads a struct column that a conversion writes over several batches") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    val schema = new StructType()
+      .add("id", IntegerType)
+      .add("s", new StructType().add("a", IntegerType))
+    val data = (1 to 100).map(i => Row(i, Row(i)))
+    withIcebergCatalog { _ =>
+      // A converted RDD scan and a local table scan, in several partitions of several batches.
+      val rdd = spark.createDataFrame(spark.sparkContext.parallelize(data, 3), schema)
+      val local = spark.createDataFrame(java.util.Arrays.asList(data: _*), schema)
+      for ((df, table) <- Seq((rdd, "struct_rdd"), (local, "struct_local"))) {
+        spark.sql(s"CREATE TABLE $catalog.$ns.$table (id INT, s STRUCT<a: INT>) USING iceberg")
+        val snapshot = captureWrite(table) {
+          withNativeEnabled {
+            withSQLConf(
+              CometConf.COMET_BATCH_SIZE.key -> "7",
+              CometConf.COMET_CONVERT_FROM_RDD_ENABLED.key -> "true") {
+              df.writeTo(s"$catalog.$ns.$table").append()
+            }
+          }
+        }
+        assert(snapshot.snapshotDelta == 1L, s"expected 1 commit, got ${snapshot.snapshotDelta}")
+        val nativeWrites = snapshot.plans.flatMap { plan =>
+          collectWithSubqueries(plan) { case e: CometIcebergWriteExec => e }
+        }
+        assert(
+          nativeWrites.exists(_.child.isInstanceOf[CometNativeArrowSource]),
+          s"expected a CometIcebergWriteExec over the $table source. Plans:\n" +
+            snapshot.plans.mkString("\n--\n"))
+        assertRows(table, expectedIds = 1 to 100)
+        val fields = spark
+          .sql(s"SELECT s.a FROM $catalog.$ns.$table ORDER BY id")
+          .collect()
+          .map(_.getInt(0))
+          .toSeq
+        assert(fields == (1 to 100), s"$table: expected ${1 to 100}, got $fields")
+      }
+    }
+  }
+
+  // The write reads a conversion's stream directly, so the probe's RDD cannot sit between
+  // them. The probe still runs before each task exports its stream and sees the rows native
+  // pulls, as it does for a wrapped child.
+  test("the scheduler probe observes a source whose stream the write reads directly") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    withIcebergCatalog { _ =>
+      spark.sql(s"CREATE TABLE $catalog.$ns.probe_stream (id INT) USING iceberg")
+      val rows = spark.sparkContext.parallelize((1 to 20).map(i => Row(i)), 2)
+      val schema = new StructType().add("id", IntegerType)
+      StreamSourceProbe.reset()
+      val snapshot = IcebergSchedulerTestProbe.withProbe(StreamSourceProbe) {
+        withNativeEnabled {
+          captureWrite("probe_stream") {
+            withSQLConf(
+              CometConf.COMET_BATCH_SIZE.key -> "3",
+              CometConf.COMET_CONVERT_FROM_RDD_ENABLED.key -> "true") {
+              spark.createDataFrame(rows, schema).writeTo(s"$catalog.$ns.probe_stream").append()
+            }
+          }
+        }
+      }
+      assert(snapshot.snapshotDelta == 1L, s"expected 1 commit, got ${snapshot.snapshotDelta}")
+      val nativeWrites = snapshot.plans.flatMap { plan =>
+        collectWithSubqueries(plan) { case e: CometIcebergWriteExec => e }
+      }
+      assert(
+        nativeWrites.exists(_.child.isInstanceOf[CometNativeArrowSource]),
+        "expected a CometIcebergWriteExec over the conversion. Plans:\n" +
+          snapshot.plans.mkString("\n--\n"))
+      assert(StreamSourceProbe.started == Set(0, 1), StreamSourceProbe.started)
+      // The rows each partition supplied, counted up to the pull that found the stream drained.
+      assert(StreamSourceProbe.rows == Map(0 -> 10L, 1 -> 10L), StreamSourceProbe.rows)
+      assert(StreamSourceProbe.handoffs == Set(0, 1), StreamSourceProbe.handoffs)
+      assertRows("probe_stream", expectedIds = 1 to 20)
     }
   }
 
@@ -977,7 +1058,6 @@ class CometIcebergWriteActionSuite
   Seq("DELETE", "UPDATE", "MERGE").foreach { command =>
     test(s"WriteDelta $command is recognized and stays on Iceberg JVM DeltaWriter") {
       assume(icebergAvailable, "Iceberg not available in classpath")
-      assume(isSpark35Plus, "WriteDelta interception starts with Spark 3.5")
       withIcebergCatalog { _ =>
         val suffix = command.toLowerCase(java.util.Locale.ROOT)
         val cometTable = s"write_delta_${suffix}_comet"
@@ -1554,7 +1634,6 @@ class CometIcebergWriteActionSuite
   // the new rows their ids at commit time, so those writes stay native on a v3 table.
   test("native acceleration: format-version=3 appends and overwrites match iceberg-java") {
     assumeNativeAcceleration()
-    assume(isSpark35Plus, "V3 tables require Iceberg 1.8.1+ (Spark 3.5 profile)")
     withIcebergCatalog { warehouseDir =>
       Seq("v3_native", "v3_jvm").foreach { t =>
         createTable(
@@ -1714,6 +1793,108 @@ class CometIcebergWriteActionSuite
         spark.sql(s"SELECT * FROM $catalog.$ns.$t ORDER BY id").collect().toSeq
       val native = rows("default_native")
       assert(native == rows("default_jvm"), s"native: ${native.mkString}")
+    }
+  }
+
+  Seq(false, true).foreach { partitioned =>
+    test(
+      "native acceleration: a top-level unknown column matches iceberg-java " +
+        s"(partitioned = $partitioned)") {
+      assumeNativeAcceleration()
+      assume(icebergVersionAtLeast(1, 10), "The unknown type requires Iceberg 1.10+")
+      withIcebergCatalog { _ =>
+        val nativeTable = s"unknown_native_$partitioned"
+        val jvmTable = s"unknown_jvm_$partitioned"
+        Seq(nativeTable, jvmTable).foreach { t =>
+          createTable(t, partitionSpec = "", properties = Some("'format-version'='3'"))
+          addIcebergColumn(loadIcebergTable(spark, catalog, ns, t), "u", icebergUnknownType())
+          spark.sql(s"ALTER TABLE $catalog.$ns.$t ADD COLUMN tail STRING")
+          // `tail` sits after `u`, so its partition source index shifts once `u` is pruned.
+          if (partitioned) spark.sql(s"ALTER TABLE $catalog.$ns.$t ADD PARTITION FIELD tail")
+          spark.sql(s"REFRESH TABLE $catalog.$ns.$t")
+        }
+        def insert(t: String): Unit =
+          spark.sql(
+            s"INSERT INTO $catalog.$ns.$t VALUES (1, 'us', 1.0, NULL, 'a'), (2, 'eu', 2.0, NULL, NULL)")
+        assertNativeWriteEngages(nativeTable, Seq(1, 2))(insert(nativeTable))
+        insert(jvmTable)
+        def rows(t: String): Seq[Row] =
+          spark.sql(s"SELECT * FROM $catalog.$ns.$t ORDER BY id").collect().toSeq
+        assert(rows(nativeTable) == rows(jvmTable))
+        // Neither writer puts `u` in the data file or its metrics.
+        def footerColumns(t: String): Set[String] =
+          spark
+            .sql(s"SELECT file_path FROM $catalog.$ns.$t.files")
+            .collect()
+            .flatMap { r =>
+              val reader = ParquetFileReader.open(HadoopInputFile
+                .fromPath(new HadoopPath(r.getString(0)), spark.sessionState.newHadoopConf()))
+              try reader.getFooter.getFileMetaData.getSchema.getPaths.asScala.map(_.mkString("."))
+              finally reader.close()
+            }
+            .toSet
+        assert(footerColumns(nativeTable) == Set("id", "region", "amount", "tail"))
+        assert(footerColumns(jvmTable) == footerColumns(nativeTable))
+        def metricIds(t: String): Seq[Row] =
+          spark
+            .sql("SELECT map_keys(column_sizes), map_keys(value_counts), " +
+              s"map_keys(null_value_counts) FROM $catalog.$ns.$t.files")
+            .collect()
+            .toSeq
+        assert(metricIds(nativeTable) == metricIds(jvmTable))
+      }
+    }
+  }
+
+  test("native acceleration: all-NULL plain columns beside an unknown column are written") {
+    assumeNativeAcceleration()
+    assume(icebergVersionAtLeast(1, 10), "The unknown type requires Iceberg 1.10+")
+    withIcebergCatalog { _ =>
+      val t = "all_null_beside_unknown"
+      createTable(t, partitionSpec = "", properties = Some("'format-version'='3'"))
+      addIcebergColumn(loadIcebergTable(spark, catalog, ns, t), "u", icebergUnknownType())
+      spark.sql(s"REFRESH TABLE $catalog.$ns.$t")
+      // Spark casts the untyped NULLs for `region` and `amount`, so only `u` arrives as Null.
+      assertNativeWriteEngages(t, Seq(1, 2)) {
+        spark.sql(
+          s"INSERT INTO $catalog.$ns.$t SELECT CAST(id + 1 AS INT), NULL, NULL, NULL FROM range(2)")
+      }
+      assert(
+        spark.sql(s"SELECT region, amount, u FROM $catalog.$ns.$t").collect().toSeq ==
+          Seq.fill(2)(Row(null, null, null)))
+    }
+  }
+
+  test("native acceleration: a partition sourced from an unknown column falls back") {
+    assumeNativeAcceleration()
+    assume(icebergVersionAtLeast(1, 10), "The unknown type requires Iceberg 1.10+")
+    withIcebergCatalog { _ =>
+      def createUnknownPartitioned(t: String): Unit = {
+        createTable(t, partitionSpec = "", properties = Some("'format-version'='3'"))
+        addIcebergColumn(loadIcebergTable(spark, catalog, ns, t), "u", icebergUnknownType())
+        spark.sql(s"ALTER TABLE $catalog.$ns.$t ADD PARTITION FIELD u")
+        spark.sql(s"REFRESH TABLE $catalog.$ns.$t")
+      }
+      def insert(t: String): Unit =
+        spark.sql(
+          s"INSERT INTO $catalog.$ns.$t VALUES (1, 'us', 1.0, NULL), (2, 'eu', 2.0, NULL)")
+      if (icebergVersionAtLeast(1, 11)) {
+        val t = "unknown_partition_source"
+        createUnknownPartitioned(t)
+        // The native writer prunes `u`, so its partition calculator could not resolve the source.
+        assertNativeWriteDoesNotEngage(t, Seq(1, 2))(insert(t))
+      } else {
+        // iceberg-java 1.10 has no comparator for an `unknown` partition, so Spark's own write
+        // fails. The fallback must fail the same way, which it only does in iceberg-java's writer.
+        withNativeEnabled {
+          assertFailsLikeSpark(
+            "unknown_partition_source",
+            expectedMessage = "cannot determine comparator for type: unknown") { t =>
+            createUnknownPartitioned(t)
+            intercept[Exception](insert(t))
+          }
+        }
+      }
     }
   }
 
@@ -1890,31 +2071,27 @@ class CometIcebergWriteActionSuite
       }
 
       withSQLConf(CometConf.COMET_EXEC_MERGE_ROWS_ENABLED.key -> "true") {
-        if (!isSpark35Plus) {
-          assertNativeWriteDoesNotEngage("native_cow_merge", Seq(1, 2, 3))(runMerge())
-        } else {
-          val snapshot = withNativeEnabled {
-            captureWrite("native_cow_merge")(runMerge())
-          }
-          assert(
-            snapshot.snapshotDelta == 1L,
-            s"expected exactly one Iceberg snapshot from native MERGE, got ${snapshot.snapshotDelta}")
-          val mergeExecs = snapshot.plans.flatMap { plan =>
-            collectWithSubqueries(plan) { case e: CometMergeRowsExec => e }
-          }
-          assert(
-            mergeExecs.nonEmpty,
-            "expected Iceberg MERGE to execute through CometMergeRowsExec. Plans:\n" +
-              snapshot.plans.mkString("\n--\n"))
-          val nativeWrites = snapshot.plans.flatMap { plan =>
-            collectWithSubqueries(plan) { case e: CometIcebergWriteExec => e }
-          }
-          assert(
-            nativeWrites.nonEmpty,
-            "expected Iceberg MERGE to feed CometIcebergWriteExec. Plans:\n" +
-              snapshot.plans.mkString("\n--\n"))
-          assertRows("native_cow_merge", expectedIds = Seq(1, 2, 3))
+        val snapshot = withNativeEnabled {
+          captureWrite("native_cow_merge")(runMerge())
         }
+        assert(
+          snapshot.snapshotDelta == 1L,
+          s"expected exactly one Iceberg snapshot from native MERGE, got ${snapshot.snapshotDelta}")
+        val mergeExecs = snapshot.plans.flatMap { plan =>
+          collectWithSubqueries(plan) { case e: CometMergeRowsExec => e }
+        }
+        assert(
+          mergeExecs.nonEmpty,
+          "expected Iceberg MERGE to execute through CometMergeRowsExec. Plans:\n" +
+            snapshot.plans.mkString("\n--\n"))
+        val nativeWrites = snapshot.plans.flatMap { plan =>
+          collectWithSubqueries(plan) { case e: CometIcebergWriteExec => e }
+        }
+        assert(
+          nativeWrites.nonEmpty,
+          "expected Iceberg MERGE to feed CometIcebergWriteExec. Plans:\n" +
+            snapshot.plans.mkString("\n--\n"))
+        assertRows("native_cow_merge", expectedIds = Seq(1, 2, 3))
       }
 
       val updated = spark
@@ -1926,7 +2103,6 @@ class CometIcebergWriteActionSuite
 
   test("MERGE matches Spark on partitioned Iceberg copy-on-write and merge-on-read") {
     assumeNativeAcceleration()
-    assume(isSpark35Plus, "native MergeRows requires Spark 3.5+")
     withIcebergCatalog { _ =>
       spark
         .range(0, 20000, 1, 8)
@@ -2083,7 +2259,6 @@ class CometIcebergWriteActionSuite
 
   test("native MergeRows Iceberg cardinality violation matches Spark") {
     assumeNativeAcceleration()
-    assume(isSpark35Plus, "native MergeRows requires Spark 3.5+")
     withIcebergCatalog { _ =>
       val nativeTable = "merge_cardinality_native"
       val sparkTable = "merge_cardinality_spark"
@@ -2449,7 +2624,6 @@ class CometIcebergWriteActionSuite
 
   test("native acceleration: CTAS runs its inner append through the native writer") {
     assumeNativeAcceleration()
-    assume(isSpark35Plus, "CTAS re-plans its inner append only on Spark 3.5+")
     withIcebergCatalog { _ =>
       // A brand-new table has no metadata file yet, so this also pins the empty
       // metadata-location path in the proto builder.
@@ -2472,7 +2646,6 @@ class CometIcebergWriteActionSuite
 
   test("native acceleration: RTAS replaces table contents through the native writer") {
     assumeNativeAcceleration()
-    assume(isSpark35Plus, "RTAS re-plans its inner append only on Spark 3.5+")
     withIcebergCatalog { _ =>
       createTable("rtas_native", partitionSpec = "")
       coalesceInsert("rtas_native", Seq((1, "old", 1.0)))
@@ -2500,13 +2673,7 @@ class CometIcebergWriteActionSuite
   // (apache/datafusion-comet#5694) -- and the second as uppercase hex. Comet renders the path
   // itself; this pins the result against the layout iceberg-java's own writer produces.
   //
-  // The byte-for-byte comparison against the JVM writer holds on Iceberg 1.8+ only. Iceberg 1.5.x
-  // (the Spark 3.4 profile) rendered a `timestamptz` partition value with
-  // `ChronoUnit.MICROS.addTo(EPOCH, micros).toString()`, i.e. `OffsetDateTime.toString()`, which
-  // spells the same instant `1969-12-31T23:59:58.500Z` rather than `1969-12-31T23:59:58.5+00:00`;
-  // 1.8 switched it to `microsToIsoTimestamptz` (and started escaping the field name too). Comet
-  // targets the 1.8+ spelling on every profile. The values Comet writes are the same either way,
-  // so the pinned expectations and the readback below stay unconditional.
+  // The byte-for-byte comparison targets Iceberg 1.8+'s `microsToIsoTimestamptz` spelling.
   test("native acceleration: timestamptz and binary partition paths match iceberg-java") {
     assumeNativeAcceleration()
     withIcebergCatalog { warehouseDir =>
@@ -4520,8 +4687,6 @@ class CometIcebergWriteActionSuite
 
   test("CoW MERGE with a NOT MATCHED BY SOURCE leg routes through two-op") {
     assume(icebergAvailable, "Iceberg not available in classpath")
-    // Iceberg 1.5.x (the Spark 3.4 pairing) rejects the clause in its extensions parser.
-    assume(isSpark35Plus, "NOT MATCHED BY SOURCE needs Iceberg 1.8+")
     withIcebergCatalog { _ =>
       createTable(
         "merge_nmbs",
@@ -4591,10 +4756,9 @@ class CometIcebergWriteActionSuite
     }
   }
 
-  // On Spark 3.5+ the staged CTAS/RTAS operators run their inner append as its own
-  // `AppendData` QueryExecution, which IcebergWriteStrategy intercepts like any other append.
-  // Spark 3.4 writes inline inside the exec (no re-planning), so nothing is intercepted there.
-  test("CTAS and RTAS write through the split operators on Spark 3.5+") {
+  // The staged CTAS/RTAS operators run their inner append as its own `AppendData` QueryExecution,
+  // which IcebergWriteStrategy intercepts like any other append.
+  test("CTAS and RTAS write through the split operators") {
     assume(icebergAvailable, "Iceberg not available in classpath")
     withIcebergCatalog { _ =>
       val session = spark
@@ -4606,15 +4770,9 @@ class CometIcebergWriteActionSuite
 
       def assertSplitUsage(plans: Seq[SparkPlan], statement: String): Unit = {
         val (commits, writes) = collectIcebergWriteOps(plans)
-        if (isSpark35Plus) {
-          assert(
-            commits.nonEmpty && writes.nonEmpty,
-            s"expected the $statement inner append to plan through the split operators: $plans")
-        } else {
-          assert(
-            commits.isEmpty && writes.isEmpty,
-            s"expected the $statement write to stay inside Spark's staged exec: $plans")
-        }
+        assert(
+          commits.nonEmpty && writes.nonEmpty,
+          s"expected the $statement inner append to plan through the split operators: $plans")
       }
 
       val ctasPlans = capturePlans(spark) {
@@ -5277,7 +5435,8 @@ class CometIcebergWriteActionSuite
   // What is asserted here is determinism, not parity: iceberg-java's fanout writer iterates its
   // own `StructLikeMap`, so the two writers only agree where that map order and path order happen
   // to coincide -- which they do for the ascending partition values the upstream test uses. See
-  // the fanout entry under accepted divergences in `iceberg-writes.md`.
+  // the fanout ordering entry in "Accepted divergences" under Writes in
+  // `docs/source/user-guide/latest/iceberg.md`.
   //
   // Eight partitions rather than the two that test uses: an unfixed writer lands in path order by
   // luck 1 time in 8!, where with two it would pass half the time.
@@ -5317,14 +5476,12 @@ class CometIcebergWriteActionSuite
         "report_orc",
         partitionSpec = "",
         properties = Some("'write.format.default'='orc'"))
-      if (isSpark35Plus) {
-        createTable(
-          "report_delta",
-          partitionSpec = "PARTITIONED BY (region)",
-          properties = Some("'format-version'='2', 'write.delete.mode'='merge-on-read'"))
-        withSQLConf(CometConf.COMET_ICEBERG_WRITE_SPLIT_OPERATOR_ENABLED.key -> "false") {
-          coalesceInsert("report_delta", Seq((1, "us-east", 1.5), (2, "us-east", 2.5)))
-        }
+      createTable(
+        "report_delta",
+        partitionSpec = "PARTITIONED BY (region)",
+        properties = Some("'format-version'='2', 'write.delete.mode'='merge-on-read'"))
+      withSQLConf(CometConf.COMET_ICEBERG_WRITE_SPLIT_OPERATOR_ENABLED.key -> "false") {
+        coalesceInsert("report_delta", Seq((1, "us-east", 1.5), (2, "us-east", 2.5)))
       }
 
       val writes = reportedWrites {
@@ -5335,16 +5492,13 @@ class CometIcebergWriteActionSuite
             .sql(s"INSERT INTO $catalog.$ns.report_parquet VALUES (1, 'us-east', 1.5)")
             .collect()
           spark.sql(s"INSERT INTO $catalog.$ns.report_orc VALUES (2, 'eu', 2.5)")
-          if (isSpark35Plus) {
-            spark.sql(s"DELETE FROM $catalog.$ns.report_delta WHERE id = 1")
-          }
+          spark.sql(s"DELETE FROM $catalog.$ns.report_delta WHERE id = 1")
         }
         withSQLConf(CometConf.COMET_ICEBERG_WRITE_SPLIT_OPERATOR_ENABLED.key -> "false") {
           spark.sql(s"INSERT INTO $catalog.$ns.report_parquet VALUES (3, 'eu', 3.5)")
         }
       }
-      val expectedWriters =
-        Seq("native", "jvm") ++ (if (isSpark35Plus) Seq("jvm") else Nil) ++ Seq("spark")
+      val expectedWriters = Seq("native", "jvm", "jvm", "spark")
       assert(writes.map(_.writer) == expectedWriters, writes.mkString("\n"))
       assert(writes(1).reasons.exists(_.contains("only parquet")))
       assert(writes.last.node == "AppendData")
@@ -5367,11 +5521,7 @@ class CometIcebergWriteActionSuite
           """)
         }
       }
-      // Spark 3.5+ runs each write as a nested append or overwrite, which Comet's split operator
-      // plans. Spark 3.4 writes from the create and replace execs, which it never sees.
-      val expected =
-        if (isSpark35Plus) Seq("native" -> "CometIcebergWrite", "native" -> "CometIcebergWrite")
-        else Seq("spark" -> "AtomicCreateTableAsSelect", "spark" -> "AtomicReplaceTableAsSelect")
+      val expected = Seq("native" -> "CometIcebergWrite", "native" -> "CometIcebergWrite")
       assert(writes.map(w => w.writer -> w.node) == expected, writes.mkString("\n"))
       assert(writes.forall(!_.failed))
       assertRows("report_ctas", Seq(3))
@@ -5517,7 +5667,7 @@ class CometIcebergWriteActionSuite
   /**
    * Runs an [[IcebergCommitExec]] over `child` whose commit throws `commitFailure` and whose
    * abort fails. Asserts the failure is wrapped the way Spark's `V2TableWriteExec.writeWithV2`
-   * (3.4 through 4.2) wraps it, in `QueryExecutionErrors.writingJobFailedError` with the abort
+   * (3.5 through 4.2) wraps it, in `QueryExecutionErrors.writingJobFailedError` with the abort
    * failure suppressed on the original failure, and returns that original failure.
    */
   private def failWithFailingAbort(child: SparkPlan, commitFailure: Throwable): Throwable = {
@@ -5727,6 +5877,33 @@ private[comet] object ShuffleReadProbe extends IcebergSchedulerTestProbe {
   override def beforeInput(): Unit = seen.add(TaskContext.getPartitionId())
   override def afterInput(rows: Long, dataLocation: String, operationId: String): Unit = {}
   override def afterHandoff(locations: Seq[String]): Unit = {}
+  override def accepted(partition: Int, locations: Seq[String]): Unit = {}
+  override def committed(): Unit = {}
+}
+
+/**
+ * Records, per partition, what the probe saw of a write's input, in the one JVM of a local test.
+ */
+private[comet] object StreamSourceProbe extends IcebergSchedulerTestProbe {
+  private val startedPartitions = ConcurrentHashMap.newKeySet[Integer]()
+  private val rowsByPartition = new ConcurrentHashMap[Integer, java.lang.Long]()
+  private val handoffPartitions = ConcurrentHashMap.newKeySet[Integer]()
+
+  def reset(): Unit = {
+    startedPartitions.clear()
+    rowsByPartition.clear()
+    handoffPartitions.clear()
+  }
+  def started: Set[Int] = startedPartitions.asScala.map(_.intValue()).toSet
+  def rows: Map[Int, Long] =
+    rowsByPartition.asScala.map { case (p, n) => p.intValue() -> n.longValue() }.toMap
+  def handoffs: Set[Int] = handoffPartitions.asScala.map(_.intValue()).toSet
+
+  override def beforeInput(): Unit = startedPartitions.add(TaskContext.getPartitionId())
+  override def afterInput(rows: Long, dataLocation: String, operationId: String): Unit =
+    rowsByPartition.put(TaskContext.getPartitionId(), rows)
+  override def afterHandoff(locations: Seq[String]): Unit =
+    handoffPartitions.add(TaskContext.getPartitionId())
   override def accepted(partition: Int, locations: Seq[String]): Unit = {}
   override def committed(): Unit = {}
 }

@@ -34,7 +34,7 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
 /**
  * What the result task needs to create the native graph: no plan objects. For a native file scan,
  * `scanPartitions` holds each partition's serialized `NativeScan` with its files, and `filePaths`
- * each partition's file paths, which name the files of a partition that fails to read one.
+ * each partition's file paths, which can name the file a partition fails to read.
  */
 private[local] case class LocalQuerySpec(
     plan: Array[Byte],

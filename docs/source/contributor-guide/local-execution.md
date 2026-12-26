@@ -36,8 +36,8 @@ admitted when:
 - `spark.executor.userClassPathFirst` is off, since a child-first task class loader would load
   its own copy of the driver's result slots;
 - the plan is a batch query and not a subquery being prepared;
-- the converted plan is one native block, a tree of Comet native operators whose root carries
-  the block's serialized plan, with no JVM input, broadcast or shuffle inside it;
+- the converted plan is one native block, a tree of Rust-implemented Comet operators whose root
+  carries the block's serialized plan, with no JVM input, broadcast or shuffle inside it;
 - the block's only leaf is a `CometRangeExec`, so the range must be converted to Comet
   (`spark.comet.exec.range.enabled`), or a `CometNativeScanExec`, Comet's native Parquet scan;
 - a scan reports no partitioning, so a bucketed scan, which reports its buckets' hash
@@ -86,19 +86,25 @@ single partition. That partition's task creates the native graph:
   the runtime's blocking pool, since planning can block: creating an S3 object store waits on
   Comet's runtime, which panics on a worker. So a start that waits, for instance for a memory
   grant, holds up neither the pull nor a worker, and a partition's error, including a failure to
-  start, is reported when its turn comes.
+  start, is reported when its turn comes. Once a partition fails, no other starts, since none
+  after it can be delivered.
 - At most as many partitions run at once as Spark runs tasks, `spark.executor.cores` divided by
-  `spark.task.cpus`, and the next starts when the first is delivered. A partition's operators
-  register their memory consumers when it starts, so this also bounds how many share the task's
-  memory pool. Whenever another partition would start, the bound is further divided among the
-  executor's tasks running native plans, this one included: Comet's pools give each of those
-  tasks an equal share of Spark's memory, so a partition gets what a task would. Partitions
-  already running keep running, so a job that starts after a local query has started all its
-  partitions still leaves those partitions less than a task's share, until they end.
+  `spark.task.cpus`, and another starts whenever one finishes, as Spark starts a task whenever
+  one ends. A partition's operators register their memory consumers when it starts and are
+  dropped when it finishes, so this also bounds how many share the task's memory pool. A
+  finished partition waits for its turn with the batches it has not delivered, so a slow
+  partition does not hold up the others. Whenever another partition would start, the bound is
+  further divided among the executor's tasks running native plans, this one included: Comet's
+  pools give each of those tasks an equal share of Spark's memory, so a partition gets what a
+  task would. Partitions already running keep running, so a job that starts after a local query
+  has started all its partitions still leaves those partitions less than a task's share, until
+  they end.
 - The running partitions do not wait for their turn to produce batches, so they all make
   progress, as Spark's tasks do. What they hold ahead of delivery is bounded by
   `spark.driver.maxResultSize`, the most a collect may bring to the driver; past it, each holds
-  at most two batches until the earlier partitions are delivered. These batches are not reserved
+  at most two batches until the earlier partitions are delivered. Once as many partitions as
+  run at once are started and not delivered, another starts only below that bound, so finished
+  partitions do not pile up their batches behind a slow one. These batches are not reserved
   in the memory pool: a reservation could not be given back when an operator later needs the
   memory, so it would fail queries that ordinary execution runs. Spark's own collect also holds
   its task results outside the execution pool, on the driver.
@@ -116,13 +122,14 @@ are. Sorting within partitions, for example, reports no ordering. `CometLocalRes
 the block's own partitioning and ordering, which hold for the partitions it returns.
 
 Explain shows the native block under `CometLocalExec`, with the number of partitions for a range;
-a scan's are known only once the query runs. Its native operators do not report SQL metrics, and
+a scan's are known only once the query runs. Its operators do not report SQL metrics, and
 a scan reports no input metrics to the task; `CometLocalExec` counts the rows and batches it
 delivers.
 
-A file that fails to read is named as ordinary execution names it. When the native error does
-not carry the file's path, ordinary execution names the files of the failing task. A local query
-records the partition whose turn it was when it failed, and names that partition's files.
+A file that fails to read is named as ordinary execution names it. The native scan names the file
+itself. When a read error does not carry the file's path, ordinary execution names the failing
+task's file if the task reads only one. A local query records the partition whose turn it was when
+it failed, and does the same with that partition's files.
 
 ## Result delivery
 
@@ -186,9 +193,10 @@ make core
 ```
 
 The native tests cover partition-order delivery, the bound on running partitions and its
-changes, partition starts that wait, block or panic, read-ahead, errors reported in a
-partition's turn and the partition they came from, cancellation with busy workers, the pull that
-waits on its own thread, runtime shutdown, and scan partitions that each read their own files.
+changes, partitions that finish before their turn, partition starts that wait, block or panic,
+read-ahead, errors reported in a partition's turn and the partition they came from, no starts
+after a failure, cancellation with busy workers, the pull that waits on its own thread, runtime
+shutdown, and scan partitions that each read their own files.
 `CometLocalExecutionSuite` compares admitted queries with Spark's results and order, and covers
 ranges Spark would overflow, Parquet scans split into many partitions, partition pruning, scans
 of no files or of more partitions than run locally, declined scans and expressions, AQE,

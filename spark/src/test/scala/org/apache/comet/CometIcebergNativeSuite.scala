@@ -42,14 +42,15 @@ import org.apache.spark.sql.comet._
 import org.apache.spark.sql.comet.execution.shuffle.{CometNativeShuffle, CometShuffleExchangeExec}
 import org.apache.spark.sql.execution.{InSubqueryExec, LocalTableScanExec, ReusedSubqueryExec, SparkPlan, SubqueryAdaptiveBroadcastExec, SubqueryBroadcastExec, SubqueryExec}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AdaptiveSparkPlanHelper, AQEShuffleReadExec, BroadcastQueryStageExec}
+import org.apache.spark.sql.execution.datasources.parquet.ParquetUtils
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.execution.exchange.{ReusedExchangeExec, ShuffleExchangeExec, ShuffleExchangeLike}
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, IntegerType, StringType, StructType, TimestampType}
+import org.apache.spark.sql.types.{ArrayType, ByteType, FloatType, IntegerType, ShortType, StringType, StructField, StructType, TimestampType}
 
-import org.apache.comet.CometSparkSessionExtensions.{isSpark35Plus, isSpark40Plus, isSpark41Plus, isSpark42Plus}
-import org.apache.comet.IcebergScanPlanData.{fileScanTaskCount, partitionPools, partitionScans, storedPools}
+import org.apache.comet.CometSparkSessionExtensions.{isSpark40Plus, isSpark41Plus, isSpark42Plus}
+import org.apache.comet.IcebergScanPlanData.{distinctResiduals, fileScanTaskCount, partitionPools, partitionScans, storedPools}
 import org.apache.comet.cloud.s3.MinioLocationScopedCredentialProvider
 import org.apache.comet.iceberg.{IcebergReflection, RESTCatalogHelper}
 import org.apache.comet.rules.CometScanRule
@@ -261,22 +262,22 @@ class CometIcebergNativeSuite
         spark.sql("""
           CREATE TABLE filter_cat.db.comparison_test (
             id INT,
-            value DOUBLE
+            value BIGINT
           ) USING iceberg
         """)
 
         spark.sql("""
           INSERT INTO filter_cat.db.comparison_test VALUES
-          (1, 10.5), (2, 20.3), (3, 30.7), (4, 15.2), (5, 25.8)
+          (1, 10), (2, 20), (3, 30), (4, 15), (5, 25)
         """)
 
-        checkIcebergNativeScan("SELECT * FROM filter_cat.db.comparison_test WHERE value > 20.0")
+        checkIcebergNativeScan("SELECT * FROM filter_cat.db.comparison_test WHERE value > 20")
 
-        checkIcebergNativeScan("SELECT * FROM filter_cat.db.comparison_test WHERE value >= 20.3")
+        checkIcebergNativeScan("SELECT * FROM filter_cat.db.comparison_test WHERE value >= 20")
 
-        checkIcebergNativeScan("SELECT * FROM filter_cat.db.comparison_test WHERE value < 20.0")
+        checkIcebergNativeScan("SELECT * FROM filter_cat.db.comparison_test WHERE value < 20")
 
-        checkIcebergNativeScan("SELECT * FROM filter_cat.db.comparison_test WHERE value <= 20.3")
+        checkIcebergNativeScan("SELECT * FROM filter_cat.db.comparison_test WHERE value <= 20")
 
         checkIcebergNativeScan("SELECT * FROM filter_cat.db.comparison_test WHERE id != 3")
 
@@ -301,24 +302,24 @@ class CometIcebergNativeSuite
           CREATE TABLE filter_cat.db.logical_test (
             id INT,
             category STRING,
-            value DOUBLE
+            value BIGINT
           ) USING iceberg
         """)
 
         spark.sql("""
           INSERT INTO filter_cat.db.logical_test VALUES
-          (1, 'A', 10.5), (2, 'B', 20.3), (3, 'A', 30.7),
-          (4, 'B', 15.2), (5, 'A', 25.8), (6, 'C', 35.0)
+          (1, 'A', 10), (2, 'B', 20), (3, 'A', 30),
+          (4, 'B', 15), (5, 'A', 25), (6, 'C', 35)
         """)
 
         checkIcebergNativeScan(
-          "SELECT * FROM filter_cat.db.logical_test WHERE category = 'A' AND value > 20.0")
+          "SELECT * FROM filter_cat.db.logical_test WHERE category = 'A' AND value > 20")
 
         checkIcebergNativeScan(
-          "SELECT * FROM filter_cat.db.logical_test WHERE category = 'B' OR value > 30.0")
+          "SELECT * FROM filter_cat.db.logical_test WHERE category = 'B' OR value > 30")
 
         checkIcebergNativeScan("""SELECT * FROM filter_cat.db.logical_test
-             WHERE (category = 'A' AND value > 20.0) OR category = 'C'""")
+             WHERE (category = 'A' AND value > 20) OR category = 'C'""")
 
         spark.sql("DROP TABLE filter_cat.db.logical_test")
       }
@@ -357,6 +358,237 @@ class CometIcebergNativeSuite
 
         spark.sql("DROP TABLE filter_cat.db.null_test")
       }
+    }
+  }
+
+  // #7138: predicates that reach the native scan and drop rows from a file storing a narrower
+  // type, unless the scan stops pushing that file's residual.
+  private val narrowFilePredicates = Seq(
+    "id > 0",
+    "id < 3",
+    "id >= 2 AND id <= 3",
+    "id IN (1, 2)",
+    "id IN (1, 3000000000)",
+    "id < 3000000000",
+    "id != 3000000000",
+    "NOT (id = 2)",
+    "d IN (1.5, 4.0)",
+    "d != 1.5",
+    "id > 0 OR d IN (1.5, 4.0)",
+    "id > 0 AND d != 1.5")
+
+  // DOUBLE range predicates stay above the scan (#7136, #7588), so the narrow-type check never
+  // sees them.
+  private val narrowFileUnpushedPredicates =
+    Seq("d > 0.1", "d < 2.0", "id > 0 OR d < 2.0", "id > 0 AND d >= 0")
+
+  // Equality is safe on a narrower file, so it stays pushed.
+  private val equalityPredicates = Seq("id = 2", "d = 1.5")
+
+  /** Runs `query` against Spark and returns its native scan's `narrow_type_splits`. */
+  private def narrowTypeSplits(query: String): Long = {
+    val (_, cometPlan) = checkSparkAnswer(query)
+    assertSingleNativeScan(cometPlan)
+    collectIcebergNativeScans(cometPlan).head.metrics("narrow_type_splits").value
+  }
+
+  private def checkNarrowFileScans(table: String, predicates: Seq[String], splits: Long): Unit =
+    predicates.foreach { p =>
+      assert(narrowTypeSplits(s"SELECT * FROM $table WHERE $p") == splits, p)
+    }
+
+  private def withNarrowFileCatalog(f: File => Unit): Unit =
+    withHadoopCatalog("narrow_cat") {
+      withSQLConf(
+        CometConf.COMET_ENABLED.key -> "true",
+        CometConf.COMET_EXEC_ENABLED.key -> "true",
+        CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "true")(withTempIcebergDir(f))
+    }
+
+  /**
+   * Writes `rows` as one Parquet file and appends it to `table` through the Java API, which does
+   * not check the file's types against the table schema. Returns the file's Parquet schema.
+   */
+  private def appendParquetFile(
+      table: String,
+      dir: File,
+      schema: StructType,
+      rows: Seq[Row]): org.apache.parquet.schema.MessageType = {
+    val out = new File(dir, s"import_${UUID.randomUUID()}").getAbsolutePath
+    spark.createDataFrame(spark.sparkContext.parallelize(rows, 1), schema).write.parquet(out)
+    val file = new File(out).listFiles().filter(_.getName.endsWith(".parquet")).head
+    val icebergTable = Spark3Util.loadIcebergTable(spark, table)
+    icebergTable
+      .newAppend()
+      .appendFile(
+        org.apache.iceberg.DataFiles
+          .builder(icebergTable.spec())
+          .withPath(file.getAbsolutePath)
+          .withFileSizeInBytes(file.length())
+          .withRecordCount(rows.size.toLong)
+          .withFormat(org.apache.iceberg.FileFormat.PARQUET)
+          .build())
+      .commit()
+    withParquetReader(file.getAbsolutePath)(_.getFooter.getFileMetaData.getSchema)
+  }
+
+  private def parquetFieldId(id: Int): org.apache.spark.sql.types.Metadata =
+    new org.apache.spark.sql.types.MetadataBuilder()
+      .putLong(ParquetUtils.FIELD_ID_METADATA_KEY, id.toLong)
+      .build()
+
+  test("residuals keep rows from files written before a type promotion (#7138)") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    withNarrowFileCatalog { _ =>
+      val table = "narrow_cat.db.promoted"
+      spark.sql(s"CREATE TABLE $table (id INT, d FLOAT) USING iceberg")
+      // One file, so each predicate below affects exactly one split.
+      spark.sql(s"""
+        INSERT INTO $table SELECT /*+ COALESCE(1) */ * FROM VALUES
+        (1, 0.1), (2, 1.5), (3, 2.5), (NULL, NULL) AS v(id, d)
+      """)
+      // Before the promotion, the file stores the table's types.
+      checkNarrowFileScans(table, Seq("id > 1 AND d != 2.0"), splits = 0)
+
+      spark.sql(s"ALTER TABLE $table ALTER COLUMN id TYPE BIGINT")
+      spark.sql(s"ALTER TABLE $table ALTER COLUMN d TYPE DOUBLE")
+      spark.sql(s"INSERT INTO $table VALUES (4, 4.0), (5, 5.0)")
+      checkNarrowFileScans(table, narrowFilePredicates, splits = 1)
+      checkNarrowFileScans(table, equalityPredicates ++ narrowFileUnpushedPredicates, splits = 0)
+
+      // With the check off, the scan pushes the residual to every file.
+      withSQLConf(CometConf.COMET_ICEBERG_NARROW_TYPE_CHECK_ENABLED.key -> "false") {
+        val df = spark.sql(s"SELECT * FROM $table WHERE id > 0")
+        df.collect()
+        val scan = collectIcebergNativeScans(df.queryExecution.executedPlan).head
+        assert(scan.metrics("narrow_type_splits").value == 0)
+      }
+
+      // VERSION AS OF reads with the snapshot's schema. Once id is dropped and added back, only
+      // that schema says the first file stores the filtered id narrower.
+      val snapshot = latestSnapshotId(table)
+      spark.sql(s"ALTER TABLE $table DROP COLUMN id")
+      spark.sql(s"ALTER TABLE $table ADD COLUMN id INT")
+      checkNarrowFileScans(s"$table VERSION AS OF $snapshot", narrowFilePredicates, splits = 1)
+    }
+  }
+
+  // iceberg-rust's page index skips every page of a narrower file, as it skips the only page of
+  // each file in the test above.
+  test("residuals keep rows from every page of a file written before a type promotion (#7138)") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    withNarrowFileCatalog { _ =>
+      val table = "narrow_cat.db.promoted_pages"
+      spark.sql(s"""
+        CREATE TABLE $table (id INT, d FLOAT) USING iceberg
+        TBLPROPERTIES ('write.parquet.page-row-limit' = '100')
+      """)
+      spark
+        .range(600)
+        .selectExpr("CAST(id AS INT) AS id", "CAST(id AS FLOAT) AS d")
+        .coalesce(1)
+        .writeTo(table)
+        .append()
+      val files = spark.sql(s"SELECT file_path FROM $table.files").collect().map(_.getString(0))
+      assert(files.length == 1, files.mkString(", "))
+      val pages = withParquetReader(files.head) { reader =>
+        reader.readOffsetIndex(reader.getRowGroups.get(0).getColumns.get(0)).getPageCount
+      }
+      assert(pages > 1, s"id is stored in $pages page")
+
+      spark.sql(s"ALTER TABLE $table ALTER COLUMN id TYPE BIGINT")
+      spark.sql(s"ALTER TABLE $table ALTER COLUMN d TYPE DOUBLE")
+      // Every literal fits the file's types, so only the page index could drop these rows.
+      checkNarrowFileScans(
+        table,
+        Seq("id > 100", "id IN (50, 250, 450)", "d IN (50.0, 250.0, 450.0)"),
+        splits = 1)
+      checkNarrowFileScans(table, Seq("d >= 100.0 AND d <= 300.0"), splits = 0)
+    }
+  }
+
+  // Nothing in the table metadata (one schema, no name mapping) shows that the appended file is
+  // narrower, as for a table promoted before Iceberg 0.12.
+  test("residuals keep rows from an appended file whose field ids carry narrower types (#7138)") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    withNarrowFileCatalog { dir =>
+      val table = "narrow_cat.db.appended"
+      spark.sql(s"CREATE TABLE $table (id BIGINT, t INT, s INT, d DOUBLE) USING iceberg")
+      spark.sql(s"INSERT INTO $table VALUES (4, 4, 4, 4.0), (5, 5, 5, 5.0)")
+      val fileSchema = appendParquetFile(
+        table,
+        dir,
+        StructType(
+          Seq(
+            StructField("id", IntegerType, nullable = true, parquetFieldId(1)),
+            StructField("t", ByteType, nullable = true, parquetFieldId(2)),
+            StructField("s", ShortType, nullable = true, parquetFieldId(3)),
+            StructField("d", FloatType, nullable = true, parquetFieldId(4)))),
+        Seq(
+          Row(1, 1.toByte, 1.toShort, 0.1f),
+          Row(2, 2.toByte, 2.toShort, 1.5f),
+          Row(3, 100.toByte, 30000.toShort, 2.5f),
+          Row(null, null, null, null)))
+      assert(fileSchema.getFields.asScala.map(_.getId.intValue()) == Seq(1, 2, 3, 4), fileSchema)
+      val icebergTable = Spark3Util.loadIcebergTable(spark, table)
+      assert(icebergTable.properties().get("schema.name-mapping.default") == null)
+      assert(icebergTable.schemas().size() == 1)
+
+      val narrowIntPredicates = Seq(
+        "t < 200",
+        "t IN (1, 200)",
+        "t >= -200",
+        "t != 200",
+        "s < 40000",
+        "s IN (2, 40000)",
+        "t = 2 AND s > 1")
+      checkNarrowFileScans(table, narrowFilePredicates ++ narrowIntPredicates, splits = 1)
+      checkNarrowFileScans(
+        table,
+        equalityPredicates ++ narrowFileUnpushedPredicates ++ Seq("t = 200"),
+        splits = 0)
+    }
+  }
+
+  // The shape add_files, migrate and snapshot leave: no field ids, read through the name mapping.
+  // The file's column order differs from the table's, so matching by position would be wrong.
+  test("residuals keep rows from an imported file read through a name mapping (#7138)") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    withNarrowFileCatalog { dir =>
+      val table = "narrow_cat.db.imported"
+      spark.sql(s"CREATE TABLE $table (id BIGINT, t INT, d DOUBLE) USING iceberg")
+      spark.sql(s"INSERT INTO $table VALUES (4, 4, 4.0), (5, 5, 5.0)")
+      val icebergTable = Spark3Util.loadIcebergTable(spark, table)
+      icebergTable
+        .updateProperties()
+        .set(
+          "schema.name-mapping.default",
+          org.apache.iceberg.mapping.NameMappingParser
+            .toJson(org.apache.iceberg.mapping.MappingUtil.create(icebergTable.schema())))
+        .commit()
+      val fileSchema = appendParquetFile(
+        table,
+        dir,
+        StructType(
+          Seq(
+            StructField("d", FloatType),
+            StructField("t", ByteType),
+            StructField("id", IntegerType))),
+        Seq(
+          Row(0.1f, 1.toByte, 1),
+          Row(1.5f, 2.toByte, 2),
+          Row(2.5f, 100.toByte, 3),
+          Row(null, null, null)))
+      assert(fileSchema.getFields.asScala.forall(_.getId == null), fileSchema)
+
+      checkNarrowFileScans(
+        table,
+        narrowFilePredicates ++ Seq("t < 200", "t IN (1, 200)"),
+        splits = 1)
+      checkNarrowFileScans(
+        table,
+        equalityPredicates ++ narrowFileUnpushedPredicates ++ Seq("t = 2"),
+        splits = 0)
     }
   }
 
@@ -1576,8 +1808,8 @@ class CometIcebergNativeSuite
 
   // iceberg-rust binds an equality delete's key by name, and rejects a case-insensitive name that
   // matches two columns. The delete's key is taken from the task schema, spelled exactly as in it,
-  // so the binding is case sensitive. The query reads neither column, as the batch adaptation
-  // after iceberg-rust rejects a read of two columns that differ only by case.
+  // so the binding is case sensitive. The query reads neither column, so `id` is referenced only
+  // by the delete; the issue 5540 tests below read both.
   test("equality delete on a column whose name differs from another only by case") {
     assume(icebergAvailable, "Iceberg not available in classpath")
 
@@ -1659,6 +1891,374 @@ class CometIcebergNativeSuite
         } finally {
           spark.sql(s"DROP TABLE IF EXISTS $table PURGE")
         }
+      }
+    }
+  }
+
+  /** Returns one message per query failing [[checkIcebergNativeScan]], so all are reported. */
+  private def failingNativeScanChecks(queries: Seq[String]): Seq[String] =
+    queries.flatMap { q =>
+      try {
+        checkIcebergNativeScan(q)
+        None
+      } catch {
+        case scala.util.control.NonFatal(e) =>
+          val plan =
+            try spark.sql(q).queryExecution.executedPlan.toString
+            catch { case scala.util.control.NonFatal(pe) => s"<plan failed: ${pe.getMessage}>" }
+          Some(s"QUERY: $q\nERROR: ${e.getMessage}\nPLAN:\n$plan")
+      }
+    }
+
+  private def withCaseCatalog(warehouseDir: File, caseSensitive: Boolean)(f: => Unit): Unit =
+    withSQLConf(
+      "spark.sql.catalog.case_cat" -> "org.apache.iceberg.spark.SparkCatalog",
+      "spark.sql.catalog.case_cat.type" -> "hadoop",
+      "spark.sql.catalog.case_cat.warehouse" -> warehouseDir.getAbsolutePath,
+      SQLConf.CASE_SENSITIVE.key -> caseSensitive.toString,
+      CometConf.COMET_ENABLED.key -> "true",
+      CometConf.COMET_EXEC_ENABLED.key -> "true",
+      CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "true")(f)
+
+  private def importParquetInto(
+      table: org.apache.iceberg.Table,
+      sourceTable: String,
+      stagingDir: String): Unit =
+    Class
+      .forName("org.apache.iceberg.spark.SparkTableUtil")
+      .getMethod(
+        "importSparkTable",
+        classOf[org.apache.spark.sql.SparkSession],
+        classOf[org.apache.spark.sql.catalyst.TableIdentifier],
+        classOf[org.apache.iceberg.Table],
+        classOf[String])
+      .invoke(
+        null,
+        spark,
+        new org.apache.spark.sql.catalyst.TableIdentifier(sourceTable),
+        table,
+        stagingDir)
+
+  test("issue 5540: equality deletes keyed on columns a and A") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    withTempIcebergDir { warehouseDir =>
+      val t = "case_cat.db.case_pair_eq"
+      var failures = Seq.empty[String]
+      withCaseCatalog(warehouseDir, caseSensitive = true) {
+        spark.sql(
+          s"CREATE TABLE $t (a INT, A INT) USING iceberg TBLPROPERTIES ('format-version' = '2')")
+        spark.sql(s"INSERT INTO $t VALUES (1, 20), (3, 40), (5, 60)")
+        // Binding either delete key by a folded name would misread one of them.
+        commitEqualityDelete("case_cat", "db", "case_pair_eq", "a", 1, warehouseDir)
+        commitEqualityDelete("case_cat", "db", "case_pair_eq", "A", 40, warehouseDir)
+        failures = failingNativeScanChecks(
+          Seq(
+            s"SELECT a, A FROM $t ORDER BY a",
+            s"SELECT A FROM $t ORDER BY A",
+            s"SELECT a FROM $t ORDER BY a",
+            s"SELECT count(*) FROM $t"))
+      }
+      // `a` is ambiguous here, so name no column; Spark 4.1+ rejects the duplicates itself.
+      withCaseCatalog(warehouseDir, caseSensitive = false) {
+        Seq(s"SELECT * FROM $t", s"SELECT count(*) FROM $t").foreach { query =>
+          if (isSpark41Plus) {
+            val e = intercept[org.apache.spark.sql.AnalysisException](spark.sql(query).collect())
+            assert(e.getMessage.contains("COLUMN_ALREADY_EXISTS"), e.getMessage)
+          } else {
+            checkIcebergNativeScan(query)
+          }
+        }
+      }
+      withCaseCatalog(warehouseDir, caseSensitive = true) {
+        spark.sql(s"DROP TABLE $t")
+      }
+      assert(failures.isEmpty, failures.mkString("\n\n=====\n\n"))
+    }
+  }
+
+  test("issue 5540: case-insensitive control on mixed-case column names") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    withTempIcebergDir { warehouseDir =>
+      withCaseCatalog(warehouseDir, caseSensitive = false) {
+        val t = "case_cat.db.mixed_case"
+        spark.sql(
+          s"CREATE TABLE $t (Id INT, Val INT) USING iceberg " +
+            "TBLPROPERTIES ('format-version' = '2')")
+        spark.sql(s"INSERT INTO $t VALUES (1, 20), (3, 40), (5, 60)")
+        commitEqualityDelete("case_cat", "db", "mixed_case", "Id", 1, warehouseDir)
+        val failures = failingNativeScanChecks(
+          Seq(
+            s"SELECT id, VAL FROM $t ORDER BY ID",
+            s"SELECT ID FROM $t WHERE val = 40",
+            s"SELECT * FROM $t WHERE ID > 2 ORDER BY id"))
+        spark.sql(s"DROP TABLE $t")
+        assert(failures.isEmpty, failures.mkString("\n\n=====\n\n"))
+      }
+    }
+  }
+
+  test("issue 5540: equality delete survives a case-only column rename") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    withTempIcebergDir { warehouseDir =>
+      val t = "case_cat.db.case_rename"
+      withCaseCatalog(warehouseDir, caseSensitive = true) {
+        spark.sql(
+          s"CREATE TABLE $t (id INT, val INT) USING iceberg " +
+            "TBLPROPERTIES ('format-version' = '2')")
+        spark.sql(s"INSERT INTO $t VALUES (1, 10), (2, 20), (3, 30)")
+        commitEqualityDelete("case_cat", "db", "case_rename", "id", 2, warehouseDir)
+        spark.sql(s"ALTER TABLE $t RENAME COLUMN id TO ID")
+      }
+      Seq(true, false).foreach { caseSensitive =>
+        withCaseCatalog(warehouseDir, caseSensitive) {
+          checkIcebergNativeScan(s"SELECT ID, val FROM $t ORDER BY ID")
+          checkIcebergNativeScan(s"SELECT count(*) FROM $t")
+        }
+      }
+      withCaseCatalog(warehouseDir, caseSensitive = true) {
+        spark.sql(s"DROP TABLE $t")
+      }
+    }
+  }
+
+  test("issue 5540: name mapping onto physical columns that differ in case") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    withTempIcebergDir { warehouseDir =>
+      val t = "case_cat.db.case_mapped"
+      val dataPath = s"${warehouseDir.getAbsolutePath}/case_mapped_src"
+      withCaseCatalog(warehouseDir, caseSensitive = false) {
+        spark
+          .sql("SELECT CAST(id AS INT) AS ID, CAST(id * 10 AS INT) AS Val FROM range(1, 4)")
+          .coalesce(1)
+          .write
+          .parquet(dataPath)
+        spark.sql(s"CREATE TABLE $t (id INT, val INT) USING iceberg")
+        // Set before the import so the file's column metrics are computed through the mapping.
+        spark.sql(
+          s"ALTER TABLE $t SET TBLPROPERTIES ('schema.name-mapping.default' = " +
+            """'[{"field-id":1,"names":["ID"]},{"field-id":2,"names":["Val"]}]')""")
+        val icebergTable = loadIcebergTable(spark, "case_cat", "db", "case_mapped")
+          .asInstanceOf[org.apache.iceberg.Table]
+        spark.sql(s"CREATE TABLE parquet_case_mapped USING parquet LOCATION '$dataPath'")
+        try {
+          importParquetInto(icebergTable, "parquet_case_mapped", s"$warehouseDir/staging")
+          Seq(true, false).foreach { caseSensitive =>
+            withCaseCatalog(warehouseDir, caseSensitive) {
+              checkIcebergNativeScan(s"SELECT id, val FROM $t ORDER BY id")
+              checkIcebergNativeScan(s"SELECT val FROM $t WHERE id = 2")
+            }
+          }
+        } finally {
+          spark.sql("DROP TABLE IF EXISTS parquet_case_mapped")
+          spark.sql(s"DROP TABLE IF EXISTS $t")
+        }
+      }
+    }
+  }
+
+  test("issue 5540: name mapping onto nested children that differ in case falls back to Spark") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    val name = "case_mapped_nested"
+    val t = s"case_cat.db.$name"
+    // Physical (s, x, y) names, exact and case-variant; all fall back, since any name mapping
+    // over a nested column does.
+    Seq(("s", "x", "y"), ("S", "X", "Y"), ("s", "X", "y")).foreach { case (sName, xName, yName) =>
+      withTempIcebergDir { warehouseDir =>
+        val dataPath = s"${warehouseDir.getAbsolutePath}/${name}_src"
+        withCaseCatalog(warehouseDir, caseSensitive = false) {
+          spark
+            .sql(s"SELECT CAST(id AS INT) AS id, named_struct('$xName', CAST(id * 10 AS INT), " +
+              s"'$yName', CAST(id * 100 AS INT)) AS $sName FROM range(1, 4)")
+            .coalesce(1)
+            .write
+            .parquet(dataPath)
+          spark.sql(s"CREATE TABLE $t (id INT, s STRUCT<x: INT, y: INT>) USING iceberg")
+          val icebergTable = loadIcebergTable(spark, "case_cat", "db", name)
+            .asInstanceOf[org.apache.iceberg.Table]
+          def fieldId(path: String): Int = icebergTable.schema().findField(path).fieldId()
+          val mapping =
+            s"""[{"field-id":${fieldId("id")},"names":["id"]},""" +
+              s"""{"field-id":${fieldId("s")},"names":["$sName"],"fields":[""" +
+              s"""{"field-id":${fieldId("s.x")},"names":["$xName"]},""" +
+              s"""{"field-id":${fieldId("s.y")},"names":["$yName"]}]}]"""
+          spark.sql(
+            s"ALTER TABLE $t SET TBLPROPERTIES ('schema.name-mapping.default' = '$mapping')")
+          icebergTable.refresh()
+          spark.sql(s"CREATE TABLE parquet_$name USING parquet LOCATION '$dataPath'")
+          try {
+            importParquetInto(icebergTable, s"parquet_$name", s"$warehouseDir/staging")
+            // Spark reads the mapped children, so the checks below compare against real values.
+            withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+              assert(
+                spark.sql(s"SELECT id, s FROM $t ORDER BY id").collect().toSeq ==
+                  (1 to 3).map(i => Row(i, Row(i * 10, i * 100))))
+            }
+            for {
+              caseSensitive <- Seq(false, true)
+              pruning <- Seq(true, false)
+            } {
+              withCaseCatalog(warehouseDir, caseSensitive) {
+                // Spark's key prunes the fallback scan, Comet's a native one.
+                withSQLConf(
+                  SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> pruning.toString,
+                  CometConf.COMET_ICEBERG_NESTED_SCHEMA_PRUNING_ENABLED.key -> pruning.toString) {
+                  val label = s"file $sName<$xName, $yName>, caseSensitive=$caseSensitive, " +
+                    s"nestedPruning=$pruning: "
+                  // iceberg-rust maps top-level names only, so these fall back: natively, `s`
+                  // beside `id` reads NULL (#6790) and a pruned `s.y` over `X`, `Y` reads `X`
+                  // (#7134).
+                  val queries = Seq(
+                    s"SELECT id, s FROM $t ORDER BY id",
+                    s"SELECT s FROM $t ORDER BY s.x",
+                    s"SELECT s.x FROM $t ORDER BY s.x",
+                    s"SELECT s.y FROM $t ORDER BY s.y",
+                    s"SELECT s.y FROM $t WHERE s.x = 20")
+                  withClue(label) {
+                    for (query <- queries) {
+                      val (_, plan) = checkSparkAnswerAndFallbackReason(
+                        query,
+                        "Nested columns with Iceberg name mapping")
+                      assert(
+                        collectIcebergNativeScans(plan).isEmpty,
+                        s"found a native Iceberg scan. Plan:\n$plan")
+                    }
+                  }
+                }
+              }
+            }
+          } finally {
+            spark.sql(s"DROP TABLE IF EXISTS parquet_$name")
+            spark.sql(s"DROP TABLE IF EXISTS $t")
+          }
+        }
+      }
+    }
+  }
+
+  test("issue 5540: metadata columns beside data columns under case sensitivity") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    withTempIcebergDir { warehouseDir =>
+      val t = "case_cat.db.case_meta"
+      var failures = Seq.empty[String]
+      withCaseCatalog(warehouseDir, caseSensitive = true) {
+        spark.sql(
+          s"CREATE TABLE $t (id INT, Region STRING, val INT) USING iceberg " +
+            "PARTITIONED BY (Region) TBLPROPERTIES ('format-version' = '2')")
+        spark.sql(s"INSERT INTO $t VALUES (1, 'a', 10), (2, 'a', 20), (3, 'b', 30)")
+      }
+      // Metadata columns resolve by reserved field id and keep Iceberg's reserved names, so the
+      // native scan's exact name check finds them too.
+      Seq(true, false).foreach { caseSensitive =>
+        withCaseCatalog(warehouseDir, caseSensitive) {
+          failures ++= failingNativeScanChecks(Seq(
+            s"SELECT _file, id FROM $t ORDER BY id",
+            s"SELECT _pos, id FROM $t ORDER BY id",
+            s"SELECT _partition, id FROM $t ORDER BY id",
+            s"SELECT _partition.Region, id FROM $t ORDER BY id",
+            s"SELECT _spec_id, id FROM $t ORDER BY id",
+            s"SELECT id, Region, val, _file, _pos, _spec_id, _partition FROM $t ORDER BY id"))
+            .map(f => s"[caseSensitive=$caseSensitive]\n$f")
+        }
+      }
+      withCaseCatalog(warehouseDir, caseSensitive = true) {
+        spark.sql(s"DROP TABLE $t")
+      }
+      assert(failures.isEmpty, failures.mkString("\n\n=====\n\n"))
+    }
+  }
+
+  test("issue 5540: nested struct field renamed by case only") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    withTempIcebergDir { warehouseDir =>
+      val t = "case_cat.db.case_nested"
+      withCaseCatalog(warehouseDir, caseSensitive = true) {
+        spark.sql(
+          s"CREATE TABLE $t (id INT, s STRUCT<x: INT, ts: TIMESTAMP, y: INT>) USING iceberg")
+        spark.sql(
+          s"INSERT INTO $t VALUES " +
+            "(1, named_struct('x', 10, 'ts', TIMESTAMP '2024-01-15 10:30:00.123', 'y', 100)), " +
+            "(2, named_struct('x', 20, 'ts', TIMESTAMP '2025-06-30 23:59:59.654', 'y', 200))")
+        spark.sql(s"ALTER TABLE $t RENAME COLUMN s.x TO X")
+      }
+      withCaseCatalog(warehouseDir, caseSensitive = false) {
+        Seq(
+          s"SELECT id, s FROM $t ORDER BY id",
+          s"SELECT id, s.X FROM $t ORDER BY id",
+          s"SELECT id, s.ts FROM $t ORDER BY id",
+          s"SELECT id, s.X, s.ts FROM $t ORDER BY id",
+          s"SELECT id, s.ts FROM $t WHERE s.X = 20",
+          s"SELECT id FROM $t WHERE s.X = 20").foreach { query =>
+          checkIcebergNativeScan(query)
+        }
+        spark.sql(s"DROP TABLE $t")
+      }
+    }
+  }
+
+  test("issue 5540: nested field renamed under A beside a") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    withTempIcebergDir { warehouseDir =>
+      val t = "case_cat.db.case_pair_nested"
+      withCaseCatalog(warehouseDir, caseSensitive = true) {
+        // After the rename `a` and `A` share the shape <x, z>, since case-insensitive schema
+        // pruning requests `A` with the type of `a`.
+        spark.sql(
+          s"CREATE TABLE $t (a STRUCT<x: INT, z: INT>, A STRUCT<x: INT, y: INT>) USING iceberg")
+        spark.sql(
+          s"INSERT INTO $t VALUES " +
+            "(named_struct('x', 1, 'z', 2), named_struct('x', 10, 'y', 100)), " +
+            "(named_struct('x', 3, 'z', 4), " +
+            "named_struct('x', CAST(NULL AS INT), 'y', CAST(NULL AS INT)))")
+        spark.sql(s"ALTER TABLE $t RENAME COLUMN A.y TO z")
+        spark.sql(
+          s"INSERT INTO $t VALUES " +
+            "(named_struct('x', 5, 'z', 6), named_struct('x', 30, 'z', 300))")
+      }
+      // iceberg-rust matches the nested fields of `A` by field id, so `A.z` reads natively.
+      withCaseCatalog(warehouseDir, caseSensitive = false) {
+        val query = s"SELECT * FROM $t"
+        if (isSpark41Plus) {
+          val e = intercept[org.apache.spark.sql.AnalysisException](spark.sql(query).collect())
+          assert(e.getMessage.contains("COLUMN_ALREADY_EXISTS"), e.getMessage)
+        } else {
+          checkIcebergNativeScan(query)
+        }
+      }
+      withCaseCatalog(warehouseDir, caseSensitive = true) {
+        checkIcebergNativeScan(s"SELECT a FROM $t")
+        checkIcebergNativeScan(s"SELECT A FROM $t")
+        spark.sql(s"DROP TABLE $t")
+      }
+    }
+  }
+
+  test("issue 5540: struct under A with no fields in common beside a") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    withTempIcebergDir { warehouseDir =>
+      val t = "case_cat.db.case_pair_disjoint"
+      withCaseCatalog(warehouseDir, caseSensitive = true) {
+        // `a` has the shape `A` ends up with, since case-insensitive schema pruning requests `A`
+        // with the type of `a`. The file written first has none of the current fields of `A`.
+        spark.sql(s"CREATE TABLE $t (a STRUCT<z: INT>, A STRUCT<y: INT>) USING iceberg")
+        spark.sql(s"INSERT INTO $t VALUES (named_struct('z', 1), named_struct('y', 10))")
+        spark.sql(s"ALTER TABLE $t ADD COLUMN A.z INT")
+        spark.sql(s"ALTER TABLE $t DROP COLUMN A.y")
+      }
+      // The field id of `A`, not of `a`, has to reach the check for structs with no fields in
+      // common.
+      withCaseCatalog(warehouseDir, caseSensitive = false) {
+        val query = s"SELECT * FROM $t"
+        if (isSpark41Plus) {
+          val e = intercept[org.apache.spark.sql.AnalysisException](spark.sql(query).collect())
+          assert(e.getMessage.contains("COLUMN_ALREADY_EXISTS"), e.getMessage)
+        } else {
+          checkNestedFieldEvolutionFallback(query, "A")
+        }
+      }
+      withCaseCatalog(warehouseDir, caseSensitive = true) {
+        checkIcebergNativeScan(s"SELECT a FROM $t")
+        checkNestedFieldEvolutionFallback(s"SELECT A FROM $t", "A")
+        spark.sql(s"DROP TABLE $t")
       }
     }
   }
@@ -3323,8 +3923,10 @@ class CometIcebergNativeSuite
   // Data files written without Iceberg field ids and read with no name mapping: neither reader
   // can match such a file's nested fields to the table's, so a struct's fields read as NULL.
   // Spark's reader gives them fallback readers; iceberg-rust, since apache/iceberg-rust#3437,
-  // treats them as absent, whether the struct is read whole or pruned. Top-level columns still
-  // read. A list of structs is the one shape the readers still disagree on.
+  // treats them as absent, whether the struct is read whole or pruned, sits in a map value, or
+  // has field names that differ from the table's. Top-level columns still read. The readers
+  // agree when the file stores the struct as required. They still disagree on an optional
+  // struct and on a list of structs (#6794).
   test("nested fields of data files without field ids read as NULL, as in Spark") {
     assume(icebergAvailable, "Iceberg not available in classpath")
 
@@ -3344,7 +3946,10 @@ class CometIcebergNativeSuite
               CAST(id AS INT) AS id,
               named_struct('a', CAST(id AS INT), 'pad', repeat('x', 50), 'b', CAST(-id AS INT))
                 AS s,
-              array(named_struct('x', CAST(id AS INT), 'pad', repeat('y', 50))) AS items
+              array(named_struct('x', CAST(id AS INT), 'pad', repeat('y', 50))) AS items,
+              map('k', named_struct('v', CAST(id AS INT))) AS m,
+              named_struct('p', CAST(id AS INT), 'q', CAST(-id AS INT)) AS r,
+              map('k', IF(id < 0, NULL, named_struct('v', CAST(id AS INT)))) AS om
             FROM range(100)
           """)
           .coalesce(1)
@@ -3356,7 +3961,10 @@ class CometIcebergNativeSuite
           CREATE TABLE $table (
             id INT,
             s STRUCT<a: INT, pad: STRING, b: INT>,
-            items ARRAY<STRUCT<x: INT, pad: STRING>>
+            items ARRAY<STRUCT<x: INT, pad: STRING>>,
+            m MAP<STRING, STRUCT<v: INT>>,
+            r STRUCT<a: INT, b: INT>,
+            om MAP<STRING, STRUCT<v: INT>>
           ) USING iceberg
         """)
         try {
@@ -3385,15 +3993,23 @@ class CometIcebergNativeSuite
           spark.sql(
             s"ALTER TABLE $table UNSET TBLPROPERTIES IF EXISTS ('schema.name-mapping.default')")
 
-          // Both readers agree, with the struct read whole and read pruned.
+          // Spark writes `named_struct` as a required group, so both readers agree, with the
+          // struct read whole and read pruned.
           Seq(
             s"SELECT id, s FROM $table ORDER BY id",
             s"SELECT id, s.b FROM $table ORDER BY id",
             s"SELECT count(*) FROM $table WHERE s.a IS NULL",
-            s"SELECT count(*) FROM $table WHERE s IS NULL").foreach(checkPrunedAndFullReads)
+            s"SELECT count(*) FROM $table WHERE s IS NULL",
+            s"SELECT id, m FROM $table ORDER BY id",
+            s"SELECT id, m['k'].v FROM $table ORDER BY id",
+            s"SELECT id, r FROM $table ORDER BY id",
+            s"SELECT id, r.a, r.b FROM $table ORDER BY id").foreach(checkPrunedAndFullReads)
           // And NULL is what they agree on, not the file's values.
-          val rows = spark.sql(s"SELECT id, s.b FROM $table ORDER BY id").collect()
-          assert(rows.length == 100 && rows.forall(_.isNullAt(1)), rows.mkString(","))
+          val rows =
+            spark.sql(s"SELECT id, s.b, m['k'].v, r.a, r.b FROM $table ORDER BY id").collect()
+          assert(
+            rows.length == 100 && rows.forall(row => (1 to 4).forall(row.isNullAt)),
+            rows.take(3).mkString(","))
           // A list of structs: Spark's reader drops the elements and returns an empty list, the
           // native read keeps each element with its fields NULL.
           val listQuery = s"SELECT items.x FROM $table ORDER BY id"
@@ -3413,6 +4029,27 @@ class CometIcebergNativeSuite
             val vanilla = spark.sql(listQuery).collect()
             assert(
               vanilla.length == 100 && vanilla.forall(_.getSeq[Any](0).isEmpty),
+              vanilla.take(3).mkString(","))
+          }
+          // An optional struct, here a nullable map value: Spark's reader returns NULL for the
+          // struct itself, the native read returns the struct with its fields NULL.
+          val optionalQuery = s"SELECT om['k'] FROM $table ORDER BY id"
+          Seq(true, false).foreach { pruneNestedFields =>
+            withSQLConf(
+              CometConf.COMET_ICEBERG_NESTED_SCHEMA_PRUNING_ENABLED.key ->
+                pruneNestedFields.toString) {
+              val df = spark.sql(optionalQuery)
+              val native = df.collect()
+              assertSingleNativeScan(df.queryExecution.executedPlan)
+              assert(
+                native.length == 100 && native.forall(_.getStruct(0) == Row(null)),
+                native.take(3).mkString(","))
+            }
+          }
+          withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+            val vanilla = spark.sql(optionalQuery).collect()
+            assert(
+              vanilla.length == 100 && vanilla.forall(_.isNullAt(0)),
               vanilla.take(3).mkString(","))
           }
 
@@ -4899,6 +5536,150 @@ class CometIcebergNativeSuite
     }
   }
 
+  private def checkResidualPredicates(table: String, predicates: Seq[String]): Unit =
+    for (predicate <- predicates) {
+      checkIcebergNativeScan(s"SELECT id FROM $table WHERE ($predicate)")
+    }
+
+  test("floating-point residuals preserve signed zeros in native scans") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+
+    withHadoopCatalog("test_cat") {
+      withSQLConf(
+        CometConf.COMET_ENABLED.key -> "true",
+        CometConf.COMET_EXEC_ENABLED.key -> "true",
+        CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "true") {
+        val table = "test_cat.db.floating_residual_test"
+        spark.sql(s"CREATE TABLE $table (id INT, f FLOAT, d DOUBLE) USING iceberg")
+        try {
+          withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+            // One file containing both zeros keeps file pruning from deciding the comparison.
+            // Distinct ids make a missing signed-zero row observable without comparing floats.
+            spark
+              .sql("""
+                SELECT id, CAST(v AS FLOAT) AS f, CAST(v AS DOUBLE) AS d
+                FROM VALUES
+                  (1, '-0.0'),
+                  (2, '0.0'),
+                  (3, '1.0'),
+                  (4, '-1.0'),
+                  (5, NULL),
+                  (6, 'NaN')
+                AS input(id, v)
+              """)
+              .coalesce(1)
+              .write
+              .format("iceberg")
+              .mode("append")
+              .saveAsTable(table)
+            assert(spark.sql(s"SELECT file_path FROM $table.files").collect().length == 1)
+            val rows = spark.sql(s"SELECT id, f, d FROM $table").collect().sortBy(_.getInt(0))
+            assert(java.lang.Float.floatToRawIntBits(rows(0).getFloat(1)) == Int.MinValue)
+            assert(java.lang.Double.doubleToRawLongBits(rows(0).getDouble(2)) == Long.MinValue)
+            assert(java.lang.Float.floatToRawIntBits(rows(1).getFloat(1)) == 0)
+            assert(java.lang.Double.doubleToRawLongBits(rows(1).getDouble(2)) == 0L)
+          }
+
+          for ((column, dataType) <- Seq("f" -> "FLOAT", "d" -> "DOUBLE")) {
+            val zero = s"CAST(0 AS $dataType)"
+            val negativeZero = s"CAST('-0.0' AS $dataType)"
+            val one = s"CAST(1 AS $dataType)"
+            val minusOne = s"CAST(-1 AS $dataType)"
+            val predicates = Seq(
+              s"$column = $zero",
+              s"$column = $negativeZero",
+              s"$column >= $zero",
+              s"$column <= $negativeZero",
+              s"$column IN ($zero, $one)",
+              s"NOT ($column < $zero)",
+              // Nonzero literals push equality and IN; range comparisons stay out.
+              s"$column = $one",
+              s"$column IN ($one, $minusOne)",
+              s"NOT ($column IN ($one, $minusOne) AND id > 1)",
+              s"$column < $one",
+              s"$column > $minusOne",
+              s"NOT ($column = $one)",
+              s"$column = $zero OR id = 3",
+              s"NOT ($column = $zero AND id > 1)",
+              s"$column IS NULL",
+              s"$column IS NOT NULL")
+            checkResidualPredicates(table, predicates)
+          }
+        } finally {
+          spark.sql(s"DROP TABLE $table")
+        }
+      }
+    }
+  }
+
+  test("negated null-safe equality keeps NULL rows in native scans") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+
+    withHadoopCatalog("test_cat") {
+      withSQLConf(
+        CometConf.COMET_ENABLED.key -> "true",
+        CometConf.COMET_EXEC_ENABLED.key -> "true",
+        CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "true") {
+        val table = "test_cat.db.null_safe_residual_test"
+        spark.sql(s"CREATE TABLE $table (id INT, b BOOLEAN) USING iceberg")
+        try {
+          withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+            // One file keeps file pruning from deciding the comparison.
+            spark
+              .sql("""
+                SELECT * FROM VALUES
+                  (NULL, NULL), (1, true), (2, false)
+                AS t(id, b)
+              """)
+              .coalesce(1)
+              .write
+              .format("iceberg")
+              .mode("append")
+              .saveAsTable(table)
+            assert(spark.sql(s"SELECT file_path FROM $table.files").collect().length == 1)
+          }
+          // Iceberg converts `id <=> 1` to an equality, which is false for a NULL id in Spark but
+          // NULL in the native reader, so only its negation can drop the NULL row. Spark also
+          // writes that negation as IS DISTINCT FROM and, for booleans, IS NOT TRUE. A null
+          // check ANDed with it rejects the NULL row either way.
+          val predicates = Seq(
+            "NOT (id <=> 1)",
+            "NOT (id <=> 1 AND id < 5)",
+            "NOT (id <=> 1) OR id = 2",
+            "id IS DISTINCT FROM 1",
+            "b IS NOT TRUE",
+            "NOT b",
+            "b = false",
+            "id IS NOT NULL AND NOT (id <=> 1)",
+            "NOT (id = 1)",
+            "id != 1")
+          checkResidualPredicates(table, predicates)
+          // Spark pushes `id != 1` as `id IS NOT NULL AND NOT (id = 1)` and `b = false` as
+          // `b IS NOT NULL AND NOT (b = true)`. The inferred null check covers the negated
+          // equality in both, so they stay pushed. A negated `<=>`, or a `!=` inside an OR, has
+          // no such check and stays out.
+          // Planning commonData leaks manifest streams on Iceberg versions before 1.8.0.
+          if (icebergVersionAtLeast(1, 8)) {
+            for ((predicate, pushed) <- Seq(
+                "b = false" -> true,
+                "id != 1" -> true,
+                "id IS NOT NULL AND NOT (id <=> 1)" -> true,
+                "NOT (id <=> 1)" -> false,
+                "b IS NOT TRUE" -> false,
+                "id != 1 OR id = 2" -> false)) {
+              val (_, cometPlan) = checkSparkAnswer(s"SELECT id FROM $table WHERE $predicate")
+              val scans = collectIcebergNativeScans(cometPlan)
+              assert(scans.length == 1, s"$cometPlan")
+              assert(distinctResiduals(scans.head).size == (if (pushed) 1 else 0), s"$predicate")
+            }
+          }
+        } finally {
+          spark.sql(s"DROP TABLE $table")
+        }
+      }
+    }
+  }
+
   // A residual can arrive as NOT over an AND that mixes a supported conjunct with an unsupported
   // (FIXED_LEN_BYTE_ARRAY) one. Dropping only the unsupported conjunct is safe in positive
   // position (it weakens the pruning predicate), but under a NOT it strengthens it: NOT(id < 200
@@ -5144,6 +5925,76 @@ class CometIcebergNativeSuite
     }
   }
 
+  test("INT96 TIMESTAMP with name mapping (#7212)") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+
+    withTempIcebergDir { warehouseDir =>
+      withSQLConf(
+        "spark.sql.catalog.test_cat" -> "org.apache.iceberg.spark.SparkCatalog",
+        "spark.sql.catalog.test_cat.type" -> "hadoop",
+        "spark.sql.catalog.test_cat.warehouse" -> warehouseDir.getAbsolutePath,
+        CometConf.COMET_ENABLED.key -> "true",
+        CometConf.COMET_EXEC_ENABLED.key -> "true",
+        CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "true") {
+
+        val table = "test_cat.db.int96_name_mapping"
+        spark.sql("CREATE NAMESPACE IF NOT EXISTS test_cat.db")
+        spark.sql(
+          s"CREATE TABLE $table (id BIGINT, ts TIMESTAMP, ts_ntz TIMESTAMP_NTZ, s STRING) " +
+            "USING iceberg")
+
+        val icebergTable = Spark3Util.loadIcebergTable(spark, table)
+        icebergTable
+          .updateProperties()
+          .set(
+            "schema.name-mapping.default",
+            org.apache.iceberg.mapping.NameMappingParser
+              .toJson(org.apache.iceberg.mapping.MappingUtil.create(icebergTable.schema())))
+          .commit()
+
+        val rows = Seq(
+          Row(
+            -1L,
+            java.sql.Timestamp.from(java.time.Instant.ofEpochSecond(-86400L, 123000L)),
+            java.time.LocalDateTime.of(1969, 12, 31, 0, 0, 0, 123000),
+            "-1")) ++
+          (0L until 5L).map { id =>
+            val instant = java.time.Instant.ofEpochSecond(id, id * 3000L)
+            val ntz = java.time.LocalDateTime.of(2024, 1, 1, 0, 0, id.toInt, id.toInt * 1000)
+            Row(id, java.sql.Timestamp.from(instant), ntz, id.toString)
+          } ++ Seq(Row(5L, null, null, "5"))
+        val schema = StructType(
+          Seq(
+            StructField("id", org.apache.spark.sql.types.LongType, nullable = true),
+            StructField("ts", TimestampType, nullable = true),
+            StructField("ts_ntz", org.apache.spark.sql.types.TimestampNTZType, nullable = true),
+            StructField("s", StringType, nullable = true)))
+        withSQLConf(SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key -> "INT96") {
+          val fileSchema = appendParquetFile(table, warehouseDir, schema, rows)
+          assert(fileSchema.getFields.asScala.forall(_.getId == null), fileSchema)
+          val tsCol = fileSchema.getColumns.asScala.find(_.getPath.mkString(".") == "ts").get
+          assert(
+            tsCol.getPrimitiveType.getPrimitiveTypeName ==
+              org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT96,
+            fileSchema)
+        }
+
+        spark.sql(s"REFRESH TABLE $table")
+
+        // Multi-column projection and filter-only on ts fall back and match Spark.
+        for (query <- Seq(
+            s"SELECT id, ts, s FROM $table ORDER BY id",
+            s"SELECT id FROM $table WHERE ts > TIMESTAMP '1970-01-01 00:00:01Z' ORDER BY id")) {
+          val (_, plan) = checkSparkAnswerAndFallbackReason(query, "#7212")
+          assert(collectIcebergNativeScans(plan).isEmpty, s"$query unexpectedly used native scan")
+        }
+
+        // Queries that do not read TIMESTAMP (such as TIMESTAMP_NTZ) stay in Comet.
+        checkIcebergNativeScan(s"SELECT id, ts_ntz, s FROM $table ORDER BY id")
+      }
+    }
+  }
+
   test("REST catalog with native Iceberg scan") {
     assume(!isSpark42Plus, "https://github.com/apache/datafusion-comet/issues/4969")
     assume(icebergAvailable, "Iceberg not available in classpath")
@@ -5258,14 +6109,12 @@ class CometIcebergNativeSuite
         assert(numPartitions == 1, s"Expected DPP to prune to 1 partition but got $numPartitions")
 
         // Verify AQE DPP used CometSubqueryBroadcastExec with broadcast reuse
-        if (isSpark35Plus) {
-          val subqueries = collectIcebergDPPSubqueries(cometPlan)
-          assert(subqueries.size == 2, s"Expected 2 DPP subqueries but got ${subqueries.size}")
-          subqueries.foreach { sub =>
-            assert(
-              sub.isInstanceOf[CometSubqueryBroadcastExec],
-              s"Expected CometSubqueryBroadcastExec but got ${sub.getClass.getSimpleName}")
-          }
+        val subqueries = collectIcebergDPPSubqueries(cometPlan)
+        assert(subqueries.size == 2, s"Expected 2 DPP subqueries but got ${subqueries.size}")
+        subqueries.foreach { sub =>
+          assert(
+            sub.isInstanceOf[CometSubqueryBroadcastExec],
+            s"Expected CometSubqueryBroadcastExec but got ${sub.getClass.getSimpleName}")
         }
 
         spark.sql("DROP TABLE runtime_cat.db.multi_dpp_fact")
@@ -5353,11 +6202,9 @@ class CometIcebergNativeSuite
           s"Expected DPP to prune to 1 of 3 files but planned $plannedTasks tasks:\n$cometPlan")
 
         // Verify AQE DPP used CometSubqueryBroadcastExec with broadcast reuse
-        if (isSpark35Plus) {
-          val subqueries = collectIcebergDPPSubqueries(cometPlan)
-          assert(subqueries.nonEmpty, s"Expected DPP subqueries in plan:\n$cometPlan")
-          assertCsbBroadcastReuse(subqueries, cometPlan)
-        }
+        val subqueries = collectIcebergDPPSubqueries(cometPlan)
+        assert(subqueries.nonEmpty, s"Expected DPP subqueries in plan:\n$cometPlan")
+        assertCsbBroadcastReuse(subqueries, cometPlan)
 
         spark.sql("DROP TABLE runtime_cat.db.fact_table")
       }
@@ -5912,7 +6759,6 @@ class CometIcebergNativeSuite
 
   test("AQE DPP remains executable when transition reversion restores an Iceberg scan") {
     assume(icebergAvailable, "Iceberg not available")
-    assume(isSpark35Plus, "Comet AQE DPP query-stage optimizer rules require Spark 3.5+")
 
     withTempIcebergDir { warehouseDir =>
       val dimDir = new File(warehouseDir, "dim_parquet")
@@ -6127,36 +6973,34 @@ class CometIcebergNativeSuite
 
         assertNoLeftoverCSAB(cometPlan)
 
-        if (isSpark35Plus) {
-          // Verify CometSubqueryBroadcastExec replaced SubqueryAdaptiveBroadcastExec
-          val subqueries = collectIcebergDPPSubqueries(cometPlan)
-          assert(subqueries.nonEmpty, s"Expected DPP subqueries in plan:\n$cometPlan")
-          subqueries.foreach { sub =>
-            assert(
-              sub.isInstanceOf[CometSubqueryBroadcastExec],
-              s"Expected CometSubqueryBroadcastExec but got ${sub.getClass.getSimpleName}")
-          }
-
-          // Verify broadcast reuse: subquery child should be an ASPE that contains a
-          // BroadcastQueryStageExec (via AQE stageCache, possibly wrapped in
-          // ReusedExchangeExec). Reference equality (eq) on the join's BQS does not
-          // hold because convertSAB wraps a fresh exchange in a new ASPE; the actual
-          // reuse manifests as ReusedExchangeExec inside the ASPE's final plan.
-          assertCsbBroadcastReuse(subqueries, cometPlan)
-
-          // Verify partition pruning. Iceberg packs these small files into one Spark partition
-          // whether or not DPP prunes, so count the planned file tasks and the splits read: only
-          // the file for 1970-01-02 of the 3 dates should be left.
-          val icebergScans = collectIcebergNativeScans(cometPlan)
-          assert(icebergScans.nonEmpty, "Expected CometIcebergNativeScanExec in plan")
-          val scan = icebergScans.head
-          val plannedTasks = fileScanTaskCount(scan)
-          val numSplits = scan.metrics("num_splits").value
+        // Verify CometSubqueryBroadcastExec replaced SubqueryAdaptiveBroadcastExec
+        val subqueries = collectIcebergDPPSubqueries(cometPlan)
+        assert(subqueries.nonEmpty, s"Expected DPP subqueries in plan:\n$cometPlan")
+        subqueries.foreach { sub =>
           assert(
-            plannedTasks == 1 && numSplits == 1,
-            s"Expected DPP to prune to 1 of 3 files, planned $plannedTasks tasks and read " +
-              s"$numSplits splits:\n${cometPlan.treeString}")
+            sub.isInstanceOf[CometSubqueryBroadcastExec],
+            s"Expected CometSubqueryBroadcastExec but got ${sub.getClass.getSimpleName}")
         }
+
+        // Verify broadcast reuse: subquery child should be an ASPE that contains a
+        // BroadcastQueryStageExec (via AQE stageCache, possibly wrapped in
+        // ReusedExchangeExec). Reference equality (eq) on the join's BQS does not
+        // hold because convertSAB wraps a fresh exchange in a new ASPE; the actual
+        // reuse manifests as ReusedExchangeExec inside the ASPE's final plan.
+        assertCsbBroadcastReuse(subqueries, cometPlan)
+
+        // Verify partition pruning. Iceberg packs these small files into one Spark partition
+        // whether or not DPP prunes, so count the planned file tasks and the splits read: only
+        // the file for 1970-01-02 of the 3 dates should be left.
+        val icebergScans = collectIcebergNativeScans(cometPlan)
+        assert(icebergScans.nonEmpty, "Expected CometIcebergNativeScanExec in plan")
+        val scan = icebergScans.head
+        val plannedTasks = fileScanTaskCount(scan)
+        val numSplits = scan.metrics("num_splits").value
+        assert(
+          plannedTasks == 1 && numSplits == 1,
+          s"Expected DPP to prune to 1 of 3 files, planned $plannedTasks tasks and read " +
+            s"$numSplits splits:\n${cometPlan.treeString}")
 
         spark.sql("DROP TABLE aqe_cat.db.dpp_reuse_fact")
       }
@@ -6213,21 +7057,19 @@ class CometIcebergNativeSuite
 
         assertNoLeftoverCSAB(cometPlan)
 
-        if (isSpark35Plus) {
-          // Both DPP filters should use CometSubqueryBroadcastExec
-          val subqueries = collectIcebergDPPSubqueries(cometPlan)
-          assert(subqueries.size == 2, s"Expected 2 DPP subqueries but got ${subqueries.size}")
-          subqueries.foreach { sub =>
-            assert(
-              sub.isInstanceOf[CometSubqueryBroadcastExec],
-              s"Expected CometSubqueryBroadcastExec but got ${sub.getClass.getSimpleName}")
-          }
-
-          // Both should reuse the dim broadcast. Each subquery child is an ASPE that
-          // contains a BroadcastQueryStageExec (or ReusedExchangeExec) - AQE stageCache
-          // dedupes via canonical form rather than Java reference identity.
-          assertCsbBroadcastReuse(subqueries, cometPlan)
+        // Both DPP filters should use CometSubqueryBroadcastExec
+        val subqueries = collectIcebergDPPSubqueries(cometPlan)
+        assert(subqueries.size == 2, s"Expected 2 DPP subqueries but got ${subqueries.size}")
+        subqueries.foreach { sub =>
+          assert(
+            sub.isInstanceOf[CometSubqueryBroadcastExec],
+            s"Expected CometSubqueryBroadcastExec but got ${sub.getClass.getSimpleName}")
         }
+
+        // Both should reuse the dim broadcast. Each subquery child is an ASPE that
+        // contains a BroadcastQueryStageExec (or ReusedExchangeExec) - AQE stageCache
+        // dedupes via canonical form rather than Java reference identity.
+        assertCsbBroadcastReuse(subqueries, cometPlan)
 
         spark.sql("DROP TABLE aqe_cat.db.multi_dpp_reuse")
       }
@@ -6293,40 +7135,38 @@ class CometIcebergNativeSuite
 
         assertNoLeftoverCSAB(cometPlan)
 
-        if (isSpark35Plus) {
-          // Should have DPP subqueries for both joins
-          val subqueries = collectIcebergDPPSubqueries(cometPlan)
-          assert(subqueries.nonEmpty, s"Expected DPP subqueries in plan:\n$cometPlan")
+        // Should have DPP subqueries for both joins
+        val subqueries = collectIcebergDPPSubqueries(cometPlan)
+        assert(subqueries.nonEmpty, s"Expected DPP subqueries in plan:\n$cometPlan")
 
-          // Each should be CometSubqueryBroadcastExec with an ASPE child wrapping the
-          // build-side broadcast (reuse manifests as ReusedExchangeExec inside the ASPE).
-          subqueries.foreach { sub =>
-            assert(
-              sub.isInstanceOf[CometSubqueryBroadcastExec],
-              s"Expected CometSubqueryBroadcastExec but got ${sub.getClass.getSimpleName}")
-          }
-
-          val subqueryCsbs = subqueries.collect { case csb: CometSubqueryBroadcastExec => csb }
-          assertCsbBroadcastReuse(subqueryCsbs, cometPlan)
-
-          // buildKeys disambiguation: the two DPP subqueries should not share canonical
-          // form (different join keys -> different broadcasts). Compare canonicalized
-          // plans rather than Java reference identity.
-          if (subqueryCsbs.size >= 2) {
-            val distinctCanonical = subqueryCsbs.map(_.child.canonicalized).distinct
-            assert(
-              distinctCanonical.size == subqueryCsbs.size,
-              s"Expected ${subqueryCsbs.size} distinct broadcasts (by canonical form) " +
-                s"but got ${distinctCanonical.size}. buildKeys disambiguation may not be working.")
-          }
-
-          // Verify correct results: date=2024-01-02 AND category=A returns row (3, 2024-01-02, A, 30)
-          val icebergScans = collectIcebergNativeScans(cometPlan)
-          assert(icebergScans.nonEmpty, "Expected CometIcebergNativeScanExec in plan")
+        // Each should be CometSubqueryBroadcastExec with an ASPE child wrapping the
+        // build-side broadcast (reuse manifests as ReusedExchangeExec inside the ASPE).
+        subqueries.foreach { sub =>
           assert(
-            icebergScans.head.numPartitions == 1,
-            s"Expected DPP to prune to 1 partition but got ${icebergScans.head.numPartitions}")
+            sub.isInstanceOf[CometSubqueryBroadcastExec],
+            s"Expected CometSubqueryBroadcastExec but got ${sub.getClass.getSimpleName}")
         }
+
+        val subqueryCsbs = subqueries.collect { case csb: CometSubqueryBroadcastExec => csb }
+        assertCsbBroadcastReuse(subqueryCsbs, cometPlan)
+
+        // buildKeys disambiguation: the two DPP subqueries should not share canonical
+        // form (different join keys -> different broadcasts). Compare canonicalized
+        // plans rather than Java reference identity.
+        if (subqueryCsbs.size >= 2) {
+          val distinctCanonical = subqueryCsbs.map(_.child.canonicalized).distinct
+          assert(
+            distinctCanonical.size == subqueryCsbs.size,
+            s"Expected ${subqueryCsbs.size} distinct broadcasts (by canonical form) " +
+              s"but got ${distinctCanonical.size}. buildKeys disambiguation may not be working.")
+        }
+
+        // Verify correct results: date=2024-01-02 AND category=A returns row (3, 2024-01-02, A, 30)
+        val icebergScans = collectIcebergNativeScans(cometPlan)
+        assert(icebergScans.nonEmpty, "Expected CometIcebergNativeScanExec in plan")
+        assert(
+          icebergScans.head.numPartitions == 1,
+          s"Expected DPP to prune to 1 partition but got ${icebergScans.head.numPartitions}")
 
         spark.sql("DROP TABLE aqe_cat.db.two_join_fact")
       }
@@ -6410,8 +7250,7 @@ class CometIcebergNativeSuite
               .writeTo(factTable)
               .append()
 
-            // The regression requires one original split: Spark 3.4 can then omit the
-            // exchange between the partial and final global aggregates.
+            // The regression starts with one original split before DPP removes its file task.
             val unprunedPlan = spark.table(factTable).queryExecution.executedPlan
             assertSingleNativeScan(unprunedPlan)
             val unprunedScan = collectIcebergNativeScans(unprunedPlan).head
@@ -6442,12 +7281,6 @@ class CometIcebergNativeSuite
               val plan = df.queryExecution.executedPlan
               assertSingleNativeScan(plan)
               val scan = collectIcebergNativeScans(plan).head
-              if (!isSpark35Plus) {
-                assert(
-                  collect(plan) { case exchange: ShuffleExchangeLike => exchange }.isEmpty,
-                  s"Expected the single-split aggregate to run without a shuffle:\n$plan")
-                assert(scan.numPartitions == 1, s"Expected one empty execution partition:\n$plan")
-              }
               assert(
                 collectIcebergDPPSubqueries(plan).nonEmpty,
                 s"Expected executable DPP on the native scan:\n$plan")
@@ -6545,14 +7378,12 @@ class CometIcebergNativeSuite
 
               val plan = df.queryExecution.executedPlan
               val scans = collectIcebergNativeScans(plan)
-              if (isSpark35Plus && aqeEnabled && scans.isEmpty) {
-                // Newer Spark versions shuffle the join inputs, allowing AQE to replace
-                // the join and its scans with an empty relation after DPP prunes one input.
+              if (aqeEnabled && scans.isEmpty) {
+                // AQE can replace the join and its scans with an empty relation after DPP prunes
+                // one input.
                 // Spark 4.0+ (SPARK-48466) plans it as EmptyRelationExec, which Comet
                 // converts to CometEmptyRelationExec. Spark 3.5 has no EmptyRelation node
                 // and plans an empty LocalTableScanExec instead.
-                // This checks result compatibility; the SinglePartition regression assertions
-                // below target Spark 3.4, where both scans must remain in one native block.
                 val emptyRelations = if (isSpark40Plus) {
                   collect(plan) { case empty: CometEmptyRelationExec => empty }
                 } else {
@@ -6578,27 +7409,6 @@ class CometIcebergNativeSuite
                 assert(
                   scans.filterNot(_ eq prunedScan).map(fileTaskCount) == Seq(1),
                   s"Expected the other scan to retain its file task:\n$plan")
-              }
-
-              if (!isSpark35Plus) {
-                val join = collectFirst(plan) { case j: CometSortMergeJoinExec => j }
-                  .getOrElse(fail(s"Expected a native sort-merge join:\n$plan"))
-                assert(
-                  collect(join) { case exchange: ShuffleExchangeLike => exchange }.isEmpty,
-                  s"Expected no shuffle between the join and its scans:\n$plan")
-                val inputs = scala.collection.mutable.ArrayBuffer.empty[SparkPlan]
-                join.foreachUntilCometInput(join)(input => inputs += input)
-                val nativeScans = inputs.collect { case scan: CometIcebergNativeScanExec => scan }
-                assert(nativeScans.size == 2, s"Expected both scans in one native block:\n$plan")
-                assert(
-                  nativeScans.forall(_.numPartitions == 1),
-                  s"Expected both scans to retain one execution partition:\n$plan")
-                // Check execution input order, not just SQL aliases: pruning either input used
-                // to fail differently when its partition array was empty but the other was not.
-                val expectedTaskCounts = if (prunedSide == "a") Seq(0, 1) else Seq(1, 0)
-                assert(
-                  nativeScans.map(fileTaskCount).toSeq == expectedTaskCounts,
-                  s"Unexpected file tasks in native input order:\n$plan")
               }
             }
           } finally {
@@ -6709,14 +7519,12 @@ class CometIcebergNativeSuite
 
         assertNoLeftoverCSAB(cometPlan)
 
-        if (isSpark35Plus) {
-          // Verify the rule still converted the SAB
-          val subqueries = collectIcebergDPPSubqueries(cometPlan)
-          subqueries.foreach { sub =>
-            assert(
-              sub.isInstanceOf[CometSubqueryBroadcastExec],
-              s"Expected CometSubqueryBroadcastExec but got ${sub.getClass.getSimpleName}")
-          }
+        // Verify the rule still converted the SAB
+        val subqueries = collectIcebergDPPSubqueries(cometPlan)
+        subqueries.foreach { sub =>
+          assert(
+            sub.isInstanceOf[CometSubqueryBroadcastExec],
+            s"Expected CometSubqueryBroadcastExec but got ${sub.getClass.getSimpleName}")
         }
 
         spark.sql("DROP TABLE aqe_cat.db.empty_dpp_fact")
@@ -6768,9 +7576,8 @@ class CometIcebergNativeSuite
         // Should produce correct results regardless of DPP path
         val (_, cometPlan) = checkSparkAnswer(query)
         assertIcebergNativeScanPresent(cometPlan)
-        // Even when no BHJ exists, no CSAB should survive the rule. On 3.5+ the rule
-        // emits TrueLiteral or aggregate SubqueryExec; on 3.4 the wrapper is never
-        // created in the first place. A leftover CSAB would crash at runtime.
+        // Even when no BHJ exists, no CSAB should survive the rule. It emits TrueLiteral or an
+        // aggregate SubqueryExec; a leftover CSAB would crash at runtime.
         assertNoLeftoverCSAB(cometPlan)
 
         spark.sql("DROP TABLE aqe_cat.db.smj_fact")
@@ -6844,27 +7651,25 @@ class CometIcebergNativeSuite
         val (_, cometPlan) = checkSparkAnswer(query)
         assertIcebergNativeScanPresent(cometPlan)
 
-        // No CSAB should survive on either version (would crash at execution otherwise).
+        // No CSAB should survive (it would crash at execution otherwise).
         assertNoLeftoverCSAB(cometPlan)
 
-        if (isSpark35Plus) {
-          // Subquery dedup: exactly 1 CometSubqueryBroadcastExec shared across both
-          // fact scans, plus at least 1 ReusedSubqueryExec pointer.
-          val cometSubqueries = collectWithSubqueries(cometPlan) {
-            case s: CometSubqueryBroadcastExec => s
-          }
-          assert(
-            cometSubqueries.size == 1,
-            "Expected exactly 1 CometSubqueryBroadcastExec (shared), got " +
-              s"${cometSubqueries.size}:\n${cometPlan.treeString}")
-          val reusedCsbs = collectWithSubqueries(cometPlan) {
-            case r @ ReusedSubqueryExec(_: CometSubqueryBroadcastExec) => r
-          }
-          assert(
-            reusedCsbs.nonEmpty,
-            "Expected at least one ReusedSubqueryExec(CometSubqueryBroadcastExec):" +
-              s"\n${cometPlan.treeString}")
+        // Subquery dedup: exactly 1 CometSubqueryBroadcastExec shared across both
+        // fact scans, plus at least 1 ReusedSubqueryExec pointer.
+        val cometSubqueries = collectWithSubqueries(cometPlan) {
+          case s: CometSubqueryBroadcastExec => s
         }
+        assert(
+          cometSubqueries.size == 1,
+          "Expected exactly 1 CometSubqueryBroadcastExec (shared), got " +
+            s"${cometSubqueries.size}:\n${cometPlan.treeString}")
+        val reusedCsbs = collectWithSubqueries(cometPlan) {
+          case r @ ReusedSubqueryExec(_: CometSubqueryBroadcastExec) => r
+        }
+        assert(
+          reusedCsbs.nonEmpty,
+          "Expected at least one ReusedSubqueryExec(CometSubqueryBroadcastExec):" +
+            s"\n${cometPlan.treeString}")
 
         spark.sql("DROP TABLE aqe_cat.db.fact1")
         spark.sql("DROP TABLE aqe_cat.db.fact2")
@@ -6933,33 +7738,30 @@ class CometIcebergNativeSuite
         assertIcebergNativeScanPresent(cometPlan)
         assertNoLeftoverCSAB(cometPlan)
 
-        // On 3.4, Spark's own DPP rule plans the subquery before coalescing, so check results only.
-        if (isSpark35Plus) {
-          val dppScans = collectIcebergNativeScans(cometPlan).filter(
-            _.runtimeFilters.exists(_.isInstanceOf[DynamicPruningExpression]))
-          assert(dppScans.size == 1, s"Expected one DPP Iceberg scan:\n${cometPlan.treeString}")
-          val scan = dppScans.head
-          // The test only covers the bug if coalescing changed the stage holding the DPP scan.
-          // That is the final stage, and TreeNode.collect stops at its query stage leaves.
-          val finalStage = stripAQEPlan(cometPlan)
-          assert(
-            finalStage.find(_ eq scan).nonEmpty &&
-              finalStage.collect {
-                case r: AQEShuffleReadExec if r.isCoalescedRead => r
-              }.nonEmpty,
-            "Expected the DPP scan and a coalesced shuffle read in the final stage:\n" +
-              cometPlan.treeString)
-          assertCsbBroadcastReuse(collectIcebergDPPSubqueries(cometPlan), cometPlan)
-          // The dimension filter keeps store 3 only, so DPP reads 1 of the 10 data files.
-          // Iceberg filters its already planned tasks at runtime, so count the serialized tasks
-          // and the splits read rather than Iceberg's planning metrics.
-          val plannedTasks = fileScanTaskCount(scan)
-          val numSplits = scan.metrics("num_splits").value
-          assert(
-            plannedTasks == 1 && numSplits == 1,
-            s"Expected DPP to prune to 1 of 10 files, planned $plannedTasks tasks and read " +
-              s"$numSplits splits:\n${cometPlan.treeString}")
-        }
+        val dppScans = collectIcebergNativeScans(cometPlan).filter(
+          _.runtimeFilters.exists(_.isInstanceOf[DynamicPruningExpression]))
+        assert(dppScans.size == 1, s"Expected one DPP Iceberg scan:\n${cometPlan.treeString}")
+        val scan = dppScans.head
+        // The test only covers the bug if coalescing changed the stage holding the DPP scan.
+        // That is the final stage, and TreeNode.collect stops at its query stage leaves.
+        val finalStage = stripAQEPlan(cometPlan)
+        assert(
+          finalStage.find(_ eq scan).nonEmpty &&
+            finalStage.collect {
+              case r: AQEShuffleReadExec if r.isCoalescedRead => r
+            }.nonEmpty,
+          "Expected the DPP scan and a coalesced shuffle read in the final stage:\n" +
+            cometPlan.treeString)
+        assertCsbBroadcastReuse(collectIcebergDPPSubqueries(cometPlan), cometPlan)
+        // The dimension filter keeps store 3 only, so DPP reads 1 of the 10 data files.
+        // Iceberg filters its already planned tasks at runtime, so count the serialized tasks
+        // and the splits read rather than Iceberg's planning metrics.
+        val plannedTasks = fileScanTaskCount(scan)
+        val numSplits = scan.metrics("num_splits").value
+        assert(
+          plannedTasks == 1 && numSplits == 1,
+          s"Expected DPP to prune to 1 of 10 files, planned $plannedTasks tasks and read " +
+            s"$numSplits splits:\n${cometPlan.treeString}")
 
         spark.sql("DROP TABLE aqe_cat.db.coalesce_fact")
       }
@@ -7031,25 +7833,20 @@ class CometIcebergNativeSuite
 
         assertNoLeftoverCSAB(cometPlan)
 
-        // Cross-plan dedup is a known 3.4 limitation (each ASPE sees only its own
-        // plan at prep-rule time, so the scalar subquery's SAB cannot find the main
-        // query's BHJ). Strict shape checks only on 3.5+.
-        if (isSpark35Plus) {
-          val countBroadcasts = collectWithSubqueries(cometPlan) {
-            case _: CometSubqueryBroadcastExec => 1
-          }.sum
-          val countReused = collectWithSubqueries(cometPlan) {
-            case ReusedSubqueryExec(_: CometSubqueryBroadcastExec) => 1
-          }.sum
+        val countBroadcasts = collectWithSubqueries(cometPlan) {
+          case _: CometSubqueryBroadcastExec => 1
+        }.sum
+        val countReused = collectWithSubqueries(cometPlan) {
+          case ReusedSubqueryExec(_: CometSubqueryBroadcastExec) => 1
+        }.sum
 
-          assert(
-            countBroadcasts == 1,
-            "Expected 1 CometSubqueryBroadcastExec (shared across plans), " +
-              s"got $countBroadcasts:\n${cometPlan.treeString}")
-          assert(
-            countReused == 1,
-            s"Expected 1 ReusedSubqueryExec, got $countReused:\n${cometPlan.treeString}")
-        }
+        assert(
+          countBroadcasts == 1,
+          "Expected 1 CometSubqueryBroadcastExec (shared across plans), " +
+            s"got $countBroadcasts:\n${cometPlan.treeString}")
+        assert(
+          countReused == 1,
+          s"Expected 1 ReusedSubqueryExec, got $countReused:\n${cometPlan.treeString}")
 
         spark.sql("DROP TABLE aqe_cat.db.scalar_fact")
       }
@@ -7172,17 +7969,15 @@ class CometIcebergNativeSuite
 
         assertNoLeftoverCSAB(cometPlan)
 
-        if (isSpark35Plus) {
-          // Two DPP filters from the same join must not duplicate the dim broadcast.
-          // Count broadcasts across the whole plan including subquery contexts.
-          val cometBroadcasts = collectWithSubqueries(cometPlan) {
-            case b: CometBroadcastExchangeExec => b
-          }
-          assert(
-            cometBroadcasts.size == 1,
-            "Expected exactly 1 CometBroadcastExchangeExec across whole plan, " +
-              s"got ${cometBroadcasts.size}:\n${cometPlan.treeString}")
+        // Two DPP filters from the same join must not duplicate the dim broadcast.
+        // Count broadcasts across the whole plan including subquery contexts.
+        val cometBroadcasts = collectWithSubqueries(cometPlan) {
+          case b: CometBroadcastExchangeExec => b
         }
+        assert(
+          cometBroadcasts.size == 1,
+          "Expected exactly 1 CometBroadcastExchangeExec across whole plan, " +
+            s"got ${cometBroadcasts.size}:\n${cometPlan.treeString}")
 
         spark.sql("DROP TABLE aqe_cat.db.exchg_fact")
       }
@@ -7229,14 +8024,12 @@ class CometIcebergNativeSuite
 
         assertNoLeftoverCSAB(cometPlan)
 
-        if (isSpark35Plus) {
-          val cometSubqueries = collectWithSubqueries(cometPlan) {
-            case s: CometSubqueryBroadcastExec => s
-          }
-          assert(
-            cometSubqueries.nonEmpty,
-            s"Expected CometSubqueryBroadcastExec for DPP, got 0:\n${cometPlan.treeString}")
+        val cometSubqueries = collectWithSubqueries(cometPlan) {
+          case s: CometSubqueryBroadcastExec => s
         }
+        assert(
+          cometSubqueries.nonEmpty,
+          s"Expected CometSubqueryBroadcastExec for DPP, got 0:\n${cometPlan.treeString}")
 
         spark.sql("DROP TABLE aqe_cat.db.q34637_fact")
       }
@@ -7251,14 +8044,9 @@ class CometIcebergNativeSuite
   // DynamicPruningExpression(TrueLiteral) - analogous to FileSourceScanExec.doCanonicalize
   // on V1.
   //
-  // The "exactly once" property manifests differently across Spark versions:
-  //   - 3.5+: EnsureRequirements inserts a hash shuffle for SMJ; AQE recognizes the matching
-  //     canonical form on the peer side and emits ReusedExchangeExec -> 1 shuffle, 1 reuse.
-  //     Same shape as V1's CometExecSuite version of this test.
-  //   - 3.4: planner doesn't insert shuffles for this query shape (V2-specific outputPartitioning
-  //     interaction with EnsureRequirements). Result: 0 shuffles. Still "data read once" - just
-  //     via a different mechanism.
-  // Either shape satisfies the invariant; assertion accepts both.
+  // EnsureRequirements inserts a hash shuffle for SMJ; AQE recognizes the matching canonical
+  // form on the peer side and emits ReusedExchangeExec -> 1 shuffle, 1 reuse. This is the same
+  // shape as V1's CometExecSuite version of this test.
   test("AQE DPP - unused DPP filter and exchange reuse (SPARK-32509)") {
     assume(icebergAvailable, "Iceberg not available")
     withTempIcebergDir { warehouseDir =>
@@ -7303,8 +8091,7 @@ class CometIcebergNativeSuite
 
         assertNoLeftoverCSAB(cometPlan)
 
-        // Accept either shape (see test docstring): single shuffle with reuse, or no
-        // shuffles at all. Both prove the two scans canonicalize identically after DPP
+        // A single shuffle plus one reuse proves the two scans canonicalize identically after DPP
         // degrades to TrueLiteral, so fact data is read exactly once.
         val shuffleExchanges = collect(cometPlan) {
           case e: ShuffleExchangeExec => e
@@ -7312,13 +8099,10 @@ class CometIcebergNativeSuite
         }
         val reusedExchanges = collect(cometPlan) { case r: ReusedExchangeExec => r }
 
-        val singleShuffleWithReuse =
-          shuffleExchanges.size == 1 && reusedExchanges.size == 1
-        val noShuffles = shuffleExchanges.isEmpty && reusedExchanges.isEmpty
         assert(
-          singleShuffleWithReuse || noShuffles,
-          "Expected fact data read exactly once: either (1 shuffle + 1 ReusedExchange) " +
-            s"or (0 shuffles), got (${shuffleExchanges.size} shuffles, " +
+          shuffleExchanges.size == 1 && reusedExchanges.size == 1,
+          "Expected fact data read exactly once with 1 shuffle + 1 ReusedExchange, " +
+            s"got (${shuffleExchanges.size} shuffles, " +
             s"${reusedExchanges.size} reused):\n${cometPlan.treeString}")
 
         spark.sql("DROP TABLE aqe_cat.db.q32509_fact")
@@ -7392,8 +8176,6 @@ class CometIcebergNativeSuite
         assertIcebergNativeScanPresent(cometPlan)
         assertNoLeftoverCSAB(cometPlan)
 
-        // Also checked on 3.4: the Iceberg scan stays in Comet there and Spark's own DPP rule
-        // plans its filter.
         val dppScan: PartialFunction[SparkPlan, CometIcebergNativeScanExec] = {
           case s: CometIcebergNativeScanExec if s.runtimeFilters.nonEmpty => s
         }
@@ -7466,22 +8248,20 @@ class CometIcebergNativeSuite
 
         assertNoLeftoverCSAB(cometPlan)
 
-        if (isSpark35Plus) {
-          val dpExprs = collect(cometPlan) { case s: CometIcebergNativeScanExec => s }
-            .flatMap(_.runtimeFilters.collect { case d: DynamicPruningExpression =>
-              d.child
-            })
-          val hasSubquery = dpExprs.exists {
-            case InSubqueryExec(_, _: SubqueryExec, _, _, _, _) => true
-            case _ => false
-          }
-          val hasBroadcast = dpExprs.exists {
-            case InSubqueryExec(_, _: CometSubqueryBroadcastExec, _, _, _, _) => true
-            case _ => false
-          }
-          assert(!hasSubquery, s"Should not have SubqueryExec DPP:\n${cometPlan.treeString}")
-          assert(hasBroadcast, s"Should have broadcast DPP:\n${cometPlan.treeString}")
+        val dpExprs = collect(cometPlan) { case s: CometIcebergNativeScanExec => s }
+          .flatMap(_.runtimeFilters.collect { case d: DynamicPruningExpression =>
+            d.child
+          })
+        val hasSubquery = dpExprs.exists {
+          case InSubqueryExec(_, _: SubqueryExec, _, _, _, _) => true
+          case _ => false
         }
+        val hasBroadcast = dpExprs.exists {
+          case InSubqueryExec(_, _: CometSubqueryBroadcastExec, _, _, _, _) => true
+          case _ => false
+        }
+        assert(!hasSubquery, s"Should not have SubqueryExec DPP:\n${cometPlan.treeString}")
+        assert(hasBroadcast, s"Should have broadcast DPP:\n${cometPlan.treeString}")
 
         spark.sql("DROP TABLE aqe_cat.db.large")
       }
@@ -7897,10 +8677,8 @@ class CometIcebergNativeSuite
     }
   }
 
-  // Mirrors TestSelect.simpleTypesInFilter. A predicate literal on a FLOAT column is carried as a
-  // double, and iceberg-rust's Datum::to() has no double-to-float arm, so binding the residual to
-  // the schema fails. The residual only drives row-group pruning, so the native scan skips the
-  // failed pushdown and the post-scan CometFilter still enforces correctness.
+  // Mirrors TestSelect.simpleTypesInFilter. Float comparisons stay in the post-scan filter,
+  // including when the predicate literal is a double rather than the column's float type.
   test("float column compared to a double predicate literal") {
     assume(icebergAvailable, "Iceberg not available in classpath")
     withTempIcebergDir { warehouseDir =>

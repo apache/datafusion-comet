@@ -20,6 +20,7 @@ use arrow::datatypes::{DataType, Field, Schema};
 use criterion::{criterion_group, criterion_main, Criterion};
 use datafusion::physical_expr::{expressions::Column, PhysicalExpr};
 use datafusion_comet_spark_expr::{Cast, EvalMode, SparkCastOptions};
+use rand::{rngs::StdRng, RngExt, SeedableRng};
 use std::hint::black_box;
 use std::sync::Arc;
 
@@ -106,6 +107,33 @@ fn criterion_benchmark(c: &mut Criterion) {
         group.bench_function(name, |b| {
             b.iter(|| black_box(cast.evaluate(black_box(&batch)).unwrap()))
         });
+    }
+    group.finish();
+
+    let mut group = c.benchmark_group("cast_decimal_scaled");
+    for (name, cast, limit) in [
+        ("f64", &decimal_to_f64, 1_i128 << 53),
+        ("f32", &decimal_to_f32, 1_i128 << 24),
+    ] {
+        for (shape, bound, null_rate) in [
+            ("exact", limit, 0.0),
+            ("exact_nulls", limit, 0.1),
+            ("exact_dense_nulls", limit, 0.8),
+            ("mixed", 2 * limit, 0.0),
+            ("wide", 10_i128.pow(30), 0.0),
+        ] {
+            let mut rng = StdRng::seed_from_u64(42);
+            let array: Decimal128Array = (0..NUM_ROWS)
+                .map(|_| (!rng.random_bool(null_rate)).then(|| rng.random_range(-bound..bound)))
+                .collect();
+            let array = array.with_precision_and_scale(38, 2).unwrap();
+            let batch =
+                RecordBatch::try_from_iter([("a", Arc::new(array) as arrow::array::ArrayRef)])
+                    .unwrap();
+            group.bench_function(format!("{name}/{shape}"), |b| {
+                b.iter(|| black_box(cast.evaluate(black_box(&batch)).unwrap()))
+            });
+        }
     }
     group.finish();
 }
