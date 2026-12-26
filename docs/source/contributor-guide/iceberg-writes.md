@@ -111,7 +111,9 @@ On Spark 4.1+, `IcebergWriteSummaryShim` finds either Spark's `MergeRowsExec` or
 accumulators, read through `IcebergSemanticMetricsShim`, so summary values come from the tasks that
 produced the committed output. Stock V2 writers still require the concrete Spark node, so
 `IcebergWriteStrategy` tags a copy of its logical MERGE query before planning and AQE. The
-serializer requires that tag on Spark 4.1+, leaving stock writers on Spark throughout replanning.
+serializer requires that tag on Spark 4.1+—except on Spark 4.2 for the exact `MergeRowsExec`
+child shape emitted under `InsertOnlyMergeExec`, which owns its own `MergeSummary`—leaving
+other stock writers on Spark throughout replanning.
 
 ## From `IcebergWrite` to `CometIcebergWrite`
 

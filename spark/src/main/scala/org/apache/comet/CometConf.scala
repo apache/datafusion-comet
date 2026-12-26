@@ -505,8 +505,9 @@ object CometConf extends ShimCometConf {
       defaultValue = false,
       notes = Some(
         "On Spark 4.1 and later, stock V2 writers retain Spark MergeRowsExec for MergeSummary; " +
-          "Comet's MergeRows is used only where the enclosing Comet write path preserves that " +
-          "contract."))
+          "Comet's MergeRows is used where the enclosing Comet write path preserves that " +
+          "contract, or on Spark 4.2 for the MergeRowsExec child of an insert-only MERGE " +
+          "(InsertOnlyMergeExec), which owns its own MergeSummary."))
 
   val COMET_EXEC_IN_MEMORY_CACHE_ENABLED: ConfigEntry[Boolean] =
     conf("spark.comet.exec.inMemoryCache.enabled")
