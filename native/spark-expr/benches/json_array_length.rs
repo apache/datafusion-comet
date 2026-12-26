@@ -15,8 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Benchmark for the Comet-owned `json_array_length` kernel
-//! (`native/spark-expr/src/json_funcs/json_array_length.rs`), a `ScalarUDFImpl`
+//! Benchmark for `json_array_length` from `datafusion-spark`, a `ScalarUDFImpl`
 //! that parses each JSON string and returns the top-level array length. Varied
 //! array sizes and some non-array / malformed inputs exercise the parse path.
 
@@ -24,7 +23,7 @@ use arrow::datatypes::{DataType, Field};
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use datafusion::common::config::ConfigOptions;
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl};
-use datafusion_comet_spark_expr::JsonArrayLength;
+use datafusion_spark::function::json::json_array_length::JsonArrayLength;
 use std::hint::black_box;
 use std::sync::Arc;
 
