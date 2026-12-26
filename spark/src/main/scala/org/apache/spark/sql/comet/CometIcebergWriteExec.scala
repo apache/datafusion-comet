@@ -181,6 +181,7 @@ case class CometIcebergWriteExec(
       .getOrElse(
         throw new IllegalStateException(s"Native Iceberg write: no sort order id=$sortOrderId"))
     val schedulerProbe = IcebergSchedulerTestProbe.current
+    // Capturing this writer would serialize the child plan and its raw native operators per task.
     columnarRdd.mapPartitionsInternal { batches =>
       // Per-task: drain the native output (one row carrying one V2 data manifest and the locations
       // the task wrote), decode the manifest via Iceberg's `ManifestFiles.read` to recover
@@ -203,7 +204,8 @@ case class CometIcebergWriteExec(
       // native writer, or before its output reaches us, are cleaned up on the native side.
       val cleanup = new CometIcebergWriteExec.WrittenFileCleanup(tableIO)
       Option(TaskContext.get()).foreach(_.addTaskFailureListener(cleanup))
-      val manifestBytes = drainNativePayload(batches, cleanup, schedulerProbe)
+      val manifestBytes =
+        CometIcebergWriteExec.drainNativePayload(batches, cleanup, schedulerProbe)
       val proj = UnsafeProjection.create(schemaTypes)
       val decoded =
         if (manifestBytes.isEmpty) new java.util.ArrayList[AnyRef]()
@@ -307,6 +309,9 @@ case class CometIcebergWriteExec(
       CometMetricNode(metrics, Nil),
       inputProbe)
   }
+}
+
+object CometIcebergWriteExec {
 
   /**
    * Drain a partition's columnar output. `iceberg_write.rs` always emits exactly one batch with
@@ -319,7 +324,7 @@ case class CometIcebergWriteExec(
    */
   private def drainNativePayload(
       batches: Iterator[ColumnarBatch],
-      cleanup: CometIcebergWriteExec.WrittenFileCleanup,
+      cleanup: WrittenFileCleanup,
       schedulerProbe: Option[IcebergSchedulerTestProbe]): Array[Byte] = {
     require(batches.hasNext, "iceberg_write produced no output batch for this task")
     val batch = batches.next()
@@ -331,11 +336,11 @@ case class CometIcebergWriteExec(
         require(
           batch.numCols() == 2,
           s"iceberg_write expected 2 output columns per task, got ${batch.numCols()}")
-        CometIcebergWriteExec.beforeNativeHandoff()
-        val locations = CometIcebergWriteExec.decodeLocations(batch.column(1).getBinary(0))
+        beforeNativeHandoff()
+        val locations = decodeLocations(batch.column(1).getBinary(0))
         cleanup.own(locations)
         schedulerProbe.foreach(_.afterHandoff(locations))
-        CometIcebergWriteExec.afterNativeHandoff(locations)
+        afterNativeHandoff(locations)
         batch.column(0).getBinary(0)
       } finally {
         batch.close()
@@ -343,9 +348,6 @@ case class CometIcebergWriteExec(
     require(!batches.hasNext, "iceberg_write produced more than one batch for this task")
     payload
   }
-}
-
-object CometIcebergWriteExec {
 
   // Local-executor test hook after the native output batch arrives but before the JVM decodes and
   // takes cleanup ownership of its locations. The callback is absent outside a scoped test.
