@@ -22,24 +22,24 @@
 Apache DataFusion Comet is released as source code. The official release is the source tarball below; the
 Maven Central jars and any other binaries are a convenience and are not the release itself.
 
-The current stable release is **1.2.0**.
+The current stable release is **1.3.0**.
 
 ## Source Release
 
 Download the source tarball from a mirror, and fetch the signature and checksum files directly from
 `downloads.apache.org`, never from a mirror:
 
-- [apache-datafusion-comet-1.2.0.tar.gz](https://www.apache.org/dyn/closer.lua/datafusion/datafusion-comet-1.2.0/apache-datafusion-comet-1.2.0.tar.gz?action=download)
+- [apache-datafusion-comet-1.3.0.tar.gz](https://www.apache.org/dyn/closer.lua/datafusion/datafusion-comet-1.3.0/apache-datafusion-comet-1.3.0.tar.gz?action=download)
   (mirror)
-- [apache-datafusion-comet-1.2.0.tar.gz.asc](https://downloads.apache.org/datafusion/datafusion-comet-1.2.0/apache-datafusion-comet-1.2.0.tar.gz.asc)
+- [apache-datafusion-comet-1.3.0.tar.gz.asc](https://downloads.apache.org/datafusion/datafusion-comet-1.3.0/apache-datafusion-comet-1.3.0.tar.gz.asc)
   (PGP signature)
-- [apache-datafusion-comet-1.2.0.tar.gz.sha256](https://downloads.apache.org/datafusion/datafusion-comet-1.2.0/apache-datafusion-comet-1.2.0.tar.gz.sha256)
+- [apache-datafusion-comet-1.3.0.tar.gz.sha256](https://downloads.apache.org/datafusion/datafusion-comet-1.3.0/apache-datafusion-comet-1.3.0.tar.gz.sha256)
   and
-  [apache-datafusion-comet-1.2.0.tar.gz.sha512](https://downloads.apache.org/datafusion/datafusion-comet-1.2.0/apache-datafusion-comet-1.2.0.tar.gz.sha512)
+  [apache-datafusion-comet-1.3.0.tar.gz.sha512](https://downloads.apache.org/datafusion/datafusion-comet-1.3.0/apache-datafusion-comet-1.3.0.tar.gz.sha512)
   (checksums)
 - [KEYS](https://downloads.apache.org/datafusion/KEYS) (the public keys of the release managers)
 
-To build Comet from the tarball, see [Building Comet From Source](user-guide/1.2/source.md).
+To build Comet from the tarball, see [Building Comet From Source](user-guide/1.3/source.md).
 
 ## Verify the Download
 
@@ -50,13 +50,13 @@ Import the release keys and check the signature:
 ```console
 curl -O https://downloads.apache.org/datafusion/KEYS
 gpg --import KEYS
-gpg --verify apache-datafusion-comet-1.2.0.tar.gz.asc apache-datafusion-comet-1.2.0.tar.gz
+gpg --verify apache-datafusion-comet-1.3.0.tar.gz.asc apache-datafusion-comet-1.3.0.tar.gz
 ```
 
 Check the SHA-512 checksum. This prints `OK` when the file matches:
 
 ```console
-shasum -a 512 -c apache-datafusion-comet-1.2.0.tar.gz.sha512
+shasum -a 512 -c apache-datafusion-comet-1.3.0.tar.gz.sha512
 ```
 
 See the ASF page on [verifying a release](https://www.apache.org/info/verification.html) for more detail.
@@ -65,7 +65,7 @@ See the ASF page on [verifying a release](https://www.apache.org/info/verificati
 
 Comet jars for each supported Spark and Scala version are also published to
 [Maven Central](https://repo1.maven.org/maven2/org/apache/datafusion/). They are a convenience for
-users. See the [installation guide](user-guide/1.2/installation.md) for the jar to use with your Spark
+users. See the [installation guide](user-guide/1.3/installation.md) for the jar to use with your Spark
 version.
 
 ## Older Releases

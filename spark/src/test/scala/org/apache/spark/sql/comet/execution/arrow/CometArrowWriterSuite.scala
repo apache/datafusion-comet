@@ -94,6 +94,9 @@ class CometArrowWriterSuite extends AnyFunSuite with Matchers {
     MapType(IntegerType, ArrayType(LongType)),
     MapType(StringType, new StructType().add("x", IntegerType).add("y", StringType)))
 
+  private val primitiveArrayTypes: Seq[DataType] =
+    primitiveTypes.map(ArrayType(_)).filterNot(nestedTypes.contains)
+
   private def newVector(capacity: Int, dataType: DataType, offHeap: Boolean) =
     if (offHeap) new OffHeapColumnVector(capacity, dataType)
     else new OnHeapColumnVector(capacity, dataType)
@@ -138,7 +141,8 @@ class CometArrowWriterSuite extends AnyFunSuite with Matchers {
       rnd: Random,
       nullFraction: Double,
       reversed: Boolean,
-      maxLength: Int = 6): Unit = dataType match {
+      maxLength: Int = 6,
+      dictionary: Boolean = false): Unit = dataType match {
     case st: StructType =>
       (0 until n).foreach(i => if (rnd.nextDouble() < nullFraction) v.putNull(i))
       st.fields.zipWithIndex.foreach { case (field, ordinal) =>
@@ -166,11 +170,20 @@ class CometArrowWriterSuite extends AnyFunSuite with Matchers {
       }
       dataType match {
         case ArrayType(elementType, _) =>
-          fill(v.arrayData(), elementType, offset, rnd, nullFraction, reversed, maxLength)
+          fill(
+            v.arrayData(),
+            elementType,
+            offset,
+            rnd,
+            nullFraction,
+            reversed,
+            maxLength,
+            dictionary)
         case MapType(keyType, valueType, _) =>
           fill(v.getChild(0), keyType, offset, rnd, 0.0, reversed, maxLength)
           fill(v.getChild(1), valueType, offset, rnd, nullFraction, reversed, maxLength)
       }
+    case _ if dictionary => fillDictionary(v, dataType, n, rnd, nullFraction)
     case _ =>
       (0 until n).foreach { i =>
         if (rnd.nextDouble() < nullFraction) v.putNull(i) else putValue(v, dataType, i, rnd)
@@ -305,15 +318,28 @@ class CometArrowWriterSuite extends AnyFunSuite with Matchers {
       val cases = primitiveTypes.map((_, false, false)) ++
         primitiveTypes.filter(_ != BooleanType).map((_, true, false)) ++
         nestedTypes.map((_, false, false)) ++
-        nestedTypes.collect { case t @ (_: ArrayType | _: MapType) => (t, false, true) }
+        nestedTypes.collect { case t @ (_: ArrayType | _: MapType) => (t, false, true) } ++
+        primitiveArrayTypes.flatMap(t => Seq((t, false, false), (t, false, true))) ++
+        // Spark's Parquet reader can leave an array's elements dictionary-encoded. Intervals and
+        // TIME are left out because the conversion declines them. With every row null the arrays
+        // hold no elements, so there is nothing to decode.
+        (if (nullFraction < 1.0) {
+           primitiveTypes
+             .filter {
+               case BooleanType | _: YearMonthIntervalType | _: DayTimeIntervalType => false
+               case t => !Utils.isTimeType(t)
+             }
+             .map(t => (ArrayType(t), true, false))
+         } else {
+           Seq.empty
+         })
       cases.foreach { case (dataType, dictionary, reversed) =>
         withClue(s"$dataType dictionary=$dictionary reversed=$reversed: ") {
           val rnd = new Random(dataType.hashCode)
           val schema = new StructType().add("c", dataType)
           val v = newVector(numRows, dataType, offHeap)
           try {
-            if (dictionary) fillDictionary(v, dataType, numRows, rnd, nullFraction)
-            else fill(v, dataType, numRows, rnd, nullFraction, reversed)
+            fill(v, dataType, numRows, rnd, nullFraction, reversed, dictionary = dictionary)
             val batch = new ColumnarBatch(Array[ColumnVector](v), numRows)
             assertColumnarMatchesRows(batch, schema, 0, numRows)
             assertColumnarMatchesRows(batch, schema, 7, 40)
@@ -738,7 +764,7 @@ class CometArrowWriterSuite extends AnyFunSuite with Matchers {
   // in `nestedTypes`, whose elements are either copied in one block or converted one at a time,
   // collections inside collections, and a struct wider than one word of null bits.
   private val moreNestedTypes: Seq[DataType] =
-    primitiveTypes.map(ArrayType(_)).filterNot(nestedTypes.contains) ++ Seq(
+    primitiveArrayTypes ++ Seq(
       ArrayType(MapType(StringType, IntegerType)),
       MapType(StringType, ArrayType(StringType)),
       MapType(LongType, DecimalType(9, 2)),
