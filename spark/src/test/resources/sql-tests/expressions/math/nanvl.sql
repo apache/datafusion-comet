@@ -27,9 +27,15 @@ query expect_native(nanvl)
 SELECT a, b, nanvl(a, b) FROM test_nanvl
 
 query expect_native(nanvl)
-SELECT a, nanvl(a, 0.0D), nanvl(a, CAST(NULL AS DOUBLE)), nanvl(CAST('NaN' AS DOUBLE), a) FROM test_nanvl
+SELECT a, nanvl(a, 0.0D), nanvl(a, CAST(NULL AS DOUBLE)), nanvl(a, b * 2.0D) FROM test_nanvl
 
--- Spark draws a random number only for the rows whose first argument is NaN
+-- The CASE rewrite references the first argument twice, so one that is not a column keeps the
+-- codegen dispatcher
+query expect_dispatch(nanvl)
+SELECT a, nanvl(CAST('NaN' AS DOUBLE), a), nanvl(a * 2.0D, b) FROM test_nanvl
+
+-- Spark draws a random number only for the rows whose first argument is NaN, so a
+-- nondeterministic second argument keeps the codegen dispatcher
 query expect_dispatch(nanvl)
 SELECT a, nanvl(a, rand(0)) FROM test_nanvl
 
@@ -50,3 +56,7 @@ SELECT nanvl(a, d), nanvl(d, a) FROM test_nanvl_float
 -- literal arguments
 query
 SELECT nanvl(1.0, 2.0), nanvl(CAST('NaN' AS DOUBLE), 2.0), nanvl(CAST('NaN' AS DOUBLE), CAST('NaN' AS DOUBLE))
+
+-- a costly second argument runs only for the NaN rows
+query expect_native(nanvl)
+SELECT a, nanvl(a, round(b, 2)) FROM test_nanvl

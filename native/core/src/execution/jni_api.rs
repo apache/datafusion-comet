@@ -69,7 +69,6 @@ use datafusion_spark::function::bitwise::bit_count::SparkBitCount;
 use datafusion_spark::function::bitwise::bit_get::SparkBitGet;
 use datafusion_spark::function::bitwise::bit_shift::SparkBitShift;
 use datafusion_spark::function::bitwise::bitwise_not::SparkBitwiseNot;
-use datafusion_spark::function::conditional;
 use datafusion_spark::function::datetime::date_add::SparkDateAdd;
 use datafusion_spark::function::datetime::date_sub::SparkDateSub;
 use datafusion_spark::function::datetime::from_utc_timestamp::SparkFromUtcTimestamp;
@@ -1211,7 +1210,6 @@ fn register_datafusion_spark_function(session_ctx: &SessionContext) {
     session_ctx.register_udf(ScalarUDF::new_from_impl(SparkBitShift::right_unsigned()));
     session_ctx.register_udf(ScalarUDF::new_from_impl(SparkSoundex::default()));
     session_ctx.register_udf(ScalarUDF::new_from_impl(SparkSubstring::default()));
-    session_ctx.register_udf(conditional::nanvl().as_ref().clone());
     // Serves length, char_length, character_length and len. SparkLengthFunc does not unwrap
     // dictionary arrays and its uniform signature gets no planner coercion, so it relies on
     // every input reaching expressions as plain Utf8 or Binary: ScanExec and the shuffle scan

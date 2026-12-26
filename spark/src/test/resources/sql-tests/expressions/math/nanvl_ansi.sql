@@ -26,11 +26,16 @@ CREATE TABLE test_nanvl_ansi(a double, b int) USING parquet
 statement
 INSERT INTO test_nanvl_ansi VALUES (1.0, 0), (CAST('NaN' AS DOUBLE), 2), (NULL, 0)
 
-query expect_dispatch(nanvl)
+-- 1 / b raises DIVIDE_BY_ZERO where b = 0, but those rows are not NaN, so it never runs there
+query expect_native(nanvl)
 SELECT a, b, nanvl(a, 1 / b) FROM test_nanvl_ansi
 
+-- every first argument is NaN here, so the error is Spark's too
 query expect_error_class(DIVIDE_BY_ZERO)
 SELECT nanvl(a + CAST('NaN' AS DOUBLE), 1 / b) FROM test_nanvl_ansi
+
+query expect_error_class(DIVIDE_BY_ZERO)
+SELECT nanvl(CAST(a + CAST('NaN' AS DOUBLE) AS DOUBLE), 1 / b) FROM test_nanvl_ansi
 
 query expect_native(nanvl)
 SELECT a, b, nanvl(a, CAST(b AS DOUBLE)) FROM test_nanvl_ansi
