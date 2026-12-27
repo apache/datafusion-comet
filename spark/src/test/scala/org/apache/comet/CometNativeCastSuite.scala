@@ -35,7 +35,7 @@ import org.apache.spark.sql.comet.{CometCollectLimitExec, CometGlobalLimitExec, 
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.functions.{col, monotonically_increasing_id}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, BinaryType, BooleanType, ByteType, DataType, DataTypes, DateType, DecimalType, DoubleType, FloatType, IntegerType, LongType, MapType, ShortType, StringType, StructField, StructType, TimestampType}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, BooleanType, ByteType, DataType, DataTypes, DateType, DecimalType, DoubleType, FloatType, IntegerType, LongType, MapType, NumericType, ShortType, StringType, StructField, StructType, TimestampNTZType, TimestampType}
 
 import org.apache.comet.expressions.{CometCast, CometEvalMode}
 import org.apache.comet.rules.CometScanTypeChecker
@@ -2870,6 +2870,60 @@ class CometNativeCastSuite
           StructType(Seq(StructField("a", negScaleType), StructField("m", narrowing._1))),
           StructType(Seq(StructField("a", StringType), StructField("m", narrowing._2)))) ==
           expected)
+    }
+  }
+
+  test("cannotFail keeps main's answer for existing type pairs") {
+    val numericWidening =
+      Seq(ByteType, ShortType, IntegerType, LongType, FloatType, DoubleType)
+    val integralDigits =
+      Map[DataType, Int](ByteType -> 3, ShortType -> 5, IntegerType -> 10, LongType -> 20)
+    def mainKeyCastCannotFail(from: DataType, to: DataType): Boolean =
+      (from, to) match {
+        case _ if from == to => true
+        case (f, t) if numericWidening.contains(f) && numericWidening.contains(t) =>
+          numericWidening.indexOf(f) < numericWidening.indexOf(t)
+        case (f, t: DecimalType) if integralDigits.contains(f) =>
+          t.precision - t.scale >= integralDigits(f)
+        case (f: DecimalType, t: DecimalType) =>
+          t.scale >= f.scale && t.precision - t.scale >= f.precision - f.scale
+        case (_: NumericType | BooleanType | DateType | TimestampType, StringType) => true
+        case _ => false
+      }
+    def mainCannotFail(from: DataType, to: DataType, mode: EvalMode.Value): Boolean = {
+      val hasTimestamp = Seq(from, to).exists(
+        SupportLevel.containsType(_, classOf[TimestampType], classOf[TimestampNTZType]))
+      val dateToString = SupportLevel.containsType(from, classOf[DateType]) &&
+        SupportLevel.containsType(to, classOf[StringType])
+      def atomic(dt: DataType): Boolean = dt match {
+        case _: NumericType | _: StringType | BooleanType | BinaryType | DateType => true
+        case _ => false
+      }
+      !hasTimestamp && !dateToString && (mode match {
+        case EvalMode.TRY => true
+        case EvalMode.LEGACY if atomic(from) && atomic(to) => true
+        case _ if from == StringType && to == BinaryType => true
+        case _ => mainKeyCastCannotFail(from, to)
+      })
+    }
+    val types = CometCast.supportedTypes ++ Seq(
+      ArrayType(IntegerType),
+      ArrayType(StringType),
+      ArrayType(TimestampType),
+      StructType(Seq(StructField("f", IntegerType))),
+      StructType(Seq(StructField("f", StringType))),
+      StructType(Seq(StructField("f", DateType))),
+      MapType(IntegerType, IntegerType),
+      MapType(StringType, IntegerType))
+    for {
+      from <- types
+      to <- types
+      mode <- Seq(EvalMode.LEGACY, EvalMode.ANSI, EvalMode.TRY)
+    } {
+      val cast = Cast(AttributeReference("a", from)(), to, None, mode)
+      assert(
+        CometCast.cannotFail(cast) == mainCannotFail(from, to, mode),
+        s"cannotFail($from -> $to, $mode)")
     }
   }
 

@@ -673,7 +673,7 @@ object CometCast
     (fromType, toType) match {
       case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
         // An array or struct key cannot itself become null, but a map inside it still can.
-        !keyCastCannotFail(fromKey, toKey) || mayNullMapKey(fromKey, toKey) ||
+        !mapKeyCastCannotFail(fromKey, toKey) || mayNullMapKey(fromKey, toKey) ||
         mayNullMapKey(fromValue, toValue)
       case (ArrayType(fromElement, _), ArrayType(toElement, _)) =>
         mayNullMapKey(fromElement, toElement)
@@ -709,6 +709,26 @@ object CometCast
   private def keyCastCannotFail(fromType: DataType, toType: DataType): Boolean =
     (fromType, toType) match {
       case _ if fromType == toType => true
+      case (from, to) if numericWidening.contains(from) && numericWidening.contains(to) =>
+        numericWidening.indexOf(from) < numericWidening.indexOf(to)
+      case (from, to: DecimalType) if integralDigits(from).isDefined =>
+        to.precision - to.scale >= integralDigits(from).get
+      case (from: DecimalType, to: DecimalType) =>
+        to.scale >= from.scale && to.precision - to.scale >= from.precision - from.scale
+      case (
+            _: NumericType | DataTypes.BooleanType | DataTypes.DateType | DataTypes.TimestampType,
+            DataTypes.StringType) =>
+        true
+      case _ => false
+    }
+
+  /**
+   * Key casts that cannot produce a null key under TRY, including casts whose element or field
+   * failure leaves the key itself non-null. Wider than `keyCastCannotFail`, which `cannotFail`
+   * uses for ANSI and must keep its stricter answer.
+   */
+  private def mapKeyCastCannotFail(fromType: DataType, toType: DataType): Boolean =
+    keyCastCannotFail(fromType, toType) || ((fromType, toType) match {
       // TRY casts each element on its own, so a failing element becomes a null element and the
       // array or struct key itself is never null.
       case (_: ArrayType, _: ArrayType) | (_: StructType, _: StructType) => true
@@ -726,18 +746,8 @@ object CometCast
             DataTypes.IntegerType | DataTypes.LongType,
             DataTypes.BinaryType) =>
         true
-      case (from, to) if numericWidening.contains(from) && numericWidening.contains(to) =>
-        numericWidening.indexOf(from) < numericWidening.indexOf(to)
-      case (from, to: DecimalType) if integralDigits(from).isDefined =>
-        to.precision - to.scale >= integralDigits(from).get
-      case (from: DecimalType, to: DecimalType) =>
-        to.scale >= from.scale && to.precision - to.scale >= from.precision - from.scale
-      case (
-            _: NumericType | DataTypes.BooleanType | DataTypes.DateType | DataTypes.TimestampType,
-            DataTypes.StringType) =>
-        true
       case _ => false
-    }
+    })
 
   private def unsupported(fromType: DataType, toType: DataType): Unsupported = {
     Unsupported(Some(s"Cast from $fromType to $toType is not supported"))
