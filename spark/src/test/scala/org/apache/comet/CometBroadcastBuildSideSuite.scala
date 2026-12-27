@@ -24,7 +24,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Files
 
 import org.apache.spark.sql.{CometTestBase, DataFrame, Row}
-import org.apache.spark.sql.catalyst.expressions.{DynamicPruningExpression, Literal}
+import org.apache.spark.sql.catalyst.expressions.{Cast, DynamicPruningExpression, GetArrayItem, Hour, Literal}
 import org.apache.spark.sql.comet._
 import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
@@ -107,13 +107,33 @@ class CometBroadcastBuildSideSuite extends CometTestBase with CometIcebergTestBa
               "ELSE array(CONCAT('e', id), NULL, 'z') END AS arr",
             "CASE WHEN id % 6 = 3 THEN NULL WHEN id % 6 = 4 THEN " +
               "CAST(map() AS MAP<STRING,STRING>) " +
-              "ELSE map(CONCAT('k', id), IF(id % 2 = 0, NULL, 'v')) END AS m")
+              "ELSE map(CONCAT('k', id), IF(id % 2 = 0, NULL, 'v')) END AS m",
+            "CASE WHEN id % 6 = 1 THEN NULL WHEN id % 6 = 2 THEN CAST(array() AS ARRAY<BIGINT>) " +
+              "ELSE array(id * 1000000000L, NULL, -id) END AS larr",
+            "IF(id % 6 = 0, NULL, array(id % 2 = 0, NULL)) AS boarr",
+            "array(CAST(id AS BYTE), CAST(-id AS BYTE), NULL) AS i8arr",
+            "array(CAST(-id AS SHORT), NULL) AS i16arr",
+            "IF(id % 6 = 1, NULL, array(CAST(id AS INT), -2147483648, 2147483647)) AS i32arr",
+            "array(id / 3.0D, CAST('NaN' AS DOUBLE), -0.0D, NULL) AS f64arr",
+            "array(CONCAT('東京', id), NULL, 'é') AS strarr",
+            "array(CAST(id AS FLOAT) / 3, CAST('NaN' AS FLOAT), NULL) AS farr",
+            "IF(id % 6 = 3, NULL, array(CAST(id * 1.25 AS DECIMAL(10,2)), NULL)) AS dec1arr",
+            "IF(id % 6 = 4, NULL, array(CAST(id AS DECIMAL(38,10)) / 7)) AS dec2arr",
+            "array(CAST(CONCAT('b', id) AS BINARY), CAST(NULL AS BINARY)) AS binarr",
+            "array(DATE_ADD(DATE'1960-01-01', CAST(id * 300 AS INT)), NULL) AS dtarr",
+            "IF(id % 6 = 5, NULL, " +
+              "array(TIMESTAMP_MICROS(id * 8640000000000L - 900000000000000L + id * 3600000000L), " +
+              "NULL)) AS tsarr",
+            "array(CAST(TIMESTAMP_MICROS(id * 8640000000000L - 900000000000000L) AS " +
+              "TIMESTAMP_NTZ), NULL) AS ntzarr")
           .write
           .orc(dim)
       }
       val query =
         """SELECT /*+ BROADCAST(d) */ f.v, d.*, hour(d.ts) AS h, CAST(d.ts AS STRING) AS tss,
-          |  CAST(d.ntz AS STRING) AS ntzs, date_trunc('DAY', d.ts) AS tday
+          |  CAST(d.ntz AS STRING) AS ntzs, date_trunc('DAY', d.ts) AS tday,
+          |  hour(d.tsarr[0]) AS harr, CAST(d.tsarr AS STRING) AS tsarrs,
+          |  CAST(d.ntzarr AS STRING) AS ntzarrs
           |FROM fact_o f JOIN dim_o d ON f.k = d.k""".stripMargin
       for {
         aqe <- Seq("false", "true")
@@ -130,6 +150,35 @@ class CometBroadcastBuildSideSuite extends CometTestBase with CometIcebergTestBa
           spark.read.orc(dim).createOrReplaceTempView("dim_o")
           val (_, plan) = checkSparkAnswer(sql(query))
           assertBridgeAndNativeJoin(plan, s"ORC aqe=$aqe v1=$v1List vec=$vec nested=$nestedVec")
+          // The projection above the converted arrays stays in Comet, and hour and cast on the
+          // timestamp elements are not sent to the JVM codegen dispatcher.
+          def aboveConversion(p: SparkPlan): Seq[SparkPlan] = p match {
+            case _: CometSparkToColumnarExec => Seq.empty
+            case a: AdaptiveSparkPlanExec => aboveConversion(a.executedPlan)
+            case s: QueryStageExec => aboveConversion(s.plan)
+            case other => other +: other.children.flatMap(aboveConversion)
+          }
+          assert(
+            !aboveConversion(plan).exists(_.isInstanceOf[ProjectExec]),
+            s"ORC aqe=$aqe v1=$v1List vec=$vec nested=$nestedVec: a Project ran on Spark:\n$plan")
+          assertExpressionImpl(plan, native = Seq("hour", "cast"), dispatched = Seq.empty)
+          // The scalar hour and cast satisfy the names above too, so check that the native
+          // projection holds the ones over the arrays.
+          val projected = aboveConversion(plan).collect { case p: CometProjectExec =>
+            p.projectList
+          }.flatten
+          assert(
+            projected.exists(_.exists {
+              case c: Cast => c.child.dataType.isInstanceOf[org.apache.spark.sql.types.ArrayType]
+              case _ => false
+            }),
+            plan)
+          assert(
+            projected.exists(_.exists {
+              case h: Hour => h.child.isInstanceOf[GetArrayItem]
+              case _ => false
+            }),
+            plan)
         }
       }
     }
