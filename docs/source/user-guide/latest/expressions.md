@@ -375,7 +375,7 @@ Spark uses for code generation. Enabled by default via
 | --- | --- | --- | --- |
 | `from_json` | ✅ | Hybrid | Routes through the JVM codegen dispatcher by default; the native implementation (supported schemas only) is opt-in via allowIncompatible ([audit](../../contributor-guide/expression-audits/json_funcs.md#from_json)) |
 | `get_json_object` | ✅ | Hybrid | Routes through the JVM codegen dispatcher by default; the native implementation is opt-in via allowIncompatible ([audit](../../contributor-guide/expression-audits/json_funcs.md#get_json_object)) |
-| `json_array_length` | ✅ | Hybrid | Routes through the JVM codegen dispatcher by default; the native implementation, which differs for single-quoted JSON, unescaped control characters, and trailing content, is opt-in via allowIncompatible ([audit](../../contributor-guide/expression-audits/json_funcs.md#json_array_length)) |
+| `json_array_length` | ✅ | Hybrid | Routes through the JVM codegen dispatcher by default; the native implementation, which differs for single-quoted JSON, unescaped control characters, nesting deeper than 1000 levels, and numbers longer than 1000 digits, is opt-in via allowIncompatible ([audit](../../contributor-guide/expression-audits/json_funcs.md#json_array_length)) |
 | `json_object_keys` | ✅ | Codegen dispatch |  |
 | `json_tuple` | 🔜 | — | [#3160](https://github.com/apache/datafusion-comet/issues/3160) |
 | `schema_of_json` | ✅ | Codegen dispatch |  |

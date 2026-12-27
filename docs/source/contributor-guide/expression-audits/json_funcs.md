@@ -38,7 +38,7 @@
 
 - `LengthOfJsonArray`: `UnaryExpression with ExpectsInputTypes with CodegenFallback`; `inputTypes = Seq(StringType) -> IntegerType`. Returns NULL for NULL input, invalid JSON, or non-array JSON; otherwise the number of top-level array elements.
 - Runs through the codegen dispatcher by default for byte-exact Spark compatibility.
-- Known incompatibility: the native path (built on `serde_json`) requires strict JSON, so single-quoted JSON, unescaped control characters, and trailing content require `spark.comet.expression.LengthOfJsonArray.allowIncompatible=true` and may still produce different results.
+- Known incompatibility: the native implementation (`JsonArrayLength` from `datafusion-spark`, built on `serde_json`) is opt-in via `spark.comet.expression.LengthOfJsonArray.allowIncompatible=true`. It returns NULL for single-quoted JSON and unescaped control characters, which Spark accepts. It counts arrays with more than 1000 nesting levels or a number longer than 1000 digits, where Spark returns NULL. Both ignore anything after the closing bracket.
 
 ## to_json
 

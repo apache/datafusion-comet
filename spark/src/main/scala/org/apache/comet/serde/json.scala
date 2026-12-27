@@ -28,7 +28,8 @@ import org.apache.comet.serde.QueryPlanSerde.{exprToProtoInternal, scalarFunctio
 /**
  * `json_array_length` runs Spark's own implementation through the codegen dispatcher by default,
  * for byte-exact results. The native (rust) path is faster but incompatible with Spark for
- * single-quoted JSON, unescaped control characters, and trailing content, so it is opt-in via
+ * single-quoted JSON, unescaped control characters, nesting deeper than 1000 levels, and numbers
+ * longer than 1000 digits, so it is opt-in via
  * `spark.comet.expression.LengthOfJsonArray.allowIncompatible`; otherwise it rides the codegen
  * dispatcher via [[CometCodegenDispatch]].
  */
@@ -39,7 +40,8 @@ object CometLengthOfJsonArray
   override def getIncompatibleReasons(): Seq[String] =
     Seq(
       "The native implementation is incompatible with Spark for single-quoted JSON," +
-        " unescaped control characters, and trailing content")
+        " unescaped control characters, nesting deeper than 1000 levels, and numbers longer" +
+        " than 1000 digits")
 
   override def getSupportLevel(expr: LengthOfJsonArray): SupportLevel =
     if (!CometConf.isExprAllowIncompat(getExprConfigName(expr))) {

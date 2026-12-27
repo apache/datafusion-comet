@@ -27,7 +27,7 @@
 query
 SELECT json_array_length("[{'key':'value'}]")
 
--- trailing content: likewise handled compatibly by the default path.
+-- trailing content is ignored
 query
 SELECT json_array_length('[1,2,3] trailing')
 
