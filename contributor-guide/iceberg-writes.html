@@ -1048,8 +1048,9 @@ counts, metrics, spec ids and sort order ids. A difference here outlives the wri
 readers prune on it. There are two documented exceptions, both analyzed as unable to change a
 pruning decision.</p></li>
 <li><p><strong>Physical file layout may differ</strong> where no reader bases a decision on it: footer key-value
-metadata, <code class="docutils literal notranslate"><span class="pre">created_by</span></code>, encodings, compressed bytes, row-group and file roll points, file names,
-and fanout file order.</p></li>
+metadata, <code class="docutils literal notranslate"><span class="pre">created_by</span></code>, encodings, compressed bytes, row-group and file roll points, file names
+and fanout file order. Which column chunks carry statistics may differ too: it changes which row
+groups a reader skips, never a query result.</p></li>
 <li><p><strong>Anything else is a fallback.</strong> If the native writer cannot match tier 1 for some table or
 setting, add a gate rule rather than documenting a new divergence.</p></li>
 </ol>
@@ -1058,7 +1059,8 @@ observe it, not only in a code comment.</p>
 <p>Useful places to look when checking parity:</p>
 <ul class="simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">CometIcebergWriteActionSuite</span></code> writes the same data through both writers into sibling tables and
-compares rows, <code class="docutils literal notranslate"><span class="pre">readable_metrics</span></code> and partition paths.</p></li>
+compares rows, partition paths and the manifest metrics of each data file
+(<code class="docutils literal notranslate"><span class="pre">manifestMetricsMismatches</span></code>).</p></li>
 <li><p>iceberg-rust’s own code, at the pinned revision. iceberg-rust makes different choices from
 iceberg-java in places that matter to the table’s contents. For example, until
 <a class="reference external" href="https://github.com/apache/iceberg-rust/pull/3327">apache/iceberg-rust#3327</a> it grouped
@@ -1133,9 +1135,10 @@ which the <code class="docutils literal notranslate"><span class="pre">parquet.*
 <p>When writing a native-write test:</p>
 <ul class="simple">
 <li><p><strong>Assert that the native writer ran.</strong> Every fallback is silent to the query, so a passing
-comparison can mean both sides used iceberg-java. Use <code class="docutils literal notranslate"><span class="pre">assertNativeWriteEngages</span></code>, or collect
-<code class="docutils literal notranslate"><span class="pre">CometIcebergWriteExec</span></code> from the captured plans. Enable the writer with <code class="docutils literal notranslate"><span class="pre">withNativeEnabled</span></code>, which
-also turns on <code class="docutils literal notranslate"><span class="pre">localTableScan</span></code> so <code class="docutils literal notranslate"><span class="pre">INSERT</span> <span class="pre">...</span> <span class="pre">VALUES</span></code> input runs in Comet.</p></li>
+comparison can mean both sides used iceberg-java. Use <code class="docutils literal notranslate"><span class="pre">assertNativeWriteEngages</span></code>, or
+<code class="docutils literal notranslate"><span class="pre">assertSingleNativeCommit</span></code> when the test checks the rows another way. Enable the writer with
+<code class="docutils literal notranslate"><span class="pre">withNativeEnabled</span></code>, which also turns on <code class="docutils literal notranslate"><span class="pre">localTableScan</span></code> so <code class="docutils literal notranslate"><span class="pre">INSERT</span> <span class="pre">...</span> <span class="pre">VALUES</span></code> input runs in
+Comet.</p></li>
 <li><p><strong>Compare against iceberg-java, not against expected literals.</strong> Write the same rows through the
 JVM writer into a sibling table and compare.</p></li>
 <li><p><strong>Run plan-shape and transition changes with AQE off as well as on.</strong> The suites run with AQE on
