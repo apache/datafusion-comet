@@ -37,9 +37,6 @@ SELECT date_trunc('YEAR', ts) FROM routing_temporal
 query expect_native(date_format)
 SELECT date_format(ts, 'yyyy-MM-dd') FROM routing_temporal
 
-query expect_native(from_utc_timestamp)
-SELECT from_utc_timestamp(ts, 'UTC') FROM routing_temporal
-
 query expect_native(to_utc_timestamp)
 SELECT to_utc_timestamp(ts, 'UTC') FROM routing_temporal
 

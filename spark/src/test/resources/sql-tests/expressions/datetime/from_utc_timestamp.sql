@@ -19,6 +19,8 @@
 -- value, so it must not depend on the session timezone. Verify across two
 -- representative session zones.
 -- ConfigMatrix: spark.sql.session.timeZone=UTC,America/Los_Angeles
+-- Spark 3.5 writes timestamps as INT96 and by default rejects those before 1900.
+-- Config: spark.sql.parquet.int96RebaseModeInWrite=CORRECTED
 
 statement
 CREATE TABLE test_from_utc_timestamp(ts timestamp, tz string) USING parquet
@@ -167,6 +169,74 @@ SELECT ts, tz FROM test_from_utc_timestamp_times CROSS JOIN test_from_utc_timest
 
 query expect_native(from_utc_timestamp)
 SELECT ts, tz, from_utc_timestamp(ts, tz) FROM test_from_utc_timestamp_pairs
+
+-- One second before and at each daylight saving time change. The literals carry an explicit UTC
+-- offset so that the instants do not depend on the session time zone. Java's SystemV zones have
+-- exceptional dates in 1974 and 1975, and otherwise change on the last Sundays of April and October.
+statement
+CREATE TABLE test_from_utc_timestamp_transitions(ts timestamp, tz string) USING parquet
+
+statement
+INSERT INTO test_from_utc_timestamp_transitions VALUES
+  (timestamp('2024-03-10 09:59:59Z'), 'America/Los_Angeles'),
+  (timestamp('2024-03-10 10:00:00Z'), 'America/Los_Angeles'),
+  (timestamp('2024-11-03 08:59:59Z'), 'America/Los_Angeles'),
+  (timestamp('2024-11-03 09:00:00Z'), 'America/Los_Angeles'),
+  (timestamp('2024-03-10 09:59:59Z'), 'PST'),
+  (timestamp('2024-03-10 10:00:00Z'), 'PST'),
+  (timestamp('2024-03-31 00:59:59Z'), 'Europe/Paris'),
+  (timestamp('2024-03-31 01:00:00Z'), 'Europe/Paris'),
+  (timestamp('1974-01-06 06:59:59Z'), 'SystemV/EST5EDT'),
+  (timestamp('1974-01-06 07:00:00Z'), 'SystemV/EST5EDT'),
+  (timestamp('1974-11-24 05:59:59Z'), 'SystemV/EST5EDT'),
+  (timestamp('1974-11-24 06:00:00Z'), 'SystemV/EST5EDT'),
+  (timestamp('1975-02-23 06:59:59Z'), 'SystemV/EST5EDT'),
+  (timestamp('1975-02-23 07:00:00Z'), 'SystemV/EST5EDT'),
+  (timestamp('1975-10-26 05:59:59Z'), 'SystemV/EST5EDT'),
+  (timestamp('1975-10-26 06:00:00Z'), 'SystemV/EST5EDT'),
+  (timestamp('2024-04-28 06:59:59Z'), 'SystemV/EST5EDT'),
+  (timestamp('2024-04-28 07:00:00Z'), 'SystemV/EST5EDT'),
+  (timestamp('2024-10-27 05:59:59Z'), 'SystemV/EST5EDT'),
+  (timestamp('2024-10-27 06:00:00Z'), 'SystemV/EST5EDT'),
+  (timestamp('2024-04-28 09:59:59Z'), 'SystemV/PST8PDT'),
+  (timestamp('2024-04-28 10:00:00Z'), 'SystemV/PST8PDT')
+
+query expect_native(from_utc_timestamp)
+SELECT ts, tz, from_utc_timestamp(ts, tz) FROM test_from_utc_timestamp_transitions
+
+-- Local mean time, whose offsets have seconds, before zones adopted standard time
+statement
+CREATE TABLE test_from_utc_timestamp_lmt(ts timestamp, tz string) USING parquet
+
+statement
+INSERT INTO test_from_utc_timestamp_lmt VALUES
+  (timestamp('1800-01-01 00:00:00Z'), 'America/Los_Angeles'),
+  (timestamp('1883-11-17 00:00:00Z'), 'America/Los_Angeles'),
+  (timestamp('1883-11-19 00:00:00Z'), 'America/Los_Angeles'),
+  (timestamp('1800-01-01 00:00:00Z'), 'Europe/Paris'),
+  (timestamp('1883-11-17 00:00:00Z'), 'Europe/Paris'),
+  (timestamp('1800-01-01 00:00:00Z'), 'Asia/Kolkata'),
+  (timestamp('1800-01-01 00:00:00Z'), 'SystemV/PST8PDT')
+
+query expect_native(from_utc_timestamp)
+SELECT ts, tz, from_utc_timestamp(ts, tz) FROM test_from_utc_timestamp_lmt
+
+-- TIMESTAMP_NTZ input, which Spark casts to TIMESTAMP in the session time zone first
+statement
+CREATE TABLE test_from_utc_timestamp_ntz(ts timestamp_ntz) USING parquet
+
+statement
+INSERT INTO test_from_utc_timestamp_ntz VALUES
+  (timestamp_ntz'2024-01-15 12:00:00'),
+  (timestamp_ntz'2024-07-15 12:00:00'),
+  (NULL)
+
+query expect_native(from_utc_timestamp)
+SELECT ts, from_utc_timestamp(ts, 'America/Los_Angeles'), from_utc_timestamp(ts, 'GMT+1') FROM test_from_utc_timestamp_ntz
+
+-- literal timestamp, column timezone
+query expect_native(from_utc_timestamp)
+SELECT tz, from_utc_timestamp(timestamp('2024-07-15 12:00:00'), tz) FROM test_from_utc_timestamp_zones
 
 -- chrono-tz stops applying DST after 2099, while Spark keeps applying the zone's
 -- last rules. Summer rows after 2099 are therefore an hour off for region zones

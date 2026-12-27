@@ -35,10 +35,12 @@ affects `hour`, casts from timestamps to strings and dates, and `from_utc_timest
 Rust by default. Fixed offsets and the `SystemV` zones are not affected. See
 [#6816](https://github.com/apache/datafusion-comet/issues/6816).
 
-`from_utc_timestamp` also converts within Chrono's calendar range, which ends at year 262142. For a
-timestamp beyond it, which `timestamp_micros` can produce, Comet raises an error where Spark returns a
-value. This happens with fixed offsets too. Spark's documented timestamp range of years 0001 to 9999 is
-well inside it.
+`from_utc_timestamp` also converts within Chrono's calendar range, years -262143 to 262142. For a
+timestamp outside it, which `timestamp_micros` can produce, Comet raises an error where Spark returns a
+value. This happens with fixed offsets too. The error can be
+`The local time does not exist because there is a gap in the local time.`, which is misleading: the
+cause is the range limit, not a daylight saving time gap. Spark's documented timestamp range of years
+0001 to 9999 is well inside it.
 
 If you need to process dates far in the future with accurate timezone handling, consider:
 

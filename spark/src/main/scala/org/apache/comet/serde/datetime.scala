@@ -359,6 +359,14 @@ object CometFromUTCTimestamp
     extends CometExpressionSerde[FromUTCTimestamp]
     with CodegenDispatchFallback {
 
+  override def getCompatibleNotes(): Seq[String] = Seq(
+    "In a region time zone that observes daylight saving time, such as `America/Los_Angeles`," +
+      " summer results after 2099 are off by the size of the change. See" +
+      " [#6816](https://github.com/apache/datafusion-comet/issues/6816).",
+    "A timestamp outside Chrono's calendar range, years -262143 to 262142, raises an error where" +
+      " Spark returns a value. The error can misleadingly say that the local time does not exist" +
+      " because of a gap.")
+
   override def getSupportLevel(expr: FromUTCTimestamp): SupportLevel =
     UTCTimestampSerde.supportLevel(expr.right)
 

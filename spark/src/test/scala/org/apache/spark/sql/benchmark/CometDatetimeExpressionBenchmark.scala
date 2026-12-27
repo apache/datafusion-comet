@@ -209,6 +209,33 @@ object CometDatetimeExpressionBenchmark extends CometBenchmarkBase {
     }
   }
 
+  def fromUtcTimestampBenchmark(values: Int): Unit = {
+    withTempPath { dir =>
+      withTempTable("parquetV1Table") {
+        prepareTable(
+          dir,
+          spark.sql(s"""
+            SELECT
+              timestamp_seconds(PMOD(value, 1700000000)) AS ts,
+              CASE CAST(PMOD(value, 4) AS INT)
+                WHEN 0 THEN 'America/Los_Angeles'
+                WHEN 1 THEN 'PST'
+                WHEN 2 THEN 'GMT+1'
+                ELSE 'Europe/Paris'
+              END AS tz
+            FROM $tbl
+          """))
+        Seq("'America/Los_Angeles'", "'PST'", "'+08:00'", "'SystemV/PST8PDT'", "tz").foreach {
+          tz =>
+            runExpressionBenchmark(
+              s"from_utc_timestamp - $tz",
+              values.toLong,
+              s"select from_utc_timestamp(ts, $tz) from parquetV1Table")
+        }
+      }
+    }
+  }
+
   def toTimeBenchmark(values: Int): Unit = {
     withTempPath { dir =>
       withTempTable("parquetV1Table") {
@@ -332,6 +359,10 @@ object CometDatetimeExpressionBenchmark extends CometBenchmarkBase {
       makeDateOperatorFallbackBenchmark(values)
     }
     if (mainArgs.contains("--make-date-only")) return
+
+    runBenchmarkWithTable("FromUTCTimestamp", values) { v =>
+      fromUtcTimestampBenchmark(v)
+    }
 
     for (timeZone <- Seq("UTC", "America/Los_Angeles")) {
       withSQLConf("spark.sql.parquet.datetimeRebaseModeInWrite" -> "CORRECTED") {
