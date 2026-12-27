@@ -47,6 +47,7 @@ def licensed_version(name, license_id, bundler=b"native Comet library"):
 
 LZ4 = licensed_version(b"lz4_flex", b"MIT")
 ZSTD = licensed_version(b"Zstandard", b"BSD-3-Clause")
+JEMALLOC = licensed_version(b"jemalloc", b"BSD-2-Clause")
 PROTOBUF = licensed_version(b"protobuf-java", b"BSD-3-Clause", b"Comet JAR")
 
 
@@ -55,7 +56,8 @@ def cargo_lock(packages):
         f'\n[[package]]\nname = "{name}"\nversion = "{version}"\n' for name, version in packages)
 
 
-LOCK = cargo_lock([("lz4_flex", LZ4), ("zstd-sys", f"2.1.2+zstd.{ZSTD}")])
+JEMALLOC_SYS = ("tikv-jemalloc-sys", f"0.6.1+{JEMALLOC}-1-ge13ca993e8")
+LOCK = cargo_lock([("lz4_flex", LZ4), ("zstd-sys", f"2.1.2+zstd.{ZSTD}"), JEMALLOC_SYS])
 
 
 def pom(*protobuf_versions):
@@ -149,9 +151,9 @@ class JarContents(unittest.TestCase):
     def test_license_matches_cargo_lock_and_pom(self):
         """Run the checker in place, so it reads the repository's native/Cargo.lock and pom.xml.
 
-        A bump of lz4_flex, of zstd-sys to a new Zstandard release, or of protobuf.version fails
-        here, ahead of the build's own JAR check, until LICENSE-binary.txt names the new version
-        and its text.
+        A bump of lz4_flex, of zstd-sys to a new Zstandard release, of tikv-jemalloc-sys to a new
+        jemalloc release, or of protobuf.version fails here, ahead of the build's own JAR check,
+        until LICENSE-binary.txt names the new version and its text.
         """
         self.assertIn("Binary LICENSE matches", self.passed(self.main, checker=CHECKER))
 
@@ -189,6 +191,7 @@ class JarContents(unittest.TestCase):
             "apache only": (ROOT / "LICENSE.txt").read_bytes(),
             "no lz4_flex copyright": without_line(LICENSE, b"Copyright (c) 2020 Pascal Seitz"),
             "no Zstandard copyright": without_line(LICENSE, b"Copyright (c) Meta Platforms"),
+            "no jemalloc copyright": without_line(LICENSE, b"Copyright (C) 2002-present Jason"),
             "no protobuf-java copyright": without_line(LICENSE, b"Copyright 2008 Google Inc."),
         }
         for case, text in cases.items():
@@ -200,6 +203,8 @@ class JarContents(unittest.TestCase):
         cases = {
             "lz4_flex": [("lz4_flex", "0.14.1"), ("zstd-sys", f"2.1.2+zstd.{ZSTD}")],
             "Zstandard": [("lz4_flex", LZ4), ("zstd-sys", "2.1.3+zstd.1.5.8")],
+            "jemalloc": [("lz4_flex", LZ4), ("zstd-sys", f"2.1.2+zstd.{ZSTD}"),
+                         ("tikv-jemalloc-sys", "0.6.2+5.3.1")],
         }
         for case, packages in cases.items():
             with self.subTest(case):
@@ -213,6 +218,11 @@ class JarContents(unittest.TestCase):
                            ("zstd-sys", f"2.1.2+zstd.{ZSTD}")], "Expected one lz4_flex"),
             "no Zstandard": ([("lz4_flex", LZ4), ("zstd-sys", "2.1.2")],
                              "Cannot read the vendored Zstandard version"),
+            "no tikv-jemalloc-sys": ([("lz4_flex", LZ4), ("zstd-sys", f"2.1.2+zstd.{ZSTD}")],
+                                     "Expected one tikv-jemalloc-sys"),
+            "no jemalloc": ([("lz4_flex", LZ4), ("zstd-sys", f"2.1.2+zstd.{ZSTD}"),
+                             ("tikv-jemalloc-sys", "0.6.1")],
+                            "Cannot read the vendored jemalloc version"),
         }
         for case, (packages, message) in cases.items():
             with self.subTest(case):

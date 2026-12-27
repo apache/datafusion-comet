@@ -36,6 +36,7 @@ import org.apache.arrow.vector.types.TimeUnit
 import org.apache.arrow.vector.types.pojo.{ArrowType, Field, FieldType, Schema}
 import org.apache.spark.{SparkEnv, TaskContext}
 import org.apache.spark.api.python.{BasePythonRunner, PythonEvalType, PythonRDD, PythonWorker, SpecialLengths}
+import org.apache.spark.sql.comet.shims.CometPythonWorkerShim
 import org.apache.spark.sql.comet.util.Utils
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.internal.SQLConf
@@ -46,7 +47,7 @@ import org.apache.comet.CometArrowAllocator
 import org.apache.comet.vector.{CometDecodedVector, CometDictionaryVector, CometVector, CometVectorUtils}
 
 /**
- * Shared base for Comet's Arrow Python runners (Spark 4.0 / 4.1 / 4.2).
+ * Shared base for Comet's Arrow Python runners (Spark 4.x).
  *
  * Unlike a stock `ArrowPythonRunner`, this does not extend Spark's `PythonArrowInput` /
  * `BasicPythonArrowOutput` traits. Those traits expose Spark's Arrow types (`VectorSchemaRoot`,
@@ -275,7 +276,7 @@ private[python] trait CometArrowPythonRunnerBase
       startTime: Long,
       env: SparkEnv,
       worker: PythonWorker,
-      pid: Option[Int],
+      pid: CometPythonWorkerShim.WorkerHandle,
       releasedOrClosed: AtomicBoolean,
       context: TaskContext): Iterator[ColumnarBatch] = {
     new ReaderIterator(stream, writer, startTime, env, worker, pid, releasedOrClosed, context) {

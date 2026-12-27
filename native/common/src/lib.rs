@@ -30,8 +30,8 @@ mod utils;
 
 pub use calendar::{civil_from_days, days_from_civil};
 pub use error::{
-    decimal_overflow_error, unwrap_arrow_external_error, SparkError, SparkErrorWithContext,
-    SparkResult,
+    decimal_overflow_error, error_chain, unwrap_arrow_external_error, SparkError,
+    SparkErrorWithContext, SparkResult,
 };
 pub use ffi_offsets::zero_offsets;
 pub use query_context::{create_query_context_map, QueryContext, QueryContextMap};
@@ -40,4 +40,4 @@ pub use schema::{
 };
 pub use struct_nulls::{child_with_parent_nulls, children_with_parent_nulls};
 pub use utf8::decode_string_arrays;
-pub use utils::{bytes_to_i128, decode_utf8_spark_lossy};
+pub use utils::{bytes_to_i128, decode_utf8_spark_lossy, decoded_utf8_spark_lossy_len};

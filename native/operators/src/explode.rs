@@ -55,7 +55,11 @@
 //! * dropping upstream's `ListUnnest` declaration in favor of importing the public one;
 //! * `find_longest_length` applies the empty-list bump once after the row-wise maximum rather
 //!   than once per array, which is equivalent because `max` is associative;
-//! * the performance improvements described above.
+//! * the performance improvements described above;
+//! * `flatten_struct_cols` folds a struct's null mask into each field it flattens, since the
+//!   field values under a null struct are unspecified and Spark's `inline` emits nulls there;
+//! * `ExplodeExec::compute_properties` finds a carried column in the output by position rather
+//!   than by name (`carried_output_positions`), since generated columns can share a name.
 //!
 //! `ExplodeExec` and `ExplodeStream` were always Comet's own.
 
@@ -87,6 +91,7 @@ use datafusion::physical_plan::metrics::{
     SplitMetrics,
 };
 use datafusion::physical_plan::stream::BatchSplitStream;
+use datafusion_comet_common::children_with_parent_nulls;
 // `ListUnnest` is the one item the copied region below does NOT need to duplicate: unlike the
 // kernels, upstream exports it publicly.
 use datafusion::physical_plan::unnest::ListUnnest;
@@ -161,7 +166,7 @@ impl ExplodeExec {
     /// Compute the plan properties, keeping whatever the child guarantees about the columns
     /// that unnesting passes through untouched.
     ///
-    /// Copied from `UnnestExec::compute_properties`. Unnesting only rewrites the list and
+    /// Adapted from `UnnestExec::compute_properties`. Unnesting only rewrites the list and
     /// struct columns, so the child's orderings and equivalences on the remaining columns
     /// still hold and are projected across rather than discarded: a downstream aggregate over
     /// a passthrough key that arrives sorted can still stream instead of buffering. Only the
@@ -187,30 +192,27 @@ impl ExplodeExec {
             .filter(|idx| !unnested_indices.value(*idx))
             .collect();
 
-        // Map each non-unnested input column to wherever it landed in the output schema.
+        let output_positions =
+            carried_output_positions(&input_schema, list_column_indices, struct_column_indices)?;
+        // A carried column whose position cannot be confirmed only loses its orderings, which is
+        // always sound.
         let projection_mapping: ProjectionMapping = non_unnested_indices
             .iter()
-            .map(|&input_idx| {
+            .filter_map(|&input_idx| {
                 let input_field = input_schema.field(input_idx);
-                let output_idx = schema
-                    .fields()
-                    .iter()
-                    .position(|output_field| output_field.name() == input_field.name())
-                    .ok_or_else(|| {
-                        exec_datafusion_err!(
-                            "Non-unnested column '{}' must exist in output schema",
-                            input_field.name()
-                        )
-                    })?;
-
+                let output_idx = output_positions[input_idx].filter(|&idx| {
+                    schema.fields().get(idx).is_some_and(|output_field| {
+                        output_field.name() == input_field.name()
+                            && output_field.data_type() == input_field.data_type()
+                    })
+                })?;
                 let input_col =
                     Arc::new(Column::new(input_field.name(), input_idx)) as Arc<dyn PhysicalExpr>;
                 let target_col =
                     Arc::new(Column::new(input_field.name(), output_idx)) as Arc<dyn PhysicalExpr>;
-                let targets = vec![(target_col, output_idx)].into();
-                Ok((input_col, targets))
+                Some((input_col, vec![(target_col, output_idx)].into()))
             })
-            .collect::<Result<ProjectionMapping>>()?;
+            .collect();
 
         let eq_properties = input
             .equivalence_properties()
@@ -228,6 +230,66 @@ impl ExplodeExec {
             input.boundedness(),
         ))
     }
+}
+
+/// Where each input column that passes through untouched lands in the output, following the
+/// layout [`build_batch`] produces: each list column is replaced by one column per
+/// [`ListUnnest`] on it, then each struct column is replaced by its fields.
+///
+/// Generated columns can share a name, such as the `col0` that two chained `stack`s both emit,
+/// so finding a carried column by name could put an ordering on the wrong column.
+fn carried_output_positions(
+    input_schema: &SchemaRef,
+    list_column_indices: &[ListUnnest],
+    struct_column_indices: &[usize],
+) -> Result<Vec<Option<usize>>> {
+    let mut list_unnested = Vec::with_capacity(input_schema.fields().len());
+    for (input_idx, field) in input_schema.fields().iter().enumerate() {
+        let unnests: Vec<_> = list_column_indices
+            .iter()
+            .filter(|unnest| unnest.index_in_input_schema == input_idx)
+            .collect();
+        if unnests.is_empty() {
+            list_unnested.push((Some(input_idx), field.data_type().clone()));
+        } else {
+            for unnest in unnests {
+                let mut data_type = field.data_type().clone();
+                for _ in 0..unnest.depth {
+                    data_type = match data_type {
+                        DataType::List(f)
+                        | DataType::LargeList(f)
+                        | DataType::ListView(f)
+                        | DataType::LargeListView(f)
+                        | DataType::FixedSizeList(f, _) => f.data_type().clone(),
+                        other => {
+                            return internal_err!(
+                                "Cannot unnest column {input_idx} of type {other} to depth {}",
+                                unnest.depth
+                            )
+                        }
+                    };
+                }
+                list_unnested.push((None, data_type));
+            }
+        }
+    }
+
+    let mut positions = vec![None; input_schema.fields().len()];
+    let mut output_idx = 0;
+    for (idx, (input_idx, data_type)) in list_unnested.into_iter().enumerate() {
+        if struct_column_indices.contains(&idx) {
+            let DataType::Struct(fields) = data_type else {
+                return internal_err!("Cannot flatten column {idx} of type {data_type}");
+            };
+            output_idx += fields.len();
+        } else {
+            if let Some(input_idx) = input_idx {
+                positions[input_idx] = Some(output_idx);
+            }
+            output_idx += 1;
+        }
+    }
+    Ok(positions)
 }
 
 impl DisplayAs for ExplodeExec {
@@ -817,7 +879,9 @@ fn flatten_struct_cols(
             Some(_) => match column_data.data_type() {
                 DataType::Struct(_) => {
                     let struct_arr = column_data.as_any().downcast_ref::<StructArray>().unwrap();
-                    columns_expanded.extend_from_slice(struct_arr.columns());
+                    // Arrow leaves the field values under a null struct unspecified, so they
+                    // must not leak out once the struct is flattened.
+                    columns_expanded.extend(children_with_parent_nulls(struct_arr)?);
                 }
                 data_type => {
                     return internal_err!(
@@ -1271,7 +1335,7 @@ impl ListArrayType for FixedSizeListArray {
     }
 
     fn value_offsets(&self, row: usize) -> (i64, i64) {
-        let start = self.value_offset(row) as i64;
+        let start = self.value_offset_at(row) as i64;
         (start, start + self.value_length() as i64)
     }
 
@@ -2736,6 +2800,61 @@ mod tests {
         assert_eq!(ordering[0].expr.as_ref(), key.as_ref());
     }
 
+    #[tokio::test]
+    async fn maps_orderings_onto_carried_columns_that_share_a_name() {
+        // Two chained `stack`s both name their column `col0`. An ordering on the second one must
+        // stay on the second one, or a sort on the first would be wrongly considered satisfied.
+        let list = ListArray::from_iter_primitive::<Int32Type, _, _>(vec![Some(vec![Some(1)])]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("col0", DataType::Int64, true),
+            Field::new("col0", DataType::Int64, true),
+            Field::new("l", list.data_type().clone(), true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(Int64Array::from(vec![2])),
+                Arc::new(list),
+            ],
+        )
+        .unwrap();
+
+        let second = Arc::new(Column::new("col0", 1)) as Arc<dyn PhysicalExpr>;
+        let source = MemorySourceConfig::try_new(&[vec![batch]], Arc::clone(&schema), None)
+            .unwrap()
+            .try_with_sort_information(vec![LexOrdering::new(vec![PhysicalSortExpr::new_default(
+                Arc::clone(&second),
+            )])
+            .unwrap()])
+            .unwrap();
+        let source = DataSourceExec::from_data_source(source);
+
+        let output_schema = Arc::new(Schema::new(vec![
+            Field::new("col0", DataType::Int64, true),
+            Field::new("col0", DataType::Int64, true),
+            Field::new("l", DataType::Int32, true),
+        ]));
+        let explode = ExplodeExec::new(
+            source,
+            vec![ListUnnest {
+                index_in_input_schema: 2,
+                depth: 1,
+            }],
+            vec![],
+            output_schema,
+            UnnestOptions::new(),
+        )
+        .unwrap();
+
+        let ordering = explode
+            .properties()
+            .output_ordering()
+            .expect("ordering on the second carried column must survive unnesting");
+        assert_eq!(ordering.len(), 1);
+        assert_eq!(ordering[0].expr.as_ref(), second.as_ref());
+    }
+
     // ---------------------------------------------------------------------------------------
     // Contiguous-run fast path in `unnest_list_array`
     // ---------------------------------------------------------------------------------------
@@ -3091,5 +3210,43 @@ mod tests {
             Some(vec![true, false, true, true]),
         );
         assert_output_lens(with_nulls.slice(1, 3), [&[0, 0, 3], &[1, 0, 3], &[1, 1, 3]]);
+    }
+
+    #[test]
+    fn flatten_struct_cols_nulls_fields_under_a_null_struct() {
+        // Row 1's struct is null but its fields hold values, which Arrow allows. Spark's `inline`
+        // turns a null struct into a row of nulls, so none of those values may surface.
+        let a: ArrayRef = Arc::new(Int32Array::from(vec![Some(1), Some(2), None, Some(4)]));
+        let b: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30, 40]));
+        let fields = vec![
+            Arc::new(Field::new("a", DataType::Int32, true)),
+            Arc::new(Field::new("b", DataType::Int32, false)),
+        ];
+        let structs: ArrayRef = Arc::new(StructArray::new(
+            fields.clone().into(),
+            vec![a, b],
+            Some(NullBuffer::from(vec![true, false, true, true])),
+        ));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]));
+        let indices = HashSet::from([0]);
+
+        let batch = flatten_struct_cols(&[Arc::clone(&structs)], &schema, &indices).unwrap();
+        let a = batch.column(0).as_primitive::<Int32Type>();
+        let b = batch.column(1).as_primitive::<Int32Type>();
+        assert_eq!(a.iter().collect::<Vec<_>>(), [Some(1), None, None, Some(4)]);
+        assert_eq!(
+            b.iter().collect::<Vec<_>>(),
+            [Some(10), None, Some(30), Some(40)]
+        );
+
+        // A slice keeps the struct's mask aligned with its fields.
+        let batch = flatten_struct_cols(&[structs.slice(1, 2)], &schema, &indices).unwrap();
+        let a = batch.column(0).as_primitive::<Int32Type>();
+        let b = batch.column(1).as_primitive::<Int32Type>();
+        assert_eq!(a.iter().collect::<Vec<_>>(), [None, None]);
+        assert_eq!(b.iter().collect::<Vec<_>>(), [None, Some(30)]);
     }
 }

@@ -374,6 +374,141 @@ class CometGenerateExecSuite extends CometTestBase {
     }
   }
 
+  test("stack with an argument Comet cannot run natively falls back") {
+    withSQLConf(
+      CometConf.COMET_EXEC_LOCAL_TABLE_SCAN_ENABLED.key -> "true",
+      CometConf.COMET_SCALA_UDF_CODEGEN_ENABLED.key -> "false") {
+      spark.udf.register("plus_one", (i: Int) => i + 1)
+      val df = Seq((1, 10), (2, 20))
+        .toDF("id", "v")
+        .selectExpr("id", "stack(2, v, plus_one(v))")
+      checkSparkAnswerAndFallbackReason(
+        df,
+        s"${CometConf.COMET_SCALA_UDF_CODEGEN_ENABLED.key}=false")
+    }
+  }
+
+  test("stack reports a reason that rejects its rewritten array as a whole") {
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+        spark
+          .range(0, 2, 1, 1)
+          .selectExpr(
+            "CAST(2020 + id AS INT) AS y",
+            "date_add(DATE '2025-01-02', CAST(id AS INT)) AS dt")
+          .write
+          .parquet(path)
+      }
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+        // Read back from Parquet, `dt` is nullable, so `make_date` must run in Spark.
+        val df = spark.read
+          .parquet(path)
+          .selectExpr("stack(1, datediff(dt, make_date(y, 1, 1)))")
+        checkSparkAnswerAndFallbackReason(
+          df,
+          "make_date requires Spark evaluation under DateDiff")
+      }
+    }
+  }
+
+  test("stack with more than 50 rows falls back") {
+    withSQLConf(CometConf.COMET_EXEC_LOCAL_TABLE_SCAN_ENABLED.key -> "true") {
+      val values = (1 to 51).map(i => s"v + $i").mkString(", ")
+      val df = Seq((1, 10), (2, 20)).toDF("id", "v").selectExpr("id", s"stack(51, $values)")
+      checkSparkAnswerAndFallbackReason(df, "stack with more than 50 rows is not supported")
+    }
+  }
+
+  test("stack with 50 rows runs natively") {
+    withSQLConf(CometConf.COMET_EXEC_LOCAL_TABLE_SCAN_ENABLED.key -> "true") {
+      val values = (1 to 50).map(i => s"v + $i").mkString(", ")
+      val df = Seq((1, 10), (2, 20)).toDF("id", "v").selectExpr("id", s"stack(50, $values)")
+      checkSparkAnswerAndOperator(df)
+    }
+  }
+
+  test("inline over an array of structs with no fields falls back") {
+    withSQLConf(CometConf.COMET_EXEC_LOCAL_TABLE_SCAN_ENABLED.key -> "true") {
+      Seq("inline", "inline_outer").foreach { fn =>
+        val df =
+          Seq((1, 10), (2, 20)).toDF("id", "v").selectExpr(s"$fn(array(struct(), struct()))")
+        checkSparkAnswerAndFallbackReason(
+          df,
+          "inline over an array of structs with no fields is not supported")
+      }
+    }
+  }
+
+  test("a generator under a limit evaluates only the input rows the limit needs") {
+    // The valid row comes first, and Spark stops reading before the row that divides by zero.
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+        spark.range(0, 2, 1, 1).selectExpr("id", "1L - id AS d").write.parquet(path)
+      }
+      spark.read.parquet(path).createOrReplaceTempView("t")
+      withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+        Seq(
+          "SELECT stack(2, 10L DIV d, id) FROM t LIMIT 2",
+          "SELECT stack(2, 10L DIV d, id) FROM t LIMIT 1 OFFSET 1",
+          "SELECT inline(array(named_struct('a', 10L DIV d))) FROM t LIMIT 1",
+          "SELECT inline_outer(array(named_struct('a', 10L DIV d))) FROM t LIMIT 1",
+          "SELECT explode(array(10L DIV d, id)) FROM t LIMIT 2",
+          "SELECT explode_outer(array(10L DIV d)) FROM t LIMIT 1",
+          "SELECT id, stack(2, q, id) FROM (SELECT id, 10L DIV d AS q FROM t) LIMIT 2")
+          .foreach(query => checkSparkAnswerAndOperator(sql(query)))
+        // One more output row needs the second input row in both engines.
+        checkSparkError(sql("SELECT stack(2, 10L DIV d, id) FROM t LIMIT 3"), "DIVIDE_BY_ZERO")
+      }
+    }
+  }
+
+  test("stack over strings runs natively when its input is split below the generator") {
+    // The planner evaluates the built array over `batchSize / 4` input rows at a time.
+    withSQLConf(CometConf.COMET_BATCH_SIZE.key -> "10") {
+      withParquetTable(
+        (0 until 100).map(i => (i, s"s$i", if (i % 7 == 0) null else s"日本$i")),
+        "t") {
+        checkSparkAnswerAndOperator(
+          sql("SELECT _1, stack(4, _2, _3, _3, _2, _2, _3, _3, _2) FROM t"))
+        checkSparkAnswerAndOperator(sql("SELECT _1, posexplode(array(_2, _3, _2, _3)) FROM t"))
+      }
+    }
+  }
+
+  test("chained generators whose columns share a name keep a sort on the first one") {
+    // Both inner generators name their column `col0` (or `x`) natively, and the outer generator
+    // carries both. The outer sort on `a` must not be taken as satisfied by the inner sort on `b`.
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+        spark.range(0, 2, 1, 1).write.parquet(path)
+      }
+      spark.read.parquet(path).createOrReplaceTempView("t")
+      val generators = Seq(
+        ("stack(1, id)", "stack(1, -id)"),
+        ("inline(array(named_struct('x', id)))", "inline(array(named_struct('x', -id)))"))
+      for ((first, second) <- generators; aqe <- Seq("true", "false")) {
+        withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe) {
+          val df = sql(s"""
+            |SELECT * FROM (
+            |  SELECT * FROM t
+            |  LATERAL VIEW $first u AS a
+            |  LATERAL VIEW $second v AS b
+            |  SORT BY b
+            |) q
+            |LATERAL VIEW $first w AS c
+            |SORT BY a""".stripMargin)
+          checkSparkAnswerAndOperator(df)
+          assert(df.collect().map(_.getAs[Long]("a")).toSeq == Seq(0L, 1L))
+        }
+      }
+    }
+  }
+
   test("explode with nullable projected column") {
     withSQLConf(
       CometConf.COMET_EXEC_LOCAL_TABLE_SCAN_ENABLED.key -> "true",

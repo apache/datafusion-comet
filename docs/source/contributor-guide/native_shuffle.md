@@ -235,7 +235,7 @@ blocks. `DecodedBatchCoalescer` groups eligible small decoded batches before FFI
 `Utils.serializeBatches`. The read RDD is copied with the same dependency and AQE partition
 specifications, so other consumers of a reused shuffle keep their original reader. Grouping is
 bounded as described in [Memory Management](memory_management.md). Task completion releases
-pending native batches, exported Arrow batches, and the raw stream.
+batches still pending in the Rust coalescer, exported Arrow batches, and the raw stream.
 
 **JVM decode**, used when direct read does not apply:
 
@@ -337,6 +337,14 @@ Native shuffle implements Spark-compatible hash partitioning:
 - Computes hash of partition key columns
 - Applies modulo by partition count: `partition_id = hash % num_partitions`
 
+The partitioner writes each partition's rows out of the buffered batches in chunks of up to
+`batch_size` rows. When a chunk's rows sit in contiguous runs that average at least 64 rows
+(`MIN_AVG_RUN_ROWS`), as when every row of a batch hashes to one partition, it slices the runs out
+and concatenates them, and it hands a chunk that is a single run to the IPC writer as a slice of
+the buffered batch. It gathers any other chunk a row at a time with `interleave_record_batch`, as it
+does every chunk when the schema has a view type or a dictionary anywhere, since the IPC writer
+would write a slice of either with data its rows do not use.
+
 ### Range Partitioning
 
 For range partitioning:
@@ -345,6 +353,10 @@ For range partitioning:
 2. Boundaries are serialized to the native plan.
 3. Native code converts sort key columns to comparable row format.
 4. Binary search (`partition_point`) determines which partition each row belongs to.
+
+The partitioner then writes each partition's rows as described in
+[Hash Partitioning](#hash-partitioning), so input that is already clustered on the sort key is
+sliced rather than gathered.
 
 ### Single Partition
 
@@ -446,11 +458,13 @@ one `(batch, row)` pair per row, so the index list charged against the spill res
 smaller, and `RunIterator` builds each output chunk by slicing and concatenating runs. A run that
 covers an entire `batch_size` buffered batch is passed through without copying.
 
-One schema-level restriction is applied in `create_repartitioner`: positional placement is the only
-strategy that hands a sliced array to the IPC writer, and while the writer truncates a slice's
-buffers for every other type, for `Utf8View` and `BinaryView` it serializes every shared data
-buffer in full. A schema containing a view type anywhere therefore falls back to `HashAll`, with
-the same `maxHashColumns`.
+One schema-level restriction is applied in `create_repartitioner`. The IPC writer truncates a
+slice's buffers for every type except `Utf8View` and `BinaryView`, where it serializes every shared
+data buffer in full, and dictionaries, where it writes the whole values array. Positional placement
+always hands the writer slices, so a schema containing a view type anywhere falls back to
+`HashAll`, with the same `maxHashColumns`. The other strategies also slice chunks that sit in long
+contiguous runs (see [Hash Partitioning](#hash-partitioning)), and on a schema with a view type or a
+dictionary they gather those rows instead.
 
 #### Retry safety under `RowGroups`
 

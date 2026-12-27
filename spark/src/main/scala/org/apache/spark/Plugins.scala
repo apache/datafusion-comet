@@ -181,7 +181,7 @@ object CometDriverPlugin extends Logging {
   // it initializes the plugins, from the same conf that executors then fetch. An application's own
   // choice, even Spark's, is kept: it may depend on that manager, as Celeborn does.
   // Nor is it set where Comet disables itself whatever the manager, since Comet would not run and
-  // Spark would copy every row of its exchanges for want of a SortShuffleManager.
+  // its manager would add nothing to Spark's.
   private[apache] def maybeSetShuffleManager(conf: SparkConf): Unit = {
     if (CometSparkSessionExtensions.isSpark40Plus &&
       getBooleanConf(conf, CometConf.COMET_ENABLED) &&
@@ -307,7 +307,7 @@ object CometDriverPlugin extends Logging {
   // spark.executor.memoryOverhead, which the JVM's own non-heap usage already draws on.
   //
   // Comet used to add an overhead of its own to it here, but a driver plugin cannot: on Spark
-  // 3.4, 3.5 and 4.0, SparkContext builds the default ResourceProfile before it creates the plugin
+  // 3.5 and 4.0, SparkContext builds the default ResourceProfile before it creates the plugin
   // container, and the cluster managers size executors from that profile rather than re-reading
   // the conf, so the new value never reached the container. Say so while the application is still
   // starting up instead, because this has to be set before the SparkContext is created.

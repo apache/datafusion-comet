@@ -502,9 +502,9 @@ object CometShuffleExchangeExec
 
     // A Comet shuffle wrapped around a stage that still contains a Spark FileSourceScanExec
     // with DPP produces inefficient row<->columnar transitions. This only happens when the
-    // scan fell back to Spark (e.g., AQE DPP on Spark 3.4, or unsupported scan type).
-    // On 3.5+ with AQE DPP, the scan converts to CometNativeScanExec and
-    // stageContainsDPPScan won't match (it checks FileSourceScanExec).
+    // scan fell back to Spark because of an unsupported scan type. AQE DPP scans convert to
+    // CometNativeScanExec, so stageContainsDPPScan won't match them (it checks
+    // FileSourceScanExec).
     if (stageContainsDPPScan(s)) {
       withFallbackReasons(s, Set("Stage contains a scan with Dynamic Partition Pruning"))
       return None
@@ -677,9 +677,12 @@ object CometShuffleExchangeExec
           reasons +=
             s"${CometConf.COMET_SHUFFLE_NATIVE_HASH_PARTITIONING_ENABLED.key} is disabled"
         }
-        for (expr <- expressions) {
-          if (QueryPlanSerde.exprToProto(expr, inputs).isEmpty) {
-            reasons += s"unsupported hash partitioning expression: $expr"
+        // The same scope as CometNativeShuffleWriter, which serializes the keys as one projection
+        QueryPlanSerde.withSharedSubexpressions(expressions, certain = true) {
+          for (expr <- expressions) {
+            if (QueryPlanSerde.exprToProto(expr, inputs).isEmpty) {
+              reasons += s"unsupported hash partitioning expression: $expr"
+            }
           }
         }
         for (dt <- expressions.map(_.dataType).distinct) {
@@ -717,12 +720,15 @@ object CometShuffleExchangeExec
             s"${CometConf.COMET_SHUFFLE_NATIVE_RANGE_PARTITIONING_ENABLED.key} is disabled"
           return reasons.toSeq
         }
-        for (o <- orderings) {
-          val (result, expressionReasons) =
-            QueryPlanSerde.exprToProtoWithFallbackReasons(o, inputs)
-          if (result.isEmpty) {
-            reasons += s"unsupported range partitioning sort order: $o"
-            reasons ++= expressionReasons
+        // As for hash partitioning, the same scope as CometNativeShuffleWriter
+        QueryPlanSerde.withSharedSubexpressions(orderings.map(_.child), certain = true) {
+          for (o <- orderings) {
+            val (result, expressionReasons) =
+              QueryPlanSerde.exprToProtoWithFallbackReasons(o, inputs)
+            if (result.isEmpty) {
+              reasons += s"unsupported range partitioning sort order: $o"
+              reasons ++= expressionReasons
+            }
           }
         }
         for (dt <- orderings.map(_.dataType).distinct) {

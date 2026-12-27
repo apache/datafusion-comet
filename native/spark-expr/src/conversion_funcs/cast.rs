@@ -67,7 +67,7 @@ use base64::Engine;
 use datafusion::common::{internal_err, DataFusionError, Result as DataFusionResult, ScalarValue};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::ColumnarValue;
-use datafusion_comet_common::decode_utf8_spark_lossy;
+use datafusion_comet_common::{decode_utf8_spark_lossy, decoded_utf8_spark_lossy_len};
 use std::{
     fmt::{Debug, Display, Formatter, Write},
     hash::Hash,
@@ -1001,7 +1001,7 @@ fn cast_binary_to_string<O: OffsetSizeTrait>(
                             nulls.clone()
                         } else {
                             // `sliced` shares the bitmap when the slice starts on a byte boundary.
-                            let bits = Buffer::from_slice_ref(&nulls.inner().sliced());
+                            let bits = Buffer::from_slice_ref(nulls.inner().sliced());
                             NullBuffer::new(BooleanBuffer::new(bits, 0, nulls.len()))
                         }
                     });
@@ -1022,12 +1022,15 @@ fn cast_binary_to_string<O: OffsetSizeTrait>(
     }
 
     let value_bytes = live_bytes;
-    // Upper bound on the encoded length so the value buffer is allocated once. For the
-    // JVM-lossy UTF-8 decoder path, valid UTF-8 sits at 1x and the bytes after the first
-    // ill-formed sequence at up to 3x, since U+FFFD takes three bytes; a batch that was not
-    // checked is sized for valid input. Base64 rounds up to a full 4-char group via div_ceil,
-    // which already covers the group padding.
+    // Estimate UTF-8 capacity at 1x for the validated prefix and up to 3x for the
+    // rest, since U+FFFD takes three bytes. A batch that was not checked is sized
+    // for valid input. Base64 rounds up to a full 4-char group including padding.
     let capacity = match spark_cast_options.binary_output_style {
+        // A code point in the validated prefix can span two rows. Use all live
+        // bytes to bound expansion before deciding whether to count it exactly.
+        None | Some(BinaryOutputStyle::Utf8) if value_bytes > O::MAX_OFFSET / 3 => {
+            checked_utf8_capacity(input, O::MAX_OFFSET)?
+        }
         None | Some(BinaryOutputStyle::Utf8) if checked => {
             valid_prefix.len() + 3 * value_bytes.saturating_sub(valid_prefix.len())
         }
@@ -1111,6 +1114,21 @@ fn cast_binary_to_string<O: OffsetSizeTrait>(
     Ok(Arc::new(strings))
 }
 
+fn checked_utf8_capacity<O: OffsetSizeTrait>(
+    input: &GenericByteArray<GenericBinaryType<O>>,
+    max_offset: usize,
+) -> Result<usize, ArrowError> {
+    let size = input
+        .iter()
+        .flatten()
+        .map(decoded_utf8_spark_lossy_len)
+        .sum();
+    if size > max_offset {
+        return Err(ArrowError::OffsetOverflowError(size));
+    }
+    Ok(size)
+}
+
 /// True when the `used` bytes of `buffer` fill at least half of its allocation, which is when
 /// sharing the buffer costs less than a compact copy.
 fn fills(buffer: &Buffer, used: usize) -> bool {
@@ -1189,6 +1207,72 @@ mod tests {
                 other => panic!("expected external SparkError, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn test_cast_decimal_to_int32_ansi_truncates_exactly() {
+        let input: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![
+                None,
+                Some(-21_474_836_489_999_999),
+                Some(21_474_836_479_999_999),
+                Some(10_000_000_009_999_999),
+            ])
+            .with_data_type(DataType::Decimal128(18, 7)),
+        );
+        let output = cast_array(
+            input,
+            &DataType::Int32,
+            &SparkCastOptions::new_without_timezone(EvalMode::Ansi),
+        )
+        .unwrap();
+        let ints = output.as_primitive::<Int32Type>();
+        assert!(ints.is_null(0));
+        assert_eq!(ints.value(1), i32::MIN);
+        assert_eq!(ints.value(2), i32::MAX);
+        assert_eq!(ints.value(3), 1_000_000_000);
+
+        for unscaled in [-21_474_836_490_000_000_i128, 21_474_836_480_000_000_i128] {
+            let overflow_input: ArrayRef = Arc::new(
+                Decimal128Array::from(vec![Some(unscaled)])
+                    .with_data_type(DataType::Decimal128(18, 7)),
+            );
+            let error = cast_array(
+                overflow_input,
+                &DataType::Int32,
+                &SparkCastOptions::new_without_timezone(EvalMode::Ansi),
+            )
+            .unwrap_err();
+            match error {
+                DataFusionError::External(error) => {
+                    assert!(
+                        matches!(
+                            error.downcast_ref::<SparkError>(),
+                            Some(SparkError::CastOverFlow { .. })
+                        ),
+                        "expected CastOverFlow, got {error:?}"
+                    );
+                }
+                other => panic!("expected external SparkError, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn utf8_capacity_checks_decoded_row_lengths_against_offset_limit() {
+        // C2 A2 spans two rows, each requiring a replacement. The surrogate in
+        // the last row decodes to one replacement, for nine bytes in total.
+        let input = BinaryArray::from_opt_vec(vec![
+            Some(&[0xC2]),
+            None,
+            Some(&[0xA2]),
+            Some(&[0xED, 0xA0, 0x80]),
+        ]);
+        assert_eq!(checked_utf8_capacity(&input, 9).unwrap(), 9);
+        assert!(matches!(
+            checked_utf8_capacity(&input, 8),
+            Err(ArrowError::OffsetOverflowError(9))
+        ));
     }
 
     #[test]
