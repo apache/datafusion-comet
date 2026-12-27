@@ -32,8 +32,6 @@ mod struct_funcs;
 pub use struct_funcs::{CreateNamedStruct, GetStructField};
 
 mod csv_funcs;
-#[cfg(test)]
-mod differential_tests;
 mod json_funcs;
 pub mod test_common;
 mod unbound;

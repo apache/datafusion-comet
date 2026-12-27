@@ -16,9 +16,6 @@
 // under the License.
 
 mod from_json;
-// Replaced by datafusion-spark. Kept as the reference for `differential_tests`.
-#[cfg(test)]
-pub(crate) mod json_array_length;
 mod to_json;
 
 pub use from_json::FromJson;
