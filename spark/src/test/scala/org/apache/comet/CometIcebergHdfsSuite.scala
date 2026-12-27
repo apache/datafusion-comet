@@ -198,9 +198,7 @@ class CometIcebergHdfsSuite
       // duplicate of the local-filesystem coverage.
       val dataLocation = IcebergReflection
         .resolveWriteLocationLayout(loadIcebergTable(spark, catalog, "db", "t"))
-        .toOption
-        .map(_.dataLocation)
-        .getOrElse(fail("could not resolve the Iceberg data location"))
+        .dataLocation
       assert(
         dataLocation.startsWith("hdfs://"),
         s"expected an hdfs:// data location, got $dataLocation")
@@ -448,9 +446,7 @@ class CometIcebergHdfsSuite
         spark.sql(s"INSERT INTO $catalog.db.enc VALUES (1, 'a'), (2, 'b')")
         val dataLocation = IcebergReflection
           .resolveWriteLocationLayout(loadIcebergTable(spark, catalog, "db", "enc"))
-          .toOption
-          .map(_.dataLocation)
-          .getOrElse(fail("could not resolve the Iceberg data location"))
+          .dataLocation
         // The fixture really is a zone: the NameNode flags the data directory as encrypted.
         assert(
           ezCluster.getFileSystem.getFileStatus(new Path(dataLocation)).isEncrypted,
@@ -587,9 +583,7 @@ class CometIcebergHdfsSuite
         val dataDir = new Path(
           IcebergReflection
             .resolveWriteLocationLayout(loadIcebergTable(spark, catalog, "db", "owned"))
-            .toOption
-            .map(_.dataLocation)
-            .getOrElse(fail("could not resolve the Iceberg data location")))
+            .dataLocation)
         // Outside `doAs` the filesystem is this JVM's user, an ordinary user to this NameNode.
         val fs = permCluster.getFileSystem
         assert(

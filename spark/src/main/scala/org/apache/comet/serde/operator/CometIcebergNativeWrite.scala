@@ -475,7 +475,8 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
       sparkWrite: Any,
       hadoopConfs: LazyHadoopConfs) {
     lazy val writeLocationLayout: Either[String, IcebergReflection.WriteLocationLayout] =
-      IcebergReflection.resolveWriteLocationLayout(table)
+      try Right(IcebergReflection.resolveWriteLocationLayout(table))
+      catch { case e: IcebergReflection.WriteLocationLayoutException => Left(e.getMessage) }
     def dataLocation: Option[String] = writeLocationLayout.toOption.map(_.dataLocation)
     def objectStorageLayout: Option[IcebergReflection.ObjectStorageLayout] =
       writeLocationLayout.toOption.flatMap(_.objectStorage)
@@ -1451,12 +1452,13 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
     // pinned runtime is bumped, otherwise default to 0.
     val sortOrderId =
       IcebergReflection.getOutputSortOrderIdFromSparkWrite(sparkWrite).getOrElse(0)
-    val locationLayout = IcebergReflection.resolveWriteLocationLayout(table) match {
-      case Right(layout) => layout
-      case Left(reason) =>
-        withFallbackReason(op, reason)
-        return None
-    }
+    val locationLayout =
+      try IcebergReflection.resolveWriteLocationLayout(table)
+      catch {
+        case e: IcebergReflection.WriteLocationLayoutException =>
+          withFallbackReason(op, e.getMessage)
+          return None
+      }
     val dataLocation = locationLayout.dataLocation
     val operationId = IcebergReflection.getOperationIdFromSparkWrite(sparkWrite).getOrElse {
       withFallbackReason(op, "SparkWrite.queryId reflection failed")

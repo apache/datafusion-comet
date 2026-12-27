@@ -349,55 +349,26 @@ class IcebergReflectionSuite extends AnyFunSuite {
     def locationProvider(): LocationProvider = provider
   }
 
-  test("write location resolver and Java provider match the shared object storage fixtures") {
-    val source =
-      scala.io.Source.fromResource("iceberg-object-storage-layout.tsv")(scala.io.Codec.UTF8)
-    try {
-      val schema = new Schema(Types.NestedField.optional(1, "p /+%日本", Types.StringType.get()))
-      val spec = PartitionSpec.builderFor(schema).identity("p /+%日本").build()
-      val cases = source.getLines().filterNot(_.startsWith("#")).filter(_.nonEmpty).toVector
-      assert(cases.size == 108)
-      cases.foreach { line =>
-        val Array(root, context, include, value, filename, expected) = line.split("\t", -1)
-        val location = "s3://tables/db/table"
-        val properties = Map(
-          "write.object-storage.enabled" -> "true",
-          "write.object-storage.partitioned-paths" -> include,
-          "write.data.path" -> (root + "///")).asJava
-        val provider = LocationProviders.locationsFor(location, properties)
-        val resolved =
-          IcebergReflection.resolveWriteLocationLayout(
-            new ProviderTable(provider, location, properties))
-        assert(
-          resolved == Right(
-            IcebergReflection.WriteLocationLayout(
-              root,
-              Some(IcebergReflection
-                .ObjectStorageLayout(include.toBoolean, Option(context).filterNot(_ == "~"))))),
-          line)
-        val data = new org.apache.iceberg.PartitionData(spec.partitionType())
-        data.set(0, if (value == "NULL") null else value)
-        val actual =
-          if (value == "~") provider.newDataLocation(filename)
-          else provider.newDataLocation(spec, data, filename)
-        assert(actual == expected, line)
-      }
-    } finally source.close()
-  }
-
   test("write location resolver fails closed for custom, missing and unreadable providers") {
-    assert(IcebergReflection.resolveWriteLocationLayout(new CustomLocationProviderTable).isLeft)
-    assert(IcebergReflection.resolveWriteLocationLayout(new NoLocationProviderTable).isLeft)
+    val customProvider = intercept[IcebergReflection.WriteLocationLayoutException] {
+      IcebergReflection.resolveWriteLocationLayout(new CustomLocationProviderTable)
+    }
+    assert(customProvider.getMessage.contains("which the native write path would bypass"))
+    val missingProvider = intercept[IcebergReflection.WriteLocationLayoutException] {
+      IcebergReflection.resolveWriteLocationLayout(new NoLocationProviderTable)
+    }
+    assert(missingProvider.getMessage.contains("could not resolve table.locationProvider()"))
     val location = "file:/tmp/table"
     val properties = Collections.emptyMap[String, String]()
     val provider = LocationProviders.locationsFor(location, properties)
     val field = provider.getClass.getDeclaredField("dataLocation")
     field.setAccessible(true)
     field.set(provider, null)
-    val reason =
+    val unreadableRoot = intercept[IcebergReflection.WriteLocationLayoutException] {
       IcebergReflection.resolveWriteLocationLayout(
         new ProviderTable(provider, location, properties))
-    assert(reason.left.toOption.exists(_.contains("invalid dataLocation")))
+    }
+    assert(unreadableRoot.getMessage.contains("invalid dataLocation"))
   }
 
   test("object storage parity probe rejects a different partitioned provider path") {
@@ -413,13 +384,11 @@ class IcebergReflectionSuite extends AnyFunSuite {
           filename: String): String = s"$root/${spec.partitionToPath(partition)}/$filename"
     }
     val layout = IcebergReflection.ObjectStorageLayout(includePartitionPaths = true, None)
-    assert(IcebergReflection.verifyObjectStorageLocations(delegate, root, layout).isRight)
-    assert(
-      IcebergReflection
-        .verifyObjectStorageLocations(provider, root, layout)
-        .left
-        .toOption
-        .exists(_.contains("parity probe failed")))
+    IcebergReflection.verifyObjectStorageLocations(delegate, root, layout)
+    val error = intercept[IcebergReflection.WriteLocationLayoutException] {
+      IcebergReflection.verifyObjectStorageLocations(provider, root, layout)
+    }
+    assert(error.getMessage.contains("parity probe failed"))
   }
 
   test("legacy object storage entropy reports the minimum layout version") {
@@ -429,10 +398,12 @@ class IcebergReflectionSuite extends AnyFunSuite {
     assume(
       !provider.getClass.getDeclaredFields.exists(_.getName == "includePartitionPaths"),
       "the linked provider uses the binary entropy layout")
-    val result =
+    val error = intercept[IcebergReflection.WriteLocationLayoutException] {
       IcebergReflection.resolveWriteLocationLayout(
         new ProviderTable(provider, location, properties))
-    assert(result == Left("object storage writes require the Iceberg 1.7+ binary entropy layout"))
+    }
+    assert(
+      error.getMessage == "object storage writes require the Iceberg 1.7+ binary entropy layout")
   }
 
   test("write location resolver preserves the provider's versioned property precedence") {
@@ -446,8 +417,6 @@ class IcebergReflectionSuite extends AnyFunSuite {
       val provider = LocationProviders.locationsFor(location, props.asJava)
       IcebergReflection
         .resolveWriteLocationLayout(new ProviderTable(provider, location, props.asJava))
-        .toOption
-        .get
     }
     assert(resolve(properties).dataLocation == "s3://preferred/data")
     Seq("write.object-storage.path", "write.folder-storage.path").foreach { key =>

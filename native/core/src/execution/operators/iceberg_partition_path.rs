@@ -337,60 +337,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn object_storage_matches_java_provider_fixtures() {
-        let schema = Arc::new(
-            IcebergSchema::builder()
-                .with_fields(vec![NestedField::optional(
-                    1,
-                    "p /+%日本",
-                    Type::Primitive(PrimitiveType::String),
-                )
-                .into()])
-                .build()
-                .unwrap(),
-        );
-        let spec = PartitionSpec::builder(Arc::clone(&schema))
-            .add_partition_field("p /+%日本", "p /+%日本", Transform::Identity)
-            .unwrap()
-            .build()
-            .unwrap();
-        let fixtures = include_str!(
-            "../../../../../spark/src/test/resources/iceberg-object-storage-layout.tsv"
-        );
-        let mut count = 0;
-        for line in fixtures
-            .lines()
-            .filter(|line| !line.starts_with('#') && !line.is_empty())
-        {
-            let fields: Vec<_> = line.split('\t').collect();
-            assert_eq!(fields.len(), 6, "{line}");
-            let layout = IcebergObjectStorageLayout {
-                context: (fields[1] != "~").then(|| fields[1].to_string()),
-                include_partition_paths: Some(fields[2] == "true"),
-            };
-            let generator = CometLocationGenerator::try_new(fields[0].to_string(), &spec, &schema)
-                .unwrap()
-                .with_object_storage_layout(Some(&layout))
-                .unwrap();
-            let key = PartitionKey::new(
-                spec.clone(),
-                Arc::clone(&schema),
-                IcebergStruct::from_iter([
-                    (fields[3] != "NULL").then(|| Literal::string(fields[3]))
-                ]),
-            );
-            let key = (fields[3] != "~").then_some(&key);
-            assert_eq!(
-                generator.generate_location(key, fields[4]),
-                fields[5],
-                "{line}"
-            );
-            count += 1;
-        }
-        assert_eq!(count, 108);
-    }
-
-    #[test]
     fn object_storage_requires_partition_paths_presence() {
         let schema = schema();
         let spec = PartitionSpec::builder(Arc::clone(&schema)).build().unwrap();

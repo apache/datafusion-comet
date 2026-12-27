@@ -613,11 +613,11 @@ writes on Iceberg releases before 1.7 fall back to iceberg-java. Comet follows t
 location provider, including `write.object-storage.partitioned-paths`, a custom `write.data.path`,
 and the provider's database/table context for external roots. With partition paths disabled and
 no context, the final eight bits prefix the filename with a hyphen. Partition values retain the
-same Java-compatible escaping as the default layout. The tested combinations are Spark 3.5 /
-Iceberg 1.8.1, Spark 4.0 / Iceberg 1.10.0 and Spark 4.1 / Iceberg 1.11.0. On all three combinations,
-S3-compatible layout testing uses MinIO with `s3a://` warehouses and both `HadoopFileIO` and
-`S3FileIO`. Legacy location properties follow the linked Iceberg version's precedence and
-rejection rules.
+same Java-compatible escaping as the default layout. The layout and fallback suites cover
+Spark 3.5 with Iceberg 1.8.1, Spark 4.0 with Iceberg 1.10.0, and Spark 4.1 with Iceberg 1.11.0.
+The MinIO write suite covers both partition-path settings with an `s3a://` warehouse and
+`S3FileIO` on Spark 4.1 and Iceberg 1.11.0. Legacy location properties follow the linked
+Iceberg version's precedence and rejection rules.
 
 Comet falls back when it cannot verify that the live object storage provider and the Rust writer
 generate the same layout. Before Iceberg 1.11, Comet also checks that Iceberg can recreate the

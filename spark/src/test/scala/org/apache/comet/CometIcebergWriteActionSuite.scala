@@ -3920,7 +3920,7 @@ class CometIcebergWriteActionSuite
   private def assertObjectStoragePaths(name: String): Unit = {
     val table = loadIcebergTable(spark, catalog, ns, name).asInstanceOf[org.apache.iceberg.Table]
     val layout =
-      IcebergReflection.resolveWriteLocationLayout(table).toOption.get.objectStorage.get
+      IcebergReflection.resolveWriteLocationLayout(table).objectStorage.get
     val files = table.newScan().planFiles()
     try
       files.asScala.foreach { task =>

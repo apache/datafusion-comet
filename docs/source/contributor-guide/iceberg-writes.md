@@ -198,13 +198,13 @@ planned to be lifted, waiting on another project, or not planned.
 `IcebergReflection.resolveWriteLocationLayout` accepts only Iceberg's exact built-in provider
 classes. It reads their resolved private fields on the driver: `dataLocation` for default layout;
 `storageLocation`, nullable `context`, and `includePartitionPaths` for object storage. Unknown
-providers and inaccessible or invalid fields return a fallback reason. All write storage, FileIO
-and credential checks use this resolved root. `getFileIOHadoopConf` resolves its FileIO delegate
-from that root too.
+providers and inaccessible or invalid fields raise an exception whose message becomes the planning
+fallback reason. All write storage, FileIO and credential checks use this resolved root.
+`getFileIOHadoopConf` resolves its FileIO delegate from that root too.
 
 Iceberg releases before 1.7 use a Base64 object storage layout and fall back to iceberg-java.
 For the binary layout, the driver compares the live provider's partitioned and unpartitioned
-`newDataLocation` results against fixed inputs from the Java fixtures. Before Iceberg 1.11,
+`newDataLocation` results against expected Java paths for fixed filenames and a partition value. Before Iceberg 1.11,
 `SerializableTable` rebuilds its provider from the table location and properties. Comet checks
 that `LocationProviders.locationsFor` reproduces the live provider's layout. Planning falls back
 when either check fails. File roots must be absolute. Planning also falls back when OpenDAL
@@ -220,26 +220,19 @@ Rust neither re-resolves properties nor normalizes the root, context or partitio
 per-write option does not change layouts when the table's provider did not adopt it. Custom
 providers, storage schemes, encryption and other writer eligibility checks still apply.
 
-`dev/IcebergObjectStorageFixtures.java` generates the shared UTF-8 TSV oracle consumed by the
-reflection suite and Rust partition-path tests. Run it with `java --class-path <Spark test
-classpath> dev/IcebergObjectStorageFixtures.java` and redirect stdout to
-`spark/src/test/resources/iceberg-object-storage-layout.tsv`. The classpath needs the Iceberg
-Spark runtime JAR, Hadoop client API, and SLF4J API. Generate with Iceberg 1.11.0 and
-compare against 1.8.1 and 1.10.0. All 108 cases agree across these versions. The source is the real
-`LocationProviders` in
-[1.8.1](https://github.com/apache/iceberg/blob/apache-iceberg-1.8.1/core/src/main/java/org/apache/iceberg/LocationProviders.java),
-[1.10.0](https://github.com/apache/iceberg/blob/apache-iceberg-1.10.0/core/src/main/java/org/apache/iceberg/LocationProviders.java)
-and [1.11.0](https://github.com/apache/iceberg/blob/apache-iceberg-1.11.0/core/src/main/java/org/apache/iceberg/LocationProviders.java),
-not Comet's implementation. The integration-verified combinations are Spark 3.5 / Iceberg 1.8.1,
-Spark 4.0 / Iceberg 1.10.0 and Spark 4.1 / Iceberg 1.11.0.
-Iceberg 1.8.1 accepts legacy `write.object-storage.path` / `write.folder-storage.path` when selected;
-1.10.0 and 1.11.0 reject them when selected. `write.data.path` takes precedence in all three.
+Iceberg 1.8.1 accepts legacy `write.object-storage.path` and `write.folder-storage.path` when selected.
+Iceberg 1.10.0 and 1.11.0 reject them when selected. `write.data.path` takes precedence in all three.
 
-On Linux CI, `CometIcebergWriteToS3Suite` runs with Spark 4.1 and Iceberg 1.11.0 against MinIO
-using `s3a://` warehouses. It runs both values of `write.object-storage.partitioned-paths` with
-each of `HadoopFileIO` and `S3FileIO`. Each case checks the executed write plan, the rows read
-by iceberg-java, the exact path in `.files`, and the object key before and after Java FileIO
-cleanup.
+With Docker running, run the MinIO write suite from the repository root after building the native library.
+
+```sh
+./mvnw -Pspark-4.1 test -Dtest=none -Dsuites=org.apache.comet.CometIcebergWriteToS3Suite
+```
+
+The suite uses an `s3a://` warehouse and Iceberg's `S3FileIO`. It checks the executed write plan,
+compares the exact paths in `.files` with the live Java location provider and MinIO object keys,
+and reads and deletes the committed Parquet files through `S3FileIO`. It runs both values of
+`write.object-storage.partitioned-paths` with an identity partition containing UTF-8 values.
 
 Spark 4.2 runtime compatibility and end-to-end verification are deferred to
 [#7493](https://github.com/apache/datafusion-comet/issues/7493). The current 4.2 profile temporarily

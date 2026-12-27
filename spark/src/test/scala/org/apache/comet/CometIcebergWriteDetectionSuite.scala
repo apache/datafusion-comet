@@ -158,7 +158,7 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
         IcebergReflection.getWritePropertiesFromSparkWrite(sparkWrite).isDefined,
         "writeProperties")
       assert(IcebergReflection.getMetadataLocation(table).isDefined, "metadataLocation")
-      assert(IcebergReflection.resolveWriteLocationLayout(table).isRight, "dataLocation")
+      assert(IcebergReflection.resolveWriteLocationLayout(table).dataLocation.nonEmpty)
       val provider = IcebergReflection
         .getLocationProvider(table)
         .getOrElse(fail("locationProvider"))
@@ -244,6 +244,22 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
         CometIcebergNativeWrite
           .getSupportLevel(planInsertWriteExec(table))
           .isInstanceOf[Compatible])
+    }
+  }
+
+  test("default write layout requires an absolute local root") {
+    withDetectionCatalog { _ =>
+      val name = "default_relative_root"
+      val root = "relative/data"
+      createTable(name, partitionSpec = "", properties = Some(s"'write.data.path'='$root'"))
+      val table = loadIcebergTable(spark, catalog, ns, name)
+      assert(
+        IcebergReflection.resolveWriteLocationLayout(table) ==
+          IcebergReflection.WriteLocationLayout(root, None))
+      assertUnsupportedContains(
+        planInsertWriteExec(s"$catalog.$ns.$name"),
+        name,
+        "file data location must be an absolute local path")
     }
   }
 
@@ -387,7 +403,7 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
         assert(CometIcebergNativeWrite.getSupportLevel(write).isInstanceOf[Compatible])
         val sparkWrite = IcebergReflection.getOuterSparkWrite(write.batchWrite).get
         val table = IcebergReflection.getTableFromSparkWrite(sparkWrite).get
-        val layout = IcebergReflection.resolveWriteLocationLayout(table).toOption.get
+        val layout = IcebergReflection.resolveWriteLocationLayout(table)
         assert(layout.objectStorage.isDefined == enabled)
         val proto = CometIcebergNativeWrite
           .convert(write, org.apache.comet.serde.OperatorOuterClass.Operator.newBuilder())

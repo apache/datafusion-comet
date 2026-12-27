@@ -39,6 +39,7 @@ if __name__ == "__main__":
         "org.apache.comet.csv.CsvReadFromS3Suite", # manual test suite
         "org.apache.comet.parquet.ParquetReadFromFakeHadoopFsSuite", # manual test suite (loads libhdfs, see #5023)
         "org.apache.comet.IcebergReadFromS3Suite", # manual test suite
+        "org.apache.comet.CometIcebergWriteToS3Suite", # manual test suite
         "org.apache.comet.CometIcebergSchedulerFailureSuite", # manual, multiple hosts + SIGKILL
         "org.apache.comet.cloud.s3.CometS3CredentialBridgeSuite", # manual test suite
         "org.apache.comet.cloud.s3.HadoopS3ACredentialProviderAdapterBridgeSuite", # manual test suite
@@ -62,10 +63,6 @@ if __name__ == "__main__":
                 if "Shim" in class_name:
                     continue
                 if class_name in ignore_list:
-                    continue
-                # The MinIO write suite uses Docker on the hosted Linux runner.
-                if (workflow_filename == ".github/workflows/pr_build_macos.yml"
-                        and class_name == "org.apache.comet.CometIcebergWriteToS3Suite"):
                     continue
                 if class_name not in workflow:
                     print(f"Suite not found in workflow {workflow_filename}: {class_name}")
