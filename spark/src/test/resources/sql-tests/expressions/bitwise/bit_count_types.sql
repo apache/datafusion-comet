@@ -20,6 +20,7 @@
 statement
 CREATE TABLE test_bit_count_types(l bigint, i int, s smallint, b tinyint, flag boolean) USING parquet
 
+-- Repeat each boundary row so parquet-mr uses dictionary encoding on BIGINT too when enabled.
 statement
 INSERT INTO test_bit_count_types
 SELECT /*+ COALESCE(1) */ l, i, s, b, flag
@@ -36,6 +37,7 @@ FROM VALUES
   (4294967296, 0, 0, 0, false),
   (NULL, NULL, NULL, NULL, NULL)
 AS input(l, i, s, b, flag)
+CROSS JOIN range(0, 4)
 
 query
 SELECT bit_count(l), bit_count(i), bit_count(s), bit_count(b), bit_count(flag)

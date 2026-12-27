@@ -19,40 +19,10 @@
 
 package org.apache.comet
 
-import scala.util.Random
-
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.CometTestBase
-import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 
-import org.apache.comet.testing.{DataGenOptions, ParquetGenerator, SchemaGenOptions}
-
-class CometBitwiseExpressionSuite extends CometTestBase with AdaptiveSparkPlanHelper {
-
-  test("bitwise expressions") {
-    Seq(false, true).foreach { dictionary =>
-      withSQLConf("parquet.enable.dictionary" -> dictionary.toString) {
-        val table = "test"
-        withTable(table) {
-          sql(s"create table $table(col1 int, col2 int) using parquet")
-          sql(s"insert into $table values(1111, 2)")
-          sql(s"insert into $table values(1111, 2)")
-          sql(s"insert into $table values(3333, 4)")
-          sql(s"insert into $table values(5555, 6)")
-
-          checkSparkAnswerAndOperator(
-            s"SELECT col1 & col2,  col1 | col2, col1 ^ col2 FROM $table")
-          checkSparkAnswerAndOperator(
-            s"SELECT col1 & 1234,  col1 | 1234, col1 ^ 1234 FROM $table")
-          checkSparkAnswerAndOperator(
-            s"SELECT shiftright(col1, 2), shiftright(col1, col2) FROM $table")
-          checkSparkAnswerAndOperator(
-            s"SELECT shiftleft(col1, 2), shiftleft(col1, col2) FROM $table")
-          checkSparkAnswerAndOperator(s"SELECT ~(11), ~col1, ~col2 FROM $table")
-        }
-      }
-    }
-  }
+class CometBitwiseExpressionSuite extends CometTestBase {
 
   test("bitwise_get - throws exceptions") {
     def checkSparkAndCometEqualThrows(query: String): Unit = {
@@ -68,90 +38,20 @@ class CometBitwiseExpressionSuite extends CometTestBase with AdaptiveSparkPlanHe
     checkSparkAndCometEqualThrows("select bit_count(1000, cast(null as int))")
   }
 
-  test("bitwise_get - random values (spark parquet gen)") {
-    withTempDir { dir =>
-      val path = new Path(dir.toURI.toString, "test.parquet")
-      val filename = path.toString
-      val random = new Random(42)
-      withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
-        ParquetGenerator.makeParquetFile(
-          random,
-          spark,
-          filename,
-          100,
-          SchemaGenOptions(generateArray = false, generateStruct = false, generateMap = false),
-          DataGenOptions(allowNull = true, generateNegativeZero = true))
-      }
-      val table = spark.read.parquet(filename)
-      checkSparkAnswerAndOperator(
-        table
-          .selectExpr("bit_get(c1, 7)", "bit_get(c2, 10)", "bit_get(c3, 12)", "bit_get(c4, 16)"))
-    }
-  }
-
-  test("bitwise_get - random values (native parquet gen)") {
-    def randomBitPosition(maxBitPosition: Int): Int = {
-      Random.nextInt(maxBitPosition)
-    }
-    Seq(true, false).foreach { dictionaryEnabled =>
-      withTempDir { dir =>
-        val path = new Path(dir.toURI.toString, "test.parquet")
-        makeParquetFileAllPrimitiveTypes(path, dictionaryEnabled, 0, 10000, nullEnabled = false)
-        val table = spark.read.parquet(path.toString)
-        (0 to 10).foreach { _ =>
-          val byteBitPosition = randomBitPosition(java.lang.Byte.SIZE)
-          val shortBitPosition = randomBitPosition(java.lang.Short.SIZE)
-          val intBitPosition = randomBitPosition(java.lang.Integer.SIZE)
-          val longBitPosition = randomBitPosition(java.lang.Long.SIZE)
-          checkSparkAnswerAndOperator(
-            table
-              .selectExpr(
-                s"bit_get(_2, $byteBitPosition)",
-                s"bit_get(_3, $shortBitPosition)",
-                s"bit_get(_4, $intBitPosition)",
-                s"bit_get(_5, $longBitPosition)",
-                s"bit_get(_11, $longBitPosition)"))
-        }
-      }
-    }
-  }
-
-  test("bitwise_count - random values (spark gen)") {
-    withTempDir { dir =>
-      val path = new Path(dir.toURI.toString, "test.parquet")
-      val filename = path.toString
-      val random = new Random(42)
-      withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
-        ParquetGenerator.makeParquetFile(
-          random,
-          spark,
-          filename,
-          10,
-          SchemaGenOptions(generateArray = false, generateStruct = false, generateMap = false),
-          DataGenOptions(allowNull = true, generateNegativeZero = true))
-      }
-      val table = spark.read.parquet(filename)
-      val df =
-        table.selectExpr("bit_count(c1)", "bit_count(c2)", "bit_count(c3)", "bit_count(c4)")
-
-      checkSparkAnswerAndOperator(df)
-    }
-  }
-
-  test("bitwise_count - random values (native parquet gen)") {
+  // SQL cannot write a Parquet UINT_32 column directly, so keep UINT_32 coverage in Scala.
+  test("bitwise_get and bitwise_count over Parquet UINT_32") {
     Seq(true, false).foreach { dictionaryEnabled =>
       withTempDir { dir =>
         val path = new Path(dir.toURI.toString, "test.parquet")
         makeParquetFileAllPrimitiveTypes(path, dictionaryEnabled, 0, 10000, nullEnabled = false)
         val table = spark.read.parquet(path.toString)
         checkSparkAnswerAndOperator(
-          table
-            .selectExpr(
-              "bit_count(_2)",
-              "bit_count(_3)",
-              "bit_count(_4)",
-              "bit_count(_5)",
-              "bit_count(_11)"))
+          table.selectExpr(
+            "bit_get(_11, 0)",
+            "bit_get(_11, 31)",
+            "bit_get(_11, 32)",
+            "bit_get(_11, 63)",
+            "bit_count(_11)"))
       }
     }
   }
