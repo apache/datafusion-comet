@@ -2702,6 +2702,10 @@ class CometNativeCastSuite
       BooleanType -> IntegerType,
       IntegerType -> BooleanType,
       TimestampType -> LongType,
+      TimestampType -> DateType,
+      DoubleType -> FloatType,
+      DecimalType(10, 2) -> FloatType,
+      DecimalType(10, 2) -> DoubleType,
       StringType -> BinaryType,
       ArrayType(LongType) -> ArrayType(IntegerType)).foreach { case (from, to) =>
       assert(
@@ -2714,11 +2718,19 @@ class CometNativeCastSuite
     assert(
       level(MapType(structKey._1, IntegerType), MapType(structKey._2, IntegerType))
         .isInstanceOf[Compatible])
-    // These have no native path, but are no longer refused for a null key.
+    // These have no native path, but are no longer refused for a null key, so they route through
+    // the codegen dispatcher; the SQL fixture pins that with expect_dispatch(try_cast).
     Seq(BooleanType -> DecimalType(2, 0), IntegerType -> BinaryType, TimestampType -> BooleanType)
       .foreach { case (from, to) =>
-        assert(level(MapType(from, IntegerType), MapType(to, IntegerType)) != expected, s"$from")
+        assert(
+          level(MapType(from, IntegerType), MapType(to, IntegerType)) ==
+            Unsupported(Some(s"Cast from $from to $to is not supported")),
+          s"$from")
       }
+    // A value cast that can fail only becomes a null value, so the map stays native.
+    assert(
+      level(MapType(IntegerType, LongType), MapType(LongType, IntegerType))
+        .isInstanceOf[Compatible])
     // A map inside an array key can still get a null key.
     assert(
       level(

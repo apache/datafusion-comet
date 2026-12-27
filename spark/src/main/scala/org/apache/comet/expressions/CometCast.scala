@@ -633,7 +633,12 @@ object CometCast
       case (DataTypes.BooleanType, to: DecimalType) => to.precision - to.scale >= 1
       case (DataTypes.BooleanType, _: NumericType) => true
       case (_: NumericType, DataTypes.BooleanType) => true
-      case (DataTypes.TimestampType, DataTypes.LongType | DataTypes.BooleanType) => true
+      case (DataTypes.DoubleType, DataTypes.FloatType) => true
+      case (_: DecimalType, DataTypes.FloatType | DataTypes.DoubleType) => true
+      case (
+            DataTypes.TimestampType,
+            DataTypes.LongType | DataTypes.BooleanType | DataTypes.DateType) =>
+        true
       case (
             DataTypes.StringType | DataTypes.ByteType | DataTypes.ShortType |
             DataTypes.IntegerType | DataTypes.LongType,

@@ -80,6 +80,52 @@ SELECT id, try_cast(t AS map<bigint, int>) FROM test_try_cast_map_key_safe ORDER
 query expect_native(try_cast)
 SELECT id, try_cast(a AS map<array<int>, int>) FROM test_try_cast_map_key_safe ORDER BY id
 
+-- These key casts have no native path, but they cannot fail, so the codegen dispatcher keeps
+-- them in Comet instead of falling back to Spark
+query expect_dispatch(try_cast)
+SELECT id, try_cast(b AS map<decimal(2, 0), int>) FROM test_try_cast_map_key_safe ORDER BY id
+
+query expect_dispatch(try_cast)
+SELECT id, try_cast(n AS map<binary, int>) FROM test_try_cast_map_key_safe ORDER BY id
+
+query expect_dispatch(try_cast)
+SELECT id, try_cast(t AS map<boolean, int>) FROM test_try_cast_map_key_safe ORDER BY id
+
+-- Decimal to floating point, double to float, and timestamp to date cannot fail either, so they
+-- stay native
+statement
+CREATE TABLE test_try_cast_map_key_safe_float(
+  id int, d map<decimal(10, 2), int>, f map<double, int>, t map<timestamp, int>) USING parquet
+
+statement
+INSERT INTO test_try_cast_map_key_safe_float VALUES
+  (1, map(CAST(1.25 AS DECIMAL(10, 2)), 10), map(CAST(1.5 AS DOUBLE), 20),
+    map(timestamp'2024-01-01 00:00:00', 30)),
+  (2, NULL, NULL, NULL)
+
+query expect_native(try_cast)
+SELECT id, try_cast(d AS map<double, int>) FROM test_try_cast_map_key_safe_float ORDER BY id
+
+query expect_native(try_cast)
+SELECT id, try_cast(d AS map<float, int>) FROM test_try_cast_map_key_safe_float ORDER BY id
+
+query expect_native(try_cast)
+SELECT id, try_cast(f AS map<float, int>) FROM test_try_cast_map_key_safe_float ORDER BY id
+
+query expect_native(try_cast)
+SELECT id, try_cast(t AS map<date, int>) FROM test_try_cast_map_key_safe_float ORDER BY id
+
+-- Only the value cast can fail, which becomes a null value, so the key stays non-null and the
+-- cast stays native
+statement
+CREATE TABLE test_try_cast_map_key_value(id int, m map<int, bigint>) USING parquet
+
+statement
+INSERT INTO test_try_cast_map_key_value VALUES (1, map(1, 9999999999, 2, 20)), (2, NULL)
+
+query expect_native(try_cast)
+SELECT id, try_cast(m AS map<bigint, int>) FROM test_try_cast_map_key_value ORDER BY id
+
 -- Spark counts date to timestamp as an upcast, but it overflows for extreme dates and so can
 -- still produce a null key under TRY
 statement
