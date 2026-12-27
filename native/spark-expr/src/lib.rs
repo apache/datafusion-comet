@@ -91,8 +91,8 @@ pub use datetime_funcs::{
     spark_day_name, spark_month_name, spark_seconds_of_time, spark_to_time, MakeDateExpr,
     SparkDateDiff, SparkDateFromUnixDate, SparkDateTrunc, SparkDayOfWeek, SparkHour,
     SparkHoursTransform, SparkMakeDate, SparkMakeInterval, SparkMakeTime, SparkMinute,
-    SparkNextDay, SparkSecond, SparkSecondsToTimestamp, SparkUnixTimestamp, SparkWeekDay,
-    TimestampTruncExpr,
+    SparkNextDay, SparkSecond, SparkSecondsToTimestamp, SparkUnixTimestamp, SparkUtcTimestamp,
+    SparkWeekDay, TimestampTruncExpr,
 };
 pub use error::{decimal_overflow_error, SparkError, SparkErrorWithContext, SparkResult};
 pub use hash_funcs::*;
