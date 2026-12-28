@@ -34,7 +34,7 @@ use datafusion::physical_plan::{
 
 /// Passes `input` through unchanged and reports no order for it.
 ///
-/// DataFusion 55.2 reports a sort-merge join's output as ordered by the streamed side's order
+/// DataFusion before 57 reports a sort-merge join's output as ordered by the streamed side's order
 /// followed by the other side's (apache/datafusion#25052). Streamed rows that tie on their order
 /// each repeat the other side's rows, so the second part does not hold, and a sort or window
 /// above the join that trusts it leaves the rows unsorted. The planner puts this on the other
