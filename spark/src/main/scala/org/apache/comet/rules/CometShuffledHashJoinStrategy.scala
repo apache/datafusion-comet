@@ -106,9 +106,11 @@ case class CometShuffledHashJoinStrategy(session: SparkSession)
           }
         case None => planBySpark(join)(identity)
       }
-    // A MERGE hint outranks a broadcast by size alone, so Spark may plan a sort-merge join here.
-    case ExtractEquiJoinKeys(_, _, _, _, _, _, _, hint)
-        if !isBroadcast(join) || hintToSortMergeJoin(hint) =>
+    // LogicalQueryStageStrategy plans a join on a broadcast stage, since AQE keeps that stage
+    // only as the build side of a broadcast join. Spark plans the rest here, so that a
+    // sort-merge join marks the joins whose order it reads.
+    case ExtractEquiJoinKeys(_, _, _, _, _, left, right, _)
+        if !isBroadcastStage(left) && !isBroadcastStage(right) =>
       planBySpark(join)(identity)
     case _ => Nil
   }

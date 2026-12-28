@@ -2127,8 +2127,10 @@ class CometJoinSuite extends CometTestBase {
     }
   }
 
-  // AQE discards a re-plan that hash joins the broadcast stage, so only its warning shows one.
-  test("forceShuffledHashJoin leaves a planned broadcast stage to AQE") {
+  // Runs `f` on big and small, small under the broadcast threshold and big over it, with AQE
+  // logging at WARN. AQE discards a re-plan that does not build a broadcast join on the broadcast
+  // stage, so only its warning shows one.
+  private def checkBroadcastStageLeftToAqe(f: => Unit): Unit = {
     val appender = new LogAppender("AQE re-plans")
     val logger = classOf[AdaptiveSparkPlanExec].getName
     val context = LogManager.getContext(false).asInstanceOf[LoggerContext]
@@ -2143,16 +2145,7 @@ class CometJoinSuite extends CometTestBase {
         assert(bigSize > threshold, s"big is $bigSize bytes, not over $threshold")
         assert(smallSize <= threshold, s"small is $smallSize bytes, over $threshold")
         try {
-          withLogAppender(appender, Seq(logger), Some(Level.WARN)) {
-            val (_, cometPlan) = checkSparkAnswer(sql(sortLossJoin))
-            val broadcasts = collect(cometPlan) {
-              case j: CometBroadcastHashJoinExec => j
-              case j: BroadcastHashJoinExec => j
-            }
-            assert(broadcasts.nonEmpty, cometPlan)
-            assert(collect(cometPlan) { case j: CometHashJoinExec => j }.isEmpty, cometPlan)
-            assert(collect(cometPlan) { case j: ShuffledHashJoinExec => j }.isEmpty, cometPlan)
-          }
+          withLogAppender(appender, Seq(logger), Some(Level.WARN))(f)
         } finally {
           // withLogAppender never removes the config it adds for an unconfigured logger.
           if (isUnconfigured) {
@@ -2166,6 +2159,32 @@ class CometJoinSuite extends CometTestBase {
     assert(messages.exists(_.contains("Final plan")), messages.mkString("\n"))
     val invalidStages = messages.filter(_.contains("Invalid broadcast query stage"))
     assert(invalidStages.isEmpty, invalidStages.mkString("\n"))
+  }
+
+  private def broadcastHashJoins(plan: SparkPlan): Seq[SparkPlan] = collect(plan) {
+    case j: CometBroadcastHashJoinExec => j
+    case j: BroadcastHashJoinExec => j
+  }
+
+  test("forceShuffledHashJoin leaves a planned broadcast stage to AQE") {
+    checkBroadcastStageLeftToAqe {
+      val (_, cometPlan) = checkSparkAnswer(sql(sortLossJoin))
+      assert(broadcastHashJoins(cometPlan).nonEmpty, cometPlan)
+      assert(collect(cometPlan) { case j: CometHashJoinExec => j }.isEmpty, cometPlan)
+      assert(collect(cometPlan) { case j: ShuffledHashJoinExec => j }.isEmpty, cometPlan)
+    }
+  }
+
+  // The scalar subquery becomes a single join, which Spark cannot plan as a sort-merge join, so
+  // Spark broadcasts small despite the MERGE hint.
+  test("forceShuffledHashJoin leaves a broadcast stage of a MERGE hinted join to AQE") {
+    assume(isSpark40Plus, "Spark 3.5 has no single join")
+    checkBroadcastStageLeftToAqe {
+      val (_, cometPlan) = checkSparkAnswer(
+        "SELECT a._1, (SELECT /*+ MERGE(b) */ b._2 FROM small b WHERE b._1 = a._1) FROM big a")
+      assert(broadcastHashJoins(cometPlan).nonEmpty, cometPlan)
+      assert(sortMergeJoins(cometPlan).isEmpty, cometPlan)
+    }
   }
 
   for ((key, value) <- Seq(
