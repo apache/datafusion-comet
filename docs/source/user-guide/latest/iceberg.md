@@ -126,10 +126,25 @@ These residuals provide no row-group pruning in the native scan, nor do conjunct
 them; safe partial pruning is tracked in
 [#5883](https://github.com/apache/datafusion-comet/issues/5883).
 
+Some predicates are left to the filter above the scan because iceberg-rust would return
+different rows than Spark:
+
+- Range comparisons on `FLOAT` and `DOUBLE` columns, and comparisons with `0.0`, `-0.0` or NaN.
+- `NOT` over equality on a nullable column, as in `NOT (id <=> 1)`, unless it is ANDed with an
+  `IS NOT NULL` check on that column. Spark pushes `id != 1` as `NOT (id = 1)` and by default adds
+  that check itself, as it does for `b = false`, so both are still pushed. Inside an `OR` Spark
+  adds no such check, so `id != 1 OR id = 2` is left to the filter above the scan.
+
+Iceberg still skips data files by their column bounds for these predicates, but the native scan
+does not prune row groups for them or for conjunctions containing them. Restoring range pruning
+on `FLOAT` and `DOUBLE` columns is tracked in
+[#7588](https://github.com/apache/datafusion-comet/issues/7588).
+
 A data file can store a narrower type than its column: `INT` values in a `BIGINT` column or `FLOAT`
 values in a `DOUBLE` column written before a type promotion, or `TINYINT`, `SMALLINT`, or `FLOAT`
-values in a file added by `add_files`, `migrate`, `snapshot`, or the Java API. When a filter compares an `INT`, `BIGINT`, or `DOUBLE` column
-with a range, `IN`, or `!=` predicate, the native scan reads each data file's Parquet footer first.
+values in a file added by `add_files`, `migrate`, `snapshot`, or the Java API. When a pushed filter
+compares an `INT` or `BIGINT` column with a range, `IN`, or `!=` predicate, or a `DOUBLE` column
+with an `IN` or `!=` predicate, the native scan reads each data file's Parquet footer first.
 For a file that stores such a column with a narrower type, it does not push the filter into
 iceberg-rust, and the filter above the scan applies it
 ([#7138](https://github.com/apache/datafusion-comet/issues/7138)). Other files keep their row-group
@@ -292,11 +307,19 @@ The following scenarios will fall back to the JVM Iceberg reader:
 - Scans that read a struct, array, or map column from a table with
   `schema.name-mapping.default`, including tables imported with `snapshot`, `migrate`, or
   `add_files` ([#6790](https://github.com/apache/datafusion-comet/issues/6790)). The native reader
-  does not apply name mappings to nested fields. Queries that read only primitive columns can
-  still run in Comet. The fallback remains while the property is set, even if the data files
-  have since been rewritten with field IDs. Iceberg's nullness rules are separate from the
+  does not apply name mappings to nested fields. Queries that read only non-`TIMESTAMP` primitive
+  columns can still run in Comet. The fallback remains while the property is set, even if the data
+  files have since been rewritten with field IDs. Iceberg's nullness rules are separate from the
   Parquet legacy setting; [#6934](https://github.com/apache/datafusion-comet/issues/6934) tracks
   the reader update and review of this fallback
+- Scans that read a `TIMESTAMP` column from a table with `schema.name-mapping.default`
+  ([#7212](https://github.com/apache/datafusion-comet/issues/7212)). The native reader can drop
+  INT96 `TIMESTAMP` columns when projecting them alongside other columns through a name mapping,
+  returning NULLs instead of the stored values. Because the check runs at planning time, the
+  fallback applies whenever `schema.name-mapping.default` is set, regardless of whether the data
+  files encode timestamps as INT96 or `TIMESTAMP_MICROS`, and remains even after
+  `rewrite_data_files` rewrites the files. Queries that do not read `TIMESTAMP` columns can still
+  run in Comet (`TIMESTAMP_NTZ` is not affected)
 - Scans where no schema in the table's history gives a partition source or equality-delete key a
   name that the scan's other columns don't use (every task of a native scan must give such a
   column the same name)
@@ -880,6 +903,12 @@ a data file but not what any reader computes from it:
 - No page CRC checksums: iceberg-java writes one in every page header, and parquet-rs writes none.
   Neither writer puts statistics in page headers; page pruning uses the column index, which both
   writers produce.
+- Column chunk statistics are written at any size: parquet-mr leaves a chunk's statistics out of
+  the file when its min and max together take 4096 bytes or more, which only long string or binary
+  values reach, and parquet-rs keeps them. This changes only which row groups a reader can skip by
+  these statistics, never a query result, because the statistics are correct either way. The
+  manifest metrics are the same, because iceberg-java takes them from the footer it still holds
+  in memory, which keeps the statistics.
 - Dictionary-encoded pages are labeled `RLE_DICTIONARY` (parquet-mr v1 files: `PLAIN_DICTIONARY`).
 - The native writer uses parquet-mr's size accounting to choose dictionary encoding: a column
   whose sampled rows show the dictionary saving no space is written plain, with no dictionary page,
@@ -965,15 +994,13 @@ from each written file's parquet footer through iceberg-java's own `ParquetUtil.
 and `MetricsConfig.forTable` (see above). Metrics modes, lower/upper bound truncation, the
 null-count conventions, and list/map bounds suppression are therefore iceberg-java's code
 making iceberg-java's decisions. The parity tests write the same rows through both writers and
-compare the committed `readable_metrics` (value, null and NaN counts, and lower and upper bounds)
-for the column types they cover. Two footer-derived values can still differ from what
-iceberg-java's _writer-tracked_ state would have recorded, and both are analyzed safe:
+compare each data file's committed value, null and NaN counts and lower and upper bounds, field by
+field, for booleans, integers, floats, decimals, dates, timestamps, strings, binary, `fixed(N)`,
+columns that are all NULL, fields of structs, and fields of lists and maps on Iceberg 1.8 (later
+versions keep no metrics for them), under each metrics mode and after schema changes. One
+footer-derived value can still differ from what iceberg-java's _writer-tracked_ state would have
+recorded, and it is analyzed safe:
 
-- Float/double bounds involving zero may differ in sign: parquet-rs normalises footer
-  statistics to min `-0.0` / max `+0.0` (the parquet-format recommendation), while
-  iceberg-java's writer-tracked bounds preserve the exact sign it saw. The footer-derived
-  manifest bounds inherit the normalised values — a strictly conservative widening that cannot
-  change pruning decisions.
 - On Iceberg 1.9+, manifest `value_counts` / `null_value_counts` for float/double columns
   nested under a nullable struct count rows whose parent struct is null (they come from the
   parquet footer), while iceberg-java's writer-tracked counts do not. The footer counts are the
@@ -1020,6 +1047,15 @@ Which entries apply depends on which of these features are enabled:
   metadata through reflection, it continues with an empty or partial result instead of falling
   back, which can resolve a column to a different field id
   ([#5257](https://github.com/apache/datafusion-comet/issues/5257)).
+- **INT96 `TIMESTAMP` columns in data files with embedded field ids and no name mapping.** When
+  the `TIMESTAMP` column in such a file is projected alongside another surviving column, the native
+  scan drops the `TIMESTAMP` column during field-id projection and can return NULL for an optional
+  column (or fail if the column is required and has no default). Comet does not detect this case
+  when planning the scan, so these scans do not fall back. The iceberg-rust revision Comet uses
+  lacks the [upstream fix](https://github.com/apache/iceberg-rust/pull/3632) for both this case and
+  the [name-mapping case](#current-limitations), and
+  [#7212](https://github.com/apache/datafusion-comet/issues/7212) tracks the iceberg-rust upgrade
+  for both.
 
 ### Writes that differ from Spark
 
@@ -1033,9 +1069,6 @@ are listed in [Accepted divergences](#accepted-divergences).
 
 - **`VERSION AS OF` reads of a column whose type was promoted after the snapshot**
   ([#6993](https://github.com/apache/datafusion-comet/issues/6993)).
-- **Column names that only newer Unicode case data folds together**, such as a pair of Vithkuqi
-  letters, which Unicode 14 added. Queries on such a table fail with a duplicate-field error
-  ([#5540](https://github.com/apache/datafusion-comet/issues/5540)).
 - **Iceberg tables whose metadata location has no host.** The native Iceberg scan skips the
   credential provider configured with `s3.comet.credential.provider.class`
   ([#6536](https://github.com/apache/datafusion-comet/issues/6536)).

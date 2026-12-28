@@ -17,7 +17,7 @@
 
 //! Spill files of [`super::SpillingHashJoinExec`].
 //!
-//! The files are Arrow IPC streams, written the way DataFusion 55.2 writes its own spill files
+//! The files are Arrow IPC streams, written the way DataFusion writes its own spill files
 //! (`IPCStreamWriter`), so that `SpillManager::read_spill_as_stream` reads them back. DataFusion's
 //! writer, `InProgressSpillFile`, cannot be named outside DataFusion, and the operator needs one
 //! open writer per spilled bucket.
@@ -43,6 +43,7 @@ use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::execution::spill_file::{SpillFile, SpillWriter};
+use datafusion::physical_expr::PhysicalExprRef;
 use datafusion::physical_plan::metrics::SpillMetrics;
 use datafusion::physical_plan::spill::SpillManager;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -50,7 +51,7 @@ use datafusion::physical_plan::SendableRecordBatchStream;
 use futures::StreamExt;
 
 use super::concat::{self, record_value_bytes, Concatenator};
-use super::memory::try_reserve;
+use super::memory::{computed_key_bytes_of, try_reserve};
 
 /// The most memory a writer holds in parts not yet written. With 16 buckets per side, this caps
 /// what the parts of one side hold at 4 MiB, and a batch of narrow rows still reaches the target
@@ -67,6 +68,8 @@ pub(super) struct SpilledFile {
     pub(super) bytes: usize,
     /// The in-memory size of the largest batch written.
     pub(super) max_batch_bytes: usize,
+    /// What the computed join keys of the batches written held, for a build side.
+    pub(super) computed_key_bytes: usize,
     /// The value bytes of each column, when every column is one that [`concat`] handles.
     value_bytes: Option<Vec<usize>>,
 }
@@ -74,11 +77,9 @@ pub(super) struct SpilledFile {
 impl SpilledFile {
     /// Reads the file back. `SpillManager` reads ahead by two batches.
     ///
-    /// A batch read back can hold up to twice the memory it held when written. DataFusion reads a
-    /// spill file in chunks of 128 KiB, and arrow's `StreamDecoder` assembles a message that spans
-    /// chunks in a buffer that grows by doubling, then slices the batch's buffers from it. A batch
-    /// read from a compressed file holds its decompressed buffers, and also that buffer if any
-    /// of its buffers were stored uncompressed.
+    /// DataFusion reads each message into an allocation of its own size, so a batch read back holds
+    /// about what it held when written. A batch read from a compressed file holds its decompressed
+    /// buffers, and also that allocation if any of its buffers were stored uncompressed.
     pub(super) fn read(&self, manager: &SpillManager) -> Result<SendableRecordBatchStream> {
         manager.read_spill_as_stream(Arc::clone(&self.file), Some(self.max_batch_bytes))
     }
@@ -139,6 +140,8 @@ pub(super) struct SpillWriterFactory {
     batch_rows: usize,
     /// The memory of the parts that the writers hold, shared by every writer of the join.
     pending: Arc<MemoryReservation>,
+    /// The build side's computed join keys, which each writer measures as it writes.
+    computed_keys: Vec<PhysicalExprRef>,
 }
 
 impl SpillWriterFactory {
@@ -159,7 +162,13 @@ impl SpillWriterFactory {
             description,
             batch_rows: batch_rows.max(1),
             pending,
+            computed_keys: vec![],
         }
+    }
+
+    pub(super) fn with_computed_keys(mut self, computed_keys: Vec<PhysicalExprRef>) -> Self {
+        self.computed_keys = computed_keys;
+        self
     }
 
     pub(super) fn create(&self) -> Result<SpillFileWriter> {
@@ -191,6 +200,8 @@ impl SpillWriterFactory {
             batches: 0,
             bytes: 0,
             max_batch_bytes: 0,
+            computed_keys: self.computed_keys.clone(),
+            computed_key_bytes: 0,
             metrics: self.metrics.clone(),
         })
     }
@@ -214,6 +225,8 @@ pub(super) struct SpillFileWriter {
     batches: usize,
     bytes: usize,
     max_batch_bytes: usize,
+    computed_keys: Vec<PhysicalExprRef>,
+    computed_key_bytes: usize,
     metrics: SpillMetrics,
 }
 
@@ -267,6 +280,7 @@ impl SpillFileWriter {
         self.batches += 1;
         self.bytes += size;
         self.max_batch_bytes = self.max_batch_bytes.max(size);
+        self.computed_key_bytes += computed_key_bytes_of(&self.computed_keys, &batch)?;
         self.metrics.spilled_rows.add(batch.num_rows());
         Ok(())
     }
@@ -299,6 +313,7 @@ impl SpillFileWriter {
             rows: self.rows,
             bytes: self.bytes.saturating_add(rounding).saturating_add(bitmaps),
             max_batch_bytes: self.max_batch_bytes,
+            computed_key_bytes: self.computed_key_bytes,
             value_bytes: self.value_bytes,
         })
     }

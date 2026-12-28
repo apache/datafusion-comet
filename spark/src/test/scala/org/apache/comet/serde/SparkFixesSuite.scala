@@ -128,6 +128,26 @@ class SparkFixesSuite extends AnyFunSuite {
       "5.0.0" -> true)
   }
 
+  test("decimal-to-integral exact truncation follows SPARK-60843") {
+    // SPARK-60843 is on Spark 4.5 (branch-4.x) and 5.0 (master); branch-4.4 still uses DOUBLE.
+    checkVersions(
+      "decimal-to-integral exact truncation",
+      SparkFixes.truncatesDecimalToIntegralExactly)(
+      "3.5.9" -> false,
+      "4.0.5" -> false,
+      "4.1.4" -> false,
+      "4.2.0" -> false,
+      "4.3.0" -> false,
+      "4.4.0" -> false,
+      "4.4.9" -> false,
+      "4.4.9-amzn-1" -> false,
+      "4.5.0" -> true,
+      "4.5.0-SNAPSHOT" -> true,
+      "4.5.0-amzn-1" -> true,
+      "5.0.0" -> true,
+      "5.0.0-SNAPSHOT" -> true)
+  }
+
   test("a version that parses with a vendor suffix is read by its numbers") {
     // Spark's own parser ignores what follows the patch version after a '.' or a '-'.
     Seq("4.1.4-amzn-1", "4.0.5.7.3.2.30000-15", "4.2.1-SNAPSHOT").foreach { version =>
@@ -151,7 +171,8 @@ class SparkFixesSuite extends AnyFunSuite {
       "arraySetFunctionsNormalizeFloats" -> SparkFixes.arraySetFunctionsNormalizeFloats,
       "slopeFiltersVarByPairNulls" -> SparkFixes.slopeFiltersVarByPairNulls,
       "r2DegenerateCasesSwapped" -> SparkFixes.r2DegenerateCasesSwapped,
-      "keepsSignedZeroKeys" -> SparkFixes.keepsSignedZeroKeys)
+      "keepsSignedZeroKeys" -> SparkFixes.keepsSignedZeroKeys,
+      "truncatesDecimalToIntegralExactly" -> SparkFixes.truncatesDecimalToIntegralExactly)
     Seq("", "unknown", "v3.5.9", "v4.2.1", "4.0.5_vendor", "4.1.4x").foreach { version =>
       fixes.foreach { case (name, fixed) =>
         assert(!fixed(version), s"$name should count Spark '$version' as unfixed")

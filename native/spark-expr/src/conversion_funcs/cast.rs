@@ -1001,7 +1001,7 @@ fn cast_binary_to_string<O: OffsetSizeTrait>(
                             nulls.clone()
                         } else {
                             // `sliced` shares the bitmap when the slice starts on a byte boundary.
-                            let bits = Buffer::from_slice_ref(&nulls.inner().sliced());
+                            let bits = Buffer::from_slice_ref(nulls.inner().sliced());
                             NullBuffer::new(BooleanBuffer::new(bits, 0, nulls.len()))
                         }
                     });
@@ -1204,6 +1204,55 @@ mod tests {
                     }
                     other => panic!("expected NumericValueOutOfRange, got {other:?}"),
                 },
+                other => panic!("expected external SparkError, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_cast_decimal_to_int32_ansi_truncates_exactly() {
+        let input: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![
+                None,
+                Some(-21_474_836_489_999_999),
+                Some(21_474_836_479_999_999),
+                Some(10_000_000_009_999_999),
+            ])
+            .with_data_type(DataType::Decimal128(18, 7)),
+        );
+        let output = cast_array(
+            input,
+            &DataType::Int32,
+            &SparkCastOptions::new_without_timezone(EvalMode::Ansi),
+        )
+        .unwrap();
+        let ints = output.as_primitive::<Int32Type>();
+        assert!(ints.is_null(0));
+        assert_eq!(ints.value(1), i32::MIN);
+        assert_eq!(ints.value(2), i32::MAX);
+        assert_eq!(ints.value(3), 1_000_000_000);
+
+        for unscaled in [-21_474_836_490_000_000_i128, 21_474_836_480_000_000_i128] {
+            let overflow_input: ArrayRef = Arc::new(
+                Decimal128Array::from(vec![Some(unscaled)])
+                    .with_data_type(DataType::Decimal128(18, 7)),
+            );
+            let error = cast_array(
+                overflow_input,
+                &DataType::Int32,
+                &SparkCastOptions::new_without_timezone(EvalMode::Ansi),
+            )
+            .unwrap_err();
+            match error {
+                DataFusionError::External(error) => {
+                    assert!(
+                        matches!(
+                            error.downcast_ref::<SparkError>(),
+                            Some(SparkError::CastOverFlow { .. })
+                        ),
+                        "expected CastOverFlow, got {error:?}"
+                    );
+                }
                 other => panic!("expected external SparkError, got {other:?}"),
             }
         }

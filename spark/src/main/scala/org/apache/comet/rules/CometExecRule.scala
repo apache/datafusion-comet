@@ -62,7 +62,7 @@ import org.apache.spark.sql.types._
 import org.apache.comet.{CometConf, CometExplainInfo, ConfigEntry, ExtendedExplainInfo}
 import org.apache.comet.CometConf.{COMET_SPARK_TO_ARROW_ENABLED, COMET_SPARK_TO_ARROW_SUPPORTED_OPERATOR_LIST}
 import org.apache.comet.CometSparkSessionExtensions._
-import org.apache.comet.rules.CometExecRule.{allExecs, copyLogicalLinks}
+import org.apache.comet.rules.CometExecRule.{allExecs, copyLogicalLinks, LeafConversionConfig}
 import org.apache.comet.serde._
 import org.apache.comet.serde.OperatorOuterClass.Operator
 import org.apache.comet.serde.operator._
@@ -214,6 +214,24 @@ object CometExecRule {
     "Comet converts a Text scan on a broadcast build side to Arrow only when " +
       s"${CometConf.COMET_CONVERT_FROM_TEXT_ENABLED.key}=true, because a Text " +
       "file can hold bytes that are not valid UTF-8"
+
+  /**
+   * The `spark.comet.convert` config of a leaf operator that has one of its own and is not a file
+   * scan. File scans have a config per format, and `CometScanRule` records why it does not scan
+   * them natively.
+   */
+  private[rules] object LeafConversionConfig {
+    def unapply(op: SparkPlan): Option[ConfigEntry[Boolean]] = op match {
+      case _: RangeExec => Some(CometConf.COMET_CONVERT_FROM_RANGE_ENABLED)
+      case _: InMemoryTableScanExec => Some(CometConf.COMET_CONVERT_FROM_IN_MEMORY_CACHE_ENABLED)
+      // Spark plans a OneRowRelation as an RDDScanExec before 4.1, so this precedes that case.
+      case _ if ShimCometOneRowRelation.isOneRowRelation(op) =>
+        Some(CometConf.COMET_CONVERT_FROM_ONE_ROW_RELATION_ENABLED)
+      case _: RDDScanExec => Some(CometConf.COMET_CONVERT_FROM_RDD_ENABLED)
+      case _: RowDataSourceScanExec => Some(CometConf.COMET_CONVERT_FROM_ROW_DATA_SOURCE_ENABLED)
+      case _ => None
+    }
+  }
 
   /**
    * Tag set on a scan leaf that sits on a broadcast join's build side. When
@@ -837,9 +855,13 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
    * still applies the offset and, for collect/global limits, preserves the single-partition
    * result. Keep local limits too, preserving their plan shape and AQE links.
    *
-   * Only handle an immediately adjacent projection. A filter or join between the limit and
-   * projection can require more input rows, and a blocking operator must consume its input.
-   * Throwing filter predicates and other partial-consumption gaps remain tracked in
+   * A generator evaluates its argument over the whole batch the same way. It is capped at the
+   * input rows that yield the limit's rows when it emits a known minimum per input row, along
+   * with a projection right below it.
+   *
+   * Only handle an immediately adjacent projection or generator. A filter or join between the
+   * limit and projection can require more input rows, and a blocking operator must consume its
+   * input. Throwing filter predicates and other partial-consumption gaps remain tracked in
    * https://github.com/apache/datafusion-comet/issues/7147.
    */
   private def limitProjectionInput(op: SparkPlan): SparkPlan = {
@@ -852,22 +874,33 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
     if (rows < 0) {
       op
     } else {
-      def capProjection(project: SparkPlan, original: SparkPlan): Option[SparkPlan] = {
-        val input = project.children.head
+      def capInput(
+          node: SparkPlan,
+          original: SparkPlan,
+          handler: CometOperatorSerde[_],
+          inputRows: Int,
+          capProjectionBelow: Boolean = false): Option[SparkPlan] = {
+        val input = node.children.head
         val cap = input match {
-          case bounded: CometLocalLimitExec if bounded.limit <= rows => Some(bounded)
-          case _ => convertToComet(LocalLimitExec(rows, input), CometLocalLimitExec)
+          case bounded: CometLocalLimitExec if bounded.limit <= inputRows => Some(bounded)
+          case _ =>
+            val limit = LocalLimitExec(inputRows, input)
+            convertToComet(
+              if (capProjectionBelow) limitProjectionInput(limit) else limit,
+              CometLocalLimitExec)
         }
         for {
           bounded <- cap
-          rebuilt <- convertToComet(original.withNewChildren(Seq(bounded)), CometProjectExec)
+          rebuilt <- convertToComet(original.withNewChildren(Seq(bounded)), handler)
         } yield {
-          // AQE can link the current projection to a materialized logical query stage.
+          // AQE can link the current node to a materialized logical query stage.
           // Its originalPlan may have an older link; preserve the current direct/inherited tags.
-          copyLogicalLinks(project, rebuilt, clearMissing = false)
+          copyLogicalLinks(node, rebuilt, clearMissing = false)
           rebuilt
         }
       }
+      def capProjection(project: SparkPlan, original: SparkPlan): Option[SparkPlan] =
+        capInput(project, original, CometProjectExec, rows)
 
       (op, op.children) match {
         case (_, Seq(project: CometProjectExec)) =>
@@ -888,6 +921,24 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
               .map(rebuilt => op.withNewChildren(Seq(rebuilt)))
               .getOrElse(op)
           }
+        case (_, Seq(generate: CometExplodeExec)) =>
+          // A generator that emits at least `k` rows for every input row needs only
+          // `ceil(rows / k)` of them. One that can emit none for a row cannot be capped.
+          val original = generate.originalPlan.asInstanceOf[GenerateExec]
+          CometExplodeExec
+            .minRowsPerInputRow(original)
+            .map(k => ((rows.toLong + k - 1) / k).toInt)
+            .filter(inputRows =>
+              generate.child match {
+                case cap: CometLocalLimitExec => cap.limit > inputRows
+                case _ => true
+              })
+            .flatMap { inputRows =>
+              // A projection right below the generator is evaluated over the same rows.
+              capInput(generate, original, CometExplodeExec, inputRows, capProjectionBelow = true)
+            }
+            .map(rebuilt => op.withNewChildren(Seq(rebuilt)))
+            .getOrElse(op)
         case (limit: CollectLimitExec, Seq(project: ProjectExec)) =>
           // The date guard stays in place until both the cap and projection convert. This
           // candidate excludes other lazy consumers and guarded producers below the projection.
@@ -1709,16 +1760,14 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
             case _: TextScan => shouldConvertTextScan(conf, op)
             case _ => shouldBridgeUnsupportedScan(conf, op)
           }
-        case _: RangeExec =>
-          isConversionEnabled(conf, op, CometConf.COMET_CONVERT_FROM_RANGE_ENABLED)
-        case _: InMemoryTableScanExec =>
-          isConversionEnabled(conf, op, CometConf.COMET_CONVERT_FROM_IN_MEMORY_CACHE_ENABLED)
-        case _ if ShimCometOneRowRelation.isOneRowRelation(op) =>
-          isConversionEnabled(conf, op, CometConf.COMET_CONVERT_FROM_ONE_ROW_RELATION_ENABLED)
-        case _: RDDScanExec =>
-          isConversionEnabled(conf, op, CometConf.COMET_CONVERT_FROM_RDD_ENABLED)
-        case _: RowDataSourceScanExec =>
-          isConversionEnabled(conf, op, CometConf.COMET_CONVERT_FROM_ROW_DATA_SOURCE_ENABLED)
+        case LeafConversionConfig(entry) =>
+          isConversionEnabled(conf, op, entry) || {
+            withFallbackReason(
+              op,
+              s"Conversion of ${op.nodeName} to Arrow is disabled. " +
+                s"Set ${entry.key}=true to enable it.")
+            false
+          }
         // other leaf nodes
         case _: LeafExecNode =>
           isSparkToArrowEnabled(conf, op)
@@ -1727,6 +1776,10 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
           false
       }
     } else {
+      op match {
+        case LeafConversionConfig(_) => withFallbackReasons(op, fallbackReasons.toSet)
+        case _ =>
+      }
       false
     }
   }

@@ -26,16 +26,16 @@ INSERT INTO test_lpad_fallback VALUES ('hi', 5, 'xy'), ('hello', 3, 'x'), ('', 3
 query expect_fallback(lpad: spark.comet.exec.scalaUDF.codegen.enabled=false)
 SELECT lpad(s, len, pad) FROM test_lpad_fallback
 
-query expect_fallback(lpad: spark.comet.exec.scalaUDF.codegen.enabled=false)
+-- The native argument shapes do not require the dispatcher.
+query expect_native(lpad)
 SELECT lpad('hi', len, 'xy') FROM test_lpad_fallback
 
-query expect_fallback(lpad: spark.comet.exec.scalaUDF.codegen.enabled=false)
+query expect_native(lpad)
 SELECT lpad('hi', 5, 'xy')
 
-query expect_fallback(lpad: spark.comet.exec.scalaUDF.codegen.enabled=false)
+query expect_native(lpad)
 SELECT lpad('hi', 5, 'xy') FROM test_lpad_fallback
 
--- The native argument shapes do not require the dispatcher.
 query expect_native(lpad)
 SELECT lpad(s, len, 'xy') FROM test_lpad_fallback
 

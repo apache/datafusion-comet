@@ -235,9 +235,10 @@ object CometDeltaNativeScan
    * rather than pick one: S3 and GCS options sit under their own scheme's prefix, and
    * re-extracting the same scheme from two URIs is idempotent. Azure options are not scoped to an
    * account and overlap (WASB copies `fs.azure.*`; ABFS forwards `comet.azure.*` markers plus
-   * global `fs.azure.*` keys), but only the table root can bring an Azure authority here:
-   * `DeltaScanSupport.declineReason` declines Azure data files and deletion vectors, whose
-   * container is userinfo.
+   * global `fs.azure.*` keys), and later URIs win on conflicts, so they only merge safely when
+   * the table root, the data files and the DVs share ONE ABFS authority.
+   * `DeltaScanSupport.declineReason` enforces that through `abfsSingleAuthorityReason`; a shallow
+   * clone whose root or DVs sit in another container or account is declined.
    */
   private[delta] def mergedObjectStoreOptions(
       hadoopConf: org.apache.hadoop.conf.Configuration,

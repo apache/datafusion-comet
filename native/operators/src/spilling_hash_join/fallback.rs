@@ -57,16 +57,14 @@ use std::task::{ready, Context, Poll};
 
 use arrow::array::{Array, AsArray, UInt32Array};
 use arrow::compute::{lexsort_to_indices, take_record_batch, SortColumn, SortOptions};
-use arrow::datatypes::{Schema, SchemaRef};
+use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::common::utils::memory::get_record_batch_memory_size;
-use datafusion::common::{internal_datafusion_err, internal_err, JoinSide, Result};
+use datafusion::common::{internal_datafusion_err, internal_err, Result};
 use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{LexOrdering, PhysicalExprRef, PhysicalSortExpr};
-use datafusion::physical_plan::joins::utils::JoinFilter;
 use datafusion::physical_plan::joins::{HashJoinExec, SortMergeJoinExec};
 use datafusion::physical_plan::metrics::{Metric, MetricValue, MetricsSet};
 use datafusion::physical_plan::projection::ProjectionExec;
@@ -301,7 +299,7 @@ pub(super) fn sort_batch_bytes(batch: &RecordBatch) -> Result<usize> {
     for array in batch.columns() {
         sliced += array.to_data().get_slice_memory_size()?;
         // The slice size of a view array counts only its views, and a slice keeps its data buffers.
-        let data_buffers = if let Some(views) = array.as_string_view_opt() {
+        let data_buffers: &[_] = if let Some(views) = array.as_string_view_opt() {
             views.data_buffers()
         } else if let Some(views) = array.as_binary_view_opt() {
             views.data_buffers()
@@ -390,7 +388,7 @@ pub(super) fn sort_merge_join(
         build,
         probe,
         template.on().to_vec(),
-        template.filter().map(left_columns_first).transpose()?,
+        template.filter().cloned(),
         template.join_type,
         sort_options,
         template.null_equality(),
@@ -416,44 +414,4 @@ pub(super) fn sort_merge_join(
     }
     // The plan reads one stream for each side, so it has a single partition.
     plan.execute(0, context)
-}
-
-/// `filter`, with the columns of the left side listed first. In DataFusion 55, `SortMergeJoinExec`
-/// passes a filter the columns of the left side and then those of the right side, whatever the
-/// order of the filter's own columns, and a filter swapped along with the inputs of its join lists
-/// those of the right side first. apache/datafusion#25489 fixes it.
-fn left_columns_first(filter: &JoinFilter) -> Result<JoinFilter> {
-    let columns = filter.column_indices();
-    let (left, right): (Vec<usize>, Vec<usize>) =
-        (0..columns.len()).partition(|&column| columns[column].side == JoinSide::Left);
-    let order: Vec<usize> = left.into_iter().chain(right).collect();
-    // The position of each of the filter's columns in `order`.
-    let mut positions = vec![0; order.len()];
-    for (position, &column) in order.iter().enumerate() {
-        positions[column] = position;
-    }
-    let expression = Arc::clone(filter.expression())
-        .transform(|expr| {
-            Ok(match expr.downcast_ref::<Column>() {
-                Some(column) => Transformed::yes(Arc::new(Column::new(
-                    column.name(),
-                    positions[column.index()],
-                )) as PhysicalExprRef),
-                None => Transformed::no(expr),
-            })
-        })
-        .data()?;
-    let schema = filter.schema();
-    let fields: Vec<_> = order
-        .iter()
-        .map(|&column| Arc::clone(&schema.fields()[column]))
-        .collect();
-    Ok(JoinFilter::new(
-        expression,
-        order
-            .iter()
-            .map(|&column| columns[column].clone())
-            .collect(),
-        Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())),
-    ))
 }

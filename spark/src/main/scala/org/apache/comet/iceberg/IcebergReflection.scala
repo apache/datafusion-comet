@@ -2283,9 +2283,8 @@ object IcebergReflection extends Logging {
    * One synthesised `FieldMetrics` per float/double leaf column, mirroring what the JVM writer's
    * `FloatFieldMetrics`/`DoubleFieldMetrics` would have tracked. Counts and bounds come from the
    * rust-written `DataFile`: value/null counts are footer-derived on both sides, NaN counts are
-   * rust writer-tracked, and bounds are the untruncated footer min/max (NaN-skipping like Java;
-   * parquet-rs additionally normalises zero bounds to -0.0/+0.0, a strictly conservative widening
-   * documented as an accepted divergence). An all-NaN column has no footer bounds, so both bound
+   * rust writer-tracked, and bounds are the untruncated footer min/max (NaN-skipping and keeping
+   * the sign of a zero, like Java). An all-NaN column has no footer bounds, so both bound
    * arguments are null -- exactly the shape `FloatFieldMetrics.build()` produces.
    */
   private def buildFloatFieldMetrics(dataFile: AnyRef, schema: AnyRef): AnyRef = {
