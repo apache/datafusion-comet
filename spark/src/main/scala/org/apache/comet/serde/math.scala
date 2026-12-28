@@ -300,7 +300,14 @@ object CometPmod extends CometCodegenDispatch[Pmod]
 
 object CometWidthBucket extends CometCodegenDispatch[WidthBucket]
 
-object CometUnaryPositive extends CometCodegenDispatch[UnaryPositive]
+/** `positive` returns its input unchanged, so serialize the child directly. */
+object CometUnaryPositive extends CometExpressionSerde[UnaryPositive] {
+  override def convert(
+      expr: UnaryPositive,
+      inputs: Seq[Attribute],
+      binding: Boolean): Option[ExprOuterClass.Expr] =
+    exprToProtoInternal(expr.child, inputs, binding)
+}
 
 /**
  * `greatest` and `least` order string inputs by raw bytes natively, while Spark orders them under
