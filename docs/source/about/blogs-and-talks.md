@@ -25,6 +25,7 @@ open a pull request to add it.
 
 ## 📝 Blog Posts
 
+- **2026-12-14**: [Where Apache Spark loses time, and how Apache DataFusion Comet gets it back](https://datafusion.apache.org/blog/2026/12/14/comet-spark-comparison/) — Viacheslav Inozemtsev on the Apache DataFusion blog, profiling an Iceberg-to-Iceberg ETL job over TPC-H data with and without Comet to show where Spark spends its time.
 - **2026-07-15**: [Accelerating Apache Spark Queries (and Iceberg Rust Development) with Apache DataFusion Comet](https://iceberg.apache.org/blog/accelerating-iceberg-rust-development-with-datafusion-comet/) — on the Apache Iceberg blog, covering Comet's native Iceberg Parquet scan support.
 - **2024-03-06**: [Announcing Apache Arrow DataFusion Comet](https://arrow.apache.org/blog/2024/03/06/comet-donation/) — the Apache Arrow PMC announces the donation of Comet, a Spark SQL accelerator built on Apache DataFusion.
 

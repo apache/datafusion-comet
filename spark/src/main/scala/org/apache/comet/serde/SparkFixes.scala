@@ -132,4 +132,15 @@ private[comet] object SparkFixes {
       case (3, 5, patch) => patch >= 2
       case (major, minor, _) => major > 3 || (major == 3 && minor > 5)
     }
+
+  /**
+   * SPARK-60843: ANSI and TRY casts from DECIMAL to TINYINT, SMALLINT, and INT truncate the exact
+   * decimal instead of converting expanded BigDecimal-backed decimals through DOUBLE. Present on
+   * the Spark 4.5 (branch-4.x) and 5.0 (master) development branches; branch-4.4 and earlier
+   * still use DOUBLE. Kept in SparkFixes so a future 4.4.x backport only changes this table.
+   */
+  def truncatesDecimalToIntegralExactly(sparkVersion: String): Boolean =
+    Utils.majorMinorPatchVersion(sparkVersion).exists { case (major, minor, _) =>
+      major > 4 || (major == 4 && minor >= 5)
+    }
 }
