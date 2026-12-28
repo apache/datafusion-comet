@@ -561,19 +561,15 @@ object CometRLike
 }
 
 private object PadReasons {
-  val literalStrReason = "Literal values are not supported for the `str` argument."
   val nonLiteralPadReason = "Only scalar values are supported for the `pad` argument."
 }
 
 object CometStringRPad extends CometExpressionSerde[StringRPad] with CodegenDispatchFallback {
 
   override def getUnsupportedReasons(): Seq[String] =
-    Seq(PadReasons.literalStrReason, PadReasons.nonLiteralPadReason)
+    Seq(PadReasons.nonLiteralPadReason)
 
   override def getSupportLevel(expr: StringRPad): SupportLevel = {
-    if (expr.str.isInstanceOf[Literal]) {
-      return Unsupported(Some(PadReasons.literalStrReason))
-    }
     if (!expr.pad.isInstanceOf[Literal]) {
       return Unsupported(Some(PadReasons.nonLiteralPadReason))
     }
@@ -596,12 +592,9 @@ object CometStringRPad extends CometExpressionSerde[StringRPad] with CodegenDisp
 object CometStringLPad extends CometExpressionSerde[StringLPad] with CodegenDispatchFallback {
 
   override def getUnsupportedReasons(): Seq[String] =
-    Seq(PadReasons.literalStrReason, PadReasons.nonLiteralPadReason)
+    Seq(PadReasons.nonLiteralPadReason)
 
   override def getSupportLevel(expr: StringLPad): SupportLevel = {
-    if (expr.str.isInstanceOf[Literal]) {
-      return Unsupported(Some(PadReasons.literalStrReason))
-    }
     if (!expr.pad.isInstanceOf[Literal]) {
       return Unsupported(Some(PadReasons.nonLiteralPadReason))
     }
