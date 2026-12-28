@@ -349,10 +349,8 @@ impl<T: PartitionWriter> MultiPartitionShuffleRepartitioner<T> {
                         let partition_ids = &mut scratch.partition_ids[..num_rows];
 
                         row_batch.iter().enumerate().for_each(|(row_idx, row)| {
-                            partition_ids[row_idx] = bounds
-                                .as_slice()
-                                .partition_point(|bound| bound.row() <= row)
-                                as u32
+                            partition_ids[row_idx] =
+                                bounds.partition_point(|bound| bound.row() <= row) as u32
                         });
                     }
 
