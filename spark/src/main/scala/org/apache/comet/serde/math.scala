@@ -292,8 +292,9 @@ object CometHypot extends CometCodegenDispatch[Hypot]
  * `nanvl(a, b)` lowers to `CASE WHEN isnan(a) THEN b ELSE a END`, the rewrite that
  * datafusion-spark's `SparkNanvl` makes in `simplify()`. Comet plans physical expressions
  * directly and never calls `simplify()`, so it builds the `CASE` itself. `CASE` evaluates `b`
- * only for the rows where `a` is NaN, as Spark does, so a `b` that is costly or can raise an
- * error is safe.
+ * only for the rows where `a` is NaN, as Spark does, unless `b` is cheap and cannot fail, such as
+ * a column, when it may evaluate `b` for every row with the same result. So a `b` that is costly
+ * or can raise an error is safe.
  *
  * The rewrite references `a` twice, so it is used only when `a` is a column, possibly under a
  * cast. A nondeterministic `b` such as `rand()` also keeps the codegen dispatcher, because Spark
@@ -324,6 +325,9 @@ object CometNaNvl extends CometExpressionSerde[NaNvl] with CodegenDispatchFallba
       CaseWhen(Seq((IsNaN(expr.left), expr.right)), Some(expr.left)),
       inputs,
       binding)
+      // If Comet cannot convert `b`, run the whole `nanvl` through the codegen dispatcher rather
+      // than fall back to Spark.
+      .orElse(CometScalaUDF.emitJvmCodegenDispatch(expr, inputs, binding))
 }
 
 object CometBRound extends CometCodegenDispatch[BRound]

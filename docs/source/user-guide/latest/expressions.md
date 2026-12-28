@@ -219,7 +219,7 @@ The tables below list every Spark built-in expression with its current status.
 | `coalesce` | ✅ | Native |  |
 | `if` | ✅ | Native |  |
 | `ifnull` | ✅ | — |  |
-| `nanvl` | ✅ | Hybrid | Lowers to `CASE WHEN isnan(a) THEN b ELSE a END`, which evaluates `b` only where `a` is NaN. A first argument that is not a column, or a nondeterministic second argument, routes through the JVM codegen dispatcher |
+| `nanvl` | ✅ | Hybrid | Lowers to `CASE WHEN isnan(a) THEN b ELSE a END`, which evaluates `b` only where `a` is NaN unless `b` is cheap and cannot fail. A first argument that is not a column, or a second argument that is nondeterministic or that Comet cannot convert, routes through the JVM codegen dispatcher |
 | `nullif` | ✅ | — |  |
 | `nullifzero` | ✅ | — | Lowers to `if`/`=` (Spark 4.0+) |
 | `nvl` | ✅ | — |  |

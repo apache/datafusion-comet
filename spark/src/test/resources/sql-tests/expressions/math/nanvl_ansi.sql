@@ -30,7 +30,8 @@ INSERT INTO test_nanvl_ansi VALUES (1.0, 0), (CAST('NaN' AS DOUBLE), 2), (NULL, 
 query expect_native(nanvl)
 SELECT a, b, nanvl(a, 1 / b) FROM test_nanvl_ansi
 
--- every first argument is NaN here, so the error is Spark's too
+-- a + NaN is NaN for the rows where a is not NULL, including one where b = 0, so Spark raises the
+-- error too
 query expect_error_class(DIVIDE_BY_ZERO)
 SELECT nanvl(a + CAST('NaN' AS DOUBLE), 1 / b) FROM test_nanvl_ansi
 
