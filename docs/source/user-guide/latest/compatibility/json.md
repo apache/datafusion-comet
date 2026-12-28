@@ -35,12 +35,12 @@ Comet can evaluate JSON expressions (`get_json_object`, `from_json`, `to_json`,
 
 ## Expression coverage
 
-| SQL                 | Rust path                                                                                                                                      | Opt-in config                                                |
-| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
-| `get_json_object`   | Supported, with gaps on single-quoted JSON and unescaped control characters                                                                    | `spark.comet.expression.GetJsonObject.allowIncompatible`     |
-| `from_json`         | Supported with restrictions (PERMISSIVE mode only, simple schema types only)                                                                   | `spark.comet.expression.JsonToStructs.allowIncompatible`     |
-| `to_json`           | Supported for struct inputs only, no options                                                                                                   | `spark.comet.expression.StructsToJson.allowIncompatible`     |
-| `json_array_length` | Supported, with gaps on single-quoted JSON, unescaped control characters, nesting deeper than 1000 levels, and numbers longer than 1000 digits | `spark.comet.expression.LengthOfJsonArray.allowIncompatible` |
+| SQL                 | Rust path                                                                                      | Opt-in config                                                |
+| ------------------- | ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
+| `get_json_object`   | Supported, with gaps on single-quoted JSON and unescaped control characters                    | `spark.comet.expression.GetJsonObject.allowIncompatible`     |
+| `from_json`         | Supported with restrictions (PERMISSIVE mode only, simple schema types only)                   | `spark.comet.expression.JsonToStructs.allowIncompatible`     |
+| `to_json`           | Supported for struct inputs only, no options                                                   | `spark.comet.expression.StructsToJson.allowIncompatible`     |
+| `json_array_length` | Supported, with gaps on single-quoted JSON, control characters, deep nesting, and long numbers | `spark.comet.expression.LengthOfJsonArray.allowIncompatible` |
 
 When the Rust path is enabled but an expression or input case has no native
 implementation (for example `to_json` with map or array inputs, or `from_json`
