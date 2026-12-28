@@ -55,6 +55,7 @@ import org.apache.spark.sql.connector.catalog.InMemoryTableCatalog
 import org.apache.spark.sql.connector.write.{BatchWrite, DataWriterFactory, PhysicalWriteInfo, Write, WriterCommitMessage}
 import org.apache.spark.sql.execution.{ColumnarToRowTransition, LeafExecNode, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, AQEShuffleReadExec}
+import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeLike
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.Trigger
@@ -891,6 +892,116 @@ class CometIcebergWriteActionSuite
     }
   }
 
+  // The deleted row is still in the data file, so only the position delete keeps it out of the
+  // rewrite. A native scan that missed the delete would copy the row into the replacement file,
+  // where the old delete no longer applies to it, and the row would come back.
+  Seq("DELETE", "UPDATE").foreach { command =>
+    test(s"CoW $command scans natively over a merge-on-read position delete") {
+      assume(icebergAvailable, "Iceberg not available in classpath")
+      withIcebergCatalog { _ =>
+        val prefix = s"cow_scan_deletes_${command.toLowerCase(Locale.ROOT)}"
+        val where = "id = 5"
+        checkNativeCopyOnWrite(prefix, command, where) { table =>
+          val target = s"$catalog.$ns.$table"
+          createTable(
+            table,
+            partitionSpec = "",
+            properties = Some("'format-version'='2','write.delete.mode'='merge-on-read'"))
+          coalesceInsert(
+            table,
+            Seq((1, "us-east", 10.0), (2, "us-west", 20.0), (5, "us-west", 50.0)))
+          coalesceInsert(table, Seq((3, "eu", 30.0), (8, "eu", 80.0)))
+          spark.sql(s"DELETE FROM $target WHERE id = 2")
+          val deletes = spark
+            .sql(s"SELECT content, record_count FROM $target.delete_files")
+            .collect()
+            .toSeq
+          assert(deletes == Seq(Row(1, 1L)), s"expected one position delete, got $deletes")
+          spark.sql(s"""
+            |ALTER TABLE $target SET TBLPROPERTIES (
+            |  'write.delete.mode'='copy-on-write', 'write.update.mode'='copy-on-write')
+            |""".stripMargin)
+        }
+      }
+    }
+  }
+
+  Seq("DELETE", "UPDATE").foreach { command =>
+    test(s"CoW $command scans natively across two partition specs") {
+      assume(icebergAvailable, "Iceberg not available in classpath")
+      withIcebergCatalog { _ =>
+        val prefix = s"cow_scan_specs_${command.toLowerCase(Locale.ROOT)}"
+        // Id 2 is in the file of the first spec and id 5 in a file of the second.
+        val where = "id IN (2, 5)"
+        val props = "'write.delete.mode'='copy-on-write','write.update.mode'='copy-on-write'"
+        checkNativeCopyOnWrite(prefix, command, where) { table =>
+          val target = s"$catalog.$ns.$table"
+          createTable(table, partitionSpec = "", properties = Some(props))
+          coalesceInsert(table, Seq((1, "us-east", 10.0), (2, "us-west", 20.0), (9, "eu", 90.0)))
+          spark.sql(s"ALTER TABLE $target ADD PARTITION FIELD region")
+          coalesceInsert(
+            table,
+            Seq((4, "us-west", 40.0), (5, "us-west", 50.0), (8, "us-west", 80.0)))
+          coalesceInsert(table, Seq((3, "eu", 30.0), (7, "eu", 70.0)))
+          val filesPerSpec = spark
+            .sql(s"SELECT spec_id, count(*) FROM $target.data_files GROUP BY spec_id")
+            .collect()
+            .map(r => r.getInt(0) -> r.getLong(1))
+            .toMap
+          assert(filesPerSpec == Map(0 -> 1L, 1 -> 2L))
+        }
+      }
+    }
+  }
+
+  /**
+   * Builds two identical tables with `setup`, which runs without Comet, then applies a
+   * copy-on-write `command` to the rows matching `where` with Comet on one and with Spark on the
+   * other. Expects a native target scan, the same rows in both tables, and exactly one data file
+   * left in place by each rewrite.
+   */
+  private def checkNativeCopyOnWrite(prefix: String, command: String, where: String)(
+      setup: String => Unit): Unit = {
+    val cometTable = s"${prefix}_comet"
+    val sparkTable = s"${prefix}_spark"
+
+    def run(table: String): Unit = {
+      val target = s"$catalog.$ns.$table"
+      command match {
+        case "DELETE" => spark.sql(s"DELETE FROM $target WHERE $where")
+        case "UPDATE" => spark.sql(s"UPDATE $target SET amount = -1.0 WHERE $where")
+      }
+    }
+
+    def files(table: String): Set[String] =
+      spark
+        .sql(s"SELECT file_path FROM $catalog.$ns.$table.data_files")
+        .collect()
+        .map(_.getString(0))
+        .toSet
+
+    def rows(table: String): Seq[Row] =
+      spark.sql(s"SELECT * FROM $catalog.$ns.$table ORDER BY id").collect().toSeq
+
+    withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+      Seq(cometTable, sparkTable).foreach(setup)
+    }
+    val cometBefore = files(cometTable)
+    val sparkBefore = files(sparkTable)
+
+    val snapshot = captureWrite(cometTable)(run(cometTable))
+    assert(snapshot.snapshotDelta == 1L, s"expected one commit, got $snapshot")
+    assertNativeCopyOnWriteScan(snapshot.plans)
+
+    // Both tables are read back by Spark, so a native read bug cannot hide in the comparison.
+    withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+      run(sparkTable)
+      assert(rows(cometTable) == rows(sparkTable))
+      assert((cometBefore intersect files(cometTable)).size == 1)
+      assert((sparkBefore intersect files(sparkTable)).size == 1)
+    }
+  }
+
   /**
    * Asserts that the copy-on-write target scan itself ran natively. The runtime group filter's
    * subquery reads the same table through a batch query scan, so matching on the operator alone
@@ -904,6 +1015,28 @@ class CometIcebergWriteActionSuite
     assert(
       scans.exists(_.originalPlan.scan.getClass.getName == cowScan),
       s"expected a native SparkCopyOnWriteScan. Plans:\n${plans.mkString("\n--\n")}")
+  }
+
+  /**
+   * Asserts that the copy-on-write target scan stayed on Spark, with a single fallback reason
+   * that contains every string in `expected`.
+   */
+  private def assertCopyOnWriteScanFallsBack(plans: Seq[SparkPlan], expected: String*): Unit = {
+    val cowScan = IcebergReflection.ClassNames.SPARK_COPY_ON_WRITE_SCAN
+    val scans = plans.flatMap { plan =>
+      collectWithSubqueries(plan) {
+        case s: BatchScanExec if s.scan.getClass.getName == cowScan => s
+      }
+    }
+    assert(
+      scans.nonEmpty,
+      s"expected a Spark SparkCopyOnWriteScan. Plans:\n${plans.mkString("\n--\n")}")
+    scans.foreach { scan =>
+      val reasons = scan.getTagValue(CometExplainInfo.FALLBACK_REASONS).getOrElse(Set.empty)
+      assert(
+        reasons.exists(reason => expected.forall(e => reason.contains(e))),
+        s"expected a reason with ${expected.mkString(", ")}, got $reasons")
+    }
   }
 
   test("native CoW MERGE preserves Spark summary counters with AQE on and off") {
@@ -1838,7 +1971,8 @@ class CometIcebergWriteActionSuite
   // next unused ids in file order, and each row inherits the sequence number of the commit that
   // wrote it. Copy-on-write DML on Iceberg 1.10+ writes those values into the rewritten files,
   // which the native writer does not do, so the UPDATE stays on iceberg-java and has to read the
-  // ids of the natively written rows back unchanged.
+  // ids of the natively written rows back unchanged. It reads them as metadata columns that the
+  // native scan does not support either, so its target scan stays on Spark too.
   test("native acceleration: format-version=3 row lineage matches iceberg-java") {
     assumeNativeAcceleration()
     assume(icebergVersionAtLeast(1, 10), "Spark reads Iceberg row lineage from Iceberg 1.10 on")
@@ -1890,6 +2024,11 @@ class CometIcebergWriteActionSuite
           case other => fail(s"expected the lineage write to fall back, got $other")
         }
       }
+      assertCopyOnWriteScanFallsBack(
+        snapshot.plans,
+        "Unsupported Iceberg metadata columns",
+        "_row_id",
+        "_last_updated_sequence_number")
       update("lineage_jvm")
       // The updated row keeps its id and takes the UPDATE's sequence number. The other rows of
       // the rewritten file keep both.
