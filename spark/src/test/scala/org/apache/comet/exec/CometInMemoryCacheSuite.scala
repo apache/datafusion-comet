@@ -341,6 +341,9 @@ class CometInMemoryCacheSuite extends CometTestBase {
           .parquet(path.toString)
       }
       val source = s"(SELECT /*+ REPARTITION(4, a) */ * FROM parquet.`${path.toString}`)"
+      // The "array of non-null int" case below relies on this.
+      val nonNull = spark.sql(s"SELECT array(coalesce(a, 0), 1) AS arr FROM $source").schema
+      assert(!nonNull("arr").dataType.asInstanceOf[ArrayType].containsNull, nonNull)
       val cases = Seq(
         ("converted", "id + 1 AS id1, a, s", Nil, true),
         (
@@ -354,6 +357,15 @@ class CometInMemoryCacheSuite extends CometTestBase {
           Seq(CometConf.COMET_EXPLAIN_PLAN_ONLY_ENABLED.key -> "true"),
           false),
         ("array of int", "id + 1 AS id1, array(a) AS arr, s", Nil, true),
+        ("array of non-null int", "id + 1 AS id1, array(coalesce(a, 0), 1) AS arr, s", Nil, true),
+        (
+          "arrays of bigint, decimal and timestamp",
+          "id + 1 AS id1, array(id, NULL, -id) AS ids, " +
+            "array(CAST('-99999999999999999999.999999999999999999' AS decimal(38, 18)), " +
+            "cast(a AS decimal(38, 18))) AS decs, " +
+            "array(timestamp_micros(id * 86400000000 - 62135596800000000), NULL) AS tss, s",
+          Nil,
+          true),
         // The cache serializer takes an empty struct, which the conversion still declines.
         ("empty struct", "id + 1 AS id1, a, named_struct() AS e", Nil, false))
       for ((name, projection, confs, converted) <- cases) {
@@ -3327,8 +3339,9 @@ class CometInMemoryCacheSuite extends CometTestBase {
     // so a single failed materialization would leak a batch's worth of off-heap for the life of the
     // executor.
     val rows = 256
-    val ints = new IntVector("i", CometArrowAllocator)
-    val strings = new VarCharVector("s", CometArrowAllocator)
+    val allocator = CometArrowAllocator.newChildAllocator("failed-compression", 0, Long.MaxValue)
+    val ints = new IntVector("i", allocator)
+    val strings = new VarCharVector("s", allocator)
     try {
       ints.allocateNew(rows)
       (0 until rows).foreach(i => ints.set(i, i))
@@ -3347,9 +3360,9 @@ class CometInMemoryCacheSuite extends CometTestBase {
       // column's two already compressed into allocations only the writer can reach. Failing at the
       // very first buffer would pass with no cleanup at all.
       val codec = new FailAfterCompressionCodec(succeedFor = 2)
-      val before = CometArrowAllocator.getAllocatedMemory
+      val before = allocator.getAllocatedMemory
       val thrown = intercept[Exception] {
-        CometCachedBatchHelper.serialize(batch, codec, CometArrowAllocator)
+        CometCachedBatchHelper.serialize(batch, codec, allocator)
       }
 
       assert(
@@ -3358,12 +3371,16 @@ class CometInMemoryCacheSuite extends CometTestBase {
         s"a compression failure must surface as itself: $thrown")
       assert(codec.compressed == 2, "the failure must come after some buffers were compressed")
       assert(
-        CometArrowAllocator.getAllocatedMemory == before,
+        allocator.getAllocatedMemory == before,
         "everything allocated before a write failure must be released")
     } finally {
       // Never reaches the writer's own clear(), which only runs once the payload is built.
-      ints.close()
-      strings.close()
+      try {
+        ints.close()
+        strings.close()
+      } finally {
+        allocator.close()
+      }
     }
   }
 
@@ -3375,35 +3392,40 @@ class CometInMemoryCacheSuite extends CometTestBase {
     // Returns the failure of the write, if any, once the batch's own vectors are closed and the
     // allocator is back where it started.
     def write(codec: CompressionCodec): Option[Throwable] = {
-      val baseline = CometArrowAllocator.getAllocatedMemory
-      val ints = new IntVector("i", CometArrowAllocator)
-      val large = new LargeVarCharVector("s", CometArrowAllocator)
-      val failure =
-        try {
-          ints.allocateNew(rows)
-          (0 until rows).foreach(i => ints.set(i, i))
-          ints.setValueCount(rows)
-          large.allocateNew(rows)
-          (0 until rows).foreach(i => large.setSafe(i, s"value_$i".getBytes("UTF-8")))
-          large.setValueCount(rows)
-
-          val batch = new ColumnarBatch(
-            Array[ColumnVector](new CometPlainVector(ints), new CometPlainVector(large)),
-            rows)
+      val allocator =
+        CometArrowAllocator.newChildAllocator("large-offset-write", 0, Long.MaxValue)
+      try {
+        val ints = new IntVector("i", allocator)
+        val large = new LargeVarCharVector("s", allocator)
+        val failure =
           try {
-            CometCachedBatchHelper.serialize(batch, codec, CometArrowAllocator)
-            None
-          } catch {
-            case e: Exception => Some(e)
+            ints.allocateNew(rows)
+            (0 until rows).foreach(i => ints.set(i, i))
+            ints.setValueCount(rows)
+            large.allocateNew(rows)
+            (0 until rows).foreach(i => large.setSafe(i, s"value_$i".getBytes("UTF-8")))
+            large.setValueCount(rows)
+
+            val batch = new ColumnarBatch(
+              Array[ColumnVector](new CometPlainVector(ints), new CometPlainVector(large)),
+              rows)
+            try {
+              CometCachedBatchHelper.serialize(batch, codec, allocator)
+              None
+            } catch {
+              case e: Exception => Some(e)
+            }
+          } finally {
+            ints.close()
+            large.close()
           }
-        } finally {
-          ints.close()
-          large.close()
-        }
-      assert(
-        CometArrowAllocator.getAllocatedMemory == baseline,
-        "the copy of the large-offset column must be released")
-      failure
+        assert(
+          allocator.getAllocatedMemory == 0,
+          "the copy of the large-offset column must be released")
+        failure
+      } finally {
+        allocator.close()
+      }
     }
 
     assert(write(CometCachedBatchHelper.compressionCodec("zstd")).isEmpty)
