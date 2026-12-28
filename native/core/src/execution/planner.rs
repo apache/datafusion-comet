@@ -96,6 +96,7 @@ use crate::parquet::objectstore::url_redaction::display_file_path;
 use crate::parquet::parquet_support::{
     object_store_url_key, prepare_object_store_with_configs, ObjectStoreBackend,
 };
+use aggregate::make_all_fields_nullable;
 use datafusion::common::ScalarValue;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::object_store::ObjectStoreUrl;
@@ -1020,6 +1021,18 @@ impl PhysicalPlanner {
                     self.create_expr(expr.pos_expr.as_ref().unwrap(), Arc::clone(&input_schema))?;
                 let item_expr =
                     self.create_expr(expr.item_expr.as_ref().unwrap(), Arc::clone(&input_schema))?;
+                // The serde aligns the Spark types, but an Arrow type can be narrower: `map_values`
+                // returns non-null elements when the map's values are non-null. `ArrayInsert` rejects
+                // operands that differ, so widen both. Operands that agree stay as they are, so that
+                // the result still matches other arrays of the same narrow type.
+                let item_type = item_expr.data_type(&input_schema)?;
+                let widen = |e| Self::coerce_child_to(e, &input_schema, make_all_fields_nullable);
+                let (src_array_expr, item_expr) = match src_array_expr.data_type(&input_schema)? {
+                    DataType::List(element) if element.data_type() != &item_type => {
+                        (widen(src_array_expr)?, widen(item_expr)?)
+                    }
+                    _ => (src_array_expr, item_expr),
+                };
                 Ok(Arc::new(ArrayInsert::new(
                     src_array_expr,
                     pos_expr,
@@ -2114,6 +2127,12 @@ impl PhysicalPlanner {
                     Self::coerce_child_to(arg, &input_schema, widen_map_entry_value_nullable)
                 })
                 .collect::<Result<Vec<_>, ExecutionError>>()?
+        } else if fun_name == "array_append" {
+            // The kernel needs both operands to match the fully nullable type that the serde
+            // declares, but an Arrow type can be narrower, as for `ArrayInsert`.
+            args.into_iter()
+                .map(|arg| Self::coerce_child_to(arg, &input_schema, make_all_fields_nullable))
+                .collect::<Result<Vec<_>, ExecutionError>>()?
         } else if fun_name == "greatest" || fun_name == "least" {
             // Spark compares struct arguments field by field by position, while DataFusion's
             // coercion below would match fields by name. See `coerce_to_common_type`.
@@ -2264,11 +2283,11 @@ impl PhysicalPlanner {
     }
 
     /// Casts `child` so its type matches `widen(child_type)`, wrapping it in a `CastExpr` only when
-    /// the widened type differs. Used for the `map_entries` argument widening (with
-    /// `widen_map_entry_value_nullable`). Unlike `coerce_collect_child_nullability`, which casts
-    /// unconditionally as a normalization barrier for aggregate accumulators, this casts only when
-    /// the type actually changes. That is sufficient for the scalar `map_entries`, whose reused
-    /// entries array only needs its declared element type to line up.
+    /// the widened type differs. Used for the argument widening of `map_entries` (with
+    /// `widen_map_entry_value_nullable`), `array_append` and `array_insert`. Unlike
+    /// `coerce_collect_child_nullability`, which casts unconditionally as a normalization barrier
+    /// for aggregate accumulators, this casts only when the type actually changes. That is
+    /// sufficient for these functions, which only need the declared types to line up.
     fn coerce_child_to(
         child: Arc<dyn PhysicalExpr>,
         schema: &SchemaRef,
