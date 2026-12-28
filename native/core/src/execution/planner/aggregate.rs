@@ -852,15 +852,15 @@ impl PhysicalPlanner {
     /// Normalizes a `collect_list` / `collect_set` argument to the all-nullable variant of its
     /// declared type.
     ///
-    /// `SparkCollectList::return_type` / `state_fields` (and `SparkCollectSet`) derive the list
-    /// element type from the argument's *declared* type, while the accumulator builds its list
-    /// from the argument arrays it actually received: `ScalarValue::new_list` honors its
-    /// `data_type` parameter only when the value set is empty, and otherwise just concatenates
-    /// the collected scalars. Nothing forces those two to agree, so if an expression's
-    /// `evaluate()` output type differs from its `data_type()` in nested field nullability, the
-    /// grouped `AggregateExec` fails validating its own output batch ("column types must match
-    /// schema types") — `RecordBatch::try_new` compares with `DataType::equals_datatype`, which
-    /// does compare nested nullability.
+    /// `CometCollectList::return_field` / `state_fields` (and `CometCollectSet`) declare the list
+    /// from the argument's *declared* field, while `datafusion_spark`'s ungrouped accumulator
+    /// builds its list from the argument arrays it actually received: `ScalarValue::new_list`
+    /// honors its `data_type` parameter only when the value set is empty, and otherwise just
+    /// concatenates the collected scalars. Nothing forces those two to agree, so if an
+    /// expression's `evaluate()` output type differs from its `data_type()` in nested field
+    /// nullability, the `AggregateExec` fails validating its own output batch ("column types
+    /// must match schema types") — `RecordBatch::try_new` compares with
+    /// `DataType::equals_datatype`, which does compare nested nullability.
     ///
     /// The grouped path normalizes its own inputs, so this only still matters for the ungrouped
     /// `Accumulator` (a global aggregate, or a window frame).
@@ -870,17 +870,25 @@ impl PhysicalPlanner {
     /// arrays of exactly the type the plan declared, whichever direction the drift goes. The
     /// cast is metadata-only — `cast_struct_to_struct` and `cast_list_values` stamp the target
     /// fields and clone the child buffers — so it does not copy data.
+    ///
+    /// The cast declares its target field, not only its type. A type-only `CastExpr` reports the
+    /// source field's metadata without the Arrow extension keys, which fits a cast to another
+    /// storage type but would drop the collected value's extension type (a Variant or a native
+    /// GeoArrow geometry is a struct or a list) before `return_field` puts it on the list item.
     pub(super) fn coerce_collect_child_nullability(
         child: Arc<dyn PhysicalExpr>,
         schema: &SchemaRef,
     ) -> Result<Arc<dyn PhysicalExpr>, ExecutionError> {
-        let child_type = child.data_type(schema.as_ref())?;
-        if !child_type.is_nested() {
+        let field = child.return_field(schema.as_ref())?;
+        if !field.data_type().is_nested() {
             // Only nested types carry field-level nullability that can drift.
             return Ok(child);
         }
-        let nullable_type = make_all_fields_nullable(&child_type);
-        Ok(Arc::new(CastExpr::new(child, nullable_type, None)))
+        let nullable_type = make_all_fields_nullable(field.data_type());
+        let target = Arc::new(field.as_ref().clone().with_data_type(nullable_type));
+        Ok(Arc::new(CastExpr::new_with_target_field(
+            child, target, None,
+        )))
     }
 
     /// Cast a min/max input to the aggregate's declared type. Native expressions such as
@@ -1038,7 +1046,8 @@ fn percentile_value(expr: &spark_expression::Expr) -> Result<f64, ExecutionError
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::datatypes::{Fields, TimeUnit};
+    use arrow::datatypes::{Fields, Schema, TimeUnit};
+    use datafusion::logical_expr::AggregateUDFImpl;
     use std::collections::HashMap;
 
     #[test]
@@ -1082,5 +1091,47 @@ mod tests {
         ));
         let renamed = DataType::Struct(Fields::from(vec![Field::new("t", DataType::Utf8, false)]));
         assert!(!equal_ignoring_nullability(&renamed, &inner(false)));
+    }
+
+    #[test]
+    fn collect_child_cast_keeps_the_value_field_metadata() -> Result<(), ExecutionError> {
+        let tag = HashMap::from([(
+            "ARROW:extension:name".to_string(),
+            "geoarrow.point".to_string(),
+        )]);
+        let point = DataType::Struct(Fields::from(vec![
+            Field::new("x", DataType::Float64, false),
+            Field::new("y", DataType::Float64, false),
+        ]));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("p", point.clone(), false).with_metadata(tag.clone()),
+            Field::new("g", DataType::Binary, false).with_metadata(tag.clone()),
+        ]));
+
+        // A nested value is cast to the all-nullable variant of its type. The cast reports the
+        // value's own field otherwise, extension tag included, so the list `collect_list`
+        // declares over it carries the tag on its item.
+        let cast = PhysicalPlanner::coerce_collect_child_nullability(
+            Arc::new(Column::new("p", 0)),
+            &schema,
+        )?;
+        assert!(cast.is::<CastExpr>());
+        let field = cast.return_field(schema.as_ref())?;
+        assert_eq!(field.data_type(), &make_all_fields_nullable(&point));
+        assert!(!field.is_nullable());
+        assert_eq!(field.metadata(), &tag);
+        let list = CometCollectList::new().return_field(&[field])?;
+        let DataType::List(item) = list.data_type() else {
+            panic!("expected a list, got {}", list.data_type());
+        };
+        assert_eq!(item.metadata(), &tag);
+
+        // A value that is not nested has no nested nullability to normalize and is not cast.
+        let same = PhysicalPlanner::coerce_collect_child_nullability(
+            Arc::new(Column::new("g", 1)),
+            &schema,
+        )?;
+        assert!(same.is::<Column>());
+        Ok(())
     }
 }

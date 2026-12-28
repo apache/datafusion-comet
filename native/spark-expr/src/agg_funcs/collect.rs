@@ -76,37 +76,19 @@ impl AggregateUDFImpl for CometCollectList {
     }
 
     fn return_field(&self, arg_fields: &[FieldRef]) -> DFResult<FieldRef> {
-        Ok(Arc::new(Field::new(
-            self.name(),
-            DataType::List(item_field(&arg_fields[0])),
-            true,
-        )))
+        Ok(collect_return_field(self.name(), arg_fields))
     }
 
     fn state_fields(&self, args: StateFieldsArgs) -> DFResult<Vec<FieldRef>> {
-        Ok(vec![Arc::new(Field::new(
-            format_state_name(args.name, self.name()),
-            args.return_field.data_type().clone(),
-            true,
-        ))])
+        Ok(collect_state_fields(self.name(), &args))
     }
 
     fn accumulator(&self, acc_args: AccumulatorArgs) -> DFResult<Box<dyn Accumulator>> {
-        let item = list_item(acc_args.return_field.data_type())?;
-        Ok(Box::new(RelabelledList {
-            inner: self.inner.accumulator(acc_args)?,
-            item,
-        }))
+        relabelled(&self.inner, acc_args)
     }
 
     fn default_value(&self, data_type: &DataType) -> DFResult<ScalarValue> {
-        let item = list_item(data_type)?;
-        Ok(ScalarValue::List(Arc::new(ListArray::new(
-            Arc::clone(&item),
-            OffsetBuffer::from_lengths([0]),
-            new_empty_array(item.data_type()),
-            None,
-        ))))
+        collect_default_value(&self.inner, data_type)
     }
 
     fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
@@ -153,37 +135,19 @@ impl AggregateUDFImpl for CometCollectSet {
     }
 
     fn return_field(&self, arg_fields: &[FieldRef]) -> DFResult<FieldRef> {
-        Ok(Arc::new(Field::new(
-            self.name(),
-            DataType::List(item_field(&arg_fields[0])),
-            true,
-        )))
+        Ok(collect_return_field(self.name(), arg_fields))
     }
 
     fn state_fields(&self, args: StateFieldsArgs) -> DFResult<Vec<FieldRef>> {
-        Ok(vec![Arc::new(Field::new(
-            format_state_name(args.name, self.name()),
-            args.return_field.data_type().clone(),
-            true,
-        ))])
+        Ok(collect_state_fields(self.name(), &args))
     }
 
     fn accumulator(&self, acc_args: AccumulatorArgs) -> DFResult<Box<dyn Accumulator>> {
-        let item = list_item(acc_args.return_field.data_type())?;
-        Ok(Box::new(RelabelledList {
-            inner: self.inner.accumulator(acc_args)?,
-            item,
-        }))
+        relabelled(&self.inner, acc_args)
     }
 
     fn default_value(&self, data_type: &DataType) -> DFResult<ScalarValue> {
-        let item = list_item(data_type)?;
-        Ok(ScalarValue::List(Arc::new(ListArray::new(
-            Arc::clone(&item),
-            OffsetBuffer::from_lengths([0]),
-            new_empty_array(item.data_type()),
-            None,
-        ))))
+        collect_default_value(&self.inner, data_type)
     }
 
     fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
@@ -215,7 +179,51 @@ fn coerce(array: &ArrayRef, datatype: &DataType) -> DFResult<ArrayRef> {
 /// included, under the list item name. Spark's element type is always nullable, and the group's
 /// own list entry is never null.
 fn item_field(value: &Field) -> FieldRef {
-    Arc::new(value.clone().with_name("item").with_nullable(true))
+    Arc::new(
+        value
+            .clone()
+            .with_name(Field::LIST_FIELD_DEFAULT_NAME)
+            .with_nullable(true),
+    )
+}
+
+/// The field `collect_list` / `collect_set` declares: a list of [`item_field`] over its argument.
+fn collect_return_field(name: &str, arg_fields: &[FieldRef]) -> FieldRef {
+    Arc::new(Field::new(
+        name,
+        DataType::List(item_field(&arg_fields[0])),
+        true,
+    ))
+}
+
+/// The one state of `collect_list` / `collect_set`: the declared list, under the state name.
+fn collect_state_fields(name: &str, args: &StateFieldsArgs) -> Vec<FieldRef> {
+    vec![Arc::new(Field::new(
+        format_state_name(args.name, name),
+        args.return_field.data_type().clone(),
+        true,
+    ))]
+}
+
+/// `datafusion_spark`'s ungrouped accumulator for `inner`, its lists relabelled with the item
+/// the plan declares.
+fn relabelled(
+    inner: &impl AggregateUDFImpl,
+    acc_args: AccumulatorArgs,
+) -> DFResult<Box<dyn Accumulator>> {
+    let item = list_item(acc_args.return_field.data_type())?;
+    Ok(Box::new(RelabelledList {
+        inner: inner.accumulator(acc_args)?,
+        item,
+    }))
+}
+
+/// `inner`'s default, an empty list, under the declared item.
+fn collect_default_value(
+    inner: &impl AggregateUDFImpl,
+    data_type: &DataType,
+) -> DFResult<ScalarValue> {
+    relabel(inner.default_value(data_type)?, &list_item(data_type)?)
 }
 
 /// Gives the lists `datafusion_spark`'s accumulator produces the item field the plan declares.
@@ -231,12 +239,17 @@ fn relabel(value: ScalarValue, item: &FieldRef) -> DFResult<ScalarValue> {
             let (_, offsets, values, nulls) = Arc::unwrap_or_clone(list).into_parts();
             // The values keep their own type: nested nullability is normalized by the planner
             // before it reaches the accumulator, and a list cannot be built over values of
-            // another type.
-            let item = Arc::new(
-                item.as_ref()
-                    .clone()
-                    .with_data_type(values.data_type().clone()),
-            );
+            // another type. A window frame evaluates once per row, so the declared item is
+            // shared rather than rebuilt when the types already agree.
+            let item = if values.data_type() == item.data_type() {
+                Arc::clone(item)
+            } else {
+                Arc::new(
+                    item.as_ref()
+                        .clone()
+                        .with_data_type(values.data_type().clone()),
+                )
+            };
             Ok(ScalarValue::List(Arc::new(ListArray::try_new(
                 item, offsets, values, nulls,
             )?)))
@@ -958,7 +971,8 @@ impl RowIndex {
 mod tests {
     use super::*;
     use arrow::array::{
-        BinaryArray, Int32Array, Int32Builder, ListBuilder, StringArray, StringBuilder, StructArray,
+        BinaryArray, Float64Array, Int32Array, Int32Builder, ListBuilder, StringArray,
+        StringBuilder, StructArray,
     };
     use arrow::datatypes::{Fields, Int32Type, Schema};
     use datafusion::physical_expr::expressions::Column;
@@ -1027,13 +1041,37 @@ mod tests {
         CollectSetGroupsAccumulator::try_new(untagged(DataType::Int32)).unwrap()
     }
 
-    fn tagged_value() -> (FieldRef, HashMap<String, String>) {
-        let tag = HashMap::from([(
-            "ARROW:extension:name".to_string(),
-            "geoarrow.wkb".to_string(),
-        )]);
-        let value = Arc::new(Field::new("g", DataType::Binary, false).with_metadata(tag.clone()));
-        (value, tag)
+    /// Extension-tagged values of a non-nested and a nested type, with three rows of each: a WKB
+    /// geometry, and a GeoArrow point, whose tag sits on the struct field itself.
+    fn tagged_values() -> Vec<(FieldRef, ArrayRef, HashMap<String, String>)> {
+        let tag =
+            |name: &str| HashMap::from([("ARROW:extension:name".to_string(), name.to_string())]);
+        let xy = Fields::from(vec![
+            Field::new("x", DataType::Float64, false),
+            Field::new("y", DataType::Float64, false),
+        ]);
+        let coordinates = || Arc::new(Float64Array::from(vec![1.0, 1.0, 2.0])) as ArrayRef;
+        vec![
+            (
+                Arc::new(
+                    Field::new("g", DataType::Binary, false).with_metadata(tag("geoarrow.wkb")),
+                ),
+                Arc::new(BinaryArray::from_vec(vec![b"a", b"a", b"b"])),
+                tag("geoarrow.wkb"),
+            ),
+            (
+                Arc::new(
+                    Field::new("p", DataType::Struct(xy.clone()), false)
+                        .with_metadata(tag("geoarrow.point")),
+                ),
+                Arc::new(StructArray::new(
+                    xy,
+                    vec![coordinates(), coordinates()],
+                    None,
+                )),
+                tag("geoarrow.point"),
+            ),
+        ]
     }
 
     fn udfs() -> [(Box<dyn AggregateUDFImpl>, &'static str); 2] {
@@ -1045,81 +1083,83 @@ mod tests {
 
     #[test]
     fn declared_fields_keep_item_metadata() -> DFResult<()> {
-        let (value, tag) = tagged_value();
-        for (udf, name) in udfs() {
-            let field = udf.return_field(&[Arc::clone(&value)])?;
-            assert_eq!(field.name(), name);
-            assert!(field.is_nullable());
-            let DataType::List(item) = field.data_type() else {
-                panic!("expected a list, got {}", field.data_type());
-            };
-            assert_eq!(item.name(), "item");
-            assert_eq!(item.data_type(), &DataType::Binary);
-            assert!(item.is_nullable());
-            assert_eq!(item.metadata(), &tag);
+        for (value, _, tag) in tagged_values() {
+            for (udf, name) in udfs() {
+                let field = udf.return_field(&[Arc::clone(&value)])?;
+                assert_eq!(field.name(), name);
+                assert!(field.is_nullable());
+                let DataType::List(item) = field.data_type() else {
+                    panic!("expected a list, got {}", field.data_type());
+                };
+                assert_eq!(item.name(), "item");
+                assert_eq!(item.data_type(), value.data_type());
+                assert!(item.is_nullable());
+                assert_eq!(item.metadata(), &tag);
 
-            let state = udf.state_fields(StateFieldsArgs {
-                name,
-                input_fields: &[Arc::clone(&value)],
-                return_field: Arc::clone(&field),
-                ordering_fields: &[],
-                is_distinct: false,
-            })?;
-            assert_eq!(state.len(), 1);
-            assert_eq!(state[0].data_type(), field.data_type());
+                let state = udf.state_fields(StateFieldsArgs {
+                    name,
+                    input_fields: &[Arc::clone(&value)],
+                    return_field: Arc::clone(&field),
+                    ordering_fields: &[],
+                    is_distinct: false,
+                })?;
+                assert_eq!(state.len(), 1);
+                assert_eq!(state[0].data_type(), field.data_type());
 
-            let ScalarValue::List(empty) = udf.default_value(field.data_type())? else {
-                panic!("expected a list scalar");
-            };
-            assert_eq!(empty.data_type(), field.data_type());
-            assert_eq!(empty.len(), 1);
-            assert_eq!(empty.value(0).len(), 0);
+                let ScalarValue::List(empty) = udf.default_value(field.data_type())? else {
+                    panic!("expected a list scalar");
+                };
+                assert_eq!(empty.data_type(), field.data_type());
+                assert_eq!(empty.len(), 1);
+                assert!(empty.is_valid(0), "the default is an empty list, not NULL");
+                assert_eq!(empty.value(0).len(), 0);
+            }
         }
         Ok(())
     }
 
     #[test]
     fn accumulators_produce_the_declared_list_type() -> DFResult<()> {
-        let (value, _) = tagged_value();
-        let schema = Schema::new(vec![value.as_ref().clone()]);
-        let exprs: Vec<Arc<dyn PhysicalExpr>> = vec![Arc::new(Column::new("g", 0))];
-        let input: ArrayRef = Arc::new(BinaryArray::from_vec(vec![b"a", b"a", b"b"]));
-        for (udf, name) in udfs() {
-            let field = udf.return_field(&[Arc::clone(&value)])?;
-            let args = || AccumulatorArgs {
-                return_field: Arc::clone(&field),
-                schema: &schema,
-                expr_fields: std::slice::from_ref(&value),
-                ignore_nulls: false,
-                order_bys: &[],
-                is_reversed: false,
-                name,
-                is_distinct: false,
-                exprs: &exprs,
-            };
+        for (value, input, _) in tagged_values() {
+            let schema = Schema::new(vec![value.as_ref().clone()]);
+            let exprs: Vec<Arc<dyn PhysicalExpr>> = vec![Arc::new(Column::new(value.name(), 0))];
+            for (udf, name) in udfs() {
+                let field = udf.return_field(&[Arc::clone(&value)])?;
+                let args = || AccumulatorArgs {
+                    return_field: Arc::clone(&field),
+                    schema: &schema,
+                    expr_fields: std::slice::from_ref(&value),
+                    ignore_nulls: false,
+                    order_bys: &[],
+                    is_reversed: false,
+                    name,
+                    is_distinct: false,
+                    exprs: &exprs,
+                };
 
-            let mut grouped = udf.create_groups_accumulator(args())?;
-            grouped.update_batch(&[Arc::clone(&input)], &[0, 0, 1], None, 2)?;
-            assert_eq!(
-                grouped.state(EmitTo::All)?[0].data_type(),
-                field.data_type()
-            );
-            grouped.update_batch(&[Arc::clone(&input)], &[0, 0, 1], None, 2)?;
-            assert_eq!(
-                grouped.evaluate(EmitTo::All)?.data_type(),
-                field.data_type()
-            );
+                let mut grouped = udf.create_groups_accumulator(args())?;
+                grouped.update_batch(&[Arc::clone(&input)], &[0, 0, 1], None, 2)?;
+                assert_eq!(
+                    grouped.state(EmitTo::All)?[0].data_type(),
+                    field.data_type()
+                );
+                grouped.update_batch(&[Arc::clone(&input)], &[0, 0, 1], None, 2)?;
+                assert_eq!(
+                    grouped.evaluate(EmitTo::All)?.data_type(),
+                    field.data_type()
+                );
 
-            let mut acc = udf.accumulator(args())?;
-            acc.update_batch(&[Arc::clone(&input)])?;
-            let ScalarValue::List(state) = acc.state()?.remove(0) else {
-                panic!("expected a list state");
-            };
-            assert_eq!(state.data_type(), field.data_type());
-            let ScalarValue::List(list) = acc.evaluate()? else {
-                panic!("expected a list result");
-            };
-            assert_eq!(list.data_type(), field.data_type());
+                let mut acc = udf.accumulator(args())?;
+                acc.update_batch(&[Arc::clone(&input)])?;
+                let ScalarValue::List(state) = acc.state()?.remove(0) else {
+                    panic!("expected a list state");
+                };
+                assert_eq!(state.data_type(), field.data_type());
+                let ScalarValue::List(list) = acc.evaluate()? else {
+                    panic!("expected a list result");
+                };
+                assert_eq!(list.data_type(), field.data_type());
+            }
         }
         Ok(())
     }
