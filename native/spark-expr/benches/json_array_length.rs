@@ -16,8 +16,10 @@
 // under the License.
 
 //! Benchmark for `json_array_length` from `datafusion-spark`, a `ScalarUDFImpl`
-//! that parses each JSON string and returns the top-level array length. Varied
-//! array sizes and some non-array / malformed inputs exercise the parse path.
+//! that parses each JSON string and returns the top-level array length. The
+//! kernel is upstream, so this guards against regressions in the version Comet
+//! pins. Varied array sizes and some non-array / malformed inputs exercise the
+//! parse path.
 
 use arrow::datatypes::{DataType, Field};
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};

@@ -27,7 +27,11 @@
 query
 SELECT json_array_length("[{'key':'value'}]")
 
--- trailing content: likewise handled compatibly by the default path.
+-- unescaped control character (a raw tab): Spark accepts it, the native path returns NULL.
+query
+SELECT json_array_length(concat('["a', char(9), 'b"]'))
+
+-- trailing content is ignored
 query
 SELECT json_array_length('[1,2,3] trailing')
 
