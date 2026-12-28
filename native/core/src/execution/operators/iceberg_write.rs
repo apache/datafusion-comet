@@ -5950,7 +5950,7 @@ mod tests {
             // strands it. Dropping it there is the cancellation.
             let waker = futures::task::noop_waker();
             let mut cx = Context::from_waker(&waker);
-            let mut fut = Box::pin(guard.abort());
+            let mut fut = std::pin::pin!(guard.abort());
             assert!(
                 fut.as_mut().poll(&mut cx).is_pending(),
                 "expected the deletes to yield so the abort can be cancelled mid-flight"

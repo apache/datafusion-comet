@@ -89,6 +89,44 @@ impl<O: OffsetSizeTrait> MatchOperation<O> for SparkArrayPositionFunc {
     }
 }
 
+/// Returns the 1-based position of the first matching element, or 0 if none matches.
+#[derive(Debug, Hash, Eq, PartialEq)]
+pub struct SparkArrayPositionFunc {
+    signature: Signature,
+}
+
+impl Default for SparkArrayPositionFunc {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SparkArrayPositionFunc {
+    pub fn new() -> Self {
+        Self {
+            signature: Signature::new(TypeSignature::Any(2), Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for SparkArrayPositionFunc {
+    fn name(&self) -> &str {
+        "spark_array_position"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Int64)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        invoke_match(self, args, array_position)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,43 +220,5 @@ mod tests {
         let empty_struct = StructArray::new_empty_fields(1, None);
         assert!(position(&array, &ColumnarValue::Array(Arc::new(empty_struct))).is_err());
         Ok(())
-    }
-}
-
-/// Returns the 1-based position of the first matching element, or 0 if none matches.
-#[derive(Debug, Hash, Eq, PartialEq)]
-pub struct SparkArrayPositionFunc {
-    signature: Signature,
-}
-
-impl Default for SparkArrayPositionFunc {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SparkArrayPositionFunc {
-    pub fn new() -> Self {
-        Self {
-            signature: Signature::new(TypeSignature::Any(2), Volatility::Immutable),
-        }
-    }
-}
-
-impl ScalarUDFImpl for SparkArrayPositionFunc {
-    fn name(&self) -> &str {
-        "spark_array_position"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Int64)
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        invoke_match(self, args, array_position)
     }
 }
