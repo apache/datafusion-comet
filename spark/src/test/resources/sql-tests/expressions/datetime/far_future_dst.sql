@@ -19,7 +19,7 @@
 -- table compiled into native code ends in 2099.
 -- https://github.com/apache/datafusion-comet/issues/6816
 
--- ConfigMatrix: spark.sql.session.timeZone=America/Los_Angeles,Europe/Berlin,Australia/Sydney
+-- ConfigMatrix: spark.sql.session.timeZone=America/Los_Angeles,Europe/Berlin,Australia/Sydney,Australia/Lord_Howe,Etc/UTC
 -- Config: spark.comet.expression.TruncTimestamp.allowIncompatible=true
 -- Config: spark.comet.expression.FromUTCTimestamp.allowIncompatible=true
 -- Config: spark.comet.expression.ToUTCTimestamp.allowIncompatible=true
@@ -54,7 +54,8 @@ statement
 INSERT INTO test_far_future_dst(ts) VALUES
   (TIMESTAMP'2100-11-07 09:30:00Z'), (TIMESTAMP'2300-11-04 09:30:00Z'),
   (TIMESTAMP'2100-10-31 01:30:00Z'), (TIMESTAMP'2300-10-28 01:30:00Z'),
-  (TIMESTAMP'2100-04-03 16:30:00Z'), (TIMESTAMP'2300-03-31 16:30:00Z')
+  (TIMESTAMP'2100-04-03 16:30:00Z'), (TIMESTAMP'2300-03-31 16:30:00Z'),
+  (TIMESTAMP'2100-04-03 15:15:00Z'), (TIMESTAMP'2300-03-31 15:15:00Z')
 
 query expect_native(hour,minute,second,cast)
 SELECT hour(ts), minute(ts), second(ts), CAST(ts AS STRING), CAST(ts AS DATE), CAST(ts AS TIMESTAMP_NTZ) FROM test_far_future_dst

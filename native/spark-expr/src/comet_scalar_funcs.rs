@@ -389,7 +389,7 @@ fn all_scalar_functions() -> Vec<Arc<ScalarUDF>> {
         Arc::new(ScalarUDF::new_from_impl(SparkNextDay::default())),
         Arc::new(ScalarUDF::new_from_impl(SparkSecondsToTimestamp::default())),
         Arc::new(ScalarUDF::new_from_impl(SparkSizeFunc::default())),
-        // Override datafusion-spark's functions to keep applying DST after 2099.
+        // Wrap datafusion-spark's functions to keep applying DST after 2099.
         Arc::new(ScalarUDF::new_from_impl(SparkUtcTimestamp::from_utc())),
         Arc::new(ScalarUDF::new_from_impl(SparkUtcTimestamp::to_utc())),
         Arc::new(ScalarUDF::new_from_impl(JsonArrayLength::default())),

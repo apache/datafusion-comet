@@ -25,15 +25,16 @@ import org.apache.spark.sql.types.TimestampNTZType
 
 import org.apache.comet.serde.QueryPlanSerde.{exprToProtoInternal, scalarFunctionExprToProto}
 
-// TODO: DataFusion supports only -8334601211038 <= sec <= 8210266876799
-// https://github.com/apache/datafusion/issues/16594
+// TODO: Spark formats every `sec`, Comet does not. `seconds_to_timestamp` raises `long overflow`
+// past about +/-9.2e12, where Spark wraps around, and the cast to TIMESTAMP_NTZ fails when the
+// instant or its local time is outside chrono's years -262143 to 262142.
 object CometFromUnixTime extends CometExpressionSerde[FromUnixTime] with CodegenDispatchFallback {
 
-  // Applies even to the default format: Comet executes natively but DataFusion's valid timestamp
-  // range differs from Spark, so results can differ outside that range.
+  // Applies even to the default format, which Comet executes natively.
   private val timestampRangeReason =
-    "DataFusion's valid timestamp range differs from Spark" +
-      " (https://github.com/apache/datafusion/issues/16594)"
+    "Comet raises an error for some values that Spark formats: timestamps whose UTC or " +
+      "session-local year is outside -262143 to 262142, and seconds beyond about +/-9.2e12, " +
+      "which overflow 64-bit microseconds and wrap around in Spark"
 
   // The native (DataFusion) path covers only the default pattern; documented as an unsupported
   // limitation of that path rather than an incompatibility (see #4575).
