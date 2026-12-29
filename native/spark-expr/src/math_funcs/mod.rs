@@ -16,6 +16,7 @@
 // under the License.
 
 pub(crate) mod abs;
+mod bit_get;
 mod ceil_floor;
 pub(crate) mod checked_arithmetic;
 mod checked_binary_expr;
@@ -35,6 +36,7 @@ mod utils;
 mod wide_decimal_binary_expr;
 
 pub use abs::abs;
+pub use bit_get::SparkBitGet;
 pub use ceil_floor::{spark_ceil, spark_floor};
 pub use checked_arithmetic::{checked_add, checked_div, checked_mul, checked_sub};
 pub use checked_binary_expr::CheckedBinaryExpr;

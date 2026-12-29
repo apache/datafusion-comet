@@ -216,6 +216,9 @@ pub enum SparkError {
         group_index: i32,
     },
 
+    #[error("[INVALID_PARAMETER_VALUE.BIT_POSITION_RANGE] The value of parameter(s) `pos` in `bit_get` is invalid: expects an integer value in [0, {bit_width}), but got {position}.")]
+    BitPositionOutOfRange { position: i32, bit_width: i32 },
+
     #[error("[INVALID_URL] The url is invalid: {url}. If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error.")]
     InvalidUrl { url: String },
 
@@ -401,6 +404,7 @@ impl SparkError {
             SparkError::UnexpectedPositiveValue { .. } => "UnexpectedPositiveValue",
             SparkError::UnexpectedNegativeValue { .. } => "UnexpectedNegativeValue",
             SparkError::InvalidRegexGroupIndex { .. } => "InvalidRegexGroupIndex",
+            SparkError::BitPositionOutOfRange { .. } => "BitPositionOutOfRange",
             SparkError::InvalidUrl { .. } => "InvalidUrl",
             SparkError::DatatypeCannotOrder { .. } => "DatatypeCannotOrder",
             SparkError::ScalarSubqueryTooManyRows => "ScalarSubqueryTooManyRows",
@@ -587,6 +591,15 @@ impl SparkError {
                 serde_json::json!({
                     "message": message,
                     "suggestedFunc": suggested_func,
+                })
+            }
+            SparkError::BitPositionOutOfRange {
+                position,
+                bit_width,
+            } => {
+                serde_json::json!({
+                    "position": position,
+                    "bitWidth": bit_width,
                 })
             }
             SparkError::IllegalDayOfWeek { input } => {
@@ -785,6 +798,7 @@ impl SparkError {
             | SparkError::InvalidUrl { .. }
             | SparkError::InvalidUtf8String { .. }
             | SparkError::IllegalDayOfWeek { .. }
+            | SparkError::BitPositionOutOfRange { .. }
             | SparkError::SequenceIllegalBoundaries { .. } => {
                 "org/apache/spark/SparkIllegalArgumentException"
             }
@@ -895,6 +909,10 @@ impl SparkError {
             // Function parameter errors
             SparkError::UnexpectedPositiveValue { .. } => Some("UNEXPECTED_POSITIVE_VALUE"),
             SparkError::UnexpectedNegativeValue { .. } => Some("UNEXPECTED_NEGATIVE_VALUE"),
+
+            SparkError::BitPositionOutOfRange { .. } => {
+                Some("INVALID_PARAMETER_VALUE.BIT_POSITION_RANGE")
+            }
 
             // Regex errors
             SparkError::InvalidRegexGroupIndex { .. } => Some("INVALID_PARAMETER_VALUE"),

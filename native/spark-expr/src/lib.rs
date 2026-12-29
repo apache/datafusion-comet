@@ -102,7 +102,7 @@ pub use math_funcs::{
     spark_decimal_div, spark_decimal_integral_div, spark_floor, spark_log, spark_make_decimal,
     spark_modulo, spark_pow, spark_round, spark_signum, spark_sqrt, spark_unhex,
     spark_unscaled_value, CheckOverflow, CheckedBinaryExpr, DecimalRescaleCheckOverflow,
-    NegativeExpr, SparkGreatestLeast, WideDecimalBinaryExpr, WideDecimalOp,
+    NegativeExpr, SparkBitGet, SparkGreatestLeast, WideDecimalBinaryExpr, WideDecimalOp,
 };
 pub use query_context::{create_query_context_map, QueryContext, QueryContextMap};
 pub use string_funcs::*;

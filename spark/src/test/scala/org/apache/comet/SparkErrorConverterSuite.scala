@@ -301,4 +301,30 @@ class SparkErrorConverterSuite extends AnyFunSuite {
     assertCastOverflowContains("DOUBLE", "1.5", "1.5")
     assertCastOverflowContains("DOUBLE", "1.5d", "1.5")
   }
+
+  test("BitPositionOutOfRange matches the exception of each Spark version") {
+    for ((position, reason) <- Seq(
+        -30 -> "is less than zero",
+        32 -> "exceeds the bit upper limit")) {
+      val error = SparkErrorConverter
+        .convertErrorType(
+          "BitPositionOutOfRange",
+          "INVALID_PARAMETER_VALUE.BIT_POSITION_RANGE",
+          Map("position" -> position, "bitWidth" -> 32),
+          Array.empty,
+          "")
+        .getOrElse(fail("Expected BitPositionOutOfRange to be converted"))
+      if (isSpark40Plus) {
+        assert(error.isInstanceOf[IllegalArgumentException])
+        val throwable = error.asInstanceOf[SparkThrowable]
+        assert(throwable.getErrorClass == "INVALID_PARAMETER_VALUE.BIT_POSITION_RANGE")
+        assert(throwable.getMessageParameters.get("functionName") == "`bit_get`")
+        assert(throwable.getMessageParameters.get("invalidValue") == position.toString)
+        assert(throwable.getMessageParameters.get("upper") == "32")
+      } else {
+        assert(error.getClass == classOf[IllegalArgumentException])
+        assert(error.getMessage == s"Invalid bit position: $position $reason")
+      }
+    }
+  }
 }

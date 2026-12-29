@@ -299,6 +299,12 @@ trait ShimSparkErrorConverter {
             params("groupCount").toString.toInt,
             params("groupIndex").toString.toInt))
 
+      case "BitPositionOutOfRange" =>
+        // Spark 3.5's BitwiseGetUtil.checkPosition throws a plain IllegalArgumentException.
+        val position = params("position").toString.toInt
+        val reason = if (position < 0) "is less than zero" else "exceeds the bit upper limit"
+        Some(new IllegalArgumentException(s"Invalid bit position: $position $reason"))
+
       case "InvalidUrl" =>
         Some(
           QueryExecutionErrors.invalidUrlError(
