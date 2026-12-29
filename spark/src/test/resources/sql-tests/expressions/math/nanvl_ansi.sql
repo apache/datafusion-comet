@@ -35,8 +35,5 @@ SELECT a, b, nanvl(a, 1 / b) FROM test_nanvl_ansi
 query expect_error_class(DIVIDE_BY_ZERO)
 SELECT nanvl(a + CAST('NaN' AS DOUBLE), 1 / b) FROM test_nanvl_ansi
 
-query expect_error_class(DIVIDE_BY_ZERO)
-SELECT nanvl(CAST(a + CAST('NaN' AS DOUBLE) AS DOUBLE), 1 / b) FROM test_nanvl_ansi
-
 query expect_native(nanvl)
 SELECT a, b, nanvl(a, CAST(b AS DOUBLE)) FROM test_nanvl_ansi

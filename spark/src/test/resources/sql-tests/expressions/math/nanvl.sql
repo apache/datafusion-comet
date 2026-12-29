@@ -29,10 +29,16 @@ SELECT a, b, nanvl(a, b) FROM test_nanvl
 query expect_native(nanvl)
 SELECT a, nanvl(a, 0.0D), nanvl(a, CAST(NULL AS DOUBLE)), nanvl(a, b * 2.0D) FROM test_nanvl
 
--- The CASE rewrite references the first argument twice, so one that is not a column keeps the
--- codegen dispatcher
+-- The CASE rewrite references the first argument twice, so one that is not a column or literal keeps
+-- the codegen dispatcher
 query expect_dispatch(nanvl)
-SELECT a, nanvl(CAST('NaN' AS DOUBLE), a), nanvl(a * 2.0D, b) FROM test_nanvl
+SELECT a, nanvl(a * 2.0D, b) FROM test_nanvl
+
+-- A literal first argument, or a cast of one that cannot fail, is free to repeat, so it takes the
+-- CASE too
+query expect_native(nanvl)
+SELECT a, nanvl(0.0D, a), nanvl(CAST('NaN' AS DOUBLE), a), nanvl(CAST(0.0 AS FLOAT), CAST(a AS FLOAT))
+FROM test_nanvl
 
 -- Spark draws a random number only for the rows whose first argument is NaN, so a
 -- nondeterministic second argument keeps the codegen dispatcher

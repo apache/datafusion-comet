@@ -19,7 +19,7 @@
 
 package org.apache.comet.serde
 
-import org.apache.spark.sql.catalyst.expressions.{Abs, Add, Atan2, Attribute, AttributeReference, BRound, CaseWhen, Cast, Ceil, CheckOverflow, Conv, Expression, Floor, Greatest, Hex, Hypot, IsNaN, Least, Literal, Log, Log10, Log1p, Log2, Logarithm, NaNvl, Pmod, Pow, Signum, Sqrt, UnaryLogExpression, UnaryPositive, Unhex, WidthBucket}
+import org.apache.spark.sql.catalyst.expressions.{Abs, Add, Atan2, Attribute, BRound, CaseWhen, Cast, Ceil, CheckOverflow, Conv, Expression, Floor, Greatest, Hex, Hypot, IsNaN, Least, Literal, Log, Log10, Log1p, Log2, Logarithm, NaNvl, Pmod, Pow, Signum, Sqrt, UnaryLogExpression, UnaryPositive, Unhex, WidthBucket}
 import org.apache.spark.sql.types.{DecimalType, DoubleType, NumericType}
 
 import org.apache.comet.serde.QueryPlanSerde.{exprToProtoInternal, scalarFunctionExprToProto, scalarFunctionExprToProtoWithReturnType, serializeDataType}
@@ -296,25 +296,25 @@ object CometHypot extends CometCodegenDispatch[Hypot]
  * a column, when it may evaluate `b` for every row with the same result. So a `b` that is costly
  * or can raise an error is safe.
  *
- * The rewrite references `a` twice, so it is used only when `a` is a column, possibly under a
- * cast. A nondeterministic `b` such as `rand()` also keeps the codegen dispatcher, because Spark
- * draws its values only for the rows it evaluates.
+ * The rewrite references `a` twice, so it is used only when `a` is a column or literal, possibly
+ * under a cast. A nondeterministic `b` such as `rand()` also keeps the codegen dispatcher,
+ * because Spark draws its values only for the rows it evaluates.
  */
 object CometNaNvl extends CometExpressionSerde[NaNvl] with CodegenDispatchFallback {
 
   private val unsupportedReason: String =
-    "A first argument that is not a column, or a nondeterministic second argument"
+    "A first argument that is not a column or literal, or a nondeterministic second argument"
 
   override def getUnsupportedReasons(): Seq[String] = Seq(unsupportedReason)
 
-  private def isColumn(expr: Expression): Boolean = expr match {
-    case _: AttributeReference => true
-    case c: Cast => c.child.isInstanceOf[AttributeReference] && QueryPlanSerde.cannotFail(c)
-    case _ => false
+  /** A literal or column read, possibly under a cast that cannot fail: free to repeat. */
+  private def isRepeatable(expr: Expression): Boolean = expr match {
+    case c: Cast => EvaluationOrder.isUnobservable(c.child) && QueryPlanSerde.cannotFail(c)
+    case e => EvaluationOrder.isUnobservable(e)
   }
 
   override def getSupportLevel(expr: NaNvl): SupportLevel =
-    if (isColumn(expr.left) && expr.right.deterministic) Compatible()
+    if (isRepeatable(expr.left) && expr.right.deterministic) Compatible()
     else Unsupported(Some(unsupportedReason))
 
   override def convert(
