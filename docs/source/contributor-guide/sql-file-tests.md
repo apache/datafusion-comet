@@ -144,9 +144,8 @@ value of that config before `ExcludeRules` and the default exclusion are added. 
 rules and rules Spark does not permit excluding fail the fixture rather than silently
 leaving the optimizer unchanged.
 
-Exclude `NullPropagation` when the test needs a NULL argument to reach an expression.
-Disabling ConstantFolding alone does not prevent Spark from replacing `abs(NULL)` with a
-NULL literal.
+To keep a NULL argument from being folded, see
+[NULL literals can be folded away](#null-literals-can-be-folded-away).
 
 #### `ConstantFolding`
 
@@ -258,8 +257,9 @@ Checks results with a numeric tolerance. Useful for floating-point functions whe
 differences are acceptable.
 
 The value is an absolute tolerance and must be greater than 0 and at most `1e-6`. It applies to
-`float` and `double` output columns. `NaN` matches only `NaN`, and an infinity matches only an
-infinity of the same sign.
+top-level `float` and `double` output columns. In those columns, `NaN` matches only `NaN`, and an
+infinity matches only an infinity of the same sign. Floating-point values inside an array, map or
+struct must match exactly.
 
 The comparison ignores the sign of zero (`+0.0` matches `-0.0`), so add a plain `query` for
 cases whose expected result is a signed zero. It also compares rows in the order each engine
@@ -466,10 +466,11 @@ SELECT concat_ws(',', 'hello', 'world')
 **Note on constant folding:** Normally Spark constant-folds all-literal expressions during
 planning, so Comet would never see them. However, `CometSqlFileTestSuite` automatically
 disables constant folding (by excluding `ConstantFolding` from the optimizer rules), so that
-rule does not remove all-literal expressions before Comet sees them. Other optimizer rules, such
-as `NullPropagation`, and Comet's own plan-time literal handling can still remove them, so an
-all-literal query is not guaranteed to exercise the expression in Comet. `ConstantFolding:
-enabled` opts out of the default exclusion for fixtures that deliberately test folded literals.
+rule does not remove all-literal expressions before Comet sees them. Other optimizer rules (see
+[NULL literals can be folded away](#null-literals-can-be-folded-away)) and Comet's own plan-time
+literal handling can still remove them, so an all-literal query is not guaranteed to exercise the
+expression in Comet. `ConstantFolding: enabled` opts out of the default exclusion for fixtures
+that deliberately test folded literals.
 
 #### Cover edge cases
 
@@ -547,14 +548,14 @@ expression that returns NULL for any NULL input, such as `ascii(NULL)` or
 NULL from a column, or add
 [`ExcludeRules`](#excluderules) for `org.apache.spark.sql.catalyst.optimizer.NullPropagation`.
 
-### Casts of literals run on the JVM
+### Casts of literals are evaluated at plan time
 
 Comet evaluates a cast of a literal while it serializes the plan, and passes the result to
 Rust as a literal. A query such as `SELECT CAST('1' AS INT)` therefore never runs a Rust cast
 kernel, although `query expect_native(cast)` still passes on it. To test a cast, read its input
 from a Parquet table.
 
-### Expressions over inline `VALUES` are folded
+### Projections and filters over inline `VALUES` are folded
 
 Spark's `ConvertToLocalRelation` rule evaluates a projection or filter over inline data during
 optimization, in both the Spark and Comet runs. In
