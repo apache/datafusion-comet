@@ -46,14 +46,14 @@ use super::filter::{
     Extra, OuterRows, PairFilter, PairRun, PendingPairs, Track, GROUP_TRACKER, NO_TRACKER,
     ROWS_COMPLETE,
 };
-use super::stream::{HeldBatch, MemTracker, Tracked};
+use super::stream::{HeldBatch, MemTracker, Side, Tracked};
 
 /// The slot of a reference to no row: the output takes nulls for that side.
 const NULL_SLOT: u32 = u32::MAX;
 
 /// Most input batches one side of the output in progress keeps alive. Sparse matches spread
 /// over many input batches flush a smaller output batch instead of holding every batch.
-const MAX_SLOTS: usize = 8;
+pub(super) const MAX_SLOTS: usize = 8;
 
 /// The average run of gathered rows from one slot above which the output takes each run and
 /// concatenates instead of interleaving.
@@ -104,34 +104,16 @@ impl Run {
         }
     }
 
-    /// This run followed by `next`, as one run if they make one.
+    /// This run followed by `next`, as one repeated row if both are runs of the same row. The
+    /// pushes extend a range, a repeat or nulls before they get here.
     fn merge(self, next: Run) -> Option<Run> {
-        match (self, next) {
-            (
-                Run::Range { slot, start, len },
-                Run::Range {
-                    slot: next_slot,
-                    start: next_start,
-                    len: next_len,
-                },
-            ) if slot == next_slot && start + len == next_start => Some(Run::Range {
-                slot,
-                start,
-                len: len + next_len,
-            }),
-            (Run::Nulls { len }, Run::Nulls { len: next_len }) => Some(Run::Nulls {
-                len: len + next_len,
-            }),
-            _ => {
-                let (slot, row, len) = self.one_row()?;
-                let (next_slot, next_row, next_len) = next.one_row()?;
-                (slot == next_slot && row == next_row).then_some(Run::Repeat {
-                    slot,
-                    row,
-                    len: len + next_len,
-                })
-            }
-        }
+        let (slot, row, len) = self.one_row()?;
+        let (next_slot, next_row, next_len) = next.one_row()?;
+        (slot == next_slot && row == next_row).then_some(Run::Repeat {
+            slot,
+            row,
+            len: len + next_len,
+        })
     }
 
     /// Appends the rows as `take` indices into their slot, 0 for nulls.
@@ -143,7 +125,6 @@ impl Run {
         }
     }
 
-    /// Appends the rows as references.
     fn extend_refs(&self, slots: &mut Vec<u32>, rows: &mut Vec<u32>) {
         let slot = self.slot().map_or(NULL_SLOT, |s| s as u32);
         slots.extend(std::iter::repeat_n(slot, self.len()));
@@ -154,10 +135,12 @@ impl Run {
 /// The rows of one side of the output in progress.
 enum Rows {
     Runs(Vec<Run>),
-    /// The slot and row of each output row, `NULL_SLOT` for a null row.
+    /// The slot and row of each output row, `NULL_SLOT` for a null row, and the emptied run buffer,
+    /// which the next batch records its runs into.
     Refs {
         slots: Vec<u32>,
         rows: Vec<u32>,
+        runs: Vec<Run>,
     },
 }
 
@@ -165,7 +148,7 @@ enum Rows {
 /// join holds of that side, or `None` when it emits every column it holds.
 pub(super) struct SideColumns {
     pub schema: SchemaRef,
-    pub columns: Option<Vec<usize>>,
+    pub emit: Option<Vec<usize>>,
 }
 
 /// One side of the output in progress.
@@ -177,7 +160,7 @@ struct SideOutput {
     /// One row of nulls in this side's schema, as the interleave source of null rows.
     null_row: Option<Vec<ArrayRef>>,
     schema: SchemaRef,
-    columns: Option<Vec<usize>>,
+    emit: Option<Vec<usize>>,
     batch_size: usize,
 }
 
@@ -205,12 +188,13 @@ fn find_or_add_slot(slots: &mut Vec<Arc<HeldBatch>>, batch: &Arc<HeldBatch>) -> 
 }
 
 /// The rows of `runs` of `sources` as one array of `n` rows: copied when the runs are long enough,
-/// gathered otherwise. The runs have no nulls.
+/// gathered otherwise, with the gather of `runs` built once into `gather`. The runs have no nulls.
 pub(super) fn materialize_runs(
     sources: &[&ArrayRef],
     runs: &[Run],
     n: usize,
     data_type: &DataType,
+    gather: &mut Option<Gather>,
 ) -> Result<ArrayRef> {
     if let [Run::Range { slot, start, len }] = runs {
         return Ok(sources[*slot as usize].slice(*start as usize, *len as usize));
@@ -220,7 +204,9 @@ pub(super) fn materialize_runs(
             return Ok(column);
         }
     }
-    Gather::from_runs(runs, n, sources.len()).column(sources, None, data_type)
+    gather
+        .get_or_insert_with(|| Gather::from_runs(runs, n, sources.len()))
+        .column(sources, None, data_type)
 }
 
 impl SideOutput {
@@ -231,12 +217,11 @@ impl SideOutput {
             num_rows: 0,
             null_row: None,
             schema: side.schema,
-            columns: side.columns,
+            emit: side.emit,
             batch_size,
         }
     }
 
-    /// Returns the slot of `batch`, or `None` if adding it would exceed `MAX_SLOTS`.
     #[inline]
     fn slot_of(&mut self, batch: &Arc<HeldBatch>) -> Option<u32> {
         slot_of(&mut self.slots, batch)
@@ -244,11 +229,11 @@ impl SideOutput {
 
     /// The index in the held batches of output column `column`.
     fn held_column(&self, column: usize) -> usize {
-        self.columns.as_ref().map_or(column, |c| c[column])
+        self.emit.as_ref().map_or(column, |c| c[column])
     }
 
     /// Appends rows `rows` of `slot`. Extending the last run, or appending references once the
-    /// side has switched to them, skips the general merge.
+    /// side has switched to them, skips [`Self::push_run`].
     fn push_range(&mut self, slot: u32, rows: Range<usize>) {
         let n = rows.len();
         if n == 0 {
@@ -257,7 +242,7 @@ impl SideOutput {
         self.num_rows += n;
         let (start, len) = (rows.start as u32, n as u32);
         match &mut self.rows {
-            Rows::Refs { slots, rows } => {
+            Rows::Refs { slots, rows, .. } => {
                 slots.extend(std::iter::repeat_n(slot, n));
                 rows.extend(start..start + len);
             }
@@ -285,7 +270,7 @@ impl SideOutput {
         self.num_rows += n;
         let row = row as u32;
         match &mut self.rows {
-            Rows::Refs { slots, rows } => {
+            Rows::Refs { slots, rows, .. } => {
                 slots.extend(std::iter::repeat_n(slot, n));
                 rows.extend(std::iter::repeat_n(row, n));
             }
@@ -310,7 +295,7 @@ impl SideOutput {
         }
         self.num_rows += n;
         match &mut self.rows {
-            Rows::Refs { slots, rows } => {
+            Rows::Refs { slots, rows, .. } => {
                 slots.extend(std::iter::repeat_n(NULL_SLOT, n));
                 rows.extend(std::iter::repeat_n(0, n));
             }
@@ -323,20 +308,13 @@ impl SideOutput {
 
     /// Appends the rows `rows` of the slots `slot_map[slots[i]]`, as references.
     fn push_refs(&mut self, slots: &[u32], slot_map: &[u32], rows: &[u32]) {
-        if let Rows::Runs(runs) = &self.rows {
-            let mut ref_slots = Vec::with_capacity(self.batch_size);
-            let mut ref_rows = Vec::with_capacity(self.batch_size);
-            for run in runs {
-                run.extend_refs(&mut ref_slots, &mut ref_rows);
-            }
-            self.rows = Rows::Refs {
-                slots: ref_slots,
-                rows: ref_rows,
-            };
+        if matches!(self.rows, Rows::Runs(_)) {
+            self.switch_to_refs();
         }
         let Rows::Refs {
             slots: ref_slots,
             rows: ref_rows,
+            ..
         } = &mut self.rows
         else {
             unreachable!("the side records references");
@@ -360,26 +338,36 @@ impl SideOutput {
             None => runs.push(run),
         }
         if runs.len() >= MIN_RUNS_TO_DECIDE && self.num_rows < runs.len() * MIN_COPIED_RUN_LEN {
-            let mut slots = Vec::with_capacity(self.batch_size);
-            let mut rows = Vec::with_capacity(self.batch_size);
-            for run in runs.iter() {
-                run.extend_refs(&mut slots, &mut rows);
-            }
-            self.rows = Rows::Refs { slots, rows };
+            self.switch_to_refs();
         }
+    }
+
+    /// Records the rows of the batch in progress as references from now on.
+    #[cold]
+    fn switch_to_refs(&mut self) {
+        let Rows::Runs(runs) = &mut self.rows else {
+            unreachable!("the side records runs");
+        };
+        let mut slots = Vec::with_capacity(self.batch_size);
+        let mut rows = Vec::with_capacity(self.batch_size);
+        for run in runs.iter() {
+            run.extend_refs(&mut slots, &mut rows);
+        }
+        let mut runs = std::mem::take(runs);
+        runs.clear();
+        self.rows = Rows::Refs { slots, rows, runs };
     }
 
     fn take_columns(&mut self) -> Result<Vec<ArrayRef>> {
         let columns = match std::mem::replace(&mut self.rows, Rows::Runs(Vec::new())) {
             Rows::Runs(mut runs) => {
                 let columns = self.run_columns(&runs)?;
-                // The next batch records its runs into the same buffer.
                 runs.clear();
                 self.rows = Rows::Runs(runs);
                 columns
             }
-            Rows::Refs { slots, rows } => {
-                self.rows = Rows::Runs(Vec::with_capacity(MIN_RUNS_TO_DECIDE));
+            Rows::Refs { slots, rows, runs } => {
+                self.rows = Rows::Runs(runs);
                 let gather = Gather::from_refs(slots, rows, self.slots.len());
                 (0..self.schema.fields().len())
                     .map(|c| self.gather(&gather, c))
@@ -457,20 +445,27 @@ fn first_slot(mask: u32) -> usize {
     }
 }
 
-/// The rows of a run of one source batch, for [`Gather::Runs`].
-enum RunRows {
-    Slice(usize, usize),
-    Take(UInt32Array),
+/// The rows of a run of one source batch, or of nulls, for [`Gather::Runs`].
+pub(super) enum RunRows {
+    Slice {
+        slot: usize,
+        start: usize,
+        len: usize,
+    },
+    Take {
+        slot: usize,
+        indices: UInt32Array,
+    },
     Nulls(usize),
 }
 
 /// How the columns that are not copied gather their rows.
-enum Gather {
+pub(super) enum Gather {
     /// One source batch: `take` with these indices, null where a row has no source.
     Take { slot: usize, indices: UInt32Array },
     /// Several source batches in long runs of one batch each: each run sliced or taken from its
     /// batch, then concatenated.
-    Runs(Vec<(Option<usize>, RunRows)>),
+    Runs(Vec<RunRows>),
     /// Several source batches: `interleave` with these `(source, row)` indices. When `nulls` is
     /// set, the source after the batches is a null row.
     Interleave {
@@ -509,23 +504,23 @@ impl Gather {
         if n >= MIN_RUN_ROWS * num_groups {
             return Gather::Runs(
                 groups
-                    .map(|group| {
-                        let slot = group[0].slot();
-                        let rows = match (slot, group) {
-                            (None, _) => RunRows::Nulls(group.iter().map(Run::len).sum()),
-                            (Some(_), [Run::Range { start, len, .. }]) => {
-                                RunRows::Slice(*start as usize, *len as usize)
+                    .map(|group| match (group[0].slot(), group) {
+                        (None, _) => RunRows::Nulls(group.iter().map(Run::len).sum()),
+                        (Some(slot), [Run::Range { start, len, .. }]) => RunRows::Slice {
+                            slot,
+                            start: *start as usize,
+                            len: *len as usize,
+                        },
+                        (Some(slot), _) => {
+                            let mut indices = Vec::with_capacity(group.iter().map(Run::len).sum());
+                            for run in group {
+                                run.extend_indices(&mut indices);
                             }
-                            (Some(_), _) => {
-                                let mut indices =
-                                    Vec::with_capacity(group.iter().map(Run::len).sum());
-                                for run in group {
-                                    run.extend_indices(&mut indices);
-                                }
-                                RunRows::Take(UInt32Array::from(indices))
+                            RunRows::Take {
+                                slot,
+                                indices: UInt32Array::from(indices),
                             }
-                        };
-                        (slot, rows)
+                        }
                     })
                     .collect(),
             );
@@ -560,6 +555,15 @@ impl Gather {
             }
         }
         if mask.count_ones() <= 1 {
+            // One range of one batch, as the streamed rows an outer join takes in bulk usually
+            // are, is a slice rather than a copy.
+            if !nulls && rows.windows(2).all(|w| w[0] + 1 == w[1]) {
+                return Gather::Runs(vec![RunRows::Slice {
+                    slot: first_slot(mask),
+                    start: rows[0] as usize,
+                    len: n,
+                }]);
+            }
             let validity = nulls.then(|| {
                 NullBuffer::new(BooleanBuffer::collect_bool(n, |i| slots[i] != NULL_SLOT))
             });
@@ -571,27 +575,33 @@ impl Gather {
         let groups = slots.chunk_by(|a, b| a == b);
         let num_groups = groups.clone().count();
         if n >= MIN_RUN_ROWS * num_groups {
+            // Each group takes its rows as a slice of the one buffer of rows.
+            let rows = ScalarBuffer::from(rows);
             let mut start = 0;
             return Gather::Runs(
                 groups
                     .map(|group| {
-                        let (slot, len) = (group[0], group.len());
-                        let run_rows = &rows[start..start + len];
+                        let (slot, len) = (group[0] as usize, group.len());
+                        let run_rows = rows.slice(start, len);
                         start += len;
                         let first = run_rows[0] as usize;
-                        if slot == NULL_SLOT {
-                            (None, RunRows::Nulls(len))
+                        if group[0] == NULL_SLOT {
+                            RunRows::Nulls(len)
                         } else if run_rows
                             .iter()
                             .enumerate()
                             .all(|(i, &r)| r as usize == first + i)
                         {
-                            (Some(slot as usize), RunRows::Slice(first, len))
+                            RunRows::Slice {
+                                slot,
+                                start: first,
+                                len,
+                            }
                         } else {
-                            (
-                                Some(slot as usize),
-                                RunRows::Take(UInt32Array::from(run_rows.to_vec())),
-                            )
+                            RunRows::Take {
+                                slot,
+                                indices: UInt32Array::new(run_rows, None),
+                            }
                         }
                     })
                     .collect(),
@@ -622,16 +632,15 @@ impl Gather {
             Gather::Runs(runs) => {
                 let parts = runs
                     .iter()
-                    .map(|(slot, rows)| -> Result<ArrayRef> {
-                        Ok(match (slot, rows) {
-                            (Some(s), RunRows::Slice(start, len)) => {
-                                sources[*s].slice(*start, *len)
+                    .map(|rows| -> Result<ArrayRef> {
+                        Ok(match rows {
+                            RunRows::Slice { slot, start, len } => {
+                                sources[*slot].slice(*start, *len)
                             }
-                            (Some(s), RunRows::Take(indices)) => {
-                                take(sources[*s].as_ref(), indices, None)?
+                            RunRows::Take { slot, indices } => {
+                                take(sources[*slot].as_ref(), indices, None)?
                             }
-                            (_, RunRows::Nulls(len)) => new_null_array(data_type, *len),
-                            (None, _) => unreachable!("a run without a source is nulls"),
+                            RunRows::Nulls(len) => new_null_array(data_type, *len),
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -639,7 +648,8 @@ impl Gather {
                 Ok(concat(&arrays)?)
             }
             Gather::Interleave { indices, nulls } => {
-                let mut arrays: Vec<&dyn Array> = sources.iter().map(|a| a.as_ref()).collect();
+                let mut arrays: Vec<&dyn Array> = Vec::with_capacity(sources.len() + 1);
+                arrays.extend(sources.iter().map(|a| a.as_ref()));
                 if *nulls {
                     arrays.push(null_row.expect("null row").as_ref());
                 }
@@ -775,10 +785,8 @@ fn copy_byte_runs<T: ByteArrayType>(
                     values.extend_from_within(start..start + copied.min(total - copied));
                 }
                 let width = last - first;
-                for _ in 0..len {
-                    end += width;
-                    offsets.push(end);
-                }
+                offsets.extend((1..=len as usize).map(|i| end + width * T::Offset::usize_as(i)));
+                end += width * T::Offset::usize_as(len as usize);
             }
             Run::Nulls { len } => offsets.resize(offsets.len() + len as usize, end),
         }
@@ -829,15 +837,15 @@ pub(super) struct OutputBuilder {
     /// `None` for semi and anti joins, whose output has only the streamed side's columns.
     buffered: Option<SideOutput>,
     streamed_is_left: bool,
-    rows: usize,
     ready: VecDeque<(RecordBatch, Tracked)>,
-    tracker: Arc<MemTracker>,
+    memory: Arc<MemTracker>,
     /// The pairs waiting for the join filter, if the join has one.
     pending: Option<PendingPairs>,
     /// The rows an outer join with a filter outputs with nulls when none of their pairs passes.
     outer_rows: OuterRows,
-    /// Rows whose pairs are not all filtered yet, by id.
-    trackers: Vec<(u32, RowTracker)>,
+    /// Rows whose pairs are not all filtered yet, by id, in the order they started. They finish
+    /// in that order too, so the tracker a lookup wants is at the front.
+    trackers: VecDeque<(u32, RowTracker)>,
     next_tracker: u32,
     /// The buffered rows of the key group, by their position in the group, that passed with some
     /// pair (a full join with a filter).
@@ -861,7 +869,8 @@ struct PassingRefs {
 
 impl PassingRefs {
     /// Empties the references and makes room for `capacity` rows, which [`Self::write`] fills
-    /// without growing.
+    /// without growing. Only the rows below `len` are read, so the others keep what an earlier
+    /// set wrote rather than being cleared.
     fn reset(&mut self, capacity: usize) {
         for v in [
             &mut self.streamed_slots,
@@ -869,8 +878,9 @@ impl PassingRefs {
             &mut self.buffered_slots,
             &mut self.buffered_rows,
         ] {
-            v.clear();
-            v.resize(capacity, 0);
+            if v.len() < capacity {
+                v.resize(capacity, 0);
+            }
         }
         self.len = 0;
     }
@@ -910,31 +920,29 @@ impl PassingRefs {
 /// the ranges of passing pairs, since a diagonal run outputs a run per range.
 fn takes_in_bulk(pending: &PendingPairs, passing: &BooleanBuffer) -> bool {
     if pending.diagonal {
-        passing.count_set_bits() < set_ranges(passing) * MIN_COPIED_RUN_LEN
+        let (set, ranges) = count_set_ranges(passing);
+        set < ranges * MIN_COPIED_RUN_LEN
     } else {
         pending.num_pairs() < pending.runs.len() * MIN_COPIED_RUN_LEN
     }
 }
 
-/// The number of ranges of set bits in `bits`, counted a word at a time.
-fn set_ranges(bits: &BooleanBuffer) -> usize {
-    let chunks = bits.inner().bit_chunks(bits.offset(), bits.len());
-    let mut ranges = 0;
+/// The number of set bits in `bits` and of the ranges they make, counted a word at a time.
+fn count_set_ranges(bits: &BooleanBuffer) -> (usize, usize) {
+    let (mut set, mut ranges) = (0, 0);
     // The last bit of the previous word, so that a range across two words counts once.
     let mut carry = 0;
-    for word in chunks
-        .iter()
-        .chain(std::iter::once(chunks.remainder_bits()))
-    {
+    for word in bits.bit_chunks().iter_padded() {
+        set += word.count_ones() as usize;
         ranges += (word & !(word << 1 | carry)).count_ones() as usize;
         carry = word >> 63;
     }
-    ranges
+    (set, ranges)
 }
 
 /// Rows of one input batch, and which of them passed with some pair.
 struct RowTracker {
-    streamed: bool,
+    side: Side,
     batch: Arc<HeldBatch>,
     start: usize,
     passed: BooleanBufferBuilder,
@@ -952,20 +960,21 @@ fn set_bits(bits: &mut BooleanBufferBuilder, range: Range<usize>) {
 
 /// The ranges of `0..len` whose bits in `bits` from `offset` on are unset. Bits past the end of
 /// `bits` count as unset.
-pub(super) fn unset_ranges(bits: &BooleanBuffer, offset: usize, len: usize) -> Vec<Range<usize>> {
+pub(super) fn unset_ranges(
+    bits: &BooleanBuffer,
+    offset: usize,
+    len: usize,
+) -> impl Iterator<Item = Range<usize>> + '_ {
     let known = bits.len().saturating_sub(offset).min(len);
-    let mut ranges = vec![];
     let mut next = 0;
-    for (start, end) in BitSliceIterator::new(bits.values(), bits.offset() + offset, known) {
-        if start > next {
-            ranges.push(next..start);
-        }
-        next = end;
-    }
-    if next < len {
-        ranges.push(next..len);
-    }
-    ranges
+    // The gap before each set slice, then the gap before `len`.
+    BitSliceIterator::new(bits.values(), bits.offset() + offset, known)
+        .chain(std::iter::once((len, len)))
+        .filter_map(move |(start, end)| {
+            let gap = next..start;
+            next = end;
+            (!gap.is_empty()).then_some(gap)
+        })
 }
 
 impl OutputBuilder {
@@ -975,7 +984,7 @@ impl OutputBuilder {
         buffered: Option<SideColumns>,
         streamed_is_left: bool,
         batch_size: usize,
-        tracker: Arc<MemTracker>,
+        memory: Arc<MemTracker>,
         filter: Option<PairFilter>,
     ) -> Self {
         Self {
@@ -984,12 +993,11 @@ impl OutputBuilder {
             streamed: SideOutput::new(streamed, batch_size),
             buffered: buffered.map(|s| SideOutput::new(s, batch_size)),
             streamed_is_left,
-            rows: 0,
             ready: VecDeque::new(),
-            tracker,
+            memory,
             outer_rows: filter.as_ref().map_or(OuterRows::None, |f| f.outer_rows),
             pending: filter.map(|f| PendingPairs::new(f, batch_size)),
-            trackers: vec![],
+            trackers: VecDeque::new(),
             next_tracker: 0,
             group_passed: None,
             refs: PassingRefs::default(),
@@ -1008,20 +1016,15 @@ impl OutputBuilder {
 
     /// Starts tracking which of `rows` of `batch` pass with some pair, for pairs pushed with the
     /// returned tracker. See [`Self::end_tracker`].
-    pub fn start_tracker(
-        &mut self,
-        streamed: bool,
-        batch: &Arc<HeldBatch>,
-        rows: Range<usize>,
-    ) -> u32 {
+    pub fn start_tracker(&mut self, side: Side, batch: &Arc<HeldBatch>, rows: Range<usize>) -> u32 {
         let id = self.next_tracker;
         self.next_tracker = if id + 1 >= GROUP_TRACKER { 0 } else { id + 1 };
         let mut passed = BooleanBufferBuilder::new(rows.len());
         passed.append_n(rows.len(), false);
-        self.trackers.push((
+        self.trackers.push_back((
             id,
             RowTracker {
-                streamed,
+                side,
                 batch: Arc::clone(batch),
                 start: rows.start,
                 passed,
@@ -1048,14 +1051,14 @@ impl OutputBuilder {
             .iter()
             .position(|(t, _)| *t == id)
             .expect("an open tracker");
-        let (_, mut tracker) = self.trackers.swap_remove(i);
+        debug_assert_eq!(i, 0, "trackers finish in the order they start");
+        let (_, mut tracker) = self.trackers.remove(i).expect("an open tracker");
         let passed = tracker.passed.finish();
         for range in unset_ranges(&passed, 0, passed.len()) {
             let rows = tracker.start + range.start..tracker.start + range.end;
-            if tracker.streamed {
-                self.push_streamed_rows(&tracker.batch, rows)?;
-            } else {
-                self.push_buffered_rows(&tracker.batch, rows)?;
+            match tracker.side {
+                Side::Streamed => self.push_streamed_rows(&tracker.batch, rows)?,
+                Side::Buffered => self.push_buffered_rows(&tracker.batch, rows)?,
             }
         }
         Ok(())
@@ -1080,8 +1083,13 @@ impl OutputBuilder {
         Ok(self.group_passed.take().map(|mut passed| passed.finish()))
     }
 
+    /// The rows in progress. Every push extends both sides by the same rows.
+    fn num_rows(&self) -> usize {
+        self.streamed.num_rows
+    }
+
     fn is_full(&self) -> bool {
-        self.rows >= self.batch_size
+        self.num_rows() >= self.batch_size
     }
 
     /// The pairs [`Self::push_pairs`] takes before the next output batch is ready, or, with a
@@ -1094,7 +1102,7 @@ impl OutputBuilder {
     }
 
     fn output_remaining(&self) -> usize {
-        self.batch_size.saturating_sub(self.rows)
+        self.batch_size.saturating_sub(self.num_rows())
     }
 
     pub fn has_ready(&self) -> bool {
@@ -1107,11 +1115,11 @@ impl OutputBuilder {
     }
 
     /// Streamed rows with no buffered row: the buffered columns are null.
-    // Out of line, as before filters, so that the merge loop that calls it stays as small.
+    // Out of line, so that the merge loop that calls it stays small.
     #[inline(never)]
     pub fn push_streamed(&mut self, batch: &Arc<HeldBatch>, rows: Range<usize>) -> Result<()> {
         if self.pending.as_ref().is_some_and(|p| !p.is_empty())
-            && self.push_pending_rows(true, batch, rows.clone())?
+            && self.push_pending_rows(Side::Streamed, batch, rows.clone())?
         {
             return Ok(());
         }
@@ -1122,7 +1130,7 @@ impl OutputBuilder {
     #[inline(never)]
     pub fn push_buffered(&mut self, batch: &Arc<HeldBatch>, rows: Range<usize>) -> Result<()> {
         if self.pending.as_ref().is_some_and(|p| !p.is_empty())
-            && self.push_pending_rows(false, batch, rows.clone())?
+            && self.push_pending_rows(Side::Buffered, batch, rows.clone())?
         {
             return Ok(());
         }
@@ -1135,12 +1143,12 @@ impl OutputBuilder {
     #[inline(never)]
     fn push_pending_rows(
         &mut self,
-        streamed: bool,
+        side: Side,
         batch: &Arc<HeldBatch>,
         rows: Range<usize>,
     ) -> Result<bool> {
         let pending = self.pending.as_mut().expect("pending pairs");
-        if !pending.push_rows(streamed, batch, rows) {
+        if !pending.push_rows(side, batch, rows) {
             self.apply_filter()?;
             return Ok(false);
         }
@@ -1160,7 +1168,7 @@ impl OutputBuilder {
                 b.push_nulls(n);
             }
             rows.start += n;
-            self.add_rows(n)?;
+            self.flush_if_full()?;
         }
         Ok(())
     }
@@ -1176,7 +1184,7 @@ impl OutputBuilder {
                 .push_range(slot, rows.start..rows.start + n);
             self.streamed.push_nulls(n);
             rows.start += n;
-            self.add_rows(n)?;
+            self.flush_if_full()?;
         }
         Ok(())
     }
@@ -1204,8 +1212,9 @@ impl OutputBuilder {
         self.push_output_pairs(streamed, streamed_rows, buffered, buffered_rows)
     }
 
-    /// [`Self::push_pairs`] for an outer join with a filter, with `track` telling which of the
-    /// pairs' rows the join outputs with nulls if none of their pairs passes.
+    /// The rows `streamed_rows × buffered_rows` of an outer join with a filter, with `track`
+    /// telling which of the pairs' rows the join outputs with nulls if none of their pairs passes.
+    /// Unlike [`Self::push_pairs`], both sides may hold several rows.
     pub fn push_tracked_pairs(
         &mut self,
         streamed: &Arc<HeldBatch>,
@@ -1214,10 +1223,28 @@ impl OutputBuilder {
         buffered_rows: Range<usize>,
         track: Track,
     ) -> Result<()> {
-        self.push_pending_pairs(streamed, streamed_rows, buffered, buffered_rows, track)
+        if buffered_rows.len() == 1 {
+            return self.push_pending_pairs(
+                streamed,
+                streamed_rows,
+                buffered,
+                buffered_rows,
+                track,
+            );
+        }
+        for row in streamed_rows {
+            self.push_pending_pairs(
+                streamed,
+                row..row + 1,
+                buffered,
+                buffered_rows.clone(),
+                track,
+            )?;
+        }
+        Ok(())
     }
 
-    // Out of line, so that a join without a filter pushes its pairs as it did before filters.
+    // Out of line, so that `push_pairs` inlines only the push without a filter.
     #[inline(never)]
     fn push_pending_pairs(
         &mut self,
@@ -1247,7 +1274,7 @@ impl OutputBuilder {
         Ok(())
     }
 
-    // Runs once per output pair without a filter.
+    // Runs once per push without a filter.
     #[inline(always)]
     fn push_output_pairs(
         &mut self,
@@ -1268,7 +1295,7 @@ impl OutputBuilder {
             self.streamed.push_range(s, streamed_rows);
             buffered_output.push_repeated(b, buffered_rows.start, n);
         }
-        self.add_rows(n)
+        self.flush_if_full()
     }
 
     /// Filters the pending pairs and outputs the ones that pass.
@@ -1291,9 +1318,11 @@ impl OutputBuilder {
         if pending.complete && takes_in_bulk(pending, &passing) {
             return self.push_passing_refs(pending, &passing);
         }
-        if pending.in_order {
+        if pending.tracks_rows {
             return self.push_passing_in_order(pending, &passing);
         }
+        // An inner join has no tracks or extras, so it walks the passing pairs across all the runs
+        // at once, without the bit counting per run of `push_passing_in_order`.
         let mut runs = pending.runs.iter();
         let mut run = runs.next().expect("a pending run");
         // The position of `run`'s first pair among the pending pairs.
@@ -1335,8 +1364,7 @@ impl OutputBuilder {
             while let Some(&(_, extra)) = extras.next_if(|(at, _)| *at <= i) {
                 self.push_extra(pending, extra)?;
             }
-            let track = pending.tracks.get(i).copied().unwrap_or(Track::NONE);
-            self.push_passing_run(pending, run, track, passing, start)?;
+            self.push_passing_run(pending, run, pending.tracks[i], passing, start)?;
             start += run.len();
         }
         for &(_, extra) in extras {
@@ -1370,7 +1398,11 @@ impl OutputBuilder {
         start: usize,
     ) -> Result<()> {
         if run.is_diagonal() {
-            return self.push_passing_diagonal(pending, run, track, passing, start);
+            debug_assert!(
+                track.decides_rows(),
+                "a diagonal run tracks nothing row by row"
+            );
+            return self.push_passing_diagonal(pending, run, passing, start);
         }
         let len = run.len();
         let offset = passing.offset() + start;
@@ -1402,49 +1434,45 @@ impl OutputBuilder {
                     self.push_streamed_rows(streamed, rows)?;
                 }
             }
-        } else if track.streamed != NO_TRACKER && num_passing > 0 {
-            let base = streamed_start - self.tracker_start(track.streamed);
-            let tracker = &mut self.tracker_mut(track.streamed).passed;
+        } else if num_passing > 0 {
+            let tracker = self.tracker_mut(track.streamed);
+            let base = streamed_start - tracker.start;
             if one_streamed_row {
-                tracker.set_bit(base, true);
+                tracker.passed.set_bit(base, true);
             } else {
                 for (a, e) in slices() {
-                    set_bits(tracker, base + a..base + e);
+                    set_bits(&mut tracker.passed, base + a..base + e);
                 }
             }
         }
         if track.buffered != NO_TRACKER && num_passing > 0 {
             let base = track.buffered_offset as usize;
-            let tracker = if track.buffered == GROUP_TRACKER {
+            let passed = if track.buffered == GROUP_TRACKER {
                 self.group_passed.as_mut().expect("a tracked key group")
             } else {
                 &mut self.tracker_mut(track.buffered).passed
             };
             if one_streamed_row {
                 for (a, e) in slices() {
-                    set_bits(tracker, base + a..base + e);
+                    set_bits(passed, base + a..base + e);
                 }
             } else {
-                set_bits(tracker, base..base + 1);
+                set_bits(passed, base..base + 1);
             }
         }
         Ok(())
     }
 
-    /// Outputs the passing pairs of a diagonal run, and in an outer join, in their place, the
-    /// streamed rows whose pair fails, with nulls. Each pair of a diagonal run has a key of its
-    /// own, so the rows keep their order rather than the failed rows following the run.
+    /// Outputs the passing pairs of a diagonal run of an outer join and, in their place, the
+    /// streamed rows whose pair fails, with nulls. Each pair has a key of its own, so the failed
+    /// rows keep their place rather than following the run.
     fn push_passing_diagonal(
         &mut self,
         pending: &PendingPairs,
         run: &PairRun,
-        track: Track,
         passing: &BooleanBuffer,
         start: usize,
     ) -> Result<()> {
-        debug_assert!(track.buffered == NO_TRACKER);
-        debug_assert!(matches!(track.streamed, ROWS_COMPLETE | NO_TRACKER));
-        let outer = track.streamed == ROWS_COMPLETE;
         let streamed = &pending.streamed[run.streamed_slot as usize];
         let buffered = &pending.buffered[run.buffered_slot as usize];
         let (s, b, len) = (
@@ -1454,16 +1482,11 @@ impl OutputBuilder {
         );
         let mut end = 0;
         for (a, e) in BitSliceIterator::new(passing.values(), passing.offset() + start, len) {
-            if outer && a > end {
-                self.push_streamed_rows(streamed, s + end..s + a)?;
-            }
+            self.push_streamed_rows(streamed, s + end..s + a)?;
             self.push_output_diagonal(streamed, s + a..s + e, buffered, b + a..b + e)?;
             end = e;
         }
-        if outer && end < len {
-            self.push_streamed_rows(streamed, s + end..s + len)?;
-        }
-        Ok(())
+        self.push_streamed_rows(streamed, s + end..s + len)
     }
 
     fn tracker_mut(&mut self, id: u32) -> &mut RowTracker {
@@ -1475,15 +1498,6 @@ impl OutputBuilder {
             .1
     }
 
-    fn tracker_start(&self, id: u32) -> usize {
-        self.trackers
-            .iter()
-            .find(|(t, _)| *t == id)
-            .expect("an open tracker")
-            .1
-            .start
-    }
-
     /// Outputs runs too short to copy as references, a batch at a time, rather than run by run:
     /// the passing pairs, and in an outer join the streamed rows whose pairs all fail, with nulls,
     /// in order with the extras. Whether a pair passes picks what is written, or whether the next
@@ -1491,9 +1505,10 @@ impl OutputBuilder {
     /// the pairs costs no mispredicted branch per pair.
     fn push_passing_refs(&mut self, pending: &PendingPairs, passing: &BooleanBuffer) -> Result<()> {
         // Every run of an outer join here holds every pair of its streamed rows.
-        let outer = !pending.tracks.is_empty();
+        let outer = pending.tracks_rows;
         let mut refs = std::mem::take(&mut self.refs);
-        refs.reset(pending.num_rows() + pending.runs.len());
+        // No row is written past the pairs and extra rows seen so far.
+        refs.reset(pending.num_rows());
         let mut extras = pending.extras.iter().peekable();
         let mut bits = passing.iter();
         for (i, run) in pending.runs.iter().enumerate() {
@@ -1502,9 +1517,9 @@ impl OutputBuilder {
             }
             let (s_slot, b_slot) = (run.streamed_slot, run.buffered_slot);
             let (s_start, b_start) = (run.streamed_start, run.buffered_start);
-            if run.streamed_len == 1 && (run.len() > 1 || !outer) {
-                // One streamed row with buffered rows: the passing pairs, and in an outer join the
-                // streamed row with nulls if none passes.
+            if run.streamed_len == 1 && run.len() > 1 {
+                // One streamed row with several pairs: an outer join outputs it with nulls if none
+                // passes.
                 let first = refs.len;
                 for b_row in b_start..b_start + run.len() as u32 {
                     let pass = bits.next().expect("a bit per pending pair");
@@ -1517,34 +1532,32 @@ impl OutputBuilder {
                 }
             } else {
                 // Streamed rows with one pair each, with the one buffered row or, in a diagonal
-                // run, the buffered row at their position: in an outer join each streamed row is
-                // output once, with its buffered row if the pair passes and nulls if not.
+                // run, the buffered row at their position: an outer join outputs each once, with
+                // nulls if its pair fails.
                 let step = u32::from(run.is_diagonal());
-                for i in 0..run.streamed_len {
+                for offset in 0..run.streamed_len {
                     let pass = bits.next().expect("a bit per pending pair");
-                    let b_row = b_start + i * step;
-                    if outer {
-                        let buffered = if pass { (b_slot, b_row) } else { (NULL_REF, 0) };
-                        refs.write((s_slot, s_start + i), buffered);
-                        refs.len += 1;
+                    let buffered = if pass {
+                        (b_slot, b_start + offset * step)
                     } else {
-                        refs.write((s_slot, s_start + i), (b_slot, b_row));
-                        refs.len += pass as usize;
-                    }
+                        (NULL_REF, 0)
+                    };
+                    refs.write((s_slot, s_start + offset), buffered);
+                    refs.len += (pass || outer) as usize;
                 }
             }
         }
         for &(_, extra) in extras {
             refs.push_extra(extra);
         }
-        let result = self.push_refs_block(pending, &refs);
+        let result = self.push_output_refs(pending, &refs);
         self.refs = refs;
         result
     }
 
     /// Outputs `refs`, references into the slots of `pending`, across as many output batches as
     /// they need.
-    fn push_refs_block(&mut self, pending: &PendingPairs, refs: &PassingRefs) -> Result<()> {
+    fn push_output_refs(&mut self, pending: &PendingPairs, refs: &PassingRefs) -> Result<()> {
         let mut start = 0;
         while start < refs.len {
             if self.is_full() {
@@ -1569,7 +1582,7 @@ impl OutputBuilder {
                 &buffered_map,
                 &refs.buffered_rows[start..end],
             );
-            self.add_rows(end - start)?;
+            self.flush_if_full()?;
             start = end;
         }
         Ok(())
@@ -1660,7 +1673,7 @@ impl OutputBuilder {
                 .push_range(b, b_rows);
             streamed_rows.start += n;
             buffered_rows.start += n;
-            self.add_rows(n)?;
+            self.flush_if_full()?;
         }
         Ok(())
     }
@@ -1685,13 +1698,15 @@ impl OutputBuilder {
         if self.is_full() {
             self.flush_output()?;
         }
-        let refs = self.buffered.as_mut().expect("buffered output");
-        match refs.slot_of(batch) {
+        let buffered_output = self.buffered.as_mut().expect("buffered output");
+        match buffered_output.slot_of(batch) {
             Some(s) => Ok(s),
             None => {
                 self.flush_output()?;
-                let refs = self.buffered.as_mut().expect("buffered output");
-                Ok(refs.slot_of(batch).expect("empty output has free slots"))
+                let buffered_output = self.buffered.as_mut().expect("buffered output");
+                Ok(buffered_output
+                    .slot_of(batch)
+                    .expect("empty output has free slots"))
             }
         }
     }
@@ -1705,8 +1720,11 @@ impl OutputBuilder {
         buffered: &Arc<HeldBatch>,
     ) -> Result<(u32, u32)> {
         if !self.is_full() {
-            let refs = self.buffered.as_mut().expect("buffered output");
-            if let (Some(s), Some(b)) = (self.streamed.slot_of(streamed), refs.slot_of(buffered)) {
+            let buffered_output = self.buffered.as_mut().expect("buffered output");
+            if let (Some(s), Some(b)) = (
+                self.streamed.slot_of(streamed),
+                buffered_output.slot_of(buffered),
+            ) {
                 return Ok((s, b));
             }
         }
@@ -1720,17 +1738,18 @@ impl OutputBuilder {
         buffered: &Arc<HeldBatch>,
     ) -> Result<(u32, u32)> {
         self.flush_output()?;
-        let refs = self.buffered.as_mut().expect("buffered output");
+        let buffered_output = self.buffered.as_mut().expect("buffered output");
         Ok((
             self.streamed
                 .slot_of(streamed)
                 .expect("empty output has free slots"),
-            refs.slot_of(buffered).expect("empty output has free slots"),
+            buffered_output
+                .slot_of(buffered)
+                .expect("empty output has free slots"),
         ))
     }
 
-    fn add_rows(&mut self, n: usize) -> Result<()> {
-        self.rows += n;
+    fn flush_if_full(&mut self) -> Result<()> {
         if self.is_full() {
             self.flush_output()?;
         }
@@ -1746,7 +1765,8 @@ impl OutputBuilder {
 
     /// Materializes the rows in progress into a ready output batch.
     fn flush_output(&mut self) -> Result<()> {
-        if self.rows == 0 {
+        let num_rows = self.num_rows();
+        if num_rows == 0 {
             return Ok(());
         }
         let streamed = self.streamed.take_columns()?;
@@ -1761,13 +1781,12 @@ impl OutputBuilder {
                 }
             }
         };
-        let options = RecordBatchOptions::new().with_row_count(Some(self.rows));
+        let options = RecordBatchOptions::new().with_row_count(Some(num_rows));
         let batch = RecordBatch::try_new_with_options(Arc::clone(&self.schema), columns, &options)?;
-        self.rows = 0;
         // The batch is already allocated, so its reservation cannot be refused: it is bounded by
         // one output batch and is returned when the batch leaves the join.
         let tracked = self
-            .tracker
+            .memory
             .track_infallible(get_record_batch_memory_size(&batch));
         self.ready.push_back((batch, tracked));
         Ok(())

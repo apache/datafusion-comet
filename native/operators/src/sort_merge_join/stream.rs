@@ -17,9 +17,9 @@
 
 use std::cmp::Ordering;
 use std::ops::Range;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use arrow::array::{ArrayRef, RecordBatch};
+use arrow::array::RecordBatch;
 use arrow::compute::{concat_batches, SortOptions};
 use arrow::datatypes::SchemaRef;
 use datafusion::common::config::SpillCompression;
@@ -29,17 +29,20 @@ use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::PhysicalExprRef;
+use datafusion::physical_expr_common::utils::evaluate_expressions_to_arrays;
 use datafusion::physical_plan::metrics::{
     BaselineMetrics, Count, ExecutionPlanMetricsSet, Gauge, MetricBuilder, SpillMetrics, Time,
 };
 use datafusion::physical_plan::spill::get_record_batch_memory_size;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{stream, StreamExt};
+use parking_lot::Mutex;
 
 use super::filter::{PairFilter, Track, GROUP_TRACKER, NO_TRACKER, ROWS_COMPLETE};
 use super::keys::{BatchKeys, KeyEncoder};
 use super::output::{unset_ranges, OutputBuilder, SideColumns};
 use super::spill::{GroupSpill, SpillArgs, SpillReader};
+use super::InputColumns;
 
 pub(super) fn is_supported_join_type(join_type: JoinType) -> bool {
     matches!(
@@ -97,7 +100,7 @@ impl MemTracker {
         bytes: usize,
         grow: impl FnOnce(&MemoryReservation, usize) -> Result<()>,
     ) -> Result<Tracked> {
-        let mut shares = self.shares.lock().unwrap_or_else(|e| e.into_inner());
+        let mut shares = self.shares.lock();
         let free = self.reservation.size() - shares.held;
         if bytes > free {
             grow(&self.reservation, bytes - free)?;
@@ -112,7 +115,7 @@ impl MemTracker {
     }
 
     fn give_back(&self, bytes: usize) {
-        let mut shares = self.shares.lock().unwrap_or_else(|e| e.into_inner());
+        let mut shares = self.shares.lock();
         shares.held -= bytes;
         let slack = self.reservation.size() - shares.held;
         let keep = 4 * shares.largest;
@@ -179,7 +182,7 @@ struct Cursor {
     input: SendableRecordBatchStream,
     key_exprs: Vec<PhysicalExprRef>,
     /// The input's columns that the join keeps after encoding the keys, or `None` for all.
-    columns: Option<Vec<usize>>,
+    kept: Option<Vec<usize>>,
     batch: Option<Arc<KeyedBatch>>,
     pos: usize,
     exhausted: bool,
@@ -274,11 +277,8 @@ pub(super) struct StreamArgs<'a> {
     pub right: SendableRecordBatchStream,
     pub left_keys: Vec<PhysicalExprRef>,
     pub right_keys: Vec<PhysicalExprRef>,
-    pub left_columns: Option<Vec<usize>>,
-    pub right_columns: Option<Vec<usize>>,
-    /// The positions among the kept columns of each input that the join emits, or `None` for all.
-    pub left_emit: Option<Vec<usize>>,
-    pub right_emit: Option<Vec<usize>>,
+    pub left_columns: InputColumns,
+    pub right_columns: InputColumns,
     pub filter: Option<PairFilter>,
     pub batch_size: usize,
     pub reservation: MemoryReservation,
@@ -310,7 +310,7 @@ struct JoinState {
     group: KeyGroup,
     cross: Option<CrossJoin>,
     output: OutputBuilder,
-    tracker: Arc<MemTracker>,
+    memory: Arc<MemTracker>,
     disk_manager: Arc<DiskManager>,
     buffered_schema: SchemaRef,
     spill_compression: SpillCompression,
@@ -331,8 +331,6 @@ pub(super) fn create_stream(args: StreamArgs<'_>) -> Result<SendableRecordBatchS
         right_keys,
         left_columns,
         right_columns,
-        left_emit,
-        right_emit,
         filter,
         batch_size,
         reservation,
@@ -340,32 +338,20 @@ pub(super) fn create_stream(args: StreamArgs<'_>) -> Result<SendableRecordBatchS
         metrics,
         partition,
     } = args;
+    let batch_size = batch_size.max(1);
     let streamed_is_left = join_type != JoinType::Right;
-    let (streamed, buffered, streamed_keys, buffered_keys, streamed_columns, buffered_columns) =
+    let ((streamed, streamed_keys, streamed_columns), (buffered, buffered_keys, buffered_columns)) =
         if streamed_is_left {
             (
-                left,
-                right,
-                left_keys,
-                right_keys,
-                left_columns,
-                right_columns,
+                (left, left_keys, left_columns),
+                (right, right_keys, right_columns),
             )
         } else {
             (
-                right,
-                left,
-                right_keys,
-                left_keys,
-                right_columns,
-                left_columns,
+                (right, right_keys, right_columns),
+                (left, left_keys, left_columns),
             )
         };
-    let (streamed_emit, buffered_emit) = if streamed_is_left {
-        (left_emit, right_emit)
-    } else {
-        (right_emit, left_emit)
-    };
     let key_types = streamed_keys
         .iter()
         .map(|k| k.data_type(&streamed.schema()))
@@ -376,32 +362,29 @@ pub(super) fn create_stream(args: StreamArgs<'_>) -> Result<SendableRecordBatchS
             None => schema,
         })
     };
-    let streamed_schema = project(streamed.schema(), &streamed_columns)?;
-    let buffered_schema = project(buffered.schema(), &buffered_columns)?;
+    let streamed_schema = project(streamed.schema(), &streamed_columns.kept)?;
+    let buffered_schema = project(buffered.schema(), &buffered_columns.kept)?;
     let encoder = KeyEncoder::try_new(key_types, &sort_options)?;
-    let tracker = Arc::new(MemTracker::new(
+    let memory = Arc::new(MemTracker::new(
         reservation,
         MetricBuilder::new(metrics).peak_memory_usage("peak_mem_used", partition),
     ));
     let has_buffered_output = !matches!(join_type, JoinType::LeftSemi | JoinType::LeftAnti);
     let emitted = |held: &SchemaRef, emit: Option<Vec<usize>>| -> Result<SideColumns> {
         Ok(SideColumns {
-            schema: match &emit {
-                Some(e) => Arc::new(held.project(e)?),
-                None => Arc::clone(held),
-            },
-            columns: emit,
+            schema: project(Arc::clone(held), &emit)?,
+            emit,
         })
     };
     let output = OutputBuilder::new(
         Arc::clone(&schema),
-        emitted(&streamed_schema, streamed_emit)?,
+        emitted(&streamed_schema, streamed_columns.emit)?,
         has_buffered_output
-            .then(|| emitted(&buffered_schema, buffered_emit))
+            .then(|| emitted(&buffered_schema, buffered_columns.emit))
             .transpose()?,
         streamed_is_left,
-        batch_size.max(1),
-        Arc::clone(&tracker),
+        batch_size,
+        Arc::clone(&memory),
         filter,
     );
     let pairing = match join_type {
@@ -416,7 +399,7 @@ pub(super) fn create_stream(args: StreamArgs<'_>) -> Result<SendableRecordBatchS
         streamed: Cursor {
             input: streamed,
             key_exprs: streamed_keys,
-            columns: streamed_columns,
+            kept: streamed_columns.kept,
             batch: None,
             pos: 0,
             exhausted: false,
@@ -424,7 +407,7 @@ pub(super) fn create_stream(args: StreamArgs<'_>) -> Result<SendableRecordBatchS
         buffered: Cursor {
             input: buffered,
             key_exprs: buffered_keys,
-            columns: buffered_columns,
+            kept: buffered_columns.kept,
             batch: None,
             pos: 0,
             exhausted: false,
@@ -433,7 +416,7 @@ pub(super) fn create_stream(args: StreamArgs<'_>) -> Result<SendableRecordBatchS
         group: KeyGroup::default(),
         cross: None,
         output,
-        tracker,
+        memory,
         disk_manager: Arc::clone(&context.runtime_env().disk_manager),
         buffered_schema,
         spill_compression: context.session_config().spill_compression(),
@@ -444,7 +427,7 @@ pub(super) fn create_stream(args: StreamArgs<'_>) -> Result<SendableRecordBatchS
             input_batches: MetricBuilder::new(metrics).counter("input_batches", partition),
             input_rows: MetricBuilder::new(metrics).counter("input_rows", partition),
         },
-        batch_size: batch_size.max(1),
+        batch_size,
         done: false,
     };
     let batches = stream::try_unfold(state, |mut state| async move {
@@ -454,9 +437,9 @@ pub(super) fn create_stream(args: StreamArgs<'_>) -> Result<SendableRecordBatchS
     Ok(Box::pin(RecordBatchStreamAdapter::new(schema, batches)))
 }
 
-/// Which side of the join a cursor reads.
+/// A side of the join.
 #[derive(Clone, Copy, PartialEq)]
-enum Side {
+pub(super) enum Side {
     Streamed,
     Buffered,
 }
@@ -669,7 +652,7 @@ impl JoinState {
 
     /// Pairs every one of `streamed_rows` with every one of `buffered_rows`, all the rows of their
     /// key on both sides, in an outer join with a filter.
-    // Out of line, so that the merge loop of the other joins stays as small as before filters.
+    // Out of line, so that the merge loop of the other joins stays small.
     #[inline(never)]
     fn push_whole_group(
         &mut self,
@@ -680,7 +663,7 @@ impl JoinState {
     ) -> Result<()> {
         let buffered_tracker = if self.output.tracks_buffered() {
             self.output
-                .start_tracker(false, buffered, buffered_rows.clone())
+                .start_tracker(Side::Buffered, buffered, buffered_rows.clone())
         } else {
             NO_TRACKER
         };
@@ -689,32 +672,16 @@ impl JoinState {
             buffered: buffered_tracker,
             buffered_offset: 0,
         };
-        if buffered_rows.len() == 1 {
-            self.output.push_tracked_pairs(
-                streamed,
-                streamed_rows,
-                buffered,
-                buffered_rows,
-                track,
-            )?;
-        } else {
-            for r in streamed_rows {
-                self.output.push_tracked_pairs(
-                    streamed,
-                    r..r + 1,
-                    buffered,
-                    buffered_rows.clone(),
-                    track,
-                )?;
-            }
-        }
+        self.output
+            .push_tracked_pairs(streamed, streamed_rows, buffered, buffered_rows, track)?;
         if buffered_tracker != NO_TRACKER {
             self.output.end_tracker(buffered_tracker)?;
         }
         Ok(())
     }
 
-    /// Ends the key group.
+    /// Ends the key group, first outputting, in a full join with a filter, the group's rows that
+    /// no pair passed with.
     fn end_group(&mut self) -> Result<()> {
         if self.output.tracks_buffered() {
             self.push_failed_group_rows()?;
@@ -735,7 +702,7 @@ impl JoinState {
                 let n = batch.num_rows();
                 // The output holds at most a bounded number of these batches until it flushes.
                 let tracked = self
-                    .tracker
+                    .memory
                     .track_infallible(get_record_batch_memory_size(&batch));
                 let held = Arc::new(HeldBatch {
                     batch,
@@ -746,10 +713,10 @@ impl JoinState {
                 }
                 offset += n;
             }
-            for (batch, rows) in self.group.chunks.clone() {
+            for (batch, rows) in &self.group.chunks {
                 for range in unset_ranges(&passed, offset, rows.len()) {
                     let failed = rows.start + range.start..rows.start + range.end;
-                    self.output.push_buffered(&batch, failed)?;
+                    self.output.push_buffered(batch, failed)?;
                 }
                 offset += rows.len();
             }
@@ -839,21 +806,9 @@ impl JoinState {
                 if self.output.tracks_streamed() {
                     // The group's only chunk holds every pair of the streamed rows.
                     let track = self.group_track(0);
-                    if range.len() == 1 {
-                        return self
-                            .output
-                            .push_tracked_pairs(streamed, rows, &chunk, range, track);
-                    }
-                    for r in rows {
-                        self.output.push_tracked_pairs(
-                            streamed,
-                            r..r + 1,
-                            &chunk,
-                            range.clone(),
-                            track,
-                        )?;
-                    }
-                    return Ok(());
+                    return self
+                        .output
+                        .push_tracked_pairs(streamed, rows, &chunk, range, track);
                 }
                 if range.len() == 1 {
                     return self.output.push_pairs(streamed, rows, &chunk, range);
@@ -866,7 +821,8 @@ impl JoinState {
             }
         }
         let tracker = if self.output.tracks_streamed() {
-            self.output.start_tracker(true, streamed, rows.clone())
+            self.output
+                .start_tracker(Side::Streamed, streamed, rows.clone())
         } else {
             NO_TRACKER
         };
@@ -923,8 +879,7 @@ impl JoinState {
                 } else {
                     let track = Track {
                         streamed: cross.tracker,
-                        buffered: self.group_track(0).buffered,
-                        buffered_offset: (chunk.offset + rows.start - chunk.rows.start) as u32,
+                        ..self.group_track(chunk.offset + rows.start - chunk.rows.start)
                     };
                     self.output.push_tracked_pairs(
                         &cross.streamed,
@@ -958,7 +913,7 @@ impl JoinState {
             self.group.spill.finish(&self.spill_metrics)?;
             if let Some(batch) = cross.spill_reader.next(&self.group.spill)? {
                 let bytes = get_record_batch_memory_size(&batch);
-                let tracked = match self.tracker.try_track(bytes) {
+                let tracked = match self.memory.try_track(bytes) {
                     Ok(t) => Ok(t),
                     // Spilling the group's in-memory rows appends them to the files being read,
                     // and they are read back after these.
@@ -966,7 +921,7 @@ impl JoinState {
                         self.output.flush()?;
                         self.spill_group()?;
                         self.group.spill.finish(&self.spill_metrics)?;
-                        self.tracker.try_track(bytes)
+                        self.memory.try_track(bytes)
                     }
                     Err(e) => Err(e),
                 }
@@ -1006,7 +961,7 @@ impl JoinState {
         // copied and written before the next, so the spill needs only one batch more memory.
         let chunks = std::mem::take(&mut self.group.chunks);
         self.group.chunk_rows = 0;
-        let mut pending: Vec<RecordBatch> = vec![];
+        let mut pending: Vec<RecordBatch> = Vec::with_capacity(chunks.len());
         let mut pending_rows = 0;
         for (i, (b, r)) in chunks.iter().enumerate() {
             pending.push(b.batch.slice(r.start, r.len()));
@@ -1020,8 +975,8 @@ impl JoinState {
         }
         drop(chunks);
         if let Some(key) = &self.group.key {
-            let keys = key.keys().copy_row(key.row);
-            let tracked = self.tracker.track_infallible(keys.size());
+            let keys = self.encoder.copy_row(key.keys(), key.row);
+            let tracked = self.memory.track_infallible(keys.size());
             self.group.key = Some(GroupKey {
                 keys: Arc::new(TrackedKeys {
                     keys,
@@ -1077,11 +1032,7 @@ impl JoinState {
             Side::Streamed => &self.streamed,
             Side::Buffered => &self.buffered,
         };
-        let key_columns = cursor
-            .key_exprs
-            .iter()
-            .map(|e| e.evaluate(&batch)?.into_array(batch.num_rows()))
-            .collect::<Result<Vec<ArrayRef>>>()?;
+        let key_columns = evaluate_expressions_to_arrays(&cursor.key_exprs, &batch)?;
         let keys = self.encoder.encode(&key_columns)?;
         // Byte keys share their column's buffers. A kept column of the batch is reserved with it,
         // but a computed key column, or one the join does not keep, is not.
@@ -1090,20 +1041,18 @@ impl JoinState {
                 .key_exprs
                 .iter()
                 .zip(&key_columns)
-                .filter(
-                    |(e, _)| match (e.downcast_ref::<Column>(), &cursor.columns) {
-                        (None, _) => true,
-                        (Some(c), Some(kept)) => !kept.contains(&c.index()),
-                        (Some(_), None) => false,
-                    },
-                )
+                .filter(|(e, _)| match (e.downcast_ref::<Column>(), &cursor.kept) {
+                    (None, _) => true,
+                    (Some(c), Some(kept)) => !kept.contains(&c.index()),
+                    (Some(_), None) => false,
+                })
                 .map(|(_, c)| c.get_array_memory_size())
                 .sum()
         } else {
             0
         };
         drop(key_columns);
-        let batch = match &cursor.columns {
+        let batch = match &cursor.kept {
             Some(c) => batch.project(c)?,
             None => batch,
         };
@@ -1124,14 +1073,14 @@ impl JoinState {
 
     /// Reserves `bytes`, spilling the key group if the pool refuses.
     fn track_with_spill(&mut self, bytes: usize) -> Result<Tracked> {
-        match self.tracker.try_track(bytes) {
+        match self.memory.try_track(bytes) {
             Ok(t) => Ok(t),
             Err(e) => {
                 // Output references keep the group's batches alive, so materialize them before
                 // spilling the group.
                 self.output.flush()?;
                 if self.spill_group()? {
-                    self.tracker.try_track(bytes)
+                    self.memory.try_track(bytes)
                 } else {
                     Err(e)
                 }

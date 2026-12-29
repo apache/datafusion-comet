@@ -71,7 +71,11 @@ impl OperatorBuilder for ProjectionBuilder {
         let mut exprs = ProjectionExprs::from(exprs?);
         let indices = exprs.column_indices();
         if indices.len() < child.schema().fields().len() {
-            if let Some(pruned) = pruned_child(&child.native_plan, &exprs, &indices)? {
+            let bare_columns = exprs.iter().all(|expr| expr.expr.is::<Column>());
+            if let Some(pruned) = pruned_child(&child.native_plan, bare_columns, &indices)? {
+                // The child emits each column the projection reads once, and the projection
+                // restores their order and aliases. Keep both native plans so Spark metrics
+                // describe the executed work.
                 let mapping = ProjectionExprs::from_indices(&indices, &child.schema());
                 exprs = exprs.try_map_exprs(|expr| mapping.project_expr(&expr))?;
                 Arc::make_mut(&mut child).native_plan = pruned;
@@ -100,17 +104,15 @@ impl OperatorBuilder for ProjectionBuilder {
 }
 
 /// `plan` outputting only its columns at `indices`, when it can drop the others itself, so that
-/// the projection above reads the columns it needs from their new positions. Each operator's
-/// projection indices address its own output, which an existing projection would change.
+/// the projection above reads the columns it needs from their new positions. A filter and
+/// DataFusion's join do so only under a projection of `bare_columns`. Each operator's projection
+/// indices address its own output, which an existing projection would change.
 fn pruned_child(
     plan: &Arc<dyn ExecutionPlan>,
-    exprs: &ProjectionExprs,
+    bare_columns: bool,
     indices: &[usize],
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-    let bare_columns = exprs.iter().all(|expr| expr.expr.is::<Column>());
     if let Some(filter) = plan.downcast_ref::<FilterExec>() {
-        // Filter each required output column once, then restore its order and aliases.
-        // Keep both native plans so Spark metrics describe the executed work.
         if bare_columns {
             let filter = FilterExecBuilder::from(filter)
                 .apply_projection(Some(indices.to_vec()))?
@@ -126,7 +128,9 @@ fn pruned_child(
     } else if let Some(join) = plan.downcast_ref::<CometSortMergeJoinExec>() {
         // The join then materializes and holds only the columns the projection reads.
         if join.projection().is_none() {
-            return Ok(Some(Arc::new(join.projected(indices.to_vec())?)));
+            return Ok(Some(Arc::new(
+                join.with_projection(Some(indices.to_vec()))?,
+            )));
         }
     }
     Ok(None)

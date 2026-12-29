@@ -19,13 +19,13 @@
 //!
 //! The join hands the output its pairs as runs: one streamed row with a range of buffered rows,
 //! or a range of streamed rows with one buffered row. With a filter, the runs wait here until
-//! `batch_size` pairs have collected. Single pairs that each take the next row of both inputs, as
-//! the consecutive keys of a 1:1 join do, wait as one diagonal run, whose columns the filter reads
-//! as slices of its inputs. Only the columns the filter reads are then copied out of
-//! them, the filter is evaluated once for all of them, and only the pairs that pass go on to the
-//! output, which materializes a batch once `batch_size` pairs have passed. A selective filter so
-//! neither copies the other columns of the pairs it drops nor emits small batches, as
-//! apache/datafusion#27278 and #27928 do in DataFusion's join.
+//! `batch_size` pairs have collected, and single pairs that each take the next row of both inputs,
+//! as the consecutive keys of a 1:1 join do, wait as one diagonal run. Only the columns the filter
+//! reads are then copied out of the runs, as slices of the inputs for a diagonal run, the filter is
+//! evaluated once for all of them, and only the pairs that pass go on to the output, which
+//! materializes a batch once `batch_size` pairs have passed. A selective filter so neither copies
+//! the other columns of the pairs it drops nor emits small batches, as apache/datafusion#27278 and
+//! #27928 do in DataFusion's join.
 //!
 //! An outer join also outputs, with nulls, each row of its outer sides that matches on the keys
 //! but whose pairs all fail. A run that holds every pair of its streamed rows decides that for
@@ -43,8 +43,8 @@ use arrow::datatypes::SchemaRef;
 use datafusion::common::{exec_err, Result};
 use datafusion::physical_expr::PhysicalExpr;
 
-use super::output::{materialize_runs, slot_of, Run};
-use super::stream::HeldBatch;
+use super::output::{materialize_runs, slot_of, Run, MAX_SLOTS};
+use super::stream::{HeldBatch, Side};
 
 /// A column the filter reads: its input, and its index in the batches the join holds of it.
 #[derive(Clone, Copy, Debug)]
@@ -102,12 +102,16 @@ impl Track {
     fn is_none(&self) -> bool {
         self.streamed == NO_TRACKER && self.buffered == NO_TRACKER
     }
+
+    /// Whether the run decides its streamed rows as it is filtered and tracks no buffered rows.
+    pub fn decides_rows(&self) -> bool {
+        self.streamed == ROWS_COMPLETE && self.buffered == NO_TRACKER
+    }
 }
 
 /// `streamed_len` streamed rows from `streamed_start` paired with `buffered_len` buffered rows
-/// from `buffered_start`, where one of the two lengths is 1. A diagonal run has two lengths of
-/// the same value above 1 and pairs the rows in step instead: each streamed row with the
-/// buffered row at its position.
+/// from `buffered_start`: one row of one side with each row of the other, or, in a diagonal run
+/// (equal lengths above 1), each streamed row with the buffered row at its position.
 #[derive(Clone, Copy)]
 pub(super) struct PairRun {
     pub streamed_slot: u32,
@@ -128,53 +132,43 @@ impl PairRun {
         self.streamed_len > 1 && self.buffered_len > 1
     }
 
-    fn streamed_run(&self) -> Run {
-        if self.streamed_len == 1 {
+    /// One side's rows of the run: its one row repeated for each pair, or its range.
+    fn side_run(&self, slot: u32, start: u32, len: u32) -> Run {
+        let pairs = self.len() as u32;
+        if len == 1 && pairs > 1 {
             Run::Repeat {
-                slot: self.streamed_slot,
-                row: self.streamed_start,
-                len: self.buffered_len,
+                slot,
+                row: start,
+                len: pairs,
             }
         } else {
-            Run::Range {
-                slot: self.streamed_slot,
-                start: self.streamed_start,
-                len: self.streamed_len,
-            }
+            Run::Range { slot, start, len }
         }
+    }
+
+    fn streamed_run(&self) -> Run {
+        self.side_run(self.streamed_slot, self.streamed_start, self.streamed_len)
     }
 
     fn buffered_run(&self) -> Run {
-        if self.buffered_len == 1 && self.streamed_len > 1 {
-            Run::Repeat {
-                slot: self.buffered_slot,
-                row: self.buffered_start,
-                len: self.streamed_len,
-            }
-        } else {
-            Run::Range {
-                slot: self.buffered_slot,
-                start: self.buffered_start,
-                len: self.buffered_len,
-            }
-        }
+        self.side_run(self.buffered_slot, self.buffered_start, self.buffered_len)
     }
 
-    /// The pairs at `offsets` of this run, as streamed rows and buffered rows: one side a single
-    /// row, paired with each row of the other, or, in a diagonal run, two ranges of the same
-    /// length paired in step.
+    /// The pairs at `offsets` of this run, as streamed rows and buffered rows.
     pub fn rows(&self, offsets: Range<usize>) -> (Range<usize>, Range<usize>) {
-        let (s, b) = (self.streamed_start as usize, self.buffered_start as usize);
-        if self.streamed_len == 1 {
-            (s..s + 1, b + offsets.start..b + offsets.end)
-        } else if self.buffered_len == 1 {
-            (s + offsets.start..s + offsets.end, b..b + 1)
-        } else {
-            (
-                s + offsets.start..s + offsets.end,
-                b + offsets.start..b + offsets.end,
-            )
-        }
+        // A side of one row has it in every pair, and a longer side a row per pair.
+        let side = |start: u32, len: u32| {
+            let start = start as usize;
+            if len == 1 {
+                start..start + 1
+            } else {
+                start + offsets.start..start + offsets.end
+            }
+        };
+        (
+            side(self.streamed_start, self.streamed_len),
+            side(self.buffered_start, self.buffered_len),
+        )
     }
 }
 
@@ -198,15 +192,12 @@ pub(super) struct PendingPairs {
     /// The tracking of each run, in a join that tracks rows. An inner join leaves it empty, so
     /// that its runs stay small.
     pub tracks: Vec<Track>,
-    /// Whether the join tracks rows.
-    tracks_rows: bool,
-    /// The extras, each with the number of runs before it.
+    pub tracks_rows: bool,
+    /// The extras, each with the number of runs before it. Only a join that tracks rows has them.
     pub extras: Vec<(usize, Extra)>,
-    /// Whether a run tracks rows or an extra is pending, so that the output takes the runs one by
-    /// one, in order with the extras.
-    pub in_order: bool,
-    /// Whether every run holds every pair of its streamed rows, or the join is an inner join, and
-    /// no tracker ends among the extras, so that the output can take the pending pairs in bulk.
+    /// Whether every run decides its rows as it is filtered ([`Track::decides_rows`]) and no
+    /// tracker ends among the extras, so that the output can take the pending pairs in bulk.
+    /// Always true in an inner join.
     pub complete: bool,
     /// Whether a run is diagonal.
     pub diagonal: bool,
@@ -221,13 +212,12 @@ impl PendingPairs {
         let tracks_rows = filter.outer_rows != OuterRows::None;
         Self {
             filter,
-            streamed: vec![],
-            buffered: vec![],
+            streamed: Vec::with_capacity(MAX_SLOTS),
+            buffered: Vec::with_capacity(MAX_SLOTS),
             runs: vec![],
             tracks: vec![],
             tracks_rows,
             extras: vec![],
-            in_order: tracks_rows,
             complete: true,
             diagonal: false,
             num_pairs: 0,
@@ -282,17 +272,19 @@ impl PendingPairs {
             self.tracks_rows || track.is_none(),
             "a join that does not track rows"
         );
-        if n == 1 {
-            let (s, b) = (streamed_rows.start as u32, buffered_rows.start as u32);
-            if let Some(last) = self.diagonal_end(streamed_slot, s, buffered_slot, b, track) {
-                last.streamed_len += 1;
-                last.buffered_len += 1;
-                self.diagonal = true;
-                return true;
-            }
+        if n == 1
+            && self.extend_diagonal(
+                streamed_slot,
+                streamed_rows.start as u32,
+                buffered_slot,
+                buffered_rows.start as u32,
+                track,
+            )
+        {
+            return true;
         }
         if self.tracks_rows {
-            self.complete &= track.streamed == ROWS_COMPLETE && track.buffered == NO_TRACKER;
+            self.complete &= track.decides_rows();
             self.tracks.push(track);
         }
         self.runs.push(PairRun {
@@ -306,62 +298,62 @@ impl PendingPairs {
         true
     }
 
-    /// The last run, if the pair of `streamed_row` and `buffered_row` continues it as a diagonal
-    /// run: it is a single pair or diagonal, from the same batches, and the pair takes the next
-    /// row of both, with no extra in between. In an outer join both decide their streamed rows as
-    /// they are filtered and track no buffered rows, so that a diagonal run has nothing to track
-    /// row by row.
-    fn diagonal_end(
+    /// Extends the last run as a diagonal run with the pair of `streamed_row` and `buffered_row`,
+    /// or returns false if the pair does not continue it: the last run must be a single pair or
+    /// diagonal, from the same batches, with no extra after it, and the pair must take the next
+    /// row of both. In an outer join both must decide their rows as they are filtered, so that a
+    /// diagonal run has nothing to track row by row.
+    fn extend_diagonal(
         &mut self,
         streamed_slot: u32,
         streamed_row: u32,
         buffered_slot: u32,
         buffered_row: u32,
         track: Track,
-    ) -> Option<&mut PairRun> {
+    ) -> bool {
         if self
             .extras
             .last()
             .is_some_and(|&(at, _)| at == self.runs.len())
         {
-            return None;
+            return false;
         }
-        if self.tracks_rows {
-            let decided = |t: &Track| t.streamed == ROWS_COMPLETE && t.buffered == NO_TRACKER;
-            if !decided(&track) || !self.tracks.last().is_some_and(decided) {
-                return None;
-            }
+        if self.tracks_rows
+            && !(track.decides_rows() && self.tracks.last().is_some_and(Track::decides_rows))
+        {
+            return false;
         }
-        let last = self.runs.last_mut()?;
-        (last.streamed_len == last.buffered_len
-            && last.streamed_slot == streamed_slot
-            && last.buffered_slot == buffered_slot
-            && last.streamed_start + last.streamed_len == streamed_row
-            && last.buffered_start + last.buffered_len == buffered_row)
-            .then_some(last)
+        let Some(last) = self.runs.last_mut() else {
+            return false;
+        };
+        if last.streamed_len != last.buffered_len
+            || last.streamed_slot != streamed_slot
+            || last.buffered_slot != buffered_slot
+            || last.streamed_start + last.streamed_len != streamed_row
+            || last.buffered_start + last.buffered_len != buffered_row
+        {
+            return false;
+        }
+        last.streamed_len += 1;
+        last.buffered_len += 1;
+        self.diagonal = true;
+        true
     }
 
     /// Adds rows of `batch` that the output takes with nulls for the other side, or returns false
     /// if `batch` would exceed the input batches pending pairs may keep alive.
-    pub fn push_rows(
-        &mut self,
-        streamed: bool,
-        batch: &Arc<HeldBatch>,
-        rows: Range<usize>,
-    ) -> bool {
-        let slots = if streamed {
-            &mut self.streamed
-        } else {
-            &mut self.buffered
+    pub fn push_rows(&mut self, side: Side, batch: &Arc<HeldBatch>, rows: Range<usize>) -> bool {
+        let slots = match side {
+            Side::Streamed => &mut self.streamed,
+            Side::Buffered => &mut self.buffered,
         };
         let Some(slot) = slot_of(slots, batch) else {
             return false;
         };
         let (start, len) = (rows.start as u32, rows.len() as u32);
-        let extra = if streamed {
-            Extra::Streamed { slot, start, len }
-        } else {
-            Extra::Buffered { slot, start, len }
+        let extra = match side {
+            Side::Streamed => Extra::Streamed { slot, start, len },
+            Side::Buffered => Extra::Buffered { slot, start, len },
         };
         self.num_rows += rows.len();
         self.push_extra(extra);
@@ -369,7 +361,6 @@ impl PendingPairs {
     }
 
     pub fn push_extra(&mut self, extra: Extra) {
-        self.in_order = true;
         self.complete &= !matches!(extra, Extra::End(_));
         self.extras.push((self.runs.len(), extra));
     }
@@ -381,17 +372,20 @@ impl PendingPairs {
         if n == 0 {
             return Ok(BooleanBuffer::new_unset(0));
         }
+        // Each side's runs, and their gather, are built once for all the columns read of it.
         let mut streamed_runs: Option<Vec<Run>> = None;
         let mut buffered_runs: Option<Vec<Run>> = None;
+        let (mut streamed_gather, mut buffered_gather) = (None, None);
         let mut columns: Vec<ArrayRef> = Vec::with_capacity(self.filter.columns.len());
         for (column, field) in self.filter.columns.iter().zip(self.filter.schema.fields()) {
-            let (slots, index, runs) = match *column {
+            let (slots, index, runs, gather) = match *column {
                 FilterColumn::Streamed(i) => (
                     &self.streamed,
                     i,
                     &*streamed_runs.get_or_insert_with(|| {
                         self.runs.iter().map(PairRun::streamed_run).collect()
                     }),
+                    &mut streamed_gather,
                 ),
                 FilterColumn::Buffered(i) => (
                     &self.buffered,
@@ -399,10 +393,17 @@ impl PendingPairs {
                     &*buffered_runs.get_or_insert_with(|| {
                         self.runs.iter().map(PairRun::buffered_run).collect()
                     }),
+                    &mut buffered_gather,
                 ),
             };
             let sources: Vec<&ArrayRef> = slots.iter().map(|b| b.batch.column(index)).collect();
-            columns.push(materialize_runs(&sources, runs, n, field.data_type())?);
+            columns.push(materialize_runs(
+                &sources,
+                runs,
+                n,
+                field.data_type(),
+                gather,
+            )?);
         }
         let options = RecordBatchOptions::new().with_row_count(Some(n));
         let batch =
@@ -426,7 +427,6 @@ impl PendingPairs {
         self.runs.clear();
         self.tracks.clear();
         self.extras.clear();
-        self.in_order = self.tracks_rows;
         self.complete = true;
         self.diagonal = false;
         self.num_pairs = 0;

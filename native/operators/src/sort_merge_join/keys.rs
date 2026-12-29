@@ -141,6 +141,30 @@ impl KeyEncoder {
             options: self.options,
         })
     }
+
+    /// A copy of row `i` of `keys` alone, which keeps none of their batch's memory alive.
+    pub fn copy_row(&self, keys: &BatchKeys, i: usize) -> BatchKeys {
+        let copy = match &keys.keys {
+            Keys::U64(v) => Keys::U64(Arc::new(vec![v[i]])),
+            Keys::U128(v) => Keys::U128(Arc::new(vec![v[i]])),
+            Keys::Binary(a) => Keys::Binary(ByteKeys::from_value(a.value(i))),
+            Keys::LargeBinary(a) => Keys::LargeBinary(ByteKeys::from_value(a.value(i))),
+            Keys::Rows(rows) => {
+                let Encoding::Rows(converter) = &self.encoding else {
+                    unreachable!("row keys come from the row encoding");
+                };
+                let row = rows.row(i);
+                let mut copy = converter.empty_rows(1, row.as_ref().len());
+                copy.push(row);
+                Keys::Rows(Arc::new(copy))
+            }
+        };
+        BatchKeys {
+            keys: copy,
+            nulls: None,
+            options: keys.options,
+        }
+    }
 }
 
 /// Whether a single key of this type maps to an unsigned integer, and of how many bytes.
@@ -339,27 +363,6 @@ impl BatchKeys {
         end
     }
 
-    /// A copy of row `i` alone, which keeps none of this batch's memory alive.
-    pub fn copy_row(&self, i: usize) -> BatchKeys {
-        let keys = match &self.keys {
-            Keys::U64(v) => Keys::U64(Arc::new(vec![v[i]])),
-            Keys::U128(v) => Keys::U128(Arc::new(vec![v[i]])),
-            Keys::Binary(a) => Keys::Binary(ByteKeys::from_value(a.value(i))),
-            Keys::LargeBinary(a) => Keys::LargeBinary(ByteKeys::from_value(a.value(i))),
-            Keys::Rows(rows) => {
-                let row = rows.row(i);
-                let mut copy = rows_like(rows, row.as_ref().len());
-                copy.push(row);
-                Keys::Rows(Arc::new(copy))
-            }
-        };
-        BatchKeys {
-            keys,
-            nulls: None,
-            options: self.options,
-        }
-    }
-
     /// Whether the keys refer to the key columns' buffers rather than copying them.
     pub fn shares_columns(&self) -> bool {
         matches!(self.keys, Keys::Binary(_) | Keys::LargeBinary(_))
@@ -375,13 +378,6 @@ impl BatchKeys {
             Keys::Rows(rows) => rows.size(),
         }
     }
-}
-
-fn rows_like(rows: &Rows, data_capacity: usize) -> Rows {
-    let mut copy = rows.clone();
-    copy.clear();
-    copy.reserve(1, data_capacity);
-    copy
 }
 
 #[cfg(test)]

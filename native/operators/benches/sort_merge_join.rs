@@ -39,6 +39,14 @@ use tokio::runtime::Runtime;
 
 const BATCH: usize = 8192;
 
+/// An input's schema and sorted batches.
+type Input = (SchemaRef, Vec<RecordBatch>);
+
+fn memory_source((schema, batches): &Input) -> Arc<dyn ExecutionPlan> {
+    MemorySourceConfig::try_new_exec(std::slice::from_ref(batches), Arc::clone(schema), None)
+        .unwrap()
+}
+
 fn schema(prefix: &str, string_key: bool) -> SchemaRef {
     let key_type = if string_key {
         DataType::Utf8
@@ -52,16 +60,11 @@ fn schema(prefix: &str, string_key: bool) -> SchemaRef {
     ]))
 }
 
-fn batches(prefix: &str, keys: Vec<i64>, string_key: bool) -> (SchemaRef, Vec<RecordBatch>) {
+fn batches(prefix: &str, keys: Vec<i64>, string_key: bool) -> Input {
     batches_of(prefix, keys, string_key, BATCH)
 }
 
-fn batches_of(
-    prefix: &str,
-    mut keys: Vec<i64>,
-    string_key: bool,
-    batch_size: usize,
-) -> (SchemaRef, Vec<RecordBatch>) {
+fn batches_of(prefix: &str, mut keys: Vec<i64>, string_key: bool, batch_size: usize) -> Input {
     keys.sort_unstable();
     let schema = schema(prefix, string_key);
     let batches = keys
@@ -106,8 +109,8 @@ impl Rng {
 
 struct Inputs {
     name: &'static str,
-    left: (SchemaRef, Vec<RecordBatch>),
-    right: (SchemaRef, Vec<RecordBatch>),
+    left: Input,
+    right: Input,
 }
 
 fn inputs() -> Vec<Inputs> {
@@ -172,10 +175,6 @@ fn inputs() -> Vec<Inputs> {
 }
 
 fn plans(inputs: &Inputs, join_type: JoinType) -> (Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>) {
-    let source = |(schema, batches): &(SchemaRef, Vec<RecordBatch>)| {
-        MemorySourceConfig::try_new_exec(std::slice::from_ref(batches), Arc::clone(schema), None)
-            .unwrap() as Arc<dyn ExecutionPlan>
-    };
     let on = || {
         let l: PhysicalExprRef = Arc::new(Column::new("l_k", 0));
         let r: PhysicalExprRef = Arc::new(Column::new("r_k", 0));
@@ -183,8 +182,8 @@ fn plans(inputs: &Inputs, join_type: JoinType) -> (Arc<dyn ExecutionPlan>, Arc<d
     };
     let comet = Arc::new(
         CometSortMergeJoinExec::try_new(
-            source(&inputs.left),
-            source(&inputs.right),
+            memory_source(&inputs.left),
+            memory_source(&inputs.right),
             on(),
             join_type,
             vec![SortOptions::default()],
@@ -193,8 +192,8 @@ fn plans(inputs: &Inputs, join_type: JoinType) -> (Arc<dyn ExecutionPlan>, Arc<d
     );
     let datafusion = Arc::new(
         SortMergeJoinExec::try_new(
-            source(&inputs.left),
-            source(&inputs.right),
+            memory_source(&inputs.left),
+            memory_source(&inputs.right),
             on(),
             None,
             join_type,
@@ -216,9 +215,6 @@ fn run(runtime: &Runtime, plan: &Arc<dyn ExecutionPlan>, ctx: &Arc<TaskContext>)
             .sum()
     })
 }
-
-/// One input of a filtered join case: its schema and sorted batches of `BATCH` rows.
-type Input = (SchemaRef, Vec<RecordBatch>);
 
 /// A join on `left[left_key] = right[right_key]` with the filter
 /// `right[right_col] < left[left_col] + offset`, emitting the join schema's `projection`.
@@ -255,19 +251,14 @@ fn int32_input(names: &[&str], rows: Vec<Vec<Option<i32>>>) -> Input {
 }
 
 /// TPC-DS q72's `catalog_sales` x `inventory` join on the item, as one task of the 10 TB run
-/// sees it, scaled down: per item, `cs` streamed rows with `cs_quantity` in 1..=100 and `inv`
-/// buffered rows with `inv_quantity_on_hand` in 0..1000. All 12 columns are Int32, as in the
-/// cluster profile, and the join emits 9 of them. `inv_quantity_on_hand < cs_quantity + offset`
-/// keeps about 5% of the pairs at offset 0. With `sorted`, each item's inventory rows ascend on
-/// the quantity, so the passing pairs are one range per streamed row rather than scattered.
-fn q72_case(
-    name: &'static str,
-    items: i32,
-    cs: usize,
-    inv: usize,
-    sorted: bool,
-    offset: i64,
-) -> FilteredCase {
+/// sees it, scaled down: for each of 8 items, 1000 streamed rows with `cs_quantity` in 1..=100
+/// and 3000 buffered rows with `inv_quantity_on_hand` in 0..1000. All 12 columns are Int32, as in
+/// the cluster profile, and the join emits 9 of them. `inv_quantity_on_hand < cs_quantity +
+/// offset` keeps about 5% of the pairs at offset 0. With `sorted`, each item's inventory rows
+/// ascend on the quantity, so the passing pairs are one range per streamed row rather than
+/// scattered.
+fn q72_case(name: &'static str, join_type: JoinType, sorted: bool, offset: i64) -> FilteredCase {
+    let (items, cs, inv) = (8, 1000, 3000);
     let mut rng = Rng(0x2545_F491_4F6C_DD1D);
     let mut left = Vec::with_capacity(items as usize * cs);
     let mut right = Vec::with_capacity(items as usize * inv);
@@ -305,7 +296,7 @@ fn q72_case(
     }
     FilteredCase {
         name,
-        join_type: JoinType::Inner,
+        join_type,
         left: int32_input(
             &[
                 "cs_sold_date_sk",
@@ -369,115 +360,84 @@ fn keyed_input(prefix: &str, keys: Vec<i64>, value_range: u64, rng: &mut Rng) ->
 }
 
 /// Short key groups, where a filter can save little copying and costs its per-pair overhead:
-/// `r_v < l_v` with values in 0..1000 on both sides keeps about half of the pairs.
+/// `r_v < l_v + offset` with values in 0..1000 on both sides keeps about half of the pairs at
+/// offset 0.
 fn keyed_case(
     name: &'static str,
+    join_type: JoinType,
     left_keys: Vec<i64>,
     right_keys: Vec<i64>,
     left_range: u64,
+    offset: i64,
 ) -> FilteredCase {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     FilteredCase {
         name,
-        join_type: JoinType::Inner,
+        join_type,
         left: keyed_input("l", left_keys, left_range, &mut rng),
         right: keyed_input("r", right_keys, 1000, &mut rng),
         left_key: 0,
         right_key: 0,
         left_col: 1,
         right_col: 1,
-        offset: 0,
-        projection: vec![0, 2, 5],
-    }
-}
-
-/// `case` as a join of `join_type`.
-fn as_join(name: &'static str, join_type: JoinType, case: FilteredCase) -> FilteredCase {
-    FilteredCase {
-        name,
-        join_type,
-        ..case
-    }
-}
-
-/// `case` with `offset` in its filter.
-fn with_offset(name: &'static str, offset: i64, case: FilteredCase) -> FilteredCase {
-    FilteredCase {
-        name,
         offset,
-        ..case
+        projection: vec![0, 2, 5],
     }
 }
 
 fn filtered_cases() -> Vec<FilteredCase> {
     const N: i64 = 1 << 18;
+    let many_to_many = || (0..20_000).map(|i| i / 100).collect();
+    let one_to_one = |name, join_type, offset| {
+        keyed_case(
+            name,
+            join_type,
+            (0..N).collect(),
+            (0..N).collect(),
+            1000,
+            offset,
+        )
+    };
     vec![
-        q72_case("q72", 8, 1000, 3000, false, 0),
-        q72_case("q72_sorted", 8, 1000, 3000, true, 0),
-        q72_case("q72_high_pass", 8, 1000, 3000, false, 900),
-        keyed_case("one_to_one_half", (0..N).collect(), (0..N).collect(), 1000),
+        q72_case("q72", JoinType::Inner, false, 0),
+        q72_case("q72_sorted", JoinType::Inner, true, 0),
+        q72_case("q72_high_pass", JoinType::Inner, false, 900),
+        one_to_one("one_to_one_half", JoinType::Inner, 0),
         keyed_case(
             "fk_pk_x4_half",
+            JoinType::Inner,
             (0..4 * N).map(|i| i / 4).collect(),
             (0..N).collect(),
             1000,
+            0,
         ),
         // 100 rows per key on both sides, with left values in 0..100: about 5% pass.
         keyed_case(
             "many_to_many_x100_selective",
-            (0..20_000).map(|i| i / 100).collect(),
-            (0..20_000).map(|i| i / 100).collect(),
+            JoinType::Inner,
+            many_to_many(),
+            many_to_many(),
             100,
+            0,
         ),
         // Outer joins also output the rows whose pairs all fail. In q72's shape few streamed rows
-        // do, so a left join mostly costs what an inner join does, and a full join outputs the
-        // inventory rows that pass with no catalog_sales row.
-        as_join(
-            "q72_left",
-            JoinType::Left,
-            q72_case("", 8, 1000, 3000, false, 0),
-        ),
-        as_join(
-            "q72_full",
-            JoinType::Full,
-            q72_case("", 8, 1000, 3000, false, 0),
-        ),
-        as_join(
-            "one_to_one_half_left",
-            JoinType::Left,
-            keyed_case("", (0..N).collect(), (0..N).collect(), 1000),
-        ),
-        // Every pair passes, the well-predicted case of the two above.
-        with_offset(
-            "one_to_one_all",
-            1000,
-            keyed_case("", (0..N).collect(), (0..N).collect(), 1000),
-        ),
-        with_offset(
-            "one_to_one_all_left",
-            1000,
-            as_join(
-                "",
-                JoinType::Left,
-                keyed_case("", (0..N).collect(), (0..N).collect(), 1000),
-            ),
-        ),
-        as_join(
+        // do, and a full join outputs the inventory rows that pass with no catalog_sales row.
+        q72_case("q72_left", JoinType::Left, false, 0),
+        q72_case("q72_full", JoinType::Full, false, 0),
+        one_to_one("one_to_one_half_left", JoinType::Left, 0),
+        // `one_to_one_half` and `one_to_one_half_left` with every pair passing, the
+        // well-predicted case.
+        one_to_one("one_to_one_all", JoinType::Inner, 1000),
+        one_to_one("one_to_one_all_left", JoinType::Left, 1000),
+        keyed_case(
             "many_to_many_x100_selective_full",
             JoinType::Full,
-            keyed_case(
-                "",
-                (0..20_000).map(|i| i / 100).collect(),
-                (0..20_000).map(|i| i / 100).collect(),
-                100,
-            ),
+            many_to_many(),
+            many_to_many(),
+            100,
+            0,
         ),
     ]
-}
-
-fn memory_source((schema, batches): &Input) -> Arc<dyn ExecutionPlan> {
-    MemorySourceConfig::try_new_exec(std::slice::from_ref(batches), Arc::clone(schema), None)
-        .unwrap()
 }
 
 /// The case's join filter, `right[right_col] < left[left_col] + offset`.
@@ -486,18 +446,18 @@ fn case_filter(case: &FilteredCase) -> JoinFilter {
     let right = case.right.0.field(case.right_col).clone();
     let l: PhysicalExprRef = Arc::new(Column::new(left.name(), 0));
     let r: PhysicalExprRef = Arc::new(Column::new(right.name(), 1));
-    let bound = match (case.offset, left.data_type()) {
-        (0, _) => l,
-        (offset, DataType::Int32) => Arc::new(BinaryExpr::new(
+    let offset = match (case.offset, left.data_type()) {
+        (0, _) => None,
+        (offset, DataType::Int32) => Some(ScalarValue::Int32(Some(offset as i32))),
+        (offset, _) => Some(ScalarValue::Int64(Some(offset))),
+    };
+    let bound = match offset {
+        Some(offset) => Arc::new(BinaryExpr::new(
             l,
             Operator::Plus,
-            Arc::new(Literal::new(ScalarValue::Int32(Some(offset as i32)))),
+            Arc::new(Literal::new(offset)),
         )),
-        (offset, _) => Arc::new(BinaryExpr::new(
-            l,
-            Operator::Plus,
-            Arc::new(Literal::new(ScalarValue::Int64(Some(offset)))),
-        )),
+        None => l,
     };
     JoinFilter::new(
         Arc::new(BinaryExpr::new(r, Operator::Lt, bound)),
@@ -649,7 +609,10 @@ fn criterion_benchmark(c: &mut Criterion) {
         };
         let above = project(Arc::clone(&comet), [1, 4]);
         let join = comet.downcast_ref::<CometSortMergeJoinExec>().unwrap();
-        let pushed = project(Arc::new(join.projected(vec![1, 4]).unwrap()), [0, 1]);
+        let pushed = project(
+            Arc::new(join.with_projection(Some(vec![1, 4])).unwrap()),
+            [0, 1],
+        );
         assert_eq!(run(&runtime, &above, &ctx), run(&runtime, &pushed, &ctx));
         let id = format!("{name}/{join_type}");
         group.bench_with_input(BenchmarkId::new("project_above", &id), &id, |b, _| {

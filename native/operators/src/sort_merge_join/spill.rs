@@ -15,12 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The spill file of one key group.
+//! The spill files of one key group.
 //!
-//! DataFusion's spill reader decodes batches in place from 128 KiB read buffers, so every batch
-//! read back holds a whole buffer however few rows it has. This file is read with Arrow's IPC
-//! stream reader instead, which gives each batch buffers of its own size, so the memory a batch
-//! read back is reserved for is the memory it holds.
+//! They are read back with Arrow's synchronous IPC stream reader, since a full join with a filter
+//! reads its group back from the merge loop, which does not await. The reader gives each batch
+//! buffers of its own size, so the memory a batch read back is reserved for is the memory it holds.
 
 use std::fs::File;
 use std::io::{BufReader, BufWriter};
@@ -30,9 +29,8 @@ use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
 use arrow::ipc::reader::StreamReader;
 use arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
-use arrow::ipc::CompressionType;
 use datafusion::common::config::SpillCompression;
-use datafusion::common::{exec_datafusion_err, exec_err, Result};
+use datafusion::common::{exec_datafusion_err, exec_err, DataFusionError, Result};
 use datafusion::execution::disk_manager::DiskManager;
 use datafusion::execution::spill_file::{SpillFile, SpillWriter};
 use datafusion::physical_plan::metrics::SpillMetrics;
@@ -63,12 +61,8 @@ impl GroupSpill {
             let file = args
                 .disk_manager
                 .create_tmp_file("CometSortMergeJoin key group")?;
-            let compression = match args.compression {
-                SpillCompression::Zstd => Some(CompressionType::ZSTD),
-                SpillCompression::Lz4Frame => Some(CompressionType::LZ4_FRAME),
-                SpillCompression::Uncompressed => None,
-            };
-            let options = IpcWriteOptions::default().try_with_compression(compression)?;
+            let options =
+                IpcWriteOptions::default().try_with_compression(args.compression.into())?;
             let writer = StreamWriter::try_new_with_options(
                 BufWriter::new(file.open_writer()?),
                 args.schema,
@@ -90,7 +84,7 @@ impl GroupSpill {
             let mut inner = writer
                 .into_inner()?
                 .into_inner()
-                .map_err(|e| exec_datafusion_err!("flushing a key group spill: {e}"))?;
+                .map_err(|e| DataFusionError::IoError(e.into_error()))?;
             inner.finish()?;
             metrics
                 .spilled_bytes

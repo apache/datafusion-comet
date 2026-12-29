@@ -25,8 +25,8 @@
 //! - the key group, which is the only part that grows with the data and the only part that
 //!   spills: when a reservation fails, the group's batches are written to disk and read back
 //!   once per streamed batch that joins with them,
-//! - the output in progress, which is at most one output batch of row references and a bounded
-//!   number of input batches those references keep alive.
+//! - the output in progress and, with a filter, the pairs waiting for it: each at most one output
+//!   batch of runs or row references, and a bounded number of input batches they keep alive.
 //!
 //! Every input batch is reserved before the join keeps it and released when the last reference
 //! to it is dropped, so the reservation follows what is held rather than an estimate.
@@ -62,6 +62,7 @@ use datafusion::physical_expr::projection::ProjectionMapping;
 use datafusion::physical_expr::{
     add_offset_to_expr, PhysicalExpr, PhysicalExprRef, PhysicalSortExpr,
 };
+use datafusion::physical_plan::apply_expression_roots;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::joins::utils::{build_join_schema, check_join_is_valid, JoinFilter};
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
@@ -197,46 +198,50 @@ impl CometSortMergeJoinExec {
         Ok(self)
     }
 
-    /// Emits only the columns of the join schema at `projection`, which must ascend.
-    pub fn with_projection(mut self, projection: Option<Vec<usize>>) -> Result<Self> {
-        if let Some(p) = &projection {
-            if p.windows(2).any(|w| w[0] >= w[1]) {
-                return plan_err!("CometSortMergeJoinExec projection must ascend, got {p:?}");
-            }
-            if p.last()
-                .is_some_and(|&i| i >= self.join_schema.fields().len())
-            {
-                return plan_err!("CometSortMergeJoinExec projection {p:?} is out of range");
-            }
-        }
-        self.schema = match &projection {
-            Some(p) => Arc::new(self.join_schema.project(p)?),
-            None => Arc::clone(&self.join_schema),
-        };
-        self.cache = Arc::new(Self::compute_properties(
-            &self.left,
-            &self.right,
-            Arc::clone(&self.join_schema),
-            projection.as_deref(),
-            self.join_type,
-            &self.on,
-            &self.sort_options,
-        )?);
-        self.projection = projection;
-        Ok(self)
+    /// A copy of this join that emits only the columns of its join schema at `projection`, which
+    /// must ascend.
+    pub fn with_projection(&self, projection: Option<Vec<usize>>) -> Result<Self> {
+        self.rebuild(Arc::clone(&self.left), Arc::clone(&self.right), projection)
     }
 
-    /// A copy of this join that emits only the columns of its join schema at `projection`.
-    pub fn projected(&self, projection: Vec<usize>) -> Result<Self> {
-        Self::try_new(
-            Arc::clone(&self.left),
-            Arc::clone(&self.right),
+    /// This join over `left` and `right`, emitting the columns at `projection`.
+    fn rebuild(
+        &self,
+        left: Arc<dyn ExecutionPlan>,
+        right: Arc<dyn ExecutionPlan>,
+        projection: Option<Vec<usize>>,
+    ) -> Result<Self> {
+        let mut join = Self::try_new(
+            left,
+            right,
             self.on.clone(),
             self.join_type,
             self.sort_options.clone(),
         )?
-        .with_filter(self.filter.clone())?
-        .with_projection(Some(projection))
+        .with_filter(self.filter.clone())?;
+        let Some(p) = &projection else {
+            return Ok(join);
+        };
+        if p.windows(2).any(|w| w[0] >= w[1]) {
+            return plan_err!("CometSortMergeJoinExec projection must ascend, got {p:?}");
+        }
+        if p.last()
+            .is_some_and(|&i| i >= join.join_schema.fields().len())
+        {
+            return plan_err!("CometSortMergeJoinExec projection {p:?} is out of range");
+        }
+        join.schema = Arc::new(join.join_schema.project(p)?);
+        join.cache = Arc::new(Self::compute_properties(
+            &join.left,
+            &join.right,
+            Arc::clone(&join.join_schema),
+            Some(p),
+            join.join_type,
+            &join.on,
+            &join.sort_options,
+        )?);
+        join.projection = projection;
+        Ok(join)
     }
 
     /// The columns of each input that the join keeps and emits, as `(left, right)`: the columns
@@ -379,14 +384,6 @@ impl CometSortMergeJoinExec {
         ))
     }
 
-    pub fn join_type(&self) -> JoinType {
-        self.join_type
-    }
-
-    pub fn on(&self) -> &[(PhysicalExprRef, PhysicalExprRef)] {
-        &self.on
-    }
-
     pub fn projection(&self) -> Option<&[usize]> {
         self.projection.as_deref()
     }
@@ -394,11 +391,11 @@ impl CometSortMergeJoinExec {
 
 /// The columns of one input that the join keeps once its keys are encoded, and the positions
 /// among them of the columns it emits.
-struct InputColumns {
+pub(super) struct InputColumns {
     /// Ascending, or `None` for all of them.
-    kept: Option<Vec<usize>>,
+    pub kept: Option<Vec<usize>>,
     /// `None` when the join emits every kept column.
-    emit: Option<Vec<usize>>,
+    pub emit: Option<Vec<usize>>,
 }
 
 impl InputColumns {
@@ -491,15 +488,9 @@ impl ExecutionPlan for CometSortMergeJoinExec {
         &self,
         f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
-        for (l, r) in &self.on {
-            if f(l)? == TreeNodeRecursion::Stop || f(r)? == TreeNodeRecursion::Stop {
-                return Ok(TreeNodeRecursion::Stop);
-            }
-        }
-        if let Some(filter) = &self.filter {
-            return f(filter.expression());
-        }
-        Ok(TreeNodeRecursion::Continue)
+        let join_keys = self.on.iter().flat_map(|(left, right)| [left, right]);
+        let filter = self.filter.iter().map(|filter| filter.expression());
+        apply_expression_roots(join_keys.chain(filter), f)
     }
 
     fn with_new_children(
@@ -509,17 +500,11 @@ impl ExecutionPlan for CometSortMergeJoinExec {
         let [left, right]: [_; 2] = children.try_into().map_err(|_| {
             DataFusionError::Internal("CometSortMergeJoinExec requires two children".into())
         })?;
-        Ok(Arc::new(
-            Self::try_new(
-                left,
-                right,
-                self.on.clone(),
-                self.join_type,
-                self.sort_options.clone(),
-            )?
-            .with_filter(self.filter.clone())?
-            .with_projection(self.projection.clone())?,
-        ))
+        Ok(Arc::new(self.rebuild(
+            left,
+            right,
+            self.projection.clone(),
+        )?))
     }
 
     fn execute(
@@ -543,10 +528,8 @@ impl ExecutionPlan for CometSortMergeJoinExec {
             right,
             left_keys,
             right_keys,
-            left_columns: left_columns.kept,
-            right_columns: right_columns.kept,
-            left_emit: left_columns.emit,
-            right_emit: right_columns.emit,
+            left_columns,
+            right_columns,
             filter,
             batch_size: context.session_config().batch_size(),
             reservation,
