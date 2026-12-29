@@ -122,6 +122,8 @@ fn is_ipv6_reference(reference: &str) -> bool {
     }
     // Ipv6Addr rejects leading zeros in an embedded IPv4 address, which java.net.URI allows, so
     // check that address separately and parse two zero groups in its place.
+    // An octet above i32::MAX is rejected here, but on JDK 17 and earlier java.net.URI throws
+    // NumberFormatException for it, which Spark does not catch, so Spark fails instead.
     match address.rsplit_once(':') {
         Some((head, last)) if is_ipv4_address(last) => {
             format!("{head}:0:0").parse::<Ipv6Addr>().is_ok()

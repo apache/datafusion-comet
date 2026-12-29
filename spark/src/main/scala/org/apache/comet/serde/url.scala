@@ -25,6 +25,12 @@ import org.apache.comet.serde.QueryPlanSerde.{exprToProtoInternal, scalarFunctio
 
 object CometParseUrl extends CometExpressionSerde[ParseUrl] {
 
+  override def getCompatibleNotes(): Seq[String] = Seq(
+    "On JDK 17 and earlier, Spark fails with `NumberFormatException` on an IPv6 literal whose " +
+      "embedded IPv4 address has an octet above 2147483647, such as " +
+      "`[::1.2.3.99999999999]`. Comet returns NULL, or raises `INVALID_URL` from `parse_url` " +
+      "in ANSI mode.")
+
   override def convert(
       expr: ParseUrl,
       inputs: Seq[Attribute],
