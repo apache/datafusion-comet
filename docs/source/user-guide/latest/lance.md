@@ -22,7 +22,7 @@ under the License.
 The optional Lance driver uses the input partitions planned by Lance Spark 0.9.0.
 Follow the [driver build instructions](https://github.com/apache/datafusion-comet/blob/main/contrib/lance/README.md)
 and add the driver JAR alongside Comet and the Lance Spark connector. If the loaded
-`libcomet` lacks the `lance-reader` capability, Spark keeps the connector's scan
+`libcomet` lacks the Lance scan provider, Spark keeps the connector's scan
 even when the setting below is enabled.
 
 ## Configuration

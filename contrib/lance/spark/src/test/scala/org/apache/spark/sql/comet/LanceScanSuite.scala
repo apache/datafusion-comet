@@ -86,7 +86,7 @@ class LanceScanSuite extends AnyFunSuite {
     assert(CometLanceNativeScan.readPlan(exec) == Left("unsupported Lance projection"))
   }
 
-  test("keep the Lance batch scan when libcomet lacks the lance-reader capability") {
+  test("keep the Lance batch scan when libcomet lacks the Lance scan provider") {
     // Maven points java.io.tmpdir at a module directory that JNI needs for library extraction.
     Files.createDirectories(Paths.get(System.getProperty("java.io.tmpdir")))
     val scan = new ConnectorScan(
@@ -115,7 +115,7 @@ class LanceScanSuite extends AnyFunSuite {
       val result = new LanceScanRuleExtension().tryTransformV2(exec)
       assert(result.exists(_ eq exec))
       val reasons = exec.getTagValue(CometExplainInfo.FALLBACK_REASONS).getOrElse(Set.empty)
-      assert(reasons.contains("The loaded libcomet does not provide the native Lance reader"))
+      assert(reasons.exists(_.contains(CometLanceNativeScan.LanceScanTypeUrl)))
     }
   }
 

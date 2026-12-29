@@ -23,7 +23,7 @@ This Spark driver plugin translates the input partitions planned by Lance Spark 
 into a Comet scan plan. A standard Comet build produces a native library
 (`libcomet`) without the Lance Rust reader. With that library, Lance Spark reads
 the partitions even if `spark.comet.scan.lanceNative.enabled=true`. When the loaded
-library advertises `lance-reader`, enabling the setting lets Comet read eligible scans.
+library includes the Lance scan provider, enabling the setting lets Comet read eligible scans.
 
 Build the standalone driver on JDK 17 with `./mvnw -Pspark-4.1,lance package -DskipTests`.
 The resulting `comet-contrib-lance-spark4.1_2.13-1.4.0-SNAPSHOT.jar` contains the
