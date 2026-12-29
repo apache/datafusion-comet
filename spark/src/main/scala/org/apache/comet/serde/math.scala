@@ -294,7 +294,17 @@ object CometBRound extends CometCodegenDispatch[BRound]
 
 object CometConv extends CometCodegenDispatch[Conv]
 
-object CometLog1p extends CometCodegenDispatch[Log1p]
+object CometLog1p extends CometScalarFunction[Log1p]("log1p") with CodegenDispatchFallback {
+
+  private val unsupportedReason = "Only `DoubleType` is supported"
+
+  override def getUnsupportedReasons(): Seq[String] = Seq(unsupportedReason)
+
+  override def getSupportLevel(expr: Log1p): SupportLevel = expr.child.dataType match {
+    case DoubleType => Compatible()
+    case _ => Unsupported(Some(unsupportedReason))
+  }
+}
 
 object CometPmod extends CometCodegenDispatch[Pmod]
 

@@ -461,7 +461,7 @@ Spark uses for code generation. Enabled by default via
 | `ln` | ✅ | Native |  |
 | `log` | ✅ | Native |  |
 | `log10` | ✅ | Native |  |
-| `log1p` | ✅ | Codegen dispatch |  |
+| `log1p` | ✅ | Hybrid | DOUBLE input runs in Rust after Spark type coercion. Other input types use the JVM codegen dispatcher. |
 | `log2` | ✅ | Native |  |
 | `mod` | ✅ | Native |  |
 | `negative` | ✅ | Native |  |

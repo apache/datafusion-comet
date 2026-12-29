@@ -140,6 +140,16 @@ query
 WITH e AS (SELECT id, IF(neg, -c, c) AS c FROM fs_edge_float)
 SELECT id, sqrt(c) FROM e
 
+-- log1p, DOUBLE
+query
+WITH e AS (SELECT id, IF(neg, -c, c) AS c FROM fs_edge_double)
+SELECT id, log1p(c) FROM e
+
+-- log1p, FLOAT
+query
+WITH e AS (SELECT id, IF(neg, -c, c) AS c FROM fs_edge_float)
+SELECT id, log1p(c) FROM e
+
 -- isnan, DOUBLE
 query
 WITH e AS (SELECT id, IF(neg, -c, c) AS c FROM fs_edge_double)
