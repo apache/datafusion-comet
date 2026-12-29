@@ -142,9 +142,9 @@ mod tests {
 
     #[test]
     fn reports_a_scalar_position_with_the_width_of_the_value() {
-        let position = ColumnarValue::Scalar(ScalarValue::Int32(Some(8)));
+        let position = ColumnarValue::Scalar(ScalarValue::Int32(Some(9)));
         let result = bit_get(array(Int8Array::from(vec![None, Some(1)])), position, 2);
-        assert_eq!(rejected_position(result), (8, 8));
+        assert_eq!(rejected_position(result), (9, 8));
     }
 
     #[test]

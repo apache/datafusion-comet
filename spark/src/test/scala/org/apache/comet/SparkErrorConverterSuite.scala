@@ -318,6 +318,7 @@ class SparkErrorConverterSuite extends AnyFunSuite {
         assert(error.isInstanceOf[IllegalArgumentException])
         val throwable = error.asInstanceOf[SparkThrowable]
         assert(throwable.getErrorClass == "INVALID_PARAMETER_VALUE.BIT_POSITION_RANGE")
+        assert(throwable.getMessageParameters.get("parameter") == "`pos`")
         assert(throwable.getMessageParameters.get("functionName") == "`bit_get`")
         assert(throwable.getMessageParameters.get("invalidValue") == position.toString)
         assert(throwable.getMessageParameters.get("upper") == "32")

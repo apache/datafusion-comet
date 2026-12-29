@@ -53,3 +53,6 @@ SELECT bit_get(l, 64) FROM test_bit_get_errors
 
 query expect_error_class(INVALID_PARAMETER_VALUE.BIT_POSITION_RANGE)
 SELECT getbit(i, pos) FROM test_bit_get_errors
+
+query expect_error(expects an integer value in [0, 64), but got 65.)
+SELECT bit_get(l, 65) FROM test_bit_get_errors
