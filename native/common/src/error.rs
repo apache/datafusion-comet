@@ -38,7 +38,8 @@ pub enum SparkError {
     },
 
     /// Like CastInvalidValue but maps to SparkDateTimeException instead of SparkNumberFormatException.
-    /// Used for string → timestamp/date cast failures.
+    /// Used for string → timestamp/date cast failures and for NaN or an infinity cast to
+    /// timestamp.
     #[error("[CAST_INVALID_INPUT] The value '{value}' of the type \"{from_type}\" cannot be cast to \"{to_type}\" \
         because it is malformed. Correct the value as per the syntax, or change its target type. \
         Use `try_cast` to tolerate malformed input and return NULL instead. If necessary \
@@ -241,25 +242,30 @@ pub enum SparkError {
 
     /// Multiple Parquet fields share the same field id when the read schema requested an
     /// id-based lookup. Mirrors Spark's `_LEGACY_ERROR_TEMP_2094`
-    /// (`foundDuplicateFieldInFieldIdLookupModeError`).
+    /// (`foundDuplicateFieldInFieldIdLookupModeError`). Spark's message names no file, so
+    /// `file_path` travels as a parameter for the 4.x shim's `FAILED_READ_FILE` wrapper. The
+    /// field resolver leaves it empty and the native Parquet scan fills in the file's Spark path.
     #[error("[_LEGACY_ERROR_TEMP_2094] Found duplicate field(s) by id: id={required_id} matches {matched_fields} in id-lookup mode")]
     DuplicateFieldByFieldId {
         required_id: i32,
         matched_fields: String,
+        file_path: String,
     },
 
     /// The read schema carries Parquet field ids but the file carries none. Mirrors the runtime
     /// error raised in Spark's `ParquetReadSupport` when
     /// `spark.sql.parquet.fieldId.read.ignoreMissing` is false. Spark's message names no file,
-    /// so `file_path` travels as a parameter for the 4.x shim's `FAILED_READ_FILE` wrapper.
+    /// so `file_path` travels as a parameter for the 4.x shim's `FAILED_READ_FILE` wrapper. The
+    /// reader sets the file's object-store key, which the native Parquet scan replaces with the
+    /// file's Spark path.
     #[error("Spark read schema expects field Ids, but Parquet file schema doesn't contain any field Ids. Please remove the field ids from Spark schema or ignore missing ids by setting `spark.sql.parquet.fieldId.read.ignoreMissing = true`")]
     ParquetMissingFieldIds { file_path: String },
 
     /// Schema mismatch when reading a Parquet column under a requested schema
     /// that's incompatible with the physical column type. Translated by the JVM
-    /// shim into Spark's `SchemaColumnConvertNotSupportedException`. The
-    /// `file_path` may be empty when the rejection happens at planning time
-    /// (the schema adapter doesn't carry the file path).
+    /// shim into Spark's `SchemaColumnConvertNotSupportedException`. The schema
+    /// adapter leaves `file_path` empty and the native Parquet scan fills in the
+    /// file's Spark path.
     #[error("Parquet column cannot be converted in file {file_path}. Column: [{column}], Expected: {spark_type}, Found: {physical_type}")]
     ParquetSchemaConvert {
         file_path: String,
@@ -268,17 +274,19 @@ pub enum SparkError {
         spark_type: String,
     },
 
-    /// Overflow in Parquet's millis-to-micros conversion. The per-file reader fills in the
-    /// original Spark path before the JVM wraps this in cannotReadFilesError.
+    /// Overflow in Parquet's millis-to-micros conversion. The native Parquet scan replaces the
+    /// reader's path with the file's original Spark path before the JVM wraps this in
+    /// cannotReadFilesError.
     #[error("long overflow")]
     ParquetTimestampOverflow { file_path: String },
 
     /// A per-file read failure (corrupt footer/page, truncated/empty file, deleted file) raised by
     /// the native parquet reader / object_store. Classified by typed `DataFusionError` variant (no
     /// message matching) and translated by the JVM shim into Spark's `FAILED_READ_FILE`
-    /// (`QueryExecutionErrors.cannotReadFilesError`). `file_path` may be empty when the underlying
-    /// error doesn't carry it (only `object_store::Error::NotFound` does); the JVM side then fills
-    /// it from the per-task file list.
+    /// (`QueryExecutionErrors.cannotReadFilesError`). Classification leaves `file_path` empty and
+    /// the native Parquet scan fills in the failing file's Spark path. A read failure raised
+    /// outside that scan keeps it empty, and the JVM names the task's file only when the task
+    /// reads a single file.
     #[error("Encountered error while reading file {file_path}: {message}")]
     CannotReadFile { file_path: String, message: String },
 
@@ -657,10 +665,12 @@ impl SparkError {
             SparkError::DuplicateFieldByFieldId {
                 required_id,
                 matched_fields,
+                file_path,
             } => {
                 serde_json::json!({
                     "requiredId": required_id,
                     "matchedFields": matched_fields,
+                    "filePath": file_path,
                 })
             }
             SparkError::ParquetMissingFieldIds { file_path } => {
@@ -1021,6 +1031,18 @@ impl std::fmt::Display for SparkErrorWithContext {
 
 impl std::error::Error for SparkErrorWithContext {}
 
+/// Iterates over `err` and every error reachable through `Error::source()`.
+///
+/// DataFusion, Arrow and Parquet wrap an external error in several layers before it reaches
+/// the JNI boundary (`External`, `Context`, `Shared`, `Diagnostic`, `ArrowError::ExternalError`,
+/// `ParquetError::External`, ...). All of them expose the wrapped error through `source()`, so
+/// callers looking for a `SparkError` should search this chain rather than match on variants.
+pub fn error_chain<'a>(
+    err: &'a (dyn std::error::Error + 'static),
+) -> impl Iterator<Item = &'a (dyn std::error::Error + 'static)> {
+    std::iter::successors(Some(err), |e| e.source())
+}
+
 impl From<SparkError> for SparkErrorWithContext {
     fn from(error: SparkError) -> Self {
         SparkErrorWithContext::new(error)
@@ -1057,6 +1079,53 @@ pub fn unwrap_arrow_external_error(error: ArrowError) -> DataFusionError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn find_spark_error(err: &DataFusionError) -> Option<&SparkError> {
+        error_chain(err).find_map(|e| e.downcast_ref::<SparkError>())
+    }
+
+    #[test]
+    fn test_error_chain_finds_spark_error_through_wrappers() {
+        let external = || DataFusionError::from(SparkError::DivideByZero);
+        let cases = [
+            ("External", external()),
+            ("Context", external().context("evaluating expression")),
+            (
+                "External(External)",
+                DataFusionError::External(Box::new(external())),
+            ),
+            ("Shared", DataFusionError::Shared(Arc::new(external()))),
+            (
+                "Diagnostic",
+                external().with_diagnostic(datafusion::common::Diagnostic::new_error(
+                    "divide by zero",
+                    None,
+                )),
+            ),
+            (
+                "ArrowError(ExternalError)",
+                DataFusionError::ArrowError(
+                    Box::new(ArrowError::ExternalError(Box::new(
+                        external().context("Error evaluating filter predicate"),
+                    ))),
+                    None,
+                ),
+            ),
+        ];
+        for (name, err) in &cases {
+            assert!(
+                matches!(find_spark_error(err), Some(SparkError::DivideByZero)),
+                "SparkError not found through {name}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_error_chain_without_spark_error() {
+        let err = DataFusionError::Execution("boom".to_string()).context("outer");
+        assert!(find_spark_error(&err).is_none());
+        assert_eq!(error_chain(&err).count(), 2);
+    }
 
     #[test]
     fn test_divide_by_zero_json() {

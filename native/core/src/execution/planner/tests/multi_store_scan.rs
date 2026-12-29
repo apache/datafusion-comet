@@ -32,6 +32,7 @@ use datafusion_comet_proto::spark_operator::{
 use datafusion_datasource::source::DataSourceExec;
 
 use crate::execution::planner::PhysicalPlanner;
+use crate::parquet::file_error_context::SparkFilePath;
 
 /// S3 options that build a store without network access: anonymous credentials and a region.
 fn offline_s3_options() -> HashMap<String, String> {
@@ -122,6 +123,31 @@ fn partition_mixing_libhdfs_and_native_reads_of_one_bucket_is_rejected() {
         error.contains("libhdfs"),
         "error should name the backend: {error}"
     );
+}
+
+#[test]
+fn scan_keeps_a_credential_free_path_for_timestamp_overflow() {
+    let planner = PhysicalPlanner::default();
+    for (original, expected) in [
+        ("file:/café@1%3Fsig%3D1%23f", "file:/café@1%3Fsig%3D1%23f"),
+        ("abfss://data@host/file", "abfss://data@host/file"),
+        (
+            "abfss://data:password@host/file?sig=example",
+            "abfss://data@host/file",
+        ),
+        ("s3a:/reader:password@bucket/part@1", "s3a://bucket/part@1"),
+        (
+            "s3a:/reader@old/%2e%2e/bucket/part@1",
+            "s3a://bucket/part@1",
+        ),
+        ("file:/part%23one?sig=example#fragment", "file:/part%23one"),
+    ] {
+        let files = planner
+            .get_partitioned_files(&partition(&[original]), &HashMap::new())
+            .unwrap();
+        let path = files[0].extensions.get::<SparkFilePath>().unwrap();
+        assert_eq!(path.0.as_ref(), expected, "{original}");
+    }
 }
 
 fn string_field(name: &str) -> SparkStructField {

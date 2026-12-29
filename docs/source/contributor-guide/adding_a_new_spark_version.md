@@ -74,35 +74,41 @@ properties:
   Scala patch version, so check that `org.scalameta:semanticdb-scalac_<scala.version>`
   exists at this version. Without it, `make format` and the Lint Java CI job
   cannot run scalafix on the new profile.
-- `shims.majorVerSrc` and `shims.minorVerSrc`: the directory names the
-  build helper plugin will add to the source path. By convention the
-  major-version directory groups shims that are identical across the family
-  (for example `spark-4.x`), and the minor-version directory holds
-  per-release overrides (for example `spark-4.2`).
+- `shims.majorVerSrc`, `shims.minorPlusVerSrc`, `shims.spark42PlusVerSrc`, and
+  `shims.minorVerSrc`: the directory names the build helper plugin adds to the
+  source path. By convention the major-version directory groups shims shared
+  across the family (for example `spark-4.x`), the `spark-X.Y+` directories
+  hold shims shared from a minor version onward (set to the empty placeholder
+  `spark-none` on older profiles), and the minor-version directory holds
+  per-release shims (for example `spark-4.2`).
 
 ### Lay Out the Shim Directories
 
-The build helper plugin in `spark/pom.xml` adds `src/main/${shims.majorVerSrc}`
-and `src/main/${shims.minorVerSrc}` to the compile source roots. Files in the
-minor directory shadow files in the major directory, so the typical pattern
-is:
+The build helper plugin in `spark/pom.xml` adds `src/main/${shims.majorVerSrc}`,
+`src/main/${shims.minorPlusVerSrc}`, `src/main/${shims.spark42PlusVerSrc}`, and
+`src/main/${shims.minorVerSrc}` to the compile source roots. Maven compiles all
+of a profile's active source roots together, so the roots must be disjoint (a
+class cannot be defined in more than one active root for the same profile). The
+typical pattern is:
 
 - `spark/src/main/spark-4.x/org/apache/comet/shims/` for shims that work for
   the whole 4.x family.
+- `spark/src/main/spark-4.1+/` and `spark/src/main/spark-4.2+/` for shims
+  shared from that minor release onward.
 - `spark/src/main/spark-X.Y/org/apache/comet/shims/` for files that have to
   diverge for one specific release.
 
 When Spark X.Y is brand new and you do not yet know which shims will need to
-diverge, start by setting `shims.majorVerSrc` to an existing major directory
-(for example `spark-4.x`) and `shims.minorVerSrc` to a new empty
+diverge, start by setting `shims.majorVerSrc` and any applicable `spark-X.Y+`
+properties to the shared directories and `shims.minorVerSrc` to a new
 `spark-X.Y` directory. Compile the project; the compiler will tell you which
-shims need a per-version override. Add only those, and leave the rest in the
-shared major directory. Commit `13e5f8cf5` ("refactor: consolidate identical
-spark-4.0 and spark-4.1 shims into spark-4.x") shows the cleanup that
-follows when shims that previously diverged turn out to be identical.
+shims need a per-version file. Add only those, and leave the rest in the shared
+directories. Commit `13e5f8cf5` ("refactor: consolidate identical spark-4.0 and
+spark-4.1 shims into spark-4.x") shows the cleanup that follows when shims that
+previously diverged turn out to be identical.
 
 The same layering applies to `spark/src/test/spark-X.Y/` and
-`common/src/main/spark-X.Y/`.
+`spark/src/test/spark-X.Y+/`.
 
 ### Add a Version-Detection Helper
 

@@ -32,7 +32,6 @@ use datafusion::common::test_util::batches_to_sort_string;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::memory::MemorySourceConfig;
-use datafusion::datasource::physical_plan::ParquetSource;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use datafusion::execution::object_store::ObjectStoreUrl;
@@ -1135,7 +1134,13 @@ async fn broadcast_filter_reaches_parquet_reader_after_complete_build() {
         .downcast_ref::<CometFilterExec>()
         .unwrap();
     let reader = filter.input().downcast_ref::<DataSourceExec>().unwrap();
-    let (_, source) = reader.downcast_to_file_source::<ParquetSource>().unwrap();
+    let (_, source, wrapped) =
+        crate::execution::operators::dynamic_filter::parquet_reader::concrete_parquet_source(
+            reader,
+        )
+        .unwrap();
+    // Attaching the reader filter keeps the read-error context of a native Parquet scan.
+    assert!(wrapped);
     let reader_filter = source.filter().unwrap();
     let reader_filter = find_dynamic_filter(&reader_filter).unwrap();
     let join_filter = produced_join_filter(&runtime.join);

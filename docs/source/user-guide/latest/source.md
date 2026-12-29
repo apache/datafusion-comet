@@ -30,16 +30,14 @@ To use this version of Comet, see the following section on building from the Git
 
 <!-- ENDIF -->
 
-<!-- IF_RELEASE -->
+Official source releases, with their signatures and checksums, are listed on the [Download](../../download.md) page.
 
-Official source releases can be downloaded from https://dist.apache.org/repos/dist/release/datafusion/
+<!-- IF_RELEASE -->
 
 ```console
 # Pick the latest version
 export COMET_VERSION=$COMET_VERSION
-# Download the tarball
-curl -O "https://dist.apache.org/repos/dist/release/datafusion/datafusion-comet-$COMET_VERSION/apache-datafusion-comet-$COMET_VERSION.tar.gz"
-# Unpack
+# Unpack the verified tarball downloaded from the Download page
 tar -xzf apache-datafusion-comet-$COMET_VERSION.tar.gz
 cd apache-datafusion-comet-$COMET_VERSION
 ```
@@ -78,3 +76,43 @@ To build Comet from the source distribution on an isolated environment without a
 ```console
 make release-nogit PROFILES="-Pspark-4.1"
 ```
+
+## Building with the jemalloc allocator
+
+Comet builds its native library with the [jemalloc](https://jemalloc.net/) allocator by default,
+instead of the system allocator, which is glibc malloc on Linux. In a long-running executor, glibc
+can keep several GiB of freed native memory resident until the container exceeds its memory limit
+(see [#7108](https://github.com/apache/datafusion-comet/issues/7108)). jemalloc returns freed memory
+to the operating system, so the executor's resident memory stays closer to what Comet uses. In one
+measurement, TPC-H query 18 at scale factor 1000 ran without executors being killed in pods half the
+size (see [#7344](https://github.com/apache/datafusion-comet/issues/7344#issuecomment-6830733603)).
+
+To build Comet with the system allocator instead, turn off the default Cargo features and keep the
+others when you build the native library:
+
+```console
+cd native && cargo build --release --no-default-features --features hdfs-opendal,delta && cd ..
+./mvnw install -Prelease -DskipTests -Pspark-4.1
+```
+
+jemalloc replaces the allocator of the Rust code in the native library. C code linked into it, such
+as zstd, the JVM and any other native library in the executor still allocate through glibc. To use
+jemalloc for the whole executor process instead, preload a jemalloc library installed on the
+executors, for example with `spark.executorEnv.LD_PRELOAD`, which needs no special Comet build.
+
+jemalloc reads its options from the `_RJEM_MALLOC_CONF` environment variable rather than
+`MALLOC_CONF`, because Comet links a build of jemalloc with prefixed symbols. Set it for executors
+with `spark.executorEnv._RJEM_MALLOC_CONF`, for example
+`--conf spark.executorEnv._RJEM_MALLOC_CONF=background_thread:true`.
+
+jemalloc fails every allocation on a kernel whose memory pages are larger than those of the machine
+it was built on. The jars that Comet publishes are built for 4 KiB pages, which is what
+x86_64 always uses and what the default arm64 kernels of Ubuntu, Debian, Fedora, RHEL 9 and 10 and
+Oracle Linux use. Some arm64 kernels use 64 KiB pages: RHEL 8 and its rebuilds, RHEL 9 and 10 when
+the optional `kernel-64k` is installed, and NVIDIA Grace systems running the 64 KiB kernel that NVIDIA
+recommends, for example Ubuntu's `linux-nvidia-64k`.
+
+`getconf PAGESIZE` prints the page size of a machine. On executors with 64 KiB pages, build Comet
+from source with the system allocator, or with `JEMALLOC_SYS_WITH_LG_PAGE=16` set in the
+environment, which builds jemalloc for 64 KiB pages. That library works on kernels with 4 KiB and
+64 KiB pages, but can raise memory use on the smaller ones.

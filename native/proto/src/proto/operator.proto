@@ -72,6 +72,7 @@ message Operator {
     MergeRows merge_rows = 122;
     ArrowPythonUdf arrow_python_udf = 123;
     CrossJoin cross_join = 124;
+    TextScan text_scan = 125;
     // Extension point for optional, out-of-tree contrib scans (Delta, Lance, ...). The concrete
     // scan message (e.g. `DeltaScan`) is packed into this envelope on the JVM side and dispatched
     // by `type_url` on the native side. Using a single permanent field -- rather than a new oneof
@@ -292,6 +293,26 @@ message CsvOptions {
   bool truncated_rows = 8;
 }
 
+// Native Text scan, mirroring Spark's `text` data source (a single `value: string` column).
+message TextScan {
+  // Partition columns are not supported by the native Text scan, so there is no partition schema.
+  reserved 2;
+  reserved "partition_schema";
+  repeated SparkStructField data_schema = 1;
+  repeated int32 projection_vector = 3;
+  repeated SparkFilePartition file_partitions = 4;
+  map<string, string> object_store_options = 5;
+  TextOptions text_options = 6;
+}
+
+message TextOptions {
+  // When true, each file is read as a single row instead of being split into lines.
+  bool whole_text = 1;
+  // Custom line separator, as the exact bytes Spark computed (lineSeparatorInRead, already encoded
+  // with the file's charset). When unset, lines are split on `\n`, `\r\n`, or `\r`.
+  optional bytes line_sep = 2;
+}
+
 // A typed Iceberg primitive value, shared by partition values and predicate literals. The oneof
 // case is the type tag (iceberg-rust's Datum is self-typed and Predicate::bind does not coerce, so
 // the type must be known at construction). Grows by adding a case as Iceberg adds primitives
@@ -389,7 +410,12 @@ message IcebergScanCommon {
   // Schema to read
   repeated SparkStructField required_schema = 3;
 
-  // Deduplication pools (must contain all entries for cross-partition deduplication)
+  // Deduplication pools. In the common block every task gets, the per-file pools
+  // (partition_data_pool, delete_files_pool, residual_pool, delete_file_pool,
+  // delete_file_path_pool) are empty: each partition's IcebergScan.common holds the entries its
+  // tasks use, and the JVM merges the two before the plan reaches native. The driver ships a
+  // partition's delete files, their paths, and its residuals apart from its message, shared with
+  // the other partitions that use them, and the executor JVM adds them to the partition's pools.
   repeated string schema_pool = 4;
   // Index-aligned with partition_spec_pool: entry i is the StructType JSON for the spec at
   // partition_spec_pool[i]. Native uses this pairing to recover each entry's spec_id when
@@ -415,8 +441,8 @@ message IcebergScanCommon {
 
   // Flat pool of unique delete files, referenced by index from DeleteFileList. Iceberg's default
   // partition delete granularity has one delete file apply to many data files, so interning each
-  // delete file here (rather than embedding copies per delete_files_pool set) keeps the broadcast
-  // common message from growing with the number of references.
+  // delete file here (rather than embedding copies per delete_files_pool set) keeps a
+  // partition's pools from growing with the number of references.
   repeated IcebergDeleteFile delete_file_pool = 14;
 
   // Flat pool of unique delete-file paths, referenced by index from IcebergDeleteFile. A V3
@@ -430,10 +456,15 @@ message IcebergScanCommon {
   // projections or filters, so PlanDataInjector keys planning data by metadata_location,
   // scan_hash_code and the operator's plan_id rather than metadata_location alone.
   int32 scan_hash_code = 15;
+
+  // Whether the scan checks each data file's column types before pushing a residual into its
+  // read (spark.comet.scan.icebergNative.narrowTypeCheck.enabled).
+  bool narrow_type_check = 17;
 }
 
 message IcebergScan {
-  // Common data shared across partitions (pools, metadata, catalog props)
+  // Common data shared across partitions (pools, metadata, catalog props). In the per-partition
+  // message the driver ships, it holds only that partition's per-file pool entries.
   IcebergScanCommon common = 1;
 
   // Single partition's file scan tasks
@@ -911,6 +942,9 @@ message Sort {
   optional int32 skip = 4;
   // Attach this TopK execution's live threshold to an eligible native reader.
   bool dynamic_filter_enabled = 5;
+  // Combine small input batches before a sort without a fetch, once the input is past the
+  // sort's in-place threshold.
+  bool coalesce_input = 6;
 }
 
 message HashAggregate {
@@ -932,6 +966,8 @@ message HashAggregate {
   // keys (ascending, nulls first). The native planner sorts the aggregate output on the
   // grouping columns unless the aggregate already emits its groups in that order.
   bool ordered_by_grouping_keys = 9;
+  // Attach this partial MIN/MAX execution's live bound to an eligible native reader.
+  bool dynamic_filter_enabled = 10;
 }
 
 message Limit {
@@ -1119,14 +1155,20 @@ message MergeOutputRow {
 }
 
 message Explode {
-  // The array expression to explode into multiple rows
+  // The array or map expression to explode into multiple rows
   spark.spark_expression.Expr child = 1;
-  // Whether this is explode_outer (produces null row for empty/null arrays)
+  // Whether this is explode_outer (produces null row for empty/null collections)
   bool outer = 2;
   // Expressions for other columns to project alongside the exploded values
   repeated spark.spark_expression.Expr project_list = 3;
   // Whether to emit a position column alongside the exploded values (posexplode)
   bool position = 4;
+  // Whether the array holds structs whose fields become separate output columns (inline). A
+  // null struct element yields a row of nulls.
+  bool inline = 5;
+  // How many elements `child` builds for every input row, such as the structs `stack` is
+  // planned as, or 0 when that depends on the data.
+  uint32 array_size = 6;
 }
 
 message HashJoin {
@@ -1146,6 +1188,17 @@ message HashJoin {
   // native join keeps it only if the probe input declares it: a left outer join built on the
   // right, or a right outer join built on the left. Empty otherwise.
   repeated spark.spark_expression.Expr streamed_sort_orders = 11;
+  // Spill the build side to disk when it does not fit in memory, instead of failing. Set only for
+  // shuffled hash joins whose output order nothing relies on.
+  bool spill_enabled = 12;
+  // When nonzero, spill once the build side holds this many bytes in memory, even if the memory
+  // pool would grant more.
+  uint64 spill_max_build_buffer_bytes = 13;
+  // Let a spilling inner join switch to a sort-merge join once its probe rows turn out to match
+  // many build rows each.
+  bool spill_sort_merge_fallback = 14;
+  // For tests: with spill_sort_merge_fallback, switch after the first probe batch that matches.
+  bool spill_sort_merge_fallback_always = 15;
 }
 
 message SortMergeJoin {

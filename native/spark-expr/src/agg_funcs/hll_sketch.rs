@@ -41,83 +41,6 @@ use datasketches::hll::{HllSketch, HllType, HllUnion};
 #[derive(Debug)]
 pub struct SparkHllSketch {
     inner: HllSketch,
-    /// Whether `inner` is known to hold the dense register array; see `layout`. Once set it
-    /// stays set, because a union's result estimates from its registers, and near the promotion
-    /// point that estimate can fall back below `layout::max_coupons`.
-    dense: bool,
-}
-
-/// The in-memory layout `datasketches` 0.3.0 gives an HLL_8 sketch, which the crate keeps
-/// private (`HllSketch::mode` is `pub(super)`). Accumulator `size()` reports it: most sketches
-/// stay small, and charging every group the dense register array up front makes grouped
-/// high-`lgConfigK` queries exhaust the memory pool.
-///
-/// A sketch starts in LIST mode, an 8-slot coupon array. When that fills it moves to SET mode, a
-/// hash table that starts at 32 slots and doubles once more than 3/4 full. At `2^(lgConfigK - 3)`
-/// slots it is promoted to the register array instead, one byte per register. Below lgConfigK 8
-/// a full LIST goes straight to the register array. Modes only move forward, and a union's
-/// gadget follows the same path.
-///
-/// The crate exposes only the estimate, which is enough. In LIST and SET mode `estimate()` is
-/// `max(couponCount, interpolation)`, so it is never below the coupon count. Promotion seeds the
-/// HIP accumulator with that estimate, so from the moment the register array exists the estimate
-/// exceeds `max_coupons`. The one other way into the register array is a union with a sketch
-/// already in it, which the caller tracks as `dense`.
-///
-/// `heap_size_follows_the_crates_layout` checks this against the preamble the crate serializes,
-/// so a `datasketches` bump that changes the layout fails that test.
-mod layout {
-    const COUPON_BYTES: usize = 4;
-    const LIST_BYTES: usize = COUPON_BYTES << 3;
-    const MIN_SET_SLOTS: usize = 1 << 5;
-    /// Below this lgConfigK there is no SET mode.
-    const MIN_LG_K_WITH_SET: u8 = 8;
-
-    /// The most coupons a sketch at `lg_config_k` holds before the register array replaces them.
-    pub fn max_coupons(lg_config_k: u8) -> usize {
-        if lg_config_k < MIN_LG_K_WITH_SET {
-            7
-        } else {
-            // 3/4 of the largest SET, 2^(lgConfigK - 3) slots.
-            3 << (lg_config_k - 5)
-        }
-    }
-
-    /// Whether a sketch at `lg_config_k` holds the register array, given its `estimate()` and
-    /// whether it is already known to.
-    pub fn is_dense(lg_config_k: u8, known_dense: bool, estimate: f64) -> bool {
-        known_dense || estimate > max_coupons(lg_config_k) as f64
-    }
-
-    /// Heap bytes held by an HLL_8 sketch or union gadget, never less than the crate allocated.
-    /// It is exact except just below a SET resize or the promotion, where the estimate, which
-    /// corrects for coupon collisions, runs slightly ahead of the coupon count and this charges
-    /// the next size up.
-    pub fn heap_bytes(lg_config_k: u8, known_dense: bool, estimate: f64) -> usize {
-        let registers = 1usize << lg_config_k;
-        if lg_config_k < MIN_LG_K_WITH_SET {
-            // The larger of a LIST and the register array, 128 bytes at most.
-            return registers.max(LIST_BYTES);
-        }
-        if is_dense(lg_config_k, known_dense, estimate) {
-            return registers;
-        }
-        let coupons = estimate as usize;
-        if coupons < 8 {
-            LIST_BYTES
-        } else {
-            let slots = (4 * coupons).div_ceil(3).next_power_of_two();
-            COUPON_BYTES * slots.max(MIN_SET_SLOTS)
-        }
-    }
-}
-
-/// Byte offsets into the DataSketches HLL preamble, and the bits we need from it.
-mod preamble {
-    /// Mode byte. Low two bits are the current mode (0 LIST, 1 SET, 2 HLL).
-    pub const MODE: usize = 7;
-    pub const CUR_MODE_MASK: u8 = 0x3;
-    pub const CUR_MODE_HLL: u8 = 2;
 }
 
 impl SparkHllSketch {
@@ -125,7 +48,6 @@ impl SparkHllSketch {
     pub fn new(lg_config_k: u8) -> Self {
         Self {
             inner: HllSketch::new(lg_config_k, HllType::Hll8).expect("lgConfigK is in [4, 21]"),
-            dense: false,
         }
     }
 
@@ -150,16 +72,14 @@ impl SparkHllSketch {
     /// Serialize to DataSketches bytes (compact for List/Set modes, full for HLL
     /// array modes). Readable by Spark's `hll_sketch_estimate` / `hll_union_agg`.
     pub fn to_sketch_bytes(&self) -> Vec<u8> {
-        self.inner.serialize()
+        spark_layout(self.inner.serialize())
     }
 
     /// Deserialize a DataSketches sketch (either compact or updatable form).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, DataFusionError> {
         let inner = HllSketch::deserialize(bytes)
             .map_err(|e| DataFusionError::Execution(format!("invalid HLL sketch bytes: {e}")))?;
-        // `deserialize` has validated the preamble, so the mode byte is there.
-        let dense = bytes[preamble::MODE] & preamble::CUR_MODE_MASK == preamble::CUR_MODE_HLL;
-        Ok(Self { inner, dense })
+        Ok(Self { inner })
     }
 
     /// The configured `lgConfigK`.
@@ -172,23 +92,39 @@ impl SparkHllSketch {
         self.inner.estimate()
     }
 
-    fn is_dense(&self) -> bool {
-        layout::is_dense(self.lg_config_k(), self.dense, self.inner.estimate())
-    }
-
-    /// Heap bytes the sketch currently holds, for accumulator `size()`.
+    /// Heap bytes the sketch holds now, for accumulator `size()`. Most groups stay small, and
+    /// charging every group the `2^lgConfigK`-byte register array makes grouped high-`lgConfigK`
+    /// queries exhaust the memory pool.
     pub fn heap_size(&self) -> usize {
-        layout::heap_bytes(self.lg_config_k(), self.dense, self.inner.estimate())
+        self.inner.estimated_size()
     }
+}
+
+/// Among register images, DataSketches-Java sets the COMPACT flag only on HLL_4. An HLL_6 or HLL_8
+/// register array has the same layout either way, so the flag is cleared to match Spark's. HLL_4
+/// keeps it because it marks the auxiliary exceptions as stored compactly.
+/// The curMin and numAtCurMin header fields of a union result can still differ from Java's
+/// (<https://github.com/apache/datafusion-comet/issues/8004>).
+fn spark_layout(mut bytes: Vec<u8>) -> Vec<u8> {
+    const FLAGS: usize = 5;
+    const COMPACT_FLAG: u8 = 0x08;
+    const MODE: usize = 7;
+    const CUR_MODE_MASK: u8 = 0x3;
+    const CUR_MODE_HLL: u8 = 2;
+    const TGT_HLL4: u8 = 0;
+    if bytes.len() > MODE {
+        let mode = bytes[MODE];
+        if mode & CUR_MODE_MASK == CUR_MODE_HLL && (mode >> 2) & 0x3 != TGT_HLL4 {
+            bytes[FLAGS] &= !COMPACT_FLAG;
+        }
+    }
+    bytes
 }
 
 /// A DataSketches HLL union configured to match Spark's `HllUnionAgg`.
 #[derive(Debug)]
 pub struct SparkHllUnion {
     inner: HllUnion,
-    /// Whether the union's gadget is known to hold the dense register array. Merging a sketch
-    /// that holds one always promotes the gadget. See `SparkHllSketch::dense`.
-    dense: bool,
 }
 
 impl SparkHllUnion {
@@ -196,7 +132,6 @@ impl SparkHllUnion {
     pub fn new(lg_max_k: u8) -> Self {
         Self {
             inner: HllUnion::new(lg_max_k).expect("lgMaxK is in [4, 21]"),
-            dense: false,
         }
     }
 
@@ -205,24 +140,21 @@ impl SparkHllUnion {
         self.inner.lg_max_k()
     }
 
-    /// Merge a sketch into the union.
+    /// Merge a sketch into the union without querying it. Querying after each dense merge would
+    /// rebuild the register cache, which apache/datasketches-rust#317 defers until it is needed.
     pub fn merge(&mut self, sketch: &SparkHllSketch) {
-        self.dense = self.is_dense() || sketch.is_dense();
         self.inner.update(&sketch.inner);
     }
 
     /// The union result as an HLL_8 sketch's serialized bytes.
     pub fn to_sketch_bytes(&self) -> Vec<u8> {
-        self.inner.to_sketch(HllType::Hll8).serialize()
+        spark_layout(self.inner.to_sketch(HllType::Hll8).serialize())
     }
 
-    fn is_dense(&self) -> bool {
-        layout::is_dense(self.inner.lg_config_k(), self.dense, self.inner.estimate())
-    }
-
-    /// Heap bytes the union's gadget currently holds, for accumulator `size()`.
+    /// Heap bytes the union's gadget currently holds, for accumulator `size()`. See
+    /// `SparkHllSketch::heap_size`.
     pub fn heap_size(&self) -> usize {
-        layout::heap_bytes(self.inner.lg_config_k(), self.dense, self.inner.estimate())
+        self.inner.estimated_size()
     }
 }
 
@@ -302,6 +234,35 @@ mod tests {
             (est - 1000).abs() <= 30,
             "estimate {est} of Spark-produced sketch not within 3% of 1000"
         );
+    }
+
+    #[test]
+    fn register_images_set_the_compact_flag_as_java_does() {
+        let bytes = include_bytes!("testdata/hll_sketch_spark_lgk12.bin");
+        let sketch = SparkHllSketch::from_bytes(bytes).unwrap();
+        assert_eq!(sketch.to_sketch_bytes(), bytes.to_vec());
+
+        let mut union = SparkHllUnion::new(12);
+        union.merge(&sketch);
+        let unioned = union.to_sketch_bytes();
+        assert_eq!(
+            unioned[7] & 0x3,
+            2,
+            "the union result holds the register array"
+        );
+        assert_eq!(
+            unioned[5] & 0x08,
+            0,
+            "no COMPACT flag on an HLL_8 register image"
+        );
+
+        let hll4 = include_bytes!("testdata/hll4_compact_aux_lgk12_2000000.bin");
+        assert_ne!(hll4[5] & 0x08, 0);
+        let sketch = SparkHllSketch::from_bytes(hll4).unwrap();
+        let written = sketch.to_sketch_bytes();
+        assert_ne!(written[5] & 0x08, 0, "HLL_4 keeps the COMPACT flag");
+        let read = SparkHllSketch::from_bytes(&written).unwrap();
+        assert_eq!(read.estimate().to_bits(), sketch.estimate().to_bits());
     }
 
     /// Sketches serialized by DataSketches-Java 6.2.0 (the version Spark 4.1 ships) with
@@ -384,50 +345,35 @@ mod tests {
         );
     }
 
-    /// Heap bytes the crate allocated for an HLL_8 sketch, read back from the preamble it
-    /// serializes: `2^lgArr` four-byte slots in LIST and SET mode, one byte per register in HLL.
+    /// Heap bytes an HLL_8 sketch holds, read back from its preamble. A LIST is stored inline.
     fn allocated(bytes: &[u8]) -> usize {
         const LG_K: usize = 3;
         const LG_ARR: usize = 4;
-        if bytes[preamble::MODE] & preamble::CUR_MODE_MASK == preamble::CUR_MODE_HLL {
-            1 << bytes[LG_K]
-        } else {
-            4 << bytes[LG_ARR]
+        // The low two bits of the mode byte are the current mode: 0 LIST, 1 SET, 2 HLL.
+        const MODE: usize = 7;
+        match bytes[MODE] & 0x3 {
+            0 => 0,
+            1 => 4 << bytes[LG_ARR],
+            _ => 1 << bytes[LG_K],
         }
     }
 
-    /// `heap_size` must never report less than the crate holds, and it should track the real
-    /// layout rather than the dense maximum. Walk each lgConfigK through every SET resize and the
-    /// promotion, with duplicates mixed in, and compare against what the crate serializes.
+    /// `heap_size` reports what the crate holds, not the dense maximum. Walk each lgConfigK
+    /// through every SET resize and the promotion, with duplicates mixed in, and compare against
+    /// what the crate serializes.
     #[test]
     fn heap_size_follows_the_crates_layout() {
         for lg_k in [4u8, 7, 8, 11, 14] {
             let mut sketch = SparkHllSketch::new(lg_k);
-            let steps = 2 * layout::max_coupons(lg_k) + 64;
-            let mut exact = 0;
-            for i in 0..steps as i64 {
+            // Past the promotion, which comes after 7 coupons below lgConfigK 8 and at 3/4 of
+            // 2^(lgConfigK - 3) coupons from there.
+            for i in 0..(1i64 << (lg_k - 3)) + 64 {
                 sketch.update_i64(i);
                 sketch.update_i64(i / 2);
                 let actual = allocated(&sketch.to_sketch_bytes());
-                let charged = sketch.heap_size();
-                assert!(
-                    charged >= actual,
-                    "lgConfigK {lg_k}, value {i}: charged {charged} bytes, crate holds {actual}"
-                );
-                // Off by at most one size step. Below lgConfigK 8 the charge is a flat 128 bytes
-                // at most.
-                assert!(
-                    charged <= (2 * actual).max(128),
-                    "lgConfigK {lg_k}, value {i}: charged {charged} bytes, crate holds {actual}"
-                );
-                exact += usize::from(charged == actual);
+                assert_eq!(sketch.heap_size(), actual, "lgConfigK {lg_k}, value {i}");
             }
-            if lg_k >= 8 {
-                assert!(
-                    exact * 100 >= steps * 99,
-                    "lgConfigK {lg_k}: exact for only {exact} of {steps} cardinalities"
-                );
-            }
+            assert_eq!(sketch.heap_size(), 1 << lg_k, "lgConfigK {lg_k} ends dense");
         }
     }
 
@@ -445,15 +391,15 @@ mod tests {
             let actual = allocated(&sketch.to_sketch_bytes());
             assert_eq!(sketch.heap_size(), actual, "after {checkpoint} values");
             if checkpoint == 1 {
-                assert_eq!(actual, 32, "one value sits in an 8-slot LIST");
+                assert_eq!(actual, 0, "one value sits in the inline LIST");
             }
         }
         assert_eq!(sketch.heap_size(), 1 << 21);
     }
 
     /// A union's gadget stays small while it takes small sketches. Merging a sketch that holds the
-    /// register array promotes it however little that sketch has seen, so it is the preamble's
-    /// mode, not the estimate, that has to decide.
+    /// register array promotes it however little that sketch has seen, so the charge has to follow
+    /// the gadget's mode, not its estimate.
     #[test]
     fn union_heap_size_follows_the_crates_layout() {
         let sketch = |values: std::ops::Range<i64>| {

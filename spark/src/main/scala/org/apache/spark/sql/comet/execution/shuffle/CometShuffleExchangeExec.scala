@@ -502,9 +502,9 @@ object CometShuffleExchangeExec
 
     // A Comet shuffle wrapped around a stage that still contains a Spark FileSourceScanExec
     // with DPP produces inefficient row<->columnar transitions. This only happens when the
-    // scan fell back to Spark (e.g., AQE DPP on Spark 3.4, or unsupported scan type).
-    // On 3.5+ with AQE DPP, the scan converts to CometNativeScanExec and
-    // stageContainsDPPScan won't match (it checks FileSourceScanExec).
+    // scan fell back to Spark because of an unsupported scan type. AQE DPP scans convert to
+    // CometNativeScanExec, so stageContainsDPPScan won't match them (it checks
+    // FileSourceScanExec).
     if (stageContainsDPPScan(s)) {
       withFallbackReasons(s, Set("Stage contains a scan with Dynamic Partition Pruning"))
       return None
@@ -677,9 +677,12 @@ object CometShuffleExchangeExec
           reasons +=
             s"${CometConf.COMET_SHUFFLE_NATIVE_HASH_PARTITIONING_ENABLED.key} is disabled"
         }
-        for (expr <- expressions) {
-          if (QueryPlanSerde.exprToProto(expr, inputs).isEmpty) {
-            reasons += s"unsupported hash partitioning expression: $expr"
+        // The same scope as CometNativeShuffleWriter, which serializes the keys as one projection
+        QueryPlanSerde.withSharedSubexpressions(expressions, certain = true) {
+          for (expr <- expressions) {
+            if (QueryPlanSerde.exprToProto(expr, inputs).isEmpty) {
+              reasons += s"unsupported hash partitioning expression: $expr"
+            }
           }
         }
         for (dt <- expressions.map(_.dataType).distinct) {
@@ -717,12 +720,15 @@ object CometShuffleExchangeExec
             s"${CometConf.COMET_SHUFFLE_NATIVE_RANGE_PARTITIONING_ENABLED.key} is disabled"
           return reasons.toSeq
         }
-        for (o <- orderings) {
-          val (result, expressionReasons) =
-            QueryPlanSerde.exprToProtoWithFallbackReasons(o, inputs)
-          if (result.isEmpty) {
-            reasons += s"unsupported range partitioning sort order: $o"
-            reasons ++= expressionReasons
+        // As for hash partitioning, the same scope as CometNativeShuffleWriter
+        QueryPlanSerde.withSharedSubexpressions(orderings.map(_.child), certain = true) {
+          for (o <- orderings) {
+            val (result, expressionReasons) =
+              QueryPlanSerde.exprToProtoWithFallbackReasons(o, inputs)
+            if (result.isEmpty) {
+              reasons += s"unsupported range partitioning sort order: $o"
+              reasons ++= expressionReasons
+            }
           }
         }
         for (dt <- orderings.map(_.dataType).distinct) {
@@ -784,11 +790,13 @@ object CometShuffleExchangeExec
     val partitioning = s.outputPartitioning
     partitioning match {
       case HashPartitioning(expressions, _) =>
-        for (expr <- expressions) {
-          if (QueryPlanSerde.exprToProto(expr, inputs).isEmpty) {
-            reasons += s"unsupported hash partitioning expression: $expr"
-          }
-        }
+        // Not a shuffle-correctness check: the partition id here comes from Spark's own
+        // collation-aware Murmur3Hash, evaluated on the JVM. The rejection keeps the stage off
+        // Comet, and CometCollationSuite treats it as the primary line of defense for collated
+        // keys and pins the reasons it emits (#1947). It is not the only guard any more: since
+        // #6206 supportedSortType declines a non-default collation anywhere in a sort key, and
+        // the aggregate serdes decline one as well. It covers hash and range partitioning only;
+        // SinglePartition and round robin have no such check.
         for (dt <- expressions.map(_.dataType).distinct) {
           if (isStringCollationType(dt)) {
             reasons += s"unsupported hash partitioning data type for columnar shuffle: $dt"
@@ -799,11 +807,8 @@ object CometShuffleExchangeExec
       case RoundRobinPartitioning(_) =>
       // we already checked that the input types are supported
       case RangePartitioning(orderings, _) =>
-        for (o <- orderings) {
-          if (QueryPlanSerde.exprToProto(o, inputs).isEmpty) {
-            reasons += s"unsupported range partitioning sort order: $o"
-          }
-        }
+        // Same as the hash branch above: LazilyGeneratedOrdering already orders collated strings
+        // correctly here, and the rejection is the shuffle-level guard CometCollationSuite pins.
         for (dt <- orderings.map(_.dataType).distinct) {
           if (isStringCollationType(dt)) {
             reasons += s"unsupported range partitioning data type for columnar shuffle: $dt"
