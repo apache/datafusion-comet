@@ -368,6 +368,9 @@ public abstract class NativeBase {
    */
   public static native boolean isFeatureEnabled(String featureName);
 
+  /** Whether the loaded library provides a linked scan for this exact ContribScan type URL. */
+  public static native boolean supportsNativeScan(String typeUrl);
+
   /**
    * Check whether Comet's native object_store layer can open the given URL (i.e. the scan would be
    * natively readable rather than failing at execution with "Unable to recognise URL"). This is the
