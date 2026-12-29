@@ -23,8 +23,9 @@
 -- binary without nulls, and gathers the other columns and shorter runs. Keys 0 to 9 have 40 rows
 -- on the left and 20 on the right, so their runs are long enough to copy. Keys 400 to 499 have one
 -- row on the left and two on the right, so their runs are a row or two long and a side switches
--- to a reference per row, and a right join streams two rows for each buffered one. Keys 500 to 599
--- and the NULL keys match nothing.
+-- to a reference per row, and a right join streams two rows for each buffered one. Keys 600 to 799
+-- have one row on each side, as in a 1:1 join, so a join with a condition holds their consecutive
+-- pairs as diagonal runs. Keys 500 to 599 and the NULL keys match nothing.
 
 -- Force a sort merge join: neither side may be broadcast, and hash joins are not preferred.
 -- Config: spark.sql.autoBroadcastJoinThreshold=-1
@@ -57,7 +58,7 @@ SELECT
   CASE WHEN id % 9 = 0 THEN NULL ELSE CAST(repeat('b', CAST(id % 5 AS INT)) AS BINARY) END,
   CASE WHEN id % 13 = 0 THEN NULL ELSE CAST(id * 1.01 AS DECIMAL(12, 2)) END,
   CASE WHEN id % 6 = 0 THEN NULL ELSE timestamp_micros(id * 1000003) END
-FROM range(600)
+FROM range(800)
 
 statement
 CREATE TABLE smj_kinds_r(
@@ -70,7 +71,8 @@ SELECT
   CASE
     WHEN id % 41 = 7 THEN NULL
     WHEN id < 200 THEN CAST(id % 10 AS INT)
-    ELSE CAST(400 + (id - 200) DIV 2 AS INT)
+    WHEN id < 400 THEN CAST(400 + (id - 200) DIV 2 AS INT)
+    ELSE CAST(id + 200 AS INT)
   END,
   CASE WHEN id % 7 = 0 THEN NULL ELSE id % 2 = 0 END,
   concat('r', repeat('y', CAST(id % 5 AS INT))),
@@ -78,7 +80,7 @@ SELECT
   CASE WHEN id % 10 = 0 THEN NULL ELSE CAST(repeat('c', CAST(id % 4 AS INT)) AS BINARY) END,
   CASE WHEN id % 12 = 0 THEN NULL ELSE CAST(id * -3.07 AS DECIMAL(12, 2)) END,
   CASE WHEN id % 5 = 0 THEN NULL ELSE timestamp_micros(id * 7000001) END
-FROM range(400)
+FROM range(600)
 
 -- ============================================================
 -- Join types
@@ -102,12 +104,17 @@ SELECT * FROM smj_kinds_l l LEFT SEMI JOIN smj_kinds_r r ON l.k = r.k
 query
 SELECT * FROM smj_kinds_l l LEFT ANTI JOIN smj_kinds_r r ON l.k = r.k
 
+-- Two keys compare in the row format.
+query
+SELECT * FROM smj_kinds_l l FULL OUTER JOIN smj_kinds_r r ON l.k = r.k AND l.b = r.b
+
 -- ============================================================
 -- Join conditions
 -- ============================================================
 
 -- Comet's operator filters the pairs of a join before it materializes them. A condition over both
--- sides, over one side, on strings, and one whose nulls fail.
+-- sides, over one side, on strings, and one whose nulls fail. Spark moves a condition over one
+-- side of an inner join below the join, so that one is on the kept side of a left join.
 query
 SELECT * FROM smj_kinds_l l JOIN smj_kinds_r r ON l.k = r.k AND length(l.s) > length(r.s)
 
@@ -115,7 +122,7 @@ query
 SELECT * FROM smj_kinds_l l JOIN smj_kinds_r r ON l.k = r.k AND l.d + r.d > 0
 
 query
-SELECT * FROM smj_kinds_l l JOIN smj_kinds_r r ON l.k = r.k AND r.ns IS NOT NULL
+SELECT * FROM smj_kinds_l l LEFT OUTER JOIN smj_kinds_r r ON l.k = r.k AND l.ns IS NOT NULL
 
 query
 SELECT * FROM smj_kinds_l l JOIN smj_kinds_r r ON l.k = r.k AND l.ts < r.ts
@@ -156,6 +163,16 @@ SELECT r.ns, l.d, r.ns, l.b FROM smj_kinds_l l FULL OUTER JOIN smj_kinds_r r ON 
 query
 SELECT r.ts, l.bin, r.k FROM smj_kinds_l l RIGHT OUTER JOIN smj_kinds_r r ON l.k = r.k
 
+-- A projection that reads no column, one that computes, and one over a semi join.
+query
+SELECT count(*) FROM smj_kinds_l l RIGHT OUTER JOIN smj_kinds_r r ON l.k = r.k
+
+query
+SELECT r.d, l.k + 1, r.d FROM smj_kinds_l l LEFT OUTER JOIN smj_kinds_r r ON l.k = r.k
+
+query
+SELECT l.d FROM smj_kinds_l l LEFT SEMI JOIN smj_kinds_r r ON l.k = r.k
+
 -- ============================================================
 -- A window above the join
 -- ============================================================
@@ -172,3 +189,14 @@ FROM smj_kinds_l l LEFT OUTER JOIN smj_kinds_r r ON l.k = r.k
 query
 SELECT r.k, l.ns, count(l.ns) OVER (PARTITION BY r.k)
 FROM smj_kinds_l l RIGHT OUTER JOIN smj_kinds_r r ON l.k = r.k
+
+-- ============================================================
+-- A join above the join
+-- ============================================================
+
+-- Spark plans no sort between two sort-merge joins on the same key, so the second reads the first
+-- in the order it reports, and a 1:1 join whose condition outputs rows with nulls must keep it. A
+-- window above the join cannot tell, since each key of a 1:1 join is a partition of one row.
+query
+SELECT * FROM smj_kinds_l l LEFT OUTER JOIN smj_kinds_r r ON l.k = r.k AND l.b <> r.b
+JOIN smj_kinds_r r2 ON l.k = r2.k

@@ -29,6 +29,7 @@ use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::memory_pool::{
     FairSpillPool, GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReservation,
+    UnboundedMemoryPool,
 };
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::logical_expr::Operator;
@@ -84,7 +85,7 @@ fn side_sorted_on(
     max_batch: usize,
     key_cols: &[usize],
 ) -> Vec<RecordBatch> {
-    let mut data: Vec<(Option<i32>, Option<String>, i64)> = (0..rows)
+    let mut data: Vec<Row> = (0..rows)
         .map(|i| {
             let k1 = (rng.below(100) >= null_pct).then(|| rng.below(distinct) as i32);
             let k2 = (rng.below(100) >= null_pct / 2).then(|| format!("s{}", rng.below(3)));
@@ -96,12 +97,20 @@ fn side_sorted_on(
     } else {
         data.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
     }
+    into_batches(rng, prefix, &data, max_batch as u64)
+}
+
+/// The (k1, k2, v) rows of one side.
+type Row = (Option<i32>, Option<String>, i64);
+
+/// `rows` in batches of random sizes up to `max_batch`, with an empty batch now and then.
+fn into_batches(rng: &mut Rng, prefix: &str, rows: &[Row], max_batch: u64) -> Vec<RecordBatch> {
     let schema = schema(prefix);
     let mut batches = vec![];
     let mut start = 0;
-    while start < data.len() {
-        let len = (1 + rng.below(max_batch as u64) as usize).min(data.len() - start);
-        let chunk = &data[start..start + len];
+    while start < rows.len() {
+        let len = (1 + rng.below(max_batch) as usize).min(rows.len() - start);
+        let chunk = &rows[start..start + len];
         batches.push(
             RecordBatch::try_new(
                 Arc::clone(&schema),
@@ -206,25 +215,35 @@ impl Case {
 async fn run_comet(
     case: &Case,
     join_type: JoinType,
+    filter: Option<&JoinFilter>,
+    projection: Option<&[usize]>,
     ctx: Arc<datafusion::execution::TaskContext>,
 ) -> Result<(Vec<RecordBatch>, Arc<CometSortMergeJoinExec>)> {
-    let join = Arc::new(CometSortMergeJoinExec::try_new(
-        source(case.left.clone(), schema("l")),
-        source(case.right.clone(), schema("r")),
-        case.on(),
-        join_type,
-        vec![SortOptions::default(); case.num_keys],
-    )?);
+    let join = Arc::new(
+        CometSortMergeJoinExec::try_new(
+            source(case.left.clone(), schema("l")),
+            source(case.right.clone(), schema("r")),
+            case.on(),
+            join_type,
+            vec![SortOptions::default(); case.num_keys],
+        )?
+        .with_filter(filter.cloned())?
+        .with_projection(projection.map(<[usize]>::to_vec))?,
+    );
     let out = collect(Arc::clone(&join) as _, ctx).await?;
     Ok((out, join))
 }
 
-async fn run_datafusion(case: &Case, join_type: JoinType) -> Result<Vec<RecordBatch>> {
+async fn run_datafusion(
+    case: &Case,
+    join_type: JoinType,
+    filter: Option<&JoinFilter>,
+) -> Result<Vec<RecordBatch>> {
     let join = Arc::new(SortMergeJoinExec::try_new(
         source(case.left.clone(), schema("l")),
         source(case.right.clone(), schema("r")),
         case.on(),
-        None,
+        filter.cloned(),
         join_type,
         vec![SortOptions::default(); case.num_keys],
         NullEquality::NullEqualsNothing,
@@ -257,22 +276,24 @@ fn random_case(seed: u64) -> Case {
     }
 }
 
+/// Random inputs in every join type, which also release all the memory they reserve.
 #[tokio::test]
 async fn matches_datafusion_on_random_inputs() -> Result<()> {
     for seed in 0..150 {
         let case = random_case(seed);
         for join_type in JOIN_TYPES {
+            let expected = sorted_rows(&run_datafusion(&case, join_type, None).await?);
             for batch_size in [1, 3, 64, 8192] {
-                let (actual, _) = run_comet(&case, join_type, context(batch_size, None)).await?;
+                let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+                let ctx = context(batch_size, Some(Arc::clone(&pool)));
+                let (actual, _) = run_comet(&case, join_type, None, None, ctx).await?;
                 for b in &actual {
                     assert!(b.num_rows() <= batch_size, "batch over batch_size");
                 }
-                let expected = run_datafusion(&case, join_type).await?;
-                assert_eq!(
-                    sorted_rows(&actual),
-                    sorted_rows(&expected),
-                    "seed {seed} {join_type} batch_size {batch_size}"
-                );
+                let label = format!("seed {seed} {join_type} batch_size {batch_size}");
+                assert_eq!(sorted_rows(&actual), expected, "{label}");
+                drop(actual);
+                assert_eq!(pool.reserved(), 0, "{label}");
             }
         }
     }
@@ -301,47 +322,43 @@ async fn empty_inputs() -> Result<()> {
             key_cols: None,
         };
         for join_type in JOIN_TYPES {
-            let (actual, _) = run_comet(&case, join_type, context(16, None)).await?;
-            let expected = run_datafusion(&case, join_type).await?;
+            let (actual, _) = run_comet(&case, join_type, None, None, context(16, None)).await?;
+            let expected = run_datafusion(&case, join_type, None).await?;
             assert_eq!(sorted_rows(&actual), sorted_rows(&expected), "{join_type}");
         }
     }
     Ok(())
 }
 
-/// One key shared by many rows on both sides, in many batches: the group must spill under a
-/// small pool and still produce every pair.
-#[tokio::test]
-async fn large_key_group_spills() -> Result<()> {
+/// One key shared by 40 rows on the left and 20,000 on the right, in many batches.
+fn one_large_key_group() -> Case {
     let mut rng = Rng(42);
-    let case = Case {
+    Case {
         left: side(&mut rng, "l", 40, 1, 0, 7),
         right: side(&mut rng, "r", 20000, 1, 0, 100),
         num_keys: 1,
         key_cols: None,
-    };
-    for join_type in [
-        JoinType::Inner,
-        JoinType::Left,
-        JoinType::Full,
-        JoinType::Right,
-    ] {
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 * 1024));
-        let (actual, join) =
-            run_comet(&case, join_type, context(1024, Some(Arc::clone(&pool)))).await?;
-        let expected = run_datafusion(&case, join_type).await?;
-        assert_eq!(sorted_rows(&actual), sorted_rows(&expected), "{join_type}");
-        drop(actual);
-        assert_eq!(pool.reserved(), 0, "{join_type}");
-        let metrics = join.metrics().unwrap();
-        let spills = metrics.spill_count().unwrap_or(0);
-        if join_type == JoinType::Right {
-            // The right side streams; the left group of 40 rows fits.
-            continue;
-        }
-        assert!(spills > 0, "{join_type}: expected the key group to spill");
     }
-    Ok(())
+}
+
+/// Random inputs with a large side and few keys, the large side on the left for odd seeds.
+fn small_pool_case(seed: u64) -> Case {
+    let mut rng = Rng(seed * 7919 + 1);
+    let distinct = 2 + rng.below(4);
+    let null_pct = rng.below(15);
+    let large = 2000 + rng.below(2000) as usize;
+    let small = 20 + rng.below(60) as usize;
+    let (left_rows, right_rows) = if seed.is_multiple_of(2) {
+        (small, large)
+    } else {
+        (large, small)
+    };
+    Case {
+        left: side(&mut rng, "l", left_rows, distinct, null_pct, 200),
+        right: side(&mut rng, "r", right_rows, distinct, null_pct, 200),
+        num_keys: 1,
+        key_cols: None,
+    }
 }
 
 /// Random inputs with a large side and few keys, under pools small enough that key groups
@@ -351,24 +368,9 @@ async fn large_key_group_spills() -> Result<()> {
 async fn matches_datafusion_under_small_pools() -> Result<()> {
     let mut spilled = std::collections::HashSet::new();
     for seed in 0..12 {
-        let mut rng = Rng(seed * 7919 + 1);
-        let distinct = 2 + rng.below(4);
-        let null_pct = rng.below(15);
-        let large = 2000 + rng.below(2000) as usize;
-        let small = 20 + rng.below(60) as usize;
-        let (left_rows, right_rows) = if seed % 2 == 0 {
-            (small, large)
-        } else {
-            (large, small)
-        };
-        let case = Case {
-            left: side(&mut rng, "l", left_rows, distinct, null_pct, 200),
-            right: side(&mut rng, "r", right_rows, distinct, null_pct, 200),
-            num_keys: 1,
-            key_cols: None,
-        };
+        let case = small_pool_case(seed);
         for join_type in JOIN_TYPES {
-            let expected = sorted_rows(&run_datafusion(&case, join_type).await?);
+            let expected = sorted_rows(&run_datafusion(&case, join_type, None).await?);
             for batch_size in [64, 1024] {
                 let pools: [Arc<dyn MemoryPool>; 2] = [
                     Arc::new(FairSpillPool::new(64 * 1024)),
@@ -376,7 +378,7 @@ async fn matches_datafusion_under_small_pools() -> Result<()> {
                 ];
                 for pool in pools {
                     let ctx = context(batch_size, Some(Arc::clone(&pool)));
-                    let (actual, join) = run_comet(&case, join_type, ctx).await?;
+                    let (actual, join) = run_comet(&case, join_type, None, None, ctx).await?;
                     assert_eq!(
                         sorted_rows(&actual),
                         expected,
@@ -408,14 +410,8 @@ async fn matches_datafusion_under_small_pools() -> Result<()> {
 /// in half of it must spill.
 #[tokio::test]
 async fn spills_at_its_share_of_a_fair_pool() -> Result<()> {
-    let mut rng = Rng(42);
-    let case = Case {
-        left: side(&mut rng, "l", 40, 1, 0, 7),
-        right: side(&mut rng, "r", 20000, 1, 0, 100),
-        num_keys: 1,
-        key_cols: None,
-    };
-    let (_, join) = run_comet(&case, JoinType::Inner, context(1024, None)).await?;
+    let case = one_large_key_group();
+    let (_, join) = run_comet(&case, JoinType::Inner, None, None, context(1024, None)).await?;
     let peak = join
         .metrics()
         .unwrap()
@@ -429,10 +425,12 @@ async fn spills_at_its_share_of_a_fair_pool() -> Result<()> {
     let (actual, join) = run_comet(
         &case,
         JoinType::Inner,
+        None,
+        None,
         context(1024, Some(Arc::clone(&pool))),
     )
     .await?;
-    let expected = run_datafusion(&case, JoinType::Inner).await?;
+    let expected = run_datafusion(&case, JoinType::Inner, None).await?;
     assert_eq!(sorted_rows(&actual), sorted_rows(&expected));
     drop(actual);
     assert_eq!(pool.reserved(), 0);
@@ -512,13 +510,13 @@ async fn spills_a_collected_group_when_a_streamed_batch_is_refused() -> Result<(
             refused: Default::default(),
         });
         let ctx = context(8192, Some(Arc::clone(&pool) as Arc<dyn MemoryPool>));
-        let (actual, join) = run_comet(&case, join_type, ctx).await?;
+        let (actual, join) = run_comet(&case, join_type, None, None, ctx).await?;
         assert!(pool.refused.load(AtomicOrdering::Relaxed), "{join_type}");
         assert!(
             join.metrics().unwrap().spill_count().unwrap_or(0) > 0,
             "{join_type}"
         );
-        let expected = run_datafusion(&case, join_type).await?;
+        let expected = run_datafusion(&case, join_type, None).await?;
         assert_eq!(sorted_rows(&actual), sorted_rows(&expected), "{join_type}");
         drop(actual);
         assert_eq!(pool.reserved(), 0, "{join_type}");
@@ -538,27 +536,11 @@ async fn semi_and_anti_do_not_buffer_groups() -> Result<()> {
     };
     for join_type in [JoinType::LeftSemi, JoinType::LeftAnti] {
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024));
-        let (actual, join) = run_comet(&case, join_type, context(1024, Some(pool))).await?;
-        let expected = run_datafusion(&case, join_type).await?;
+        let ctx = context(1024, Some(pool));
+        let (actual, join) = run_comet(&case, join_type, None, None, ctx).await?;
+        let expected = run_datafusion(&case, join_type, None).await?;
         assert_eq!(sorted_rows(&actual), sorted_rows(&expected), "{join_type}");
         assert_eq!(join.metrics().unwrap().spill_count().unwrap_or(0), 0);
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn releases_all_memory() -> Result<()> {
-    let mut rng = Rng(5);
-    let case = Case {
-        left: side(&mut rng, "l", 2000, 3, 5, 100),
-        right: side(&mut rng, "r", 2000, 3, 5, 100),
-        num_keys: 1,
-        key_cols: None,
-    };
-    for join_type in JOIN_TYPES {
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 * 1024));
-        let _ = run_comet(&case, join_type, context(512, Some(Arc::clone(&pool)))).await?;
-        assert_eq!(pool.reserved(), 0, "{join_type}");
     }
     Ok(())
 }
@@ -635,6 +617,8 @@ async fn reuses_reservation_across_batches() -> Result<()> {
     let _ = run_comet(
         &case,
         JoinType::Inner,
+        None,
+        None,
         context(64, Some(Arc::clone(&pool) as Arc<dyn MemoryPool>)),
     )
     .await?;
@@ -645,26 +629,6 @@ async fn reuses_reservation_across_batches() -> Result<()> {
         "{calls} pool calls for {input_batches} input batches"
     );
     Ok(())
-}
-
-async fn run_projected(
-    case: &Case,
-    join_type: JoinType,
-    projection: &[usize],
-    ctx: Arc<datafusion::execution::TaskContext>,
-) -> Result<(Vec<RecordBatch>, Arc<CometSortMergeJoinExec>)> {
-    let join = Arc::new(
-        CometSortMergeJoinExec::try_new(
-            source(case.left.clone(), schema("l")),
-            source(case.right.clone(), schema("r")),
-            case.on(),
-            join_type,
-            vec![SortOptions::default(); case.num_keys],
-        )?
-        .with_projection(Some(projection.to_vec()))?,
-    );
-    let out = collect(Arc::clone(&join) as _, ctx).await?;
-    Ok((out, join))
 }
 
 fn project_rows(batches: &[RecordBatch], projection: &[usize]) -> Vec<String> {
@@ -687,12 +651,12 @@ async fn projection_matches_projected_join() -> Result<()> {
             } else {
                 6
             };
-            let (full, _) = run_comet(&case, join_type, context(64, None)).await?;
-            for projection in projections.iter().filter(|p| p.iter().all(|&i| i < width)) {
+            let (full, _) = run_comet(&case, join_type, None, None, context(64, None)).await?;
+            for &projection in projections.iter().filter(|p| p.iter().all(|&i| i < width)) {
                 for batch_size in [1, 64] {
+                    let ctx = context(batch_size, None);
                     let (actual, join) =
-                        run_projected(&case, join_type, projection, context(batch_size, None))
-                            .await?;
+                        run_comet(&case, join_type, None, Some(projection), ctx).await?;
                     for b in &actual {
                         assert_eq!(b.schema(), join.schema());
                         assert_eq!(b.num_columns(), projection.len());
@@ -709,42 +673,42 @@ async fn projection_matches_projected_join() -> Result<()> {
     Ok(())
 }
 
-/// The key group holds and spills only the projected columns: under a pool that the whole
-/// group outgrows, a projection without the right side's payload needs no spill.
+/// A key group too large for the pool spills and still produces every pair. The group holds and
+/// spills only the projected columns: a projection without the right side's payload needs no
+/// spill, and in a right join the group is the left side's 40 rows, which fit.
 #[tokio::test]
-async fn projection_spills_only_projected_columns() -> Result<()> {
-    let mut rng = Rng(42);
-    let case = Case {
-        left: side(&mut rng, "l", 40, 1, 0, 7),
-        right: side(&mut rng, "r", 20000, 1, 0, 100),
-        num_keys: 1,
-        key_cols: None,
-    };
-    for join_type in [JoinType::Inner, JoinType::Left, JoinType::Full] {
-        let expected = run_datafusion(&case, join_type).await?;
-        for projection in [&[][..], &[2, 5], &[0, 2], &[0, 1, 5]] {
+async fn large_key_group_spills_only_projected_columns() -> Result<()> {
+    let case = one_large_key_group();
+    let projections: [Option<&[usize]>; 5] = [
+        None,
+        Some(&[]),
+        Some(&[2, 5]),
+        Some(&[0, 2]),
+        Some(&[0, 1, 5]),
+    ];
+    for join_type in [
+        JoinType::Inner,
+        JoinType::Left,
+        JoinType::Full,
+        JoinType::Right,
+    ] {
+        let expected = run_datafusion(&case, join_type, None).await?;
+        for projection in projections {
             let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024));
-            let (actual, join) = run_projected(
-                &case,
-                join_type,
-                projection,
-                context(1024, Some(Arc::clone(&pool))),
-            )
-            .await?;
-            assert_eq!(
-                sorted_rows(&actual),
-                project_rows(&expected, projection),
-                "{join_type} {projection:?}"
-            );
+            let ctx = context(1024, Some(Arc::clone(&pool)));
+            let (actual, join) = run_comet(&case, join_type, None, projection, ctx).await?;
+            let expected = match projection {
+                Some(p) => project_rows(&expected, p),
+                None => sorted_rows(&expected),
+            };
+            assert_eq!(sorted_rows(&actual), expected, "{join_type} {projection:?}");
             drop(actual);
             assert_eq!(pool.reserved(), 0, "{join_type} {projection:?}");
             let spills = join.metrics().unwrap().spill_count().unwrap_or(0);
             // The right side's 20000 values of `r_v` outgrow the pool; its keys are dropped.
-            assert_eq!(
-                spills > 0,
-                projection.contains(&5),
-                "{join_type} {projection:?}"
-            );
+            let holds_r_v =
+                join_type != JoinType::Right && projection.is_none_or(|p| p.contains(&5));
+            assert_eq!(spills > 0, holds_r_v, "{join_type} {projection:?}");
         }
     }
     Ok(())
@@ -785,6 +749,22 @@ fn sorted_source(batches: Vec<RecordBatch>, prefix: &str) -> Arc<dyn ExecutionPl
     DataSourceExec::from_data_source(source)
 }
 
+/// Every order `join` reports holds in its `output`.
+fn assert_sorted_as_reported(
+    join: &CometSortMergeJoinExec,
+    output: &[RecordBatch],
+    label: &str,
+) -> Result<()> {
+    let output = concat_batches(&join.schema(), output)?;
+    for ordering in join.properties().eq_properties.oeq_class().iter() {
+        assert!(
+            is_sorted_on(ordering, &output),
+            "{label}: the output is not in the reported order {ordering}"
+        );
+    }
+    Ok(())
+}
+
 fn is_sorted_on(ordering: &LexOrdering, batch: &RecordBatch) -> bool {
     let columns: Vec<_> = ordering
         .iter()
@@ -813,8 +793,8 @@ async fn output_keeps_the_order_it_reports() -> Result<()> {
     for (left_rows, right_rows, distinct, max_batch, runs) in [spans_batches, spills] {
         for seed in 0..10 {
             let mut rng = Rng(2 * seed + 1);
-            let left = side_sorted_on(&mut rng, "l", left_rows, distinct, 10, max_batch, &[0, 1]);
-            let right = side_sorted_on(&mut rng, "r", right_rows, distinct, 10, max_batch, &[0, 1]);
+            let left = side(&mut rng, "l", left_rows, distinct, 10, max_batch);
+            let right = side(&mut rng, "r", right_rows, distinct, 10, max_batch);
             for join_type in JOIN_TYPES {
                 for &(batch_size, pool_bytes) in &runs {
                     let join = Arc::new(CometSortMergeJoinExec::try_new(
@@ -827,15 +807,9 @@ async fn output_keeps_the_order_it_reports() -> Result<()> {
                     let pool = pool_bytes
                         .map(|bytes| Arc::new(GreedyMemoryPool::new(bytes)) as Arc<dyn MemoryPool>);
                     let output = collect(Arc::clone(&join) as _, context(batch_size, pool)).await?;
-                    let output = concat_batches(&join.schema(), &output)?;
                     let case = format!("seed {seed} {join_type} batch_size {batch_size}");
+                    assert_sorted_as_reported(&join, &output, &case)?;
                     let properties = &join.properties().eq_properties;
-                    for ordering in properties.oeq_class().iter() {
-                        assert!(
-                            is_sorted_on(ordering, &output),
-                            "{case}: the output is not in the reported order {ordering}"
-                        );
-                    }
                     let streamed_key = match join_type {
                         JoinType::Inner | JoinType::Left => Some(Column::new("l_k1", 0)),
                         JoinType::Right => Some(Column::new("r_k1", 3)),
@@ -952,7 +926,8 @@ fn lit(v: ScalarValue) -> PhysicalExprRef {
 }
 
 /// Filters of each kind: on both inputs, on one input, keeping about half or few of the pairs,
-/// on nullable columns whose nulls fail, on strings, and on no column at all.
+/// on nullable columns whose nulls fail, on strings, on no column at all, and passing long
+/// ranges of consecutive keys.
 fn filters() -> Vec<(&'static str, JoinFilter)> {
     use JoinSide::{Left, Right};
     vec![
@@ -998,6 +973,13 @@ fn filters() -> Vec<(&'static str, JoinFilter)> {
             "true",
             join_filter(&[], |_| lit(ScalarValue::Boolean(Some(true)))),
         ),
+        (
+            "l_k1 % 64 < 32",
+            join_filter(&[(Left, 0)], |c| {
+                let rem = binary(&c[0], Operator::Modulo, lit(ScalarValue::Int32(Some(64))));
+                binary(&rem, Operator::Lt, lit(ScalarValue::Int32(Some(32))))
+            }),
+        ),
     ]
 }
 
@@ -1009,72 +991,28 @@ const FILTERED_JOIN_TYPES: [JoinType; 4] = [
     JoinType::Full,
 ];
 
-async fn run_comet_filtered(
-    case: &Case,
-    join_type: JoinType,
-    filter: &JoinFilter,
-    projection: Option<&[usize]>,
-    ctx: Arc<datafusion::execution::TaskContext>,
-) -> Result<(Vec<RecordBatch>, Arc<CometSortMergeJoinExec>)> {
-    let join = Arc::new(
-        CometSortMergeJoinExec::try_new(
-            source(case.left.clone(), schema("l")),
-            source(case.right.clone(), schema("r")),
-            case.on(),
-            join_type,
-            vec![SortOptions::default(); case.num_keys],
-        )?
-        .with_filter(Some(filter.clone()))?
-        .with_projection(projection.map(<[usize]>::to_vec))?,
-    );
-    let out = collect(Arc::clone(&join) as _, ctx).await?;
-    Ok((out, join))
-}
-
-async fn run_datafusion_filtered(
-    case: &Case,
-    join_type: JoinType,
-    filter: &JoinFilter,
-) -> Result<Vec<RecordBatch>> {
-    let join = Arc::new(SortMergeJoinExec::try_new(
-        source(case.left.clone(), schema("l")),
-        source(case.right.clone(), schema("r")),
-        case.on(),
-        Some(filter.clone()),
-        join_type,
-        vec![SortOptions::default(); case.num_keys],
-        NullEquality::NullEqualsNothing,
-    )?);
-    collect(join, context(8192, None)).await
-}
-
-/// Random inputs with each filter, in every join that takes one. An outer join also outputs, with
-/// nulls, the rows that match on the keys but whose pairs all fail.
+/// Random inputs, and unique keys as in a 1:1 join, with each filter, in every join that takes
+/// one. An outer join also outputs, with nulls, the rows that match on the keys but whose pairs
+/// all fail, and the output keeps the order the join reports.
 #[tokio::test]
 async fn filtered_matches_datafusion_on_random_inputs() -> Result<()> {
-    for seed in 0..120 {
-        let case = random_case(seed);
+    let random = (0..120).map(|seed| (format!("random seed {seed}"), random_case(seed)));
+    let one_to_one = (0..40).map(|seed| (format!("1:1 seed {seed}"), one_to_one_case(seed)));
+    for (case_name, case) in random.chain(one_to_one) {
         for (name, filter) in filters() {
             for join_type in FILTERED_JOIN_TYPES {
-                let expected =
-                    sorted_rows(&run_datafusion_filtered(&case, join_type, &filter).await?);
+                let expected = sorted_rows(&run_datafusion(&case, join_type, Some(&filter)).await?);
                 for batch_size in [1, 3, 64, 8192] {
-                    let (actual, _) = run_comet_filtered(
-                        &case,
-                        join_type,
-                        &filter,
-                        None,
-                        context(batch_size, None),
-                    )
-                    .await?;
+                    let ctx = context(batch_size, None);
+                    let (actual, join) =
+                        run_comet(&case, join_type, Some(&filter), None, ctx).await?;
+                    let label =
+                        format!("{case_name} {join_type} filter {name} batch_size {batch_size}");
                     for b in &actual {
-                        assert!(b.num_rows() <= batch_size, "batch over batch_size");
+                        assert!(b.num_rows() <= batch_size, "{label}: batch over batch_size");
                     }
-                    assert_eq!(
-                        sorted_rows(&actual),
-                        expected,
-                        "seed {seed} {join_type} filter {name} batch_size {batch_size}"
-                    );
+                    assert_eq!(sorted_rows(&actual), expected, "{label}");
+                    assert_sorted_as_reported(&join, &actual, &label)?;
                 }
             }
         }
@@ -1091,17 +1029,13 @@ async fn filtered_projection_matches_projected_join() -> Result<()> {
         let case = random_case(seed);
         for (name, filter) in filters() {
             for join_type in FILTERED_JOIN_TYPES {
-                let full = run_datafusion_filtered(&case, join_type, &filter).await?;
+                let full = run_datafusion(&case, join_type, Some(&filter)).await?;
                 for projection in projections {
                     for batch_size in [1, 64] {
-                        let (actual, join) = run_comet_filtered(
-                            &case,
-                            join_type,
-                            &filter,
-                            Some(projection),
-                            context(batch_size, None),
-                        )
-                        .await?;
+                        let ctx = context(batch_size, None);
+                        let (actual, join) =
+                            run_comet(&case, join_type, Some(&filter), Some(projection), ctx)
+                                .await?;
                         for b in &actual {
                             assert_eq!(b.schema(), join.schema());
                         }
@@ -1128,34 +1062,18 @@ async fn filtered_matches_datafusion_under_small_pools() -> Result<()> {
     let projection = [0, 1, 3, 4];
     let mut spilled = std::collections::HashSet::new();
     for seed in 0..8 {
-        let mut rng = Rng(seed * 7919 + 1);
-        let distinct = 2 + rng.below(4);
-        let null_pct = rng.below(15);
-        let large = 2000 + rng.below(2000) as usize;
-        let small = 20 + rng.below(60) as usize;
-        let (left_rows, right_rows) = if seed % 2 == 0 {
-            (small, large)
-        } else {
-            (large, small)
-        };
-        let case = Case {
-            left: side(&mut rng, "l", left_rows, distinct, null_pct, 200),
-            right: side(&mut rng, "r", right_rows, distinct, null_pct, 200),
-            num_keys: 1,
-            key_cols: None,
-        };
+        let case = small_pool_case(seed);
         for (name, filter) in filters() {
             for join_type in FILTERED_JOIN_TYPES {
                 let expected = project_rows(
-                    &run_datafusion_filtered(&case, join_type, &filter).await?,
+                    &run_datafusion(&case, join_type, Some(&filter)).await?,
                     &projection,
                 );
                 for batch_size in [64, 1024] {
                     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024));
                     let ctx = context(batch_size, Some(Arc::clone(&pool)));
                     let (actual, join) =
-                        run_comet_filtered(&case, join_type, &filter, Some(&projection), ctx)
-                            .await?;
+                        run_comet(&case, join_type, Some(&filter), Some(&projection), ctx).await?;
                     assert_eq!(
                         sorted_rows(&actual),
                         expected,
@@ -1188,7 +1106,7 @@ fn unique_key_side(rng: &mut Rng, prefix: &str, keys: i32) -> Vec<RecordBatch> {
     let keys: Vec<Option<i32>> = std::iter::repeat_n(None, nulls)
         .chain((0..keys).filter(|_| rng.below(100) < keep).map(Some))
         .collect();
-    let mut rows: Vec<(Option<i32>, Option<String>, i64)> = keys
+    let mut rows: Vec<Row> = keys
         .into_iter()
         .map(|k| {
             let k2 = (rng.below(10) > 0).then(|| format!("s{}", rng.below(3)));
@@ -1196,85 +1114,22 @@ fn unique_key_side(rng: &mut Rng, prefix: &str, keys: i32) -> Vec<RecordBatch> {
         })
         .collect();
     rows.sort();
-    let schema = schema(prefix);
-    let mut batches = vec![];
-    let mut start = 0;
-    while start < rows.len() {
-        let len = (1 + rng.below(max_batch) as usize).min(rows.len() - start);
-        let chunk = &rows[start..start + len];
-        batches.push(
-            RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![
-                    Arc::new(chunk.iter().map(|r| r.0).collect::<Int32Array>()),
-                    Arc::new(chunk.iter().map(|r| r.1.clone()).collect::<StringArray>()),
-                    Arc::new(chunk.iter().map(|r| r.2).collect::<Int64Array>()),
-                ],
-            )
-            .unwrap(),
-        );
-        start += len;
-    }
-    batches
+    into_batches(rng, prefix, &rows, max_batch)
 }
 
 /// Unique keys on both sides, as in a 1:1 join, whose consecutive matches the pending pairs hold
 /// as diagonal runs: cut by keys on one side only, by the ends of batches and by the capacity of
-/// the pending pairs, with filters that pass every pair, none, about half at random, or long
-/// ranges of them. A diagonal run pairs rows of different keys, so the output must keep the order
-/// the join reports, which a left join's rows with nulls could break.
-#[tokio::test]
-async fn filtered_matches_datafusion_on_one_to_one_keys() -> Result<()> {
-    for seed in 0..40 {
-        let mut rng = Rng(seed * 104_729 + 1);
-        let keys = 50 + rng.below(350) as i32;
-        let case = Case {
-            left: unique_key_side(&mut rng, "l", keys),
-            right: unique_key_side(&mut rng, "r", keys),
-            num_keys: 1,
-            key_cols: None,
-        };
-        for (name, filter) in filters() {
-            for join_type in FILTERED_JOIN_TYPES {
-                let expected =
-                    sorted_rows(&run_datafusion_filtered(&case, join_type, &filter).await?);
-                for batch_size in [1, 3, 64, 8192] {
-                    let join = Arc::new(
-                        CometSortMergeJoinExec::try_new(
-                            sorted_source(case.left.clone(), "l"),
-                            sorted_source(case.right.clone(), "r"),
-                            case.on(),
-                            join_type,
-                            vec![SortOptions::default()],
-                        )?
-                        .with_filter(Some(filter.clone()))?,
-                    );
-                    let actual = collect(Arc::clone(&join) as _, context(batch_size, None)).await?;
-                    let label =
-                        format!("seed {seed} {join_type} filter {name} batch_size {batch_size}");
-                    assert_eq!(sorted_rows(&actual), expected, "{label}");
-                    let output = concat_batches(&join.schema(), &actual)?;
-                    let properties = &join.properties().eq_properties;
-                    for ordering in properties.oeq_class().iter() {
-                        assert!(
-                            is_sorted_on(ordering, &output),
-                            "{label}: the output is not in the reported order {ordering}"
-                        );
-                    }
-                    let streamed_key = match join_type {
-                        JoinType::Inner | JoinType::Left => Some(Column::new("l_k1", 0)),
-                        JoinType::Right => Some(Column::new("r_k1", 3)),
-                        _ => None,
-                    };
-                    if let Some(key) = streamed_key {
-                        let key = PhysicalSortExpr::new(Arc::new(key), SortOptions::default());
-                        assert!(properties.ordering_satisfy([key])?, "{label}: no key order");
-                    }
-                }
-            }
-        }
+/// the pending pairs. A diagonal run pairs rows of different keys, so the output must keep the
+/// order the join reports, which a left join's rows with nulls could break.
+fn one_to_one_case(seed: u64) -> Case {
+    let mut rng = Rng(seed * 104_729 + 1);
+    let keys = 50 + rng.below(350) as i32;
+    Case {
+        left: unique_key_side(&mut rng, "l", keys),
+        right: unique_key_side(&mut rng, "r", keys),
+        num_keys: 1,
+        key_cols: None,
     }
-    Ok(())
 }
 
 /// A selective filter over a large key group: the pairs that pass are output in full batches,
@@ -1293,15 +1148,9 @@ async fn filtered_output_fills_batches() -> Result<()> {
     };
     let filter = &filters()[1].1;
     let batch_size = 64;
-    let (actual, _) = run_comet_filtered(
-        &case,
-        JoinType::Inner,
-        filter,
-        None,
-        context(batch_size, None),
-    )
-    .await?;
-    let expected = run_datafusion_filtered(&case, JoinType::Inner, filter).await?;
+    let ctx = context(batch_size, None);
+    let (actual, _) = run_comet(&case, JoinType::Inner, Some(filter), None, ctx).await?;
+    let expected = run_datafusion(&case, JoinType::Inner, Some(filter)).await?;
     assert_eq!(sorted_rows(&actual), sorted_rows(&expected));
     let rows: usize = actual.iter().map(|b| b.num_rows()).sum();
     assert!(rows > 10 * batch_size, "{rows} rows pass");

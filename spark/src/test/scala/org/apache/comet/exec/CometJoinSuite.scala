@@ -285,16 +285,10 @@ class CometJoinSuite extends CometTestBase {
     }
   }
 
-  test("Comet sort-merge join operator matches Spark for every join type") {
-    // The native planner fails a join it is asked to run with Comet's operator but cannot,
-    // so a plan that asks for it everywhere ran it everywhere.
-    def checkCometImpl(query: String): Unit = {
-      val (_, plan) =
-        checkSparkAnswerAndOperator(sql(query), Seq(classOf[CometSortMergeJoinExec]))
-      val joins = collect(plan) { case join: CometSortMergeJoinExec => join }
-      assert(joins.nonEmpty, query)
-      joins.foreach(join => assert(join.nativeOp.getSortMergeJoin.getCometImpl, query))
-    }
+  test("Comet sort-merge join operator runs every join the serde gives it") {
+    // The serde asks for the operator for the joins it supports, and the native planner fails a
+    // join it is asked to run with the operator but cannot. The query shapes are checked against
+    // Spark in sql-tests/join/sort_merge_join_comet_impl.sql.
     withSQLConf(
       CometConf.COMET_EXEC_SORT_MERGE_JOIN_COMET_IMPL_ENABLED.key -> "true",
       SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
@@ -310,32 +304,17 @@ class CometJoinSuite extends CometTestBase {
           "r") {
           val joinTypes =
             Seq("INNER", "LEFT OUTER", "RIGHT OUTER", "FULL OUTER", "LEFT SEMI", "LEFT ANTI")
-          for (joinType <- joinTypes; on <- Seq("l._1 = r._1", "l._1 = r._1 AND l._2 = r._2")) {
-            checkCometImpl(s"SELECT * FROM l $joinType JOIN r ON $on")
+          for (joinType <- joinTypes; cond <- Seq("", " AND l._3 < r._3 + 200")) {
+            val query = s"SELECT * FROM l $joinType JOIN r ON l._1 = r._1$cond"
+            // Semi and anti joins with a condition keep DataFusion's operator.
+            val cometImpl = cond.isEmpty || !Seq("LEFT SEMI", "LEFT ANTI").contains(joinType)
+            val (_, plan) =
+              checkSparkAnswerAndOperator(sql(query), Seq(classOf[CometSortMergeJoinExec]))
+            val joins = collect(plan) { case join: CometSortMergeJoinExec => join }
+            assert(joins.nonEmpty, query)
+            joins.foreach(join =>
+              assert(join.nativeOp.getSortMergeJoin.getCometImpl == cometImpl, query))
           }
-          // A projection above the join limits the columns the join keeps.
-          for (joinType <- joinTypes.take(4)) {
-            checkCometImpl(s"SELECT r._3, l._3 + 1, r._3 FROM l $joinType JOIN r ON l._1 = r._1")
-            checkCometImpl(s"SELECT count(*) FROM l $joinType JOIN r ON l._1 = r._1")
-          }
-          checkCometImpl("SELECT l._3 FROM l LEFT SEMI JOIN r ON l._1 = r._1")
-          // String keys alone take a different comparison path.
-          checkCometImpl("SELECT * FROM l FULL OUTER JOIN r ON l._2 = r._2")
-          // A join with a condition filters its pairs before it materializes them, also when the
-          // projection leaves out the columns only the condition reads. An outer join outputs
-          // the rows whose pairs all fail with nulls.
-          val conds = Seq("l._3 < r._3 + 200", "l._2 <> r._2", "r._3 % 3 = 0")
-          for (joinType <- joinTypes.take(4); cond <- conds) {
-            checkCometImpl(s"SELECT * FROM l $joinType JOIN r ON l._1 = r._1 AND $cond")
-            checkCometImpl(s"SELECT l._1, r._2 FROM l $joinType JOIN r ON l._1 = r._1 AND $cond")
-          }
-          // Semi and anti joins with a condition keep DataFusion's operator.
-          val (_, plan) = checkSparkAnswerAndOperator(
-            sql("SELECT * FROM l LEFT SEMI JOIN r ON l._1 = r._1 AND l._3 < r._3 + 200"),
-            Seq(classOf[CometSortMergeJoinExec]))
-          val joins = collect(plan) { case join: CometSortMergeJoinExec => join }
-          assert(joins.nonEmpty)
-          joins.foreach(join => assert(!join.nativeOp.getSortMergeJoin.getCometImpl))
         }
       }
     }
