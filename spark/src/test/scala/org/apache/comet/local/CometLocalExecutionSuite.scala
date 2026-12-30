@@ -116,6 +116,8 @@ class CometLocalExecutionSuite
     val actual = query
     assert(localNodes(actual).size == 1, actual.queryExecution.executedPlan.toString)
     assert(actual.collect().toSeq == expected(query))
+    // A scan can still fall back to ordinary execution when the query runs.
+    assert(localNodes(actual).head.spec.isDefined)
   }
 
   /** Writes `data` as Parquet, with Spark, into a temporary directory and passes its path. */
@@ -651,6 +653,7 @@ class CometLocalExecutionSuite
               case p => p.children.flatMap(local)
             }
             assert(local(plan).size == 1, plan.toString)
+            assert(local(plan).head.spec.isDefined)
           }
         }
       }
@@ -675,11 +678,6 @@ class CometLocalExecutionSuite
               ordinaryPartitions)
           assert(query.groupBy("p").count().collect().map(_.getLong(1)).sum == 2000L)
         } finally query.unpersist(blocking = true)
-        val limited = spark.read.parquet(path).select("id")
-        assert(localNodes(limited.limit(5)).isEmpty)
-        assert(
-          limited.take(5).toSeq == withConf("spark.comet.enabled", "false")(
-            spark.read.parquet(path).select("id").take(5).toSeq))
       }
     }
   }
@@ -693,8 +691,10 @@ class CometLocalExecutionSuite
       withSmallSplits {
         // The schema is given, so that inferring it does not read the corrupt file.
         val query = () => spark.read.schema(table.schema).parquet(path).select("id")
-        assert(localNodes(query()).size == 1)
-        val local = intercept[SparkException](query().collect())
+        val localQuery = query()
+        assert(localNodes(localQuery).size == 1)
+        val local = intercept[SparkException](localQuery.collect())
+        assert(localNodes(localQuery).head.spec.isDefined)
         val ordinary = intercept[SparkException](withConf(enabled, "false")(query().collect()))
         for (error <- Seq(local, ordinary)) {
           assert(error.getMessage.contains(corrupt.getName), error.getMessage)

@@ -226,7 +226,7 @@ fn local_plan(
 ) -> CometResult<(SchemaRef, PartitionStart)> {
     let planner = context.planner(0);
     let spark_plan = Arc::new(context.spark_plan.clone());
-    let files = Arc::new(ScanFiles::new(&spark_plan, scan_partitions, partitions)?);
+    let files = Arc::new(ScanFiles::new(scan_partitions, partitions)?);
     let first = plan_partition(&planner, &spark_plan, &files, 0, partitions)?;
     let schema = first.schema();
     let expected = Arc::clone(&schema);
@@ -258,21 +258,10 @@ struct ScanFiles {
 }
 
 impl ScanFiles {
-    fn new(
-        spark_plan: &Operator,
-        partitions: Vec<Vec<u8>>,
-        partition_count: usize,
-    ) -> CometResult<Self> {
-        let scans = count_scans_without_files(spark_plan);
-        let valid = if partitions.is_empty() {
-            scans == 0
-        } else {
-            scans == 1 && partitions.len() == partition_count
-        };
-        if !valid {
+    fn new(partitions: Vec<Vec<u8>>, partition_count: usize) -> CometResult<Self> {
+        if !partitions.is_empty() && partitions.len() != partition_count {
             return Err(CometError::Internal(format!(
-                "Local query has {scans} file scans without files and file lists for {} of its \
-                 {partition_count} partitions",
+                "Local query has file lists for {} of its {partition_count} partitions",
                 partitions.len()
             )));
         }
@@ -290,25 +279,17 @@ impl ScanFiles {
             .file_partition
             .ok_or_else(|| CometError::Internal("Local scan partition has no files".into()))?;
         let mut plan = Operator::clone(spark_plan);
-        inject_files(&mut plan, files);
+        if inject_files(&mut plan, files).is_some() {
+            return Err(CometError::Internal(
+                "Local query has file lists but no file scan without files".into(),
+            ));
+        }
         Ok(Arc::new(plan))
     }
 }
 
-fn count_scans_without_files(op: &Operator) -> usize {
-    let own = match &op.op_struct {
-        Some(OpStruct::NativeScan(scan)) if scan.file_partition.is_none() => 1,
-        _ => 0,
-    };
-    own + op
-        .children
-        .iter()
-        .map(count_scans_without_files)
-        .sum::<usize>()
-}
-
-/// Gives the plan's one file scan without files `files`. [`ScanFiles::new`] checked that it
-/// has exactly one.
+/// Gives `files` to the plan's first file scan without files, or returns them when it has none.
+/// The planner rejects a scan left without files.
 fn inject_files(op: &mut Operator, files: SparkFilePartition) -> Option<SparkFilePartition> {
     if let Some(OpStruct::NativeScan(scan)) = &mut op.op_struct {
         if scan.file_partition.is_none() {
@@ -539,7 +520,7 @@ mod tests {
             vec![parquet_file(dir.path(), "c.parquet", &[4, 5, 6])],
         ];
         let plan = Arc::new(scan());
-        let scan_files = ScanFiles::new(&plan, groups.into_iter().map(files).collect(), 3).unwrap();
+        let scan_files = ScanFiles::new(groups.into_iter().map(files).collect(), 3).unwrap();
         let session = Arc::new(SessionContext::new());
         let planner = PhysicalPlanner::new(Arc::clone(&session), 0);
         let mut ids = vec![];
@@ -568,19 +549,22 @@ mod tests {
 
     #[test]
     fn file_lists_must_match_the_plan_and_its_partitions() {
-        let plan = scan();
-        let error = |result: super::CometResult<ScanFiles>| result.err().unwrap().to_string();
+        let planner = PhysicalPlanner::new(Arc::new(SessionContext::new()), 0);
+        let error = |plan: Operator, lists: usize, partitions: usize| {
+            ScanFiles::new(vec![files(vec![]); lists], partitions)
+                .and_then(|files| plan_partition(&planner, &Arc::new(plan), &files, 0, partitions))
+                .err()
+                .unwrap()
+                .to_string()
+        };
         // A file scan needs a file list for every partition.
-        assert!(error(ScanFiles::new(&plan, vec![], 2)).contains("1 file scans"));
-        assert!(error(ScanFiles::new(&plan, vec![files(vec![])], 2)).contains("for 1 of its 2"));
-        // A plan without a file scan takes none.
-        let range = Operator::default();
-        assert!(ScanFiles::new(&range, vec![], 2).is_ok());
-        assert!(error(ScanFiles::new(&range, vec![files(vec![])], 1)).contains("0 file scans"));
-        // Nor does a plan whose scan already carries its files.
+        assert!(error(scan(), 0, 2).contains("missing file_partition"));
+        assert!(error(scan(), 1, 2).contains("for 1 of its 2"));
+        // A plan without a file scan takes none, nor does one whose scan already has its files.
+        assert!(error(Operator::default(), 1, 1).contains("no file scan"));
         let mut injected = scan();
         super::inject_files(&mut injected, SparkFilePartition::default());
-        assert!(ScanFiles::new(&injected, vec![], 1).is_ok());
+        assert!(error(injected, 1, 1).contains("no file scan"));
     }
 
     #[test]

@@ -85,16 +85,15 @@ private[comet] object CometLocalRule {
 
   /**
    * The spec of an admitted block's graph, made when the query runs. A scan's files are listed
-   * then, as ordinary execution lists them, after its subqueries are resolved. `None` when the
-   * block has no partitions, such as a scan of no files, or more than [[MaxPartitions]].
+   * then, as ordinary execution lists them; an admitted scan has no subquery to resolve first.
+   * `None` when the block has no partitions, such as a scan of no files, or more than
+   * [[MaxPartitions]].
    */
   private[local] def spec(block: CometNativeExec): Option[LocalQuerySpec] = {
     val plan = block.serializedPlanOpt.plan.get
     val types = block.output.map(_.dataType)
     val spec = block.collectLeaves().head match {
       case scan: CometNativeScanExec =>
-        scan.ensureSubqueriesResolved()
-        scan.sendDriverMetrics()
         val files = scan.perPartitionData
         LocalQuerySpec(plan, files.length, types, files, scan.perPartitionFilePaths)
       case leaf =>

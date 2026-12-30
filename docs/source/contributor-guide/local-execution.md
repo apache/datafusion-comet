@@ -80,7 +80,10 @@ single partition. That partition's task creates the native graph:
 - A scan's partition reads that partition's files. The JNI call takes each partition's serialized
   `NativeScan` with its files, as a Spark task receives them, and a partition's files are
   injected into a copy of the plan when the partition is planned, so only the files of all
-  partitions are held for the whole query.
+  partitions are held for the whole query. One DataFusion scan with a file group per partition
+  would avoid the copies, but the planner builds a scan for one task's files, in the object store
+  of the first one, while a DataFusion scan has a single object store. By default DataFusion also
+  lets a scan's partitions take each other's files, which would lose Spark's row order.
 - `native/local` runs the partitions on Comet's Tokio runtime and delivers them in partition
   order, so the result has Spark's row order. Each partition plans and starts its operators on
   the runtime's blocking pool, since planning can block: creating an S3 object store waits on
