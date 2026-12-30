@@ -1532,11 +1532,15 @@ them like any other production setting.</p>
 <td><p>Experimental option to enable strict testing, which will fail tests that could be more comprehensive, such as checking for a specific fallback reason. It can be overridden by the environment variable <code class="docutils literal notranslate"><span class="pre">ENABLE_COMET_STRICT_TESTING</span></code>.</p></td>
 <td><p>false</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">spark.comet.write.iceberg.splitOperator.enabled</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">spark.comet.write.iceberg.scanInPlan.enabled</span></code></p></td>
+<td><p>Whether a native Iceberg write runs a native Iceberg scan under it, directly or through projections that only select or rename its columns, inside its own native plan. When false, the write reads the scan’s batches over Arrow FFI, as it does for any other child. Used by tests and benchmarks to compare the two.</p></td>
+<td><p>true</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">spark.comet.write.iceberg.splitOperator.enabled</span></code></p></td>
 <td><p>Whether to plan Iceberg writes as Comet’s file writer and committer even when <code class="docutils literal notranslate"><span class="pre">spark.comet.write.iceberg.enabled</span></code> is false, so that Iceberg’s own writer writes every data file inside Comet’s plan. It is also what plans merge-on-read writes on Spark 3.5+ that way. Used by tests to compare the two writers under the same plan.</p></td>
 <td><p>false</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">spark.comet.write.parquet.enabled</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">spark.comet.write.parquet.enabled</span></code></p></td>
 <td><p>Whether to enable native Parquet write through Comet. This feature is highly experimental and only partially implemented. It should not be used in production. It can be overridden by the environment variable <code class="docutils literal notranslate"><span class="pre">ENABLE_COMET_WRITE</span></code>.</p></td>
 <td><p>false</p></td>
 </tr>

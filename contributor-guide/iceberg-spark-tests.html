@@ -604,6 +604,11 @@ suites seed their data that way, so leaving it off hides the native writer from 
 reported in the test output together with the reason it was declined. The output goes to the JUnit XML
 reports rather than the CI job log; see <a class="reference internal" href="#which-writer-ran-each-iceberg-write">Which writer ran each Iceberg write</a>
 for how CI reports native write coverage.</p></li>
+<li><p>Register <code class="docutils literal notranslate"><span class="pre">CometRewriteCheck</span></code> on <code class="docutils literal notranslate"><span class="pre">TestRewriteDataFilesAction</span></code> and <code class="docutils literal notranslate"><span class="pre">TestRewriteDataFilesProcedure</span></code>. A test
+fails when Comet’s native writer wrote a file group with no shuffle or sort before the write, but the
+write’s native plan did not run the group’s native Iceberg scan itself. Each test logs how many of its
+file group rewrites the native writer wrote and how many of those ran the scan inside the write. Set
+<code class="docutils literal notranslate"><span class="pre">COMET_REWRITE_CHECK=report</span></code> to log a failure instead of failing the test.</p></li>
 </ul>
 <p><code class="docutils literal notranslate"><span class="pre">dev/local-ci.sh</span></code> runs all of the steps below the way CI runs them:</p>
 <div class="highlight-shell notranslate"><div class="highlight"><pre><span></span>dev/local-ci.sh<span class="w"> </span>iceberg<span class="w">              </span><span class="c1"># every target the workflow runs</span>
@@ -735,12 +740,21 @@ The line includes the reasons Comet recorded for not converting it.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">spark</span></code>: Spark’s own V2 write operator ran the write, so Comet’s split operator never saw it. Examples
 are <code class="docutils literal notranslate"><span class="pre">WriteToDataSourceV2</span></code> for a streaming micro-batch.</p></li>
 </ul>
+<p>A <code class="docutils literal notranslate"><span class="pre">native</span></code> line also records in <code class="docutils literal notranslate"><span class="pre">input</span></code> how the write’s native plan reads its input, taken from the
+plan’s leaf:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">iceberg_scan</span></code>: the plan runs the native Iceberg scan itself. A plain write over a native Iceberg scan
+does this, such as a bin-pack rewrite of one file group.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">shuffle_scan</span></code>: the plan decodes a Comet shuffle’s blocks itself.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">scan</span></code>: the plan imports its child’s Arrow batches over FFI.</p></li>
+</ul>
 <p><code class="docutils literal notranslate"><span class="pre">dev/ci/summarize-iceberg-writes.py</span></code> turns these records into a table on the job’s summary page. It
-shows the count and share of each writer, the most common fallback reasons, and the Spark write
-operators. Each shard and the extensions job gets its own table. The shard coverage job adds one for
-all shards together, counting only the latest attempt of each shard. A shard whose latest attempt
-recorded no writes is named above the table rather than counted from an earlier attempt. The raw
-records are uploaded with the job’s other reports. The summary never fails a job.
+shows the count and share of each writer, how the native writes read their input, the most common
+fallback reasons, and the Spark write operators. Each shard and the extensions job gets its own
+table. The shard coverage job adds one for all shards together, counting only the latest attempt of
+each shard. A shard whose latest attempt recorded no writes is named above the table rather than
+counted from an earlier attempt. The raw records are uploaded with the job’s other reports. The
+summary never fails a job.
 <code class="docutils literal notranslate"><span class="pre">dev/local-ci.sh</span> <span class="pre">iceberg</span></code> prints the same summary after each shard and after the extensions target.</p>
 </section>
 </section>
