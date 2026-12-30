@@ -1267,6 +1267,11 @@ casts that Spark accepts under <code class="docutils literal notranslate"><span 
 or <code class="docutils literal notranslate"><span class="pre">LongType</span></code> is not supported in Rust in any eval mode. The Rust kernels cannot handle a negative
 scale, so Comet runs Spark’s own code-generated cast instead.</p>
 </section>
+<section id="timetype-casts-spark-4-1">
+<h2>TimeType Casts (Spark 4.1+)<a class="headerlink" href="#timetype-casts-spark-4-1" title="Link to this heading">#</a></h2>
+<p>The <code class="docutils literal notranslate"><span class="pre">time</span></code> -&gt; <code class="docutils literal notranslate"><span class="pre">time</span></code> cell in the tables below shows <code class="docutils literal notranslate"><span class="pre">-</span></code> for same-precision identity casts. Casts
+between different <code class="docutils literal notranslate"><span class="pre">TimeType</span></code> precisions are <code class="docutils literal notranslate"><span class="pre">Unsupported</span></code> (<code class="docutils literal notranslate"><span class="pre">U</span></code>).</p>
+</section>
 <section id="legacy-mode">
 <h2>Legacy Mode<a class="headerlink" href="#legacy-mode" title="Link to this heading">#</a></h2>
 <!--BEGIN:CAST_LEGACY_TABLE-->
@@ -2027,6 +2032,7 @@ scale, so Comet runs Spark’s own code-generated cast instead.</p>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#decimal-with-negative-scale-to-integer-and-timestamp">Decimal with Negative Scale to Integer and Timestamp</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#complex-types">Complex Types</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#decimal-with-negative-scale-to-integral-types">Decimal with Negative Scale to Integral Types</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#timetype-casts-spark-4-1">TimeType Casts (Spark 4.1+)</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#legacy-mode">Legacy Mode</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#try-mode">Try Mode</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#ansi-mode">ANSI Mode</a></li>
