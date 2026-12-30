@@ -62,7 +62,7 @@ const MIN_RUN_ROWS: usize = 32;
 
 /// Runs shorter than this on average are gathered rather than copied. apache/datafusion#27928
 /// measured copying to break even at runs of 12 `Int64` rows, and earlier with strings.
-const MIN_COPIED_RUN_LEN: usize = 12;
+pub(super) const MIN_COPIED_RUN_LEN: usize = 12;
 
 /// The runs a side records before it may find them too short to copy.
 const MIN_RUNS_TO_DECIDE: usize = 64;
@@ -935,13 +935,17 @@ impl PassingRefs {
     }
 }
 
-/// Whether the output takes the passing pairs as references in bulk rather than as runs: when
-/// the runs they make are too short to copy. Those are the pair runs, or, with a diagonal run,
-/// the ranges of passing pairs, since a diagonal run outputs a run per range.
+/// Whether the output takes the pending pairs in bulk, a pass over every pair, rather than run
+/// by run: when the runs it would output are too short for that. Those are the pair runs, or,
+/// with a diagonal run, the pieces of the pair runs that the ranges of passing pairs cut, about
+/// as many as the larger of the two counts and at most one per passing pair. A set of short
+/// diagonal runs, as 1:1 keys with gaps make, outputs a run per pair run even when every pair
+/// passes, and a set whose pairs all fail outputs nothing.
 fn takes_in_bulk(pending: &PendingPairs, passing: &BooleanBuffer) -> bool {
     if pending.diagonal {
         let (set, ranges) = count_set_ranges(passing);
-        set < ranges * MIN_COPIED_RUN_LEN
+        let output_runs = set.min(ranges.max(pending.runs.len()));
+        pending.num_pairs() < output_runs * MIN_COPIED_RUN_LEN
     } else {
         pending.num_pairs() < pending.runs.len() * MIN_COPIED_RUN_LEN
     }

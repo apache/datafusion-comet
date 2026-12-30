@@ -346,7 +346,14 @@ impl BatchKeys {
     }
 
     /// The end of the run of rows from `start` equal to the non-null row `j` of `key`.
+    // The merge loop calls it twice per key, so it stays inlined there as it was before the
+    // integer path made it larger.
+    #[inline(always)]
     pub fn run_end(&self, start: usize, len: usize, key: &BatchKeys, j: usize) -> usize {
+        if let (Keys::U64(rows), Keys::U64(keys), None) = (&self.keys, &key.keys, &self.nulls) {
+            let k = keys[j];
+            return start + rows[start..len].iter().take_while(|&&r| r == k).count();
+        }
         let mut end = start;
         while end < len && self.eq(end, key, j) {
             end += 1;
@@ -356,6 +363,13 @@ impl BatchKeys {
 
     /// The end of the run of rows from `start` that sort before row `j` of `key`.
     pub fn less_end(&self, start: usize, len: usize, key: &BatchKeys, j: usize) -> usize {
+        // Integer keys are encoded in sort order, so without nulls the rows compare as they are.
+        if let (Keys::U64(rows), Keys::U64(keys), None) = (&self.keys, &key.keys, &self.nulls) {
+            if !key.is_null(j) {
+                let k = keys[j];
+                return start + rows[start..len].iter().take_while(|&&r| r < k).count();
+            }
+        }
         let mut end = start;
         while end < len && self.cmp(end, key, j) == Ordering::Less {
             end += 1;

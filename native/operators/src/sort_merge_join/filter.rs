@@ -43,7 +43,7 @@ use arrow::datatypes::SchemaRef;
 use datafusion::common::{exec_err, Result};
 use datafusion::physical_expr::PhysicalExpr;
 
-use super::output::{materialize_runs, slot_of, Run, MAX_SLOTS};
+use super::output::{materialize_runs, slot_of, Run, MAX_SLOTS, MIN_COPIED_RUN_LEN};
 use super::stream::{HeldBatch, Side};
 
 /// A column the filter reads: its input, and its index in the batches the join holds of it.
@@ -383,17 +383,13 @@ impl PendingPairs {
                 FilterColumn::Streamed(i) => (
                     &self.streamed,
                     i,
-                    &*streamed_runs.get_or_insert_with(|| {
-                        self.runs.iter().map(PairRun::streamed_run).collect()
-                    }),
+                    &*streamed_runs.get_or_insert_with(|| self.side_runs(PairRun::streamed_run)),
                     &mut streamed_gather,
                 ),
                 FilterColumn::Buffered(i) => (
                     &self.buffered,
                     i,
-                    &*buffered_runs.get_or_insert_with(|| {
-                        self.runs.iter().map(PairRun::buffered_run).collect()
-                    }),
+                    &*buffered_runs.get_or_insert_with(|| self.side_runs(PairRun::buffered_run)),
                     &mut buffered_gather,
                 ),
             };
@@ -420,6 +416,56 @@ impl PendingPairs {
             Some(nulls) if nulls.null_count() > 0 => mask.values() & nulls.inner(),
             _ => mask.values().clone(),
         })
+    }
+
+    /// Whether the rows of one side look contiguous: from the first to the last of one batch,
+    /// they are as many as the pairs, as the buffered rows of 1:1 keys with gaps are. It is a
+    /// guess, checked in constant time, and [`Self::side_runs`] is exact either way.
+    fn contiguous(&self, side: fn(&PairRun) -> Run) -> bool {
+        let (Some(first), Some(last)) = (self.runs.first(), self.runs.last()) else {
+            return false;
+        };
+        // The last range can start before the first, as a key group's chunks do.
+        match (side(first), side(last)) {
+            (
+                Run::Range { slot, start, .. },
+                Run::Range {
+                    slot: s,
+                    start: t,
+                    len,
+                },
+            ) if slot == s => (t + len).checked_sub(start) == Some(self.num_pairs as u32),
+            _ => false,
+        }
+    }
+
+    /// The rows of one side of the pending pairs, in pair order: a run per pair run. When those
+    /// runs are too short to copy but the side's rows look [`Self::contiguous`], the runs that
+    /// continue a range join it, so that the side is sliced rather than gathered.
+    fn side_runs(&self, side: fn(&PairRun) -> Run) -> Vec<Run> {
+        let runs = self.runs.iter().map(side);
+        if self.num_pairs >= self.runs.len() * MIN_COPIED_RUN_LEN || !self.contiguous(side) {
+            return runs.collect();
+        }
+        let mut merged: Vec<Run> = Vec::with_capacity(1);
+        for run in runs {
+            if let (
+                Some(Run::Range { slot, start, len }),
+                Run::Range {
+                    slot: s,
+                    start: t,
+                    len: n,
+                },
+            ) = (merged.last_mut(), run)
+            {
+                if *slot == s && *start + *len == t {
+                    *len += n;
+                    continue;
+                }
+            }
+            merged.push(run);
+        }
+        merged
     }
 
     pub fn clear(&mut self) {
