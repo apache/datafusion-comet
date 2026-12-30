@@ -398,15 +398,18 @@ impl BatchKeys {
 mod tests {
     use super::*;
     use arrow::array::{
-        Date32Array, Decimal128Array, Float64Array, Int32Array, Int64Array, StringArray,
-        TimestampMicrosecondArray,
+        make_comparator, Date32Array, Decimal128Array, Float64Array, Int32Array, Int64Array,
+        StringArray, TimestampMicrosecondArray,
     };
 
-    fn sorted_by_keys(array: ArrayRef, options: SortOptions) -> bool {
+    /// Whether every two keys of `array` compare as Arrow orders their values under `options`.
+    fn compares_as_arrow(array: &ArrayRef, options: SortOptions) -> bool {
         let encoder = KeyEncoder::try_new(vec![array.data_type().clone()], &[options]).unwrap();
-        let sorted = arrow::compute::sort(&array, Some(options)).unwrap();
-        let keys = encoder.encode(&[sorted]).unwrap();
-        (1..array.len()).all(|i| keys.cmp(i - 1, &keys, i) != Ordering::Greater)
+        let keys = encoder.encode(std::slice::from_ref(array)).unwrap();
+        let arrow = make_comparator(array, array, options).unwrap();
+        let rows = 0..array.len();
+        rows.clone()
+            .all(|i| rows.clone().all(|j| keys.cmp(i, &keys, j) == arrow(i, j)))
     }
 
     #[test]
@@ -455,17 +458,14 @@ mod tests {
                 Some("a"),
             ])),
         ];
-        for array in arrays {
+        for array in &arrays {
             for descending in [false, true] {
                 for nulls_first in [false, true] {
                     let options = SortOptions {
                         descending,
                         nulls_first,
                     };
-                    assert!(
-                        sorted_by_keys(Arc::clone(&array), options),
-                        "{array:?} {options:?}"
-                    );
+                    assert!(compares_as_arrow(array, options), "{array:?} {options:?}");
                 }
             }
         }

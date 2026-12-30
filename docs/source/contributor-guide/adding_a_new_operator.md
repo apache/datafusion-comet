@@ -371,7 +371,9 @@ above may then run in sorted mode, or a top-k sort may stop reading early, on th
 order. If the order is false, the result is wrong groups or wrong rows, not only rows out of order.
 So an operator that reports an ordering must keep it in Rust, and its Rust operator must say so
 by returning `true` from `maintains_input_order` for that child, as DataFusion's filter and
-projection do. The planner declares the order through an operator only when the operator says it
+projection do. An operator that produces the order itself, as Comet's sort-merge join does for its
+join keys, declares it in its own plan properties instead, on the expressions the plan above names.
+The planner declares the order through an operator only when the operator says it
 keeps it. An operator that cannot keep the order in Rust must not report it, or has to be added to
 `mayReportFalseOrder` in `operators.scala`. The hash join and window serdes then send no order over
 it, an outer hash join above it that has to keep that order falls back to Spark, and a window that
@@ -577,11 +579,13 @@ operators that have not moved yet, so new operators should not add code there.
    Keep the helpers that only your operator uses in the same module, as `aggregate.rs` and
    `join.rs` do.
 
-`ProjectionBuilder` prunes a DataFusion filter's output for column-only projections, including
-empty projections such as the input to `count(*)`. Each required output column is filtered once,
-then the projection restores its order, duplicates and aliases. The predicate still sees its
-original input schema. Both native plans remain for metrics, including when they share a Spark
-plan ID. Computed projections and projections that use every input column are unchanged.
+`ProjectionBuilder` prunes the output of a DataFusion filter or sort-merge join for column-only
+projections, including empty projections such as the input to `count(*)`. Each required output
+column is filtered or joined once, then the projection restores its order, duplicates and
+aliases. The predicate or join condition still sees its original input schema. Both native plans
+remain for metrics, including when they share a Spark plan ID. Computed projections and
+projections that use every input column are unchanged, except that Comet's own sort-merge join is
+also pruned to the columns a computed projection reads.
 
 `CometFilterExec` and `CometProjectionExec` are typed aliases of `MetricOwningExec`, which owns
 the stable metrics for their Spark plan nodes. Execution-local child replacements share that
