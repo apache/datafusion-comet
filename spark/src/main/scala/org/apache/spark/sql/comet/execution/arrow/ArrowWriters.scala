@@ -22,6 +22,7 @@ package org.apache.spark.sql.comet.execution.arrow
 import java.math.{BigDecimal => JavaBigDecimal, BigInteger}
 import java.nio.ByteOrder
 
+import scala.annotation.tailrec
 import scala.jdk.CollectionConverters._
 
 import org.apache.arrow.memory.{ArrowBuf, BufferAllocator}
@@ -44,7 +45,12 @@ import org.apache.spark.unsafe.Platform
  * directly.
  */
 private[arrow] object ArrowWriter {
-  def create(root: VectorSchemaRoot, fixedWidthCapacity: Int): ArrowWriter = {
+
+  /** `maxOffset` is the largest offset a string, binary, array or map vector may hold. */
+  def create(
+      root: VectorSchemaRoot,
+      fixedWidthCapacity: Int,
+      maxOffset: Int = Int.MaxValue): ArrowWriter = {
     require(fixedWidthCapacity >= 0, "Fixed-width capacity must be non-negative")
     val children = root.getFieldVectors().asScala.map { vector =>
       vector match {
@@ -53,12 +59,14 @@ private[arrow] object ArrowWriter {
         case _ =>
           vector.allocateNew()
       }
-      createFieldWriter(vector)
+      createFieldWriter(vector, maxOffset)
     }
     new ArrowWriter(root, children.toArray)
   }
 
-  private[sql] def createFieldWriter(vector: ValueVector): ArrowFieldWriter = {
+  private[sql] def createFieldWriter(
+      vector: ValueVector,
+      maxOffset: Int = Int.MaxValue): ArrowFieldWriter = {
     val field = vector.getField()
     (Utils.fromArrowField(field), vector) match {
       case (BooleanType, vector: BitVector) => new BooleanWriter(vector)
@@ -70,25 +78,26 @@ private[arrow] object ArrowWriter {
       case (DoubleType, vector: Float8Vector) => new DoubleWriter(vector)
       case (DecimalType.Fixed(precision, scale), vector: DecimalVector) =>
         new DecimalWriter(vector, precision, scale)
-      case (StringType, vector: VarCharVector) => new StringWriter(vector)
+      case (StringType, vector: VarCharVector) => new StringWriter(vector, maxOffset)
       case (StringType, vector: LargeVarCharVector) => new LargeStringWriter(vector)
-      case (BinaryType, vector: VarBinaryVector) => new BinaryWriter(vector)
+      case (BinaryType, vector: VarBinaryVector) => new BinaryWriter(vector, maxOffset)
       case (BinaryType, vector: LargeVarBinaryVector) => new LargeBinaryWriter(vector)
       case (DateType, vector: DateDayVector) => new DateWriter(vector)
       case (TimestampType, vector: TimeStampMicroTZVector) => new TimestampWriter(vector)
       case (TimestampNTZType, vector: TimeStampMicroVector) => new TimestampNTZWriter(vector)
       case (dt, vector: TimeNanoVector) if Utils.isTimeType(dt) => new TimeNanoWriter(vector)
       case (ArrayType(_, _), vector: ListVector) =>
-        val elementVector = createFieldWriter(vector.getDataVector())
-        new ArrayWriter(vector, elementVector)
+        val elementVector = createFieldWriter(vector.getDataVector(), maxOffset)
+        new ArrayWriter(vector, elementVector, maxOffset)
       case (MapType(_, _, _), vector: MapVector) =>
         val structVector = vector.getDataVector.asInstanceOf[StructVector]
-        val keyWriter = createFieldWriter(structVector.getChild(MapVector.KEY_NAME))
-        val valueWriter = createFieldWriter(structVector.getChild(MapVector.VALUE_NAME))
-        new MapWriter(vector, structVector, keyWriter, valueWriter)
+        val keyWriter = createFieldWriter(structVector.getChild(MapVector.KEY_NAME), maxOffset)
+        val valueWriter =
+          createFieldWriter(structVector.getChild(MapVector.VALUE_NAME), maxOffset)
+        new MapWriter(vector, structVector, keyWriter, valueWriter, maxOffset)
       case (StructType(_), vector: StructVector) =>
         val children = (0 until vector.size()).map { ordinal =>
-          createFieldWriter(vector.getChildByOrdinal(ordinal))
+          createFieldWriter(vector.getChildByOrdinal(ordinal), maxOffset)
         }
         new StructWriter(vector, children.toArray)
       case (NullType, vector: NullVector) => new NullWriter(vector)
@@ -200,6 +209,49 @@ class ArrowWriter(val root: VectorSchemaRoot, fields: Array[ArrowFieldWriter]) {
     }
     count += numRows
   }
+
+  /**
+   * Writes `row` if every column still fits in what Arrow can address. If not, returns false with
+   * the batch holding the rows before it, and only [[finish]] or [[reset]] may follow. A row too
+   * large for a batch of its own still throws.
+   */
+  def tryWrite(row: InternalRow): Boolean = {
+    try {
+      write(row)
+      true
+    } catch {
+      case _: OversizedAllocationException if count > 0 =>
+        truncate()
+        false
+    }
+  }
+
+  /**
+   * [[tryWrite]] for rows `[startRow, startRow + numRows)` of `input`. Returns how many were
+   * written. If that is fewer than `numRows`, only [[finish]] or [[reset]] may follow.
+   */
+  @tailrec
+  final def tryWriteColumns(input: ColumnarBatch, startRow: Int, numRows: Int): Int = {
+    val written =
+      try {
+        writeColumns(input, startRow, numRows)
+        true
+      } catch {
+        case _: OversizedAllocationException if count > 0 || numRows > 1 => false
+      }
+    if (written) {
+      numRows
+    } else if (count > 0) {
+      truncate()
+      0
+    } else {
+      reset()
+      tryWriteColumns(input, startRow, numRows / 2)
+    }
+  }
+
+  /** Drops what a failed write left past the last complete row. */
+  private def truncate(): Unit = fields.foreach(_.truncate(count))
 
   def finish(): Unit = {
     root.setRowCount(count)
@@ -420,7 +472,8 @@ private[arrow] object ArrowFieldWriter {
       outStart: Int,
       input: WritableColumnVector,
       startRow: Int,
-      numRows: Int): Int = {
+      numRows: Int,
+      maxOffset: Int): Int = {
     // A null written by ArrayWriter.setNull leaves a hole in the offsets; fill it before reading
     // where this slice starts.
     if (vector.getLastSet < outStart - 1) {
@@ -431,19 +484,27 @@ private[arrow] object ArrowFieldWriter {
     val offsets = vector.getOffsetBuffer
     val base = offsets.getInt(outStart.toLong * BaseRepeatedValueVector.OFFSET_WIDTH)
     val hasNull = input.hasNull
-    var end = base
+    var end = base.toLong
     var i = 0
     while (i < numRows) {
       val row = startRow + i
       if (!hasNull || !input.isNullAt(row)) {
-        end = Math.addExact(end, input.getArrayLength(row))
+        end += input.getArrayLength(row)
       }
-      offsets.setInt((outStart + i + 1).toLong * BaseRepeatedValueVector.OFFSET_WIDTH, end)
+      offsets.setInt((outStart + i + 1).toLong * BaseRepeatedValueVector.OFFSET_WIDTH, end.toInt)
       i += 1
     }
+    checkListEnd(end, maxOffset)
     writeValidity(vector.getValidityBuffer, outStart, input, startRow, numRows)
     vector.setLastSet(outStart + numRows - 1)
-    end - base
+    (end - base).toInt
+  }
+
+  /** Drops the lists from `numValues` on, and returns how many child elements the rest hold. */
+  def truncateList(vector: ListVector, numValues: Int): Int = {
+    vector.setLastSet(math.min(vector.getLastSet, numValues - 1))
+    vector.getOffsetBuffer.getInt(
+      (vector.getLastSet + 1).toLong * BaseRepeatedValueVector.OFFSET_WIDTH)
   }
 
   /**
@@ -457,7 +518,8 @@ private[arrow] object ArrowFieldWriter {
       outStart: Int,
       input: WritableColumnVector,
       startRow: Int,
-      numRows: Int): Unit = {
+      numRows: Int,
+      maxOffset: Int): Unit = {
     if (numRows == 0) {
       return
     }
@@ -483,12 +545,12 @@ private[arrow] object ArrowFieldWriter {
           }
           next = offset + length
           end += length
-          checkDataEnd(end)
         }
       }
       offsets.setInt((outStart + i + 1).toLong * BaseVariableWidthVector.OFFSET_WIDTH, end.toInt)
       i += 1
     }
+    checkDataEnd(end, maxOffset)
     writeValidity(vector.getValidityBuffer, outStart, input, startRow, numRows)
     if (vector.getDataBuffer.capacity < end) {
       vector.reallocDataBuffer(end)
@@ -530,7 +592,8 @@ private[arrow] object ArrowFieldWriter {
       input: WritableColumnVector,
       startRow: Int,
       numRows: Int,
-      cache: DictionaryCache): Unit = {
+      cache: DictionaryCache,
+      maxOffset: Int): Unit = {
     if (numRows == 0) {
       return
     }
@@ -555,7 +618,7 @@ private[arrow] object ArrowFieldWriter {
         if (seen > 0) {
           val start = offsets.getInt((seen - 1).toLong * BaseVariableWidthVector.OFFSET_WIDTH)
           val length = offsets.getInt(seen.toLong * BaseVariableWidthVector.OFFSET_WIDTH) - start
-          data = reserveData(vector, end + length)
+          data = reserveData(vector, end + length, maxOffset)
           Platform.copyMemory(
             null,
             data.memoryAddress + start,
@@ -565,7 +628,7 @@ private[arrow] object ArrowFieldWriter {
           end += length
         } else {
           val bytes = input.getBinary(row)
-          data = reserveData(vector, end + bytes.length)
+          data = reserveData(vector, end + bytes.length, maxOffset)
           Platform.copyMemory(
             bytes,
             Platform.BYTE_ARRAY_OFFSET.toLong,
@@ -585,11 +648,18 @@ private[arrow] object ArrowFieldWriter {
     vector.setLastSet(outStart + numRows - 1)
   }
 
-  /** Rejects variable-width data ending at `end`, past what Arrow's 32-bit offsets address. */
-  def checkDataEnd(end: Long): Unit = {
-    if (end > Integer.MAX_VALUE) {
+  /** Rejects variable-width data ending past `maxOffset`. */
+  def checkDataEnd(end: Long, maxOffset: Int): Unit = {
+    if (end > maxOffset) {
       throw new OversizedAllocationException(
-        s"Arrow variable-width data would exceed ${Integer.MAX_VALUE} bytes")
+        s"Arrow variable-width data would exceed $maxOffset bytes")
+    }
+  }
+
+  /** Rejects the elements of a list or the entries of a map ending past `maxOffset`. */
+  def checkListEnd(end: Long, maxOffset: Int): Unit = {
+    if (end > maxOffset) {
+      throw new OversizedAllocationException(s"Arrow list data would exceed $maxOffset elements")
     }
   }
 
@@ -607,8 +677,8 @@ private[arrow] object ArrowFieldWriter {
   }
 
   /** The data buffer of `vector`, grown to hold at least `end` bytes. */
-  def reserveData(vector: BaseVariableWidthVector, end: Long): ArrowBuf = {
-    checkDataEnd(end)
+  def reserveData(vector: BaseVariableWidthVector, end: Long, maxOffset: Int): ArrowBuf = {
+    checkDataEnd(end, maxOffset)
     if (vector.getDataBuffer.capacity < end) {
       vector.reallocDataBuffer(end)
     }
@@ -772,6 +842,12 @@ private[arrow] abstract class ArrowFieldWriter {
         ArrowFieldWriter.maskValidity(vector.getValidityBuffer, parentValidity, start, numRows)
       case _ =>
     }
+
+  /**
+   * Drops the values from `numValues` on, including any a failed write left behind. Their
+   * validity bits stay set, so nothing may be appended after.
+   */
+  private[arrow] def truncate(numValues: Int): Unit = count = numValues
 
   def finish(): Unit = {
     valueVector.setValueCount(count)
@@ -1402,7 +1478,8 @@ private[arrow] object DecimalWriter {
  * slot, so its bytes are copied without a `UTF8String` or Arrow's per-value setters. Other input
  * goes through `setValue`.
  */
-private[arrow] abstract class VariableWidthArrowFieldWriter extends ArrowFieldWriter {
+private[arrow] abstract class VariableWidthArrowFieldWriter(maxOffset: Int)
+    extends ArrowFieldWriter {
   import ArrowFieldWriter._
 
   override def valueVector: BaseVariableWidthVector
@@ -1421,9 +1498,10 @@ private[arrow] abstract class VariableWidthArrowFieldWriter extends ArrowFieldWr
             vector,
             startRow,
             numRows,
-            dictionaryCache)
+            dictionaryCache,
+            maxOffset)
         } else {
-          writeVariableWidth(valueVector, count, vector, startRow, numRows)
+          writeVariableWidth(valueVector, count, vector, startRow, numRows, maxOffset)
         }
         count += numRows
       case _ =>
@@ -1478,7 +1556,7 @@ private[arrow] abstract class VariableWidthArrowFieldWriter extends ArrowFieldWr
       i += 1
     }
     reserveValues(valueVector, count, numElements)
-    reserveData(valueVector, end)
+    reserveData(valueVector, end, maxOffset)
     val base = array.getBaseObject
     val baseOffset = array.getBaseOffset
     val data = valueVector.getDataBuffer.memoryAddress
@@ -1508,19 +1586,26 @@ private[arrow] abstract class VariableWidthArrowFieldWriter extends ArrowFieldWr
       throw new IllegalArgumentException(s"$kind length must be non-negative")
     }
     val end = start + length
-    checkDataEnd(end)
+    checkDataEnd(end, maxOffset)
     end
   }
+
+  /** Rejects a value of `length` bytes if it would end past `maxOffset`. */
+  protected def checkLength(length: Int): Unit =
+    checkDataEnd(
+      valueVector.getStartOffset(valueVector.getLastSet + 1).toLong + length,
+      maxOffset)
 }
 
-private[arrow] class StringWriter(val valueVector: VarCharVector)
-    extends VariableWidthArrowFieldWriter {
+private[arrow] class StringWriter(val valueVector: VarCharVector, maxOffset: Int = Int.MaxValue)
+    extends VariableWidthArrowFieldWriter(maxOffset) {
 
   override def setValue(input: SpecializedGetters, ordinal: Int): Unit = {
     val utf8 = input.getUTF8String(ordinal)
     if (utf8.getBaseObject == null) {
       val length = utf8.numBytes()
       require(length >= 0, "String length must be non-negative")
+      checkLength(length)
       valueVector.setValueLengthSafe(count, length)
 
       // Reservation can replace the buffer. Copy into its current address while Spark still owns
@@ -1531,6 +1616,7 @@ private[arrow] class StringWriter(val valueVector: VarCharVector)
       utf8.writeToMemory(null, Math.addExact(data.memoryAddress(), offset))
       valueVector.setIndexDefined(count)
     } else {
+      checkLength(utf8.numBytes())
       val utf8ByteBuffer = utf8.getByteBuffer
       valueVector.setSafe(count, utf8ByteBuffer, utf8ByteBuffer.position(), utf8.numBytes())
     }
@@ -1552,11 +1638,12 @@ private[arrow] class LargeStringWriter(val valueVector: LargeVarCharVector)
   }
 }
 
-private[arrow] class BinaryWriter(val valueVector: VarBinaryVector)
-    extends VariableWidthArrowFieldWriter {
+private[arrow] class BinaryWriter(val valueVector: VarBinaryVector, maxOffset: Int = Int.MaxValue)
+    extends VariableWidthArrowFieldWriter(maxOffset) {
 
   override def setValue(input: SpecializedGetters, ordinal: Int): Unit = {
     val bytes = input.getBinary(ordinal)
+    checkLength(bytes.length)
     valueVector.setSafe(count, bytes, 0, bytes.length)
   }
 }
@@ -1622,7 +1709,10 @@ private[arrow] class TimeNanoWriter(val valueVector: TimeNanoVector)
   }
 }
 
-private[arrow] class ArrayWriter(val valueVector: ListVector, val elementWriter: ArrowFieldWriter)
+private[arrow] class ArrayWriter(
+    val valueVector: ListVector,
+    val elementWriter: ArrowFieldWriter,
+    maxOffset: Int)
     extends ArrowFieldWriter {
 
   override def setNull(): Unit = {}
@@ -1633,7 +1723,7 @@ private[arrow] class ArrayWriter(val valueVector: ListVector, val elementWriter:
         writeElements(unsafe)
       case array =>
         val numElements = array.numElements()
-        valueVector.startNewValue(count)
+        startArray(numElements)
         var i = 0
         while (i < numElements) {
           elementWriter.write(array, i)
@@ -1668,8 +1758,13 @@ private[arrow] class ArrayWriter(val valueVector: ListVector, val elementWriter:
     }
   }
 
-  private def writeElements(array: UnsafeArrayData): Unit = {
+  private def startArray(numElements: Int): Unit = {
+    ArrowFieldWriter.checkListEnd(elementWriter.count.toLong + numElements, maxOffset)
     valueVector.startNewValue(count)
+  }
+
+  private def writeElements(array: UnsafeArrayData): Unit = {
+    startArray(array.numElements())
     elementWriter.writeArrayElements(array)
     valueVector.endValue(count, array.numElements())
   }
@@ -1679,7 +1774,13 @@ private[arrow] class ArrayWriter(val valueVector: ListVector, val elementWriter:
   override def writeColumnSlice(input: ColumnVector, startRow: Int, numRows: Int): Unit = {
     input match {
       case vector: WritableColumnVector if numRows > 0 =>
-        ArrowFieldWriter.writeListOffsets(valueVector, count, vector, startRow, numRows)
+        ArrowFieldWriter.writeListOffsets(
+          valueVector,
+          count,
+          vector,
+          startRow,
+          numRows,
+          maxOffset)
         val elements = vector.arrayData()
         ArrowFieldWriter.writeChildRuns(
           vector,
@@ -1698,6 +1799,11 @@ private[arrow] class ArrayWriter(val valueVector: ListVector, val elementWriter:
 
   override private[arrow] def maskNulls(parent: ArrowBuf, start: Int, numRows: Int): Unit =
     throw new IllegalStateException("Cannot mask the nulls of an array column")
+
+  override private[arrow] def truncate(numValues: Int): Unit = {
+    super.truncate(numValues)
+    elementWriter.truncate(ArrowFieldWriter.truncateList(valueVector, numValues))
+  }
 
   override def finish(): Unit = {
     super.finish()
@@ -1817,6 +1923,11 @@ private[arrow] class StructWriter(
     }
   }
 
+  override private[arrow] def truncate(numValues: Int): Unit = {
+    super.truncate(numValues)
+    children.foreach(_.truncate(numValues))
+  }
+
   override def finish(): Unit = {
     super.finish()
     children.foreach(_.finish())
@@ -1832,7 +1943,8 @@ private[arrow] class MapWriter(
     val valueVector: MapVector,
     val structVector: StructVector,
     val keyWriter: ArrowFieldWriter,
-    val valueWriter: ArrowFieldWriter)
+    val valueWriter: ArrowFieldWriter,
+    maxOffset: Int)
     extends ArrowFieldWriter {
 
   override def setNull(): Unit = {}
@@ -1843,7 +1955,7 @@ private[arrow] class MapWriter(
         writeEntries(unsafe)
       case map =>
         val numElements = map.numElements()
-        valueVector.startNewValue(count)
+        startMap(numElements)
         val keys = map.keyArray()
         val values = map.valueArray()
         var i = 0
@@ -1881,9 +1993,14 @@ private[arrow] class MapWriter(
     }
   }
 
+  private def startMap(numEntries: Int): Unit = {
+    ArrowFieldWriter.checkListEnd(keyWriter.count.toLong + numEntries, maxOffset)
+    valueVector.startNewValue(count)
+  }
+
   private def writeEntries(map: UnsafeMapData): Unit = {
     val numElements = map.numElements()
-    valueVector.startNewValue(count)
+    startMap(numElements)
     if (numElements > 0) {
       setEntriesValid(keyWriter.count, numElements)
       keyWriter.writeArrayElements(map.keyArray())
@@ -1904,8 +2021,13 @@ private[arrow] class MapWriter(
     input match {
       case vector: WritableColumnVector if numRows > 0 =>
         val entryStart = keyWriter.count
-        val numEntries =
-          ArrowFieldWriter.writeListOffsets(valueVector, count, vector, startRow, numRows)
+        val numEntries = ArrowFieldWriter.writeListOffsets(
+          valueVector,
+          count,
+          vector,
+          startRow,
+          numRows,
+          maxOffset)
         if (numEntries > 0) {
           setEntriesValid(entryStart, numEntries)
         }
@@ -1934,6 +2056,13 @@ private[arrow] class MapWriter(
 
   override private[arrow] def maskNulls(parent: ArrowBuf, start: Int, numRows: Int): Unit =
     throw new IllegalStateException("Cannot mask the nulls of a map column")
+
+  override private[arrow] def truncate(numValues: Int): Unit = {
+    super.truncate(numValues)
+    val numEntries = ArrowFieldWriter.truncateList(valueVector, numValues)
+    keyWriter.truncate(numEntries)
+    valueWriter.truncate(numEntries)
+  }
 
   override def finish(): Unit = {
     super.finish()

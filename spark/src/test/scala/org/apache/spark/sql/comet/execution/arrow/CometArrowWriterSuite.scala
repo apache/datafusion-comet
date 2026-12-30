@@ -25,7 +25,7 @@ import java.util.{ArrayDeque, Collections, IdentityHashMap}
 
 import scala.collection.mutable.ArrayBuffer
 import scala.jdk.CollectionConverters._
-import scala.util.Random
+import scala.util.{Random, Try}
 
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -33,6 +33,9 @@ import org.scalatest.matchers.should.Matchers
 import org.apache.arrow.memory.{ArrowBuf, RootAllocator}
 import org.apache.arrow.vector.{BaseVariableWidthVector, DecimalVector, FieldVector, IntVector, ValueVector, VarCharVector, VectorSchemaRoot}
 import org.apache.arrow.vector.complex.{ListVector, StructVector}
+import org.apache.arrow.vector.ipc.ArrowReader
+import org.apache.arrow.vector.types.pojo.Schema
+import org.apache.arrow.vector.util.OversizedAllocationException
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{GenericInternalRow, UnsafeArrayData, UnsafeMapData, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
@@ -974,6 +977,208 @@ class CometArrowWriterSuite extends AnyFunSuite with Matchers {
     }
     Seq(false, true).foreach { offHeap =>
       assertUnsafeRowsMatchGeneric(rows.size, schema, offHeap)(rows)
+    }
+  }
+
+  /** The largest offset any string, binary, array or map vector under `vectors` ends at. */
+  private def largestOffset(vectors: Iterable[FieldVector]): Int =
+    vectors.foldLeft(0) { (largest, vector) =>
+      val n = vector.getValueCount
+      val end = vector match {
+        case v: BaseVariableWidthVector if n > 0 => v.getStartOffset(n)
+        case v: ListVector if n > 0 => v.getElementEndIndex(n - 1)
+        case _ => 0
+      }
+      largest.max(end).max(largestOffset(vector.getChildrenFromFields.asScala))
+    }
+
+  /**
+   * Reads every batch of `newReader` and checks that together they hold the rows of `input`, each
+   * within `maxOffset`. With `full`, checks that no batch had room for one more row.
+   */
+  private def assertBatchesWithin(
+      maxOffset: Int,
+      input: ColumnarBatch,
+      schema: StructType,
+      full: Boolean)(newReader: (RootAllocator, Schema) => ArrowReader): Unit = {
+    val allocator = new RootAllocator(Long.MaxValue)
+    val arrowSchema = Utils.toArrowSchema(schema, "UTC")
+    val reader = newReader(allocator, arrowSchema)
+
+    def withRows(start: Int, length: Int)(check: VectorSchemaRoot => Unit): Unit = {
+      val root = VectorSchemaRoot.create(arrowSchema, allocator)
+      try {
+        val writer = ArrowWriter.create(root, length)
+        (start until start + length).foreach(i => writer.write(input.getRow(i)))
+        writer.finish()
+        check(root)
+      } finally {
+        root.close()
+      }
+    }
+
+    try {
+      var start = 0
+      var batches = 0
+      while (reader.loadNextBatch()) {
+        val actual = reader.getVectorSchemaRoot
+        val length = actual.getRowCount
+        length should be > 0
+        largestOffset(actual.getFieldVectors.asScala) should be <= maxOffset
+        withRows(start, length)(assertSameRoots(_, actual))
+        if (full && start + length < input.numRows()) {
+          withRows(start, length + 1) { root =>
+            largestOffset(root.getFieldVectors.asScala) should be > maxOffset
+          }
+        }
+        start += length
+        batches += 1
+      }
+      start shouldBe input.numRows()
+      batches should be > 1
+    } finally {
+      reader.close()
+      allocator.close()
+    }
+  }
+
+  for (offHeap <- Seq(false, true)) {
+    test(s"batches end before a column passes the largest offset: offHeap=$offHeap") {
+      // Above what any one row generated here needs, and far below what all of them do.
+      val maxOffset = 250
+      val cases =
+        Seq(StringType, BinaryType, ArrayType(StringType)).flatMap(t =>
+          Seq((t, false), (t, true))) ++ nestedTypes.map((_, false))
+      cases.foreach { case (dataType, dictionary) =>
+        withClue(s"$dataType dictionary=$dictionary: ") {
+          val rnd = new Random(dataType.hashCode)
+          // `before` and `after` are mostly null, so it is `c` that reaches the limit, when
+          // `before` already holds the rows that have to be dropped.
+          val schema =
+            new StructType().add("before", StringType).add("c", dataType).add("after", StringType)
+          val vectors = schema.map(field => newVector(numRows, field.dataType, offHeap)).toArray
+          try {
+            vectors.zip(schema).foreach { case (v, field) =>
+              val isC = field.name == "c"
+              fill(
+                v,
+                field.dataType,
+                numRows,
+                rnd,
+                nullFraction = if (isC) 0.2 else 0.9,
+                reversed = false,
+                dictionary = isC && dictionary)
+            }
+            val input = new ColumnarBatch(vectors.toArray[ColumnVector], numRows)
+            val toUnsafe = UnsafeProjection.create(schema)
+            def rows = (0 until numRows).iterator.map(input.getRow(_): InternalRow)
+
+            assertBatchesWithin(maxOffset, input, schema, full = true)(
+              new RowArrowReader(_, _, rows, numRows, maxOffset = maxOffset))
+            // The projection reuses its row, so a row held back must not be read past.
+            assertBatchesWithin(maxOffset, input, schema, full = true)(
+              new RowArrowReader(_, _, rows.map(toUnsafe), numRows, maxOffset = maxOffset))
+            assertBatchesWithin(maxOffset, input, schema, full = false)(
+              new SparkColumnarArrowReader(
+                _,
+                _,
+                Iterator.single(input),
+                numRows,
+                maxOffset = maxOffset))
+          } finally {
+            vectors.foreach(_.close())
+          }
+        }
+      }
+    }
+  }
+
+  private val stringSchema = new StructType().add("s", StringType)
+
+  /** The strings of each batch `reader` produces until it ends or fails, and the failure. */
+  private def readStrings(reader: ArrowReader): (Seq[Seq[String]], Option[Throwable]) = {
+    val batches = ArrayBuffer[Seq[String]]()
+    val end = Try {
+      while (reader.loadNextBatch()) {
+        val strings = reader.getVectorSchemaRoot.getVector(0).asInstanceOf[VarCharVector]
+        batches += (0 until strings.getValueCount).map(i => new String(strings.get(i)))
+      }
+    }
+    (batches.toSeq, end.failed.toOption)
+  }
+
+  test("Spark batches that together pass the largest offset are not joined") {
+    val strings = new OnHeapColumnVector(3, StringType)
+    val inputs = Seq(Seq("aaaa", "bbbb", "cccc"), Seq("dddd", "eeee"), Seq("ffff"), Seq("g"))
+    val source = inputs.iterator.map { input =>
+      strings.reset()
+      input.zipWithIndex.foreach { case (s, i) => strings.putByteArray(i, s.getBytes) }
+      new ColumnarBatch(Array[ColumnVector](strings), input.size)
+    }
+    val allocator = new RootAllocator(Long.MaxValue)
+    var conversions = 0
+    val reader = new SparkColumnarArrowReader(
+      allocator,
+      Utils.toArrowSchema(stringSchema, "UTC"),
+      source,
+      maxRecordsPerBatch = 100,
+      onConversionNs = _ => conversions += 1,
+      maxOffset = 16)
+    try {
+      readStrings(reader) shouldBe ((Seq(inputs.head, inputs.tail.flatten), None))
+      conversions shouldBe 2
+    } finally {
+      reader.close()
+      strings.close()
+      allocator.close()
+    }
+  }
+
+  test("a row past the largest offset on its own still fails, after the rows before it") {
+    val values = Seq("a", "b", "too long", "c")
+    val strings = new OnHeapColumnVector(values.size, StringType)
+    values.zipWithIndex.foreach { case (s, i) => strings.putByteArray(i, s.getBytes) }
+    val input = new ColumnarBatch(Array[ColumnVector](strings), values.size)
+    val arrowSchema = Utils.toArrowSchema(stringSchema, "UTC")
+    val rows = values.map(s => InternalRow(UTF8String.fromString(s)))
+    try {
+      Seq[RootAllocator => ArrowReader](
+        new RowArrowReader(_, arrowSchema, rows.iterator, 10, maxOffset = 4),
+        new SparkColumnarArrowReader(_, arrowSchema, Iterator.single(input), 10, maxOffset = 4))
+        .foreach { newReader =>
+          val allocator = new RootAllocator(Long.MaxValue)
+          val reader = newReader(allocator)
+          try {
+            val (batches, failure) = readStrings(reader)
+            batches.flatten shouldBe Seq("a", "b")
+            failure.get shouldBe an[OversizedAllocationException]
+          } finally {
+            reader.close()
+            allocator.close()
+          }
+        }
+    } finally {
+      strings.close()
+    }
+  }
+
+  test("owned batches of rows end before a column passes the largest offset") {
+    val values = Seq("aaa", "bbb", "cc", "d", "eeee")
+    val rows = values.iterator.map(s => InternalRow(UTF8String.fromString(s)))
+    val allocator = new RootAllocator(Long.MaxValue)
+    try {
+      val batches = CometArrowConverters
+        .rowToArrowBatchIter(rows, stringSchema, 10, "UTC", allocator, maxOffset = 6)
+        .toList
+      try {
+        batches.map(b =>
+          (0 until b.numRows()).map(b.column(0).getUTF8String(_).toString)) shouldBe
+          Seq(Seq("aaa", "bbb"), Seq("cc", "d"), Seq("eeee"))
+      } finally {
+        batches.foreach(_.close())
+      }
+    } finally {
+      allocator.close()
     }
   }
 }
