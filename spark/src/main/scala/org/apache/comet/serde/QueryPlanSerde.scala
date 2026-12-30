@@ -1521,12 +1521,13 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
 
   /**
    * Whether `expr` is a subexpression that can raise and that the operator's expressions share
-   * and Spark eliminates, so that Spark evaluates it for every row before the expressions that
-   * use it. False outside `withSharedSubexpressions`, where what they share is unknown.
+   * and Spark certainly eliminates, so that Spark evaluates it before the expressions that use
+   * it. In uncertain scopes, such as an aggregate's result expressions, keep the check around the
+   * cast.
    */
   def isSharedSubexpression(expr: Expression): Boolean =
     sharedSubexpressions.value.exists { s =>
-      s.raising.nonEmpty && {
+      s.certain && s.raising.nonEmpty && {
         val promoted = DecimalPrecision.promote(expr)
         s.raising.exists(_.semanticEquals(promoted))
       }

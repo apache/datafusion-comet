@@ -19,8 +19,7 @@
 
 package org.apache.comet.serde
 
-import org.apache.spark.sql.catalyst.expressions.{Abs, Add, Atan2, Attribute, BRound, Cast, Ceil, CheckOverflow, CheckOverflowInTableInsert, CodegenObjectFactoryMode, Conv, Expression, Floor, Greatest, Hex, Hypot, Least, Literal, Log, Log10, Log1p, Log2, Logarithm, NaNvl, Pmod, Pow, Signum, Sqrt, UnaryLogExpression, UnaryPositive, Unhex, WidthBucket}
-import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.catalyst.expressions.{Abs, Add, Atan2, Attribute, BRound, Cast, Ceil, CheckOverflow, CheckOverflowInTableInsert, Conv, Expression, Floor, Greatest, Hex, Hypot, Least, Literal, Log, Log10, Log1p, Log2, Logarithm, NaNvl, Pmod, Pow, Signum, Sqrt, UnaryLogExpression, UnaryPositive, Unhex, WidthBucket}
 import org.apache.spark.sql.types.{DecimalType, DoubleType, NumericType}
 
 import org.apache.comet.serde.QueryPlanSerde.{exprToProtoInternal, isSharedSubexpression, scalarFunctionExprToProto, scalarFunctionExprToProtoWithReturnType, serializeDataType}
@@ -294,8 +293,8 @@ object CometCheckOverflow extends CometExpressionSerde[CheckOverflow] {
  * Spark rethrows the child's error unchanged when the optimizer has replaced the cast
  * (SPARK-42286). Its generated code also evaluates a cast that subexpression elimination shares
  * before the check, which then never sees the cast's error, while interpreted Spark evaluates
- * that cast inside the check. So a `Cast` child is wrapped unless the operator shares it and
- * Spark generates code.
+ * that cast inside the check. So a `Cast` child is wrapped unless Spark certainly eliminates it
+ * before the check.
  */
 object CometCheckOverflowInTableInsert extends CometExpressionSerde[CheckOverflowInTableInsert] {
 
@@ -304,7 +303,7 @@ object CometCheckOverflowInTableInsert extends CometExpressionSerde[CheckOverflo
       inputs: Seq[Attribute],
       binding: Boolean): Option[ExprOuterClass.Expr] = {
     expr.child match {
-      case cast: Cast if !(isSharedSubexpression(cast) && generatesCode) =>
+      case cast: Cast if !isSharedSubexpression(cast) =>
         exprToProtoInternal(cast, inputs, binding).map { child =>
           val builder = ExprOuterClass.CheckOverflowInTableInsert
             .newBuilder()
@@ -318,11 +317,6 @@ object CometCheckOverflowInTableInsert extends CometExpressionSerde[CheckOverflo
         exprToProtoInternal(child, inputs, binding)
     }
   }
-
-  private def generatesCode: Boolean =
-    !SQLConf.get
-      .getConfString(SQLConf.CODEGEN_FACTORY_MODE.key)
-      .equalsIgnoreCase(CodegenObjectFactoryMode.NO_CODEGEN.toString)
 }
 
 object CometHypot extends CometCodegenDispatch[Hypot]

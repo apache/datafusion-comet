@@ -16,7 +16,6 @@
 // under the License.
 
 use std::fmt::{Display, Formatter};
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Schema};
@@ -32,7 +31,7 @@ use crate::{SparkError, SparkErrorWithContext};
 /// Spark's `CheckOverflowInTableInsert`: evaluates the cast that a table insert added and turns
 /// any `SparkArithmeticException` from it into `CAST_OVERFLOW_IN_TABLE_INSERT`, which names the
 /// column instead of the value and carries no query context.
-#[derive(Debug)]
+#[derive(Debug, Eq, Hash)]
 pub struct CheckOverflowInTableInsert {
     child: Arc<dyn PhysicalExpr>,
     from_type: String,
@@ -71,17 +70,6 @@ impl PartialEq for CheckOverflowInTableInsert {
             && self.from_type == other.from_type
             && self.to_type == other.to_type
             && self.column_name == other.column_name
-    }
-}
-
-impl Eq for CheckOverflowInTableInsert {}
-
-impl Hash for CheckOverflowInTableInsert {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.child.hash(state);
-        self.from_type.hash(state);
-        self.to_type.hash(state);
-        self.column_name.hash(state);
     }
 }
 

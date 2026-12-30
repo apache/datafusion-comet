@@ -43,8 +43,9 @@ import org.apache.spark.memory.MemoryMode
 import org.apache.spark.sql.{AnalysisException, DataFrame, Row, SaveMode}
 import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow, TableIdentifier}
 import org.apache.spark.sql.catalyst.expressions.CodegenObjectFactoryMode
+import org.apache.spark.sql.catalyst.expressions.aggregate.Final
 import org.apache.spark.sql.catalyst.optimizer.ConstantFolding
-import org.apache.spark.sql.comet.{CometBatchScanExec, CometColumnarToRowExec, CometNativeScanExec, CometNativeWriteExec, CometProjectExec, CometScanExec, CometSparkToColumnarExec, CometWriteFilesExec}
+import org.apache.spark.sql.comet.{CometBatchScanExec, CometColumnarToRowExec, CometHashAggregateExec, CometNativeScanExec, CometNativeWriteExec, CometProjectExec, CometScanExec, CometSparkToColumnarExec, CometWriteFilesExec}
 import org.apache.spark.sql.execution.{ColumnarToRowTransition, FileSourceScanExec, SparkPlan, SQLExecution}
 import org.apache.spark.sql.execution.command.DataWritingCommandExec
 import org.apache.spark.sql.execution.datasources.{BasicWriteTaskStats, BasicWriteTaskStatsTracker, FileFormatWriter, SQLHadoopMapReduceCommitProtocol, WriteFilesExec, WriteJobStatsTracker, WriteTaskStats, WriteTaskStatsTracker}
@@ -55,7 +56,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, IntegerType, LongType, MapType, Metadata, MetadataBuilder, StringType, StructField, StructType}
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
 
-import org.apache.comet.{CometConf, CometNativeException}
+import org.apache.comet.CometConf
 import org.apache.comet.CometSparkSessionExtensions.isSpark40Plus
 import org.apache.comet.hadoop.fs.RecordingFileSystem
 import org.apache.comet.rules.RevertNativeForTransitionHeavyStages
@@ -1720,17 +1721,11 @@ class CometParquetWriterSuite extends CometParquetWriterTestBase {
   private def narrowingInsert(select: String): String =
     s"INSERT INTO comet_narrow_target SELECT $select FROM comet_narrow_source"
 
-  private def sparkThrowable(e: Throwable): SparkThrowable with Throwable =
-    causeChain(e)
-      .collect { case t: SparkThrowable with Throwable => t }
-      .lastOption
-      .getOrElse(fail("the INSERT did not raise a SparkThrowable", e))
-
   /** Runs `select` into the target in Spark, and returns its error. */
   private def sparkInsertError(select: String): SparkThrowable with Throwable = {
     var error: SparkThrowable with Throwable = null
     withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
-      error = sparkThrowable(intercept[Exception](sql(narrowingInsert(select))))
+      error = structuredError(intercept[Exception](sql(narrowingInsert(select))), "Spark")
     }
     error
   }
@@ -1743,19 +1738,32 @@ class CometParquetWriterSuite extends CometParquetWriterTestBase {
   private def cometInsertError(
       select: String,
       nativeWriter: Boolean,
-      dispatched: Boolean = false): SparkThrowable with Throwable = {
+      dispatched: Boolean = false,
+      extraDispatched: Seq[String] = Nil,
+      aggregate: Boolean = false): SparkThrowable with Throwable = {
     var error: SparkThrowable with Throwable = null
     withInsertWriter(nativeWriter) {
       val (plan, e) = captureFailedWritePlan(sql(narrowingInsert(select)))
-      assertCometInsert(plan, nativeWriter)
+      if (aggregate) {
+        assert(
+          plan.exists {
+            case agg: CometHashAggregateExec => agg.modes.contains(Final)
+            case _ => false
+          },
+          plan.treeString)
+        if (nativeWriter) {
+          assertHasCometNativeWriteExec(plan)
+        }
+      } else {
+        assertCometInsert(plan, nativeWriter)
+      }
       val check = Seq("checkoverflowintableinsert")
       if (dispatched) {
-        assertExpressionImpl(plan, native = Nil, dispatched = check)
+        assertExpressionImpl(plan, native = Nil, dispatched = check ++ extraDispatched)
       } else {
-        assertExpressionImpl(plan, native = check, dispatched = Nil)
+        assertExpressionImpl(plan, native = check, dispatched = extraDispatched)
       }
-      assert(!causeChain(e).exists(_.isInstanceOf[CometNativeException]), e)
-      error = sparkThrowable(e)
+      error = structuredError(e, "Comet")
     }
     error
   }
@@ -1763,9 +1771,7 @@ class CometParquetWriterSuite extends CometParquetWriterTestBase {
   private def assertSameError(
       actual: SparkThrowable with Throwable,
       expected: SparkThrowable with Throwable): Unit = {
-    assert(actual.getClass == expected.getClass)
-    assert(actual.getErrorClass == expected.getErrorClass)
-    assert(actual.getSqlState == expected.getSqlState)
+    assertSameErrorClass(actual, expected)
     assert(actual.getMessage == expected.getMessage)
   }
 
@@ -1773,9 +1779,13 @@ class CometParquetWriterSuite extends CometParquetWriterTestBase {
   private def assertInsertFailsAsSpark(
       select: String,
       nativeWriter: Boolean,
-      dispatched: Boolean = false): SparkThrowable with Throwable = {
+      dispatched: Boolean = false,
+      extraDispatched: Seq[String] = Nil,
+      aggregate: Boolean = false): SparkThrowable with Throwable = {
     val expected = sparkInsertError(select)
-    assertSameError(cometInsertError(select, nativeWriter, dispatched), expected)
+    assertSameError(
+      cometInsertError(select, nativeWriter, dispatched, extraDispatched, aggregate),
+      expected)
     expected
   }
 
@@ -1875,6 +1885,14 @@ class CometParquetWriterSuite extends CometParquetWriterTestBase {
     }
 
     test(
+      s"a narrowing INSERT with a shared aggregate result cast fails as Spark does (native writer: $nativeWriter)") {
+      withNarrowingTables("bigint", "int, d int", Seq("3000000000")) {
+        val error = assertInsertFailsAsSpark("sum(c), sum(c)", nativeWriter, aggregate = true)
+        assert(error.getErrorClass == "CAST_OVERFLOW_IN_TABLE_INSERT", error)
+      }
+    }
+
+    test(
       "a narrowing INSERT that shares an expression below the cast differs from Spark " +
         s"(native writer: $nativeWriter)") {
       // Spark evaluates the shared `c div 0` before the checks and reports DIVIDE_BY_ZERO. Comet
@@ -1913,14 +1931,11 @@ class CometParquetWriterSuite extends CometParquetWriterTestBase {
   test("a narrowing INSERT of an overflowing literal fails as Spark does") {
     withNarrowingTables("bigint", "int", Seq("1")) {
       withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> ConstantFolding.ruleName) {
-        val error = assertInsertFailsAsSpark("3000000000L", nativeWriter = false)
+        val error = assertInsertFailsAsSpark(
+          "3000000000L",
+          nativeWriter = false,
+          extraDispatched = Seq("cast"))
         assert(error.getErrorClass == "CAST_OVERFLOW_IN_TABLE_INSERT", error)
-        val (plan, _) = captureFailedWritePlan(
-          sql("INSERT INTO comet_narrow_target SELECT 3000000000L FROM comet_narrow_source"))
-        assertExpressionImpl(
-          plan,
-          native = Seq("checkoverflowintableinsert"),
-          dispatched = Seq("cast"))
       }
     }
   }

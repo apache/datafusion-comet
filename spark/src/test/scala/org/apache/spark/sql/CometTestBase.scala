@@ -513,30 +513,37 @@ abstract class CometTestBase
     }
   }
 
+  /** Extracts the innermost Spark exception and rejects an unconverted native exception. */
+  protected def structuredError(
+      failure: Throwable,
+      engine: String): SparkThrowable with Throwable = {
+    val chain = causeChain(failure)
+    assert(!chain.exists(_.isInstanceOf[CometNativeException]), s"$engine: $failure")
+    chain.collect { case e: SparkThrowable with Throwable => e }.lastOption.getOrElse {
+      fail(s"$engine did not throw a SparkThrowable: $failure")
+    }
+  }
+
+  protected def assertSameErrorClass(
+      actual: SparkThrowable with Throwable,
+      expected: SparkThrowable with Throwable): Unit = {
+    assert(actual.getClass == expected.getClass)
+    assert(actual.getErrorClass == expected.getErrorClass)
+    assert(actual.getSqlState == expected.getSqlState)
+  }
+
   /** Checks native execution and Spark exception type, error class and SQLSTATE parity. */
   protected def checkSparkError(
       df: DataFrame,
       errorClass: String): SparkThrowable with Throwable = {
     checkCometOperators(stripAQEPlan(df.queryExecution.executedPlan))
     val (sparkError, cometError) = checkSparkAnswerMaybeThrows(df)
-
-    def structuredError(
-        error: Option[Throwable],
-        engine: String): SparkThrowable with Throwable = {
-      val failure = error.getOrElse(fail(s"$engine did not fail with $errorClass"))
-      val chain = causeChain(failure)
-      assert(!chain.exists(_.isInstanceOf[CometNativeException]), s"$engine: $failure")
-      chain.collect { case e: SparkThrowable with Throwable => e }.lastOption.getOrElse {
-        fail(s"$engine did not throw a SparkThrowable: $failure")
-      }
-    }
-
-    val expected = structuredError(sparkError, "Spark")
-    val actual = structuredError(cometError, "Comet")
+    val expected =
+      structuredError(sparkError.getOrElse(fail(s"Spark did not fail with $errorClass")), "Spark")
+    val actual =
+      structuredError(cometError.getOrElse(fail(s"Comet did not fail with $errorClass")), "Comet")
     assert(expected.getErrorClass == errorClass)
-    assert(actual.getClass == expected.getClass)
-    assert(actual.getErrorClass == errorClass)
-    assert(actual.getSqlState == expected.getSqlState)
+    assertSameErrorClass(actual, expected)
     actual
   }
 
