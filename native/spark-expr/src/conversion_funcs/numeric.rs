@@ -581,48 +581,40 @@ macro_rules! cast_decimal_to_int16_down {
     }};
 }
 
-macro_rules! cast_decimal_to_int32_up {
-    (
-        $array:expr,
-        $eval_mode:expr,
-        $dest_array_type:ty,
-        $rust_dest_type:ty,
-        $dest_type_str:expr,
-        $max_dest_val:expr,
-        $precision:expr,
-        $scale:expr
-    ) => {{
-        let cast_array = $array
-            .as_any()
-            .downcast_ref::<Decimal128Array>()
-            .expect("Expected a Decimal128ArrayType");
-
-        let divisor = 10_i128.pow($scale as u32);
-        // `try_unary` only visits valid slots, so a value under a null is neither divided nor,
-        // in ANSI mode, checked for overflow. The legacy conversion cannot fail, but the division
-        // is most of the cost for decimals, so it uses `try_unary` too, with a closure that
-        // always returns `Ok`, instead of `unary`, which would divide the slots under nulls.
-        let output_array: $dest_array_type = match $eval_mode {
-            EvalMode::Ansi => cast_array.try_unary(|value| {
-                let truncated = value / divisor;
-                let is_overflow = truncated.abs() > $max_dest_val.into();
-                if is_overflow {
-                    return Err(cast_overflow(
-                        &format!(
-                            "{}BD",
-                            format_decimal_str(&value.to_string(), $precision as usize, $scale)
-                        ),
-                        &format!("DECIMAL({},{})", $precision, $scale),
-                        $dest_type_str,
-                    ));
-                }
-                Ok(truncated as $rust_dest_type)
-            })?,
-            _ => cast_array
-                .try_unary(|value| Ok::<_, SparkError>((value / divisor) as $rust_dest_type))?,
-        };
-        Ok(Arc::new(output_array) as ArrayRef)
-    }};
+/// Cast Decimal128 to INT or BIGINT. The ANSI conversion truncates the exact decimal and checks
+/// the quotient against the destination type. On Spark releases prior to 4.5 (before SPARK-60843),
+/// Scala routes ANSI casts to INT that can round through DOUBLE to the JVM codegen dispatcher by
+/// default instead of reaching this kernel. Legacy casts wrap on overflow. TRY casts are handled
+/// by Arrow in `cast_array`.
+fn cast_decimal_to_int32_up<T: ArrowPrimitiveType>(
+    array: &dyn Array,
+    eval_mode: EvalMode,
+    dest_type: &str,
+) -> SparkResult<ArrayRef>
+where
+    i128: AsPrimitive<T::Native>,
+    T::Native: TryFrom<i128>,
+{
+    let array = array.as_primitive::<Decimal128Type>();
+    let precision = array.precision();
+    let scale = array.scale();
+    let divisor = 10_i128.pow(scale as u32);
+    // Skip null slots in both modes. Their payloads could raise spurious ANSI errors,
+    // and even in legacy mode the division is expensive.
+    let output: PrimitiveArray<T> = match eval_mode {
+        EvalMode::Ansi => array.try_unary(|value| {
+            T::Native::try_from(value / divisor).map_err(|_| {
+                let decimal = format_decimal_str(&value.to_string(), precision as usize, scale);
+                cast_overflow(
+                    &format!("{decimal}BD"),
+                    &format!("DECIMAL({precision},{scale})"),
+                    dest_type,
+                )
+            })
+        })?,
+        _ => array.try_unary(|value| Ok::<_, SparkError>((value / divisor).as_()))?,
+    };
+    Ok(Arc::new(output))
 }
 
 /// Casts a Decimal128 array to string using Java's BigDecimal.toString() semantics,
@@ -1305,29 +1297,11 @@ pub(crate) fn spark_cast_nonintegral_numeric_to_integral(
                 array, eval_mode, Int16Array, i16, "SMALLINT", *precision, *scale
             )
         }
-        (DataType::Decimal128(precision, scale), DataType::Int32) => {
-            cast_decimal_to_int32_up!(
-                array,
-                eval_mode,
-                Int32Array,
-                i32,
-                "INT",
-                i32::MAX,
-                *precision,
-                *scale
-            )
+        (DataType::Decimal128(_, _), DataType::Int32) => {
+            cast_decimal_to_int32_up::<Int32Type>(array, eval_mode, "INT")
         }
-        (DataType::Decimal128(precision, scale), DataType::Int64) => {
-            cast_decimal_to_int32_up!(
-                array,
-                eval_mode,
-                Int64Array,
-                i64,
-                "BIGINT",
-                i64::MAX,
-                *precision,
-                *scale
-            )
+        (DataType::Decimal128(_, _), DataType::Int64) => {
+            cast_decimal_to_int32_up::<Int64Type>(array, eval_mode, "BIGINT")
         }
         _ => unreachable!(
             "{}",

@@ -113,3 +113,71 @@ pub fn create_null_if_zero_expr(
         Arc::default(),
     )?))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::datatypes::{i256, Field};
+    use NumericGuard::{NullIfNonPositive, NullIfZero};
+
+    fn assert_guard<T: Copy>(
+        guard: NumericGuard,
+        scalar: impl Fn(Option<T>) -> ScalarValue,
+        input: &[Option<T>],
+        expected: &[Option<T>],
+    ) -> Result<()> {
+        let array = ScalarValue::iter_to_array(input.iter().copied().map(&scalar))?;
+        let field = Arc::new(Field::new("x", array.data_type().clone(), true));
+        let result = guard.invoke_with_args(ScalarFunctionArgs {
+            args: vec![ColumnarValue::Array(array)],
+            arg_fields: vec![Arc::clone(&field)],
+            number_rows: input.len(),
+            return_field: field,
+            config_options: Arc::default(),
+        })?;
+        let result = result.into_array(input.len())?;
+        assert_eq!(result.len(), expected.len());
+        for (i, value) in input.iter().enumerate() {
+            let value = scalar(*value);
+            let expected_value = scalar(expected[i]);
+            let actual = ScalarValue::try_from_array(result.as_ref(), i)?;
+            assert_eq!(actual, expected_value, "{guard:?} array input {value:?}");
+            assert_eq!(
+                guard.scalar(&value)?,
+                expected_value,
+                "{guard:?} scalar input {value:?}"
+            );
+        }
+        Ok(())
+    }
+
+    fn assert_float_guards<T: num::Float>(scalar: fn(Option<T>) -> ScalarValue) -> Result<()> {
+        let neg_one = Some(-T::one());
+        let neg_zero = Some(-T::zero());
+        let zero = Some(T::zero());
+        let one = Some(T::one());
+        let nan = Some(T::nan().abs());
+        let neg_nan = Some(-T::nan().abs());
+        let input = [neg_one, neg_zero, zero, one, nan, neg_nan, None];
+        let divisors = [neg_one, None, None, one, nan, neg_nan, None];
+        let log_args = [None, None, None, one, nan, neg_nan, None];
+        assert_guard(NullIfZero, scalar, &input, &divisors)?;
+        assert_guard(NullIfNonPositive, scalar, &input, &log_args)
+    }
+
+    #[test]
+    fn float_guards_mask_both_zeros_and_preserve_nan() -> Result<()> {
+        assert_float_guards(ScalarValue::Float32)?;
+        assert_float_guards(ScalarValue::Float64)
+    }
+
+    #[test]
+    fn decimal_divisor_guard_preserves_precision_and_scale() -> Result<()> {
+        let input = [Some(-123), Some(0), Some(456), None];
+        let expected = [Some(-123), None, Some(456), None];
+        let decimal128 = |v| ScalarValue::Decimal128(v, 10, 2);
+        let decimal256 = |v: Option<i128>| ScalarValue::Decimal256(v.map(i256::from_i128), 50, 6);
+        assert_guard(NullIfZero, decimal128, &input, &expected)?;
+        assert_guard(NullIfZero, decimal256, &input, &expected)
+    }
+}

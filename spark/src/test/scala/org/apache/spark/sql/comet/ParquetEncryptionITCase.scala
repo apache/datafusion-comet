@@ -37,6 +37,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SQLTestUtils
 
 import org.apache.comet.{CometConf, IntegrationTestSuite}
+import org.apache.comet.CometSparkSessionExtensions.isSpark40Plus
 
 /**
  * A integration test suite that tests parquet modular encryption usage.
@@ -162,6 +163,49 @@ class ParquetEncryptionITCase extends CometTestBase with SQLTestUtils {
           checkSparkAnswerAndOperator(readDataset)
         } else {
           checkAnswer(readDataset, inputDF)
+        }
+      }
+    }
+  }
+
+  test("encrypted legacy arrays preserve INT96 timestamps outside the nanosecond range") {
+    withTempDir { dir =>
+      withSQLConf(
+        DecryptionPropertiesFactory.CRYPTO_FACTORY_CLASS_PROPERTY_NAME -> cryptoFactoryClass,
+        KeyToolkit.KMS_CLIENT_CLASS_PROPERTY_NAME ->
+          "org.apache.parquet.crypto.keytools.mocks.InMemoryKMS",
+        InMemoryKMS.KEY_LIST_PROPERTY_NAME -> s"key1: ${key1}",
+        SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+        val path = new File(dir, "parquet").getCanonicalPath
+        val input = spark.sql("""
+          |SELECT map('events', array(named_struct('ts', expires), NULL)) AS history,
+          |       expires, array(1, NULL) AS ids
+          |FROM (SELECT TIMESTAMP '9999-12-31 23:59:59' AS expires)
+          |""".stripMargin)
+        withSQLConf(
+          CometConf.COMET_ENABLED.key -> "false",
+          SQLConf.PARQUET_WRITE_LEGACY_FORMAT.key -> "true",
+          SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key -> "INT96") {
+          input.write.option("parquet.encryption.uniform.key", "key1").parquet(path)
+        }
+        verifyParquetEncrypted(path)
+
+        val df = spark.read.parquet(path)
+        if (CometConf.COMET_ENABLED.get(conf)) {
+          val fallbackReason = "may overflow INT96 timestamps in legacy arrays"
+          checkSparkAnswerAndFallbackReason(df.select("history"), fallbackReason)
+          if (isSpark40Plus) {
+            // Spark 4 can read INT96 as TIMESTAMP_NTZ. Writing TIMESTAMP_NTZ would produce INT64.
+            val ntzSchema = "history map<string,array<struct<ts:timestamp_ntz>>>"
+            checkSparkAnswerAndFallbackReason(
+              spark.read.schema(ntzSchema).parquet(path),
+              fallbackReason)
+          }
+          checkSparkAnswerAndOperator(
+            df.select("expires", "ids"),
+            Seq(classOf[CometNativeScanExec]))
+        } else {
+          checkAnswer(df, input)
         }
       }
     }

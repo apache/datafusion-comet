@@ -79,19 +79,12 @@ trait MathBase {
       Unsupported(Some(s"Unsupported datatype $dt"))
     }
 
-  // Only `Divide` and `IntegralDivide` need this. `spark_decimal_div` computes its
-  // scale-alignment exponents in `u32`, so a negative scale wraps to roughly 4.29e9, clears the
-  // precision check, and sends the BigInt branch into `10.pow(~4.29e9)`. That is an unbounded
-  // allocation rather than an overflow, so it hangs rather than failing. `decimal_div` now
-  // rejects a negative scale up front, which makes that diagnosable, but there is still no
-  // usable native result, so division stays unsupported here.
+  // Divide and IntegralDivide fall back because the native division kernel rejects negative
+  // scales. Its unsigned scale arithmetic could otherwise request a huge power of ten (#5013).
   //
-  // `Add`, `Subtract`, `Multiply`, `Remainder` and `UnaryMinus` are deliberately not guarded.
-  // Their kernels scale-align by `10^(max_scale - s)`, which is never negative. What used to
-  // break them was the decimal width test in `PhysicalPlanner::create_binary_expr_with_options`
-  // and `create_modulo_expr`, where a negative scale underflowed a `u8` and panicked in a debug
-  // build. Both compute that width in `i16` now. They run natively on negative-scale decimals
-  // and are pinned by a regression test in `CometExpressionSuite`. See issue #5013.
+  // Add and Subtract stay native. The planner bypasses Arrow when precision - scale exceeds
+  // i8, and the wide kernel uses BigInt when alignment or rescaling can exceed i256 (#7810).
+  // Remainder still uses Arrow's rem kernel even after widening to Decimal256 (#7865).
   private[comet] val negScaleDecimalArithmeticReason: String =
     "Decimal division with negative scale is not supported natively"
 

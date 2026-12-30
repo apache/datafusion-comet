@@ -396,6 +396,10 @@ fn parquet_convert_array_impl(
         // keeps the dictionary, succeeds (#7254).
         (Dictionary(..), Utf8) if is_binary_string_source(from_type) => {
             let dictionary = array.as_any_dictionary();
+            // A field with only null keys still counts as a match for its parent struct.
+            if dictionary.values().is_empty() {
+                return Ok((new_null_array(to_type, array.len()), true));
+            }
             let (values, _) = parquet_convert_array_impl(
                 referenced_dictionary_values(dictionary)?,
                 to_type,
@@ -1469,7 +1473,7 @@ mod tests {
             object_store_backend(&url::Url::parse("memory:///a").unwrap(), false).unwrap(),
             ObjectStoreBackend::Other
         );
-        // These spellings are not accepted native backends in pinned object_store 0.13.2.
+        // These spellings are not accepted native backends in pinned object_store 0.14.2.
         for scheme in ["gcs", "wasb", "wasbs", "s3n"] {
             let url = url::Url::parse(&format!("{scheme}://bucket/path")).unwrap();
             assert!(object_store_backend(&url, false).is_err());

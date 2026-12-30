@@ -33,6 +33,7 @@ rm -rf comet-0.17
 rm -rf comet-1.0
 rm -rf comet-1.1
 rm -rf comet-1.2
+rm -rf comet-1.3
 python3 generate-versions.py
 
 # Generate dynamic content (configs, compatibility matrices) for latest docs

@@ -22,25 +22,25 @@ under the License.
 ## Lambdas and Higher-Order Functions
 
 A higher-order function takes a lambda: `filter(arr, x -> ...)`, `transform`, `exists`, `forall`, `aggregate`,
-`zip_with` and `map_filter`. How fast Comet runs one depends on whether it can run the lambda natively.
+`zip_with` and `map_filter`. How fast Comet runs one depends on whether it can run the lambda in Rust.
 
-| Lambda                                                                                                                                                                                 | How Comet runs it                                                                                                                                                                |
-| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `filter(arr, x -> x IS NOT NULL)` (what `array_compact` expands to), and `filter(arr, x -> nvl(x, '') != '')` on an array of numbers, dates or timestamps                              | Natively, as `array_compact`.                                                                                                                                                    |
-| `filter` and `exists` with a one-parameter lambda whose body uses only natively supported expressions, over an array of primitive, decimal, string, binary, date or timestamp elements | Natively. The lambda runs once over all the elements of a batch, vectorized, instead of once per element.                                                                        |
-| Any other lambda, and every other higher-order function                                                                                                                                | Through the [JVM codegen dispatcher](../scala_java_udfs.md). Spark's interpreter evaluates the lambda for each element inside a Comet kernel, so expect Spark's speed, not more. |
+| Lambda                                                                                                                                                                                                   | How Comet runs it                                                                                                                                                                                                                                                           |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `filter(arr, x -> x IS NOT NULL)` (what `array_compact` expands to), and `filter(arr, x -> nvl(x, '') != '')` on an array of numbers, dates or timestamps                                                | In Rust, as `array_compact`.                                                                                                                                                                                                                                                |
+| `filter` and `exists` with an eligible one-parameter lambda (see the restrictions below), over an array of primitive, decimal, binary, date or timestamp elements, or strings with the default collation | In Rust. The lambda runs once over all the elements of a batch, vectorized, instead of once per element.                                                                                                                                                                    |
+| Any other lambda for the functions listed above                                                                                                                                                          | Through the [JVM codegen dispatcher](../scala_java_udfs.md). Spark's interpreter evaluates the lambda for each element inside a Comet kernel, so expect Spark's speed, not more. If the dispatcher is disabled or rejects the expression, the operator falls back to Spark. |
 
-`exists` runs natively under DataFusion's `array_any_match`, which returns what Spark's three-valued logic returns: NULL
+`exists` runs in Rust as DataFusion's `array_any_match`, which returns what Spark's three-valued logic returns: NULL
 when no element matches but the lambda was NULL for some element. With
 `spark.sql.legacy.followThreeValuedLogicInArrayExists=false`, Spark returns false there, and `exists` stays on the
 dispatcher.
 
 The dispatcher has no advantage over Spark for a lambda, because Spark also evaluates a lambda one element at a time.
-It adds the cost of handing each batch to the JVM and back. The rest of the query stays native either way.
+It adds the cost of handing each batch to the JVM and back. The rest of the query stays in the Comet pipeline either way.
 
 To get the most out of Comet when a query uses lambdas:
 
-- **Prefer a built-in array function to a lambda.** Most of them run natively with no per-element evaluation, for
+- **Prefer a built-in array function to a lambda.** Most of them run in Rust with no lambda to evaluate, for
   example `array_compact`, `array_remove`, `array_distinct` and `array_position`. See the
   [Supported Expressions](../expressions.md) tables for the caveats of each.
   `array_compact(arr)` returns what `filter(arr, x -> x IS NOT NULL)` does for any array, and
@@ -51,27 +51,29 @@ To get the most out of Comet when a query uses lambdas:
   not analyze. Comet recognizes exactly this form, with either operand first, and runs it as `array_compact`, which
   never casts. A variation, such as another default value or an extra condition, runs as a general lambda and does
   cast every element. Write `x IS NOT NULL`, or call `array_compact`.
-- **Keep the lambda body to natively supported expressions.** A body that calls a regular expression function, a
-  UDF or another lambda cannot be split from the dispatcher, so the whole lambda runs there. Use
+- **Keep the lambda body deterministic, and limit it to expressions with a native implementation.** A
+  nondeterministic body, or one containing another higher-order function, takes the dispatcher route. So does a body
+  in which a JVM UDF or another dispatched expression reads the lambda parameter, for example
+  `regexp_extract(x, pattern, 0)`, `regexp_replace`, `split`, or an `rlike` pattern outside the subset Comet runs in
+  Rust, with the default settings. Use
   [`spark.comet.explain.codegen.enabled`](../understanding-comet-plans.md#sparkcometexplaincodegenenabled) to see which
   expressions of a query went through the dispatcher.
 - **Keep `IN` away from operations that can raise.** Spark evaluates `IN` lazily: it stops at the first candidate
-  that matches and evaluates none when the value is `NULL`. The native `IN` evaluates every candidate when one can
+  that matches and evaluates none when the value is `NULL`. Comet's Rust `IN` evaluates every candidate when one can
   raise, so a body that combines `IN` with an operation that can raise stays on the dispatcher. That covers a
   division, an addition or a cast under ANSI mode, which raise only in that mode, and `element_at`, which raises for
-  the index 0 in any mode. `AND`, `OR`, `CASE WHEN`, `IF` and `COALESCE` are lazy natively too, so
-  `filter(arr, x -> x != 0 AND 100 / x > 1)` runs natively.
+  the index 0 in any mode. `AND`, `OR`, `CASE WHEN`, `IF` and `COALESCE` are lazy in Rust too, so
+  `filter(arr, x -> x != 0 AND 100 / x > 1)` runs in Rust.
 - **Keep operations that can raise out of an `exists` lambda.** Spark stops at the first element that matches, so
-  under ANSI mode `exists(array(1, 0), x -> 100 / x > 1)` returns true without dividing by zero, but the native lambda
+  under ANSI mode `exists(array(1, 0), x -> 100 / x > 1)` returns true without dividing by zero, but the Rust lambda
   evaluates every element. An `exists` lambda that contains any operation that can raise stays on the dispatcher,
   whether or not it uses `AND`, `OR`, `IN` or `CASE WHEN`.
-- **Keep date and timestamp functions out of the lambda.** Native date and timestamp functions support years up to
-  about 262,143, while Spark supports them up to year 294,247. Beyond that, a cast between a date or timestamp and a
-  string, date or timestamp fails natively ([#7471](https://github.com/apache/datafusion-comet/issues/7471)), and
-  `year`, `month` and the other date fields return `NULL`
+- **Keep date and timestamp functions out of the lambda.** Some Rust date and timestamp functions use chrono, whose
+  calendar range is smaller than Spark's. Outside chrono's range, some Rust casts can fail
+  ([#7471](https://github.com/apache/datafusion-comet/issues/7471)) and some date-field functions can return `NULL`
   ([#6843](https://github.com/apache/datafusion-comet/issues/6843)). So a lambda that applies a function to a date or
   timestamp stays on the dispatcher. Comparing one, testing it for `NULL`, choosing it with `CASE WHEN`, `IF` or
-  `COALESCE`, and casting it to a number still run natively. A lambda with a `try_cast` that can make a `NULL` map key
+  `COALESCE`, and casting it to a number still run in Rust. A lambda with a `try_cast` that can make a `NULL` map key
   stays on the dispatcher too.
 - **Capture only numeric, decimal, boolean, date or timestamp columns.** DataFusion copies each column the lambda reads
   once per element of the array before it evaluates the lambda, so a captured string, binary, array, struct or map
@@ -79,7 +81,8 @@ To get the most out of Comet when a query uses lambdas:
 - **Use a lambda of one parameter.** `filter(arr, (x, i) -> i > 0)`, which also receives the element's index, runs
   through the dispatcher.
 
-`spark.comet.exec.nativeLambda.enabled=false` makes Comet run every lambda through the dispatcher.
+`spark.comet.exec.nativeLambda.enabled=false` disables Rust evaluation of general lambdas, so they take the dispatcher
+route in the table above. The two `filter` forms that Comet runs as `array_compact` are not affected.
 
 ### Example
 
@@ -105,4 +108,4 @@ The same benchmark runs `exists` over 1 million rows of ten-element arrays, in w
 | `size(dbls) < 1 OR exists(dbls, x -> x > 90)`               | 355 ms | 403 ms                  | 110 ms         |
 | `exists(strs, x -> x IS NULL OR x = '')`                    | 357 ms | 183 ms                  | 168 ms         |
 
-Rewriting a lambda to built-in functions is still the fastest form, but a native lambda gets most of the way there.
+Rewriting a lambda to built-in functions is still the fastest form, but a lambda that runs in Rust gets most of the way there.

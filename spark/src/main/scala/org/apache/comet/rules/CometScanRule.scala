@@ -51,6 +51,7 @@ import org.apache.comet.CometSparkSessionExtensions.{isCometLoaded, withFallback
 import org.apache.comet.iceberg.{CometIcebergNativeScanMetadata, IcebergReflection, IcebergStorageSchemes}
 import org.apache.comet.objectstore.NativeConfig
 import org.apache.comet.parquet.CometParquetUtils.{encryptionEnabled, isEncryptionConfigSupported, readFieldId}
+import org.apache.comet.serde.SupportLevel
 import org.apache.comet.serde.operator.{CometIcebergNativeScan, CometNativeScan}
 import org.apache.comet.shims.{CometTypeShim, ShimCometStreaming, ShimFileFormat, ShimSubqueryBroadcast}
 
@@ -275,16 +276,28 @@ case class CometScanRule(session: SparkSession)
     if (!CometNativeScan.isSupported(scanExec)) {
       return None
     }
-    if (encryptionEnabled(hadoopConf) && !isEncryptionConfigSupported(hadoopConf)) {
+    val encryptionConfigured = encryptionEnabled(hadoopConf)
+    if (encryptionConfigured && !isEncryptionConfigSupported(hadoopConf)) {
       withFallbackReason(scanExec, "Native Parquet scan does not support encryption")
       return None
     }
     // TODO: Remove this fallback once DataFusion can ignore embedded Arrow schema hints and
     // preserve Spark's ENUM inference without losing Parquet decryption state.
     // https://github.com/apache/datafusion-comet/issues/5477
-    if (encryptionEnabled(hadoopConf) &&
+    if (encryptionConfigured &&
       scanExec.requiredSchema.exists(field => isVariantType(field.dataType))) {
       withFallbackReason(scanExec, "Native Parquet Variant scans do not support encryption")
+      return None
+    }
+    // DataFusion expects paths like at.list.array when coercing INT96 to microseconds.
+    // It misses legacy paths like at.bag.array, so decoding in nanoseconds can overflow.
+    // TODO: Remove this fallback once Comet pins a DataFusion release that includes
+    // https://github.com/apache/datafusion/pull/26464
+    // https://github.com/apache/datafusion-comet/issues/7029
+    if (encryptionConfigured && containsTimestampInArray(scanExec.requiredSchema)) {
+      withFallbackReason(
+        scanExec,
+        "Parquet scan with encryption configured may overflow INT96 timestamps in legacy arrays")
       return None
     }
     // input_file_name, input_file_block_start, and input_file_block_length read values that
@@ -306,6 +319,15 @@ case class CometScanRule(session: SparkSession)
       return None
     }
     Some(CometScanExec(scanExec, session))
+  }
+
+  private def containsTimestampInArray(dt: DataType): Boolean = dt match {
+    case ArrayType(element, _) =>
+      SupportLevel.containsType(element, classOf[TimestampType], classOf[TimestampNTZType])
+    case StructType(fields) => fields.exists(f => containsTimestampInArray(f.dataType))
+    case MapType(key, value, _) =>
+      containsTimestampInArray(key) || containsTimestampInArray(value)
+    case _ => false
   }
 
   private def transformV2Scan(plan: SparkPlan, scanExec: BatchScanExec): SparkPlan = {
@@ -860,12 +882,8 @@ case class CometScanRule(session: SparkSession)
         // Projected roots are matched by field ID so historical snapshots still identify renamed
         // columns. Both schema checks below use them.
         val projectedDataColumns = scanExec.output.filterNot(_.isMetadataCol)
-        val resolver = session.sessionState.conf.resolver
-        val projectedFieldIds = projectedDataColumns.map { attr =>
-          metadata.globalFieldIdMapping.collectFirst {
-            case (fieldName, fieldId) if resolver(fieldName, attr.name) => fieldId
-          }
-        }
+        val projectedFieldIds =
+          projectedDataColumns.map(attr => metadata.globalFieldIdMapping.get(attr.name))
         val resolvedProjectedFieldIds = projectedFieldIds.flatten.toSet
         val hasUnresolvedProjectedFieldIds = projectedFieldIds.exists(_.isEmpty)
 
@@ -919,6 +937,24 @@ case class CometScanRule(session: SparkSession)
         if (!nestedNameMappingSupported) {
           fallbackReasons += "Nested columns with Iceberg name mapping are not yet supported " +
             "by Comet's native reader (#6790)"
+        }
+
+        // iceberg-rust coerces INT96 timestamps to timezone-less microseconds even for
+        // `timestamptz` (Spark `TIMESTAMP`) columns, so field-ID projection drops the column
+        // when other columns are also projected and fills it with NULLs (#7212). Files with
+        // INT96 timestamps typically enter Iceberg via `add_files`, `migrate`, or `snapshot`
+        // with `schema.name-mapping.default` (external INT96 files with embedded field IDs and
+        // no name mapping are not detected at planning time).
+        // TODO(#7212): Remove this fallback together with the #7212 doc notes in
+        // docs/source/user-guide/latest/iceberg.md (both bullets and the non-TIMESTAMP
+        // qualifier on #6790) in the same change that pins an iceberg-rust revision containing
+        // https://github.com/apache/iceberg-rust/pull/3632, which needs Arrow 60 (after #7249
+        // and #7798).
+        val timestampNameMappingSupported = !(metadata.nameMapping.isDefined &&
+          projectedDataColumns.exists(_.dataType == TimestampType))
+        if (!timestampNameMappingSupported) {
+          fallbackReasons += "TIMESTAMP columns with Iceberg name mapping are not yet " +
+            "supported by Comet's native reader (#7212)"
         }
 
         // The full task schema can be serialized to native, but iceberg-rust can represent
@@ -1323,7 +1359,7 @@ case class CometScanRule(session: SparkSession)
           unifiedPartitionTypeSupported &&
           transformFunctionsSupported && deleteFileTypesSupported && dppSubqueriesSupported &&
           nestedFieldsSupported && taskSchemaNamesSupported && hdfsSupported &&
-          nestedNameMappingSupported) {
+          nestedNameMappingSupported && timestampNameMappingSupported) {
           CometBatchScanExec(
             scanExec.clone().asInstanceOf[BatchScanExec],
             runtimeFilters = scanExec.runtimeFilters,

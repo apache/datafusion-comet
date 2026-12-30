@@ -28,8 +28,8 @@ import scala.collection.mutable.ArrayBuffer
 
 import org.scalatest.funsuite.AnyFunSuite
 
-import org.apache.spark.{Partitioner, SparkConf, SparkContext, SparkEnv, TaskContextImpl}
-import org.apache.spark.executor.{ShuffleWriteMetrics, TaskMetrics}
+import org.apache.spark.{Partitioner, SparkConf, SparkContext, SparkEnv, TaskContextImpl, TaskMemoryTestUtils}
+import org.apache.spark.executor.ShuffleWriteMetrics
 import org.apache.spark.memory.{SparkOutOfMemoryError, TaskMemoryManager, TestMemoryManager}
 import org.apache.spark.shuffle.api.{ShuffleExecutorComponents, ShuffleMapOutputWriter, ShufflePartitionWriter}
 import org.apache.spark.shuffle.api.metadata.MapOutputCommitMessage
@@ -55,21 +55,13 @@ class CometDiskBlockWriterSuite extends AnyFunSuite {
   private def newTaskContext(
       tmm: TaskMemoryManager,
       taskAttemptId: Long,
-      localProperties: Properties = new Properties): TaskContextImpl = {
-    new TaskContextImpl(
-      stageId = 0,
-      stageAttemptNumber = 0,
+      localProperties: Properties = new Properties): TaskContextImpl =
+    TaskMemoryTestUtils.newTaskContext(
+      taskAttemptId = taskAttemptId,
+      taskMemoryManager = tmm,
       partitionId = taskAttemptId.toInt,
       numPartitions = 2,
-      taskAttemptId = taskAttemptId,
-      attemptNumber = 0,
-      taskMemoryManager = tmm,
-      localProperties = localProperties,
-      metricsSystem = null,
-      taskMetrics = TaskMetrics.empty,
-      cpus = 1,
-      resources = Map.empty)
-  }
+      localProperties = localProperties)
 
   test("memory pressure spills only writers of the requesting task") {
     val conf = new SparkConf()

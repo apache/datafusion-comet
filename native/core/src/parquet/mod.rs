@@ -27,5 +27,6 @@ mod cast_column;
 pub(crate) mod datetime_rebase;
 mod field_resolver;
 pub(crate) mod file_error_context;
+pub(crate) mod metadata_cache;
 mod name_fold;
 pub(crate) mod objectstore;

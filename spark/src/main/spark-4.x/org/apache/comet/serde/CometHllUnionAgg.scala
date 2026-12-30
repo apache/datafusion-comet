@@ -41,7 +41,9 @@ object CometHllUnionAgg extends CometAggregateExpressionSerde[HllUnionAgg] {
   private val errorReason =
     "Errors surface as plain Comet execution errors rather than Spark's SparkRuntimeException " +
       "with condition HLL_UNION_DIFFERENT_LG_K / HLL_INVALID_INPUT_SKETCH_BUFFER (sqlState " +
-      "22000), so the message and error class differ even though both engines fail."
+      "22000), so the message and error class differ when both engines fail. Comet may also " +
+      "reject a malformed sketch that Spark reads, such as an HLL_8 image with a register " +
+      "above 63 or a nonzero auxiliary count."
 
   override def getUnsupportedReasons(): Seq[String] = Seq(nonLiteralAllowReason)
 

@@ -3018,8 +3018,9 @@ pub(crate) mod test {
 
         // INT96 coercion as `parquet_exec::get_options` hardcodes it for every native scan.
         let mut table_options = datafusion::config::TableParquetOptions::new();
-        table_options.global.coerce_int96 = Some("us".to_string());
-        table_options.global.coerce_int96_tz = Some("UTC".to_string());
+        table_options.global.coerce_int96 =
+            Some(datafusion::common::parquet_config::DFTimeUnit::Microsecond);
+        table_options.global.coerce_int96_tz = Some("UTC".parse().unwrap());
         let mut parquet_source = ParquetSource::new(required_schema)
             .with_table_parquet_options(table_options)
             .with_pushdown_filters(row_filters)
@@ -3146,6 +3147,21 @@ pub(crate) mod test {
         let binaries = read.column(1).as_binary::<i32>();
         assert_eq!(binaries.value(1), &[0xff, 0x00]);
         assert!(binaries.is_null(2));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn nested_all_null_binary_dictionary_reads_as_string() -> Result<(), DataFusionError> {
+        let dictionary =
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Binary));
+        let values = new_null_array(&dictionary, 3);
+        let batch = struct_batch(Field::new("x", dictionary, true), values)?;
+        let required = struct_schema(vec![Field::new("x", DataType::Utf8, true)]);
+        let read = roundtrip(&batch, required).await?;
+        let parent = read.column(0).as_struct();
+        assert_eq!(parent.len(), 3);
+        assert_eq!(parent.null_count(), 0);
+        assert_eq!(parent.column(0).as_string::<i32>().null_count(), 3);
         Ok(())
     }
 

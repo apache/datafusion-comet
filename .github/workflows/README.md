@@ -44,8 +44,10 @@ merge. Three jobs are still on `push`: `docs`, because it deploys to
 `pr_build_macos`, because of `actions/cache` scoping. A pull request can only restore caches saved on its
 own branch or on `main`, and the queue runs on a throwaway
 `gh-readonly-queue/*` branch whose caches are deleted with it. Without a push
-run, a `Cargo.lock` or `pom.xml` change would leave the cargo-ci, Maven and
-TPC-H/TPC-DS caches on `main` stale until the next unrelated change.
+run, a `Cargo.lock` or `pom.xml` change would leave the cargo-ci and Maven
+caches on `main` stale until the next unrelated change. The TPC-H and TPC-DS
+datasets do not depend on those files; the push run re-warms them only after
+eviction.
 
 Warming those caches is the only thing the push run is for, so on `push` the
 Linux build runs in **cache-refresh-only** mode: `build-native` and the two
@@ -526,16 +528,29 @@ any of the paths above, and rejects a `save` that is missing the `github.ref`
 guard. `publish_snapshot.yml` is exempt in `CACHE_SAVE_SCOPE_EXEMPT`, because
 it runs from main on a schedule already.
 
-The TPC-H and TPC-DS dataset caches keep the read-write form and are out of
-scope entirely: `./tpch` and `./tpcds-sf-1` are a few hundred MB, they are not
-dependency trees, and they are keyed on this workflow file, so a pull request
-that edits it would regenerate the data on every run rather than once.
+The TPC-H and TPC-DS dataset caches also use separate restore and main-only
+save steps. Their keys include the generator (`GenTPCHData.scala` and `TPCH.scala`
+for TPC-H, the pinned `tpcds-kit` commit and root `pom.xml` hash for TPC-DS),
+scale factor and partition count. The root POM selects the Spark tests jar
+providing `GenTPCDSData` and `TPCDSTables`; hashing it conservatively invalidates
+TPC-DS on unrelated POM edits too.
+The generation arguments, keys and dataset paths use the same job environment
+values, so changing an input invalidates the dataset without unrelated workflow
+edits rotating its key. `dev/ci/check-ci-config.py` guards this coupling.
 
 A job that only ever runs on a pull request or in the queue keeps the guard
 anyway, and so never writes. That is deliberate — it restores from main's
-entry through `restore-keys` and downloads whatever else it needs, which is
-what a cold pull request already did. See the push-tier discussion above for
+entry through `restore-keys` (the TPC dataset restores require an exact key
+instead) and downloads whatever else it needs, which is what a cold pull
+request already did. See the push-tier discussion above for
 which jobs do run on main and therefore do write.
+
+Nightly-only jobs also run on `refs/heads/main`, so the `github.ref` guard
+alone does not keep them from writing. Jobs whose Maven entries only the next
+nightly would read — such as `delta_contrib_test.yml`, whose four per-profile
+Delta caches added ~7.5 GB on `main` — therefore skip saving altogether and
+restore `main`'s shared `Linux-java-maven-*` entry where compatible (issue
+#7754).
 
 ## Retrying flaky network operations
 
@@ -617,6 +632,36 @@ through either of them is covered without a step of its own; that includes
 the `java-test`, `rust-test` and `setup-spark-builder` callers. A new job that
 runs `./mvnw` without going through a setup action needs the step before its
 first Maven use.
+
+**Maven Central mirror.** `repo.maven.apache.org` answers GitHub-hosted runners
+with HTTP 429 often enough that retries alone do not save a job. Fork runs fail
+most, because the large dependency caches are written on upstream `main` only
+and a fork starts cold. `./.github/actions/maven-central-mirror`, which
+`maven-bootstrap` runs first, sends Maven Central downloads to Google's mirror
+(`maven-central.storage-download.googleapis.com`):
+
+- `MVNW_REPOURL` for the wrapper's download of Maven itself.
+- `MAVEN_ARGS=-gs <file>`: a global settings file with a `<mirror>` of
+  `central` only, so Apache snapshot and staging repositories are untouched and
+  a job's own `~/.m2/settings.xml` (`publish_snapshot`) still applies.
+- `DEFAULT_ARTIFACT_REPOSITORY` for Spark's `build/sbt` download of the sbt
+  launcher jar, and `~/.sbt/repositories` (mirror first, then Maven Central)
+  for the launcher's resolution of sbt itself. Spark's own build already lists
+  the mirror first for its dependencies.
+- `~/.gradle/init.d/maven-central-mirror.gradle` for the Iceberg jobs, which
+  points `mavenCentral()` at the mirror and puts the mirror ahead of
+  `gradlePluginPortal()`, since the portal redirects requests for artifacts it
+  does not host to `repo.maven.apache.org`.
+
+Maven has no fallback from a mirror, and neither has a redirected
+`mavenCentral()` in Gradle, so if Google's mirror is down, those jobs
+fail the same way they do on a 429 today. The mirror can trail Central by a few
+hours, which only matters for a dependency released that day.
+
+The `Lint Scala (syntactic)` job runs coursier, not Maven, so it does not use
+this action. It passes the same mirror to `coursier/setup-action` through its
+`mirrors` input, which covers the later `cs launch scalafix` too, and installs
+no apps, since the default `sbtn` resolves sbt itself.
 
 ## Job timeouts
 

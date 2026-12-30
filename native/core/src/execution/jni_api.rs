@@ -129,7 +129,7 @@ pub(crate) use crate::execution::memory_pools::{create_memory_pool, running_nati
 use crate::execution::memory_pools::{
     overcommit, parse_memory_pool_config, MemoryPoolConfig, PlanMemoryPool,
 };
-use crate::execution::operators::{ScanExec, ShuffleScanExec};
+use crate::execution::operators::{IcebergWriteExec, ScanExec, ShuffleScanExec};
 use crate::execution::shuffle::{
     decode_remote_shuffle_batch, read_ipc_compressed, CompressionCodec, ShuffleWriterExec,
 };
@@ -1284,22 +1284,34 @@ unsafe fn export_batch(
     Ok(num_rows as i64)
 }
 
-/// Pull the next input from JVM. Note that we cannot pull input batches in
-/// `ScanStream.poll_next` when the execution stream is polled for output.
-/// Because the input source could be another native execution stream, which
-/// will be executed in another tokio blocking thread. It causes JNI throw
-/// Java exception. So we pull input batches here and insert them into scan
-/// operators before polling the stream,
+/// Pulls the next batch from the JVM into the JVM-fed scans the plan is waiting on: those whose
+/// last poll found no batch. `next_batch` calls it only after a poll of the stream returns
+/// `Pending`. It cannot run inside `ScanStream.poll_next`, because the input source can be
+/// another native execution stream running on another tokio blocking thread, and calling into it
+/// from there makes JNI throw.
+///
+/// With two JVM inputs, a join waiting on its build side does not read the probe side ahead, so
+/// a join that an empty build side completes never reads it at all. When no scan is waiting, the
+/// `Pending` came from elsewhere in the plan, and every empty scan is refilled as before, so a
+/// scan polled later cannot be left waiting on a pull that never comes.
 #[inline]
 fn pull_input_batches(exec_context: &mut ExecutionContext) -> Result<(), CometError> {
-    exec_context.scans.iter_mut().try_for_each(|scan| {
-        scan.get_next_batch()?;
-        Ok::<(), CometError>(())
-    })?;
-    exec_context.shuffle_scans.iter_mut().try_for_each(|scan| {
-        scan.get_next_batch()?;
-        Ok::<(), CometError>(())
-    })
+    let any_waiting = exec_context.scans.iter().any(|scan| scan.wants_input())
+        || exec_context
+            .shuffle_scans
+            .iter()
+            .any(|scan| scan.wants_input());
+    for scan in exec_context.scans.iter_mut() {
+        if !any_waiting || scan.wants_input() {
+            scan.get_next_batch()?;
+        }
+    }
+    for scan in exec_context.shuffle_scans.iter_mut() {
+        if !any_waiting || scan.wants_input() {
+            scan.get_next_batch()?;
+        }
+    }
+    Ok(())
 }
 
 /// Forwards a wake-up to the `block_on` task and records that it happened, so `next_batch` can
@@ -1617,7 +1629,16 @@ fn execute_plan(
         // so we should always execute partition 0.
         let stream = root_op.native_plan.execute(0, task_ctx)?;
 
-        if exec_context.scans.is_empty() && exec_context.shuffle_scans.is_empty() {
+        // A native Iceberg write that runs its native input on a Tokio task of its own stays on
+        // this thread, so the input decodes on a Tokio worker while the write encodes here.
+        let write_spawns_input = root_op
+            .native_plan
+            .downcast_ref::<IcebergWriteExec>()
+            .is_some_and(IcebergWriteExec::spawns_input);
+        if exec_context.scans.is_empty()
+            && exec_context.shuffle_scans.is_empty()
+            && !write_spawns_input
+        {
             // No JVM data sources — spawn onto tokio so the executor
             // thread parks in blocking_recv instead of busy-polling.
             exec_context.batch_producer = Some(BatchProducer::spawn(&get_runtime(), stream));
@@ -1625,10 +1646,10 @@ fn execute_plan(
             exec_context.stream = Some(stream);
         }
         exec_context.root_op = Some(root_op);
-    } else {
-        // Pull input batches
-        pull_input_batches(exec_context)?;
     }
+    // JVM input is pulled only after a poll returns `Pending`, in `next_batch` below, never before
+    // the first poll. A plan can finish on the batch it already took: a limit that batch meets
+    // ends the stream without the JVM producing another.
 
     // Wait no later than when metrics are due, so a plan that runs long before its first batch,
     // such as a native shuffle write, still publishes on the interval. A publish while waiting

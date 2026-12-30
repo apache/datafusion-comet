@@ -62,19 +62,19 @@ jobs:
           rust-version: ${{ env.RUST_VERSION }}
           jdk-version: ${{ inputs.java }}
 
+      # Restore only: borrows main's shared `java-maven-` repository and lets
+      # Maven download only what `-Pdelta` and this Spark profile add. Saving
+      # per-profile Delta Maven caches on main (~7.5 GB across the nightly
+      # jobs) pushed main's shared Maven and cargo caches out of the 10 GB
+      # budget (see issue #7754).
       - name: Restore Maven dependencies
-        id: maven-cache
         uses: actions/cache/restore@v6
         with:
           path: |
             ~/.m2/repository
             /root/.m2/repository
-          key: ${{ runner.os }}-delta-maven-${{ hashFiles('**/pom.xml') }}-${{ inputs.spark }}
-          # Its own prefix: the Spark SQL and Comet test jobs fall back to the
-          # newest `java-maven-` entry, and this repository (built with
-          # `-Pdelta`) broke Spark's Arrow tests when they restored it.
+          key: ${{ runner.os }}-java-maven-${{ hashFiles('**/pom.xml') }}
           restore-keys: |
-            ${{ runner.os }}-delta-maven-
             ${{ runner.os }}-java-maven-
 
       - name: Restore Cargo cache
@@ -120,19 +120,6 @@ jobs:
         run: |
           SPARK_HOME=$(pwd) COMET_CONF_DIR=$(pwd)/conf ./mvnw -B -Prelease -Pspark-${{ inputs.spark }},delta test -pl contrib/delta-spark
 
-      # Saved only on main: an entry written from a pull request or a
-      # `gh-readonly-queue/*` branch cannot be restored by any later run, and
-      # it evicts main's from the shared budget. See "Large caches are written
-      # on main only" in README.md.
-      - name: Save Maven dependencies
-        if: ${{ github.ref == 'refs/heads/main' && steps.maven-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v6
-        with:
-          path: |
-            ~/.m2/repository
-            /root/.m2/repository
-          key: ${{ runner.os }}-delta-maven-${{ hashFiles('**/pom.xml') }}-${{ inputs.spark }}
-
   # The container job above has no Docker socket, so CometDeltaS3Suite cancels itself
   # there. This job runs it on the plain runner, where Testcontainers can start MinIO.
   contrib-delta-s3:
@@ -163,19 +150,12 @@ jobs:
           rustup default ${{ env.RUST_VERSION }}
           rustup component add rustfmt clippy
 
-      - name: Restore Maven dependencies
-        id: maven-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: |
-            ~/.m2/repository
-          key: ${{ runner.os }}-delta-maven-${{ hashFiles('**/pom.xml') }}-3.5
-          # Its own prefix: the Spark SQL and Comet test jobs fall back to the
-          # newest `java-maven-` entry, and this repository (built with
-          # `-Pdelta`) broke Spark's Arrow tests when they restored it.
-          restore-keys: |
-            ${{ runner.os }}-delta-maven-
-            ${{ runner.os }}-java-maven-
+      # No Maven cache: main's shared `java-maven-` cache is saved from container
+      # jobs under `/root/.m2/repository` with a two-path key, so this plain
+      # runner job cannot restore it, and saving its own 1.1 GB entry on main
+      # helped push main's shared caches out of the 10 GB budget (see issue
+      # #7754). This suite runs once per nightly and finishes well before the
+      # container jobs.
 
       - name: Restore Cargo cache
         uses: actions/cache/restore@v6
@@ -212,15 +192,6 @@ jobs:
           # This job exists only to run the suite, so a Docker or MinIO failure must fail
           # it instead of cancelling every test, which the container job above relies on.
           COMET_DELTA_S3_REQUIRED: "1"
-
-      # Saved only on main, for the same reason as the container job above.
-      - name: Save Maven dependencies
-        if: ${{ github.ref == 'refs/heads/main' && steps.maven-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v6
-        with:
-          path: |
-            ~/.m2/repository
-          key: ${{ runner.os }}-delta-maven-${{ hashFiles('**/pom.xml') }}-3.5
 
   # `delta` is in the default feature set, so no regular job builds without it;
   # this keeps the feature-off build and its "built without the delta feature"
