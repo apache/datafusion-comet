@@ -350,9 +350,9 @@ output. Spark 4.2 and later enable both settings by default.
 
 JVM shuffle computes these checksums as Spark does, by hashing every row it writes. With the Spark 4.2
 defaults, JVM shuffle therefore does more work per row than on Spark 4.1, as Spark's built-in shuffle does.
-If JVM shuffle gets slower after you move to Spark 4.2, the checksums are one cause to check. To turn them
-off, set both `spark.sql.shuffle.orderIndependentChecksum.enabled` and
-`spark.sql.shuffle.orderIndependentChecksum.enableFullRetryOnMismatch` to `false`: JVM shuffle computes
+In `CometShuffleBenchmark` on Spark 4.2, turning the checksums off changes JVM shuffle times by less than
+the variation between runs. To turn them off, set both `spark.sql.shuffle.orderIndependentChecksum.enabled`
+and `spark.sql.shuffle.orderIndependentChecksum.enableFullRetryOnMismatch` to `false`: JVM shuffle computes
 the checksums when either is set. Spark then handles a recomputed map output as it did before Spark 4.1,
 for its built-in shuffle as well.
 
