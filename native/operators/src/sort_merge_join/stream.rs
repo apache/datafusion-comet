@@ -47,6 +47,7 @@ use super::keys::{BatchKeys, KeyEncoder};
 use super::output::{unset_ranges, OutputBuilder, SideColumns};
 use super::spill::{GroupSpill, SpillArgs, SpillReader};
 use super::InputColumns;
+use crate::spilling_hash_join::is_refusal;
 
 pub(super) fn is_supported_join_type(join_type: JoinType) -> bool {
     matches!(
@@ -996,17 +997,17 @@ impl JoinState {
             if let Some(batch) = cross.spill_reader.next(&self.group.spill)? {
                 let bytes = get_record_batch_memory_size(&batch);
                 let tracked = match self.memory.try_track(bytes) {
-                    Ok(t) => Ok(t),
                     // The output and the pending pairs may keep earlier batches of the group
                     // alive, which a flush gives back. Spilling the group's in-memory rows
                     // appends them to the files being read, and they are read back after these.
-                    Err(_) => {
+                    Err(e) if is_refusal(&e) => {
                         self.output.flush()?;
                         if self.spill_group()? {
                             self.group.spill.finish(&self.spill_metrics)?;
                         }
                         self.memory.try_track(bytes)
                     }
+                    result => result,
                 }
                 .map_err(|e| e.context("reading back a spilled sort-merge join key group"))?;
                 let rows = 0..batch.num_rows();
@@ -1154,20 +1155,17 @@ impl JoinState {
         })
     }
 
-    /// Reserves `bytes`, spilling the key group if the pool refuses.
+    /// Reserves `bytes`. If the pool refuses, materializes the output, whose references keep
+    /// input batches and the group's batches alive, spills the key group, and asks again: the
+    /// flush alone can make room when there is no group to spill. Any other error from the pool,
+    /// as a failed Spark acquire, is the query's.
     fn track_with_spill(&mut self, bytes: usize) -> Result<Tracked> {
         match self.memory.try_track(bytes) {
-            Ok(t) => Ok(t),
-            Err(e) => {
-                // Output references keep the group's batches alive, so materialize them before
-                // spilling the group.
-                self.output.flush()?;
-                if self.spill_group()? {
-                    self.memory.try_track(bytes)
-                } else {
-                    Err(e)
-                }
-            }
+            Err(e) if is_refusal(&e) => {}
+            result => return result,
         }
+        self.output.flush()?;
+        self.spill_group()?;
+        self.memory.try_track(bytes)
     }
 }

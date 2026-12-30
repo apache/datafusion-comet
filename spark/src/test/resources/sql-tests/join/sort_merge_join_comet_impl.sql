@@ -187,6 +187,12 @@ query
 SELECT r.k, l.ns, count(l.ns) OVER (PARTITION BY r.k)
 FROM smj_kinds_l l RIGHT OUTER JOIN smj_kinds_r r ON l.k = r.k
 
+-- A timestamp key reaches the join with its time zone, and the join reports the order of the key
+-- as the window names it.
+query
+SELECT l.ts, r.s, count(*) OVER (PARTITION BY l.ts)
+FROM smj_kinds_l l JOIN smj_kinds_l r ON l.ts = r.ts
+
 -- ============================================================
 -- A join above the join
 -- ============================================================

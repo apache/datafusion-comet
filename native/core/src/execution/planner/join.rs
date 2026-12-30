@@ -368,33 +368,35 @@ impl OperatorBuilder for SortMergeJoinBuilder {
         let left = Arc::clone(&join_params.left.native_plan);
         let right = Arc::clone(&join_params.right.native_plan);
 
-        let left_schema = left.schema();
-        let right_schema = right.schema();
-        let join_on = join_params
-            .join_on
-            .into_iter()
-            .map(|(l, r)| {
-                Ok((
-                    strip_timestamp_tz(l, left_schema.as_ref())?,
-                    strip_timestamp_tz(r, right_schema.as_ref())?,
-                ))
-            })
-            .collect::<Result<Vec<_>, ExecutionError>>()?;
-
         // The serde asks for Comet's operator only for joins it supports, so a join it cannot
         // build fails here rather than running DataFusion's operator unnoticed.
         let join: Arc<dyn ExecutionPlan> = if join.comet_impl {
+            // The operator compares timestamps with a time zone as they are, and reports its key
+            // order on these expressions, so they stay the ones Spark names: a window partitioned
+            // by a key looks that order up by the key's expression.
             Arc::new(
                 CometSortMergeJoinExec::try_new(
                     Arc::clone(&left),
                     Arc::clone(&right),
-                    join_on,
+                    join_params.join_on,
                     join_params.join_type,
                     sort_options,
                 )?
                 .with_filter(join_params.join_filter)?,
             )
         } else {
+            let left_schema = left.schema();
+            let right_schema = right.schema();
+            let join_on = join_params
+                .join_on
+                .into_iter()
+                .map(|(l, r)| {
+                    Ok((
+                        strip_timestamp_tz(l, left_schema.as_ref())?,
+                        strip_timestamp_tz(r, right_schema.as_ref())?,
+                    ))
+                })
+                .collect::<Result<Vec<_>, ExecutionError>>()?;
             Arc::new(SortMergeJoinExec::try_new(
                 Arc::clone(&left),
                 Arc::clone(&right),

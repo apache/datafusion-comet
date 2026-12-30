@@ -44,8 +44,11 @@ pub(super) struct GroupSpill {
 }
 
 struct OpenFile {
-    file: Arc<dyn SpillFile>,
+    /// Declared before `file`, so that a writer dropped unfinished flushes before the file is
+    /// released: the file gives back the disk space it accounts for when it is released, and
+    /// bytes written after that would stay accounted for.
     writer: StreamWriter<BufWriter<Box<dyn SpillWriter>>>,
+    file: Arc<dyn SpillFile>,
 }
 
 pub(super) struct SpillArgs<'a> {
@@ -69,7 +72,7 @@ impl GroupSpill {
                 options,
             )?;
             args.metrics.spill_file_count.add(1);
-            self.writer = Some(OpenFile { file, writer });
+            self.writer = Some(OpenFile { writer, file });
         }
         let open = self.writer.as_mut().expect("open spill file");
         open.writer.write(batch)?;
@@ -79,7 +82,7 @@ impl GroupSpill {
 
     /// Ends the open file, if any, so it can be read.
     pub fn finish(&mut self, metrics: &SpillMetrics) -> Result<()> {
-        if let Some(OpenFile { file, mut writer }) = self.writer.take() {
+        if let Some(OpenFile { mut writer, file }) = self.writer.take() {
             writer.finish()?;
             let mut inner = writer
                 .into_inner()?

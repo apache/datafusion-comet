@@ -24,7 +24,7 @@ use arrow::compute::{concat_batches, SortOptions};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::row::{RowConverter, SortField};
 use arrow::util::display::array_value_to_string;
-use datafusion::common::{JoinSide, JoinType, NullEquality, Result, ScalarValue};
+use datafusion::common::{DataFusionError, JoinSide, JoinType, NullEquality, Result, ScalarValue};
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::memory_pool::{
@@ -438,12 +438,25 @@ async fn spills_at_its_share_of_a_fair_pool() -> Result<()> {
     Ok(())
 }
 
-/// Refuses the first `try_grow` of at least `threshold` bytes.
+/// Fails the first `try_grow` of at least `threshold` bytes: with a refusal or, when
+/// `acquire_fails` is set, the way a failed Spark acquire does, with an error that is not one.
 #[derive(Debug)]
 struct RefuseOnce {
     inner: GreedyMemoryPool,
     threshold: usize,
     refused: std::sync::atomic::AtomicBool,
+    acquire_fails: bool,
+}
+
+impl RefuseOnce {
+    fn new(acquire_fails: bool) -> Arc<Self> {
+        Arc::new(Self {
+            inner: GreedyMemoryPool::new(64 * 1024 * 1024),
+            threshold: 32 * 1024,
+            refused: Default::default(),
+            acquire_fails,
+        })
+    }
 }
 
 impl std::fmt::Display for RefuseOnce {
@@ -467,6 +480,9 @@ impl MemoryPool for RefuseOnce {
 
     fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()> {
         if additional >= self.threshold && !self.refused.swap(true, AtomicOrdering::Relaxed) {
+            if self.acquire_fails {
+                return Err(DataFusionError::External("the acquire failed".into()));
+            }
             return datafusion::common::resources_err!("refused {additional} bytes");
         }
         self.inner.try_grow(reservation, additional)
@@ -489,26 +505,28 @@ fn batch_of_keys(prefix: &str, keys: &[i32]) -> RecordBatch {
     .unwrap()
 }
 
-/// A key group collected in memory spills when the next streamed batch of its key is refused,
-/// and is then read back from that spill.
-#[tokio::test]
-async fn spills_a_collected_group_when_a_streamed_batch_is_refused() -> Result<()> {
+/// A key group of 300 buffered rows, collected while the join holds one small streamed batch of
+/// its key, and then a streamed batch of the key that is large enough for [`RefuseOnce`].
+fn group_before_a_large_streamed_batch() -> Case {
     let mut right: Vec<RecordBatch> = (0..30).map(|_| batch_of_keys("r", &[0; 10])).collect();
     right.push(batch_of_keys("r", &[1]));
     let mut big = vec![0; 20];
     big.resize(5000, 2);
-    let case = Case {
+    Case {
         left: vec![batch_of_keys("l", &[0]), batch_of_keys("l", &big)],
         right,
         num_keys: 1,
         key_cols: None,
-    };
+    }
+}
+
+/// A key group collected in memory spills when the next streamed batch of its key is refused,
+/// and is then read back from that spill.
+#[tokio::test]
+async fn spills_a_collected_group_when_a_streamed_batch_is_refused() -> Result<()> {
+    let case = group_before_a_large_streamed_batch();
     for join_type in [JoinType::Inner, JoinType::Left, JoinType::Full] {
-        let pool = Arc::new(RefuseOnce {
-            inner: GreedyMemoryPool::new(64 * 1024 * 1024),
-            threshold: 32 * 1024,
-            refused: Default::default(),
-        });
+        let pool = RefuseOnce::new(false);
         let ctx = context(8192, Some(Arc::clone(&pool) as Arc<dyn MemoryPool>));
         let (actual, join) = run_comet(&case, join_type, None, None, ctx).await?;
         assert!(pool.refused.load(AtomicOrdering::Relaxed), "{join_type}");
@@ -521,6 +539,74 @@ async fn spills_a_collected_group_when_a_streamed_batch_is_refused() -> Result<(
         drop(actual);
         assert_eq!(pool.reserved(), 0, "{join_type}");
     }
+    Ok(())
+}
+
+/// A key group that spills when a streamed batch is refused, and ends without being read back
+/// because that batch starts with another key, accounts for no disk space once it is dropped.
+#[tokio::test]
+async fn releases_the_disk_space_of_a_spilled_group_it_does_not_read_back() -> Result<()> {
+    let mut case = group_before_a_large_streamed_batch();
+    case.left[1] = batch_of_keys("l", &[2; 5000]);
+    let pool = RefuseOnce::new(false);
+    let ctx = context(8192, Some(Arc::clone(&pool) as Arc<dyn MemoryPool>));
+    let disk_manager = Arc::clone(&ctx.runtime_env().disk_manager);
+    let (actual, join) = run_comet(&case, JoinType::Inner, None, None, ctx).await?;
+    assert_eq!(actual.iter().map(|b| b.num_rows()).sum::<usize>(), 300);
+    assert!(join.metrics().unwrap().spill_count().unwrap_or(0) > 0);
+    assert_eq!(disk_manager.used_disk_space(), 0);
+    Ok(())
+}
+
+/// Only a refused request is a reason to spill. Any other error from the pool is the query's.
+#[tokio::test]
+async fn a_failed_acquire_is_not_a_refusal() {
+    let case = group_before_a_large_streamed_batch();
+    let pool = RefuseOnce::new(true);
+    let ctx = context(8192, Some(Arc::clone(&pool) as Arc<dyn MemoryPool>));
+    let error = run_comet(&case, JoinType::Inner, None, None, ctx)
+        .await
+        .expect_err("the failed acquire fails the join");
+    assert!(error.to_string().contains("the acquire failed"), "{error}");
+}
+
+/// Matches that are few and spread over many input batches keep those batches alive for the
+/// output in progress. When the pool refuses the next input batch, materializing the output
+/// releases them, so the join goes on although it has no key group to spill.
+#[tokio::test]
+async fn releases_the_batches_of_its_output_when_the_pool_refuses_one() -> Result<()> {
+    // One key in the middle of each pair of batches matches, so no key group reaches the end of
+    // a batch.
+    let batches = |prefix: &str, odd: bool| -> Vec<RecordBatch> {
+        (0..20)
+            .map(|i| {
+                let keys: Vec<i32> = (0..100)
+                    .map(|j| 1000 * i + 2 * j + i32::from(odd && j != 50))
+                    .collect();
+                batch_of_keys(prefix, &keys)
+            })
+            .collect()
+    };
+    let case = Case {
+        left: batches("l", false),
+        right: batches("r", true),
+        num_keys: 1,
+        key_cols: None,
+    };
+    let (_, join) = run_comet(&case, JoinType::Inner, None, None, context(8192, None)).await?;
+    let peak = join
+        .metrics()
+        .unwrap()
+        .sum_by_name("peak_mem_used")
+        .unwrap()
+        .as_usize();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(peak / 2));
+    let ctx = context(8192, Some(Arc::clone(&pool)));
+    let (actual, join) = run_comet(&case, JoinType::Inner, None, None, ctx).await?;
+    assert_eq!(actual.iter().map(|b| b.num_rows()).sum::<usize>(), 20);
+    assert_eq!(join.metrics().unwrap().spill_count().unwrap_or(0), 0);
+    drop(actual);
+    assert_eq!(pool.reserved(), 0);
     Ok(())
 }
 

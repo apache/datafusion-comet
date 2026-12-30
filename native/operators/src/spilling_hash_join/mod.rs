@@ -60,3 +60,4 @@ mod tests;
 
 pub use exec::{SpillingHashJoinConfig, SpillingHashJoinExec};
 pub use fallback::SortMergeFallback;
+pub(crate) use memory::is_refusal;
