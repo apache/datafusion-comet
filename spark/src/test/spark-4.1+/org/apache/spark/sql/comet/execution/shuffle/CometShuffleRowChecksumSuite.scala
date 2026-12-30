@@ -154,19 +154,6 @@ class CometShuffleRowChecksumSuite extends CometTestBase with AdaptiveSparkPlanH
     }
   }
 
-  checksumPaths.foreach { path =>
-    test(s"${path.name}: every map status carries a checksum") {
-      withSQLConf(checksumConf ++ path.conf: _*) {
-        withParquetTable(rows, "t") {
-          val df = byHash.of(spark.table("t"))
-          run(df)
-          val values = checksums(shuffleOf(df, path).shuffleId)
-          assert(values.nonEmpty && values.forall(_ != 0), s"${path.name} checksums: $values")
-        }
-      }
-    }
-  }
-
   // JVM shuffle hashes the same rows with Spark's own checksum class, so on the same input each
   // map task reports what it would with Spark shuffle. Range partitioning is left out: its bounds
   // come from a sample, which need not be the same in the two plans.

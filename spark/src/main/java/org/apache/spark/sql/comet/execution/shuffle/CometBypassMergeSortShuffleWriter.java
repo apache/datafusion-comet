@@ -228,8 +228,7 @@ final class CometBypassMergeSortShuffleWriter<K, V> extends ShuffleWriter<K, V>
         // dependencies, which always produce `ColumnarBatch`es.
         int partition_id = partitioner.getPartition(key);
         cometDependency.updateRowChecksum(partition_id, key, record._2());
-        partitionWriters[partitioner.getPartition(key)].insertRow(
-            (UnsafeRow) record._2(), partition_id);
+        partitionWriters[partition_id].insertRow((UnsafeRow) record._2(), partition_id);
       }
 
       Native _native = new Native();
