@@ -1100,7 +1100,6 @@ enum AggregateMode {
   Partial = 0;
   Final = 1;
   PartialMerge = 2;
-  // Aggregates input rows straight to results, as Spark's Partial and Final do together.
   Complete = 3;
 }
 
