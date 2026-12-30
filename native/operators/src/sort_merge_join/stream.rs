@@ -39,7 +39,10 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{stream, StreamExt};
 use parking_lot::Mutex;
 
-use super::filter::{PairFilter, Track, GROUP_TRACKER, NO_TRACKER, ROWS_COMPLETE};
+use super::filter::{
+    PairFilter, Track, GROUP_TRACKER, NO_TRACKER, ROWS_COMPLETE, SMALL_GROUP, SMALL_GROUP_END,
+    SMALL_GROUP_ROWS,
+};
 use super::keys::{BatchKeys, KeyEncoder};
 use super::output::{unset_ranges, OutputBuilder, SideColumns};
 use super::spill::{GroupSpill, SpillArgs, SpillReader};
@@ -695,6 +698,8 @@ impl JoinState {
             NO_TRACKER
         } else if streamed_rows.len() == 1 || buffered_rows.len() == 1 {
             ROWS_COMPLETE
+        } else if buffered_rows.len() <= SMALL_GROUP_ROWS {
+            SMALL_GROUP
         } else {
             self.output
                 .start_tracker(Side::Buffered, buffered, buffered_rows.clone())
@@ -704,6 +709,31 @@ impl JoinState {
             buffered: buffered_tracker,
             buffered_offset: 0,
         };
+        if buffered_tracker == SMALL_GROUP {
+            // A run per streamed row, the last one marked so that the output then decides the
+            // buffered rows. A whole group fits in the pending pairs, so its runs are filtered
+            // together.
+            let last = streamed_rows.end - 1;
+            for row in streamed_rows {
+                let buffered_end = if row == last {
+                    SMALL_GROUP_END
+                } else {
+                    SMALL_GROUP
+                };
+                let track = Track {
+                    buffered: buffered_end,
+                    ..track
+                };
+                self.output.push_tracked_pairs(
+                    streamed,
+                    row..row + 1,
+                    buffered,
+                    buffered_rows.clone(),
+                    track,
+                )?;
+            }
+            return Ok(());
+        }
         self.output
             .push_tracked_pairs(streamed, streamed_rows, buffered, buffered_rows, track)?;
         if !matches!(buffered_tracker, NO_TRACKER | ROWS_COMPLETE) {

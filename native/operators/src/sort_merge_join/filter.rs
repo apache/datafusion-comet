@@ -80,13 +80,22 @@ pub(super) const NO_TRACKER: u32 = u32::MAX;
 pub(super) const ROWS_COMPLETE: u32 = u32::MAX - 1;
 /// The buffered rows of the key group the join holds, by their position in the group.
 pub(super) const GROUP_TRACKER: u32 = u32::MAX - 2;
+/// A run of a whole key group of a full join with at most [`SMALL_GROUP_ROWS`] buffered rows and
+/// several streamed rows: the output marks the group's passing buffered rows in a word, run by run.
+pub(super) const SMALL_GROUP: u32 = u32::MAX - 3;
+/// The last run of such a group, after which the output outputs, with nulls, the group's buffered
+/// rows that no pair passed with.
+pub(super) const SMALL_GROUP_END: u32 = u32::MAX - 4;
+/// The most buffered rows of a key group marked in a word.
+pub(super) const SMALL_GROUP_ROWS: usize = 64;
 
 /// How the pairs of a run tell an outer join which of its rows passed with some pair.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Track {
     /// [`ROWS_COMPLETE`], a tracker of the streamed rows, or [`NO_TRACKER`].
     pub streamed: u32,
-    /// [`ROWS_COMPLETE`], [`GROUP_TRACKER`], a tracker of the buffered rows, or [`NO_TRACKER`].
+    /// [`ROWS_COMPLETE`], [`GROUP_TRACKER`], [`SMALL_GROUP`], [`SMALL_GROUP_END`], a tracker of
+    /// the buffered rows, or [`NO_TRACKER`].
     pub buffered: u32,
     /// The position of the run's first buffered row among the rows of its buffered tracker. A key
     /// group can hold more than `u32::MAX` buffered rows.
@@ -104,9 +113,23 @@ impl Track {
         self.streamed == NO_TRACKER && self.buffered == NO_TRACKER
     }
 
-    /// Whether the run decides its streamed rows as it is filtered and tracks no buffered rows.
+    /// Whether the run decides its rows as it is filtered: it holds every pair of its streamed
+    /// rows, and of its buffered rows unless it tracks none.
     pub fn decides_rows(&self) -> bool {
-        self.streamed == ROWS_COMPLETE && self.buffered == NO_TRACKER
+        self.streamed == ROWS_COMPLETE && matches!(self.buffered, NO_TRACKER | ROWS_COMPLETE)
+    }
+
+    /// Whether the output can take the run in bulk: it decides its rows, or its buffered rows are
+    /// those of the key group, which marks them by position and outputs the failed ones itself,
+    /// or of a small group, which the output marks in a word.
+    pub fn goes_in_bulk(&self) -> bool {
+        self.decides_rows()
+            || (self.streamed == ROWS_COMPLETE
+                && matches!(self.buffered, GROUP_TRACKER | SMALL_GROUP | SMALL_GROUP_END))
+    }
+
+    pub fn in_small_group(&self) -> bool {
+        matches!(self.buffered, SMALL_GROUP | SMALL_GROUP_END)
     }
 }
 
@@ -196,9 +219,9 @@ pub(super) struct PendingPairs {
     pub tracks_rows: bool,
     /// The extras, each with the number of runs before it. Only a join that tracks rows has them.
     pub extras: Vec<(usize, Extra)>,
-    /// Whether every run decides its rows as it is filtered ([`Track::decides_rows`]) and no
-    /// tracker ends among the extras, so that the output can take the pending pairs in bulk.
-    /// Always true in an inner join.
+    /// Whether every run can go in bulk ([`Track::goes_in_bulk`]) and no tracker ends among the
+    /// extras, so that the output can take the pending pairs in bulk. Always true in an inner
+    /// join.
     pub complete: bool,
     /// Whether a run is diagonal.
     pub diagonal: bool,
@@ -248,6 +271,11 @@ impl PendingPairs {
         self.num_rows >= self.capacity
     }
 
+    /// Whether the join outputs, with nulls, the buffered rows whose pairs all fail: a full join.
+    pub fn outputs_failed_buffered(&self) -> bool {
+        self.filter.outer_rows == OuterRows::Both
+    }
+
     /// Adds the pairs `streamed_rows × buffered_rows`, where one side is a single row, or returns
     /// false if their batches would exceed the input batches pending pairs may keep alive. A single
     /// pair may extend the last run as a diagonal run instead of starting one.
@@ -285,7 +313,7 @@ impl PendingPairs {
             return true;
         }
         if self.tracks_rows {
-            self.complete &= track.decides_rows();
+            self.complete &= track.goes_in_bulk();
             self.tracks.push(track);
         }
         self.runs.push(PairRun {
@@ -320,7 +348,11 @@ impl PendingPairs {
             return false;
         }
         if self.tracks_rows
-            && !(track.decides_rows() && self.tracks.last().is_some_and(Track::decides_rows))
+            && !(track.decides_rows()
+                && self
+                    .tracks
+                    .last()
+                    .is_some_and(|last| last.decides_rows() && last.buffered == track.buffered))
         {
             return false;
         }

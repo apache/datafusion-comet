@@ -45,7 +45,7 @@ use datafusion::physical_plan::spill::get_record_batch_memory_size;
 
 use super::filter::{
     Extra, OuterRows, PairFilter, PairRun, PendingPairs, Track, GROUP_TRACKER, NO_TRACKER,
-    ROWS_COMPLETE,
+    ROWS_COMPLETE, SMALL_GROUP_END,
 };
 use super::stream::{HeldBatch, MemTracker, Side, Tracked};
 
@@ -573,36 +573,48 @@ impl Gather {
                 indices: UInt32Array::new(rows.into(), validity),
             };
         }
-        let groups = slots.chunk_by(|a, b| a == b);
-        let num_groups = groups.clone().count();
-        if n >= MIN_RUN_ROWS * num_groups {
+        // A group per batch in turn, the null rows joining the group they fall in, so that an
+        // outer join's output, whose rows of two batches alternate with nulls, takes each batch
+        // once rather than interleaving row by row.
+        let mut starts: Vec<(usize, u32)> = vec![];
+        for (i, &slot) in slots.iter().enumerate() {
+            if slot != NULL_SLOT && starts.last().is_none_or(|&(_, last)| last != slot) {
+                starts.push((if starts.is_empty() { 0 } else { i }, slot));
+            }
+        }
+        if n >= MIN_RUN_ROWS * starts.len() {
             // Each group takes its rows as a slice of the one buffer of rows.
             let rows = ScalarBuffer::from(rows);
-            let mut start = 0;
+            let ends = starts.iter().skip(1).map(|&(start, _)| start);
             return Gather::Runs(
-                groups
-                    .map(|group| {
-                        let (slot, len) = (group[0] as usize, group.len());
+                starts
+                    .iter()
+                    .zip(ends.chain(std::iter::once(n)))
+                    .map(|(&(start, slot), end)| {
+                        let (slot, len) = (slot as usize, end - start);
                         let run_rows = rows.slice(start, len);
-                        start += len;
+                        let group = &slots[start..end];
                         let first = run_rows[0] as usize;
-                        if group[0] == NULL_SLOT {
-                            RunRows::Nulls(len)
-                        } else if run_rows
-                            .iter()
-                            .enumerate()
-                            .all(|(i, &r)| r as usize == first + i)
+                        if !group.contains(&NULL_SLOT)
+                            && run_rows
+                                .iter()
+                                .enumerate()
+                                .all(|(i, &r)| r as usize == first + i)
                         {
-                            RunRows::Slice {
+                            return RunRows::Slice {
                                 slot,
                                 start: first,
                                 len,
-                            }
-                        } else {
-                            RunRows::Take {
-                                slot,
-                                indices: UInt32Array::new(run_rows, None),
-                            }
+                            };
+                        }
+                        let validity = group.contains(&NULL_SLOT).then(|| {
+                            NullBuffer::new(BooleanBuffer::collect_bool(len, |i| {
+                                group[i] != NULL_SLOT
+                            }))
+                        });
+                        RunRows::Take {
+                            slot,
+                            indices: UInt32Array::new(run_rows, validity),
                         }
                     })
                     .collect(),
@@ -848,6 +860,8 @@ pub(super) struct OutputBuilder {
     /// in that order too, so the tracker a lookup wants is at the front.
     trackers: VecDeque<(u32, RowTracker)>,
     next_tracker: u32,
+    /// The passing buffered rows of the small group whose runs are being output run by run.
+    small_group: u64,
     /// The buffered rows of the key group, by their position in the group, that passed with some
     /// pair (a full join with a filter).
     group_passed: Option<GroupBits>,
@@ -972,6 +986,13 @@ struct RowTracker {
     passed: BooleanBufferBuilder,
 }
 
+/// The `len` bits of `bits` from `offset`, at most 64, as a word.
+fn bits_word(bits: &BooleanBuffer, offset: usize, len: usize) -> u64 {
+    debug_assert!(len <= 64);
+    let chunks = bits.inner().bit_chunks(offset, len);
+    chunks.iter().next().unwrap_or(chunks.remainder_bits())
+}
+
 /// Marks `range` of `bits` set, growing `bits` as needed.
 fn set_bits(bits: &mut BooleanBufferBuilder, range: Range<usize>) {
     if bits.len() < range.end {
@@ -1043,6 +1064,7 @@ impl OutputBuilder {
             pending: filter.map(|f| PendingPairs::new(f, batch_size)),
             trackers: VecDeque::new(),
             next_tracker: 0,
+            small_group: 0,
             group_passed: None,
             refs: PassingRefs::default(),
         }
@@ -1062,7 +1084,8 @@ impl OutputBuilder {
     /// returned tracker. See [`Self::end_tracker`].
     pub fn start_tracker(&mut self, side: Side, batch: &Arc<HeldBatch>, rows: Range<usize>) -> u32 {
         let id = self.next_tracker;
-        self.next_tracker = if id + 1 >= GROUP_TRACKER { 0 } else { id + 1 };
+        // Ids stay below the markers.
+        self.next_tracker = if id + 1 >= SMALL_GROUP_END { 0 } else { id + 1 };
         let mut passed = BooleanBufferBuilder::new(rows.len());
         passed.append_n(rows.len(), false);
         self.trackers.push_back((
@@ -1367,7 +1390,12 @@ impl OutputBuilder {
         }
         let passing = pending.evaluate()?;
         if pending.complete && takes_in_bulk(pending, &passing) {
-            return self.push_passing_refs(pending, &passing);
+            // An inner join's loop is compiled without the tracks of outer joins.
+            return if pending.tracks_rows {
+                self.push_passing_refs::<true>(pending, &passing)
+            } else {
+                self.push_passing_refs::<false>(pending, &passing)
+            };
         }
         if pending.tracks_rows {
             return self.push_passing_in_order(pending, &passing);
@@ -1421,6 +1449,10 @@ impl OutputBuilder {
         for &(_, extra) in extras {
             self.push_extra(pending, extra)?;
         }
+        debug_assert_eq!(
+            self.small_group, 0,
+            "a small group's runs are filtered together"
+        );
         Ok(())
     }
 
@@ -1494,7 +1526,18 @@ impl OutputBuilder {
                 or_bits(&mut tracker.passed, base, passing, offset, len);
             }
         }
-        if track.buffered == ROWS_COMPLETE {
+        if track.in_small_group() {
+            // A small group's run: its buffered rows are those of every run of the group.
+            self.small_group |= bits_word(passing, offset, len);
+            if track.buffered == SMALL_GROUP_END {
+                let passed =
+                    BooleanBuffer::new(self.small_group.to_le_bytes().to_vec().into(), 0, len);
+                self.small_group = 0;
+                for range in unset_ranges(&passed, 0, len) {
+                    self.push_buffered_rows(buffered, run.rows(range).1)?;
+                }
+            }
+        } else if track.buffered == ROWS_COMPLETE {
             // The run holds every pair of its buffered rows too.
             if num_passing == 0 {
                 self.push_buffered_rows(buffered, run.rows(0..len).1)?;
@@ -1548,13 +1591,22 @@ impl OutputBuilder {
             run.buffered_start as usize,
             run.len(),
         );
+        // A full join also outputs, with nulls, the buffered row of each pair that fails.
+        let full = pending.outputs_failed_buffered();
         let mut end = 0;
         for (a, e) in BitSliceIterator::new(passing.values(), passing.offset() + start, len) {
             self.push_streamed_rows(streamed, s + end..s + a)?;
+            if full {
+                self.push_buffered_rows(buffered, b + end..b + a)?;
+            }
             self.push_output_diagonal(streamed, s + a..s + e, buffered, b + a..b + e)?;
             end = e;
         }
-        self.push_streamed_rows(streamed, s + end..s + len)
+        self.push_streamed_rows(streamed, s + end..s + len)?;
+        if full {
+            self.push_buffered_rows(buffered, b + end..b + len)?;
+        }
+        Ok(())
     }
 
     fn tracker_mut(&mut self, id: u32) -> &mut RowTracker {
@@ -1571,53 +1623,117 @@ impl OutputBuilder {
     /// in order with the extras. Whether a pair passes picks what is written, or whether the next
     /// row overwrites it, rather than which code runs, so that a filter that keeps about half of
     /// the pairs costs no mispredicted branch per pair.
-    fn push_passing_refs(&mut self, pending: &PendingPairs, passing: &BooleanBuffer) -> Result<()> {
-        // Every run of an outer join here holds every pair of its streamed rows.
-        let outer = pending.tracks_rows;
+    fn push_passing_refs<const OUTER: bool>(
+        &mut self,
+        pending: &PendingPairs,
+        passing: &BooleanBuffer,
+    ) -> Result<()> {
+        // Every run of an outer join here holds every pair of its streamed rows, and in a full
+        // join of its buffered rows too, unless a key group decides them.
+        let outer = OUTER;
+        let full = OUTER && pending.outputs_failed_buffered();
         let mut refs = std::mem::take(&mut self.refs);
-        // No row is written past the pairs and extra rows seen so far.
-        refs.reset(pending.num_rows());
+        // No row is written past the pairs and extra rows seen so far, and in a full join past a
+        // second row per pair and one per run, a failed row of each side.
+        let extra_rows = if full {
+            pending.num_pairs() + pending.runs.len()
+        } else {
+            0
+        };
+        refs.reset(pending.num_rows() + extra_rows);
         let mut extras = pending.extras.iter().peekable();
         let mut bits = passing.iter();
+        // The position of the run's first pair among the pending pairs.
+        let mut pos = 0;
+        // The passing buffered rows of the small group being output.
+        let mut small_group = 0u64;
         for (i, run) in pending.runs.iter().enumerate() {
             while let Some(&(_, extra)) = extras.next_if(|(at, _)| *at <= i) {
                 refs.push_extra(extra);
             }
+            let track = if OUTER {
+                pending.tracks[i]
+            } else {
+                Track::NONE
+            };
+            // Unless a key group marks them, a full join's run decides its buffered rows.
+            let full = full && track.buffered == ROWS_COMPLETE;
+            let small = OUTER && track.in_small_group();
             let (s_slot, b_slot) = (run.streamed_slot, run.buffered_slot);
             let (s_start, b_start) = (run.streamed_start, run.buffered_start);
+            let mut passed = 0;
             if run.streamed_len == 1 && run.len() > 1 {
                 // One streamed row with several pairs: an outer join outputs it with nulls if none
-                // passes.
-                let first = refs.len;
+                // passes, and a full join each buffered row, whose only pair it is, if it fails.
                 for b_row in b_start..b_start + run.len() as u32 {
                     let pass = bits.next().expect("a bit per pending pair");
+                    passed += pass as usize;
                     refs.write((s_slot, s_start), (b_slot, b_row));
                     refs.len += pass as usize;
+                    if full {
+                        refs.write((NULL_REF, 0), (b_slot, b_row));
+                        refs.len += !pass as usize;
+                    }
+                    if small {
+                        small_group |= (pass as u64) << (b_row - b_start);
+                    }
                 }
-                if outer && refs.len == first {
+                if outer && passed == 0 {
                     refs.write((s_slot, s_start), (NULL_REF, 0));
                     refs.len += 1;
+                }
+                if small && track.buffered == SMALL_GROUP_END {
+                    // The group's buffered rows that no pair passed with.
+                    for b_row in b_start..b_start + run.len() as u32 {
+                        refs.write((NULL_REF, 0), (b_slot, b_row));
+                        refs.len += (small_group >> (b_row - b_start) & 1 == 0) as usize;
+                    }
+                    small_group = 0;
                 }
             } else {
                 // Streamed rows with one pair each, with the one buffered row or, in a diagonal
                 // run, the buffered row at their position: an outer join outputs each once, with
-                // nulls if its pair fails.
+                // nulls if its pair fails. A full join outputs a buffered row with nulls when its
+                // pairs all fail: each pair's own row in a diagonal run, the one row otherwise.
                 let step = u32::from(run.is_diagonal());
+                let own_buffered = run.is_diagonal() || run.streamed_len == 1;
                 for offset in 0..run.streamed_len {
                     let pass = bits.next().expect("a bit per pending pair");
-                    let buffered = if pass {
-                        (b_slot, b_start + offset * step)
-                    } else {
-                        (NULL_REF, 0)
-                    };
+                    passed += pass as usize;
+                    let b_row = b_start + offset * step;
+                    let buffered = if pass { (b_slot, b_row) } else { (NULL_REF, 0) };
                     refs.write((s_slot, s_start + offset), buffered);
                     refs.len += (pass || outer) as usize;
+                    if full && own_buffered {
+                        refs.write((NULL_REF, 0), (b_slot, b_row));
+                        refs.len += !pass as usize;
+                    }
                 }
+                if full && !own_buffered && passed == 0 {
+                    refs.write((NULL_REF, 0), (b_slot, b_start));
+                    refs.len += 1;
+                }
+            }
+            if OUTER && track.buffered == GROUP_TRACKER && passed > 0 {
+                let group = self.group_passed.as_mut().expect("a tracked key group");
+                let base = track.buffered_offset;
+                if run.streamed_len == 1 {
+                    let offset = passing.offset() + pos;
+                    or_bits(&mut group.passed, base, passing, offset, run.len());
+                } else {
+                    set_bits(&mut group.passed, base..base + 1);
+                }
+                let memory = Arc::clone(&self.memory);
+                group.reserve(&memory);
+            }
+            if OUTER {
+                pos += run.len();
             }
         }
         for &(_, extra) in extras {
             refs.push_extra(extra);
         }
+        debug_assert_eq!(small_group, 0, "a small group's runs are filtered together");
         let result = self.push_output_refs(pending, &refs);
         self.refs = refs;
         result
