@@ -76,7 +76,7 @@ pub(super) struct PairFilter {
 
 /// No rows to track.
 pub(super) const NO_TRACKER: u32 = u32::MAX;
-/// The run holds every pair of its streamed rows.
+/// The run holds every pair of its rows on that side.
 pub(super) const ROWS_COMPLETE: u32 = u32::MAX - 1;
 /// The buffered rows of the key group the join holds, by their position in the group.
 pub(super) const GROUP_TRACKER: u32 = u32::MAX - 2;
@@ -86,10 +86,11 @@ pub(super) const GROUP_TRACKER: u32 = u32::MAX - 2;
 pub(super) struct Track {
     /// [`ROWS_COMPLETE`], a tracker of the streamed rows, or [`NO_TRACKER`].
     pub streamed: u32,
-    /// [`GROUP_TRACKER`], a tracker of the buffered rows, or [`NO_TRACKER`].
+    /// [`ROWS_COMPLETE`], [`GROUP_TRACKER`], a tracker of the buffered rows, or [`NO_TRACKER`].
     pub buffered: u32,
-    /// The position of the run's first buffered row among the rows of its buffered tracker.
-    pub buffered_offset: u32,
+    /// The position of the run's first buffered row among the rows of its buffered tracker. A key
+    /// group can hold more than `u32::MAX` buffered rows.
+    pub buffered_offset: usize,
 }
 
 impl Track {

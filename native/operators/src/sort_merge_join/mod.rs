@@ -26,7 +26,9 @@
 //!   spills: when a reservation fails, the group's batches are written to disk and read back
 //!   once per streamed batch that joins with them,
 //! - the output in progress and, with a filter, the pairs waiting for it: each at most one output
-//!   batch of runs or row references, and a bounded number of input batches they keep alive.
+//!   batch of runs or row references, and a bounded number of input batches they keep alive,
+//! - in a full join with a filter, one bit per buffered row of the key group, which marks the rows
+//!   that passed with some pair.
 //!
 //! Every input batch is reserved before the join keeps it and released when the last reference
 //! to it is dropped, so the reservation follows what is held rather than an estimate.

@@ -1055,14 +1055,19 @@ async fn filtered_projection_matches_projected_join() -> Result<()> {
 
 /// Key groups that spill under small pools, joined with a filter and a projection that leaves
 /// out the filter's columns. A full join reads a spilled group back to output the group's rows
-/// that no pair passed with. The projection keeps the string keys of both sides, so that the
-/// groups of the left side, which a right join holds, outgrow the pool too.
+/// that no pair passed with, an output batch at a time. The projection keeps the string keys of
+/// both sides, so that the groups of the left side, which a right join holds, outgrow the pool
+/// too. The large group is read back while the output still holds batches of it, and no join
+/// holds more than twice the pool.
 #[tokio::test]
 async fn filtered_matches_datafusion_under_small_pools() -> Result<()> {
     let projection = [0, 1, 3, 4];
+    let pool_size = 64 * 1024;
     let mut spilled = std::collections::HashSet::new();
-    for seed in 0..8 {
-        let case = small_pool_case(seed);
+    let cases = (0..8)
+        .map(|seed| (format!("seed {seed}"), small_pool_case(seed)))
+        .chain([("one large key group".to_string(), one_large_key_group())]);
+    for (seed, case) in cases {
         for (name, filter) in filters() {
             for join_type in FILTERED_JOIN_TYPES {
                 let expected = project_rows(
@@ -1070,18 +1075,18 @@ async fn filtered_matches_datafusion_under_small_pools() -> Result<()> {
                     &projection,
                 );
                 for batch_size in [64, 1024] {
-                    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024));
+                    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(pool_size));
                     let ctx = context(batch_size, Some(Arc::clone(&pool)));
                     let (actual, join) =
                         run_comet(&case, join_type, Some(&filter), Some(&projection), ctx).await?;
-                    assert_eq!(
-                        sorted_rows(&actual),
-                        expected,
-                        "seed {seed} {join_type} filter {name} batch_size {batch_size}"
-                    );
+                    let label = format!("{seed} {join_type} filter {name} batch_size {batch_size}");
+                    assert_eq!(sorted_rows(&actual), expected, "{label}");
                     drop(actual);
-                    assert_eq!(pool.reserved(), 0, "seed {seed} {join_type} filter {name}");
-                    if join.metrics().unwrap().spill_count().unwrap_or(0) > 0 {
+                    assert_eq!(pool.reserved(), 0, "{label}");
+                    let metrics = join.metrics().unwrap();
+                    let peak = metrics.sum_by_name("peak_mem_used").unwrap().as_usize();
+                    assert!(peak <= 2 * pool_size, "{label}: peak of {peak} bytes");
+                    if metrics.spill_count().unwrap_or(0) > 0 {
                         spilled.insert(join_type);
                     }
                 }
@@ -1094,6 +1099,34 @@ async fn filtered_matches_datafusion_under_small_pools() -> Result<()> {
             "no filtered {join_type} join spilled"
         );
     }
+    Ok(())
+}
+
+/// A left join outputs the streamed rows whose pairs all fail with nulls, and does not keep the
+/// buffered batches of those pairs alive: one streamed row matches one row of each buffered batch.
+#[tokio::test]
+async fn left_join_drops_batches_whose_pairs_all_failed() -> Result<()> {
+    let keys: Vec<i32> = (0..64 * 1024).collect();
+    let one_a_batch: Vec<i32> = (0..64).map(|b| b * 1024).collect();
+    let case = Case {
+        left: vec![batch_of_keys("l", &one_a_batch)],
+        right: keys.chunks(1024).map(|k| batch_of_keys("r", k)).collect(),
+        num_keys: 1,
+        key_cols: None,
+    };
+    let (_, filter) = filters().into_iter().find(|f| f.0 == "false").unwrap();
+    let ctx = context(8192, None);
+    let (out, join) = run_comet(&case, JoinType::Left, Some(&filter), None, ctx).await?;
+    assert_eq!(out.iter().map(|b| b.num_rows()).sum::<usize>(), 64);
+    let peak = join
+        .metrics()
+        .unwrap()
+        .sum_by_name("peak_mem_used")
+        .unwrap()
+        .as_usize();
+    // The eight batches the pending pairs keep, the current one and room for the keys.
+    let batches = peak / case.right[0].get_array_memory_size();
+    assert!(batches <= 10, "peak of {batches} buffered batches");
     Ok(())
 }
 

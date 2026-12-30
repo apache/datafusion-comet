@@ -20,6 +20,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use arrow::array::RecordBatch;
+use arrow::buffer::BooleanBuffer;
 use arrow::compute::{concat_batches, SortOptions};
 use arrow::datatypes::SchemaRef;
 use datafusion::common::config::SpillCompression;
@@ -221,6 +222,19 @@ struct KeyGroup {
     chunks: Vec<(Arc<HeldBatch>, Range<usize>)>,
     chunk_rows: usize,
     spill: GroupSpill,
+    /// Set while an ended group of a full join with a filter outputs its rows that no pair passed
+    /// with.
+    failed: Option<FailedRows>,
+}
+
+/// The rows of an ended key group that no pair passed with, output an output batch at a time.
+struct FailedRows {
+    /// Which rows passed, by their position in the group, and its reservation.
+    passed: (BooleanBuffer, Option<Tracked>),
+    spill_reader: SpillReader,
+    chunks: std::vec::IntoIter<(Arc<HeldBatch>, Range<usize>)>,
+    /// The position in the group of the next batch's first row.
+    offset: usize,
 }
 
 impl KeyGroup {
@@ -229,6 +243,7 @@ impl KeyGroup {
         self.chunks.clear();
         self.chunk_rows = 0;
         self.spill = GroupSpill::default();
+        self.failed = None;
     }
 
     fn is_single_chunk(&self) -> bool {
@@ -495,7 +510,9 @@ impl JoinState {
         }
         if !self.ensure_batch(Side::Streamed).await? {
             if self.emits_unmatched_buffered() {
-                self.end_group()?;
+                if !self.try_end_group()? {
+                    return Ok(());
+                }
                 while self.ensure_batch(Side::Buffered).await? {
                     let b = Arc::clone(self.buffered.current().expect("buffered batch"));
                     let rows = self.buffered.pos..b.num_rows();
@@ -546,7 +563,11 @@ impl JoinState {
                         i = end;
                         continue;
                     }
-                    None => self.end_group()?,
+                    None => {
+                        if !self.try_end_group()? {
+                            break None;
+                        }
+                    }
                 }
             }
 
@@ -634,6 +655,13 @@ impl JoinState {
                         Pairing::Pairs if j - k == 1 => {
                             self.output.push_pairs(&s.held, i..e, &b.held, k..j)?
                         }
+                        // One push per row of the shorter side, so that the runs are long. Only the
+                        // key order is reported, so the pairs of a key may come in either order.
+                        Pairing::Pairs if j - k < e - i => {
+                            for r in k..j {
+                                self.output.push_pairs(&s.held, i..e, &b.held, r..r + 1)?;
+                            }
+                        }
                         Pairing::Pairs => {
                             for r in i..e {
                                 self.output.push_pairs(&s.held, r..r + 1, &b.held, k..j)?;
@@ -651,7 +679,9 @@ impl JoinState {
     }
 
     /// Pairs every one of `streamed_rows` with every one of `buffered_rows`, all the rows of their
-    /// key on both sides, in an outer join with a filter.
+    /// key on both sides, in an outer join with a filter. With one row on either side the pairs
+    /// are one run, which decides the rows of both sides as it is filtered, so a full join tracks
+    /// its buffered rows only for groups with several rows on both sides.
     // Out of line, so that the merge loop of the other joins stays small.
     #[inline(never)]
     fn push_whole_group(
@@ -661,11 +691,13 @@ impl JoinState {
         buffered: &Arc<HeldBatch>,
         buffered_rows: Range<usize>,
     ) -> Result<()> {
-        let buffered_tracker = if self.output.tracks_buffered() {
+        let buffered_tracker = if !self.output.tracks_buffered() {
+            NO_TRACKER
+        } else if streamed_rows.len() == 1 || buffered_rows.len() == 1 {
+            ROWS_COMPLETE
+        } else {
             self.output
                 .start_tracker(Side::Buffered, buffered, buffered_rows.clone())
-        } else {
-            NO_TRACKER
         };
         let track = Track {
             streamed: ROWS_COMPLETE,
@@ -674,54 +706,67 @@ impl JoinState {
         };
         self.output
             .push_tracked_pairs(streamed, streamed_rows, buffered, buffered_rows, track)?;
-        if buffered_tracker != NO_TRACKER {
+        if !matches!(buffered_tracker, NO_TRACKER | ROWS_COMPLETE) {
             self.output.end_tracker(buffered_tracker)?;
         }
         Ok(())
     }
 
     /// Ends the key group, first outputting, in a full join with a filter, the group's rows that
-    /// no pair passed with.
-    fn end_group(&mut self) -> Result<()> {
-        if self.output.tracks_buffered() {
-            self.push_failed_group_rows()?;
+    /// no pair passed with. Returns false if an output batch is ready first: the group then stays,
+    /// and the next call goes on with its rows.
+    fn try_end_group(&mut self) -> Result<bool> {
+        if self.output.tracks_buffered() && !self.push_failed_group_rows()? {
+            return Ok(false);
         }
         self.group.clear();
-        Ok(())
+        Ok(true)
     }
 
     /// Outputs, with nulls, the rows of the key group of a full join with a filter that no pair
-    /// passed with, read back if the group has spilled.
+    /// passed with, read back if the group has spilled. It pauses, returning false, whenever an
+    /// output batch is ready, so that a group larger than the pool does not pile up in the output.
     #[inline(never)]
-    fn push_failed_group_rows(&mut self) -> Result<()> {
+    fn push_failed_group_rows(&mut self) -> Result<bool> {
         if let Some(passed) = self.output.finish_group()? {
-            let mut offset = 0;
             self.group.spill.finish(&self.spill_metrics)?;
-            let mut reader = SpillReader::default();
-            while let Some(batch) = reader.next(&self.group.spill)? {
-                let n = batch.num_rows();
-                // The output holds at most a bounded number of these batches until it flushes.
-                let tracked = self
-                    .memory
-                    .track_infallible(get_record_batch_memory_size(&batch));
-                let held = Arc::new(HeldBatch {
-                    batch,
-                    _tracked: tracked,
-                });
-                for range in unset_ranges(&passed, offset, n) {
-                    self.output.push_buffered(&held, range)?;
-                }
-                offset += n;
-            }
-            for (batch, rows) in &self.group.chunks {
-                for range in unset_ranges(&passed, offset, rows.len()) {
-                    let failed = rows.start + range.start..rows.start + range.end;
-                    self.output.push_buffered(batch, failed)?;
-                }
-                offset += rows.len();
-            }
+            self.group.failed = Some(FailedRows {
+                passed,
+                spill_reader: SpillReader::default(),
+                chunks: std::mem::take(&mut self.group.chunks).into_iter(),
+                offset: 0,
+            });
         }
-        Ok(())
+        while let Some(failed) = &mut self.group.failed {
+            if self.output.has_ready() {
+                return Ok(false);
+            }
+            let (held, rows) = match failed.spill_reader.next(&self.group.spill)? {
+                Some(batch) => {
+                    // The output holds at most a bounded number of these batches until it
+                    // flushes.
+                    let tracked = self
+                        .memory
+                        .track_infallible(get_record_batch_memory_size(&batch));
+                    let rows = 0..batch.num_rows();
+                    let held = HeldBatch {
+                        batch,
+                        _tracked: tracked,
+                    };
+                    (Arc::new(held), rows)
+                }
+                None => match failed.chunks.next() {
+                    Some(chunk) => chunk,
+                    None => break,
+                },
+            };
+            for range in unset_ranges(&failed.passed.0, failed.offset, rows.len()) {
+                let range = rows.start + range.start..rows.start + range.end;
+                self.output.push_buffered(&held, range)?;
+            }
+            failed.offset += rows.len();
+        }
+        Ok(true)
     }
 
     /// The tracking of pairs with the key group's buffered rows from `offset` on, for pushes that
@@ -734,7 +779,7 @@ impl JoinState {
             } else {
                 NO_TRACKER
             },
-            buffered_offset: offset as u32,
+            buffered_offset: offset,
         }
     }
 
@@ -812,6 +857,13 @@ impl JoinState {
                 }
                 if range.len() == 1 {
                     return self.output.push_pairs(streamed, rows, &chunk, range);
+                }
+                if range.len() < rows.len() {
+                    for r in range {
+                        self.output
+                            .push_pairs(streamed, rows.clone(), &chunk, r..r + 1)?;
+                    }
+                    return Ok(());
                 }
                 for r in rows {
                     self.output
@@ -915,15 +967,16 @@ impl JoinState {
                 let bytes = get_record_batch_memory_size(&batch);
                 let tracked = match self.memory.try_track(bytes) {
                     Ok(t) => Ok(t),
-                    // Spilling the group's in-memory rows appends them to the files being read,
-                    // and they are read back after these.
-                    Err(_) if !self.group.chunks.is_empty() => {
+                    // The output and the pending pairs may keep earlier batches of the group
+                    // alive, which a flush gives back. Spilling the group's in-memory rows
+                    // appends them to the files being read, and they are read back after these.
+                    Err(_) => {
                         self.output.flush()?;
-                        self.spill_group()?;
-                        self.group.spill.finish(&self.spill_metrics)?;
+                        if self.spill_group()? {
+                            self.group.spill.finish(&self.spill_metrics)?;
+                        }
                         self.memory.try_track(bytes)
                     }
-                    Err(e) => Err(e),
                 }
                 .map_err(|e| e.context("reading back a spilled sort-merge join key group"))?;
                 let rows = 0..batch.num_rows();

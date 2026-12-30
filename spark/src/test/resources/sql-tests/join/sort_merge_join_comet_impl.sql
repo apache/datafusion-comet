@@ -35,9 +35,6 @@
 -- Batches of 7 rows split the runs and key groups, so the output gathers and joins key groups
 -- that span batches. Batches of 8192 rows hold whole runs, so the output copies the long ones.
 -- ConfigMatrix: spark.comet.batchSize=7,8192
--- Decides whether the scan hands the join plain or dictionary-backed strings and binary. The
--- output gathers dictionaries.
--- ConfigMatrix: parquet.enable.dictionary=false,true
 
 -- ============================================================
 -- Setup

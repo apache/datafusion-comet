@@ -157,6 +157,13 @@ fn inputs() -> Vec<Inputs> {
             left: batches("l", (0..N).map(|i| i / 4).collect(), true),
             right: batches("r", (0..N / 4).collect(), true),
         },
+        // 256 streamed rows and 4 buffered rows per key, as when events join the few versions of
+        // their entity: one run per buffered row is 64 times longer than one per streamed row.
+        Inputs {
+            name: "x256_to_x4",
+            left: batches("l", (0..N / 4).map(|i| i / 256).collect(), false),
+            right: batches("r", (0..N / 256).map(|i| i / 4).collect(), false),
+        },
         // Every key has 100 rows on each side, so each streamed row pairs with a run of 100
         // buffered rows.
         Inputs {
@@ -437,6 +444,26 @@ fn filtered_cases() -> Vec<FilteredCase> {
             100,
             0,
         ),
+        // Many small key groups share one set of pending pairs: one row a side decides both sides
+        // in its run, and two rows a side track the buffered rows.
+        one_to_one("one_to_one_half_full", JoinType::Full, 0),
+        keyed_case(
+            "two_to_two_half_full",
+            JoinType::Full,
+            (0..N).map(|i| i / 2).collect(),
+            (0..N).map(|i| i / 2).collect(),
+            1000,
+            0,
+        ),
+        // 256 streamed rows and 4 buffered rows per key.
+        keyed_case(
+            "x256_to_x4_half",
+            JoinType::Inner,
+            (0..N).map(|i| i / 256).collect(),
+            (0..N / 64).map(|i| i / 4).collect(),
+            1000,
+            0,
+        ),
     ]
 }
 
@@ -560,6 +587,7 @@ fn criterion_benchmark(c: &mut Criterion) {
         ("sparse_pk_fk_x4", &[JoinType::Inner]),
         ("string_key_fk_pk_x4", &[JoinType::Inner]),
         ("many_to_many_x100", &[JoinType::Inner, JoinType::Full]),
+        ("x256_to_x4", &[JoinType::Inner]),
         ("group_spans_small_batches", &[JoinType::Inner]),
     ];
     let all = inputs();

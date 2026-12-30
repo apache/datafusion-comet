@@ -39,6 +39,7 @@ use arrow::buffer::{BooleanBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::compute::{concat, interleave, take};
 use arrow::datatypes::{ArrowNativeType, ArrowPrimitiveType, DataType, SchemaRef};
 use arrow::util::bit_iterator::BitSliceIterator;
+use arrow::util::bit_util::{apply_bitwise_binary_op, apply_bitwise_unary_op};
 use datafusion::common::{exec_err, Result};
 use datafusion::physical_plan::spill::get_record_batch_memory_size;
 
@@ -849,8 +850,27 @@ pub(super) struct OutputBuilder {
     next_tracker: u32,
     /// The buffered rows of the key group, by their position in the group, that passed with some
     /// pair (a full join with a filter).
-    group_passed: Option<BooleanBufferBuilder>,
+    group_passed: Option<GroupBits>,
     refs: PassingRefs,
+}
+
+/// One bit per buffered row of the key group, which grows with the group, and its reservation.
+struct GroupBits {
+    passed: BooleanBufferBuilder,
+    tracked: Option<Tracked>,
+    reserved: usize,
+}
+
+impl GroupBits {
+    /// Reserves the bits' capacity once it outgrows the reservation. The buffer doubles, so this
+    /// reserves a few times per group.
+    fn reserve(&mut self, memory: &Arc<MemTracker>) {
+        let bytes = self.passed.capacity() / 8;
+        if bytes > self.reserved {
+            self.tracked = Some(memory.track_infallible(bytes));
+            self.reserved = bytes;
+        }
+    }
 }
 
 /// The slot of a reference to no row in [`PassingRefs`], whose slot maps send it to `NULL_SLOT`.
@@ -953,9 +973,29 @@ fn set_bits(bits: &mut BooleanBufferBuilder, range: Range<usize>) {
     if bits.len() < range.end {
         bits.append_n(range.end - bits.len(), false);
     }
-    for i in range {
-        bits.set_bit(i, true);
+    apply_bitwise_unary_op(bits.as_slice_mut(), range.start, range.len(), |_| u64::MAX);
+}
+
+/// Sets the bits of `into` from `at` on whose bit of the `len` bits of `passing` from `offset` is
+/// set, a word at a time, growing `into` as needed.
+fn or_bits(
+    into: &mut BooleanBufferBuilder,
+    at: usize,
+    passing: &BooleanBuffer,
+    offset: usize,
+    len: usize,
+) {
+    if into.len() < at + len {
+        into.append_n(at + len - into.len(), false);
     }
+    apply_bitwise_binary_op(
+        into.as_slice_mut(),
+        at,
+        passing.values(),
+        offset,
+        len,
+        |a, b| a | b,
+    );
 }
 
 /// The ranges of `0..len` whose bits in `bits` from `offset` on are unset. Bits past the end of
@@ -1069,18 +1109,25 @@ impl OutputBuilder {
     pub fn start_group(&mut self) {
         if self.tracks_buffered() {
             debug_assert!(self.group_passed.is_none(), "the last key group has ended");
-            self.group_passed = Some(BooleanBufferBuilder::new(0));
+            self.group_passed = Some(GroupBits {
+                passed: BooleanBufferBuilder::new(0),
+                tracked: None,
+                reserved: 0,
+            });
         }
     }
 
     /// Filters the pending pairs, and returns which buffered rows of the key group passed with
-    /// some pair, by position in the group, if the join tracks them.
-    pub fn finish_group(&mut self) -> Result<Option<BooleanBuffer>> {
+    /// some pair, by position in the group, if the join tracks them, with their reservation.
+    pub fn finish_group(&mut self) -> Result<Option<(BooleanBuffer, Option<Tracked>)>> {
         if self.group_passed.is_none() {
             return Ok(None);
         }
         self.apply_filter()?;
-        Ok(self.group_passed.take().map(|mut passed| passed.finish()))
+        Ok(self
+            .group_passed
+            .take()
+            .map(|mut bits| (bits.passed.finish(), bits.tracked)))
     }
 
     /// The rows in progress. Every push extends both sides by the same rows.
@@ -1440,24 +1487,41 @@ impl OutputBuilder {
             if one_streamed_row {
                 tracker.passed.set_bit(base, true);
             } else {
-                for (a, e) in slices() {
-                    set_bits(&mut tracker.passed, base + a..base + e);
-                }
+                or_bits(&mut tracker.passed, base, passing, offset, len);
             }
         }
-        if track.buffered != NO_TRACKER && num_passing > 0 {
-            let base = track.buffered_offset as usize;
+        if track.buffered == ROWS_COMPLETE {
+            // The run holds every pair of its buffered rows too.
+            if num_passing == 0 {
+                self.push_buffered_rows(buffered, run.rows(0..len).1)?;
+            } else if one_streamed_row && num_passing < len {
+                // Each of the buffered rows has the one streamed row as its only pair.
+                for range in unset_ranges(passing, start, len) {
+                    self.push_buffered_rows(buffered, run.rows(range).1)?;
+                }
+            }
+        } else if track.buffered != NO_TRACKER && num_passing > 0 {
+            let base = track.buffered_offset;
             let passed = if track.buffered == GROUP_TRACKER {
-                self.group_passed.as_mut().expect("a tracked key group")
+                &mut self
+                    .group_passed
+                    .as_mut()
+                    .expect("a tracked key group")
+                    .passed
             } else {
                 &mut self.tracker_mut(track.buffered).passed
             };
             if one_streamed_row {
-                for (a, e) in slices() {
-                    set_bits(passed, base + a..base + e);
-                }
+                or_bits(passed, base, passing, offset, len);
             } else {
                 set_bits(passed, base..base + 1);
+            }
+            if track.buffered == GROUP_TRACKER {
+                let memory = Arc::clone(&self.memory);
+                self.group_passed
+                    .as_mut()
+                    .expect("a tracked key group")
+                    .reserve(&memory);
             }
         }
         Ok(())
@@ -1563,45 +1627,61 @@ impl OutputBuilder {
             if self.is_full() {
                 self.flush_output()?;
             }
-            let (streamed_map, buffered_map) = match self.output_slots(pending) {
-                Some(maps) => maps,
-                None => {
-                    self.flush_output()?;
-                    self.output_slots(pending)
-                        .expect("empty output has free slots")
-                }
-            };
             let end = refs.len.min(start + self.output_remaining());
-            self.streamed.push_refs(
-                &refs.streamed_slots[start..end],
-                &streamed_map,
-                &refs.streamed_rows[start..end],
-            );
-            self.buffered.as_mut().expect("buffered output").push_refs(
-                &refs.buffered_slots[start..end],
-                &buffered_map,
-                &refs.buffered_rows[start..end],
-            );
+            // The batches these rows refer to, per side. One whose pairs all failed has no row
+            // here, so the output does not keep it alive.
+            let used = [&refs.streamed_slots, &refs.buffered_slots]
+                .map(|slots| slots[start..end].iter().fold(0u32, |used, s| used | 1 << s));
+            let Some((streamed_map, buffered_map)) = self.output_slots(pending, used) else {
+                // An empty output has a slot for every batch of the pending pairs.
+                self.flush_output()?;
+                continue;
+            };
+            let only_nulls = 1 << NULL_REF;
+            if used[0] == only_nulls {
+                self.streamed.push_nulls(end - start);
+            } else {
+                self.streamed.push_refs(
+                    &refs.streamed_slots[start..end],
+                    &streamed_map,
+                    &refs.streamed_rows[start..end],
+                );
+            }
+            let buffered = self.buffered.as_mut().expect("buffered output");
+            if used[1] == only_nulls {
+                buffered.push_nulls(end - start);
+            } else {
+                buffered.push_refs(
+                    &refs.buffered_slots[start..end],
+                    &buffered_map,
+                    &refs.buffered_rows[start..end],
+                );
+            }
             self.flush_if_full()?;
             start = end;
         }
         Ok(())
     }
 
-    /// The output slot of each batch the pending pairs come from, per side, or `None` if the
-    /// output cannot take them all.
+    /// The output slot of each batch of the pending pairs in `used`, a mask of their slots per
+    /// side, or `None` if the output cannot take them all.
     fn output_slots(
         &mut self,
         pending: &PendingPairs,
+        used: [u32; 2],
     ) -> Option<([u32; MAX_SLOTS + 1], [u32; MAX_SLOTS + 1])> {
         let mut streamed = [NULL_SLOT; MAX_SLOTS + 1];
         for (i, batch) in pending.streamed.iter().enumerate() {
-            streamed[i] = self.streamed.slot_of(batch)?;
+            if used[0] & 1 << i != 0 {
+                streamed[i] = self.streamed.slot_of(batch)?;
+            }
         }
         let output = self.buffered.as_mut().expect("buffered output");
         let mut buffered = [NULL_SLOT; MAX_SLOTS + 1];
         for (i, batch) in pending.buffered.iter().enumerate() {
-            buffered[i] = output.slot_of(batch)?;
+            if used[1] & 1 << i != 0 {
+                buffered[i] = output.slot_of(batch)?;
+            }
         }
         Some((streamed, buffered))
     }
