@@ -24,10 +24,10 @@ use crate::parquet::name_fold::fold_schema_names;
 use crate::parquet::parquet_support::{
     object_store_authority, ObjectStoreBackend, SparkParquetOptions,
 };
-use crate::parquet::schema_adapter::SparkPhysicalExprAdapterFactory;
+use crate::parquet::schema_adapter::{spark_read_cast, SparkPhysicalExprAdapterFactory};
 use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::common::parquet_config::DFTimeUnit;
-use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::config::{ParquetOptions, TableParquetOptions};
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::{
@@ -35,17 +35,14 @@ use datafusion::datasource::physical_plan::{
 };
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::object_store::ObjectStoreUrl;
-use datafusion::logical_expr::Operator;
-use datafusion::physical_expr::expressions::{
-    in_list, BinaryExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, Literal,
-};
+use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion::prelude::SessionContext;
 use datafusion::scalar::ScalarValue;
 use datafusion_comet_spark_expr::jvm_udf::JvmScalarUdfExpr;
-use datafusion_comet_spark_expr::{Cast, EvalMode, SparkCastOptions};
+use datafusion_comet_spark_expr::EvalMode;
 use datafusion_datasource::TableSchema;
 use parquet::variant::VariantType;
 use std::collections::HashMap;
@@ -101,120 +98,41 @@ fn is_binary_as_string_read(data_type: &DataType) -> bool {
     data_type == &DataType::Utf8
 }
 
-/// Whether `column`, bound against the required columns followed by the partition columns the
-/// way the planner binds data filters, is a string column that `binary_as_string_read_schema`
-/// reads as Binary.
-fn reads_binary(column: &Column, required_schema: &Schema) -> bool {
-    column.index() < required_schema.fields().len()
-        && is_binary_as_string_read(required_schema.field(column.index()).data_type())
+/// Partition columns follow the file columns and keep their original types.
+fn reads_binary(index: usize, file_schema: &Schema) -> bool {
+    file_schema
+        .fields()
+        .get(index)
+        .is_some_and(|field| is_binary_as_string_read(field.data_type()))
 }
 
-/// Rewrites a data filter for a scan that reads string columns as Binary (see
-/// `binary_as_string_read_schema`). The planner types the filter against the Utf8 output, so each
-/// reference to such a column has to change.
-///
-/// The scan decodes each such column with replacement: a valid value decodes to itself, and an
-/// invalid one to a string containing U+FFFD. So for a literal without U+FFFD, `s = 'lit'` on the
-/// decoded string holds exactly when `s = X'<bytes of lit>'` holds on the raw bytes, and the same
-/// goes for `IN`. `IS [NOT] NULL` holds on both, because decoding keeps nulls. Those compare the
-/// column itself, so a file that doesn't annotate it as a string can still prune on them.
-///
-/// Every other reference becomes `decode(s)`, the expression the scan's projection outputs, so
-/// the filter keeps its meaning. A range has to compare decoded values because decoding can
-/// reorder them: `"a\x80"` sorts below `"aé"` as bytes, but `"a\u{FFFD}"` sorts above it. For a
-/// file that annotates the column as a string, `SparkPhysicalExprAdapter` reduces `decode(s)` to
-/// the column, and the filter prunes as it does with the setting off. For other files it is
-/// opaque to pruning and only filters rows.
+/// Decode the same columns as the projection. The file adapter can then remove the decode
+/// wherever the physical type and predicate allow it.
 fn binary_as_string_pushdown_filter(
     filter: Arc<dyn PhysicalExpr>,
     required_schema: &Schema,
-    filter_read_schema: &Schema,
     parquet_options: &SparkParquetOptions,
 ) -> Result<Arc<dyn PhysicalExpr>, ExecutionError> {
-    let reads_binary = |expr: &Arc<dyn PhysicalExpr>| {
-        expr.downcast_ref::<Column>()
-            .is_some_and(|column| reads_binary(column, required_schema))
-    };
-    // Don't descend into a rewritten node: the column beneath it is already read as intended.
-    let done = |expr: Arc<dyn PhysicalExpr>| Transformed::new(expr, true, TreeNodeRecursion::Jump);
-
-    let rewritten = filter.transform_down(|expr| {
-        if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
-            if binary.op() == &Operator::Eq {
-                let (left, right) = (binary.left(), binary.right());
-                if reads_binary(left) {
-                    if let Some(literal) = binary_literal(right) {
-                        let eq = BinaryExpr::new(Arc::clone(left), Operator::Eq, literal);
-                        return Ok(done(Arc::new(eq)));
-                    }
-                }
-                if reads_binary(right) {
-                    if let Some(literal) = binary_literal(left) {
-                        let eq = BinaryExpr::new(literal, Operator::Eq, Arc::clone(right));
-                        return Ok(done(Arc::new(eq)));
-                    }
-                }
-            }
-        } else if let Some(list) = expr.downcast_ref::<InListExpr>() {
-            if !list.negated() && reads_binary(list.expr()) {
-                if let Some(values) = list.list().iter().map(binary_literal).collect() {
-                    let column = Arc::clone(list.expr());
-                    return Ok(done(in_list(column, values, &false, filter_read_schema)?));
-                }
-            }
-        } else if let Some(is_null) = expr.downcast_ref::<IsNullExpr>() {
-            if reads_binary(is_null.arg()) {
-                return Ok(done(expr));
-            }
-        } else if let Some(is_not_null) = expr.downcast_ref::<IsNotNullExpr>() {
-            if reads_binary(is_not_null.arg()) {
-                return Ok(done(expr));
-            }
-        } else if reads_binary(&expr) {
-            return Ok(done(spark_read_cast(
+    let rewritten = filter.transform(|expr| {
+        if expr
+            .downcast_ref::<Column>()
+            .is_some_and(|column| reads_binary(column.index(), required_schema))
+        {
+            Ok(Transformed::yes(spark_read_cast(
                 expr,
                 &DataType::Utf8,
                 parquet_options,
-            )));
+            )))
+        } else {
+            Ok(Transformed::no(expr))
         }
-        Ok(Transformed::no(expr))
     })?;
     Ok(rewritten.data)
 }
 
-/// The Spark cast a Parquet read applies to turn `child` into `data_type`.
-fn spark_read_cast(
-    child: Arc<dyn PhysicalExpr>,
-    data_type: &DataType,
-    parquet_options: &SparkParquetOptions,
-) -> Arc<dyn PhysicalExpr> {
-    let mut cast_options =
-        SparkCastOptions::new(parquet_options.eval_mode, &parquet_options.timezone);
-    cast_options.allow_cast_unsigned_ints = parquet_options.allow_cast_unsigned_ints;
-    cast_options.is_adapting_schema = true;
-    Arc::new(Cast::new(
-        child,
-        data_type.clone(),
-        cast_options,
-        None,
-        None,
-    ))
-}
-
-/// `expr` as a Binary literal holding the same bytes, if it is a string literal without U+FFFD.
-fn binary_literal(expr: &Arc<dyn PhysicalExpr>) -> Option<Arc<dyn PhysicalExpr>> {
-    match expr.downcast_ref::<Literal>()?.value() {
-        ScalarValue::Utf8(Some(value)) if !value.contains(char::REPLACEMENT_CHARACTER) => {
-            let bytes = value.as_bytes().to_vec();
-            Some(Arc::new(Literal::new(ScalarValue::Binary(Some(bytes)))))
-        }
-        _ => None,
-    }
-}
-
 fn binary_as_string_projection(
     read_schema: &SchemaRef,
-    output_schema: &SchemaRef,
+    base_schema: &Schema,
     projection: Option<&[usize]>,
     parquet_options: &SparkParquetOptions,
 ) -> ProjectionExprs {
@@ -224,14 +142,13 @@ fn binary_as_string_projection(
 
     ProjectionExprs::new(indices.into_iter().map(|index| {
         let read_field = read_schema.field(index);
-        let output_field = output_schema.field(index);
         let child: Arc<dyn PhysicalExpr> = Arc::new(Column::new(read_field.name().as_str(), index));
-        let expr = if read_field.data_type() == output_field.data_type() {
-            child
+        let expr = if reads_binary(index, base_schema) {
+            spark_read_cast(child, &DataType::Utf8, parquet_options)
         } else {
-            spark_read_cast(child, output_field.data_type(), parquet_options)
+            child
         };
-        ProjectionExpr::new(expr, output_field.name())
+        ProjectionExpr::new(expr, read_field.name())
     }))
 }
 
@@ -370,9 +287,6 @@ pub(crate) fn init_datasource_exec(
         .flat_map(|s| s.fields().iter())
         .map(|f| Arc::new(Field::new(f.name(), f.data_type().clone(), f.is_nullable())))
         .collect();
-    let output_table_schema = TableSchema::builder(Arc::clone(&base_schema))
-        .with_table_partition_cols(partition_fields.clone())
-        .build();
     // A scan that projects no string column has nothing to read as Binary, so it keeps the
     // projection-indices path below.
     let binary_as_string = binary_as_string
@@ -386,13 +300,13 @@ pub(crate) fn init_datasource_exec(
         Arc::clone(&base_schema)
     };
     let table_schema = TableSchema::builder(read_base_schema)
-        .with_table_partition_cols(partition_fields.clone())
+        .with_table_partition_cols(partition_fields)
         .build();
 
     let binary_projection = binary_as_string.then(|| {
         binary_as_string_projection(
             table_schema.table_schema(),
-            output_table_schema.table_schema(),
+            &base_schema,
             projection.as_deref(),
             &spark_parquet_options,
         )
@@ -503,23 +417,8 @@ pub(crate) fn init_datasource_exec(
     // does. Filters on other columns are pushed as is.
     let data_filters = match data_filters {
         Some(filters) if binary_as_string => {
-            // The planner binds data filters against the required columns followed by the
-            // partition columns, so a column's index says which field it reads.
-            let filter_read_schema = Schema::new(
-                required_schema
-                    .fields()
-                    .iter()
-                    .map(binary_as_string_read_field)
-                    .chain(partition_fields.iter().cloned())
-                    .collect::<Vec<_>>(),
-            );
             let filters = filters.into_iter().map(|filter| {
-                binary_as_string_pushdown_filter(
-                    filter,
-                    &required_schema,
-                    &filter_read_schema,
-                    &spark_parquet_options,
-                )
+                binary_as_string_pushdown_filter(filter, &required_schema, &spark_parquet_options)
             });
             Some(filters.collect::<Result<Vec<_>, _>>()?)
         }
@@ -708,11 +607,14 @@ mod tests {
     use datafusion::execution::cache::cache_manager::CachedFileMetadataEntry;
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::logical_expr::Operator;
-    use datafusion::physical_expr::expressions::{BinaryExpr, LikeExpr, Literal};
+    use datafusion::physical_expr::expressions::{
+        in_list, BinaryExpr, IsNotNullExpr, IsNullExpr, LikeExpr, Literal,
+    };
     use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
     use datafusion::physical_plan::{displayable, ExecutionPlan};
     use datafusion::prelude::SessionConfig;
     use datafusion_comet_spark_expr::test_common::file_util::get_temp_filename;
+    use datafusion_comet_spark_expr::Cast;
     use futures::StreamExt;
     use object_store::memory::InMemory;
     use object_store::throttle::{ThrottleConfig, ThrottledStore};
@@ -899,6 +801,37 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn binary_as_string_leaves_partition_strings_unchanged() {
+        let base = binary_as_string_required_schema();
+        let table = TableSchema::builder(binary_as_string_read_schema(&base))
+            .with_table_partition_cols(vec![Arc::new(Field::new("p", DataType::Utf8, false))])
+            .build();
+        let options = SparkParquetOptions::new(EvalMode::Legacy, "UTC");
+        let projection =
+            binary_as_string_projection(table.table_schema(), &base, Some(&[2, 1]), &options);
+        assert_eq!(
+            projection.as_ref()[0].expr.downcast_ref::<Column>(),
+            Some(&Column::new("p", 2))
+        );
+        assert!(projection.as_ref()[1].expr.is::<Cast>());
+
+        // Filter indices follow the required file columns, even when the scan drops "a".
+        let required = base.project(&[1]).unwrap();
+        let filter = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("s", 0)),
+            Operator::Eq,
+            Arc::new(Column::new("p", 1)),
+        ));
+        let filter = binary_as_string_pushdown_filter(filter, &required, &options).unwrap();
+        let eq = filter.downcast_ref::<BinaryExpr>().unwrap();
+        assert!(eq.left().is::<Cast>());
+        assert_eq!(
+            eq.right().downcast_ref::<Column>(),
+            Some(&Column::new("p", 1))
+        );
+    }
+
     /// A `binaryAsString` scan that projects no string column has nothing to read as Binary, so
     /// it builds the same plan as with the setting off, with the projection as indices.
     #[test]
@@ -994,6 +927,16 @@ mod tests {
             (
                 "=",
                 compare_s(Operator::Eq, "one"),
+                groups(&[Some("one")]),
+                groups(&[Some("one")]),
+            ),
+            (
+                "literal = column",
+                Arc::new(BinaryExpr::new(
+                    Arc::new(Literal::new(ScalarValue::Utf8(Some("one".to_owned())))),
+                    Operator::Eq,
+                    s(),
+                )),
                 groups(&[Some("one")]),
                 groups(&[Some("one")]),
             ),

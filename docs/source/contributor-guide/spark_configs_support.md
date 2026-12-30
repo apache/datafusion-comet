@@ -189,12 +189,14 @@ If an embedded `ARROW:schema` declares the column as `Utf8`, the scan corrects t
 returns the stored bytes. For encrypted files, the scan rereads the footer with the byte schema
 and preserves the file decryptor when updating the hint.
 
-**Filter pushdown.** While the configuration is enabled, the scan rewrites `=`, `IN` and
-`IS [NOT] NULL` on a top-level string column to compare raw bytes, so `value = 'one'` becomes
-`value = X'6F6E65'`. A valid value decodes to itself, and a malformed one to a string containing
-`U+FFFD`, so for a literal without `U+FFFD` the rewritten filter keeps exactly the rows the
-original keeps. Other filters on these columns compare the decoded value, because decoding can
-reorder values: `"a\x80"` sorts below `"aé"` as bytes, but `"a\uFFFD"` sorts above it. That covers
+**Filter pushdown.** With the configuration enabled, the scan decodes top-level string columns
+in filters just as it does in the projection. For each file where arrow-rs reads the column as
+`Binary`, the expression adapter can compare raw bytes for `=`, `IN` and `IS [NOT] NULL`.
+For example, it rewrites `value = 'one'` to `value = X'6F6E65'`. A valid value decodes to itself,
+and a malformed one to a string containing `U+FFFD`, so for a literal without `U+FFFD` the
+rewritten filter keeps exactly the rows the original keeps. Other filters on these columns
+compare the decoded value because decoding can reorder values. For example, `"a\x80"` sorts
+below `"aé"` as bytes, but `"a\uFFFD"` sorts above it. Those filters include
 ranges, `LIKE`, function calls and literals containing `U+FFFD`. They filter rows when
 `spark.comet.parquet.rowFilterPushdown.enabled` is on, but cannot use the column's statistics for
 pruning when arrow-rs reads it as `Binary`. For example, arrow-rs maps Parquet `ENUM` to `Binary`,

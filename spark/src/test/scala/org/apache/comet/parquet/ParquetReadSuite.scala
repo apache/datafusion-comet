@@ -426,6 +426,30 @@ abstract class ParquetReadSuite extends CometTestBase {
     }
   }
 
+  test("binaryAsString reports the requested string type when reading INT32") {
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      Seq(1).toDF("value").write.parquet(path)
+      withSQLConf(
+        SQLConf.PARQUET_BINARY_AS_STRING.key -> "true",
+        CometConf.COMET_PARQUET_ROW_FILTER_PUSHDOWN_ENABLED.key -> "false") {
+        val df = spark.read.schema("value string").parquet(path)
+        assert(collect(df.queryExecution.executedPlan) { case _: CometNativeScanExec =>
+          true
+        }.nonEmpty)
+        val (sparkError, cometError) = checkSparkAnswerMaybeThrows(df)
+        Seq("Spark" -> sparkError, "Comet" -> cometError).foreach { case (engine, error) =>
+          val chain = error.toSeq.flatMap(causeChain)
+          val mismatch = chain
+            .collectFirst { case e: SchemaColumnConvertNotSupportedException => e }
+            .getOrElse(fail(s"$engine: ${chain.mkString("\n")}"))
+          assert(mismatch.getPhysicalType == "INT32", engine)
+          assert(mismatch.getLogicalType == "string", engine)
+        }
+      }
+    }
+  }
+
   test("binaryAsString preserves fixed-length binary conversion errors") {
     withTempDir { dir =>
       val path = new Path(dir.toURI.toString, "fixed.parquet")

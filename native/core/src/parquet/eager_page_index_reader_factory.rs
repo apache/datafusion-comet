@@ -73,8 +73,8 @@
 //! identical.
 //!
 //! Conversion checks also use the raw footer to preserve legacy LIST clipping failures and to see
-//! which leaves the file declares `TIMESTAMP(NANOS)`. With row filters enabled, or for a file with
-//! a `TIMESTAMP(NANOS)` leaf even without them, a deferred conversion failure is raised on the
+//! which leaves the file declares `TIMESTAMP(NANOS)`. With row filters, string columns read as
+//! binary, or a `TIMESTAMP(NANOS)` leaf, a deferred conversion failure is raised on the
 //! first data-page request. Footer, Bloom-filter and page-index reads still proceed, so format
 //! pruning can discard a file without decoding it, but row selection cannot hide the failure.
 //!
@@ -784,16 +784,12 @@ impl AsyncFileReader for EagerPageIndexReader {
             {
                 let file = metadata.file_metadata();
                 let columns = file.schema_descr().columns();
-                // Only this check sees the Parquet type of a nanosecond timestamp leaf, so a
-                // `TIMESTAMP(NANOS)` rejection is deferred from here even without row filters.
-                let has_nanos = columns.iter().any(is_nanos_timestamp);
-                let check_fixed_binary = conversion_options.binary_as_string
-                    && columns
-                        .iter()
-                        .any(|column| column.physical_type() == PhysicalType::FIXED_LEN_BYTE_ARRAY);
-                let needs_check = *row_filters
-                    || check_fixed_binary
-                    || has_nanos
+                // The adapter sees the intermediate Binary type for binaryAsString and loses
+                // the Parquet time unit for TIMESTAMP(NANOS). Report the original types here.
+                let defer_rejection = *row_filters
+                    || conversion_options.binary_as_string
+                    || columns.iter().any(is_nanos_timestamp);
+                let needs_check = defer_rejection
                     || columns.iter().any(|column| {
                         column.self_type().get_basic_info().repetition()
                             == parquet::basic::Repetition::REPEATED
@@ -810,7 +806,7 @@ impl AsyncFileReader for EagerPageIndexReader {
                     conversion_options.clone(),
                 )
                 .map_err(to_parquet_error)?;
-                if *row_filters || check_fixed_binary || has_nanos {
+                if defer_rejection {
                     if let Some(rejection) = &rejection {
                         self.deferred_rejections.lock().unwrap().insert(
                             object_meta.location.clone(),

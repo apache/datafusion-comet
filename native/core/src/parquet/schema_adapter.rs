@@ -861,22 +861,43 @@ fn check_decoded_field_names(data_type: &DataType) -> DataFusionResult<()> {
     Ok(())
 }
 
-/// A Binary literal `expr` as a literal of `data_type` holding the same bytes, or `None` when it
-/// isn't a non-null Binary literal or its bytes aren't valid UTF-8 for a string type.
-fn binary_literal_as(
+/// Invalid bytes decode to strings containing U+FFFD, so only literals without it can
+/// match exactly the same rows before and after decoding.
+fn file_literal(
     expr: &Arc<dyn PhysicalExpr>,
     data_type: &DataType,
 ) -> Option<Arc<dyn PhysicalExpr>> {
-    let ScalarValue::Binary(Some(bytes)) = expr.downcast_ref::<Literal>()?.value() else {
+    let literal = expr.downcast_ref::<Literal>()?.value();
+    let ScalarValue::Utf8(Some(value)) = literal else {
         return None;
     };
+    if value.contains(char::REPLACEMENT_CHARACTER) {
+        return None;
+    }
     let value = match data_type {
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
-            ScalarValue::Utf8(Some(String::from_utf8(bytes.clone()).ok()?))
-        }
-        _ => ScalarValue::Binary(Some(bytes.clone())),
+        DataType::Binary => ScalarValue::Binary(Some(value.as_bytes().to_vec())),
+        _ => literal.cast_to(data_type).ok()?,
     };
-    Some(Arc::new(Literal::new(value.cast_to(data_type).ok()?)))
+    Some(Arc::new(Literal::new(value)))
+}
+
+/// The Spark cast a Parquet read applies to turn `child` into `data_type`.
+pub(super) fn spark_read_cast(
+    child: Arc<dyn PhysicalExpr>,
+    data_type: &DataType,
+    parquet_options: &SparkParquetOptions,
+) -> Arc<dyn PhysicalExpr> {
+    let mut cast_options =
+        SparkCastOptions::new(parquet_options.eval_mode, &parquet_options.timezone);
+    cast_options.allow_cast_unsigned_ints = parquet_options.allow_cast_unsigned_ints;
+    cast_options.is_adapting_schema = true;
+    Arc::new(Cast::new(
+        child,
+        data_type.clone(),
+        cast_options,
+        None,
+        None,
+    ))
 }
 
 /// Check an expression before it can decode its entire physical subtree.
@@ -1390,76 +1411,78 @@ impl SparkPhysicalExprAdapter {
         .data()
     }
 
-    /// A `binaryAsString` scan reads string columns as Binary and decodes them to strings with a
-    /// Spark cast, in its output projection and in the filters it pushes. Where arrow-rs reads
-    /// the column as Utf8, the default adapter makes that `CAST(CAST(s AS BINARY) AS STRING)`.
-    /// Use the column itself to skip both casts and let filters prune. This preserves the
-    /// setting-off behavior: arrow-rs validates UTF8-annotated columns, but JSON annotations and
-    /// Utf8 `ARROW:schema` hints can still yield unchecked string arrays.
-    /// Equality, IN and null checks can also compare the file column directly because casting
-    /// it to Binary preserves its bytes and nulls.
+    /// The scan decodes every string reference, both in projections and in filters. Working
+    /// bottom up, remove the round trip through Binary for Utf8 files. This includes unchecked
+    /// Utf8 from JSON annotations and embedded Arrow schema hints, as with the setting off.
+    /// On binary files only equality, positive IN and null checks can bypass decoding.
+    /// Decoding can reorder values. "a\x80" sorts below "aé" as bytes but above it as "a\u{FFFD}".
     fn unwrap_binary_read_casts(
         &self,
         expr: Arc<dyn PhysicalExpr>,
     ) -> DataFusionResult<Transformed<Arc<dyn PhysicalExpr>>> {
-        if let Some(cast) = expr.downcast_ref::<Cast>() {
-            if cast.cast_options.is_adapting_schema && cast.data_type == DataType::Utf8 {
-                if let Some((column, DataType::Utf8)) = self.column_cast_to_binary(&cast.child) {
-                    return Ok(Transformed::yes(column));
-                }
-            }
+        if let Some((column, DataType::Utf8)) = self.decoded_column(&expr) {
+            return Ok(Transformed::yes(column));
         } else if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
             if binary.op() == &Operator::Eq {
                 let (left, right) = (binary.left(), binary.right());
-                if let Some((column, data_type)) = self.column_cast_to_binary(left) {
-                    if let Some(literal) = binary_literal_as(right, &data_type) {
+                if let Some((column, data_type)) = self.decoded_column(left) {
+                    if let Some(literal) = file_literal(right, &data_type) {
                         let eq = BinaryExpr::new(column, Operator::Eq, literal);
                         return Ok(Transformed::yes(Arc::new(eq)));
                     }
                 }
-                if let Some((column, data_type)) = self.column_cast_to_binary(right) {
-                    if let Some(literal) = binary_literal_as(left, &data_type) {
+                if let Some((column, data_type)) = self.decoded_column(right) {
+                    if let Some(literal) = file_literal(left, &data_type) {
                         let eq = BinaryExpr::new(literal, Operator::Eq, column);
                         return Ok(Transformed::yes(Arc::new(eq)));
                     }
                 }
             }
         } else if let Some(list) = expr.downcast_ref::<InListExpr>() {
-            if let Some((column, data_type)) = self.column_cast_to_binary(list.expr()) {
-                let values: Option<Vec<_>> = list
-                    .list()
-                    .iter()
-                    .map(|value| binary_literal_as(value, &data_type))
-                    .collect();
-                if let Some(values) = values {
-                    let negated = list.negated();
-                    let list = in_list(column, values, &negated, &self.physical_file_schema)?;
-                    return Ok(Transformed::yes(list));
+            if !list.negated() {
+                if let Some((column, data_type)) = self.decoded_column(list.expr()) {
+                    let values: Option<Vec<_>> = list
+                        .list()
+                        .iter()
+                        .map(|value| file_literal(value, &data_type))
+                        .collect();
+                    if let Some(values) = values {
+                        let list = in_list(column, values, &false, &self.physical_file_schema)?;
+                        return Ok(Transformed::yes(list));
+                    }
                 }
             }
         } else if let Some(is_null) = expr.downcast_ref::<IsNullExpr>() {
-            if let Some((column, _)) = self.column_cast_to_binary(is_null.arg()) {
+            if let Some((column, _)) = self.decoded_column(is_null.arg()) {
                 return Ok(Transformed::yes(Arc::new(IsNullExpr::new(column))));
             }
         } else if let Some(is_not_null) = expr.downcast_ref::<IsNotNullExpr>() {
-            if let Some((column, _)) = self.column_cast_to_binary(is_not_null.arg()) {
+            if let Some((column, _)) = self.decoded_column(is_not_null.arg()) {
                 return Ok(Transformed::yes(Arc::new(IsNotNullExpr::new(column))));
             }
         }
         Ok(Transformed::no(expr))
     }
 
-    /// The column and its file type when `expr` casts a string or binary column to Binary, which
-    /// keeps every value's bytes.
-    fn column_cast_to_binary(
+    /// Match only the scan's decoder and the default adapter's optional cast to Binary.
+    /// Casts in the predicate itself may format the bytes differently.
+    fn decoded_column(
         &self,
         expr: &Arc<dyn PhysicalExpr>,
     ) -> Option<(Arc<dyn PhysicalExpr>, DataType)> {
-        let cast = expr.downcast_ref::<CastExpr>()?;
-        if !cast.has_explicit_metadata() || cast.target_field().data_type() != &DataType::Binary {
+        let decode = expr.downcast_ref::<Cast>()?;
+        if !decode.cast_options.is_adapting_schema || decode.data_type != DataType::Utf8 {
             return None;
         }
-        let column = cast.expr();
+        let column = if let Some(cast) = decode.child.downcast_ref::<CastExpr>() {
+            if !cast.has_explicit_metadata() || cast.target_field().data_type() != &DataType::Binary
+            {
+                return None;
+            }
+            cast.expr()
+        } else {
+            &decode.child
+        };
         column.downcast_ref::<Column>()?;
         let data_type = column.data_type(&self.physical_file_schema).ok()?;
         matches!(
@@ -1467,6 +1490,7 @@ impl SparkPhysicalExprAdapter {
             DataType::Utf8
                 | DataType::LargeUtf8
                 | DataType::Utf8View
+                | DataType::Binary
                 | DataType::LargeBinary
                 | DataType::BinaryView
         )
@@ -1647,25 +1671,10 @@ impl SparkPhysicalExprAdapter {
                 return Ok(Transformed::yes(comet_cast));
             }
 
-            // For simple scalar type casts, use Spark-compatible Cast expression
-            let mut cast_options = SparkCastOptions::new(
-                self.parquet_options.eval_mode,
-                &self.parquet_options.timezone,
-            );
-            cast_options.allow_cast_unsigned_ints = self.parquet_options.allow_cast_unsigned_ints;
-            cast_options.is_adapting_schema = true;
-
-            let spark_cast = Arc::new(Cast::new(
-                child,
-                target_type.clone(),
-                cast_options,
-                None,
-                None,
-            ));
-
+            let spark_cast = spark_read_cast(child, target_type, &self.parquet_options);
             return Ok(Transformed::yes(checked_decoded_expr(
                 physical_type,
-                spark_cast as Arc<dyn PhysicalExpr>,
+                spark_cast,
             )?));
         }
 
@@ -5937,6 +5946,35 @@ pub(crate) mod test {
     }
 
     #[test]
+    fn binary_as_string_matches_equality_literals_to_the_file_type() {
+        let options = SparkParquetOptions::new(EvalMode::Legacy, "UTC");
+        let logical = Arc::new(Schema::new(vec![Field::new("s", DataType::Binary, true)]));
+        let factory = SparkPhysicalExprAdapterFactory::new(options.clone(), None);
+        let decode =
+            super::spark_read_cast(Arc::new(Column::new("s", 0)), &DataType::Utf8, &options);
+        let literal = Arc::new(Literal::new(ScalarValue::Utf8(Some("é".to_string()))));
+        let filter: Arc<dyn PhysicalExpr> =
+            Arc::new(BinaryExpr::new(decode, Operator::Eq, literal));
+        for data_type in [
+            DataType::Utf8,
+            DataType::LargeUtf8,
+            DataType::Utf8View,
+            DataType::Binary,
+            DataType::LargeBinary,
+            DataType::BinaryView,
+        ] {
+            let physical = Arc::new(Schema::new(vec![Field::new("s", data_type.clone(), true)]));
+            let adapter = factory
+                .create(Arc::clone(&logical), Arc::clone(&physical))
+                .unwrap();
+            let adapted = adapter.rewrite(Arc::clone(&filter)).unwrap();
+            let eq = adapted.downcast_ref::<BinaryExpr>().unwrap();
+            assert!(eq.left().is::<Column>(), "{data_type}: {adapted}");
+            assert_eq!(eq.right().data_type(&physical).unwrap(), data_type);
+        }
+    }
+
+    #[test]
     fn binary_as_string_preserves_predicate_casts() {
         use datafusion::physical_expr::expressions::{CastExpr, IsNotNullExpr};
         use datafusion_comet_spark_expr::{BinaryOutputStyle, Cast, SparkCastOptions};
@@ -5986,12 +6024,10 @@ pub(crate) mod test {
             .is::<CastExpr>());
     }
 
-    /// A `binaryAsString` scan reads a column the file annotates as a string as Binary, so the
-    /// default adapter casts the column to Binary in a pushed filter. The adapter compares the
-    /// column with string literals instead, for `NOT IN` as for `IN`. It leaves the filter
-    /// unchanged when a literal is null or isn't valid UTF-8, since no string literal stands for it.
+    /// A predicate on a requested Binary column has no string decoder. Even on a Utf8 file
+    /// the adapter must preserve its binary comparisons, including invalid bytes and nulls.
     #[test]
-    fn binary_filter_on_annotated_string_compares_column_only_for_utf8_literals() {
+    fn binary_filter_on_annotated_string_keeps_binary_literals() {
         use datafusion::physical_expr::expressions::{in_list, InListExpr};
 
         fn s() -> Arc<dyn PhysicalExpr> {
@@ -6028,37 +6064,33 @@ pub(crate) mod test {
         let one = Some(b"one".as_slice());
         let invalid = Some(b"\xff".as_slice());
 
-        // Each case gives whether the rewritten filter compares the column itself, and its result.
         let cases = [
             (
                 "NOT IN",
                 s_in(vec![one], true),
-                true,
                 [Some(false), Some(true), None],
             ),
             (
                 "invalid UTF-8",
                 s_eq(invalid),
-                false,
                 [Some(false), Some(false), None],
             ),
-            ("null", s_eq(None), false, [None, None, None]),
+            ("null", s_eq(None), [None, None, None]),
             (
                 "IN with invalid UTF-8",
                 s_in(vec![one, invalid], false),
-                false,
                 [Some(true), Some(false), None],
             ),
         ];
-        for (name, filter, compares_column, expected) in cases {
+        for (name, filter, expected) in cases {
             let rewritten = adapter.rewrite(filter).unwrap();
             let operand = match rewritten.downcast_ref::<InListExpr>() {
                 Some(list) => list.expr(),
                 None => rewritten.downcast_ref::<BinaryExpr>().unwrap().left(),
             };
             assert_eq!(
-                operand.downcast_ref::<Column>().is_some(),
-                compares_column,
+                operand.data_type(&physical).unwrap(),
+                DataType::Binary,
                 "{name}"
             );
             let result = rewritten.evaluate(&batch).unwrap();
