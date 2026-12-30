@@ -44,6 +44,7 @@ pub struct Correlation {
     name: String,
     signature: Signature,
     null_on_divide_by_zero: bool,
+    null_on_zero_variance: bool,
     zero_divisor: ZeroDivisor,
 }
 
@@ -65,8 +66,15 @@ impl Correlation {
                 Volatility::Immutable,
             ),
             null_on_divide_by_zero,
+            null_on_zero_variance: false,
             zero_divisor: ZeroDivisor::new(eval_mode, expr_id, registry),
         }
+    }
+
+    /// Spark 4.3 returns null when either column has zero variance (SPARK-58213).
+    pub fn with_null_on_zero_variance(mut self, null_on_zero_variance: bool) -> Self {
+        self.null_on_zero_variance = null_on_zero_variance;
+        self
     }
 }
 
@@ -87,10 +95,13 @@ impl AggregateUDFImpl for Correlation {
     }
 
     fn accumulator(&self, _acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        Ok(Box::new(CorrelationAccumulator::try_new(
-            self.null_on_divide_by_zero,
-            self.zero_divisor.clone(),
-        )?))
+        Ok(Box::new(
+            CorrelationAccumulator::try_new(
+                self.null_on_divide_by_zero,
+                self.zero_divisor.clone(),
+            )?
+            .with_null_on_zero_variance(self.null_on_zero_variance),
+        ))
     }
 
     fn state_fields(&self, _args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
@@ -136,10 +147,13 @@ impl AggregateUDFImpl for Correlation {
         &self,
         _args: AccumulatorArgs,
     ) -> Result<Box<dyn GroupsAccumulator>> {
-        Ok(Box::new(CorrelationGroupsAccumulator::new(
-            self.null_on_divide_by_zero,
-            self.zero_divisor.clone(),
-        )))
+        Ok(Box::new(
+            CorrelationGroupsAccumulator::new(
+                self.null_on_divide_by_zero,
+                self.zero_divisor.clone(),
+            )
+            .with_null_on_zero_variance(self.null_on_zero_variance),
+        ))
     }
 }
 
@@ -150,6 +164,7 @@ pub struct CorrelationAccumulator {
     stddev1: StddevAccumulator,
     stddev2: StddevAccumulator,
     null_on_divide_by_zero: bool,
+    null_on_zero_variance: bool,
     zero_divisor: ZeroDivisor,
 }
 
@@ -163,8 +178,14 @@ impl CorrelationAccumulator {
             stddev2: StddevAccumulator::try_new(StatsType::Population, null_on_divide_by_zero)?
                 .with_pearson_update(),
             null_on_divide_by_zero,
+            null_on_zero_variance: false,
             zero_divisor,
         })
+    }
+
+    fn with_null_on_zero_variance(mut self, null_on_zero_variance: bool) -> Self {
+        self.null_on_zero_variance = null_on_zero_variance;
+        self
     }
 }
 
@@ -253,7 +274,11 @@ impl Accumulator for CorrelationAccumulator {
                 return Ok(ScalarValue::Float64(Some(f64::NAN)));
             }
         }
-        let m2_product = self.stddev1.get_m2() * self.stddev2.get_m2();
+        let (m2_1, m2_2) = (self.stddev1.get_m2(), self.stddev2.get_m2());
+        if self.null_on_zero_variance && (m2_1 == 0.0 || m2_2 == 0.0) {
+            return Ok(ScalarValue::Float64(None));
+        }
+        let m2_product = m2_1 * m2_2;
         // The product can underflow even when both moments are nonzero.
         // A zero moment paired with infinity produces NaN, not a zero denominator.
         if m2_product == 0.0 {
@@ -288,6 +313,7 @@ struct CorrelationGroupsAccumulator {
     var1: VarianceGroupsAccumulator,
     var2: VarianceGroupsAccumulator,
     null_on_divide_by_zero: bool,
+    null_on_zero_variance: bool,
     zero_divisor: ZeroDivisor,
 }
 
@@ -305,8 +331,14 @@ impl CorrelationGroupsAccumulator {
             var2: VarianceGroupsAccumulator::new(StatsType::Population, false)
                 .with_pearson_update(),
             null_on_divide_by_zero,
+            null_on_zero_variance: false,
             zero_divisor,
         }
+    }
+
+    fn with_null_on_zero_variance(mut self, null_on_zero_variance: bool) -> Self {
+        self.null_on_zero_variance = null_on_zero_variance;
+        self
     }
 }
 
@@ -424,6 +456,11 @@ impl GroupsAccumulator for CorrelationGroupsAccumulator {
                     values.push(f64::NAN);
                     validity.push(true);
                 }
+                continue;
+            }
+            if self.null_on_zero_variance && (m2_1s[i] == 0.0 || m2_2s[i] == 0.0) {
+                values.push(0.0);
+                validity.push(false);
                 continue;
             }
             // Match Spark's raw-moment product, including overflow, underflow
@@ -713,6 +750,67 @@ mod groups_tests {
                     assert_divide_by_zero(grouped.evaluate(EmitTo::All));
                 } else {
                     assert_eq!(evaluate(&mut grouped), vec![None]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn correlation_null_on_zero_variance() {
+        for (x, y, ansi_error, expected) in [
+            (vec![0.1; 3], vec![0.0, 1.0, 2.0], false, None),
+            (vec![0.0, 1.0, 2.0], vec![0.1; 3], false, None),
+            (vec![0.1; 3], vec![0.1; 3], false, None),
+            (vec![1e200, -1e200], vec![0.1, 0.1], false, None),
+            (vec![f64::NAN, 1.0], vec![0.1, 0.1], false, None),
+            (
+                vec![1.0, 1.0, -1.0, -1.0],
+                vec![1.0, -1.0, 1.0, -1.0],
+                false,
+                Some(0.0),
+            ),
+            // The product underflows, but neither variance is zero.
+            (vec![1e-100, 2e-100], vec![1e-100, 2e-100], true, None),
+            (vec![1.0], vec![2.0], false, Some(f64::NAN)),
+        ] {
+            let rows = x.len();
+            let input: Vec<ArrayRef> = vec![
+                Arc::new(Float64Array::from(x)),
+                Arc::new(Float64Array::from(y)),
+            ];
+            let state = partial_state(&input);
+            for eval_mode in [EvalMode::Legacy, EvalMode::Ansi] {
+                for merge in [false, true] {
+                    let mut scalar =
+                        CorrelationAccumulator::try_new(false, zero_divisor(eval_mode))
+                            .unwrap()
+                            .with_null_on_zero_variance(true);
+                    let mut grouped =
+                        CorrelationGroupsAccumulator::new(false, zero_divisor(eval_mode))
+                            .with_null_on_zero_variance(true);
+                    if merge {
+                        scalar.merge_batch(&state).unwrap();
+                        grouped.merge_batch(&state, &[0], 1).unwrap();
+                    } else {
+                        scalar.update_batch(&input).unwrap();
+                        grouped
+                            .update_batch(&input, &vec![0; rows], None, 1)
+                            .unwrap();
+                    }
+                    if ansi_error && eval_mode == EvalMode::Ansi {
+                        assert_divide_by_zero(scalar.evaluate());
+                        assert_divide_by_zero(grouped.evaluate(EmitTo::All));
+                        continue;
+                    }
+                    let ScalarValue::Float64(scalar) = scalar.evaluate().unwrap() else {
+                        panic!("expected a double correlation");
+                    };
+                    for result in [scalar, evaluate(&mut grouped)[0]] {
+                        match expected {
+                            Some(v) if v.is_nan() => assert!(result.unwrap().is_nan()),
+                            _ => assert_eq!(result, expected),
+                        }
+                    }
                 }
             }
         }

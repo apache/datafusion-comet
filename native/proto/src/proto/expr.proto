@@ -276,6 +276,7 @@ message Correlation {
   // The mode of the division in Spark's `ck / sqrt(xMk * yMk)`. A zero
   // denominator returns null in LEGACY mode and raises DIVIDE_BY_ZERO in ANSI mode.
   EvalMode eval_mode = 5;
+  bool null_on_zero_variance = 6;
 }
 
 // Simple linear regression aggregates (regr_slope, regr_intercept, regr_r2,

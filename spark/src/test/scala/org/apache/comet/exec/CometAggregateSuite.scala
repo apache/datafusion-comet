@@ -44,7 +44,7 @@ import org.apache.spark.sql.types.{ArrayType, DataTypes, StructField, StructType
 
 import org.apache.comet.CometConf
 import org.apache.comet.CometConf.COMET_EXEC_STRICT_FLOATING_POINT
-import org.apache.comet.CometSparkSessionExtensions.{isSpark40Plus, isSpark41Plus, isSpark42Plus}
+import org.apache.comet.CometSparkSessionExtensions.{isSpark40Plus, isSpark41Plus, isSpark42Plus, isSpark43Plus}
 import org.apache.comet.rules.CometExecRule
 import org.apache.comet.serde.{CometCorr, CometRegrR2, ExprOuterClass, SparkFixes}
 import org.apache.comet.testing.{DataGenOptions, FuzzDataGenerator, ParquetGenerator, SchemaGenOptions}
@@ -3700,7 +3700,7 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
       val cases = Seq(
         (Seq(1e100, 2e100), Some(0.0), None),
         (Seq(1e-100, 2e-100), None, None),
-        (Seq(1e200, -1e200), Some(Double.NaN), Some(Double.NaN)))
+        (Seq(1e200, -1e200), Some(Double.NaN), if (isSpark43Plus) None else Some(Double.NaN)))
       for ((values, expectedCorr, expectedConstantCorr) <- cases) {
         withTempPath { path =>
           Seq(Some(values.head), None, Some(values.last))
@@ -3981,10 +3981,14 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
                 assert(aggregates.size == 2)
                 assert(aggregates.exists(_.modes.contains(Partial)))
                 assert(aggregates.exists(_.modes.contains(Final)))
-                // Spark divides ck by sqrt(xMk * yMk) = 0.
-                val error = checkSparkError(df, "DIVIDE_BY_ZERO")
-                assert(error.getSqlState == "22012")
-                checkQueryContextMatchesSpark(error, query)
+                if (isSpark43Plus) {
+                  checkCometAnswer(df, Seq(Row(null)))
+                } else {
+                  // Spark divides ck by sqrt(xMk * yMk) = 0.
+                  val error = checkSparkError(df, "DIVIDE_BY_ZERO")
+                  assert(error.getSqlState == "22012")
+                  checkQueryContextMatchesSpark(error, query)
+                }
               }
             }
           }

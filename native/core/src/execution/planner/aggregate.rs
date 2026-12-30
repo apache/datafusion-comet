@@ -673,14 +673,17 @@ impl PhysicalPlanner {
                 let child2 =
                     self.create_expr(expr.child2.as_ref().unwrap(), Arc::clone(&schema))?;
                 let datatype = to_arrow_datatype(expr.datatype.as_ref().unwrap());
-                let func = AggregateUDF::new_from_impl(Correlation::new(
-                    "correlation",
-                    datatype,
-                    expr.null_on_divide_by_zero,
-                    from_protobuf_eval_mode(expr.eval_mode)?,
-                    spark_expr.expr_id,
-                    Arc::clone(&self.query_context_registry),
-                ));
+                let func = AggregateUDF::new_from_impl(
+                    Correlation::new(
+                        "correlation",
+                        datatype,
+                        expr.null_on_divide_by_zero,
+                        from_protobuf_eval_mode(expr.eval_mode)?,
+                        spark_expr.expr_id,
+                        Arc::clone(&self.query_context_registry),
+                    )
+                    .with_null_on_zero_variance(expr.null_on_zero_variance),
+                );
                 Self::create_aggr_func_expr("correlation", schema, vec![child1, child2], func)
             }
             AggExprStruct::Regr(expr) => {
