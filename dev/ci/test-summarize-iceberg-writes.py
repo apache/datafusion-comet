@@ -96,6 +96,26 @@ class SummarizeIcebergWritesTest(unittest.TestCase):
         (self.root / "iceberg-writes-local.jsonl").write_text(records("native", "jvm"))
         self.assertEqual(self.load(), (["jvm", "native"], []))
 
+    def test_native_writes_by_input(self):
+        def write(writer, **fields):
+            return json.dumps({"writer": writer, "node": "CometIcebergWrite", "reasons": [],
+                               "failed": False, **fields}) + "\n"
+
+        # The last native record predates the input field.
+        (self.root / "iceberg-writes-local.jsonl").write_text(
+            write("native", input="iceberg_scan") + write("native", input="iceberg_scan")
+            + write("native", input="scan") + write("native") + write("jvm"))
+        summary = SUMMARIZE.summarize("fixture", *SUMMARIZE.load([self.root]))
+        self.assertIn("| Ran the native Iceberg scan in the write's plan | 2 | 50.0% |", summary)
+        self.assertIn("| Read a Comet shuffle in the write's plan | 0 | 0.0% |", summary)
+        self.assertIn("| Imported its input batches over Arrow FFI | 1 | 25.0% |", summary)
+        self.assertIn("| (not recorded) | 1 | 25.0% |", summary)
+
+    def test_no_input_table_without_native_writes(self):
+        (self.root / "iceberg-writes-local.jsonl").write_text(records("jvm", "spark"))
+        summary = SUMMARIZE.summarize("fixture", *SUMMARIZE.load([self.root]))
+        self.assertNotIn("How the native writes read their input", summary)
+
     def test_no_writes_at_all(self):
         summary = SUMMARIZE.summarize("fixture", *SUMMARIZE.load([self.root / "missing"]))
         self.assertIn("No Iceberg writes were recorded", summary)
