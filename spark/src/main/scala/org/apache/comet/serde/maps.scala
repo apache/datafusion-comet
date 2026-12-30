@@ -290,14 +290,30 @@ object CometStrToMap
   private val collationReason =
     "`str_to_map` does not support non-UTF8_BINARY collations on the input string or delimiters."
 
+  // Spark splits on both delimiters as Java regular expressions, while the native kernel searches
+  // for them as plain text. The two agree when a delimiter has none of these characters.
+  private val regexMetaCharacters = "\\^$.|?*+()[{"
+
+  private val regexDelimiterReason =
+    "Spark treats the delimiters of `str_to_map` as regular expressions. A delimiter that is " +
+      "not a literal, or that has a regular expression metacharacter, may split differently."
+
+  private def isPlainText(delimiter: Expression): Boolean = delimiter match {
+    case Literal(null, _) => true
+    case Literal(value, _: StringType) => !value.toString.exists(regexMetaCharacters.contains(_))
+    case _ => false
+  }
+
   override def getIncompatibleReasons(): Seq[String] =
-    Seq(legacyTruncateReason, collationReason)
+    Seq(legacyTruncateReason, collationReason, regexDelimiterReason)
 
   override def getSupportLevel(expr: StringToMap): SupportLevel = {
     if (SQLConf.get.getConfString(legacyTruncateConfig, "false").toBoolean) {
       Incompatible(Some(legacyTruncateReason))
     } else if (expr.children.exists(child => hasNonDefaultStringCollation(child.dataType))) {
       Incompatible(Some(collationReason))
+    } else if (!isPlainText(expr.pairDelim) || !isPlainText(expr.keyValueDelim)) {
+      Incompatible(Some(regexDelimiterReason))
     } else {
       Compatible(None)
     }
