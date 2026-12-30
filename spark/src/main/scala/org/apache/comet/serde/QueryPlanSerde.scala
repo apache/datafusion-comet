@@ -879,13 +879,13 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
       builder.setExprId(nextExprId())
 
       // Serialize FILTER (WHERE ...) clause if present.
-      // Spark only attaches the filter to Partial mode aggregates in an aggregate operator;
-      // Final/PartialMerge never set it. Only the native aggregate operator honors the filter, so
-      // decline any other mode carrying one rather than silently evaluating the aggregate over
-      // the unfiltered input (window aggregates, which are Complete mode, are declined earlier in
-      // CometWindowExec).
+      // Spark only attaches the filter to Partial and Complete mode aggregates in an aggregate
+      // operator; Final/PartialMerge never set it. Only the native aggregate operator honors the
+      // filter, so decline any other mode carrying one rather than silently evaluating the
+      // aggregate over the unfiltered input (window aggregates, which are Complete mode too, are
+      // declined earlier in CometWindowExec).
       if (aggExpr.filter.isDefined) {
-        if (aggExpr.mode != Partial) {
+        if (aggExpr.mode != Partial && aggExpr.mode != Complete) {
           withFallbackReason(
             aggExpr,
             s"FILTER (WHERE ...) is not supported for aggregate mode ${aggExpr.mode}")

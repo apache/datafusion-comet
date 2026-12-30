@@ -30,7 +30,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeSeq, AttributeSet, Coalesce, CodegenObjectFactoryMode, CreateArray, CreateNamedStruct, ExplodeBase, Expression, ExpressionSet, Generator, Inline, LeafExpression, Literal, NamedExpression, SortOrder, Stack, XXH64}
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateMode, Average, CollectList, CollectSet, Final, ImperativeAggregate, Mode, Partial, PartialMerge, Percentile, Sum}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, AggregateMode, Average, CollectList, CollectSet, Complete, Corr, Final, ImperativeAggregate, Mode, Partial, PartialMerge, Percentile, Sum}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
 import org.apache.spark.sql.catalyst.plans._
@@ -2267,11 +2267,12 @@ trait CometBaseAggregate[T <: BaseAggregateExec] extends CometOperatorSerde[T] {
     // does not allow mixed Spark/Comet aggregates. Despite their names, these knobs gate every
     // aggregate operator, sort aggregates included.
     if (!CometConf.COMET_ENABLE_PARTIAL_HASH_AGGREGATE.get(op.conf) &&
-      op.aggregateExpressions.exists(expr => expr.mode == Partial || expr.mode == PartialMerge)) {
+      op.aggregateExpressions.exists(expr =>
+        expr.mode == Partial || expr.mode == PartialMerge || expr.mode == Complete)) {
       return Unsupported(Some("Partial aggregates disabled via test config"))
     }
     if (!CometConf.COMET_ENABLE_FINAL_HASH_AGGREGATE.get(op.conf) &&
-      op.aggregateExpressions.exists(_.mode == Final)) {
+      op.aggregateExpressions.exists(expr => expr.mode == Final || expr.mode == Complete)) {
       return Unsupported(Some("Final aggregates disabled via test config"))
     }
     // When Comet shuffle is disabled we do not want to convert the aggregate, because we would
@@ -2326,6 +2327,17 @@ trait CometBaseAggregate[T <: BaseAggregateExec] extends CometOperatorSerde[T] {
         }
       case _ => false
     })
+
+  /**
+   * Whether Spark 4.3, the first release to plan Complete aggregates, also changed the function's
+   * result in a way the native version does not match yet. `percentile` interpolates with another
+   * formula (SPARK-57982), which can change the last digit, and `corr` returns NULL for a column
+   * with zero variance where it used to divide by zero (SPARK-58213).
+   */
+  private def differsFromSparkWithComplete(fn: AggregateFunction): Boolean = fn match {
+    case _: Percentile | _: Corr => true
+    case _ => false
+  }
 
   def doConvert(
       aggregate: BaseAggregateExec,
@@ -2470,6 +2482,7 @@ trait CometBaseAggregate[T <: BaseAggregateExec] extends CometOperatorSerde[T] {
       // - All Partial
       // - All Final
       // - All PartialMerge
+      // - All Complete
       // - Mixed {Partial, PartialMerge} (for distinct aggregate plans)
       val isMixedPartialMerge = modeSet == Set(Partial, PartialMerge)
       if (modes.size > 1 && !isMixedPartialMerge) {
@@ -2489,13 +2502,24 @@ trait CometBaseAggregate[T <: BaseAggregateExec] extends CometOperatorSerde[T] {
           case Partial => CometAggregateMode.Partial
           case Final => CometAggregateMode.Final
           case PartialMerge => CometAggregateMode.PartialMerge
-          case _ =>
-            withFallbackReason(aggregate, s"Unsupported aggregation mode ${modes.head}")
-            return None
+          case Complete => CometAggregateMode.Complete
         }
       }
 
-      // Per-expression binding: Partial expressions bind to child output,
+      if (mode == CometAggregateMode.Complete) {
+        val unmatched = aggregateExpressions
+          .map(_.aggregateFunction)
+          .filter(differsFromSparkWithComplete)
+        if (unmatched.nonEmpty) {
+          withFallbackReason(
+            aggregate,
+            "Native results can differ from Spark 4.3 for: " +
+              unmatched.map(_.prettyName).distinct.sorted.mkString(", "))
+          return None
+        }
+      }
+
+      // Per-expression binding: Partial and Complete expressions bind to child output,
       // PartialMerge/Final expressions do not (native planner handles their input).
       val output = child.output
       val aggExprs = aggregateExpressions.map { a =>
@@ -2535,10 +2559,10 @@ trait CometBaseAggregate[T <: BaseAggregateExec] extends CometOperatorSerde[T] {
           hashAggBuilder.setInitialInputBufferOffset(aggregate.initialInputBufferOffset)
         }
 
-        // Final aggregations may carry a result projection (e.g. `COUNT(col) + 1`) that
-        // catalyst encodes via `resultExpressions`. Partial / PartialMerge aggregates emit
+        // Final and Complete aggregations may carry a result projection (e.g. `COUNT(col) + 1`)
+        // that catalyst encodes via `resultExpressions`. Partial / PartialMerge aggregates emit
         // raw state buffers and never need it.
-        if (mode == CometAggregateMode.Final) {
+        if (mode == CometAggregateMode.Final || mode == CometAggregateMode.Complete) {
           buildAggOp(
             builder,
             hashAggBuilder,

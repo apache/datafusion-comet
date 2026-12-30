@@ -167,6 +167,7 @@ impl OperatorBuilder for HashAggBuilder {
             // PartialMerge as Single, whose MergeAsPartial aggregates merge their input and
             // evaluate to their states, and unpack those states below.
             ProtoAggregateMode::PartialMerge => DFAggregateMode::Single,
+            ProtoAggregateMode::Complete => DFAggregateMode::Single,
         };
 
         // Check if any expression uses PartialMerge mode. When present,
@@ -241,7 +242,7 @@ impl OperatorBuilder for HashAggBuilder {
         };
 
         // Build per-aggregate filter expressions from the FILTER (WHERE ...) clause.
-        // Filters are only present in Partial mode; Final/PartialMerge always get None.
+        // Filters are only present in Partial and Complete modes; Final/PartialMerge always get None.
         let filter_exprs: Result<Vec<Option<Arc<dyn PhysicalExpr>>>, ExecutionError> = agg
             .agg_exprs
             .iter()
