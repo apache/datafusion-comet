@@ -45,9 +45,9 @@ const SPARK_DEFAULT_SEED: i64 = 42;
 /// `SparkXxhash64`. The Comet kernel is kept for:
 /// - a non-default seed (`SparkXxhash64` always starts from 42)
 /// - `Date64`, which `SparkXxhash64` hashes as days and the Comet kernel as milliseconds
-/// - `Struct`, `Float32`, `Float64`, wide decimals and `Time64` (and anything containing one),
-///   and a `Dictionary` nested in a list or map. `SparkXxhash64` matches Spark for these, and
-///   #7764 tracks routing them to it.
+/// - floats, `Time64`, structs and wide decimals, including nested occurrences. Both kernels
+///   ignore hidden children of null structs. Comet keeps these types for performance (see
+///   the `xxhash64_routing` benchmark).
 pub fn spark_xxhash64(args: &[ColumnarValue]) -> Result<ColumnarValue, DataFusionError> {
     let length = args.len();
     let seed = &args[length - 1];
@@ -118,27 +118,25 @@ fn invoke_spark_xxhash64(
     })
 }
 
-/// Types whose `SparkXxhash64` hashes are bit-identical to Comet at seed 42.
-///
-/// `in_list_or_map` is set when walking list/map element types, so that a dictionary nested in a
-/// list or map keeps the Comet kernel until #7764 routes it.
-fn type_compatible_with_spark_xxhash64(dt: &DataType, in_list_or_map: bool) -> bool {
+fn type_compatible_with_spark_xxhash64(dt: &DataType) -> bool {
     use DataType::*;
     match dt {
         Boolean | Int8 | Int16 | Int32 | Int64 => true,
         Utf8 | LargeUtf8 | Binary | LargeBinary | FixedSizeBinary(_) => true,
         Date32 | Timestamp(_, _) => true,
         Decimal128(precision, _) => *precision <= 18,
-        Dictionary(_, value) if !in_list_or_map => {
-            type_compatible_with_spark_xxhash64(value.as_ref(), true)
+        // Only broaden delegation through lists and maps, keeping a dictionary of
+        // dictionaries on Comet.
+        Dictionary(_, value) if !matches!(value.as_ref(), Dictionary(..)) => {
+            type_compatible_with_spark_xxhash64(value)
         }
         List(field) | LargeList(field) | FixedSizeList(field, _) => {
-            type_compatible_with_spark_xxhash64(field.data_type(), true)
+            type_compatible_with_spark_xxhash64(field.data_type())
         }
         Map(field, _) => match field.data_type() {
             Struct(fields) if fields.len() == 2 => fields
                 .iter()
-                .all(|f| type_compatible_with_spark_xxhash64(f.data_type(), true)),
+                .all(|f| type_compatible_with_spark_xxhash64(f.data_type())),
             _ => false,
         },
         _ => false,
@@ -147,7 +145,7 @@ fn type_compatible_with_spark_xxhash64(dt: &DataType, in_list_or_map: bool) -> b
 
 fn args_compatible_with_spark_xxhash64(args: &[ColumnarValue]) -> bool {
     args.iter()
-        .all(|a| type_compatible_with_spark_xxhash64(&a.data_type(), false))
+        .all(|a| type_compatible_with_spark_xxhash64(&a.data_type()))
 }
 
 #[inline]
@@ -220,6 +218,71 @@ mod tests {
     use super::create_xxhash64_hashes;
     use crate::test_hashes_with_nulls;
     use datafusion::arrow::array::{ArrayRef, Int32Array, Int64Array, Int8Array, StringArray};
+
+    #[test]
+    fn test_xxhash64_routing() {
+        use super::type_compatible_with_spark_xxhash64 as compatible;
+        use arrow::datatypes::{DataType, DataType::*, Field, TimeUnit};
+
+        let dict = |value| Dictionary(Box::new(Int32), Box::new(value));
+        let map = |key, value| {
+            Field::new_map(
+                "m",
+                "entries",
+                Field::new("key", key, false),
+                Field::new("value", value, true),
+                false,
+                true,
+            )
+            .data_type()
+            .clone()
+        };
+        for dt in [
+            dict(Utf8),
+            DataType::new_list(dict(Int32), true),
+            DataType::new_large_list(dict(Utf8), true),
+            DataType::new_fixed_size_list(dict(Utf8), 2, true),
+            map(dict(Utf8), Int32),
+            map(Int32, dict(Utf8)),
+            map(dict(Utf8), dict(Utf8)),
+        ] {
+            assert!(compatible(&dt), "{dt:?}");
+        }
+        assert!(!compatible(&dict(dict(Int32))));
+        for dt in [
+            Float32,
+            Float64,
+            Time64(TimeUnit::Nanosecond),
+            Time64(TimeUnit::Microsecond),
+            Struct(vec![Field::new("x", Int32, true)].into()),
+            Date64,
+        ] {
+            assert!(!compatible(&dt), "{dt:?}");
+            assert!(!compatible(&DataType::new_list(dt.clone(), true)), "{dt:?}");
+            assert!(
+                !compatible(&DataType::new_list(dict(dt.clone()), true)),
+                "{dt:?}"
+            );
+            assert!(!compatible(&map(Int32, dict(dt.clone()))), "{dt:?}");
+        }
+        for (precision, delegate) in [(18, true), (19, false), (38, false)] {
+            let decimal = Decimal128(precision, 10);
+            for dt in [
+                decimal.clone(),
+                dict(decimal.clone()),
+                DataType::new_list(decimal.clone(), true),
+                DataType::new_list(dict(decimal.clone()), true),
+                DataType::new_large_list(dict(decimal.clone()), true),
+                DataType::new_fixed_size_list(dict(decimal.clone()), 2, true),
+                map(decimal.clone(), Int32),
+                map(Int32, decimal.clone()),
+                map(Int32, dict(decimal.clone())),
+                map(dict(decimal.clone()), Int32),
+            ] {
+                assert_eq!(compatible(&dt), delegate, "{dt:?}");
+            }
+        }
+    }
 
     fn test_xxhash64_hash<I: Clone, T: arrow::array::Array + From<Vec<Option<I>>> + 'static>(
         values: Vec<Option<I>>,

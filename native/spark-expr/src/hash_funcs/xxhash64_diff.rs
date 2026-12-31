@@ -27,19 +27,17 @@
 //! | --- | --- |
 //! | Boolean, Int8/16/32/64, Float32/64 | yes |
 //! | Utf8, LargeUtf8, Binary, LargeBinary, FixedSizeBinary | yes |
-//! | Date32, Timestamp | yes |
+//! | Date32, Timestamp(us) | yes |
 //! | Date64 | **no** — upstream hashes days, Comet hashes milliseconds |
-//! | Decimal128 precision ≤ 18 | yes |
-//! | Decimal128 precision > 18 | yes, but not routed (#7764) |
+//! | Decimal128 (all precisions) | yes |
 //! | Dictionary (top-level) | yes |
 //! | List / LargeList / FixedSizeList of primitives | yes |
 //! | Map&lt;Utf8, Int32&gt; / Map&lt;Int32, Utf8&gt; / Map&lt;Utf8, Utf8&gt; / Map&lt;Int32, Int32&gt; | yes |
-//! | Map&lt;Utf8, Decimal128&gt; | yes, routed only for precision ≤ 18 |
-//! | Struct (non-null parent) | yes, but not routed (see below) |
-//! | Struct NULL with hidden children | yes (apache/datafusion#25774), but not routed (#7764) |
-//! | List&lt;Dictionary&gt; | yes (apache/datafusion#25813), but not routed (#7764) |
-//! | Time64(ns) | yes, but not routed (#7764) |
-//! | Float32/64 NaN with non-canonical bits | yes, but not routed (#7764) |
+//! | Map&lt;Utf8, Decimal128&gt; | yes |
+//! | Struct, including a NULL parent with hidden children | yes (apache/datafusion#25774) |
+//! | Dictionary nested in a list or map | yes (apache/datafusion#25813) |
+//! | Time64(ns) | yes |
+//! | Float32/64 NaN with non-canonical bits | yes |
 //! | custom seed | **no** — `SparkXxhash64` hardcodes 42 |
 
 use super::{create_xxhash64_hashes, spark_xxhash64};
@@ -124,13 +122,6 @@ fn assert_compatible(label: &str, arrays: &[ArrayRef]) {
     let expr = comet_expr(arrays, SPARK_DEFAULT_SEED as i64)
         .unwrap_or_else(|e| panic!("{label}: Comet expression failed: {e}"));
     assert_eq!(expr, upstream, "{label}: expression mismatch");
-}
-
-fn assert_wide_decimal_uses_comet(label: &str, arrays: &[ArrayRef]) {
-    let kernel = comet_kernel(arrays, SPARK_DEFAULT_SEED).unwrap();
-    let upstream = spark_xxhash64_upstream(arrays).unwrap();
-    assert_eq!(kernel, upstream, "{label}: decimal encodings");
-    assert_eq!(comet_expr(arrays, 42).unwrap(), kernel, "{label}: routing");
 }
 
 fn col(array: impl Array + 'static) -> Vec<ArrayRef> {
@@ -439,20 +430,26 @@ fn float64() {
     );
 }
 
-/// Spark hashes NaN through `doubleToLongBits`, which canonicalizes it.
 #[test]
 fn non_canonical_nan_hashes_as_the_canonical_nan() {
-    let values: ArrayRef = Arc::new(Float64Array::from(vec![
-        f64::NAN,
-        f64::from_bits(0xfff8_0000_0000_0000),
-    ]));
-    let comet = comet_kernel(&[Arc::clone(&values)], SPARK_DEFAULT_SEED).unwrap();
-    let expr = comet_expr(&[Arc::clone(&values)], SPARK_DEFAULT_SEED as i64).unwrap();
-    let upstream = spark_xxhash64_upstream(&[values]).unwrap();
-    assert_eq!(expr, comet, "floats must not be delegated to SparkXxhash64");
-    assert_eq!(comet[0], upstream[0], "the canonical NaN still matches");
-    assert_eq!(comet[1], comet[0], "every NaN hashes as the canonical NaN");
-    assert_eq!(comet[1], upstream[1], "SparkXxhash64 canonicalizes NaN");
+    for values in [
+        Arc::new(Float32Array::from(vec![
+            f32::NAN,
+            f32::from_bits(0xffc0_0001),
+        ])) as ArrayRef,
+        Arc::new(Float64Array::from(vec![
+            f64::NAN,
+            f64::from_bits(0xfff8_0000_0000_0001),
+        ])),
+    ] {
+        let arrays = [values];
+        assert_compatible("non-canonical NaN", &arrays);
+        let hashes = comet_expr(&arrays, 42).unwrap();
+        assert_eq!(
+            hashes[0], hashes[1],
+            "every NaN hashes as the canonical NaN"
+        );
+    }
 }
 
 #[test]
@@ -555,6 +552,25 @@ fn date64_uses_comet() {
 }
 
 #[test]
+fn nested_date64_keeps_the_whole_expression_on_comet() {
+    let dates: ArrayRef = Arc::new(arrow::array::Date64Array::from(vec![
+        86_400_000,
+        -86_400_000,
+    ]));
+    let dict = DictionaryArray::<Int8Type>::try_new(Int8Array::from(vec![0, 1]), dates).unwrap();
+    let nested = ListArray::new(
+        Arc::new(Field::new_list_field(dict.data_type().clone(), true)),
+        OffsetBuffer::new(vec![0i32, 1, 2].into()),
+        Arc::new(dict),
+        None,
+    );
+    let arrays: [ArrayRef; 2] = [Arc::new(Int32Array::from(vec![1, 2])), Arc::new(nested)];
+    let kernel = comet_kernel(&arrays, SPARK_DEFAULT_SEED).unwrap();
+    assert_ne!(kernel, spark_xxhash64_upstream(&arrays).unwrap());
+    assert_eq!(comet_expr(&arrays, 42).unwrap(), kernel);
+}
+
+#[test]
 fn timestamp_microsecond() {
     let values = vec![
         Some(0i64),
@@ -610,7 +626,7 @@ fn decimal128_precision_18_fits_i64() {
 #[test]
 fn decimal128_precision_20_does_not_fit_i64() {
     let too_big = 10_000_000_000_000_000_000i128; // 1e19, beyond i64::MAX
-    assert_wide_decimal_uses_comet(
+    assert_compatible(
         "Decimal128(20,2)",
         &col(decimal128(
             20,
@@ -630,7 +646,7 @@ fn decimal128_precision_20_does_not_fit_i64() {
 #[test]
 fn decimal128_precision_38() {
     let wide = 10i128.pow(28);
-    assert_wide_decimal_uses_comet(
+    assert_compatible(
         "Decimal128(38,10)",
         &col(decimal128(
             38,
@@ -648,7 +664,7 @@ fn decimal128_precision_38() {
 }
 
 #[test]
-fn wide_decimal_list_and_dictionary_use_comet() {
+fn wide_decimal_list_and_dictionary_match_spark_xxhash64() {
     let values: ArrayRef = Arc::new(decimal128(38, 0, vec![Some(128), Some(-129), None]));
     let dict: ArrayRef = Arc::new(
         DictionaryArray::<Int8Type>::try_new(
@@ -664,7 +680,7 @@ fn wide_decimal_list_and_dictionary_use_comet() {
         None,
     ));
     for array in [dict, list] {
-        assert_wide_decimal_uses_comet("nested wide decimal", &[array]);
+        assert_compatible("nested wide decimal", &[array]);
     }
 }
 
@@ -765,8 +781,6 @@ fn struct_null_fields() {
 }
 
 /// Spark-compatible: a null struct must ignore hidden child values.
-/// `SparkXxhash64` hashes the child buffers without pushing the parent null mask, so this
-/// case is *not* routed upstream.
 #[test]
 fn null_struct_ignores_hidden_child_values_comet() {
     let fields: Fields = vec![Arc::new(Field::new("a", DataType::Int32, true))].into();
@@ -970,7 +984,7 @@ fn map_utf8_decimal128_small() {
 #[test]
 fn map_utf8_decimal128_large() {
     let wide = 10_000_000_000_000_000_000i128;
-    assert_wide_decimal_uses_comet(
+    assert_compatible(
         "Map<Utf8,Decimal128(20,2)>",
         &[map_utf8_decimal(
             20,
@@ -1052,6 +1066,35 @@ fn list_of_dictionary_matches_spark_xxhash64() {
     assert_eq!(
         comet_dict, upstream,
         "SparkXxhash64 keeps the running hash for nested dictionaries"
+    );
+}
+
+#[test]
+fn map_of_dictionary_keeps_the_running_hash() {
+    use arrow::array::StringDictionaryBuilder;
+
+    let mut builder = MapBuilder::new(
+        None,
+        StringDictionaryBuilder::<Int8Type>::new(),
+        StringDictionaryBuilder::<Int8Type>::new(),
+    );
+    for (key, value) in [("a", Some("x")), ("b", None), ("c", Some("x"))] {
+        builder.keys().append_value(key);
+        builder.values().append_option(value);
+    }
+    builder.append(true).unwrap();
+    builder.append(true).unwrap(); // empty map
+    builder.append(false).unwrap(); // null map
+    let encoded: ArrayRef = Arc::new(builder.finish());
+    let decoded = map_utf8_utf8(vec![
+        Some(vec![("a", Some("x")), ("b", None), ("c", Some("x"))]),
+        Some(vec![]),
+        None,
+    ]);
+    assert_compatible("Map<Dictionary,Dictionary>", std::slice::from_ref(&encoded));
+    assert_eq!(
+        comet_expr(&[encoded], 42).unwrap(),
+        comet_kernel(&[decoded], SPARK_DEFAULT_SEED).unwrap()
     );
 }
 
@@ -1146,8 +1189,6 @@ fn time64_nanosecond() {
     assert_eq!(spark_xxhash64_upstream(&[array]).unwrap(), comet);
 }
 
-/// After routing compatible types to `SparkXxhash64`, null structs must still use the Comet
-/// kernel so hidden child values do not affect the hash.
 #[test]
 fn null_struct_expression_matches_comet_kernel() {
     let fields: Fields = vec![Arc::new(Field::new("a", DataType::Int32, true))].into();
@@ -1166,17 +1207,27 @@ fn null_struct_expression_matches_comet_kernel() {
 }
 
 #[test]
-fn list_of_dictionary_expression_matches_comet_kernel() {
+fn list_of_dictionary_preserves_the_hash_across_null_elements() {
     let values: ArrayRef = Arc::new(Int32Array::from(vec![10, 20]));
-    let keys = Int8Array::from(vec![0i8, 1]);
+    let keys = Int8Array::from(vec![Some(1), None, Some(0), Some(1)]);
     let dict: ArrayRef = Arc::new(DictionaryArray::<Int8Type>::try_new(keys, values).unwrap());
     let list: ArrayRef = Arc::new(ListArray::new(
         Arc::new(Field::new("item", dict.data_type().clone(), true)),
-        OffsetBuffer::new(vec![0i32, 2].into()),
+        OffsetBuffer::new(vec![0i32, 3, 3, 4, 4].into()),
         dict,
-        None,
+        Some(NullBuffer::from(vec![true, true, true, false])),
     ));
-    let kernel = comet_kernel(&[Arc::clone(&list)], SPARK_DEFAULT_SEED).unwrap();
-    let expr = comet_expr(&[list], SPARK_DEFAULT_SEED as i64).unwrap();
-    assert_eq!(expr, kernel);
+    let decoded = list_i32(vec![
+        Some(vec![Some(20), None, Some(10)]),
+        Some(vec![]),
+        Some(vec![Some(20)]),
+        None,
+    ]);
+    let prefix: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3, 4]));
+    let encoded = [Arc::clone(&prefix), list];
+    assert_compatible("Int32, List<Dictionary>", &encoded);
+    assert_eq!(
+        comet_expr(&encoded, 42).unwrap(),
+        comet_kernel(&[prefix, decoded], SPARK_DEFAULT_SEED).unwrap()
+    );
 }
