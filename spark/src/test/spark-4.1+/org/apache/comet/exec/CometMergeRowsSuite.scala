@@ -23,17 +23,20 @@ import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.{CometListenerBusUtils, SparkConf, TaskContext}
 import org.apache.spark.sql.CometTestBase
-import org.apache.spark.sql.catalyst.expressions.{EqualTo, Literal}
-import org.apache.spark.sql.catalyst.plans.logical.MergeRows
+import org.apache.spark.sql.catalyst.expressions.{EqualTo, Expression, Literal}
+import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, MergeRows}
 import org.apache.spark.sql.comet.{CometMergeRowsExec, CometMetricNode}
 import org.apache.spark.sql.connector.catalog.InMemoryRowLevelOperationTableCatalog
-import org.apache.spark.sql.execution.QueryExecution
+import org.apache.spark.sql.execution.{QueryExecution, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.v2.MergeRowsExec
 import org.apache.spark.sql.util.QueryExecutionListener
 
 import org.apache.comet.CometConf
 import org.apache.comet.CometSparkSessionExtensions.isSpark42Plus
+import org.apache.comet.serde.OperatorOuterClass.Operator
+import org.apache.comet.serde.Unsupported
+import org.apache.comet.serde.operator.CometMergeRows
 import org.apache.comet.shims.{MergeRowsMetricsShim, ShimCometMergeRows}
 
 /**
@@ -51,6 +54,29 @@ class CometMergeRowsSuite extends CometTestBase with AdaptiveSparkPlanHelper {
       .set("spark.sql.adaptive.autoBroadcastJoinThreshold", "-1")
       .set("spark.sql.shuffle.partitions", "4")
       .setMaster("local[5,2]")
+  }
+
+  test("summary-free insert-only MergeRows requires Spark 4.2+") {
+    val input = spark.range(3)
+    val op = CometMergeRowsSuite.insertOnlyMergeExec(input.queryExecution.sparkPlan)
+
+    assert(ShimCometMergeRows.canRunWithoutMergeSummary(op) == isSpark42Plus)
+    val childOp = Operator.newBuilder().build()
+    if (!isSpark42Plus) {
+      assert(CometMergeRows.getSupportLevel(op).isInstanceOf[Unsupported])
+      assert(CometMergeRows.convert(op, Operator.newBuilder(), childOp).isEmpty)
+    }
+
+    val summaryAware = op.copy()
+    val logical = CometMergeRowsSuite.insertOnlyMergeLogicalPlan(input.queryExecution.analyzed)
+    summaryAware.setLogicalLink(ShimCometMergeRows.withNativeMergeSummary(logical))
+    assert(ShimCometMergeRows.hasNativeMergeSummary(summaryAware))
+    assert(
+      CometMergeRows
+        .convert(summaryAware, Operator.newBuilder(), childOp)
+        .get
+        .getMergeRows
+        .getSemanticMetricsRequired)
   }
 
   test("native MergeRows semantic counters match Spark for Keep, Discard and Split") {
@@ -207,5 +233,37 @@ class CometMergeRowsSuite extends CometTestBase with AdaptiveSparkPlanHelper {
         }
       }
     }
+  }
+}
+
+object CometMergeRowsSuite {
+  def insertOnlyMergeInstructions(id: Expression): Seq[MergeRows.Instruction] = Seq(
+    MergeRows.Keep(MergeRows.Insert, EqualTo(id, Literal(1L)), Seq(id)),
+    MergeRows.Keep(MergeRows.Insert, Literal(true), Seq(id)))
+
+  def insertOnlyMergeLogicalPlan(child: LogicalPlan): MergeRows = {
+    val id = child.output.head
+    MergeRows(
+      Literal(true),
+      Literal(false),
+      Seq.empty,
+      insertOnlyMergeInstructions(id),
+      Seq.empty,
+      checkCardinality = false,
+      output = Seq(id),
+      child = child)
+  }
+
+  def insertOnlyMergeExec(child: SparkPlan): MergeRowsExec = {
+    val id = child.output.head
+    MergeRowsExec(
+      Literal(true),
+      Literal(false),
+      Seq.empty,
+      insertOnlyMergeInstructions(id),
+      Seq.empty,
+      checkCardinality = false,
+      output = Seq(id),
+      child = child)
   }
 }
