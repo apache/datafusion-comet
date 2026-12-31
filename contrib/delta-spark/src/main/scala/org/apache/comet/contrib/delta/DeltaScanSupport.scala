@@ -363,6 +363,14 @@ object DeltaScanSupport {
       return multiStore
     }
 
+    // ABFS is exempt from the userinfo gate above (its store key keeps the container), but one
+    // scan still maps to ONE set of ABFS options (merged over the table root, a data file and
+    // the DVs), so every ABFS URI the scan touches must share one authority.
+    val azureStore = abfsSingleAuthorityReason(rootUris, dataFileUris, dvUris)
+    if (azureStore.isDefined) {
+      return azureStore
+    }
+
     // GCS's zero-I/O, conf-only credential-forwarding gate; ordered alongside the S3 credential
     // gates below since all presume a single, well-formed store identity per URI.
     val gcsAuthReason = gcsHadoopOnlyAuthReason(hadoopConf, dataFileUris ++ dvUris)
@@ -652,22 +660,60 @@ object DeltaScanSupport {
   }
 
   /**
-   * Decline reason when any of `uris` carries userinfo in its authority (e.g. the container in an
-   * abfss:// path), or `None` when none do. The native store cache, `ObjectStoreUrl`, and
-   * DataFusion registry all key on scheme/host/port only, dropping userinfo, so two authorities
-   * differing only in userinfo collide onto the same store handle.
+   * True when `uri`'s userinfo is a plain ABFS container name: an `abfs[s]://` URI whose userinfo
+   * has no `:`. The scheme test is core's own ([[NativeConfig.isAbfs]]), so the two cannot drift.
+   * A userinfo with a password (`user:pw@account`) is not exempt: Hadoop reads the whole
+   * userinfo, password included, as the container, while native `authority_without_password`
+   * drops the password and addresses container `user`, so Spark and native would read different
+   * containers.
+   */
+  private[delta] def isAbfsContainerUserInfo(uri: URI): Boolean =
+    NativeConfig.isAbfs(uri) && !uriUserInfo(uri).contains(':')
+
+  /**
+   * Decline reason when any of `uris` carries userinfo in its authority, or `None` when none do.
+   * The generic native store cache, `ObjectStoreUrl`, and DataFusion registry key on
+   * scheme/host/port only, dropping userinfo, so two authorities differing only in userinfo would
+   * collide onto the same store handle.
+   *
+   * An ABFS container (see [[isAbfsContainerUserInfo]]) is exempt: the native
+   * `CometObjectStoreRegistry` / `object_store_authority` keep it in the store key, so containers
+   * on one storage account get distinct stores. A scan may still use only one ABFS authority;
+   * that is [[abfsSingleAuthorityReason]]'s job.
    */
   private[delta] def userInfoBearingAuthorityReason(uris: Seq[URI]): Option[String] = {
-    val offending = uris.filter(uri => uriUserInfo(uri).nonEmpty).map(redactedAuthority).distinct
+    val offending = uris
+      .filter(uri => !isAbfsContainerUserInfo(uri) && uriUserInfo(uri).nonEmpty)
+      .map(redactedAuthority)
+      .distinct
     if (offending.isEmpty) {
       None
     } else {
-      Some("Native Delta scan does not support object-store paths whose authority carries " +
-        "userinfo (e.g. the container in an abfss:// path): the native object-store cache, " +
-        "ObjectStoreUrl and DataFusion registry all key on scheme, host and port only, so two " +
-        "containers on one storage account share a single store handle " +
-        s"(found: ${offending.sorted.mkString(", ")})")
+      Some(
+        "Native Delta scan does not support object-store paths whose authority carries " +
+          "userinfo: the native object-store cache, ObjectStoreUrl and DataFusion registry all " +
+          "key on scheme, host and port only, so authorities differing only in userinfo share " +
+          "a single store handle " +
+          s"(found: ${offending.sorted.mkString(", ")})")
     }
+  }
+
+  /**
+   * Decline reason when the scan involves ABFS but its table root, data files and deletion
+   * vectors do not all share one authority (scheme + lowercased `container@account`), or `None`.
+   * One scan carries one set of ABFS options, merged over the root, a data file and the DVs
+   * (`CometDeltaNativeScan.storeUris` / `mergedObjectStoreOptions`, later entries win), so a
+   * shallow clone whose root is in another container or account than its data, or a DV written
+   * into another container, would read one store with the other's settings. Includes non-ABFS
+   * URIs on purpose: ABFS beside another scheme is declined too. Scans with no ABFS URI are
+   * untouched, so S3's data-in-one-bucket, DV-in-another shape stays supported.
+   */
+  private[delta] def abfsSingleAuthorityReason(
+      rootUris: Seq[URI],
+      dataFileUris: Seq[URI],
+      dvUris: Seq[URI]): Option[String] = {
+    val all = rootUris ++ dataFileUris ++ dvUris
+    if (all.exists(NativeConfig.isAbfs)) multiStoreReason(all) else None
   }
 
   /**
