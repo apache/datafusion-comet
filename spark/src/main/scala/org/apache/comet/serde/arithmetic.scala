@@ -173,7 +173,7 @@ object CometAdd extends CometExpressionSerde[Add] with MathBase {
     if (isAssociativeAndRebalanceable(expr.dataType, expr.evalMode)) {
       // Rebalance deep `a + b + ...` chains (integral + LEGACY = exactly associative) so the
       // proto stays shallow and doesn't overflow protobuf's recursion limit when re-parsed.
-      val operands = flattenAssociative(
+      val operands = flattenAssociative[Expression](
         expr,
         { case a: Add => a.evalMode == expr.evalMode; case _ => false },
         { case a: Add => (a.left, a.right) })
@@ -229,7 +229,7 @@ object CometMultiply extends CometExpressionSerde[Multiply] with MathBase {
     if (isAssociativeAndRebalanceable(expr.dataType, expr.evalMode)) {
       // Rebalance deep `a * b * ...` chains (integral + LEGACY = exactly associative) so the
       // proto stays shallow and doesn't overflow protobuf's recursion limit when re-parsed.
-      val operands = flattenAssociative(
+      val operands = flattenAssociative[Expression](
         expr,
         { case m: Multiply => m.evalMode == expr.evalMode; case _ => false },
         { case m: Multiply => (m.left, m.right) })

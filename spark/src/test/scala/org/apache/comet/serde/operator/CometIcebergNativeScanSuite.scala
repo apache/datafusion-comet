@@ -36,6 +36,8 @@ import org.apache.spark.sql.catalyst.expressions.AttributeReference
 import org.apache.spark.sql.types.{ArrayType, DoubleType, FloatType, IntegerType, MapType, StringType, StructType}
 
 import org.apache.comet.iceberg.IcebergReflection
+import org.apache.comet.serde.OperatorOuterClass
+import org.apache.comet.serde.QueryPlanSerde.flattenAssociative
 
 /** Unit tests for Iceberg native-scan serde helpers that do not require a Spark session. */
 class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
@@ -293,6 +295,57 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
     serialize(conjuncts.reduceLeft((l, r) => Expressions.and(l, r))).nonEmpty shouldBe true
     // Once to collect the chain's NOT_NULL columns and once to convert the conjunct.
     reads.get() shouldBe 2 * conjuncts.size
+  }
+
+  test("a long AND or OR chain stays within protobuf's nesting limit") {
+    // Iceberg nests a chain as deep as it is long. Serialized that way, about 50 predicates pass
+    // the limit of 100 nested messages, and an executor fails to parse the plan.
+    val predicates =
+      (1 to 64).map(i => Expressions.lessThan("value", Integer.valueOf(i)): Expression)
+    val expected = predicates.map(serialize(_).get)
+    def parsed(chain: Expression) =
+      OperatorOuterClass.IcebergPredicate.parseFrom(serialize(chain).get.toByteArray)
+
+    flattenAssociative[OperatorOuterClass.IcebergPredicate](
+      parsed(predicates.reduceLeft((l, r) => Expressions.and(l, r))),
+      _.hasAnd,
+      p => (p.getAnd.getLeft, p.getAnd.getRight)) should contain theSameElementsAs expected
+
+    flattenAssociative[OperatorOuterClass.IcebergPredicate](
+      parsed(predicates.reduceLeft((l, r) => Expressions.or(l, r))),
+      _.hasOr,
+      p => (p.getOr.getLeft, p.getOr.getRight)) should contain theSameElementsAs expected
+  }
+
+  test("alternating AND and OR levels nest no deeper than Iceberg built them") {
+    // 40 levels fit as Iceberg nests them. Rebuilding each `(a OP b) OP child` as
+    // `a OP (b OP child)` would double the nesting and pass the limit.
+    val leaf = Expressions.lessThan("value", Integer.valueOf(0)): Expression
+    val nested = (1 to 40).foldLeft(leaf) { (child, level) =>
+      val a = Expressions.lessThan("value", Integer.valueOf(level))
+      val b = Expressions.greaterThan("value", Integer.valueOf(-level))
+      if (level % 2 == 0) Expressions.and(Expressions.and(a, b), child)
+      else Expressions.or(Expressions.or(a, b), child)
+    }
+    val bytes = serialize(nested).get.toByteArray
+    OperatorOuterClass.IcebergPredicate.parseFrom(bytes).toByteArray shouldBe bytes
+  }
+
+  test("a deeper predicate stays as shallow as Iceberg nested it beside null checks") {
+    // A comparison, IN list, or negated null check nests one message more than a bare null check,
+    // so the null checks are joined first and the deeper predicate stays a direct child of OR.
+    for (deeper <- Seq[Expression](
+        Expressions.lessThan("value", Integer.valueOf(1)),
+        Expressions.in("value", Integer.valueOf(1), Integer.valueOf(2)),
+        Expressions.not(Expressions.isNull("value")))) {
+      withClue(s"$deeper: ") {
+        val chain =
+          Expressions.or(
+            deeper,
+            Expressions.or(Expressions.isNull("value"), Expressions.notNull("value")))
+        serialize(chain).get.getOr.getLeft shouldBe serialize(deeper).get
+      }
+    }
   }
 
   test("a transform residual is declined rather than read as its source column") {

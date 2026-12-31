@@ -85,7 +85,7 @@ object CometAnd extends CometExpressionSerde[And] {
     // Rebalance the (associative) AND chain so deep `a AND b AND ...` predicates produce a
     // shallow proto instead of a left-deep one that overflows protobuf's recursion limit when
     // the plan is re-parsed (see createBalancedBinaryExpr).
-    val operands = flattenAssociative(
+    val operands = flattenAssociative[Expression](
       expr,
       { case _: And => true; case _ => false },
       { case a: And => (a.left, a.right) })
@@ -102,7 +102,7 @@ object CometOr extends CometExpressionSerde[Or] {
       expr: Or,
       inputs: Seq[Attribute],
       binding: Boolean): Option[ExprOuterClass.Expr] = {
-    val operands = flattenAssociative(
+    val operands = flattenAssociative[Expression](
       expr,
       { case _: Or => true; case _ => false },
       { case o: Or => (o.left, o.right) })
