@@ -138,6 +138,17 @@ object CometConf extends ShimCometConf {
       .booleanConf
       .createWithDefault(false)
 
+  val COMET_ICEBERG_WRITE_SCAN_IN_PLAN_ENABLED: ConfigEntry[Boolean] =
+    conf("spark.comet.write.iceberg.scanInPlan.enabled")
+      .category(CATEGORY_TESTING)
+      .doc(
+        "Whether a native Iceberg write runs a native Iceberg scan under it, directly or " +
+          "through projections that only select or rename its columns, inside its own native " +
+          "plan. When false, the write reads the scan's batches over Arrow FFI, as it does for " +
+          "any other child. Used by tests and benchmarks to compare the two.")
+      .booleanConf
+      .createWithDefault(true)
+
   val COMET_ICEBERG_NATIVE_WRITE_ENABLED: ConfigEntry[Boolean] =
     conf("spark.comet.write.iceberg.enabled")
       .category(CATEGORY_EXEC)

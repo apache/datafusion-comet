@@ -32,12 +32,12 @@ import org.apache.spark.memory.{MemoryConsumer, MemoryMode}
 import org.apache.spark.sql.{Column, CometTestBase, DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
-import org.apache.spark.sql.catalyst.expressions.{And, Ascending, AttributeReference, BoundReference, Cast, Coalesce, Descending, DynamicPruningExpression, Expression, IsNotNull, Literal, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.{And, Ascending, AttributeReference, BoundReference, Cast, Coalesce, Descending, DynamicPruningExpression, EqualTo, Expression, IsNotNull, Literal, SortDirection, SortOrder}
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
-import org.apache.spark.sql.catalyst.plans.{Inner, JoinType, LeftOuter, LeftSemi}
+import org.apache.spark.sql.catalyst.plans.{FullOuter, Inner, JoinType, LeftOuter, LeftSemi, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.Join
 import org.apache.spark.sql.catalyst.plans.physical.SinglePartition
-import org.apache.spark.sql.comet.{CometBroadcastExchangeExec, CometBroadcastHashJoinExec, CometBroadcastNestedLoopJoinExec, CometCartesianProductExec, CometFilterExec, CometHashJoin, CometHashJoinExec, CometNativeScanExec, CometProjectExec, CometRangeExec, CometSampleExec, CometSortExec, CometSortMergeJoinExec, CometSparkToColumnarExec, CometUnionExec, CometWindowExec}
+import org.apache.spark.sql.comet.{CometBroadcastExchangeExec, CometBroadcastHashJoinExec, CometBroadcastNestedLoopJoinExec, CometCartesianProductExec, CometFilterExec, CometHashJoin, CometHashJoinExec, CometNativeExec, CometNativeScanExec, CometProjectExec, CometRangeExec, CometSampleExec, CometSortExec, CometSortMergeJoinExec, CometSparkToColumnarExec, CometUnionExec, CometWindowExec}
 import org.apache.spark.sql.comet.execution.shuffle.CometShuffleExchangeExec
 import org.apache.spark.sql.execution.{CoalesceExec, LocalTableScanExec, SortExec, SparkPlan, SQLExecution}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AQEShuffleReadExec}
@@ -46,7 +46,7 @@ import org.apache.spark.sql.execution.datasources.SchemaColumnConvertNotSupporte
 import org.apache.spark.sql.execution.exchange.{ReusedExchangeExec, ShuffleExchangeExec, ShuffleExchangeLike}
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, ShuffledHashJoinExec, SortMergeJoinExec}
 import org.apache.spark.sql.expressions.Window
-import org.apache.spark.sql.functions.{array, broadcast, count, lit, struct, sum}
+import org.apache.spark.sql.functions.{array, broadcast, count, lit, max, struct, sum}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, DoubleType, IntegerType, LongType, MetadataBuilder, StructField, StructType}
 
@@ -2250,6 +2250,138 @@ class CometJoinSuite extends CometTestBase {
     }
   }
 
+  private def isHashJoin(joinType: JoinType, buildSide: BuildSide): SparkPlan => Boolean = {
+    case j: CometHashJoinExec =>
+      j.joinType == joinType && j.buildSide == buildSide &&
+      !j.nativeOp.getHashJoin.getSpillEnabled
+    case _ => false
+  }
+
+  private def isSortMergeJoin(joinType: JoinType): SparkPlan => Boolean = {
+    case j: CometSortMergeJoinExec => j.joinType == joinType
+    case _ => false
+  }
+
+  // The order of `c`, the third output column of the queries over `withPaddedConstantTables`.
+  private def cOrder(direction: SortDirection): SortOrder =
+    SortOrder(BoundReference(2, IntegerType, nullable = true), direction)
+
+  // `outer_build` keeps the keys 0 to 9, whose max(c) is 5, so `c` is 5 on every row of it and
+  // NULL on the rows a join pads for the keys 10 to 19 of `outer_probe`.
+  private def withPaddedConstantTables(f: => Unit): Unit = {
+    withTempPath { probePath =>
+      withTempPath { buildPath =>
+        (0 until 2000)
+          .map(i => (i % 20, i))
+          .toDF("k", "v")
+          .write
+          .parquet(probePath.getCanonicalPath)
+        (0 until 300)
+          .map(i => (i % 15, if (i % 15 < 10) 5 else 7))
+          .toDF("k", "c")
+          .write
+          .parquet(buildPath.getCanonicalPath)
+        withTempView("outer_probe", "outer_build") {
+          spark.read.parquet(probePath.getCanonicalPath).createOrReplaceTempView("outer_probe")
+          // The aggregate keeps the filter above its shuffle, in the join's stage.
+          spark.read
+            .parquet(buildPath.getCanonicalPath)
+            .groupBy("k")
+            .agg(max("c").as("c"))
+            .filter($"c" === 5)
+            .createOrReplaceTempView("outer_build")
+          f
+        }
+      }
+    }
+  }
+
+  // A join that pads `c` with NULL must stop reporting the filter's constant for it, or the sort
+  // above the join finds its order satisfied and does not run (#7932). The spilling hash join
+  // declares no order or constants for its output, so spill is off to reach DataFusion's hash
+  // join.
+  for {
+    (joinName, query, isJoin, sortBys) <- Seq(
+      (
+        "shuffled hash left outer join building right",
+        "SELECT /*+ SHUFFLE_HASH(b) */ p.k, p.v, b.c " +
+          "FROM outer_probe p LEFT JOIN outer_build b ON p.k = b.k",
+        isHashJoin(LeftOuter, BuildRight),
+        Seq("c" -> Seq(cOrder(Ascending)), "c DESC" -> Seq(cOrder(Descending)))),
+      (
+        "shuffled hash right outer join building left",
+        "SELECT /*+ SHUFFLE_HASH(b) */ p.k, p.v, b.c " +
+          "FROM outer_build b RIGHT JOIN outer_probe p ON b.k = p.k",
+        isHashJoin(RightOuter, BuildLeft),
+        Seq("c" -> Seq(cOrder(Ascending)))),
+      (
+        "shuffled hash full outer join",
+        "SELECT /*+ SHUFFLE_HASH(b) */ p.k, p.v, b.c " +
+          "FROM outer_probe p FULL JOIN outer_build b ON p.k = b.k",
+        isHashJoin(FullOuter, BuildRight),
+        Seq("c" -> Seq(cOrder(Ascending)))),
+      (
+        "sort merge left outer join",
+        "SELECT p.k, p.v, b.c FROM outer_probe p LEFT JOIN outer_build b ON p.k = b.k",
+        isSortMergeJoin(LeftOuter),
+        Seq(
+          "c" -> Seq(cOrder(Ascending)),
+          "c, k" -> Seq(cOrder(Ascending), keyOrder(Ascending)))),
+      (
+        "sort merge full outer join",
+        "SELECT p.k, p.v, b.c FROM outer_probe p FULL JOIN outer_build b ON p.k = b.k",
+        isSortMergeJoin(FullOuter),
+        Seq("c" -> Seq(cOrder(Ascending)))))
+    (sortBy, order) <- sortBys
+  } {
+    test(
+      s"SORT BY $sortBy orders the rows a $joinName pads with NULL in a filtered constant column") {
+      withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+        CometConf.COMET_EXEC_HASH_JOIN_SPILL_ENABLED.key -> "false") {
+        withPaddedConstantTables {
+          val sorted = s"$query SORT BY $sortBy"
+          // A DataFrame keeps the plan of its first run, so Spark's run gets its own.
+          sameRowsAsSpark(sql(sorted))
+          val df = sql(sorted)
+          val plan = df.queryExecution.executedPlan
+          val join = collectFirst(plan) { case j if isJoin(j) => j }
+            .getOrElse(fail(s"Expected the $joinName\n$plan"))
+          def feedsSort(p: SparkPlan): Boolean = p match {
+            case project: CometProjectExec => feedsSort(project.child)
+            case other => other eq join
+          }
+          assert(
+            collect(plan) { case s: CometSortExec => s }.exists(s => feedsSort(s.child)),
+            s"Expected a native sort over the native join\n$plan")
+          def isCEqualsFive(e: Expression): Boolean = e match {
+            case EqualTo(a: AttributeReference, Literal(5, IntegerType)) => a.name == "c"
+            case _ => false
+          }
+          def reachesFilterOnC(p: SparkPlan): Boolean = p match {
+            case f: CometFilterExec if f.condition.find(isCEqualsFive).isDefined => true
+            case native: CometNativeExec => native.children.exists(reachesFilterOnC)
+            case _ => false
+          }
+          val padded = join.children.filter(_.output.exists(_.name == "c"))
+          assert(
+            padded.size == 1 && reachesFilterOnC(padded.head),
+            s"Expected the filter on c in the join's native plan\n$plan")
+          assert(
+            df.queryExecution.toRdd
+              .map(_.isNullAt(2))
+              .glom()
+              .collect()
+              .exists(p => p.contains(true) && p.contains(false)),
+            s"Expected a partition with both NULL and non-NULL c\n$plan")
+          assert(partitionsInOrder(df, order: _*), plan)
+        }
+      }
+    }
+  }
+
   test("Broadcast hash join build-side batch coalescing") {
     // Use many shuffle partitions to produce many small broadcast batches,
     // then verify that coalescing reduces the build-side batch count to 1 per task.
@@ -2263,7 +2395,9 @@ class CometJoinSuite extends CometTestBase {
       SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
       SQLConf.SHUFFLE_PARTITIONS.key -> numPartitions.toString) {
       withParquetTable((0 until 10000).map(i => (i, i % 5)), "tbl_a") {
-        withParquetTable((0 until 10000).map(i => (i % 10, i + 2)), "tbl_b") {
+        // Unique probe keys keep the output at 10,000 rows. The answer check collects it twice
+        // on the driver, and the subclasses of this suite run the test again.
+        withParquetTable((0 until 10000).map(i => (i, i + 2)), "tbl_b") {
           // Force a shuffle on tbl_a before broadcast so the broadcast source has
           // numPartitions partitions, not just the number of parquet files.
           val query =
