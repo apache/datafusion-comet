@@ -1366,6 +1366,77 @@ async fn filtered_output_fills_batches() -> Result<()> {
     Ok(())
 }
 
+/// Key groups with many rows on both sides, or many on one side and few on the other, values in
+/// random order within a key, a few null keys, and batches of random sizes up to `max_batch`. A
+/// filter on the values keeps pairs scattered over the long runs of the large groups: one row of a
+/// side with a range of the other, either way round.
+fn wide_groups_case(seed: u64, max_batch: u64) -> Case {
+    let mut rng = Rng(seed * 6151 + 11);
+    // Rows of each key on the left and on the right.
+    let groups = [
+        (90, 300),
+        (2, 300),
+        (300, 2),
+        (1, 700),
+        (64, 64),
+        (0, 50),
+        (70, 0),
+        (500, 1),
+    ];
+    let mut side_rows = |prefix: &str, rows_of: fn(&(usize, usize)) -> usize| {
+        let nulls = rng.below(4) as usize;
+        let mut rows: Vec<Row> = (0..nulls).map(|_| (None, None, 0)).collect();
+        for (key, group) in groups.iter().enumerate() {
+            for _ in 0..rows_of(group) {
+                let k2 = Some(format!("s{}", rng.below(3)));
+                rows.push((Some(key as i32), k2, rng.below(1000) as i64));
+            }
+        }
+        // Sorted on the key alone, so the values stay in random order within it.
+        rows.sort_by_key(|r| r.0);
+        into_batches(&mut rng, prefix, &rows, max_batch)
+    };
+    let left = side_rows("l", |g| g.0);
+    let right = side_rows("r", |g| g.1);
+    Case {
+        left,
+        right,
+        num_keys: 1,
+        key_cols: None,
+    }
+}
+
+/// Filters that keep about a seventh, a third or half of the pairs at random, so that the pairs
+/// that pass make pieces of one or two pairs in long runs, which the output reads a word of the
+/// filter's bits at a time. In every join that takes a filter, with output batches that end
+/// inside a run, and runs whose pairs fill output batches from more input batches than an output
+/// batch keeps alive.
+#[tokio::test]
+async fn filtered_scattered_pairs_match_datafusion() -> Result<()> {
+    let scattered = ["l_v < r_v", "(l_v + r_v) % 7 = 0", "r_v % 3 = 1"];
+    for (seed, max_batch) in [(0, 150), (1, 400), (2, 70)] {
+        let case = wide_groups_case(seed, max_batch);
+        for (name, filter) in filters().into_iter().filter(|f| scattered.contains(&f.0)) {
+            for join_type in FILTERED_JOIN_TYPES {
+                let expected = sorted_rows(&run_datafusion(&case, join_type, Some(&filter)).await?);
+                for batch_size in [64, 100, 1000] {
+                    let ctx = context(batch_size, None);
+                    let (actual, join) =
+                        run_comet(&case, join_type, Some(&filter), None, ctx).await?;
+                    let label =
+                        format!("seed {seed} {join_type} filter {name} batch_size {batch_size}");
+                    for b in &actual {
+                        assert!(b.num_rows() <= batch_size, "{label}: batch over batch_size");
+                    }
+                    assert_eq!(sorted_rows(&actual), expected, "{label}");
+                    assert_sorted_as_reported(&join, &actual, &label)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn rejects_a_filter_in_semi_and_anti_joins() {
     let mut rng = Rng(3);

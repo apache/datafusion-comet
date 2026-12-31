@@ -23,7 +23,9 @@
 //! [`MIN_COPIED_RUN_LEN`] rows with range and repeat kernels, as apache/datafusion#27928 does in
 //! DataFusion's join, and gathers shorter runs with `take` or `interleave`. Runs that short cost
 //! more to record than a reference per row, so a side whose runs turn out short records references
-//! for the rest of the batch.
+//! for the rest of the batch. A filter that keeps pairs scattered over long runs, as TPC-DS q72's
+//! does, would cut them into runs of a pair or so: the output reads such pairs a word of the
+//! filter's bits at a time instead, as one repeated row and a reference per row of the other side.
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -66,6 +68,16 @@ pub(super) const MIN_COPIED_RUN_LEN: usize = 12;
 
 /// The runs a side records before it may find them too short to copy.
 const MIN_RUNS_TO_DECIDE: usize = 64;
+
+/// The average pairs per run from which the output looks for passing pairs scattered over long
+/// runs, and the shortest run it reads a word of bits at a time.
+const MIN_SCATTERED_RUN_LEN: usize = 64;
+
+/// The average length of the pieces of passing pairs below which the output reads them a word of
+/// bits at a time rather than piece by piece. A piece costs a run on both sides of the output and
+/// a reference costs a row of `take` at the flush, so pieces of about 10 pairs are faster piece by
+/// piece, and the bound sits below the copy threshold of [`MIN_COPIED_RUN_LEN`].
+const MAX_SCATTERED_PIECE_LEN: usize = 4;
 
 /// A run of output rows of one side.
 #[derive(Clone, Copy)]
@@ -323,6 +335,27 @@ impl SideOutput {
         ref_slots.extend(slots.iter().map(|&s| slot_map[s as usize]));
         ref_rows.extend_from_slice(rows);
         self.num_rows += rows.len();
+    }
+
+    /// The buffer of rows of the references, switching to references first. The caller pushes
+    /// rows to it and then counts them with [`Self::count_refs`].
+    fn refs_rows(&mut self) -> &mut Vec<u32> {
+        if matches!(self.rows, Rows::Runs(_)) {
+            self.switch_to_refs();
+        }
+        let Rows::Refs { rows, .. } = &mut self.rows else {
+            unreachable!("the side records references");
+        };
+        rows
+    }
+
+    /// Counts the last `n` rows pushed to [`Self::refs_rows`] as rows of `slot`.
+    fn count_refs(&mut self, slot: u32, n: usize) {
+        let Rows::Refs { slots, .. } = &mut self.rows else {
+            unreachable!("the side records references");
+        };
+        slots.resize(slots.len() + n, slot);
+        self.num_rows += n;
     }
 
     /// Appends `run`, whose rows `num_rows` already counts, as a new run unless it merges with
@@ -965,6 +998,68 @@ fn takes_in_bulk(pending: &PendingPairs, passing: &BooleanBuffer) -> bool {
     }
 }
 
+/// Whether the passing pairs of pending pairs in long runs make pieces too short to output one by
+/// one, as a filter that keeps a few pairs of a many-to-many key group at random does. It takes a
+/// pass over the bits, so it is only asked of runs long enough to hold such pieces.
+fn is_scattered(pending: &PendingPairs, passing: &BooleanBuffer) -> bool {
+    if pending.num_pairs() < pending.runs.len() * MIN_SCATTERED_RUN_LEN {
+        return false;
+    }
+    let (set, ranges) = count_set_ranges(passing);
+    set < ranges * MAX_SCATTERED_PIECE_LEN
+}
+
+/// The positions of the set bits of a bit range, read a word at a time.
+struct SetBits<I> {
+    words: I,
+    /// The word being read, its bits read so far cleared.
+    word: u64,
+    /// The position of the first bit of `word`, and of the next word.
+    base: u32,
+    next_base: u32,
+}
+
+impl<I: Iterator<Item = u64>> SetBits<I> {
+    fn new(words: I) -> Self {
+        Self {
+            words,
+            word: 0,
+            base: 0,
+            next_base: 0,
+        }
+    }
+
+    /// Whether a set bit is left, moving on to the next word that has one.
+    #[inline(always)]
+    fn has_next(&mut self) -> bool {
+        while self.word == 0 {
+            let Some(word) = self.words.next() else {
+                return false;
+            };
+            self.word = word;
+            self.base = self.next_base;
+            self.next_base += 64;
+        }
+        true
+    }
+
+    /// Appends `start` plus the position of each set bit of the word that [`Self::has_next`]
+    /// found, at most `max`, to `rows`, and returns how many it appended.
+    #[inline(always)]
+    fn extend_rows(&mut self, rows: &mut Vec<u32>, start: u32, max: usize) -> usize {
+        let n = (self.word.count_ones() as usize).min(max);
+        let base = start + self.base;
+        let word = &mut self.word;
+        // An exact length, so the rows are written without a capacity check each.
+        rows.extend((0..n).map(|_| {
+            let row = base + word.trailing_zeros();
+            *word &= *word - 1;
+            row
+        }));
+        n
+    }
+}
+
 /// The number of set bits in `bits` and of the ranges they make, counted a word at a time.
 fn count_set_ranges(bits: &BooleanBuffer) -> (usize, usize) {
     let (mut set, mut ranges) = (0, 0);
@@ -1397,8 +1492,31 @@ impl OutputBuilder {
                 self.push_passing_refs::<false>(pending, &passing)
             };
         }
+        let scattered = is_scattered(pending, &passing);
         if pending.tracks_rows {
-            return self.push_passing_in_order(pending, &passing);
+            return self.push_passing_in_order(pending, &passing, scattered);
+        }
+        if scattered {
+            let mut run_start = 0;
+            for run in &pending.runs {
+                let len = run.len();
+                let bits = passing.slice(run_start, len);
+                if run.is_diagonal() || len < MIN_SCATTERED_RUN_LEN {
+                    for (a, e) in bits.set_slices() {
+                        let (s, b) = run.rows(a..e);
+                        self.push_output_run(
+                            &pending.streamed[run.streamed_slot as usize],
+                            s,
+                            &pending.buffered[run.buffered_slot as usize],
+                            b,
+                        )?;
+                    }
+                } else {
+                    self.push_scattered_run(pending, run, &bits)?;
+                }
+                run_start += len;
+            }
+            return Ok(());
         }
         // An inner join has no tracks or extras, so it walks the passing pairs across all the runs
         // at once, without the bit counting per run of `push_passing_in_order`.
@@ -1436,6 +1554,7 @@ impl OutputBuilder {
         &mut self,
         pending: &PendingPairs,
         passing: &BooleanBuffer,
+        scattered: bool,
     ) -> Result<()> {
         let mut extras = pending.extras.iter().peekable();
         let mut start = 0;
@@ -1443,7 +1562,7 @@ impl OutputBuilder {
             while let Some(&(_, extra)) = extras.next_if(|(at, _)| *at <= i) {
                 self.push_extra(pending, extra)?;
             }
-            self.push_passing_run(pending, run, pending.tracks[i], passing, start)?;
+            self.push_passing_run(pending, run, pending.tracks[i], passing, start, scattered)?;
             start += run.len();
         }
         for &(_, extra) in extras {
@@ -1479,6 +1598,7 @@ impl OutputBuilder {
         track: Track,
         passing: &BooleanBuffer,
         start: usize,
+        scattered: bool,
     ) -> Result<()> {
         if run.is_diagonal() {
             debug_assert!(
@@ -1497,9 +1617,13 @@ impl OutputBuilder {
             let (s, b) = run.rows(0..len);
             self.push_output_run(streamed, s, buffered, b)?;
         } else if num_passing > 0 {
-            for (a, e) in slices() {
-                let (s, b) = run.rows(a..e);
-                self.push_output_run(streamed, s, buffered, b)?;
+            if scattered && len >= MIN_SCATTERED_RUN_LEN {
+                self.push_scattered_run(pending, run, &passing.slice(start, len))?;
+            } else {
+                for (a, e) in slices() {
+                    let (s, b) = run.rows(a..e);
+                    self.push_output_run(streamed, s, buffered, b)?;
+                }
             }
         }
         let one_streamed_row = run.streamed_len == 1;
@@ -1570,6 +1694,51 @@ impl OutputBuilder {
                     .expect("a tracked key group")
                     .reserve(&memory);
             }
+        }
+        Ok(())
+    }
+
+    /// Outputs the passing pairs of `run`, one row of a side with a range of the other, whose
+    /// bits are `bits`, when they make pieces too short to output one by one: the one row
+    /// repeated, and the passing rows of the range as references, found a word at a time, across
+    /// as many output batches as they need.
+    fn push_scattered_run(
+        &mut self,
+        pending: &PendingPairs,
+        run: &PairRun,
+        bits: &BooleanBuffer,
+    ) -> Result<()> {
+        debug_assert!(
+            !run.is_diagonal(),
+            "a diagonal run pairs ranges of both sides"
+        );
+        let streamed = &pending.streamed[run.streamed_slot as usize];
+        let buffered = &pending.buffered[run.buffered_slot as usize];
+        let one_streamed = run.streamed_len == 1;
+        let (row, range_start) = if one_streamed {
+            (run.streamed_start, run.buffered_start)
+        } else {
+            (run.buffered_start, run.streamed_start)
+        };
+        let chunks = bits.bit_chunks();
+        let mut set = SetBits::new(chunks.iter_padded());
+        while set.has_next() {
+            let (s, b) = self.pair_slots(streamed, buffered)?;
+            let room = self.output_remaining();
+            let buffered_output = self.buffered.as_mut().expect("buffered output");
+            let (single, many, single_slot, many_slot) = if one_streamed {
+                (&mut self.streamed, buffered_output, s, b)
+            } else {
+                (buffered_output, &mut self.streamed, b, s)
+            };
+            let rows = many.refs_rows();
+            let mut n = 0;
+            while n < room && set.has_next() {
+                n += set.extend_rows(rows, range_start, room - n);
+            }
+            many.count_refs(many_slot, n);
+            single.push_repeated(single_slot, row as usize, n);
+            self.flush_if_full()?;
         }
         Ok(())
     }
