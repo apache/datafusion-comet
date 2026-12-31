@@ -169,12 +169,19 @@ example.
 
 Spark converts between instants and local time using the JVM's timezone rules (`tzdb.dat`). Native
 code uses chrono-tz, which compiles its own copy of the IANA database into libcomet
-(`chrono_tz::IANA_TZDB_VERSION`), and its precomputed DST transitions end around 2100. The two can
-disagree, both for zones whose rules changed between the two database versions and for far-future
-timestamps. When the library loads, `NativeBase` compares the native library's IANA database
+(`chrono_tz::IANA_TZDB_VERSION`). The two can disagree for zones whose rules changed between the two
+database versions. When the library loads, `NativeBase` compares the native library's IANA database
 version (`getTzdataVersion`) with the JVM's and logs a warning if they differ. The user guide
 describes the effect under "Timezone Database Versions" on the datetime
 [expression compatibility](../user-guide/latest/compatibility/expressions/index.md) page.
+
+chrono-tz lists each transition explicitly and stops in 2099, while `java.time` keeps applying a
+zone's yearly rules. `native/spark-expr/src/timezone.rs` closes that gap by looking up a later
+timestamp in an earlier year with the same rules. Rust code that converts between instants and local
+time must therefore use the `Tz` in that module instead of arrow's. An Arrow or DataFusion kernel
+that resolves a timezone itself needs its input moved into the covered years first, as `hour` and
+`date_trunc` do. If the test `settled_years_follow_the_final_rules` fails after a chrono-tz upgrade,
+update the settled years in that module.
 
 ## Scans
 

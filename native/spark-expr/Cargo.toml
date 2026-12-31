@@ -58,6 +58,7 @@ datasketches = { workspace = true }
 
 [dev-dependencies]
 arrow = {workspace = true}
+chrono-tz = { workspace = true }
 criterion = { version = "0.7", features = ["async", "async_tokio", "async_std"] }
 rand = { workspace = true}
 tokio = { version = "1", features = ["rt-multi-thread"] }

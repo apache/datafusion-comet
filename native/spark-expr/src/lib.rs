@@ -34,6 +34,7 @@ pub use struct_funcs::{CreateNamedStruct, GetStructField};
 mod csv_funcs;
 mod json_funcs;
 pub mod test_common;
+mod timezone;
 mod unbound;
 pub use unbound::UnboundColumn;
 mod predicate_funcs;
@@ -90,8 +91,8 @@ pub use datetime_funcs::{
     spark_day_name, spark_month_name, spark_seconds_of_time, spark_to_time, MakeDateExpr,
     SparkDateDiff, SparkDateFromUnixDate, SparkDateTrunc, SparkDayOfWeek, SparkHour,
     SparkHoursTransform, SparkMakeDate, SparkMakeInterval, SparkMakeTime, SparkMinute,
-    SparkNextDay, SparkSecond, SparkSecondsToTimestamp, SparkUnixTimestamp, SparkWeekDay,
-    TimestampTruncExpr,
+    SparkNextDay, SparkSecond, SparkSecondsToTimestamp, SparkUnixTimestamp, SparkUtcTimestamp,
+    SparkWeekDay, TimestampTruncExpr,
 };
 pub use error::{decimal_overflow_error, SparkError, SparkErrorWithContext, SparkResult};
 pub use hash_funcs::*;

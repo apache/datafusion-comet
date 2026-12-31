@@ -26,8 +26,6 @@ use std::sync::Arc;
 
 use arrow::array::{
     downcast_dictionary_array, downcast_temporal_array,
-    temporal_conversions::*,
-    timezone::Tz,
     types::{ArrowDictionaryKeyType, ArrowTemporalType, TimestampMicrosecondType},
     ArrowNumericType,
 };
@@ -42,6 +40,9 @@ use datafusion::{
 use datafusion_comet_common::{civil_from_days, days_from_civil};
 use datafusion_functions::datetime;
 
+use crate::timezone::{
+    as_datetime_with_timezone, move_timestamps_into_table, move_timestamps_out_of_table, Tz,
+};
 use crate::SparkError;
 
 /// Invoke DataFusion's physical `date_trunc` implementation with a scalar granularity.
@@ -864,10 +865,10 @@ where
     Ok(result)
 }
 
-/// The zone-aware fallback for HOUR/DAY outside DataFusion 55.1's internal TimestampNanosecond
+/// The zone-aware fallback for HOUR/DAY before DataFusion 55.1's internal TimestampNanosecond
 /// range, for literal formats and format columns alike. UTC/NTZ coarse units use integer calendar
-/// arithmetic instead. Like every native local-time conversion, it stops applying DST after
-/// chrono-tz's last transition, around 2099, while Spark keeps applying the zone's rules (#6816).
+/// arithmetic instead. Timestamps past the end of that range never get here, because
+/// `timestamp_trunc_upstream` moves them into chrono-tz's transition table first.
 fn timestamp_trunc_legacy(
     array: &TimestampMicrosecondArray,
     format: &str,
@@ -1103,6 +1104,15 @@ fn timestamp_trunc_upstream(
     if matches!(granularity, "week" | "month" | "quarter" | "year") {
         if let Some(timezone) = array.timezone().filter(|tz| !is_utc_timezone(tz)) {
             return timestamp_trunc_coarse_tz(array, format, timezone);
+        }
+    }
+
+    // DataFusion resolves HOUR and DAY with arrow's timezone, which has no rules past its table.
+    if matches!(granularity, "hour" | "day") && array.timezone().is_some() {
+        if let Some(moved) = move_timestamps_into_table(array) {
+            let result =
+                timestamp_trunc_upstream(&moved, format, wrap_second_millisecond_overflow)?;
+            return Ok(move_timestamps_out_of_table(&result, array)?);
         }
     }
 

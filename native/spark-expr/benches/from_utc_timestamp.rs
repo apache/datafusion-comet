@@ -15,9 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! `from_utc_timestamp` is a datafusion-spark passthrough. Comet's serde wires it directly, so the
-//! kernel itself is upstream; this bench guards against regressions in the version Comet pins and
-//! is the same shape as the (composed) `convert_timezone` cost.
+//! `from_utc_timestamp` is datafusion-spark's kernel behind Comet's `SparkUtcTimestamp` wrapper.
+//! This bench guards both against regressions and is the same shape as the (composed)
+//! `convert_timezone` cost.
 
 use arrow::array::Array;
 use arrow::datatypes::{DataType, Field};
@@ -25,7 +25,7 @@ use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl};
-use datafusion_spark::function::datetime::from_utc_timestamp::SparkFromUtcTimestamp;
+use datafusion_comet_spark_expr::SparkUtcTimestamp;
 use std::hint::black_box;
 use std::sync::Arc;
 
@@ -37,7 +37,7 @@ const TZ: &str = "America/Los_Angeles";
 const MICROS_PER_DAY: i64 = 86_400_000_000;
 
 fn criterion_benchmark(c: &mut Criterion) {
-    let udf = SparkFromUtcTimestamp::new();
+    let udf = SparkUtcTimestamp::from_utc();
     let return_field = Arc::new(Field::new(
         "from_utc_timestamp",
         DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, None),

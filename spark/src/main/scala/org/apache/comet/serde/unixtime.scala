@@ -19,20 +19,22 @@
 
 package org.apache.comet.serde
 
-import org.apache.spark.sql.catalyst.expressions.{Attribute, FromUnixTime, Literal}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Cast, FromUnixTime, Literal, SecondsToTimestamp}
 import org.apache.spark.sql.catalyst.util.TimestampFormatter
+import org.apache.spark.sql.types.TimestampNTZType
 
 import org.apache.comet.serde.QueryPlanSerde.{exprToProtoInternal, scalarFunctionExprToProto}
 
-// TODO: DataFusion supports only -8334601211038 <= sec <= 8210266876799
-// https://github.com/apache/datafusion/issues/16594
+// TODO: Spark formats every `sec`, Comet does not. `seconds_to_timestamp` raises `long overflow`
+// past about +/-9.2e12, where Spark wraps around, and the cast to TIMESTAMP_NTZ fails when the
+// instant or its local time is outside chrono's years -262143 to 262142.
 object CometFromUnixTime extends CometExpressionSerde[FromUnixTime] with CodegenDispatchFallback {
 
-  // Applies even to the default format: Comet executes natively but DataFusion's valid timestamp
-  // range differs from Spark, so results can differ outside that range.
+  // Applies even to the default format, which Comet executes natively.
   private val timestampRangeReason =
-    "DataFusion's valid timestamp range differs from Spark" +
-      " (https://github.com/apache/datafusion/issues/16594)"
+    "Comet raises an error for some values that Spark formats: timestamps whose UTC or " +
+      "session-local year is outside -262143 to 262142, and seconds beyond about +/-9.2e12, " +
+      "which overflow 64-bit microseconds and wrap around in Spark"
 
   // The native (DataFusion) path covers only the default pattern; documented as an unsupported
   // limitation of that path rather than an incompatibility (see #4575).
@@ -68,25 +70,15 @@ object CometFromUnixTime extends CometExpressionSerde[FromUnixTime] with Codegen
       binding: Boolean): Option[ExprOuterClass.Expr] = {
     // getSupportLevel reports a non-default format as `Unsupported`, so it is routed to the
     // codegen dispatcher (or falls back) before reaching here; only the default pattern arrives.
-    val secExpr = exprToProtoInternal(expr.sec, inputs, binding)
+    // `to_char` cannot find the local time of an instant past chrono-tz's transition table, so
+    // give it a local time that Comet's cast has already resolved.
+    val localTime = Cast(SecondsToTimestamp(expr.sec), TimestampNTZType, expr.timeZoneId)
+    val localTimeExpr = exprToProtoInternal(localTime, inputs, binding)
     // TODO: DataFusion toChar does not support Spark datetime pattern format
     // https://github.com/apache/datafusion/issues/16577
     // https://github.com/apache/datafusion/issues/14536
     // After fixing these issues, use provided `format` instead of the manual replacement below
     val formatExpr = exprToProtoInternal(Literal("%Y-%m-%d %H:%M:%S"), inputs, binding)
-    val timeZone =
-      exprToProtoInternal(
-        Literal(CometTimeZone.nativeId(expr.timeZoneId).orNull),
-        inputs,
-        binding)
-
-    if (secExpr.isDefined && formatExpr.isDefined) {
-      val timestampExpr =
-        scalarFunctionExprToProto("from_unixtime", Seq(secExpr, timeZone): _*)
-      val optExpr = scalarFunctionExprToProto("to_char", Seq(timestampExpr, formatExpr): _*)
-      optExpr
-    } else {
-      None
-    }
+    scalarFunctionExprToProto("to_char", localTimeExpr, formatExpr)
   }
 }

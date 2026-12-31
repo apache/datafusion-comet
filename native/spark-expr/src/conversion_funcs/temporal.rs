@@ -15,9 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::timezone::Tz;
 use crate::utils::resolve_local_datetime;
 use crate::{EvalMode, SparkCastOptions, SparkResult};
-use arrow::array::timezone::Tz;
 use arrow::array::{ArrayRef, AsArray, TimestampMicrosecondBuilder};
 use arrow::compute::{cast_with_options, CastOptions};
 use arrow::datatypes::{DataType, Date32Type, TimeUnit};

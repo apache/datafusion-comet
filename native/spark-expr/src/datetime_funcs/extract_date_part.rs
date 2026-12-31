@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::timezone::move_array_into_table;
 use crate::utils::array_with_timezone;
 use arrow::array::{Array, ArrayRef, Decimal128Array, Int32Array, TimestampMicrosecondArray};
 use arrow::compute::{date_part, DatePart};
@@ -162,7 +163,7 @@ macro_rules! extract_date_part {
                             array
                         } else {
                             array_with_timezone(
-                                array,
+                                move_array_into_table(array),
                                 self.timezone.clone(),
                                 Some(&DataType::Timestamp(
                                     Microsecond,

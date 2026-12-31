@@ -29,7 +29,7 @@ use arrow::{
 use datafusion::logical_expr::EmitTo;
 use std::sync::Arc;
 
-use arrow::array::timezone::Tz;
+use crate::timezone::Tz;
 use arrow::array::types::TimestampMillisecondType;
 use arrow::error::ArrowError;
 use arrow::{
@@ -279,14 +279,15 @@ pub(crate) fn cast_timestamp_to_ntz(
             let array = as_primitive_array::<TimestampMicrosecondType>(&array);
             let result: PrimitiveArray<TimestampMicrosecondType> = array.try_unary(|value| {
                 as_datetime::<TimestampMicrosecondType>(value)
-                    .ok_or_else(|| datetime_cast_err(value))
-                    .map(|utc_naive| {
-                        // Convert UTC naive datetime → local datetime in session TZ
-                        let local_dt = tz.from_utc_datetime(&utc_naive);
-                        // Re-encode as epoch-relative μs treating local time as UTC anchor.
-                        // This produces the NTZ representation (no offset applied).
-                        local_dt.naive_local().and_utc().timestamp_micros()
+                    // Convert UTC naive datetime → local datetime in session TZ. The local time
+                    // can fall outside chrono's range when the instant does not.
+                    .and_then(|utc_naive| {
+                        utc_naive.checked_add_offset(tz.offset_from_utc_datetime(&utc_naive).fix())
                     })
+                    // Re-encode as epoch-relative μs treating local time as UTC anchor.
+                    // This produces the NTZ representation (no offset applied).
+                    .map(|local| local.and_utc().timestamp_micros())
+                    .ok_or_else(|| datetime_cast_err(value))
             })?;
             // No timezone annotation on output = TIMESTAMP_NTZ
             Ok(Arc::new(result))
@@ -394,6 +395,18 @@ pub fn unlikely(b: bool) -> bool {
 mod tests {
     use super::*;
     use arrow::array::TimestampMicrosecondArray;
+
+    #[test]
+    fn cast_to_ntz_errors_when_the_local_time_is_out_of_range() {
+        for (utc, timezone) in [
+            (NaiveDateTime::MIN, "America/Los_Angeles"),
+            (NaiveDateTime::MAX, "Asia/Kolkata"),
+        ] {
+            let micros = utc.and_utc().timestamp_micros();
+            let array = TimestampMicrosecondArray::from(vec![micros]).with_timezone("UTC");
+            assert!(cast_timestamp_to_ntz(Arc::new(array), timezone).is_err());
+        }
+    }
 
     fn array_containing(local_datetime: &str) -> ArrayRef {
         let dt = NaiveDateTime::parse_from_str(local_datetime, "%Y-%m-%d %H:%M:%S").unwrap();
