@@ -678,8 +678,9 @@ case class CometScanRule(session: SparkSession)
         // NOT the metadata bucket. When data/delete files span multiple S3 buckets, one FileIO
         // cannot carry each bucket's per-bucket endpoint/credentials, so fall back.
         if (taskValidation.dataFileBuckets.size > 1) {
+          val buckets = taskValidation.dataFileBuckets.toSeq.sorted.map(CometScanRule.displayHost)
           fallbackReasons += "Iceberg scan reads data/delete files across multiple S3 buckets " +
-            s"(${taskValidation.dataFileBuckets.toSeq.sorted.mkString(", ")}); Comet's native " +
+            s"(${buckets.mkString(", ")}); Comet's native " +
             "reader uses a single object-store configuration per scan and cannot apply " +
             "per-bucket S3 settings to each"
           return withFallbackReasons(scanExec, fallbackReasons.toSet)
@@ -1099,7 +1100,9 @@ case class CometScanRule(session: SparkSession)
           val undeclared = CometIcebergNativeScan.undeclaredHdfsNameservice(
             taskValidation.hdfsAuthorities,
             metadata.catalogProperties)
-          undeclared.foreach { ns =>
+          undeclared.foreach { authority =>
+            val ns =
+              CometScanRule.displayHost(authority.substring(authority.lastIndexOf('@') + 1))
             fallbackReasons += s"Iceberg scan reads HDFS authority '$ns', which has no port and " +
               "which the Hadoop configuration does not declare as a nameservice " +
               s"(dfs.ha.namenodes.$ns, and a host:port dfs.namenode.rpc-address.$ns.<id> for " +
@@ -1760,6 +1763,13 @@ object CometScanRule extends Logging {
     (scheme.exists(s3CompliantSchemes.contains) &&
       NativeConfig.bucketForUri(uri, s3CompliantSchemes).isDefined)
   }
+
+  /**
+   * A bucket or portless HDFS host for a message. Neither holds a `:`, so one inside it means the
+   * authority ended at a `/`, `?` or `#` in a password, and `host` holds the start of it.
+   */
+  private def displayHost(host: String): String =
+    if (host.stripSuffix(":").contains(':')) "<unparseable>" else host
 
   /**
    * Single-pass validation of Iceberg FileScanTasks.

@@ -38,6 +38,7 @@ import com.google.common.base.Objects
 
 import org.apache.comet.{DataTypeSupport, MetricsSupport}
 import org.apache.comet.iceberg.CometIcebergNativeScanMetadata
+import org.apache.comet.objectstore.NativeConfig
 
 case class CometBatchScanExec(
     wrapped: BatchScanExec,
@@ -121,16 +122,29 @@ case class CometBatchScanExec(
   }
 
   override def nodeName: String = {
-    wrapped.nodeName.replace("BatchScan", "CometBatchScan")
+    redactIfIceberg(wrapped.nodeName.replace("BatchScan", "CometBatchScan"))
+  }
+
+  /**
+   * Iceberg names and describes a table loaded by path by its location. URLs in pushed filters
+   * are shown the same way.
+   */
+  private def redactIfIceberg(text: String): String = nativeIcebergScanMetadata match {
+    case Some(_) => NativeConfig.redactLocations(text)
+    case _ => text
   }
 
   override def simpleString(maxFields: Int): String = {
     val truncatedOutputString = truncatedString(output, "[", ", ", "]", maxFields)
     val runtimeFiltersString =
       s"RuntimeFilters: ${runtimeFilters.mkString("[", ",", "]")}"
-    val result = s"$nodeName$truncatedOutputString ${scan.description()} $runtimeFiltersString"
+    val description = redactIfIceberg(scan.description())
+    val result = s"$nodeName$truncatedOutputString $description $runtimeFiltersString"
     redact(result)
   }
+
+  override def verboseStringWithOperatorId(): String =
+    redactIfIceberg(super.verboseStringWithOperatorId())
 
   protected def wrappedScan: BatchScanExec = {
     // The runtime filters in this scan could be transformed by optimizer rules such as

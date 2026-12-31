@@ -91,7 +91,9 @@ private[spark] class CometExecRDD(
   require(
     perPartitionByKey.values.forall(_.length == numPartitions),
     s"All per-partition arrays must have length $numPartitions, but found: " +
-      perPartitionByKey.map { case (key, arr) => s"$key -> ${arr.length}" }.mkString(", "))
+      perPartitionByKey
+        .map { case (key, arr) => s"${PlanDataInjector.displayKey(key)} -> ${arr.length}" }
+        .mkString(", "))
 
   private val sqlConf = CapturedSQLConf.capture()
 

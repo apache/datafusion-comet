@@ -20,12 +20,14 @@
 package org.apache.spark.sql.comet
 
 import scala.concurrent.duration.DurationInt
+import scala.reflect.ClassTag
 
 import org.apache.spark.sql.{CometTestBase, DataFrame, SparkSession}
 import org.apache.spark.sql.functions.col
 import org.apache.spark.util.Utils
 
-import org.apache.comet.CometConf
+import org.apache.comet.{CometConf, CometRuntimeException}
+import org.apache.comet.serde.OperatorOuterClass.{IcebergScan, IcebergScanCommon, Operator}
 
 /**
  * End-to-end lifecycle of the executor-side plan data held by [[PlanDataInjector]]. A map-only
@@ -97,6 +99,88 @@ class PlanDataInjectorShuffleLifecycleSuite extends CometTestBase {
       val keys = added.values.head
       assert(keys.nonEmpty, "the native scan must have been prepared under the shuffle's id")
       keys
+    }
+  }
+
+  test("plan data errors name an Iceberg scan without its location's secrets") {
+    def icebergScan(scanHashCode: Int, planId: Int): Operator = {
+      val common = IcebergScanCommon
+        .newBuilder()
+        .setMetadataLocation("s3://user:secret@bucket/t/metadata/v1.json?sig=abc")
+        .setScanHashCode(scanHashCode)
+      Operator
+        .newBuilder()
+        .setPlanId(planId)
+        .setIcebergScan(IcebergScan.newBuilder().setCommon(common))
+        .build()
+    }
+    val scanOp = icebergScan(scanHashCode = 7, planId = 3)
+    val otherScanOp = icebergScan(scanHashCode = -8, planId = 5)
+    val parquetKey = "CometScan parquet db.t (1)_7#4"
+    // One partition of data for each scan, where the plan has two.
+    val short =
+      (Seq(scanOp, otherScanOp).flatMap(IcebergPlanDataInjector.getKey(_)) :+ parquetKey)
+        .map(_ -> Array(PartitionPlanData(Array[Byte](1))))
+        .toMap
+    val metrics = CometMetricNode(Map.empty)
+    val sc = spark.sparkContext
+
+    def message[T <: Throwable: ClassTag](f: => Any): String = intercept[T](f).getMessage
+
+    val lengthErrors = Seq(
+      message[IllegalArgumentException] {
+        new CometIcebergScanWriteRDD(
+          sc,
+          scanOp,
+          metrics,
+          commonByKey = Map.empty,
+          perPartitionByKey = short,
+          numPartitions = 2,
+          probe = None)
+      },
+      message[IllegalArgumentException] {
+        CometExecRDD(
+          sc,
+          inputRDDs = Seq(sc.parallelize(Seq(1, 2), 2)),
+          commonByKey = Map.empty,
+          perPartitionByKey = short,
+          serializedPlan = Array.emptyByteArray,
+          planFingerprint = 0L,
+          numPartitions = 2,
+          numOutputCols = 0,
+          nativeMetrics = metrics,
+          subqueries = Seq.empty)
+      },
+      message[IllegalArgumentException] {
+        NativeExecContext(
+          inputs = Seq.empty,
+          numPartitions = 2,
+          subqueries = Seq.empty,
+          broadcastedHadoopConfForEncryption = None,
+          encryptedFilePaths = Seq.empty,
+          commonByKey = Map.empty,
+          perPartitionByKey = short,
+          shuffleScanIndices = Set.empty,
+          hasScanInput = false)
+      })
+    val missing = message[CometRuntimeException] {
+      val bytes = scanOp.toByteArray
+      val basePlan =
+        PlanDataInjector.parseBasePlan(bytes, PlanDataInjector.planFingerprint(bytes))
+      PlanDataInjector.injectPlanData(
+        basePlan,
+        Map.empty[String, Array[Byte]],
+        Map.empty[String, Array[Byte]])
+    }
+
+    val errors = missing +: lengthErrors
+    val leaking =
+      errors.filter(error => Seq("user", "secret", "sig", "abc").exists(error.contains(_)))
+    assert(leaking.isEmpty, leaking.mkString("\n", "\n", ""))
+    val shown = "s3://***@bucket/t/metadata/v1.json"
+    assert(missing.endsWith(s"${shown}_7#3"), missing)
+    for (error <- lengthErrors; key <- Seq(s"${shown}_7#3", s"${shown}_-8#5", parquetKey)) {
+      assert(error.contains(s"$key -> 1"), error)
     }
   }
 

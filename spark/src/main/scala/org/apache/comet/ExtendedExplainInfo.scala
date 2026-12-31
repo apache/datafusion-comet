@@ -29,10 +29,12 @@ import org.apache.spark.sql.catalyst.trees.{TreeNode, TreeNodeTag}
 import org.apache.spark.sql.comet.{CometColumnarToRowExec, CometEmptyRelationExec, CometInMemoryTableScanExec, CometPlan, CometSparkToColumnarExec}
 import org.apache.spark.sql.execution.{ColumnarToRowExec, InputAdapter, ReusedSubqueryExec, RowToColumnarExec, SparkPlan, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AQEShuffleReadExec, QueryStageExec}
+import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.execution.exchange.{Exchange, ReusedExchangeExec}
 
 import org.apache.comet.CometExplainInfo.getActualPlan
 import org.apache.comet.annotation.Public
+import org.apache.comet.objectstore.NativeConfig
 
 @Public
 class ExtendedExplainInfo extends ExtendedExplainGenerator {
@@ -164,6 +166,14 @@ class ExtendedExplainInfo extends ExtendedExplainGenerator {
     ordered.reverse
   }
 
+  // Iceberg names a table loaded by path by its location. Other names are shown as written, since
+  // a V2 file scan is named by its paths, and a glob in one does not parse as a URI.
+  private def displayName(node: TreeNode[_]): String = node match {
+    case s: BatchScanExec if s.scan.getClass.getName.startsWith("org.apache.iceberg.") =>
+      NativeConfig.redactLocations(s.nodeName)
+    case _ => node.nodeName
+  }
+
   // Simplified generateTreeString from Spark TreeNode. Appends explain info to the node if any
   def generateTreeString(
       node: TreeNode[_],
@@ -214,12 +224,12 @@ class ExtendedExplainInfo extends ExtendedExplainGenerator {
     val fallback = node.getTagValue(CometExplainInfo.FALLBACK_REASONS)
     val info = node.getTagValue(CometExplainInfo.EXTENSION_INFO)
     val str = if (fallback.nonEmpty || info.exists(_.nonEmpty)) {
-      val sb = new StringBuilder(" ").append(node.nodeName)
+      val sb = new StringBuilder(" ").append(displayName(node))
       fallback.foreach(v => sb.append(s" [COMET: ${v.mkString(", ")}]"))
       info.filter(_.nonEmpty).foreach(v => sb.append(s" [COMET-INFO: ${v.mkString(", ")}]"))
       sb.toString()
     } else {
-      node.nodeName
+      displayName(node)
     }
     outString.append(str)
     outString.append("\n")

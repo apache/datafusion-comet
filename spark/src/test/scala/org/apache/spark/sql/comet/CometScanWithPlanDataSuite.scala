@@ -165,6 +165,21 @@ class CometScanWithPlanDataSuite extends AnyFunSuite {
     }
   }
 
+  test("the error for two scans under one key leaves out a location's secrets") {
+    val location = "s3://user:secret@bucket/t/metadata/v1.json?sig=abc"
+    val shown = "s3://***@bucket/t/metadata/v1.json"
+    Seq(
+      s"${location}_7#3" -> s"${shown}_7#3",
+      s"${location}_-7" -> s"${shown}_-7",
+      s"$location#3" -> s"$shown#3").foreach { case (key, expected) =>
+      val base = StubScan(key, Array[Byte](1), Array(Array[Byte](10)))
+      val e = intercept[CometRuntimeException] {
+        PlanDataInjector.findAllPlanData(StubParent(base, base.copy(common = Array[Byte](2))))
+      }
+      assert(e.getMessage.endsWith(s"under key $expected"), e.getMessage)
+    }
+  }
+
   test("PlanDataInjector registry contains only built-in injectors on a default build") {
     // No contrib ships a META-INF/services/...PlanDataInjector on the default test classpath, so
     // ServiceLoader discovery adds nothing and the registry is exactly the two built-ins.

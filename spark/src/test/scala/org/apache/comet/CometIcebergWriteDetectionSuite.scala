@@ -38,14 +38,17 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.CometTestBase
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference}
-import org.apache.spark.sql.comet.{CometIcebergNativeScanExec, CometIcebergWriteExec, CometSparkToColumnarExec, IcebergWriteExec, SerializedPlan}
+import org.apache.spark.sql.comet.{CometBatchScanExec, CometIcebergNativeScanExec, CometIcebergWriteExec, CometSparkToColumnarExec, IcebergWriteExec, SerializedPlan}
+import org.apache.spark.sql.connector.catalog.{Table, TableCapability}
+import org.apache.spark.sql.connector.read.Scan
 import org.apache.spark.sql.execution.{ApplyColumnarRulesAndInsertTransitions, ColumnarToRowExec, CommandExecutionMode, LeafExecNode, SparkPlan}
-import org.apache.spark.sql.types.{BinaryType, IntegerType}
+import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
+import org.apache.spark.sql.types.{BinaryType, IntegerType, StructType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
-import org.apache.comet.CometSparkSessionExtensions.isSpark40Plus
+import org.apache.comet.CometSparkSessionExtensions.{isSpark40Plus, withFallbackReason}
 import org.apache.comet.iceberg.IcebergReflection
-import org.apache.comet.rules.EliminateRedundantTransitions
+import org.apache.comet.rules.{CometScanRule, EliminateRedundantTransitions}
 import org.apache.comet.serde.{Compatible, SupportLevel, Unsupported}
 import org.apache.comet.serde.OperatorOuterClass.{IcebergWrite, IcebergWriteCommon, IcebergWriterMode, Operator}
 import org.apache.comet.serde.operator.CometIcebergNativeWrite
@@ -1860,6 +1863,82 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
       rendered)
     Seq("alice", "SECRET", "SAS-MARKER", "FRAG-MARKER").foreach(marker =>
       assert(!rendered.contains(marker), rendered))
+  }
+
+  test("Iceberg scans' plan strings hide the secrets of a table loaded by path") {
+    withDetectionCatalog { warehouseDir =>
+      createTable("loaded_by_path", partitionSpec = "")
+      val path = new File(warehouseDir, s"$ns/loaded_by_path").getAbsolutePath
+      withSQLConf(
+        CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "true",
+        "spark.sql.catalog.default_iceberg" -> "org.apache.iceberg.spark.SparkCatalog",
+        "spark.sql.catalog.default_iceberg.type" -> "hadoop",
+        "spark.sql.catalog.default_iceberg.warehouse" -> warehouseDir.getAbsolutePath) {
+        val batchScan = spark.read
+          .format("iceberg")
+          .load(path)
+          .queryExecution
+          .sparkPlan
+          .collectFirst { case scan: BatchScanExec => scan }
+          .get
+        // Iceberg names such a table by its location.
+        val tableName = batchScan.table.name()
+        val described = batchScan.scan.description()
+        Seq(tableName, described).foreach(text => assert(text.contains(path), text))
+        val location = "s3a://alice:SECRET@bucket/db/t?sig=SAS-MARKER"
+        val secretScan = batchScan.copy(
+          scan = describedAs(described.replace(path, location)),
+          table = tableNamed(tableName.replace(path, location)))
+        val nativeScan = CometIcebergNativeScanExec(
+          Operator.newBuilder().build(),
+          output = Seq.empty,
+          runtimeFilters = Seq.empty,
+          originalPlan = secretScan,
+          serializedPlanOpt = SerializedPlan(None),
+          metadataLocation = "s3a://bucket/db/t/metadata/v3.metadata.json",
+          scanHashCode = 0,
+          nativeIcebergScanMetadata = null)
+        val claimed = CometScanRule(spark).apply(batchScan) match {
+          case scan: CometBatchScanExec => scan
+          case other => fail(s"expected the scan to be claimed: $other")
+        }
+        def planStrings(scan: SparkPlan): Seq[String] =
+          Seq(scan.simpleString(Int.MaxValue), scan.verboseStringWithOperatorId())
+        def report(scan: SparkPlan): String = new ExtendedExplainInfo().generateVerboseInfo(scan)
+        // The report tells an Iceberg scan by its class.
+        val declined = secretScan.copy(scan = batchScan.scan)
+        val declinedWithReason =
+          withFallbackReason(secretScan.copy(scan = batchScan.scan), "declined")
+        val rendered = Seq(nativeScan, claimed.copy(wrapped = secretScan)).flatMap(planStrings) ++
+          Seq(declined, declinedWithReason).map(report)
+        val leaking = rendered.filter(text =>
+          Seq("alice", "SECRET", "SAS-MARKER").exists(text.contains(_)) ||
+            !text.contains("s3a://***@bucket/db/t"))
+        assert(leaking.isEmpty, leaking.mkString("\n", "\n", ""))
+
+        // Spark's own text for other scans is left as written.
+        val parquet =
+          "parquet Location: InMemoryFileIndex(1 paths)[s3://user:pass@b/k], PushedFilters: []"
+        val parquetName = "parquet s3://b/{x,y}"
+        val parquetScan =
+          batchScan.copy(scan = describedAs(parquet), table = tableNamed(parquetName))
+        planStrings(CometBatchScanExec(parquetScan, runtimeFilters = Seq.empty)).foreach(text =>
+          assert(text.contains(parquet) && text.contains(parquetName), text))
+        assert(report(parquetScan).contains(parquetName))
+      }
+    }
+  }
+
+  private def tableNamed(text: String): Table = new Table {
+    override def name(): String = text
+    override def schema(): StructType = new StructType()
+    override def capabilities(): java.util.Set[TableCapability] =
+      java.util.Collections.emptySet[TableCapability]()
+  }
+
+  private def describedAs(text: String): Scan = new Scan {
+    override def readSchema(): StructType = new StructType()
+    override def description(): String = text
   }
 
   test("gs data location under ResolvingFileIO with a GCSFileIO that fails to initialize") {

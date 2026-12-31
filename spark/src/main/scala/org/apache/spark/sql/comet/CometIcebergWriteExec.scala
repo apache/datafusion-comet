@@ -590,7 +590,9 @@ private class CometIcebergScanWriteRDD(
   require(
     perPartitionByKey.values.forall(_.length == numPartitions),
     s"The scan's file tasks must cover its $numPartitions partitions, got " +
-      perPartitionByKey.map { case (key, data) => s"$key -> ${data.length}" }.mkString(", "))
+      perPartitionByKey
+        .map { case (key, data) => s"${PlanDataInjector.displayKey(key)} -> ${data.length}" }
+        .mkString(", "))
 
   // The plan is the same for every task, so tasks share its parsed form (see `parseBasePlan`).
   private val basePlan = CometExec.serializeNativePlan(nativeOp)
