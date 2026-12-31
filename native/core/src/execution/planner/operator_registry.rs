@@ -126,6 +126,7 @@ impl OperatorRegistry {
     /// Register all operator builders
     fn register_all_operators(&mut self) {
         self.register_projection_operators();
+        self.register_limit_operators();
         self.register_aggregate_operators();
         self.register_join_operators();
         self.register_window_operators();
@@ -141,6 +142,14 @@ impl OperatorRegistry {
 
         self.builders
             .insert(OperatorType::Projection, Box::new(ProjectionBuilder));
+    }
+
+    /// Register limit operators
+    fn register_limit_operators(&mut self) {
+        use super::limit::LimitBuilder;
+
+        self.builders
+            .insert(OperatorType::Limit, Box::new(LimitBuilder));
     }
 
     /// Register aggregate operators
