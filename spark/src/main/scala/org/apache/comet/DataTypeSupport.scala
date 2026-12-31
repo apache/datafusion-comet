@@ -28,6 +28,7 @@ import org.apache.spark.sql.execution.datasources.parquet.ParquetUtils
 import org.apache.spark.sql.types._
 
 import org.apache.comet.DataTypeSupport.{hasDuplicateFieldNames, ARRAY_ELEMENT, MAP_KEY, MAP_VALUE}
+import org.apache.comet.serde.QueryPlanSerde.serializeDataType
 
 trait DataTypeSupport {
 
@@ -53,6 +54,11 @@ trait DataTypeSupport {
       fallbackReasons: ListBuffer[String]): Boolean = {
 
     dt match {
+      case decimal: DecimalType if serializeDataType(decimal).isEmpty =>
+        fallbackReasons +=
+          s"Unsupported $name of type $dt: decimal scale is outside Arrow's supported range " +
+            "[-128, 127]"
+        false
       case BooleanType | ByteType | ShortType | IntegerType | LongType | FloatType | DoubleType |
           BinaryType | StringType | _: DecimalType | DateType | TimestampType | TimestampNTZType |
           CalendarIntervalType =>
