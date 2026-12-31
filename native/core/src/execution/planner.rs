@@ -2154,6 +2154,9 @@ impl PhysicalPlanner {
                     //    types unchanged. Same as DF52 behavior.
                     let coerced_types = match func.coerce_types(&input_expr_types) {
                         Ok(types) => types,
+                        Err(_) if fun_name == "array_remove_all" => {
+                            unify_element_nullability(&input_expr_types)
+                        }
                         Err(_) if needs_fields_coercion(&func.signature().type_signature) => {
                             let input_fields: Vec<_> = input_expr_types
                                 .iter()
@@ -2282,6 +2285,21 @@ impl PhysicalPlanner {
             Ok(Arc::new(CastExpr::new(child, widened, None)))
         }
     }
+}
+
+/// `array_remove_all` needs the array's elements and the value to have the same type, including
+/// the nullability of nested fields, which Spark ignores. Makes a nested field nullable on both
+/// sides when either side has it nullable.
+fn unify_element_nullability(types: &[DataType]) -> Vec<DataType> {
+    if let [DataType::List(element), value] = types {
+        let mut merged = element.as_ref().clone();
+        let value = Field::new(element.name(), value.clone(), element.is_nullable());
+        if value.data_type().is_nested() && merged.try_merge(&value).is_ok() {
+            let element_type = merged.data_type().clone();
+            return vec![DataType::List(Arc::new(merged)), element_type];
+        }
+    }
+    types.to_vec()
 }
 
 /// Strip any [`CheckedBinaryExpr`] wrappers so callers can inspect the expression
