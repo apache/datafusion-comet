@@ -265,11 +265,11 @@ jobs:
             mkdir -p "$lib_dir/amd64" "$lib_dir/aarch64"
             cp native-libs/libcomet-linux-amd64/libcomet.so "$lib_dir/amd64/"
             cp native-libs/libcomet-linux-aarch64/libcomet.so "$lib_dir/aarch64/"
-            # Package first so the jar can be checked before it is published.
+            # Verify the JARs before publishing either artifact.
             # $profiles is a space-separated list of -P flags, so it must
             # word-split.
             # shellcheck disable=SC2086
-            ./mvnw -B package -DskipTests $profiles
+            ./mvnw -B verify -DskipTests $profiles
             # Only the shaded plugin jar, not the sources or unshaded jars.
             built=(spark/target/comet-spark-spark*_*-"$version".jar)
             if [ "${#built[@]}" -ne 1 ] || [ ! -f "${built[0]}" ]; then

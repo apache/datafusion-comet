@@ -60,6 +60,8 @@ FILTERS = {
         ".github/actions/setup-builder/**",
         ".github/actions/java-test/**",
         ".github/actions/maven-bootstrap/**",
+        "dev/generate-binary-license.py",
+        "dev/licenses/**",
         ".github/actions/rust-test/**",
         ".github/actions/upload-artifact-retry/**",
         ".github/actions/download-artifact-retry/**",

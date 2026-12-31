@@ -356,8 +356,10 @@ in the release artifacts (see [#2232](https://github.com/apache/datafusion-comet
 
 #### Setup to do the build
 
-The build process requires Docker. Download the latest Docker Desktop from https://www.docker.com/products/docker-desktop/.
-If you have multiple docker contexts running switch to the context of the Docker Desktop. For example -
+The build host needs Docker, Python 3, and the Rust toolchain. Maven uses Python and Cargo on the
+host to generate the binary LICENSE from the locked dependencies during JAR packaging.
+
+If you have multiple Docker contexts, switch to the Docker Desktop context.
 
 ```shell
 $ docker context ls

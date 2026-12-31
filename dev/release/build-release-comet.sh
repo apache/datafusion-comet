@@ -105,6 +105,13 @@ fi
 
 echo "Building binaries from $REPO/$BRANCH"
 
+for tool in python3 cargo; do
+  if ! command -v "$tool" >/dev/null; then
+    echo "Error: $tool is required on the host to generate the binary LICENSE." >&2
+    exit 1
+  fi
+done
+
 # Check Java version
 JAVA_VERSION=$(java -version 2>&1 | awk -F '"' '/version/ {print $2}' | awk -F '.' '{print $1}')
 if [ "$JAVA_VERSION" -lt 17 ]; then
