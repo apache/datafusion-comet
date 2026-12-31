@@ -55,3 +55,26 @@ INSERT INTO test_ai_legacy VALUES
 
 query
 SELECT array_insert(arr, pos, val) FROM test_ai_legacy
+
+-- sequence() declares its elements not null. In legacy mode a negative position one past the
+-- start already pads a NULL, so the result's elements must be nullable, as Spark declares them.
+statement
+CREATE TABLE test_ai_legacy_non_null(n int, pos int) USING parquet
+
+statement
+INSERT INTO test_ai_legacy_non_null VALUES
+  (3, -4),
+  (3, -6),
+  (2, 5),
+  (2, -1),
+  (0, -2),
+  (2, NULL),
+  (NULL, -1)
+
+query
+SELECT n, pos, array_insert(sequence(1, n), pos, 99) FROM test_ai_legacy_non_null
+
+-- An empty array whose elements are declared not null. In legacy mode even -1 pads an empty
+-- array; the default mode needs -2 or lower.
+query
+SELECT pos, array_insert(slice(sequence(1, 1), 1, 0), pos, 7) FROM test_ai_legacy_non_null
