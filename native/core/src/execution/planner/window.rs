@@ -37,10 +37,10 @@ use datafusion::{
         limit::LocalLimitExec,
         projection::ProjectionExec,
         windows::{BoundedWindowAggExec, WindowAggExec},
-        ExecutionPlan, InputOrderMode,
+        ChildrenPropertiesMode, ExecutionPlan, InputOrderMode, ReplaceChildrenOptions,
     },
 };
-use datafusion_comet_operators::{PartitionedRankLimitExec, WindowFnKind};
+use datafusion_comet_operators::{PartitionedRankLimitExec, RankCandidatesExec, WindowFnKind};
 use datafusion_comet_proto::{
     spark_expression::{
         self, agg_expr::ExprStruct as AggExprStruct, expr::ExprStruct, literal::Value, AggExpr,
@@ -231,7 +231,7 @@ impl OperatorBuilder for WindowGroupLimitBuilder {
         //     DENSE_RANK). `partition_prefix_len == 0` degenerates to one big partition
         //     per DF input partition.
         assert_eq!(children.len(), 1);
-        let (scans, shuffle_scans, child) =
+        let (scans, shuffle_scans, mut child) =
             planner.create_plan(&children[0], inputs, partition_count)?;
         let input_schema = child.schema();
 
@@ -275,14 +275,21 @@ impl OperatorBuilder for WindowGroupLimitBuilder {
                 order_keys.push(planner.create_sort_expr(expr, Arc::clone(&input_schema))?);
             }
 
-            // Always route to the streaming `PartitionedRankLimitExec`. Spark's
-            // `WindowGroupLimitExec.requiredChildOrdering` guarantees the child is
-            // sorted by `[partition_keys..., order_keys...]`, so a single pass
-            // suffices. A heap-based top-K would be faster asymptotically but would
-            // reorder rows tied on the ORDER BY keys, which breaks Spark's
-            // `SimpleLimitIterator` / `RankLimitIterator` semantics: for
-            // `ROW_NUMBER()`, Spark assigns ranks in input order to tied rows, and
-            // any deviation surfaces as wrong-row diffs in SPARK-37099-shaped tests.
+            if let Some(filter) = RankCandidatesExec::try_new(
+                &child.native_plan,
+                &partition_keys,
+                &order_keys,
+                fetch,
+                kind,
+            ) {
+                let filter: Arc<dyn ExecutionPlan> = Arc::new(filter);
+                let node = Arc::make_mut(&mut child);
+                node.native_plan = Arc::clone(&node.native_plan).replace_children(
+                    vec![Arc::clone(&filter)],
+                    ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep),
+                )?;
+                node.additional_native_plans.push(filter);
+            }
             Arc::new(PartitionedRankLimitExec::try_new(
                 Arc::clone(&child.native_plan),
                 partition_keys,
