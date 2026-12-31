@@ -27,6 +27,7 @@ import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
 
 import org.apache.arrow.c.CDataDictionaryProvider
+import org.apache.arrow.memory.BufferAllocator
 import org.apache.arrow.vector._
 import org.apache.arrow.vector.complex.{BaseRepeatedValueVector, ListVector, MapVector, StructVector}
 import org.apache.arrow.vector.dictionary.{Dictionary, DictionaryProvider}
@@ -46,6 +47,7 @@ import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.util.io.{ChunkedByteBuffer, ChunkedByteBufferOutputStream}
 
+import org.apache.comet.CometArrowAllocator
 import org.apache.comet.Constants.COMET_CONF_DIR_ENV
 import org.apache.comet.shims.CometTypeShim
 import org.apache.comet.vector.CometVector
@@ -134,12 +136,25 @@ object Utils extends CometTypeShim with Logging {
       CalendarIntervalType
     case d: ArrowType.Duration if d.getUnit == TimeUnit.MICROSECOND => DayTimeIntervalType()
     case t: ArrowType.Time if t.getUnit == TimeUnit.NANOSECOND && t.getBitWidth == 64 =>
+      defaultTimeType.getOrElse(
+        throw new UnsupportedOperationException(s"Unsupported data type: ${dt.toString}"))
+    case _ => throw new UnsupportedOperationException(s"Unsupported data type: ${dt.toString}")
+  }
+
+  /**
+   * Default Spark 4.1+ `TimeType` (`TIME(6)`), resolved reflectively so this file compiles
+   * against Spark 3.5 and 4.0 where `TimeType` does not exist.
+   */
+  lazy val defaultTimeType: Option[DataType] = {
+    try {
       // scalastyle:off classforname
       val clazz = Class.forName("org.apache.spark.sql.types.TimeType$")
       // scalastyle:on classforname
       val module = clazz.getField("MODULE$").get(null)
-      clazz.getMethod("apply").invoke(module).asInstanceOf[DataType]
-    case _ => throw new UnsupportedOperationException(s"Unsupported data type: ${dt.toString}")
+      Some(clazz.getMethod("apply").invoke(module).asInstanceOf[DataType])
+    } catch {
+      case _: ClassNotFoundException => None
+    }
   }
 
   def fromArrowSchema(schema: Schema): StructType = {
@@ -710,7 +725,12 @@ object Utils extends CometTypeShim with Logging {
    * here before the failure is rethrown.
    */
   def getBatchFieldVectorsWithProviders(
-      batch: ColumnarBatch): Seq[(FieldVector, Option[DictionaryProvider])] = {
+      batch: ColumnarBatch): Seq[(FieldVector, Option[DictionaryProvider])] =
+    getBatchFieldVectorsWithProviders(batch, CometArrowAllocator)
+
+  private[comet] def getBatchFieldVectorsWithProviders(
+      batch: ColumnarBatch,
+      allocator: BufferAllocator): Seq[(FieldVector, Option[DictionaryProvider])] = {
     val rows = batch.numRows()
     // Vectors made here rather than taken from `batch`. The caller releases them with the rest of
     // what it writes, but if a later column fails it never gets them, so they are closed here.
@@ -730,8 +750,10 @@ object Utils extends CometTypeShim with Logging {
               else None
 
             val fieldVector = valueVector match {
-              case v: LargeVarCharVector => keep(narrowOffsets(v, ArrowType.Utf8.INSTANCE))
-              case v: LargeVarBinaryVector => keep(narrowOffsets(v, ArrowType.Binary.INSTANCE))
+              case v: LargeVarCharVector =>
+                keep(narrowOffsets(v, ArrowType.Utf8.INSTANCE, allocator))
+              case v: LargeVarBinaryVector =>
+                keep(narrowOffsets(v, ArrowType.Binary.INSTANCE, allocator))
               case v => getFieldVector(v, "serialize")
             }
             (fieldVector, provider)
@@ -741,13 +763,8 @@ object Utils extends CometTypeShim with Logging {
             // `ConstantColumnVector`. Materialise to an Arrow vector so the serialisation path
             // doesn't reject the batch. "UTC" is intentional -- see `ConstantColumnVectors`.
             val materialized = keep(
-              ConstantColumnVectors.materialize(
-                cv,
-                cv.dataType(),
-                rows,
-                s"_const_$index",
-                org.apache.comet.CometArrowAllocator,
-                "UTC"))
+              ConstantColumnVectors
+                .materialize(cv, cv.dataType(), rows, s"_const_$index", allocator, "UTC"))
             (materialized, None)
 
           case c =>
@@ -790,7 +807,8 @@ object Utils extends CometTypeShim with Logging {
    */
   private def narrowOffsets(
       large: BaseLargeVariableWidthVector,
-      narrowType: ArrowType): FieldVector = {
+      narrowType: ArrowType,
+      allocator: BufferAllocator): FieldVector = {
     val numValues = large.getValueCount
     val largeOffsets = large.getOffsetBuffer
     val largeWidth = BaseLargeVariableWidthVector.OFFSET_WIDTH.toLong
@@ -809,7 +827,7 @@ object Utils extends CometTypeShim with Logging {
       large.getField.getName,
       new FieldType(fieldType.isNullable, narrowType, null, fieldType.getMetadata),
       null)
-      .createVector(org.apache.comet.CometArrowAllocator)
+      .createVector(allocator)
       .asInstanceOf[BaseVariableWidthVector]
     try {
       narrow.allocateNew(dataLength, numValues)
