@@ -25,6 +25,7 @@
 // The lint makes easier for code reader/reviewer separate references clones from more heavyweight ones
 #![deny(clippy::clone_on_ref_ptr)]
 
+mod batch_size_scope;
 mod batch_split;
 mod expand;
 mod explode;
@@ -38,6 +39,7 @@ mod sample;
 mod sort_input_coalesce;
 mod spilling_hash_join;
 
+pub use batch_size_scope::BatchSizeScopeExec;
 pub use batch_split::BatchSplitExec;
 pub use expand::ExpandExec;
 pub use explode::ExplodeExec;
