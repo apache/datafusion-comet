@@ -73,8 +73,8 @@
 //! identical.
 //!
 //! Conversion checks also use the raw footer to preserve legacy LIST clipping failures and to see
-//! which leaves the file declares `TIMESTAMP(NANOS)`. With row filters enabled, or for a file with
-//! a `TIMESTAMP(NANOS)` leaf even without them, a deferred conversion failure is raised on the
+//! which leaves the file declares `TIMESTAMP(NANOS)`. With row filters, string columns read as
+//! binary, or a `TIMESTAMP(NANOS)` leaf, a deferred conversion failure is raised on the
 //! first data-page request. Footer, Bloom-filter and page-index reads still proceed, so format
 //! pruning can discard a file without decoding it, but row selection cannot hide the failure.
 //!
@@ -127,7 +127,9 @@ use object_store::{
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::arrow::{encode_arrow_schema, parquet_to_arrow_schema, ARROW_SCHEMA_META_KEY};
-use parquet::basic::{ConvertedType, LogicalType, TimeUnit as ParquetTimeUnit, TimestampType};
+use parquet::basic::{
+    ConvertedType, LogicalType, TimeUnit as ParquetTimeUnit, TimestampType, Type as PhysicalType,
+};
 use parquet::encryption::decrypt::FileDecryptionProperties;
 use parquet::errors::{ParquetError, Result as ParquetResult};
 use parquet::file::metadata::{FileMetaData, KeyValue, ParquetMetaDataBuilder};
@@ -142,6 +144,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::parquet::objectstore::http_metrics::HttpRequestMetrics;
+
+mod binary_as_string;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScanIoSource {
@@ -272,9 +276,9 @@ impl EagerPageIndexReaderFactory {
         }
     }
 
-    /// Retain raw LIST encoding and `TIMESTAMP(NANOS)` leaves for open-time validation. When row
-    /// filters are enabled, or the file has a `TIMESTAMP(NANOS)` leaf, enforce deferred failures
-    /// at the first data-page read, after format pruning.
+    /// Retain raw LIST encoding and `TIMESTAMP(NANOS)` leaves for open-time validation.
+    /// Row filters, binary-as-string checks and `TIMESTAMP(NANOS)` defer failures until
+    /// the first data-page read, after format pruning.
     pub(crate) fn with_conversion_check(
         mut self,
         required: SchemaRef,
@@ -716,7 +720,7 @@ impl AsyncFileReader for EagerPageIndexReader {
                         Arc::clone(&metadata_cache),
                         &object_meta,
                         metadata_size_hint,
-                        file_decryption_properties,
+                        file_decryption_properties.clone(),
                         page_index_policy,
                     )
                     .await?
@@ -763,6 +767,13 @@ impl AsyncFileReader for EagerPageIndexReader {
             } else {
                 metadata
             };
+            let metadata = match &self.conversion_check {
+                Some((required, options, _)) if options.binary_as_string => {
+                    self.read_decimal_bytes(metadata, required, options, file_decryption_properties)
+                        .await?
+                }
+                _ => metadata,
+            };
             let metadata = if spark_variant_schema {
                 with_spark_arrow_schema(metadata)?
             } else {
@@ -773,11 +784,12 @@ impl AsyncFileReader for EagerPageIndexReader {
             {
                 let file = metadata.file_metadata();
                 let columns = file.schema_descr().columns();
-                // Only this check sees the Parquet type of a nanosecond timestamp leaf, so a
-                // `TIMESTAMP(NANOS)` rejection is deferred from here even without row filters.
-                let has_nanos = columns.iter().any(is_nanos_timestamp);
-                let needs_check = *row_filters
-                    || has_nanos
+                // The adapter sees the intermediate Binary type for binaryAsString and loses
+                // the Parquet time unit for TIMESTAMP(NANOS). Report the original types here.
+                let defer_rejection = *row_filters
+                    || conversion_options.binary_as_string
+                    || columns.iter().any(is_nanos_timestamp);
+                let needs_check = defer_rejection
                     || columns.iter().any(|column| {
                         column.self_type().get_basic_info().repetition()
                             == parquet::basic::Repetition::REPEATED
@@ -793,13 +805,8 @@ impl AsyncFileReader for EagerPageIndexReader {
                     Arc::new(schema),
                     conversion_options.clone(),
                 )
-                .map_err(|e| match e {
-                    // Keep structured Spark errors directly inside the Parquet wrapper so
-                    // the JNI error converter preserves Spark's exception type and class.
-                    DataFusionError::External(source) => ParquetError::External(source),
-                    other => ParquetError::External(Box::new(other)),
-                })?;
-                if *row_filters || has_nanos {
+                .map_err(to_parquet_error)?;
+                if defer_rejection {
                     if let Some(rejection) = &rejection {
                         self.deferred_rejections.lock().unwrap().insert(
                             object_meta.location.clone(),
@@ -812,6 +819,14 @@ impl AsyncFileReader for EagerPageIndexReader {
             Ok(metadata)
         }
         .boxed()
+    }
+}
+
+// JNI unwraps the external error to recover Spark's exception type and error class.
+fn to_parquet_error(error: DataFusionError) -> ParquetError {
+    match error {
+        DataFusionError::External(source) => ParquetError::External(source),
+        other => ParquetError::External(Box::new(other)),
     }
 }
 
@@ -829,20 +844,8 @@ async fn load_metadata(
     page_index_policy: Option<PageIndexPolicy>,
 ) -> ParquetResult<(Arc<ParquetMetaData>, usize)> {
     let cache_enabled = file_decryption_properties.is_none();
-    let storage_reads = Arc::new(AtomicUsize::new(0));
-    let footer_payload_bytes = Arc::new(AtomicUsize::new(0));
-    let metadata_store = ScanIoObjectStore {
-        inner: store,
-        scan_io_metrics,
-        role: ScanIoStoreRole::Metadata {
-            storage_reads: Arc::clone(&storage_reads),
-            footer_payload_bytes: Arc::clone(&footer_payload_bytes),
-            footer_payload: OnceLock::new(),
-            footer_recorded: AtomicBool::new(false),
-            file_size: object_meta.size,
-            record_footer_immediately: !cache_enabled,
-        },
-    };
+    let (metadata_store, storage_reads, footer_payload_bytes) =
+        ScanIoObjectStore::for_metadata(store, scan_io_metrics, object_meta.size, !cache_enabled);
 
     let metadata = DFParquetMetadata::new(&metadata_store, object_meta)
         .with_decryption_properties(file_decryption_properties)
@@ -1002,6 +1005,29 @@ struct ScanIoObjectStore {
 }
 
 impl ScanIoObjectStore {
+    fn for_metadata(
+        inner: Arc<dyn ObjectStore>,
+        scan_io_metrics: Arc<ScanIoMetrics>,
+        file_size: u64,
+        record_footer_immediately: bool,
+    ) -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let storage_reads = Arc::<AtomicUsize>::default();
+        let footer_payload_bytes = Arc::<AtomicUsize>::default();
+        let store = Self {
+            inner,
+            scan_io_metrics,
+            role: ScanIoStoreRole::Metadata {
+                storage_reads: Arc::clone(&storage_reads),
+                footer_payload_bytes: Arc::clone(&footer_payload_bytes),
+                footer_payload: OnceLock::new(),
+                footer_recorded: AtomicBool::new(false),
+                file_size,
+                record_footer_immediately,
+            },
+        };
+        (store, storage_reads, footer_payload_bytes)
+    }
+
     fn record_valid_footer(&self) {
         if let ScanIoStoreRole::Metadata {
             footer_payload_bytes,
@@ -1733,6 +1759,113 @@ mod tests {
             ),
             "unexpected error: {source}"
         );
+    }
+
+    async fn decimal_file(
+        properties: WriterProperties,
+        metrics: &ExecutionPlanMetricsSet,
+    ) -> (EagerPageIndexReaderFactory, PartitionedFile) {
+        use parquet::data_type::{ByteArray, ByteArrayType};
+        use parquet::file::writer::SerializedFileWriter;
+        use parquet::schema::parser::parse_message_type;
+
+        let schema = parse_message_type(
+            "message root {
+                REQUIRED BINARY amount (DECIMAL(20,0));
+                REQUIRED BINARY s (DECIMAL(4,0));
+            }",
+        )
+        .unwrap();
+        let mut bytes = Vec::new();
+        let mut writer =
+            SerializedFileWriter::new(&mut bytes, Arc::new(schema), Arc::new(properties)).unwrap();
+        let mut group = writer.next_row_group().unwrap();
+        while let Some(mut column) = group.next_column().unwrap() {
+            column
+                .typed::<ByteArrayType>()
+                .write_batch(&[ByteArray::from(&b"\xff\x80"[..])], None, None)
+                .unwrap();
+            column.close().unwrap();
+        }
+        group.close().unwrap();
+        writer.close().unwrap();
+
+        let store = Arc::new(InMemory::new());
+        let file = PartitionedFile::new("decimal.parquet", bytes.len() as u64);
+        store
+            .put(&file.object_meta.location, Bytes::from(bytes).into())
+            .await
+            .unwrap();
+        let runtime = datafusion::execution::runtime_env::RuntimeEnv::default();
+        let factory = EagerPageIndexReaderFactory::new(
+            store,
+            runtime.cache_manager.get_file_metadata_cache(),
+            ScanIoSource::Local,
+            metrics,
+        );
+        (factory, file)
+    }
+
+    fn decimal_as_string() -> (SchemaRef, SparkParquetOptions) {
+        let required = Arc::new(Schema::new(vec![
+            arrow::datatypes::Field::new("amount", DataType::Decimal128(20, 0), false),
+            arrow::datatypes::Field::new("s", DataType::Utf8, false),
+        ]));
+        let mut options =
+            SparkParquetOptions::new(datafusion_comet_spark_expr::EvalMode::Legacy, "UTC");
+        options.binary_as_string = true;
+        (required, options)
+    }
+
+    #[tokio::test]
+    async fn binary_as_string_hides_page_bounds_only_for_rewritten_decimals() {
+        let metrics = ExecutionPlanMetricsSet::new();
+        let (factory, file) = decimal_file(WriterProperties::default(), &metrics).await;
+        let original = open(&factory, &file, &metrics).await.unwrap();
+        let (required, options) = decimal_as_string();
+        let factory = factory.with_conversion_check(required, options, true);
+        let rewritten = open(&factory, &file, &metrics).await.unwrap();
+
+        let index = rewritten.page_index().unwrap();
+        assert!(index.is_complete());
+        assert!(index.column_index(0, 0).is_some());
+        assert!(index.column_index(0, 1).is_none());
+        assert!(index.offset_index(0, 1).is_some());
+        assert!(original.page_index().unwrap().column_index(0, 1).is_some());
+    }
+
+    #[tokio::test]
+    async fn binary_as_string_reads_encrypted_decimal_bytes_despite_arrow_string_hint() {
+        use arrow::array::AsArray;
+        use parquet::arrow::ParquetRecordBatchStreamBuilder;
+        use parquet::encryption::encrypt::FileEncryptionProperties;
+
+        let (required, options) = decimal_as_string();
+        let key = b"0123456789012345".to_vec();
+        let encryption = FileEncryptionProperties::builder(key.clone())
+            .build()
+            .unwrap();
+        let properties = WriterProperties::builder()
+            .with_file_encryption_properties(encryption)
+            .set_key_value_metadata(Some(vec![KeyValue::new(
+                ARROW_SCHEMA_META_KEY.to_string(),
+                encode_arrow_schema(&required),
+            )]))
+            .build();
+        let metrics = ExecutionPlanMetricsSet::new();
+        let (factory, file) = decimal_file(properties, &metrics).await;
+        let reader: Box<dyn AsyncFileReader> = factory
+            .with_conversion_check(required, options, true)
+            .create_reader(0, file, None, &metrics)
+            .unwrap();
+        let decryption = FileDecryptionProperties::builder(key).build().unwrap();
+        let options = ArrowReaderOptions::new().with_file_decryption_properties(decryption);
+        let builder = ParquetRecordBatchStreamBuilder::new_with_options(reader, options)
+            .await
+            .unwrap();
+        assert_eq!(builder.schema().field(1).data_type(), &DataType::Binary);
+        let batch = builder.build().unwrap().next().await.unwrap().unwrap();
+        assert_eq!(batch.column(1).as_binary::<i32>().value(0), b"\xff\x80");
     }
 
     #[test]

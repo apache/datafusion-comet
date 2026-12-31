@@ -106,6 +106,31 @@ fn remapped_physical_names_keep_reader_filter() {
 }
 
 #[test]
+fn binary_as_string_cast_preserves_required_field_checks() {
+    let key = Field::new("key", DataType::Int32, false);
+    let logical = Arc::new(Schema::new(vec![
+        key.clone(),
+        Field::new("s", DataType::Binary, false),
+    ]));
+    for nullable in [false, true] {
+        let physical = Arc::new(Schema::new(vec![
+            key.clone(),
+            Field::new("s", DataType::Utf8, nullable),
+        ]));
+        let adapter = RuntimeFilterSchemaAdapterFactory::new(
+            spark_factory(false, None),
+            vec![Column::new("key", 0), Column::new("s", 1)],
+        )
+        .create(Arc::clone(&logical), physical)
+        .unwrap();
+        let predicate =
+            DynamicFilterPhysicalExpr::new(vec![Arc::new(Column::new("key", 0))], lit(false));
+        let adapted = adapter.rewrite(Arc::new(predicate)).unwrap();
+        assert_eq!(adapted.is::<DynamicFilterPhysicalExpr>(), !nullable);
+    }
+}
+
+#[test]
 fn missing_column_literals_keep_reader_filter() {
     for default in [None, Some(ScalarValue::Int32(Some(7)))] {
         let logical = Arc::new(Schema::new(vec![
