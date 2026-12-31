@@ -995,6 +995,13 @@ under the License.
 <li><p>The <code class="docutils literal notranslate"><span class="pre">seed</span></code> argument must be a literal value</p></li>
 </ul>
 </section>
+<section id="remainder">
+<h2>Remainder<a class="headerlink" href="#remainder" title="Link to this heading">#</a></h2>
+<p>The following cases are not supported by Comet and always fall back to Spark, regardless of any <code class="docutils literal notranslate"><span class="pre">allowIncompatible</span></code> setting:</p>
+<ul class="simple">
+<li><p>Decimal remainder when an operand has more than 127 integer digits or the aligned operands need more than 76 digits, which requires spark.sql.legacy.allowNegativeScaleOfDecimal=true</p></li>
+</ul>
+</section>
 <section id="round">
 <h2>Round<a class="headerlink" href="#round" title="Link to this heading">#</a></h2>
 <p>The following cases have no native implementation and always run in the JVM using Spark’s code-generated implementation (inside the Comet pipeline):</p>
@@ -1067,6 +1074,7 @@ under the License.
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#least">Least</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#rand">Rand</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#randn">Randn</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#remainder">Remainder</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#round">Round</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#signum">Signum</a></li>
 </ul>

@@ -63,6 +63,12 @@ The following cases are not supported by Comet and always fall back to Spark, re
 
 - The `seed` argument must be a literal value
 
+## Remainder
+
+The following cases are not supported by Comet and always fall back to Spark, regardless of any `allowIncompatible` setting:
+
+- Decimal remainder when an operand has more than 127 integer digits or the aligned operands need more than 76 digits, which requires spark.sql.legacy.allowNegativeScaleOfDecimal=true
+
 ## Round
 
 The following cases have no native implementation and always run in the JVM using Spark's code-generated implementation (inside the Comet pipeline):
