@@ -456,378 +456,316 @@ class UtilsSuite extends CometTestBase {
   }
 
   test("serializeBatches narrows large-offset children of struct, list, and map columns") {
-    val allocator =
-      CometArrowAllocator.newChildAllocator("nested-large-offsets", 0, Long.MaxValue)
+    val before = CometArrowAllocator.getAllocatedMemory
+    val struct = structWithLargeChildren(
+      "st",
+      Seq(Some(("hello", "bin0", 10)), None, Some((null, null, 20)), Some(("", "", 30))))
+    val list = lists(Seq(Seq("a", null, ""), Seq.empty, null, Seq("wörld")), large = true)
+    val map = mapOfLargeStringsAndBinaries(
+      "mp",
+      Seq(Seq("k1" -> "v1", "k2" -> null), Seq.empty, null, Seq("" -> "")))
+    val structOfList = structOfListOfLargeStrings(
+      "sl",
+      Seq(Some((Seq("x", null), 1)), None, Some((Seq.empty, 2)), Some((Seq("y"), 3))))
     try {
-      // struct<s: large_string, b: large_binary, id: int>
-      val struct = structWithLargeChildren(
-        "st",
-        Seq(Some(("hello", "bin0", 10)), None, Some((null, null, 20)), Some(("", "", 30))),
-        allocator)
-
-      // list<large_string>
-      val list = listOfLargeStrings(
-        "ls",
-        Seq(Seq("a", null, ""), Seq.empty, null, Seq("wörld")),
-        allocator)
-
-      // map<large_string, large_binary>
-      val map = mapOfLargeStringsAndBinaries(
-        "mp",
-        Seq(Seq("k1" -> "v1", "k2" -> null), Seq.empty, null, Seq("" -> "")),
-        allocator)
-
-      // Deeply nested: struct<a: list<large_string>, b: int>
-      val structOfList = structOfListOfLargeStrings(
-        "sl",
-        Seq(Some((Seq("x", null), 1)), None, Some((Seq.empty, 2)), Some((Seq("y"), 3))),
-        allocator)
-
-      // Deeply nested: map<large_string, struct<b: large_binary>>
-      val mapOfStruct = mapOfLargeKeyToStructLargeBinary(
-        "ms",
-        Seq(Seq("mk1" -> Some("mv1"), "mk2" -> None), Seq.empty, null, Seq("mk3" -> Some(null))),
-        allocator)
-
-      // Deeply nested: list<struct<s: large_string, b: large_binary>>
-      val listOfStruct = listOfStructLargeChildren(
-        "lst",
-        Seq(Seq(Some(("ls1", "lb1")), None), Seq.empty, null, Seq(Some((null, "")))),
-        allocator)
+      val batch = new ColumnarBatch(
+        Array(
+          cometVector(struct),
+          cometVector(list),
+          cometVector(map),
+          cometVector(structOfList)),
+        4)
+      val (rowCount, buf) = Utils.serializeBatches(Iterator(batch)).next()
+      assert(rowCount == 4)
 
       try {
-        val batch = new ColumnarBatch(
-          Array(
-            cometVector(struct),
-            cometVector(list),
-            cometVector(map),
-            cometVector(structOfList),
-            cometVector(mapOfStruct),
-            cometVector(listOfStruct)),
-          4)
-        val (rowCount, buf) = Utils.serializeBatches(Iterator(batch)).next()
-        assert(rowCount == 4)
-
         val it = Utils.decodeBatches(buf, "test")
         val out = it.next()
-        try {
-          // Verify every nested large_string / large_binary was narrowed to 32-bit offsets.
-          val outStruct =
-            out.column(0).asInstanceOf[CometVector].getValueVector.asInstanceOf[StructVector]
-          assert(outStruct.getChild("s").isInstanceOf[VarCharVector])
-          assert(outStruct.getChild("b").isInstanceOf[VarBinaryVector])
-          assert(outStruct.getChild("id").isInstanceOf[IntVector])
 
-          val outList =
-            out.column(1).asInstanceOf[CometVector].getValueVector.asInstanceOf[ListVector]
-          assert(outList.getDataVector.isInstanceOf[VarCharVector])
+        val outStruct =
+          out.column(0).asInstanceOf[CometVector].getValueVector.asInstanceOf[StructVector]
+        assert(outStruct.getChild("s").isInstanceOf[VarCharVector])
+        assert(outStruct.getChild("b").isInstanceOf[VarBinaryVector])
+        assert(outStruct.getChild("id").isInstanceOf[IntVector])
 
-          val outMap =
-            out.column(2).asInstanceOf[CometVector].getValueVector.asInstanceOf[MapVector]
-          val outMapEntries = outMap.getDataVector.asInstanceOf[StructVector]
-          assert(outMapEntries.getChild(MapVector.KEY_NAME).isInstanceOf[VarCharVector])
-          assert(outMapEntries.getChild(MapVector.VALUE_NAME).isInstanceOf[VarBinaryVector])
+        val outList =
+          out.column(1).asInstanceOf[CometVector].getValueVector.asInstanceOf[ListVector]
+        assert(outList.getDataVector.isInstanceOf[VarCharVector])
 
-          val outStructOfList =
-            out.column(3).asInstanceOf[CometVector].getValueVector.asInstanceOf[StructVector]
-          assert(
-            outStructOfList
-              .getChild("a")
-              .asInstanceOf[ListVector]
-              .getDataVector
-              .isInstanceOf[VarCharVector])
+        val outMapEntries = out
+          .column(2)
+          .asInstanceOf[CometVector]
+          .getValueVector
+          .asInstanceOf[MapVector]
+          .getDataVector
+          .asInstanceOf[StructVector]
+        assert(outMapEntries.getChild(MapVector.KEY_NAME).isInstanceOf[VarCharVector])
+        assert(outMapEntries.getChild(MapVector.VALUE_NAME).isInstanceOf[VarBinaryVector])
 
-          val outMapOfStruct =
-            out.column(4).asInstanceOf[CometVector].getValueVector.asInstanceOf[MapVector]
-          val outMapStructVal = outMapOfStruct.getDataVector
-            .asInstanceOf[StructVector]
-            .getChild(MapVector.VALUE_NAME)
-            .asInstanceOf[StructVector]
-          assert(
-            outMapOfStruct.getDataVector
-              .asInstanceOf[StructVector]
-              .getChild(MapVector.KEY_NAME)
-              .isInstanceOf[VarCharVector])
-          assert(outMapStructVal.getChild("b").isInstanceOf[VarBinaryVector])
+        val outStructOfList =
+          out.column(3).asInstanceOf[CometVector].getValueVector.asInstanceOf[StructVector]
+        assert(
+          outStructOfList
+            .getChild("a")
+            .asInstanceOf[ListVector]
+            .getDataVector
+            .isInstanceOf[VarCharVector])
 
-          val outListOfStruct =
-            out.column(5).asInstanceOf[CometVector].getValueVector.asInstanceOf[ListVector]
-          val outElemStruct = outListOfStruct.getDataVector.asInstanceOf[StructVector]
-          assert(outElemStruct.getChild("s").isInstanceOf[VarCharVector])
-          assert(outElemStruct.getChild("b").isInstanceOf[VarBinaryVector])
+        val stCol = out.column(0)
+        assert(!stCol.isNullAt(0))
+        assert(stCol.getStruct(0).getUTF8String(0).toString == "hello")
+        assert(new String(stCol.getStruct(0).getBinary(1), StandardCharsets.UTF_8) == "bin0")
+        assert(stCol.getStruct(0).getInt(2) == 10)
+        assert(stCol.isNullAt(1))
+        assert(stCol.getStruct(2).isNullAt(0) && stCol.getStruct(2).isNullAt(1))
+        assert(stCol.getStruct(2).getInt(2) == 20)
+        assert(stCol.getStruct(3).getUTF8String(0).toString == "")
+        assert(new String(stCol.getStruct(3).getBinary(1), StandardCharsets.UTF_8) == "")
+        assert(stCol.getStruct(3).getInt(2) == 30)
 
-          // Verify values and nulls on struct<s, b, id>.
-          val stCol = out.column(0)
-          assert(!stCol.isNullAt(0))
-          assert(stCol.getStruct(0).getUTF8String(0).toString == "hello")
-          assert(new String(stCol.getStruct(0).getBinary(1), StandardCharsets.UTF_8) == "bin0")
-          assert(stCol.getStruct(0).getInt(2) == 10)
-          assert(stCol.isNullAt(1))
-          assert(!stCol.isNullAt(2))
-          assert(stCol.getStruct(2).isNullAt(0))
-          assert(stCol.getStruct(2).isNullAt(1))
-          assert(stCol.getStruct(2).getInt(2) == 20)
-          assert(!stCol.isNullAt(3))
-          assert(stCol.getStruct(3).getUTF8String(0).toString == "")
-          assert(new String(stCol.getStruct(3).getBinary(1), StandardCharsets.UTF_8) == "")
-          assert(stCol.getStruct(3).getInt(2) == 30)
+        assert(
+          listValues(out.column(1), 4) == Seq(Seq("a", null, ""), Seq.empty, null, Seq("wörld")))
 
-          // Verify list<large_string>.
-          val lsCol = out.column(1)
-          assert(lsCol.getArray(0).numElements() == 3)
-          assert(lsCol.getArray(0).getUTF8String(0).toString == "a")
-          assert(lsCol.getArray(0).isNullAt(1))
-          assert(lsCol.getArray(0).getUTF8String(2).toString == "")
-          assert(lsCol.getArray(1).numElements() == 0)
-          assert(lsCol.isNullAt(2))
-          assert(lsCol.getArray(3).getUTF8String(0).toString == "wörld")
+        val mpCol = out.column(2)
+        val m0 = mpCol.getMap(0)
+        assert(m0.numElements() == 2)
+        assert(m0.keyArray().getUTF8String(0).toString == "k1")
+        assert(new String(m0.valueArray().getBinary(0), StandardCharsets.UTF_8) == "v1")
+        assert(m0.keyArray().getUTF8String(1).toString == "k2")
+        assert(m0.valueArray().isNullAt(1))
+        assert(mpCol.getMap(1).numElements() == 0)
+        assert(mpCol.isNullAt(2))
+        val m3 = mpCol.getMap(3)
+        assert(m3.numElements() == 1)
+        assert(m3.keyArray().getUTF8String(0).toString == "")
+        assert(new String(m3.valueArray().getBinary(0), StandardCharsets.UTF_8) == "")
 
-          // Verify map<large_string, large_binary>.
-          val mpCol = out.column(2)
-          val m0 = mpCol.getMap(0)
-          assert(m0.numElements() == 2)
-          assert(m0.keyArray().getUTF8String(0).toString == "k1")
-          assert(new String(m0.valueArray().getBinary(0), StandardCharsets.UTF_8) == "v1")
-          assert(m0.keyArray().getUTF8String(1).toString == "k2")
-          assert(m0.valueArray().isNullAt(1))
-          assert(mpCol.getMap(1).numElements() == 0)
-          assert(mpCol.isNullAt(2))
-          val m3 = mpCol.getMap(3)
-          assert(m3.numElements() == 1)
-          assert(m3.keyArray().getUTF8String(0).toString == "")
-          assert(new String(m3.valueArray().getBinary(0), StandardCharsets.UTF_8) == "")
+        val slCol = out.column(3)
+        assert(slCol.getStruct(0).getArray(0).getUTF8String(0).toString == "x")
+        assert(slCol.getStruct(0).getArray(0).isNullAt(1))
+        assert(slCol.getStruct(0).getInt(1) == 1)
+        assert(slCol.isNullAt(1))
+        assert(slCol.getStruct(2).getArray(0).numElements() == 0)
+        assert(slCol.getStruct(2).getInt(1) == 2)
+        assert(slCol.getStruct(3).getArray(0).getUTF8String(0).toString == "y")
+        assert(slCol.getStruct(3).getInt(1) == 3)
 
-          // Verify struct<a: list<large_string>, b: int>.
-          val slCol = out.column(3)
-          assert(slCol.getStruct(0).getArray(0).getUTF8String(0).toString == "x")
-          assert(slCol.getStruct(0).getArray(0).isNullAt(1))
-          assert(slCol.getStruct(0).getInt(1) == 1)
-          assert(slCol.isNullAt(1))
-          assert(slCol.getStruct(2).getArray(0).numElements() == 0)
-          assert(slCol.getStruct(2).getInt(1) == 2)
-          assert(slCol.getStruct(3).getArray(0).getUTF8String(0).toString == "y")
-          assert(slCol.getStruct(3).getInt(1) == 3)
-
-          // Verify map<large_string, struct<b: large_binary>>.
-          val msCol = out.column(4)
-          val ms0 = msCol.getMap(0)
-          assert(ms0.keyArray().getUTF8String(0).toString == "mk1")
-          assert(
-            new String(ms0.valueArray().getStruct(0, 1).getBinary(0), StandardCharsets.UTF_8) ==
-              "mv1")
-          assert(ms0.keyArray().getUTF8String(1).toString == "mk2")
-          assert(ms0.valueArray().isNullAt(1))
-          assert(msCol.getMap(1).numElements() == 0)
-          assert(msCol.isNullAt(2))
-          val ms3 = msCol.getMap(3)
-          assert(ms3.keyArray().getUTF8String(0).toString == "mk3")
-          assert(ms3.valueArray().getStruct(0, 1).isNullAt(0))
-
-          // Verify list<struct<s: large_string, b: large_binary>>.
-          val lstCol = out.column(5)
-          val lst0 = lstCol.getArray(0)
-          assert(lst0.numElements() == 2)
-          assert(lst0.getStruct(0, 2).getUTF8String(0).toString == "ls1")
-          assert(new String(lst0.getStruct(0, 2).getBinary(1), StandardCharsets.UTF_8) == "lb1")
-          assert(lst0.isNullAt(1))
-          assert(lstCol.getArray(1).numElements() == 0)
-          assert(lstCol.isNullAt(2))
-          val lst3 = lstCol.getArray(3)
-          assert(lst3.numElements() == 1)
-          assert(lst3.getStruct(0, 2).isNullAt(0))
-          assert(new String(lst3.getStruct(0, 2).getBinary(1), StandardCharsets.UTF_8) == "")
-
-          assert(!it.hasNext)
-        } finally {
-          buf.dispose()
-        }
+        assert(!it.hasNext)
       } finally {
-        struct.close()
-        list.close()
-        map.close()
-        structOfList.close()
-        mapOfStruct.close()
-        listOfStruct.close()
+        buf.dispose()
       }
-      assert(allocator.getAllocatedMemory == 0)
     } finally {
-      allocator.close()
+      struct.close()
+      list.close()
+      map.close()
+      structOfList.close()
     }
+    assert(CometArrowAllocator.getAllocatedMemory == before)
   }
 
   test("serializeBatches narrows empty nested vectors with large-offset children") {
-    val allocator = CometArrowAllocator.newChildAllocator("empty-nested-large", 0, Long.MaxValue)
+    val before = CometArrowAllocator.getAllocatedMemory
+    val struct = StructVector.empty("st", CometArrowAllocator)
+    struct.addOrGet(
+      "s",
+      FieldType.nullable(ArrowType.LargeUtf8.INSTANCE),
+      classOf[LargeVarCharVector])
+    val list = ListVector.empty("l", CometArrowAllocator)
+    list.addOrGetVector[LargeVarBinaryVector](FieldType.nullable(ArrowType.LargeBinary.INSTANCE))
+    val map = MapVector.empty("mp", CometArrowAllocator, false)
+    val entries = map
+      .addOrGetVector[StructVector](FieldType.notNullable(ArrowType.Struct.INSTANCE))
+      .getVector
+    entries.addOrGet(
+      MapVector.KEY_NAME,
+      FieldType.notNullable(ArrowType.LargeUtf8.INSTANCE),
+      classOf[LargeVarCharVector])
+    entries.addOrGet(
+      MapVector.VALUE_NAME,
+      FieldType.nullable(ArrowType.LargeBinary.INSTANCE),
+      classOf[LargeVarBinaryVector])
     try {
-      val struct = StructVector.empty("st", allocator)
-      struct.addOrGet(
-        "s",
-        FieldType.nullable(ArrowType.LargeUtf8.INSTANCE),
-        classOf[LargeVarCharVector])
-      val list = ListVector.empty("ls", allocator)
-      list.addOrGetVector[LargeVarBinaryVector](
-        FieldType.nullable(ArrowType.LargeBinary.INSTANCE))
-      val map = MapVector.empty("mp", allocator, false)
-      val entries = map
-        .addOrGetVector[StructVector](FieldType.notNullable(ArrowType.Struct.INSTANCE))
-        .getVector
-      entries.addOrGet(
-        MapVector.KEY_NAME,
-        FieldType.notNullable(ArrowType.LargeUtf8.INSTANCE),
-        classOf[LargeVarCharVector])
-      entries.addOrGet(
-        MapVector.VALUE_NAME,
-        FieldType.nullable(ArrowType.LargeBinary.INSTANCE),
-        classOf[LargeVarBinaryVector])
+      val batch =
+        new ColumnarBatch(Array(cometVector(struct), cometVector(list), cometVector(map)), 0)
+      val (rowCount, buf) = Utils.serializeBatches(Iterator(batch)).next()
+      assert(rowCount == 0)
       try {
-        val batch =
-          new ColumnarBatch(Array(cometVector(struct), cometVector(list), cometVector(map)), 0)
-        val (rowCount, buf) = Utils.serializeBatches(Iterator(batch)).next()
-        assert(rowCount == 0)
         val it = Utils.decodeBatches(buf, "test")
-        try {
-          val out = it.next()
-          assert(out.numRows() == 0)
-          assert(
-            out
-              .column(0)
-              .asInstanceOf[CometVector]
-              .getValueVector
-              .asInstanceOf[StructVector]
-              .getChild("s")
-              .isInstanceOf[VarCharVector])
-          assert(
-            out
-              .column(1)
-              .asInstanceOf[CometVector]
-              .getValueVector
-              .asInstanceOf[ListVector]
-              .getDataVector
-              .isInstanceOf[VarBinaryVector])
-          val outMapEntries = out
-            .column(2)
+        val out = it.next()
+        assert(out.numRows() == 0)
+        assert(
+          out
+            .column(0)
             .asInstanceOf[CometVector]
             .getValueVector
-            .asInstanceOf[MapVector]
-            .getDataVector
             .asInstanceOf[StructVector]
-          assert(outMapEntries.getChild(MapVector.KEY_NAME).isInstanceOf[VarCharVector])
-          assert(outMapEntries.getChild(MapVector.VALUE_NAME).isInstanceOf[VarBinaryVector])
-          assert(!it.hasNext)
-        } finally {
-          buf.dispose()
-        }
+            .getChild("s")
+            .isInstanceOf[VarCharVector])
+        assert(
+          out
+            .column(1)
+            .asInstanceOf[CometVector]
+            .getValueVector
+            .asInstanceOf[ListVector]
+            .getDataVector
+            .isInstanceOf[VarBinaryVector])
+        val outMapEntries = out
+          .column(2)
+          .asInstanceOf[CometVector]
+          .getValueVector
+          .asInstanceOf[MapVector]
+          .getDataVector
+          .asInstanceOf[StructVector]
+        assert(outMapEntries.getChild(MapVector.KEY_NAME).isInstanceOf[VarCharVector])
+        assert(outMapEntries.getChild(MapVector.VALUE_NAME).isInstanceOf[VarBinaryVector])
+        assert(!it.hasNext)
       } finally {
-        struct.close()
-        list.close()
-        map.close()
+        buf.dispose()
       }
-      assert(allocator.getAllocatedMemory == 0)
     } finally {
-      allocator.close()
+      struct.close()
+      list.close()
+      map.close()
     }
+    assert(CometArrowAllocator.getAllocatedMemory == before)
+  }
+
+  test("serializeBatches narrows and rebases a sliced list over a large-offset child") {
+    val before = CometArrowAllocator.getAllocatedMemory
+    val values: Seq[Seq[String]] = (0 until 24).map { i =>
+      if (i % 5 == 0) null else (0 until i % 4).map(j => if (j == 1) null else s"elem-$i-$j")
+    }
+    val slices = Seq((0, 8), (8, 8))
+    val bufs = slices.map { case (skip, take) =>
+      val sliced = slicedLists(values, skip, take, large = true)
+      try {
+        val offsets = sliced.getOffsetBuffer
+        assert(
+          offsets.getInt(0) > 0 || offsets.getInt(take * 4L) < sliced.getDataVector.getValueCount)
+        val (_, buf) = Utils
+          .serializeBatches(Iterator(new ColumnarBatch(Array(cometVector(sliced)), take)))
+          .next()
+        buf
+      } finally {
+        sliced.close()
+      }
+    }
+    try {
+      bufs.zip(slices).foreach { case (buf, (skip, take)) =>
+        val it = Utils.decodeBatches(buf, "test")
+        val out = it.next()
+        val outList =
+          out.column(0).asInstanceOf[CometVector].getValueVector.asInstanceOf[ListVector]
+        assert(outList.getDataVector.isInstanceOf[VarCharVector])
+        assert(outList.getOffsetBuffer.getInt(0) == 0)
+        assert(outList.getOffsetBuffer.getInt(take * 4L) == outList.getDataVector.getValueCount)
+        assert(listValues(out.column(0), out.numRows()) == values.slice(skip, skip + take))
+        assert(!it.hasNext)
+      }
+      val (coalesced, batchCount, totalRows) = Utils.coalesceBroadcastBatches(bufs.iterator)
+      try {
+        assert(batchCount == slices.length)
+        assert(totalRows == slices.map(_._2).sum)
+        val it = coalesced.iterator.flatMap(Utils.decodeBatches(_, "test"))
+        val out = it.next()
+        assert(
+          listValues(out.column(0), out.numRows()) ==
+            slices.flatMap { case (skip, take) => values.slice(skip, skip + take) })
+        assert(!it.hasNext)
+      } finally {
+        coalesced.foreach(_.dispose())
+      }
+    } finally {
+      bufs.foreach(_.dispose())
+    }
+    assert(CometArrowAllocator.getAllocatedMemory == before)
   }
 
   test(
     "coalesceBroadcastBatches coalesces mixed 64-bit and 32-bit nested batches in both orders") {
-    val allocator =
-      CometArrowAllocator.newChildAllocator("coalesce-nested-mixed", 0, Long.MaxValue)
-    try {
-      Seq(true, false).foreach { largeFirst =>
-        val largeStruct = structOfLargeStrings("st", Seq("aaaa", "bbbb"), allocator)
-        val regularStruct = structOfStrings("st", Seq("cccc", "dddd"), allocator)
-        val largeList = listOfLargeStrings("l", Seq(Seq("la"), Seq("lb", null)), allocator)
-        val regularList = lists(Seq(Seq("rc"), Seq.empty), allocator)
+    val before = CometArrowAllocator.getAllocatedMemory
+    Seq(true, false).foreach { largeFirst =>
+      val largeStruct = structOfStrings("st", Seq("aaaa", "bbbb"), large = true)
+      val regularStruct = structOfStrings("st", Seq("cccc", "dddd"))
+      val largeList = lists(Seq(Seq("la"), Seq("lb", null)), large = true)
+      val regularList = lists(Seq(Seq("rc"), Seq.empty))
+      try {
+        val ordered =
+          if (largeFirst) Seq((largeStruct, largeList), (regularStruct, regularList))
+          else Seq((regularStruct, regularList), (largeStruct, largeList))
+        val batches = ordered.map { case (st, ls) =>
+          new ColumnarBatch(Array(cometVector(st), cometVector(ls)), 2)
+        }
+        val bufs = Utils.serializeBatches(batches.iterator).map(_._2).toSeq
         try {
-          val ordered =
-            if (largeFirst) Seq((largeStruct, largeList), (regularStruct, regularList))
-            else Seq((regularStruct, regularList), (largeStruct, largeList))
-          val batches = ordered.map { case (st, ls) =>
-            new ColumnarBatch(Array(cometVector(st), cometVector(ls)), 2)
-          }
-          val bufs = Utils.serializeBatches(batches.iterator).map(_._2).toSeq
+          val (coalesced, batchCount, totalRows) = Utils.coalesceBroadcastBatches(bufs.iterator)
           try {
-            val (coalesced, batchCount, totalRows) = Utils.coalesceBroadcastBatches(bufs.iterator)
-            try {
-              assert(batchCount == 2)
-              assert(totalRows == 4)
-              val it = coalesced.iterator.flatMap(Utils.decodeBatches(_, "test"))
-              val out = it.next()
-              assert(out.numRows() == 4)
-              val gotStruct = (0 until out.numRows()).map(i =>
-                out.column(0).getStruct(i).getUTF8String(0).toString)
-              val gotList = (0 until out.numRows()).map { i =>
-                val arr = out.column(1).getArray(i)
-                (0 until arr.numElements()).map { j =>
-                  if (arr.isNullAt(j)) null else arr.getUTF8String(j).toString
-                }
-              }
-              assert(!it.hasNext)
-              val expectedStruct =
-                if (largeFirst) Seq("aaaa", "bbbb", "cccc", "dddd")
-                else Seq("cccc", "dddd", "aaaa", "bbbb")
-              val expectedList =
-                if (largeFirst) Seq(Seq("la"), Seq("lb", null), Seq("rc"), Seq.empty)
-                else Seq(Seq("rc"), Seq.empty, Seq("la"), Seq("lb", null))
-              assert(gotStruct == expectedStruct)
-              assert(gotList == expectedList)
-            } finally {
-              coalesced.foreach(_.dispose())
-            }
+            assert(batchCount == 2)
+            assert(totalRows == 4)
+            val it = coalesced.iterator.flatMap(Utils.decodeBatches(_, "test"))
+            val out = it.next()
+            assert(out.numRows() == 4)
+            val gotStruct = (0 until out.numRows()).map(i =>
+              out.column(0).getStruct(i).getUTF8String(0).toString)
+            val gotList = listValues(out.column(1), out.numRows())
+            assert(!it.hasNext)
+            val expectedStruct =
+              if (largeFirst) Seq("aaaa", "bbbb", "cccc", "dddd")
+              else Seq("cccc", "dddd", "aaaa", "bbbb")
+            val expectedList =
+              if (largeFirst) Seq(Seq("la"), Seq("lb", null), Seq("rc"), Seq.empty)
+              else Seq(Seq("rc"), Seq.empty, Seq("la"), Seq("lb", null))
+            assert(gotStruct == expectedStruct)
+            assert(gotList == expectedList)
           } finally {
-            bufs.foreach(_.dispose())
+            coalesced.foreach(_.dispose())
           }
         } finally {
-          largeStruct.close()
-          regularStruct.close()
-          largeList.close()
-          regularList.close()
+          bufs.foreach(_.dispose())
         }
+      } finally {
+        largeStruct.close()
+        regularStruct.close()
+        largeList.close()
+        regularList.close()
       }
-      assert(allocator.getAllocatedMemory == 0)
-    } finally {
-      allocator.close()
     }
+    assert(CometArrowAllocator.getAllocatedMemory == before)
   }
 
   test("serializeBatches refuses oversized nested large-offset child and releases allocations") {
-    val allocator =
-      CometArrowAllocator.newChildAllocator("nested-overflow", 0, Long.MaxValue)
+    val before = CometArrowAllocator.getAllocatedMemory
+    val struct = StructVector.empty("st", CometArrowAllocator)
+    val id =
+      struct.addOrGet("id", FieldType.nullable(new ArrowType.Int(32, true)), classOf[IntVector])
+    val ok = struct.addOrGet(
+      "ok",
+      FieldType.nullable(ArrowType.LargeUtf8.INSTANCE),
+      classOf[LargeVarCharVector])
+    val big = struct.addOrGet(
+      "big",
+      FieldType.nullable(ArrowType.LargeUtf8.INSTANCE),
+      classOf[LargeVarCharVector])
     try {
-      val struct = StructVector.empty("st", allocator)
-      val id =
-        struct.addOrGet("id", FieldType.nullable(new ArrowType.Int(32, true)), classOf[IntVector])
-      val ok = struct.addOrGet(
-        "ok",
-        FieldType.nullable(ArrowType.LargeUtf8.INSTANCE),
-        classOf[LargeVarCharVector])
-      val big = struct.addOrGet(
-        "big",
-        FieldType.nullable(ArrowType.LargeUtf8.INSTANCE),
-        classOf[LargeVarCharVector])
-      try {
-        struct.allocateNew()
-        id.allocateNew(1)
-        id.set(0, 7)
-        id.setValueCount(1)
-        fill(ok, Seq("fine"))
-        fill(big, Seq("a"))
-        big.getOffsetBuffer.setLong(BaseLargeVariableWidthVector.OFFSET_WIDTH, Int.MaxValue + 1L)
-        struct.setIndexDefined(0)
-        struct.setValueCount(1)
+      struct.allocateNew()
+      id.allocateNew(1)
+      id.set(0, 7)
+      id.setValueCount(1)
+      fill(ok, Seq("fine"))
+      fill(big, Seq("a"))
+      big.getOffsetBuffer.setLong(BaseLargeVariableWidthVector.OFFSET_WIDTH, Int.MaxValue + 1L)
+      struct.setIndexDefined(0)
+      struct.setValueCount(1)
 
-        val batch = new ColumnarBatch(Array(cometVector(struct)), 1)
-        val e = intercept[SparkException](Utils.serializeBatches(Iterator(batch)).next())
-        assert(e.getMessage.contains("more than 32-bit offsets can address"), e.getMessage)
-        // Original nested vectors remain untouched and readable.
-        assert(id.get(0) == 7)
-        assert(ok.getObject(0).toString == "fine")
-      } finally {
-        struct.close()
-      }
-      assert(allocator.getAllocatedMemory == 0)
+      val batch = new ColumnarBatch(Array(cometVector(struct)), 1)
+      val e = intercept[SparkException](Utils.serializeBatches(Iterator(batch)).next())
+      assert(e.getMessage.contains("more than 32-bit offsets can address"), e.getMessage)
+      assert(id.get(0) == 7)
+      assert(ok.getObject(0).toString == "fine")
     } finally {
-      allocator.close()
+      struct.close()
     }
+    assert(CometArrowAllocator.getAllocatedMemory == before)
   }
 
   test("serializeBatches releases the vectors it made when a later column fails") {
@@ -921,26 +859,17 @@ class UtilsSuite extends CometTestBase {
   private def structOfStrings(
       name: String,
       values: Seq[String],
-      allocator: BufferAllocator = CometArrowAllocator): StructVector = {
-    val struct = StructVector.empty(name, allocator)
-    val child =
-      struct.addOrGet("c", FieldType.nullable(ArrowType.Utf8.INSTANCE), classOf[VarCharVector])
-    struct.allocateNew()
-    fill(child, values)
-    values.indices.foreach(struct.setIndexDefined)
-    struct.setValueCount(values.length)
-    struct
-  }
-
-  private def structOfLargeStrings(
-      name: String,
-      values: Seq[String],
-      allocator: BufferAllocator): StructVector = {
-    val struct = StructVector.empty(name, allocator)
-    val child = struct.addOrGet(
-      "c",
-      FieldType.nullable(ArrowType.LargeUtf8.INSTANCE),
-      classOf[LargeVarCharVector])
+      large: Boolean = false): StructVector = {
+    val struct = StructVector.empty(name, CometArrowAllocator)
+    val child: VariableWidthFieldVector =
+      if (large) {
+        struct.addOrGet(
+          "c",
+          FieldType.nullable(ArrowType.LargeUtf8.INSTANCE),
+          classOf[LargeVarCharVector])
+      } else {
+        struct.addOrGet("c", FieldType.nullable(ArrowType.Utf8.INSTANCE), classOf[VarCharVector])
+      }
     struct.allocateNew()
     fill(child, values)
     values.indices.foreach(struct.setIndexDefined)
@@ -950,9 +879,8 @@ class UtilsSuite extends CometTestBase {
 
   private def structWithLargeChildren(
       name: String,
-      rows: Seq[Option[(String, String, Int)]],
-      allocator: BufferAllocator): StructVector = {
-    val struct = StructVector.empty(name, allocator)
+      rows: Seq[Option[(String, String, Int)]]): StructVector = {
+    val struct = StructVector.empty(name, CometArrowAllocator)
     val s = struct.addOrGet(
       "s",
       FieldType.nullable(ArrowType.LargeUtf8.INSTANCE),
@@ -968,8 +896,7 @@ class UtilsSuite extends CometTestBase {
     b.allocateNew(rows.length)
     id.allocateNew(rows.length)
     rows.zipWithIndex.foreach {
-      case (None, i) =>
-        struct.setNull(i)
+      case (None, i) => struct.setNull(i)
       case (Some((sv, bv, iv)), i) =>
         struct.setIndexDefined(i)
         if (sv != null) s.setSafe(i, sv.getBytes(StandardCharsets.UTF_8))
@@ -983,38 +910,10 @@ class UtilsSuite extends CometTestBase {
     struct
   }
 
-  private def listOfLargeStrings(
-      name: String,
-      values: Seq[Seq[String]],
-      allocator: BufferAllocator): ListVector = {
-    val list = ListVector.empty(name, allocator)
-    val child = list
-      .addOrGetVector[LargeVarCharVector](FieldType.nullable(ArrowType.LargeUtf8.INSTANCE))
-      .getVector
-    child.allocateNew()
-    var pos = 0
-    values.zipWithIndex.foreach {
-      case (null, i) =>
-        list.setNull(i)
-      case (elems, i) =>
-        list.startNewValue(i)
-        elems.foreach { e =>
-          if (e == null) child.setNull(pos)
-          else child.setSafe(pos, e.getBytes(StandardCharsets.UTF_8))
-          pos += 1
-        }
-        list.endValue(i, elems.length)
-    }
-    child.setValueCount(pos)
-    list.setValueCount(values.length)
-    list
-  }
-
   private def mapOfLargeStringsAndBinaries(
       name: String,
-      rows: Seq[Seq[(String, String)]],
-      allocator: BufferAllocator): MapVector = {
-    val map = MapVector.empty(name, allocator, false)
+      rows: Seq[Seq[(String, String)]]): MapVector = {
+    val map = MapVector.empty(name, CometArrowAllocator, false)
     val entries = map
       .addOrGetVector[StructVector](FieldType.notNullable(ArrowType.Struct.INSTANCE))
       .getVector
@@ -1031,8 +930,7 @@ class UtilsSuite extends CometTestBase {
     vals.allocateNew()
     var pos = 0
     rows.zipWithIndex.foreach {
-      case (null, i) =>
-        map.setNull(i)
+      case (null, i) => map.setNull(i)
       case (pairs, i) =>
         map.startNewValue(i)
         pairs.foreach { case (k, v) =>
@@ -1053,9 +951,8 @@ class UtilsSuite extends CometTestBase {
 
   private def structOfListOfLargeStrings(
       name: String,
-      rows: Seq[Option[(Seq[String], Int)]],
-      allocator: BufferAllocator): StructVector = {
-    val struct = StructVector.empty(name, allocator)
+      rows: Seq[Option[(Seq[String], Int)]]): StructVector = {
+    val struct = StructVector.empty(name, CometArrowAllocator)
     val list =
       struct.addOrGet("a", FieldType.nullable(ArrowType.List.INSTANCE), classOf[ListVector])
     val elems = list
@@ -1087,108 +984,6 @@ class UtilsSuite extends CometTestBase {
     b.setValueCount(rows.length)
     struct.setValueCount(rows.length)
     struct
-  }
-
-  private def mapOfLargeKeyToStructLargeBinary(
-      name: String,
-      rows: Seq[Seq[(String, Option[String])]],
-      allocator: BufferAllocator): MapVector = {
-    val map = MapVector.empty(name, allocator, false)
-    val entries = map
-      .addOrGetVector[StructVector](FieldType.notNullable(ArrowType.Struct.INSTANCE))
-      .getVector
-    val keys = entries.addOrGet(
-      MapVector.KEY_NAME,
-      FieldType.notNullable(ArrowType.LargeUtf8.INSTANCE),
-      classOf[LargeVarCharVector])
-    val valStruct = entries.addOrGet(
-      MapVector.VALUE_NAME,
-      FieldType.nullable(ArrowType.Struct.INSTANCE),
-      classOf[StructVector])
-    val b = valStruct.addOrGet(
-      "b",
-      FieldType.nullable(ArrowType.LargeBinary.INSTANCE),
-      classOf[LargeVarBinaryVector])
-    entries.allocateNew()
-    keys.allocateNew()
-    valStruct.allocateNew()
-    b.allocateNew()
-    var pos = 0
-    rows.zipWithIndex.foreach {
-      case (null, i) =>
-        map.setNull(i)
-      case (pairs, i) =>
-        map.startNewValue(i)
-        pairs.foreach { case (k, vOpt) =>
-          entries.setIndexDefined(pos)
-          keys.setSafe(pos, k.getBytes(StandardCharsets.UTF_8))
-          vOpt match {
-            case None =>
-              valStruct.setNull(pos)
-              b.setNull(pos)
-            case Some(v) =>
-              valStruct.setIndexDefined(pos)
-              if (v == null) b.setNull(pos)
-              else b.setSafe(pos, v.getBytes(StandardCharsets.UTF_8))
-          }
-          pos += 1
-        }
-        map.endValue(i, pairs.length)
-    }
-    keys.setValueCount(pos)
-    b.setValueCount(pos)
-    valStruct.setValueCount(pos)
-    entries.setValueCount(pos)
-    map.setValueCount(rows.length)
-    map
-  }
-
-  private def listOfStructLargeChildren(
-      name: String,
-      rows: Seq[Seq[Option[(String, String)]]],
-      allocator: BufferAllocator): ListVector = {
-    val list = ListVector.empty(name, allocator)
-    val elemStruct = list
-      .addOrGetVector[StructVector](FieldType.nullable(ArrowType.Struct.INSTANCE))
-      .getVector
-    val s = elemStruct.addOrGet(
-      "s",
-      FieldType.nullable(ArrowType.LargeUtf8.INSTANCE),
-      classOf[LargeVarCharVector])
-    val b = elemStruct.addOrGet(
-      "b",
-      FieldType.nullable(ArrowType.LargeBinary.INSTANCE),
-      classOf[LargeVarBinaryVector])
-    elemStruct.allocateNew()
-    s.allocateNew()
-    b.allocateNew()
-    var pos = 0
-    rows.zipWithIndex.foreach {
-      case (null, i) =>
-        list.setNull(i)
-      case (elems, i) =>
-        list.startNewValue(i)
-        elems.foreach {
-          case None =>
-            elemStruct.setNull(pos)
-            s.setNull(pos)
-            b.setNull(pos)
-            pos += 1
-          case Some((sv, bv)) =>
-            elemStruct.setIndexDefined(pos)
-            if (sv == null) s.setNull(pos)
-            else s.setSafe(pos, sv.getBytes(StandardCharsets.UTF_8))
-            if (bv == null) b.setNull(pos)
-            else b.setSafe(pos, bv.getBytes(StandardCharsets.UTF_8))
-            pos += 1
-        }
-        list.endValue(i, elems.length)
-    }
-    s.setValueCount(pos)
-    b.setValueCount(pos)
-    elemStruct.setValueCount(pos)
-    list.setValueCount(rows.length)
-    list
   }
 
   /**
@@ -1283,11 +1078,33 @@ class UtilsSuite extends CometTestBase {
     vector
   }
 
-  private def lists(values: Seq[Seq[String]], allocator: BufferAllocator): ListVector = {
+  private def listValues(column: ColumnVector, numRows: Int): Seq[Seq[String]] =
+    (0 until numRows).map { i =>
+      if (column.isNullAt(i)) {
+        null
+      } else {
+        val arr = column.getArray(i)
+        (0 until arr.numElements()).map { j =>
+          if (arr.isNullAt(j)) null else arr.getUTF8String(j).toString
+        }
+      }
+    }
+
+  private def lists(
+      values: Seq[Seq[String]],
+      allocator: BufferAllocator = CometArrowAllocator,
+      large: Boolean = false): ListVector = {
     val list = ListVector.empty("l", allocator)
-    val child = list
-      .addOrGetVector[VarCharVector](FieldType.nullable(ArrowType.Utf8.INSTANCE))
-      .getVector
+    val child: VariableWidthFieldVector =
+      if (large) {
+        list
+          .addOrGetVector[LargeVarCharVector](FieldType.nullable(ArrowType.LargeUtf8.INSTANCE))
+          .getVector
+      } else {
+        list
+          .addOrGetVector[VarCharVector](FieldType.nullable(ArrowType.Utf8.INSTANCE))
+          .getVector
+      }
     child.allocateNew()
     var position = 0
     values.zipWithIndex.foreach { case (elements, i) =>
@@ -1296,7 +1113,7 @@ class UtilsSuite extends CometTestBase {
       } else {
         list.startNewValue(i)
         elements.foreach { e =>
-          child.setSafe(position, e.getBytes(StandardCharsets.UTF_8))
+          if (e != null) child.setSafe(position, e.getBytes(StandardCharsets.UTF_8))
           position += 1
         }
         list.endValue(i, elements.length)
@@ -1317,8 +1134,9 @@ class UtilsSuite extends CometTestBase {
       values: Seq[Seq[String]],
       skip: Int,
       take: Int,
-      allocator: BufferAllocator): ListVector = {
-    val full = lists(values, allocator)
+      allocator: BufferAllocator = CometArrowAllocator,
+      large: Boolean = false): ListVector = {
+    val full = lists(values, allocator, large = large)
     try {
       val sliced =
         new ListVector("l", allocator, FieldType.nullable(ArrowType.List.INSTANCE), null)

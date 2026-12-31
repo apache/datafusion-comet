@@ -751,8 +751,7 @@ object Utils extends CometTypeShim with Logging {
               else None
 
             val fieldVector = valueVector match {
-              case v: LargeVarCharVector => keep(narrowOffsets(v, allocator))
-              case v: LargeVarBinaryVector => keep(narrowOffsets(v, allocator))
+              case v: BaseLargeVariableWidthVector => keep(narrowOffsets(v, allocator))
               case v =>
                 val supported = getFieldVector(v, "serialize")
                 if (hasLargeOffsetVector(supported)) keep(narrowOffsets(supported, allocator))
@@ -793,7 +792,7 @@ object Utils extends CometTypeShim with Logging {
    * narrowed to 32-bit offsets before writing.
    */
   private def hasLargeOffsetVector(vector: FieldVector): Boolean = vector match {
-    case _: LargeVarCharVector | _: LargeVarBinaryVector => true
+    case _: BaseLargeVariableWidthVector => true
     case _ => vector.getChildrenFromFields.asScala.exists(hasLargeOffsetVector)
   }
 
@@ -837,14 +836,7 @@ object Utils extends CometTypeShim with Logging {
    * vectors it wrote. `source` itself stays with its owner.
    */
   private def narrowOffsets(source: FieldVector, allocator: BufferAllocator): FieldVector = {
-    // A nested copy shares every buffer but the narrowed ones with `source`, and Arrow can only
-    // share a buffer between allocators under the same root. A top-level vector is fully copied.
-    val owner = source match {
-      case _: BaseLargeVariableWidthVector => allocator
-      case _ if source.getAllocator.getRoot eq allocator.getRoot => allocator
-      case _ => source.getAllocator
-    }
-    val target = narrowedField(source.getField).createVector(owner)
+    val target = narrowedField(source.getField).createVector(allocator)
     try {
       populateNarrowed(source, target)
       target

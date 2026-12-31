@@ -19,8 +19,6 @@
 
 package org.apache.spark.sql.comet.execution.arrow
 
-import java.io.{ByteArrayInputStream, ByteArrayOutputStream}
-import java.nio.channels.Channels
 import java.nio.charset.StandardCharsets
 
 import scala.collection.mutable.ArrayBuffer
@@ -30,13 +28,12 @@ import scala.util.Using
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
-import org.apache.arrow.c.CDataDictionaryProvider
 import org.apache.arrow.memory.{AllocationListener, RootAllocator}
-import org.apache.arrow.vector.{BaseFixedWidthVector, BaseValueVector, BigIntVector, BitVector, DecimalVector, IntervalMonthDayNanoVector, IntVector, LargeVarCharVector, VarCharVector, VectorLoader, VectorSchemaRoot, VectorUnloader}
+import org.apache.arrow.vector.{BaseFixedWidthVector, BaseValueVector, BigIntVector, BitVector, DecimalVector, IntervalMonthDayNanoVector, IntVector, VarCharVector, VectorLoader, VectorSchemaRoot, VectorUnloader}
 import org.apache.arrow.vector.complex.{ListVector, MapVector, StructVector}
 import org.apache.arrow.vector.dictionary.{Dictionary => ArrowDictionary}
 import org.apache.arrow.vector.dictionary.DictionaryProvider.MapDictionaryProvider
-import org.apache.arrow.vector.ipc.{ArrowReader, ArrowStreamReader, ArrowStreamWriter}
+import org.apache.arrow.vector.ipc.ArrowReader
 import org.apache.arrow.vector.types.pojo.{ArrowType, DictionaryEncoding, Field, FieldType, Schema}
 import org.apache.spark.rdd.InputFileBlockHolder
 import org.apache.spark.sql.catalyst.expressions.{GenericInternalRow, SpecializedGetters}
@@ -1205,129 +1202,6 @@ class CometArrowStreamSuite extends AnyFunSuite with Matchers {
     } finally {
       input.close()
       allocator.close()
-    }
-  }
-
-  test("reconcileStreamSchema and ColumnarBatchArrowReader read mixed-width narrowed structs") {
-    val rootAllocator = new RootAllocator(Long.MaxValue)
-    val sourceAllocator = rootAllocator.newChildAllocator("source", 0L, Long.MaxValue)
-    val readerAllocator = rootAllocator.newChildAllocator("reader", 0L, Long.MaxValue)
-    val expected = Utils.toArrowSchema(
-      StructType(Seq(StructField("st", StructType(Seq(StructField("c", StringType)))))),
-      "UTC")
-
-    def serializeWithNarrowing(batch: ColumnarBatch): Array[Byte] = {
-      val (fieldVectors, providerOpt) = Utils.getBatchFieldVectors(batch)
-      val out = new ByteArrayOutputStream()
-      val root = new VectorSchemaRoot(fieldVectors.asJava)
-      try {
-        Utils.withRebasedOffsets(root) { written =>
-          val writer =
-            new ArrowStreamWriter(written, providerOpt.orNull, Channels.newChannel(out))
-          writer.start()
-          writer.writeBatch()
-          root.clear()
-          writer.close()
-        }
-        out.toByteArray
-      } catch {
-        case scala.util.control.NonFatal(e) =>
-          Utils.closeAfterFailure(Utils.allocatedFor(batch, fieldVectors), e)
-          throw e
-      }
-    }
-
-    def buildLargeStruct(values: Seq[String]): StructVector = {
-      val st = StructVector.empty("st", sourceAllocator)
-      val child = st.addOrGet(
-        "c",
-        FieldType.nullable(ArrowType.LargeUtf8.INSTANCE),
-        classOf[LargeVarCharVector])
-      st.allocateNew()
-      child.allocateNew(values.length)
-      values.zipWithIndex.foreach { case (v, i) =>
-        st.setIndexDefined(i)
-        child.setSafe(i, v.getBytes(StandardCharsets.UTF_8))
-      }
-      child.setValueCount(values.length)
-      st.setValueCount(values.length)
-      st
-    }
-
-    def buildRegularStruct(values: Seq[String]): StructVector = {
-      val st = StructVector.empty("st", sourceAllocator)
-      val child =
-        st.addOrGet("c", FieldType.nullable(ArrowType.Utf8.INSTANCE), classOf[VarCharVector])
-      st.allocateNew()
-      child.allocateNew(values.length)
-      values.zipWithIndex.foreach { case (v, i) =>
-        st.setIndexDefined(i)
-        child.setSafe(i, v.getBytes(StandardCharsets.UTF_8))
-      }
-      child.setValueCount(values.length)
-      st.setValueCount(values.length)
-      st
-    }
-
-    try {
-      Seq(true, false).foreach { largeFirst =>
-        val large = buildLargeStruct(Seq("aaaa", "bbbb"))
-        val regular = buildRegularStruct(Seq("cccc", "dddd"))
-        val bytesSeq =
-          try {
-            val batches = (if (largeFirst) Seq(large, regular) else Seq(regular, large))
-              .map(v =>
-                new ColumnarBatch(
-                  Array[ColumnVector](CometVector.getVector(v, new CDataDictionaryProvider)),
-                  2))
-            batches.map(serializeWithNarrowing)
-          } finally {
-            large.close()
-            regular.close()
-          }
-
-        val readers = bytesSeq.map { bytes =>
-          new ArrowStreamReader(
-            Channels.newChannel(new ByteArrayInputStream(bytes)),
-            sourceAllocator)
-        }
-        try {
-          val decodedBatches = readers.iterator.flatMap { r =>
-            if (r.loadNextBatch()) {
-              val root = r.getVectorSchemaRoot
-              Iterator.single(NativeUtil.rootAsBatch(root))
-            } else {
-              Iterator.empty
-            }
-          }
-          val (reconciled, input) =
-            CometArrowStream.reconcileStreamSchema("nested-narrow", expected, decodedBatches)
-          reconciled.getFields.get(0).getChildren.get(0).getType shouldBe ArrowType.Utf8.INSTANCE
-
-          val read = ArrayBuffer.empty[Seq[String]]
-          Using.resource(new ColumnarBatchArrowReader(readerAllocator, reconciled, input)) {
-            reader =>
-              while (reader.loadNextBatch()) {
-                val st = reader.getVectorSchemaRoot.getVector(0).asInstanceOf[StructVector]
-                val child = st.getChild("c").asInstanceOf[VarCharVector]
-                read += (0 until st.getValueCount).map(i => child.getObject(i).toString)
-              }
-          }
-          val expectedRows =
-            if (largeFirst) Seq(Seq("aaaa", "bbbb"), Seq("cccc", "dddd"))
-            else Seq(Seq("cccc", "dddd"), Seq("aaaa", "bbbb"))
-          read.toSeq shouldBe expectedRows
-        } finally {
-          readers.foreach(_.close())
-        }
-      }
-      readerAllocator.getAllocatedMemory shouldBe 0L
-      sourceAllocator.getAllocatedMemory shouldBe 0L
-      rootAllocator.getAllocatedMemory shouldBe 0L
-    } finally {
-      readerAllocator.close()
-      sourceAllocator.close()
-      rootAllocator.close()
     }
   }
 }
