@@ -34,14 +34,15 @@ use datafusion::physical_plan::{
 
 /// Passes `input` through unchanged and reports no order for it.
 ///
-/// DataFusion before 57 reports a sort-merge join's output as ordered by the streamed side's order
-/// followed by the other side's (apache/datafusion#25052). Streamed rows that tie on their order
-/// each repeat the other side's rows, so the second part does not hold, and a sort or window
-/// above the join that trusts it leaves the rows unsorted. The planner puts this on the other
-/// side's input, so the join reports only the streamed side's order. The constants and
+/// DataFusion before 57 reports the output of a sort-merge join, and of an inner or right hash
+/// join, as ordered by the streamed (probe) side's order followed by the other side's
+/// (apache/datafusion#25052). Streamed rows that tie on their order each repeat the other side's
+/// rows, so the second part does not hold, and a sort or window above the join that trusts it
+/// leaves the rows unsorted. The planner puts this on the sort-merge join's other side and on the
+/// hash join's build side, so the join reports only the streamed side's order. The constants and
 /// equivalence classes the input knows of stay visible.
 ///
-/// apache/datafusion#25053 fixes the join. Remove this operator once Comet uses a DataFusion
+/// apache/datafusion#25053 fixes both joins. Remove this operator once Comet uses a DataFusion
 /// release that has it, which should be 57.
 #[derive(Debug)]
 pub struct UnorderedInputExec {

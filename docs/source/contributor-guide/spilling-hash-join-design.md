@@ -397,11 +397,34 @@ A join whose order nothing relies on is tagged, and its serde runs it with spill
 output order. In TPC-H q21, the anti join of `NOT EXISTS` probes the output of the sort-merge join of `EXISTS` and
 feeds a shuffle, so Spark reports an order for it that nothing uses, and it can spill. On the DataFusion side the operator reports `maintains_input_order = [false, false]`.
 
-An outer join whose outer side is probed and sorted passes that order to the Rust plan as `streamed_sort_orders`,
-so that the join keeps its probe rows in place. A Rust-implemented operator above the join in the same plan, such
-as an aggregate that groups in sorted mode, may then use the order where no Spark operator does, which the walk
-above cannot see. A spilling join declares no order, so the aggregate would group in hash mode instead, and an outer
-join whose probe input declares no order moves its unmatched rows. Such a join does not spill.
+An outer join whose outer side is probed and sorted passes that order to the Rust plan as `streamed_sort_orders`
+when Comet can check it, so that the join keeps its probe rows in place. A Rust-implemented operator above the join
+in the same plan, such as an aggregate that groups in sorted mode, may then use the order where no Spark operator
+does, which the walk above cannot see. A spilling join declares no order, so the aggregate would group in hash mode
+instead, and an outer join whose probe input declares no order moves its unmatched rows. Such a join does not spill.
+
+A join of another type passes the order of its probed side the same way when Comet can check that order and express
+it natively, so that a Rust-implemented operator above it, such as a window, sees the order. When it is tagged, it
+spills and passes no order instead.
+
+`CometShuffledHashJoinStrategy`, which plans the forced hash joins, also decides where Spark sorts for a sort-merge join
+it does not convert, such as a left semi join that builds its right side or a join whose build side is over the size
+limit. It tags a join below that gives the kept join its order and partitioning with no sort or exchange between them:
+one reached through projects and filters only, with as many keys as the kept join, where each key of the kept join is
+the key in the same position on one side whose order `SortMergeJoinExec` reports, and all of them on the same side. That
+side is the left or the right side of an inner join, the left side of a left outer, left semi, left anti or existence
+join, the right side of a right outer join, and neither side of a full outer join. Keys taken from both sides of an
+inner join give the order but not the partitioning, so Spark would still add an exchange and a sort. A tagged join stays
+a sort-merge join, so Spark sorts its inputs rather than its output, and the joins below it are checked the same way, so
+a chain of joins on the same keys stays sorted down to its first join. The planner plans a join before its children, so
+the tag is in place when the join below is planned. AQE plans the same logical joins again, and a transform copies tags
+onto the new nodes, so the tag is cleared as it is read. A join whose key types Comet's sort-merge join does not take is
+not tagged, since a Spark sort-merge join costs more than a hash join and a sort. Neither is a join under a window or a
+sort aggregate, a join reached through another join's streamed side, or a join on the same keys in another order or on
+fewer or more keys, and Spark sorts their output where an operator reads it. In TPC-DS q95 at scale factor 100, sorting
+the output of the inner joins below its two left semi joins took 72 s of task time, against 7 s for sorting their inputs
+([#7893]). A selective join is the other way round: a 20M row table joined with a dimension filtered to 0.1% of its keys
+took 563 ms with its inputs sorted, against 440 ms with its output sorted ([#7893]).
 
 ### Runtime filters
 
@@ -636,6 +659,7 @@ The native code is in `native/operators/src/spilling_hash_join/`, and `mod.rs` t
 [#7057]: https://github.com/apache/datafusion-comet/pull/7057
 [#7096]: https://github.com/apache/datafusion-comet/pull/7096
 [#7630]: https://github.com/apache/datafusion-comet/pull/7630
+[#7893]: https://github.com/apache/datafusion-comet/pull/7893
 [#7895]: https://github.com/apache/datafusion-comet/pull/7895
 [apache/arrow-rs#8423]: https://github.com/apache/arrow-rs/issues/8423
 [apache/datafusion#17494]: https://github.com/apache/datafusion/issues/17494
