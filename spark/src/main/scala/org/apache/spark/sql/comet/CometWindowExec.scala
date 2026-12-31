@@ -24,11 +24,13 @@ import scala.jdk.CollectionConverters._
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeSet, Cast, CumeDist, CurrentRow, DenseRank, Divide, Expression, FrameType, Lag, Lead, Literal, MakeDecimal, NamedExpression, NthValue, NTile, PercentRank, RangeFrame, Rank, RowFrame, RowNumber, SortOrder, SpecialFrameBoundary, SpecifiedWindowFrame, UnboundedFollowing, UnboundedPreceding, UnscaledValue, WindowExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, Complete, Count, First, Last, Max, Min, Sum}
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
+import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_DAY
+import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.execution.window.WindowExec
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, DataType, DateType, Decimal, DecimalType, DoubleType, LongType, MapType, NumericType, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, DateType, DayTimeIntervalType, Decimal, DecimalType, DoubleType, LongType, MapType, NumericType, StructType, TimestampNTZType, TimestampType}
 
 import com.google.common.base.Objects
 
@@ -460,6 +462,13 @@ object CometWindowExec extends CometOperatorSerde[WindowExec] {
     // as the partition edge. Over dates in Spark's supported range the two only
     // disagree when the offset is large enough to wrap, so fall back for those
     // offsets. https://github.com/apache/datafusion-comet/issues/5022
+    //
+    // A TIMESTAMP or TIMESTAMP_NTZ ORDER BY takes a day-time interval offset, which the
+    // native frame adds as an exact duration; `timestampRangeOffsetFallback` has the cases
+    // where Spark's bound differs from that. Any other ORDER BY with a day-time interval
+    // offset falls back: over DATE Spark adds the days of the interval, and over a day-time
+    // interval key Spark raises an error when the bound overflows where the native frame
+    // takes the partition edge.
     f match {
       case SpecifiedWindowFrame(RangeFrame, lb, ub)
           if !lb.isInstanceOf[SpecialFrameBoundary] ||
@@ -470,12 +479,27 @@ object CometWindowExec extends CometOperatorSerde[WindowExec] {
               windowExpr,
               "RANGE frame with explicit offset on DECIMAL ORDER BY is not supported")
             return None
+          case Some(orderType)
+              if orderType != TimestampType && orderType != TimestampNTZType &&
+                Seq(lb, ub).exists(_.dataType.isInstanceOf[DayTimeIntervalType]) =>
+            withFallbackReason(
+              windowExpr,
+              s"RANGE frame on ${orderType.sql} ORDER BY with a day-time interval offset is " +
+                "not supported")
+            return None
           case Some(DateType) if !Seq(lb, ub).forall(isDateRangeOffsetSafe) =>
             withFallbackReason(
               windowExpr,
               "RANGE frame on DATE ORDER BY with an offset above " +
                 s"$MaxSafeDateRangeOffset days is not supported")
             return None
+          case Some(orderType @ (TimestampType | TimestampNTZType)) =>
+            Seq(lb, ub).flatMap(timestampRangeOffsetFallback(_, orderType)).headOption match {
+              case Some(reason) =>
+                withFallbackReason(windowExpr, reason)
+                return None
+              case None =>
+            }
           case _ =>
         }
 
@@ -732,6 +756,73 @@ object CometWindowExec extends CometOperatorSerde[WindowExec] {
       }
   }
 
+  // The largest absolute microsecond value of a timestamp in Spark's supported range,
+  // 0001-01-01 to 9999-12-31, in any session time zone. The range is in local time, so the
+  // latest instant is 9999-12-31 23:59:59.999999 at the westernmost offset Java allows,
+  // UTC-18:00 (`ZoneOffset.MIN`), 18 hours after the same wall time in UTC. 0001-01-01 is
+  // closer to the epoch.
+  private val MaxSupportedTimestampMicros: Long = {
+    val latest = java.time.LocalDateTime
+      .of(9999, 12, 31, 23, 59, 59, 999999000)
+      .toInstant(java.time.ZoneOffset.MIN)
+    latest.getEpochSecond * 1000000L + latest.getNano / 1000
+  }
+
+  // The largest day-time interval RANGE offset, in microseconds, for which `current +/- offset`
+  // cannot overflow a Long for any timestamp in Spark's supported range: 8969969671254775808,
+  // about 284,000 years.
+  private val MaxSafeTimestampRangeOffset: Long = Long.MaxValue - MaxSupportedTimestampMicros
+
+  // Spark adds a day-time interval offset to a TIMESTAMP in the session time zone, as
+  // `TimestampAddInterval` does: the whole days of the interval are calendar days, so a day that
+  // spans a daylight saving transition is 23 or 25 hours, and only the remainder is an exact
+  // number of microseconds. For TIMESTAMP_NTZ it uses UTC. The native frame adds the offset as an
+  // exact duration, which agrees with Spark when the session time zone is a fixed offset from
+  // UTC, when the interval is shorter than a day, and for TIMESTAMP_NTZ.
+  //
+  // Spark raises an error when the bound overflows a Long, while the native frame treats an
+  // overflowing bound as the partition edge, so offsets that can overflow for a timestamp in
+  // Spark's supported range fall back, as DATE offsets that can wrap do.
+  private def timestampRangeOffsetFallback(
+      bound: Expression,
+      orderType: DataType): Option[String] = bound match {
+    case e if e.dataType.isInstanceOf[DayTimeIntervalType] =>
+      val value =
+        try {
+          e.eval()
+        } catch {
+          // The bound is rejected when it is serialized.
+          case _: Exception => return None
+        }
+      value match {
+        case l: java.lang.Long =>
+          val micros = l.longValue()
+          val sessionTimeZone = SQLConf.get.sessionLocalTimeZone
+          if (micros == Long.MinValue || Math.abs(micros) > MaxSafeTimestampRangeOffset) {
+            Some(
+              s"RANGE frame on ${orderType.sql} ORDER BY with an offset above " +
+                s"$MaxSafeTimestampRangeOffset microseconds is not supported")
+          } else if (orderType == TimestampType && micros / MICROS_PER_DAY != 0 &&
+            !DateTimeUtils.getZoneId(sessionTimeZone).getRules.isFixedOffset) {
+            Some(
+              "RANGE frame on TIMESTAMP ORDER BY with a day-time interval offset of a day or " +
+                s"more is not supported when the session time zone, $sessionTimeZone, is not a " +
+                "fixed offset from UTC")
+          } else {
+            None
+          }
+        case _ => None
+      }
+    case _ => None
+  }
+
+  // Spark gives a numeric ORDER BY a numeric offset, and a TIMESTAMP or TIMESTAMP_NTZ ORDER BY a
+  // day-time interval offset.
+  private def isRangeOffsetType(dataType: DataType): Boolean = dataType match {
+    case _: NumericType | _: DayTimeIntervalType => true
+    case _ => false
+  }
+
   private def reversedRowsFrame(lower: String, upper: String): String =
     s"ROWS frame with lower bound $lower after upper bound $upper is not supported"
 
@@ -755,12 +846,12 @@ object CometWindowExec extends CometOperatorSerde[WindowExec] {
           case l: Long => Right(RowOffset(l))
           case _ => Left(s"Unsupported ROWS frame $side offset: $e (${e.dataType})")
         }
-      case e if frameType == RangeFrame && e.dataType.isInstanceOf[NumericType] =>
+      case e if frameType == RangeFrame && isRangeOffsetType(e.dataType) =>
         rangeBoundLiteral(e, isLower, output)
           .map(RangeOffset)
           .toRight(s"Unsupported RANGE frame $side offset: $e")
       case e =>
-        Left(s"RANGE frame with non-numeric offset is not supported: ${e.dataType}")
+        Left(s"RANGE frame with an offset of type ${e.dataType.sql} is not supported")
     }
   }
 

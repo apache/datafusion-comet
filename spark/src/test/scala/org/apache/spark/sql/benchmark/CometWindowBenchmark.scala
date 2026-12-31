@@ -24,6 +24,7 @@ import java.io.File
 import org.apache.spark.benchmark.Benchmark
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.comet.CometWindowExec
+import org.apache.spark.sql.internal.SQLConf
 
 import org.apache.comet.CometConf
 
@@ -66,6 +67,7 @@ object CometWindowBenchmark extends CometBenchmarkBase {
    * Writes a dataset whose rows fall in PARTITION BY (visit, tab, app) groups of
    * `rowsPerPartition` rows. `visit` changes every ten groups, like a session holding several.
    * `v` and the struct `s` are NULL on every other row, so IGNORE NULLS has values to skip.
+   * `event_time` is a timestamp an hour after the previous row's, so `ts` counts its hours.
    */
   private def createTable(dir: File, rowsPerPartition: Int): Unit = {
     val g = s"(id div $rowsPerPartition)"
@@ -78,6 +80,7 @@ object CometWindowBenchmark extends CometBenchmarkBase {
       s"element_at(array('Today', 'Games', 'Apps'), CAST(($g div 10) % 3 AS INT) + 1) AS tab",
       s"CAST(1000000000 + $g AS STRING) AS app",
       "id AS ts",
+      "timestamp_seconds(1735689600 + id * 3600) AS event_time",
       "IF(id % 2 = 1, NULL, id) AS v",
       """IF(id % 2 = 1, NULL, named_struct(
         |  's', concat('algo-', CAST(id % 100000 AS STRING)),
@@ -101,10 +104,11 @@ object CometWindowBenchmark extends CometBenchmarkBase {
       rowsPerPartition: Int,
       valueSink: String = "sum(w)",
       partitionBy: String = "visit, tab, app",
+      orderBy: String = "ts",
       carry: Boolean = false): String = {
     val carried = if (carry) (0 until carriedColumns).map(c => s"c$c") else Nil
     val sinks = Seq("count(w)", valueSink) ++ carried.map(c => s"count($c)")
-    val inner = (carried :+ s"$window OVER (PARTITION BY $partitionBy ORDER BY ts) AS w")
+    val inner = (carried :+ s"$window OVER (PARTITION BY $partitionBy ORDER BY $orderBy) AS w")
       .mkString(", ")
     s"SELECT ${sinks.mkString(", ")} FROM (SELECT $inner FROM ${table(rowsPerPartition)})"
   }
@@ -189,6 +193,27 @@ object CometWindowBenchmark extends CometBenchmarkBase {
                 runWindowCase(
                   s"$function, $rowsPerPartition rows per partition",
                   windowQuery(function, rowsPerPartition))
+            }
+          }
+        }
+
+        // A seven-day RANGE frame over a timestamp key, where each row's bound adds an interval
+        // to a timestamp, next to the same frame over the key's hours as a bigint and as ROWS.
+        // Rows are an hour apart, so each frame holds up to 169 rows. The offset of a day or
+        // more runs natively only in a fixed-offset session time zone.
+        runBenchmark("Window - RANGE frame over a timestamp") {
+          withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+            Seq(4, 16384).foreach { rowsPerPartition =>
+              Seq(
+                "RANGE, timestamp key, INTERVAL '7' DAY" ->
+                  "event_time RANGE BETWEEN INTERVAL '7' DAY PRECEDING AND CURRENT ROW",
+                "RANGE, bigint key, 168" -> "ts RANGE BETWEEN 168 PRECEDING AND CURRENT ROW",
+                "ROWS, 168" -> "ts ROWS BETWEEN 168 PRECEDING AND CURRENT ROW").foreach {
+                case (frame, orderBy) =>
+                  runWindowCase(
+                    s"sum(v), $frame, $rowsPerPartition rows per partition",
+                    windowQuery("sum(v)", rowsPerPartition, orderBy = orderBy))
+              }
             }
           }
         }

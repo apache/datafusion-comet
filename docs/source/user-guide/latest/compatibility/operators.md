@@ -202,7 +202,8 @@ incorrect result. When any single window expression in a `WindowExec` falls back
   supported.
 - Aggregate window functions: `count`, `min`, `max`, `sum`, `avg`.
 - Frame units `ROWS` and `RANGE`, with `UNBOUNDED PRECEDING` / `UNBOUNDED FOLLOWING`, `CURRENT ROW`, and numeric
-  `PRECEDING` / `FOLLOWING` offsets.
+  `PRECEDING` / `FOLLOWING` offsets. A `RANGE` frame over a `TIMESTAMP` or `TIMESTAMP_NTZ` `ORDER BY` also takes a
+  day-time interval offset, such as `INTERVAL '7' DAY PRECEDING`.
 
 **Falls back to Spark:**
 
@@ -245,7 +246,27 @@ incorrect result. When any single window expression in a `WindowExec` falls back
   `ROWS BETWEEN CURRENT ROW AND 2 PRECEDING`, and evaluates as empty.
 - A `RANGE` frame with a `NaN` or infinite offset.
 - `lag` / `lead` with a non-literal default value ([#4268](https://github.com/apache/datafusion-comet/issues/4268)).
-- A `ROWS` offset that is not an integer or long, or a `RANGE` offset that is not numeric.
+- `RANGE` frame over a `TIMESTAMP` `ORDER BY` with a day-time interval offset of a day or more when the session time
+  zone (`spark.sql.session.timeZone`) is not a fixed offset from UTC. Spark adds the whole days of the interval as
+  calendar days in the session time zone, so a day that spans a daylight saving transition is 23 or 25 hours, while
+  the Comet frame adds the interval as an exact duration. An offset shorter than a day, a fixed-offset session time
+  zone such as `UTC` or `+05:30`, and a `TIMESTAMP_NTZ` `ORDER BY`, which Spark evaluates in UTC, stay in the
+  Comet pipeline. Comet reads the session time zone when it plans the query, while Spark's window reads it when the
+  query runs, so a DataFrame planned under a fixed-offset zone keeps the Comet frame if it runs again after the
+  session time zone changes.
+- `RANGE` frame with a day-time interval offset above 8969969671254775808 microseconds (about 284,000 years) when
+  the `ORDER BY` column is `TIMESTAMP` or `TIMESTAMP_NTZ`. Spark raises an error when the bound overflows, while the
+  Comet frame treats an overflowing bound as the edge of the partition. Smaller offsets cannot overflow for any
+  timestamp between 0001-01-01 and 9999-12-31 in any session time zone.
+- `RANGE` frame with a day-time interval offset when the `ORDER BY` column is neither `TIMESTAMP` nor
+  `TIMESTAMP_NTZ`. Over `DATE`, Spark 4.0 and later accept an `INTERVAL DAY` offset and add its days to the date,
+  and Spark 3.5 rejects the frame during analysis; an integer offset over `DATE` stays in the Comet pipeline. Over a
+  day-time interval column, Spark raises an error when the bound overflows.
+- A `RANGE` frame with a `FOLLOWING` lower bound or a `PRECEDING` upper bound, such as
+  `RANGE BETWEEN INTERVAL '2' DAY PRECEDING AND INTERVAL '1' DAY PRECEDING` or
+  `RANGE BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING`.
+- A `ROWS` offset that is not an integer or long, or a `RANGE` offset that is neither numeric nor a day-time
+  interval, such as a year-month interval or a legacy calendar interval.
 - Any `PARTITION BY` or `ORDER BY` expression that Comet cannot serialize.
 - Any `PARTITION BY` or `ORDER BY` key whose type carries a non-default `StringType` collation (e.g.
   `UTF8_LCASE`). Comet's window finds partitions and peers by comparing keys byte by byte, which splits values
@@ -254,7 +275,9 @@ incorrect result. When any single window expression in a `WindowExec` falls back
 A `RANGE` frame with an explicit offset on a `DATE` `ORDER BY` runs in Comet, but over a date outside Spark's
 supported range of 0001-01-01 to 9999-12-31, such as one produced by `date_add` with a very large day count, the
 Comet frame can treat the bound as the edge of the partition where Spark compares against it
-([#5022](https://github.com/apache/datafusion-comet/issues/5022)).
+([#5022](https://github.com/apache/datafusion-comet/issues/5022)). The same holds for a `TIMESTAMP` or
+`TIMESTAMP_NTZ` outside that range, such as `timestamp_micros(9223372036854775807)`: Spark raises an error when the
+bound overflows a `Long`, while the Comet frame takes the partition edge.
 
 `WindowGroupLimitExec` (window-based limit pushdown for `ROW_NUMBER`, `RANK`, and `DENSE_RANK`)
 runs in Rust; it is controlled by `spark.comet.exec.windowGroupLimit.enabled` (default: true).
