@@ -43,6 +43,7 @@ use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
+use datafusion::physical_plan::common::spawn_buffered;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::{
     Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet, Time,
@@ -741,6 +742,9 @@ pub struct IcebergWriteExec {
     output_schema: SchemaRef,
     plan_properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
+    /// Whether `execute` runs `input` on a Tokio task of its own. Set for an input that reads
+    /// nothing from the JVM, such as a native Iceberg scan the write reads in its own plan.
+    spawn_input: bool,
 }
 
 impl IcebergWriteExec {
@@ -779,7 +783,19 @@ impl IcebergWriteExec {
             output_schema,
             plan_properties,
             metrics: ExecutionPlanMetricsSet::new(),
+            spawn_input: false,
         })
+    }
+
+    pub fn with_spawn_input(mut self, spawn_input: bool) -> Self {
+        self.spawn_input = spawn_input;
+        self
+    }
+
+    /// Whether `execute` runs the input on a Tokio task of its own, so the write itself stays on
+    /// the Spark task thread (see `execute_plan` in `jni_api.rs`).
+    pub fn spawns_input(&self) -> bool {
+        self.spawn_input
     }
 
     fn compute_properties(
@@ -842,6 +858,7 @@ impl ExecutionPlan for IcebergWriteExec {
             output_schema: Arc::clone(&self.output_schema),
             plan_properties: Arc::clone(&self.plan_properties),
             metrics: self.metrics.clone(),
+            spawn_input: self.spawn_input,
         }))
     }
 
@@ -854,6 +871,7 @@ impl ExecutionPlan for IcebergWriteExec {
         let reservation =
             write_consumer(partition, self.writer_mode).register(context.memory_pool());
         let input_stream = self.input.execute(partition, context)?;
+        let spawn_input = self.spawn_input;
         let common = Arc::clone(&self.common);
         let iceberg_schema = Arc::clone(&self.iceberg_schema);
         let partition_spec = Arc::clone(&self.partition_spec);
@@ -864,6 +882,15 @@ impl ExecutionPlan for IcebergWriteExec {
         let output_schema = Arc::clone(&self.output_schema);
 
         let task = async move {
+            // The input decodes up to two batches ahead on a Tokio worker while the writer encodes
+            // on the Spark task thread, the overlap it had as a plan of its own behind a
+            // `BatchProducer`. Spawned here rather than in `execute`, which can run outside the
+            // Tokio runtime, where `spawn_buffered` would not spawn.
+            let input_stream = if spawn_input {
+                spawn_buffered(input_stream, 2)
+            } else {
+                input_stream
+            };
             let (data_files, mut abort_guard) = run_write_task(
                 input_stream,
                 Arc::clone(&common),

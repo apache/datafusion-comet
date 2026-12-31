@@ -26,7 +26,7 @@ use datafusion::execution::TaskContext;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::execution_plan::CardinalityEffect;
 use datafusion::physical_plan::metrics::MetricsSet;
-use datafusion::physical_plan::statistics::StatisticsArgs;
+use datafusion::physical_plan::statistics::{ChildStats, StatisticsArgs};
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
     SendableRecordBatchStream,
@@ -34,13 +34,16 @@ use datafusion::physical_plan::{
 
 /// Passes `input` through unchanged and reports no order for it.
 ///
-/// DataFusion's hash join reports its output as ordered by the probe order followed by the build
-/// side's order. That holds only when no two probe rows tie on the probe order: each probe row
-/// of a key repeats the build rows of that key, so the build order restarts within a run of tied
-/// probe rows. A native sort or window above the join would then take an unsorted output as
-/// sorted. The planner puts this on the build input of a hash join whose output DataFusion
-/// orders that way, so the join reports only the probe order. Equalities and constants the input
-/// knows of stay visible.
+/// DataFusion before 57 reports the output of a sort-merge join, and of an inner or right hash
+/// join, as ordered by the streamed (probe) side's order followed by the other side's
+/// (apache/datafusion#25052). Streamed rows that tie on their order each repeat the other side's
+/// rows, so the second part does not hold, and a sort or window above the join that trusts it
+/// leaves the rows unsorted. The planner puts this on the sort-merge join's other side and on the
+/// hash join's build side, so the join reports only the streamed side's order. The constants and
+/// equivalence classes the input knows of stay visible.
+///
+/// apache/datafusion#25053 fixes both joins. Remove this operator once Comet uses a DataFusion
+/// release that has it, which should be 57.
 #[derive(Debug)]
 pub struct UnorderedInputExec {
     input: Arc<dyn ExecutionPlan>,
@@ -88,13 +91,13 @@ impl ExecutionPlan for UnorderedInputExec {
         Ok(TreeNodeRecursion::Continue)
     }
 
-    fn maintains_input_order(&self) -> Vec<bool> {
-        vec![false]
-    }
-
     /// The rows pass through, so the input's metrics are this operator's.
     fn metrics(&self) -> Option<MetricsSet> {
         self.input.metrics()
+    }
+
+    fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
+        vec![ChildStats::At(partition)]
     }
 
     fn statistics_from_inputs(
@@ -128,5 +131,48 @@ impl ExecutionPlan for UnorderedInputExec {
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         self.input.execute(partition, context)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow::array::Int32Array;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+    use datafusion::common::stats::Precision;
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::physical_expr::expressions::col;
+    use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+    use datafusion::physical_plan::collect;
+    use datafusion::physical_plan::sorts::sort::SortExec;
+    use datafusion::physical_plan::statistics::StatisticsContext;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn hides_the_order_and_passes_statistics_and_metrics_through() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(vec![3, 1, 2]))],
+        )?;
+        let source = MemorySourceConfig::try_new_exec(&[vec![batch]], Arc::clone(&schema), None)?;
+        let ordering = LexOrdering::new([PhysicalSortExpr::new_default(col("a", &schema)?)])
+            .expect("one sort key");
+        let sorted: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new(ordering, source));
+        let unordered: Arc<dyn ExecutionPlan> =
+            Arc::new(UnorderedInputExec::new(Arc::clone(&sorted)));
+
+        assert!(sorted.output_ordering().is_some());
+        assert!(unordered.output_ordering().is_none());
+
+        // Without `child_stats_requests`, the input's statistics would not reach this operator.
+        let statistics =
+            StatisticsContext::new().compute(unordered.as_ref(), &StatisticsArgs::new())?;
+        assert_eq!(statistics.num_rows, Precision::Exact(3));
+
+        collect(Arc::clone(&unordered), Arc::new(TaskContext::default())).await?;
+        assert_eq!(unordered.metrics().and_then(|m| m.output_rows()), Some(3));
+        Ok(())
     }
 }

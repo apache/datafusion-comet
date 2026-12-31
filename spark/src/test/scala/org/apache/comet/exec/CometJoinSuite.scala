@@ -3991,6 +3991,82 @@ class CometJoinSuite extends CometTestBase {
     }
   }
 
+  // Passes the rows (k, v, a) of a native sort-merge join to `f`. Its other side is a native hash
+  // join over a cache sorted by (k, v). The streamed side has several rows for each key, and each
+  // of them repeats the other side's rows, so the output is in order of k but not of (k, v).
+  private def withHashJoinBelowSortMergeJoin(adaptive: Boolean)(f: DataFrame => Unit): Unit =
+    withSQLConf(
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+      SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+      CometConf.COMET_EXEC_IN_MEMORY_CACHE_ENABLED.key -> "false",
+      CometConf.COMET_CONVERT_FROM_IN_MEMORY_CACHE_ENABLED.key -> "true") {
+      withParquetTable((0 until 100).map(i => (i % 20, i)), "streamed") {
+        withParquetTable((0 until 200).map(i => (i % 20, i)), "probe") {
+          withParquetTable((0 until 20).map(Tuple1(_)), "build") {
+            val cached = spark
+              .table("probe")
+              .toDF("k", "v")
+              .repartition(2, $"k")
+              .sortWithinPartitions("k", "v")
+              .cache()
+            try {
+              cached.count()
+              val build = spark.table("build").toDF("id").hint("shuffle_hash")
+              val other = cached.join(build, $"k" === $"id").select("k", "v")
+              f(
+                spark
+                  .table("streamed")
+                  .toDF("sk", "a")
+                  .join(other.hint("merge"), $"sk" === $"k")
+                  .select("k", "v", "a"))
+            } finally {
+              cached.unpersist()
+            }
+          }
+        }
+      }
+    }
+
+  // Checks that `plan` has one native sort above a native sort-merge join whose other side is a
+  // native hash join that declares its streamed order.
+  private def assertSortOverJoins(plan: SparkPlan): Unit = {
+    val otherSides = collect(plan) { case j: CometSortMergeJoinExec => j.right }
+    assert(otherSides.size == 1 && otherSides.forall(reachesHashJoinInStage), plan)
+    val declared = collect(plan) { case j: CometHashJoinExec =>
+      j.nativeOp.getHashJoin.getStreamedSortOrdersCount
+    }
+    assert(declared == Seq(2), plan)
+    assert(
+      collect(plan) { case s: CometSortExec if reachesHashJoinInStage(s) => s }.size == 1,
+      plan)
+  }
+
+  for (adaptive <- Seq(false, true)) {
+    test(s"a native sort over a sort-merge join over a hash join still sorts, AQE=$adaptive") {
+      withHashJoinBelowSortMergeJoin(adaptive) { joined =>
+        val df = joined.sortWithinPartitions("k", "v")
+        val valueOrder = SortOrder(BoundReference(1, IntegerType, nullable = true), Ascending)
+        val inOrder = partitionsInOrder(df, keyOrder(Ascending), valueOrder)
+        val plan = df.queryExecution.executedPlan
+        assertSortOverJoins(plan)
+        assert(inOrder, s"rows out of order\n$plan")
+      }
+    }
+
+    test(s"a native window over a sort-merge join over a hash join ranks it, AQE=$adaptive") {
+      withHashJoinBelowSortMergeJoin(adaptive) { joined =>
+        def df: DataFrame =
+          joined.selectExpr("k", "v", "a", "rank() OVER (PARTITION BY k ORDER BY v) AS r")
+        val cometDf = df
+        cometDf.collect()
+        val plan = cometDf.queryExecution.executedPlan
+        assertSortOverJoins(plan)
+        assert(collect(plan) { case w: CometWindowExec => w }.size == 1, plan)
+        sameRowsAsSpark(df)
+      }
+    }
+  }
+
   private val spillingForcedShjConf = Seq(
     SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
     SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
