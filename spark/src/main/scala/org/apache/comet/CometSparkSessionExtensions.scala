@@ -52,6 +52,8 @@ import org.apache.comet.shims.ShimCometSparkSessionExtensions
  *      a. preColumnarTransitions:   CometRule (CometScanRule then CometExecRule)
  *         - CometExecRule.convertSubqueryBroadcasts converts SubqueryBroadcastExec to
  *           CometSubqueryBroadcastExec for exchange reuse with Comet broadcasts
+ *         - CometExecRule.convertBridgedSubqueryBroadcasts does the same for a scan bridged by
+ *           CometSparkToColumnarExec, only when the plan holds the matching Comet broadcast
  *      b. insertTransitions:        ColumnarToRow/RowToColumnar added
  *      c. postColumnarTransitions:  RevertNativeForTransitionHeavyStages,
  *                                   EliminateRedundantTransitions, CometCacheBuildRule,
