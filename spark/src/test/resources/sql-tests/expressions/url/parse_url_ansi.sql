@@ -93,3 +93,18 @@ SELECT parse_url('http:', 'PROTOCOL')
 -- an opaque URI does not throw in ANSI mode
 query
 SELECT parse_url('mailto:x#f', 'REF')
+
+-- a registry-based authority does not throw in ANSI mode
+query
+SELECT parse_url('http://a_b.com/p', 'HOST'), parse_url('http://u@v@h/p', 'USERINFO')
+
+-- an IPv6 scope ID does not throw in ANSI mode
+query
+SELECT parse_url('http://[fe80::1%eth0]/p', 'HOST')
+
+-- a malformed bracketed authority throws in ANSI mode, whichever part is requested
+query expect_error(http://[::1]x/p)
+SELECT parse_url('http://[::1]x/p', 'PATH')
+
+query expect_error(http://[1:2:3]/p)
+SELECT parse_url('http://[1:2:3]/p', 'HOST')

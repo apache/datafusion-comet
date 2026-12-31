@@ -29,14 +29,22 @@ use std::sync::Arc;
 
 const N: usize = 8192;
 
+type Authority = fn(usize) -> String;
+
 fn urls(scheme: &str, path: &str) -> StringArray {
+    urls_with_authority(scheme, path, |i| format!("site{}.example.com", i % 100))
+}
+
+fn urls_with_authority(
+    scheme: &str,
+    path: &str,
+    authority: impl Fn(usize) -> String,
+) -> StringArray {
     StringArray::from(
         (0..N)
             .map(|i| {
-                format!(
-                    "{scheme}://site{}.example.com{path}/{i}?a={i}&v=value{i}&b={i}#section{i}",
-                    i % 100
-                )
+                let authority = authority(i);
+                format!("{scheme}://{authority}{path}/{i}?a={i}&v=value{i}&b={i}#section{i}")
             })
             .collect::<Vec<_>>(),
     )
@@ -128,6 +136,39 @@ fn criterion_benchmark(c: &mut Criterion) {
     }
     let http: ArrayRef = Arc::new(urls("http", "/path"));
     bench(&mut group, "http/Utf8/HOST", &udf, &http, "HOST", None);
+
+    // Authority shapes that take different paths through the host checks.
+    let authorities: [(&str, Authority); 4] = [
+        ("ipv4", |i| format!("10.{}.{}.{}", i % 3, i % 100, i % 256)),
+        ("ipv6", |i| format!("[2001:db8::{:x}:{:x}]", i % 100, i)),
+        ("ipv6_ipv4", |i| {
+            format!("[::ffff:10.{}.{}.{}]", i % 3, i % 100, i % 256)
+        }),
+        ("userinfo_port", |i| {
+            format!("user{i}:pw{i}@site{}.example.com:8443", i % 100)
+        }),
+    ];
+    bench(
+        &mut group,
+        "https/Utf8/USERINFO",
+        &udf,
+        &https,
+        "USERINFO",
+        None,
+    );
+    for (name, authority) in authorities {
+        let input: ArrayRef = Arc::new(urls_with_authority("https", "/path", authority));
+        for part in ["HOST", "USERINFO"] {
+            bench(
+                &mut group,
+                &format!("{name}/Utf8/{part}"),
+                &udf,
+                &input,
+                part,
+                None,
+            );
+        }
+    }
 
     // Retain the constant query-key workload alongside component extraction.
     bench(&mut group, "query_key", &udf, &https, "QUERY", Some("v"));
