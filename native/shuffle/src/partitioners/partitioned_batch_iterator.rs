@@ -24,6 +24,7 @@ use arrow::error::ArrowError;
 #[cfg(test)]
 use datafusion::common::utils::proxy::VecAllocExt;
 use datafusion::common::DataFusionError;
+use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::physical_plan::metrics::Time;
 use std::sync::Arc;
 
@@ -90,10 +91,25 @@ impl PartitionIndices {
     }
 }
 
+// Each descriptor borrows all three buffers from the same valid StringArray.
+struct StringSource<'a> {
+    offsets: &'a [i32],
+    values: &'a [u8],
+    nulls: Option<&'a NullBuffer>,
+}
+
+pub(super) struct BatchRefs<'a> {
+    batches: Vec<&'a RecordBatch>,
+    // Indexed by field ordinal. Empty for non-UTF8 columns and when scratch was refused.
+    strings: Vec<Vec<StringSource<'a>>>,
+    prefetch_offsets: bool,
+}
+
 /// A helper struct to produce shuffled batches.
 /// This struct takes ownership of the buffered batches and partition indices from the
 /// ShuffleRepartitioner, and provides an iterator over the batches in the specified partitions.
 pub(super) struct PartitionedBatchesProducer {
+    utf8_scratch: Option<MemoryReservation>,
     buffered_batches: Vec<RecordBatch>,
     partition_indices: PartitionIndices,
     batch_size: usize,
@@ -120,6 +136,7 @@ impl PartitionedBatchesProducer {
             .first()
             .is_some_and(|batch| always_gathered(batch.schema_ref()));
         Self {
+            utf8_scratch: None,
             partition_indices: indices,
             buffered_batches,
             batch_size,
@@ -128,11 +145,78 @@ impl PartitionedBatchesProducer {
         }
     }
 
-    /// References to all buffered batches. Build this once per write cycle and share it
-    /// across every partition's [`Self::produce`] call instead of rebuilding a fresh
-    /// `Vec<&RecordBatch>` over all buffered batches for each partition.
-    pub(super) fn batch_refs(&self) -> Vec<&RecordBatch> {
-        self.buffered_batches.iter().collect()
+    // All destinations flush serially. Charge the per-source descriptors
+    // and one chunk of borrowed string spans, shared across columns.
+    pub(super) fn reserve_utf8(&mut self, writer: &MemoryReservation) {
+        let PartitionIndices::Rows(partitions) = &self.partition_indices else {
+            return;
+        };
+        // Small flushes do not amortize building a cache across destinations.
+        if self.buffered_batches.len() < 8 || partitions.len() < 8 {
+            return;
+        }
+        let fields = self.buffered_batches[0].schema_ref().fields();
+        let count = fields
+            .iter()
+            .filter(|f| f.data_type() == &DataType::Utf8)
+            .count();
+        if count == 0 {
+            return;
+        }
+        let rows = partitions
+            .iter()
+            .map(Vec::len)
+            .max()
+            .unwrap_or(0)
+            .min(self.batch_size);
+        let bytes = (|| {
+            let sources = self
+                .buffered_batches
+                .len()
+                .checked_mul(count)?
+                .checked_mul(size_of::<StringSource>())?;
+            let columns = fields.len().checked_mul(size_of::<Vec<StringSource>>())?;
+            let spans = rows.checked_mul(size_of::<&[u8]>())?;
+            sources.checked_add(columns)?.checked_add(spans)
+        })();
+        let grant = writer.new_empty();
+        if let Some(bytes) = bytes.filter(|_| rows > 0) {
+            match grant.try_grow(bytes) {
+                Ok(()) => self.utf8_scratch = Some(grant),
+                Err(DataFusionError::ResourcesExhausted(_)) => (),
+                Err(e) => log::warn!("Could not reserve UTF-8 shuffle scratch: {e}"),
+            }
+        }
+    }
+
+    pub(super) fn batch_refs(&self) -> BatchRefs<'_> {
+        let mut strings = Vec::new();
+        if self.utf8_scratch.is_some() {
+            let fields = self.buffered_batches[0].schema_ref().fields();
+            strings.reserve_exact(fields.len());
+            for (column, field) in fields.iter().enumerate() {
+                let mut sources = Vec::new();
+                if field.data_type() == &DataType::Utf8 {
+                    sources.reserve_exact(self.buffered_batches.len());
+                    for batch in &self.buffered_batches {
+                        let array = batch.column(column).as_string::<i32>();
+                        sources.push(StringSource {
+                            offsets: array.value_offsets(),
+                            values: array.value_data(),
+                            nulls: array.nulls().filter(|n| n.null_count() != 0),
+                        });
+                    }
+                }
+                strings.push(sources);
+            }
+        }
+        BatchRefs {
+            batches: self.buffered_batches.iter().collect(),
+            strings,
+            // With few destinations, adjacent selections often share an offset
+            // cache line. Explicit hints then cost more than they save.
+            prefetch_offsets: self.partition_indices.num_partitions() >= 64,
+        }
     }
 
     /// `interleave_time` is the shuffle writer's `interleave_time` metric, which times the gather
@@ -140,14 +224,14 @@ impl PartitionedBatchesProducer {
     /// rows, or the slicing and concatenation of runs.
     pub(super) fn produce<'a>(
         &'a self,
-        refs: &'a [&'a RecordBatch],
+        refs: &'a BatchRefs<'a>,
         partition_id: usize,
         interleave_time: &'a Time,
     ) -> PartitionedBatchIterator<'a> {
         // Partition indices index into `buffered_batches`; a refs slice built from a
         // different producer would silently interleave wrong rows.
         debug_assert_eq!(
-            refs.len(),
+            refs.batches.len(),
             self.buffered_batches.len(),
             "refs slice must cover every buffered batch"
         );
@@ -162,7 +246,7 @@ impl PartitionedBatchesProducer {
             )),
             PartitionIndices::Runs(runs) => PartitionedBatchIterator::Runs(RunIterator::new(
                 &runs[partition_id],
-                refs,
+                &refs.batches,
                 self.batch_size,
                 interleave_time,
             )),
@@ -198,7 +282,7 @@ impl Iterator for PartitionedBatchIterator<'_> {
 pub(crate) struct RowIterator<'a> {
     has_boolean_columns: bool,
     always_gather: bool,
-    record_batches: &'a [&'a RecordBatch],
+    refs: &'a BatchRefs<'a>,
     batch_size: usize,
     indices: &'a [(u32, u32)],
     /// Scratch for the current chunk's indices widened to what `interleave_record_batch`
@@ -215,7 +299,7 @@ pub(crate) struct RowIterator<'a> {
 impl<'a> RowIterator<'a> {
     fn new(
         indices: &'a [(u32, u32)],
-        record_batches: &'a [&'a RecordBatch],
+        refs: &'a BatchRefs<'a>,
         batch_size: usize,
         interleave_time: &'a Time,
         has_boolean_columns: bool,
@@ -226,7 +310,7 @@ impl<'a> RowIterator<'a> {
             return Self {
                 has_boolean_columns,
                 always_gather,
-                record_batches: &[],
+                refs,
                 batch_size,
                 indices: &[],
                 chunk_scratch: vec![],
@@ -238,7 +322,7 @@ impl<'a> RowIterator<'a> {
         Self {
             has_boolean_columns,
             always_gather,
-            record_batches,
+            refs,
             batch_size,
             indices,
             chunk_scratch: Vec::with_capacity(batch_size.min(indices.len())),
@@ -264,7 +348,7 @@ impl Iterator for RowIterator<'_> {
             self.slice_scratch.clear();
             self.slice_scratch.extend(contiguous_runs(chunk).map(|run| {
                 let (batch, start) = run[0];
-                self.record_batches[batch as usize].slice(start as usize, run.len())
+                self.refs.batches[batch as usize].slice(start as usize, run.len())
             }));
             concat_slices(&mut self.slice_scratch)
         } else {
@@ -274,10 +358,10 @@ impl Iterator for RowIterator<'_> {
                     .iter()
                     .map(|(i_batch, i_row)| (*i_batch as usize, *i_row as usize)),
             );
-            if self.has_boolean_columns {
-                interleave_shuffle_batches(self.record_batches, &self.chunk_scratch)
+            if self.has_boolean_columns || !self.refs.strings.is_empty() {
+                interleave_shuffle_batches(self.refs, &self.chunk_scratch)
             } else {
-                interleave_record_batch(self.record_batches, &self.chunk_scratch)
+                interleave_record_batch(&self.refs.batches, &self.chunk_scratch)
             }
         };
         timer.stop();
@@ -361,15 +445,108 @@ fn concat_slices(slices: &mut Vec<RecordBatch>) -> Result<RecordBatch, ArrowErro
     }
 }
 
-/// Gather scattered Boolean state without rebuilding Arrow's MutableArrayData
-/// descriptors for every reducer. Clustered selections retain Arrow's range copies.
+/// Hint only. The slice is borrowed from an immutable Arrow array that outlives
+/// this gather. Never form or prefetch an address beyond that slice.
+#[inline(always)]
+fn prefetch<T>(value: &[T]) {
+    if value.is_empty() {
+        return;
+    }
+    // SAFETY: the address is valid for at least one byte. PRFM and PREFETCHT0
+    // request a cache line without changing the underlying data.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        std::arch::asm!("prfm pldl1keep, [{ptr}]", ptr = in(reg) value.as_ptr(),
+             options(readonly, nostack, preserves_flags));
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+            value.as_ptr().cast(),
+        );
+    }
+}
+
+// The offsets of a sliced StringArray are relative to its original
+// values buffer. Read each pair once, then copy into one exact allocation.
+fn interleave_utf8<'a, const PREFETCH_OFFSETS: bool>(
+    sources: &[StringSource<'a>],
+    indices: &[(usize, usize)],
+    spans: &mut Vec<&'a [u8]>,
+) -> Result<ArrayRef, ArrowError> {
+    use arrow::array::{BooleanBufferBuilder, StringArray};
+    use arrow::buffer::OffsetBuffer;
+
+    const AHEAD: usize = 16;
+    let mut offsets = Vec::with_capacity(indices.len() + 1);
+    offsets.push(0i32);
+    let mut bytes = 0usize;
+    let mut validity = None;
+    spans.clear();
+    spans.reserve_exact(indices.len());
+    for (block, chunk) in indices.chunks(64).enumerate() {
+        let mut word = 0u64;
+        for (bit, &(source, row)) in chunk.iter().enumerate() {
+            if PREFETCH_OFFSETS {
+                if let Some(&(ahead, r)) = indices.get(block * 64 + bit + AHEAD) {
+                    prefetch(&sources[ahead].offsets[r..]);
+                }
+            }
+            let src = &sources[source];
+            if src.nulls.is_none_or(|n| n.is_valid(row)) {
+                word |= 1u64 << bit;
+                let value = &src.values[src.offsets[row] as usize..src.offsets[row + 1] as usize];
+                bytes += value.len();
+                spans.push(value);
+            }
+            offsets.push(i32::try_from(bytes).map_err(|_| ArrowError::OffsetOverflowError(bytes))?);
+        }
+        if spans.len() != block * 64 + chunk.len() {
+            let bits = validity.get_or_insert_with(|| {
+                let mut bits = BooleanBufferBuilder::new(indices.len());
+                bits.append_n(block * 64, true);
+                bits
+            });
+            bits.append_word(word, chunk.len());
+        }
+    }
+
+    let mut values = Vec::with_capacity(bytes);
+    let mut blocks = spans.chunks(AHEAD).peekable();
+    while let Some(block) = blocks.next() {
+        if let Some(next) = blocks.peek() {
+            for &value in *next {
+                prefetch(value);
+            }
+        }
+        for &value in block {
+            values.extend_from_slice(value);
+        }
+    }
+    let nulls = validity.map(|mut bits| NullBuffer::new(bits.finish()));
+    // SAFETY: each non-null span is one complete UTF-8 value. Null rows
+    // repeat the preceding offset. The checked offsets begin at zero and
+    // end at values.len(), with one validity bit per selected row.
+    let array = unsafe {
+        StringArray::new_unchecked(
+            OffsetBuffer::new_unchecked(offsets.into()),
+            values.into(),
+            nulls,
+        )
+    };
+    Ok(Arc::new(array))
+}
+
+/// Gather scattered strings and Boolean state directly. Clustered
+/// selections retain Arrow's range copies.
 /// Upstream tracking: https://github.com/apache/arrow-rs/issues/11379
 /// The producer supplies matching immutable batches and valid row indices, just as
 /// for the ordinary Arrow interleave path.
 fn interleave_shuffle_batches(
-    batches: &[&RecordBatch],
+    refs: &BatchRefs,
     indices: &[(usize, usize)],
 ) -> Result<RecordBatch, ArrowError> {
+    let batches = &refs.batches;
     let schema = batches[0].schema_ref();
     // Keep Arrow's efficient range copying for long clusters. Short hash runs still
     // benefit from direct Boolean gathering, especially with few output partitions.
@@ -377,8 +554,16 @@ fn interleave_shuffle_batches(
     if clustered {
         return interleave_record_batch(batches, indices);
     }
+    let mut spans = Vec::new();
     let columns = (0..schema.fields().len())
         .map(|column| {
+            if let Some(sources) = refs.strings.get(column).filter(|s| !s.is_empty()) {
+                return if refs.prefetch_offsets {
+                    interleave_utf8::<true>(sources, indices, &mut spans)
+                } else {
+                    interleave_utf8::<false>(sources, indices, &mut spans)
+                };
+            }
             if schema.field(column).data_type() != &DataType::Boolean {
                 let arrays: Vec<&dyn Array> =
                     batches.iter().map(|b| b.column(column).as_ref()).collect();
@@ -527,6 +712,83 @@ mod tests {
                 .unwrap()
             })
             .collect()
+    }
+
+    #[test]
+    fn utf8_gather_matches_arrow_with_and_without_scratch() {
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+
+        let batches: Vec<_> = (0..8)
+            .map(|source| {
+                let strings = StringArray::from_iter((0..96).map(|row| match (source + row) % 5 {
+                    0 if source % 2 == 0 => None,
+                    1 => Some(String::new()),
+                    _ => Some(format!("東京🦀-{source}-{row}")),
+                }));
+                RecordBatch::try_from_iter([
+                    ("s", Arc::new(strings) as ArrayRef),
+                    ("id", Arc::new(Int32Array::from_iter_values(0..96))),
+                    ("empty", Arc::new(StringArray::new_null(96))),
+                ])
+                .unwrap()
+                .slice(source + 1, 79)
+            })
+            .collect();
+        let mut partitions = vec![vec![]; 64];
+        partitions[0] = (0..143).map(|i| (i % 8, (i * 13) % 79)).collect();
+        partitions[1] = (0..79).map(|row| (2, row)).collect();
+        partitions[2] = vec![(3, 2), (3, 2), (0, 0)];
+        for (limit, destinations) in [(1, 64), (65536, 64), (65536, 8)] {
+            partitions.truncate(destinations);
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+            let writer = MemoryConsumer::new("shuffle").register(&pool);
+            let mut producer = PartitionedBatchesProducer::new(
+                batches.clone(),
+                PartitionIndices::Rows(partitions.clone()),
+                65,
+            );
+            producer.reserve_utf8(&writer);
+            let refs = producer.batch_refs();
+            assert_eq!(pool.reserved() > 0, limit > 1);
+            assert_eq!(refs.strings.is_empty(), limit == 1);
+            assert_eq!(refs.prefetch_offsets, destinations == 64);
+            let time = Time::default();
+            for (pid, rows) in partitions.iter().enumerate() {
+                let mut actual = producer.produce(&refs, pid, &time);
+                for chunk in rows.chunks(65) {
+                    let indices: Vec<_> = chunk
+                        .iter()
+                        .map(|&(b, r)| (b as usize, r as usize))
+                        .collect();
+                    let batch = actual.next().unwrap().unwrap();
+                    assert_eq!(
+                        batch,
+                        interleave_record_batch(&refs.batches, &indices).unwrap()
+                    );
+                    for array in batch.columns() {
+                        array.to_data().validate_full().unwrap();
+                    }
+                }
+                assert!(actual.next().is_none());
+            }
+            drop(producer);
+            assert_eq!(pool.reserved(), 0);
+        }
+    }
+
+    #[test]
+    fn utf8_gather_rejects_offset_overflow_before_allocating_values() {
+        let values = vec![b'x'; 1 << 20];
+        let source = StringSource {
+            offsets: &[0, 1 << 20],
+            values: &values,
+            nulls: None,
+        };
+        let result = interleave_utf8::<true>(&[source], &vec![(0, 0); 2048], &mut Vec::new());
+        assert!(matches!(
+            result,
+            Err(ArrowError::OffsetOverflowError(2_147_483_648))
+        ));
     }
 
     #[test]
@@ -709,10 +971,10 @@ mod tests {
             PartitionIndices::Rows(vec![vec![(0, 0), (2, 1)]]),
             4,
         );
-        let refs = producer.batch_refs();
-        let truncated = &refs[..refs.len() - 1];
+        let mut refs = producer.batch_refs();
+        refs.batches.pop();
         let time = Time::default();
-        let _ = producer.produce(truncated, 0, &time);
+        let _ = producer.produce(&refs, 0, &time);
     }
 
     fn run_values(runs: Vec<BufferedRun>, batch_size: usize) -> (Vec<Vec<i32>>, Vec<RecordBatch>) {
@@ -905,7 +1167,7 @@ mod tests {
                     .iter()
                     .map(|&(b, r)| (b as usize, r as usize))
                     .collect();
-                interleave_record_batch(&refs, &chunk).unwrap()
+                interleave_record_batch(&refs.batches, &chunk).unwrap()
             })
             .collect();
         assert_eq!(produced, expected);
