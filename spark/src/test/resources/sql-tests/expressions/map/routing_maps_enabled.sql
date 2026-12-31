@@ -24,7 +24,7 @@ CREATE TABLE routing_maps(s STRING, entries ARRAY<STRUCT<key: STRING, value: INT
 statement
 INSERT INTO routing_maps VALUES ('a:1,b:2', array(named_struct('key', 'a', 'value', 1)), array(named_struct('key', unhex('41'), 'value', 1))), ('', array(), array()), (NULL, NULL, NULL)
 
-query expect_native(str_to_map)
+query expect_dispatch(str_to_map)
 SELECT str_to_map(s) FROM routing_maps
 
 query expect_native(map_from_entries)

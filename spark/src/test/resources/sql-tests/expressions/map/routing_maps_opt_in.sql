@@ -16,6 +16,7 @@
 -- under the License.
 
 -- Config: spark.comet.exec.scalaUDF.codegen.enabled=false
+-- Config: spark.comet.expression.StringToMap.allowIncompatible=true
 -- Config: spark.comet.expression.MapFromEntries.allowIncompatible=true
 
 statement
