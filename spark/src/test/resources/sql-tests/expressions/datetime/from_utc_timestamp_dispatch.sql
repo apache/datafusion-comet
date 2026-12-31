@@ -15,10 +15,10 @@
 -- specific language governing permissions and limitations
 -- under the License.
 
--- CometFromUTCTimestamp mixes in CodegenDispatchFallback, so with allowIncompatible unset it
--- routes through the JVM codegen dispatcher (Spark's own doGenCode) and matches Spark exactly,
--- including the legacy timezone forms the native parser rejects (e.g. PST, GMT+1). Verified across
--- two session zones to confirm the resolved timeZoneId survives closure serialization.
+-- A constant time zone that Spark's getZoneId rejects is routed through the JVM
+-- codegen dispatcher. Spark's generated code parses a constant time zone once,
+-- before reading any row, so it raises even when every timestamp is NULL; the
+-- Rust kernel parses only non-NULL rows and would return NULL instead.
 -- ConfigMatrix: spark.sql.session.timeZone=UTC,America/Los_Angeles
 
 statement
@@ -31,15 +31,46 @@ INSERT INTO test_futc_dispatch VALUES
   (timestamp('1969-12-31 23:59:59')),
   (NULL)
 
-query
-SELECT from_utc_timestamp(ts, 'America/Los_Angeles') FROM test_futc_dispatch
-
-query
-SELECT from_utc_timestamp(ts, '+02:00') FROM test_futc_dispatch
-
--- legacy forms the native parser rejects but the dispatcher handles
-query
+-- a constant time zone Spark accepts still runs in Rust
+query expect_native(from_utc_timestamp)
 SELECT from_utc_timestamp(ts, 'PST') FROM test_futc_dispatch
 
+-- a NULL constant time zone returns NULL
 query
-SELECT from_utc_timestamp(timestamp('2017-07-14 02:40:00'), 'GMT+1'), from_utc_timestamp(timestamp('2017-07-14 02:40:00'), 'Etc/GMT-1')
+SELECT from_utc_timestamp(ts, CAST(NULL AS STRING)) FROM test_futc_dispatch
+
+-- Spark 3.5 and 4.x word these errors differently, so each pattern is text both versions
+-- include. An empty time zone and an offset beyond 18 hours have none worth matching, so only the
+-- plan test in CometExpressionSuite covers them.
+query expect_error(Mars/Olympus)
+SELECT from_utc_timestamp(ts, 'Mars/Olympus') FROM test_futc_dispatch WHERE ts IS NOT NULL
+
+query expect_error(Mars/Olympus)
+SELECT from_utc_timestamp(ts, 'Mars/Olympus') FROM test_futc_dispatch WHERE ts IS NULL
+
+query expect_error(ROC)
+SELECT from_utc_timestamp(ts, 'ROC') FROM test_futc_dispatch WHERE ts IS NOT NULL
+
+query expect_error(ROC)
+SELECT from_utc_timestamp(ts, 'ROC') FROM test_futc_dispatch WHERE ts IS NULL
+
+query expect_error(america/los_angeles)
+SELECT from_utc_timestamp(ts, 'america/los_angeles') FROM test_futc_dispatch WHERE ts IS NOT NULL
+
+query expect_error(america/los_angeles)
+SELECT from_utc_timestamp(ts, 'america/los_angeles') FROM test_futc_dispatch WHERE ts IS NULL
+
+-- A constant time zone whose own evaluation fails. This suite excludes
+-- ConstantFolding, so the expression reaches Comet unfolded but still foldable.
+-- Spark evaluates it before reading any row, so it raises even for NULL timestamps.
+statement
+SET spark.sql.ansi.enabled=true
+
+query expect_error(DIVIDE_BY_ZERO)
+SELECT from_utc_timestamp(ts, CAST(1 / 0 AS STRING)) FROM test_futc_dispatch WHERE ts IS NOT NULL
+
+query expect_error(DIVIDE_BY_ZERO)
+SELECT from_utc_timestamp(ts, CAST(1 / 0 AS STRING)) FROM test_futc_dispatch WHERE ts IS NULL
+
+statement
+SET spark.sql.ansi.enabled=false

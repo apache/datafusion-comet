@@ -17,7 +17,6 @@
 
 -- Config: spark.comet.exec.scalaUDF.codegen.enabled=false
 -- Config: spark.sql.session.timeZone=UTC
--- Config: spark.comet.expression.FromUTCTimestamp.allowIncompatible=false
 -- Config: spark.comet.expression.ToUTCTimestamp.allowIncompatible=false
 -- Config: spark.comet.expression.FromUnixTime.allowIncompatible=false
 -- Config: spark.comet.expression.TruncDate.allowIncompatible=false
@@ -37,9 +36,6 @@ SELECT date_trunc('YEAR', ts) FROM routing_temporal
 
 query expect_native(date_format)
 SELECT date_format(ts, 'yyyy-MM-dd') FROM routing_temporal
-
-query expect_fallback(from_utc_timestamp: spark.comet.exec.scalaUDF.codegen.enabled=false)
-SELECT from_utc_timestamp(ts, 'UTC') FROM routing_temporal
 
 query expect_fallback(to_utc_timestamp: spark.comet.exec.scalaUDF.codegen.enabled=false)
 SELECT to_utc_timestamp(ts, 'UTC') FROM routing_temporal
@@ -64,3 +60,11 @@ SELECT date_trunc('not_a_unit', ts) FROM routing_temporal
 
 query expect_fallback(date_format: spark.comet.exec.scalaUDF.codegen.enabled=false)
 SELECT date_format(ts, 'yyyy-MM-dd EEEE') FROM routing_temporal
+
+-- Spark raises for a constant time zone it rejects as soon as a task runs, so this uses a table with
+-- no files, which plans the projection but runs no task.
+statement
+CREATE TABLE routing_temporal_empty(ts TIMESTAMP) USING parquet
+
+query expect_fallback(from_utc_timestamp: spark.comet.exec.scalaUDF.codegen.enabled=false)
+SELECT from_utc_timestamp(ts, 'ROC') FROM routing_temporal_empty

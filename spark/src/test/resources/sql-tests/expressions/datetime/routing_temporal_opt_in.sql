@@ -17,7 +17,6 @@
 
 -- Config: spark.comet.exec.scalaUDF.codegen.enabled=false
 -- Config: spark.sql.session.timeZone=UTC
--- Config: spark.comet.expression.FromUTCTimestamp.allowIncompatible=true
 -- Config: spark.comet.expression.ToUTCTimestamp.allowIncompatible=true
 -- Config: spark.comet.expression.FromUnixTime.allowIncompatible=true
 -- Config: spark.comet.expression.TruncDate.allowIncompatible=true
@@ -37,9 +36,6 @@ SELECT date_trunc('YEAR', ts) FROM routing_temporal
 
 query expect_native(date_format)
 SELECT date_format(ts, 'yyyy-MM-dd') FROM routing_temporal
-
-query expect_native(from_utc_timestamp)
-SELECT from_utc_timestamp(ts, 'UTC') FROM routing_temporal
 
 query expect_native(to_utc_timestamp)
 SELECT to_utc_timestamp(ts, 'UTC') FROM routing_temporal

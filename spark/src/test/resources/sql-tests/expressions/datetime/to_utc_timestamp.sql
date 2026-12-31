@@ -70,3 +70,21 @@ SELECT to_utc_timestamp(timestamp('2016-08-31 00:00:00'), 'Asia/Seoul')
 -- null handling
 query
 SELECT to_utc_timestamp(NULL, 'UTC'), to_utc_timestamp(timestamp('2024-01-01 00:00:00'), NULL), to_utc_timestamp(NULL, NULL)
+
+-- Local times around the 2024 Los Angeles DST changes: 02:30 on 2024-03-10 falls
+-- in the spring-forward gap, and 01:30 on 2024-11-03 happens twice. Spark moves a
+-- gap time forward by the gap length and takes the earlier offset in an overlap.
+-- The native kernel takes the offset of the local time read as UTC, so rows up to
+-- the UTC offset after each change are an hour off.
+statement
+CREATE TABLE test_to_utc_timestamp_dst(ts timestamp) USING parquet
+
+statement
+INSERT INTO test_to_utc_timestamp_dst VALUES
+  (timestamp('2024-03-10 01:59:59')), (timestamp('2024-03-10 02:30:00')),
+  (timestamp('2024-03-10 03:00:00')), (timestamp('2024-03-10 06:00:00')),
+  (timestamp('2024-11-03 00:30:00')), (timestamp('2024-11-03 01:30:00')),
+  (timestamp('2024-11-03 02:30:00')), (timestamp('2024-11-03 06:00:00'))
+
+query ignore(https://github.com/apache/datafusion-spark/pull/407)
+SELECT ts, to_utc_timestamp(ts, 'America/Los_Angeles') FROM test_to_utc_timestamp_dst

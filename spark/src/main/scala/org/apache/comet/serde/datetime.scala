@@ -21,7 +21,10 @@ package org.apache.comet.serde
 
 import java.util.Locale
 
+import scala.util.control.NonFatal
+
 import org.apache.spark.sql.catalyst.expressions.{Add, AddMonths, Attribute, BinaryComparison, CaseWhen, Cast, Coalesce, ConvertTimezone, CreateArray, CreateNamedStruct, DateAdd, DateDiff, DateFormatClass, DateFromUnixDate, DateSub, DayOfMonth, DayOfWeek, DayOfYear, Days, DivideDTInterval, EqualNullSafe, Expression, FromUTCTimestamp, GetDateField, GetTimestamp, Greatest, HashExpression, Hour, Hours, If, In, InSet, LastDay, LeafExpression, Least, Literal, MakeDate, MakeDTInterval, MakeInterval, MakeTimestamp, MakeYMInterval, MicrosToTimestamp, MillisToTimestamp, Minute, Month, MonthsBetween, Multiply, MultiplyDTInterval, MultiplyYMInterval, NextDay, PreciseTimestampConversion, Quarter, Second, SecondsToTimestamp, SortOrder, Subtract, TimestampAdd, TimestampDiff, ToUnixTimestamp, ToUTCTimestamp, TruncDate, TruncTimestamp, UnixDate, UnixMicros, UnixMillis, UnixSeconds, UnixTimestamp, WeekDay, WeekOfYear, Year}
+import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.comet.util.Utils.equalsIgnoreCompatibleNullability
 import org.apache.spark.sql.types.{CalendarIntervalType, DataType, DateType, DoubleType, FloatType, IntegerType, LongType, StringType, TimestampNTZType, TimestampType}
 import org.apache.spark.unsafe.types.UTF8String
@@ -318,22 +321,57 @@ object CometDateSub extends CometScalarFunction[DateSub]("date_sub")
 
 private object UTCTimestampSerde {
   val tzParseIncompatReason: String =
-    "Comet's native timezone parser only accepts IANA zone IDs (e.g." +
-      " `America/Los_Angeles`) and fixed offsets in `+HH:MM` form. Spark also" +
-      " accepts forms such as `GMT+1`, `UTC+1`, or three-letter abbreviations like" +
-      " `PST`; queries using those forms will throw a native parse error at" +
-      " execution time. See https://github.com/apache/datafusion-comet/issues/2013."
+    "Comet's native `to_utc_timestamp`, which `convert_timezone` also uses, parses the time" +
+      " zone with Arrow, which only accepts IANA zone IDs (e.g. `America/Los_Angeles`) and fixed" +
+      " offsets in `+HH:MM` form. Spark also" +
+      " accepts forms such as `GMT+1`, `UTC+1`, or three-letter abbreviations like `PST`;" +
+      " queries using those forms will throw a native parse error at execution time. Within a" +
+      " few hours of a daylight saving time change, the result can also differ from Spark by" +
+      " the size of the change. https://github.com/apache/datafusion-spark/pull/407 fixes both" +
+      " upstream, after the `datafusion-spark` release Comet uses."
+
+  val invalidConstantTzReason: String =
+    "A constant time zone that Spark's `getZoneId` rejects, such as `ROC` or an offset beyond" +
+      " 18 hours, runs through codegen dispatch so that it raises Spark's error, even when" +
+      " every timestamp is NULL."
+
+  // Spark's generated code evaluates and parses a foldable time zone once at initialization, so it
+  // raises for an invalid one even when no row reaches it. The Rust kernel parses per non-NULL row.
+  // `eval()` itself can throw, for an ANSI `CAST(1 / 0 AS STRING)` when `ConstantFolding` is
+  // excluded through `spark.sql.optimizer.excludedRules`. The dispatcher raises Spark's error.
+  def supportLevel(timeZone: Expression): SupportLevel = {
+    if (!timeZone.foldable) {
+      Compatible()
+    } else {
+      val valid =
+        try {
+          Option(timeZone.eval()).foreach(tz => DateTimeUtils.getZoneId(tz.toString))
+          true
+        } catch {
+          case NonFatal(_) => false
+        }
+      if (valid) Compatible() else Unsupported(Some(invalidConstantTzReason))
+    }
+  }
 }
 
 object CometFromUTCTimestamp
     extends CometExpressionSerde[FromUTCTimestamp]
     with CodegenDispatchFallback {
 
-  override def getSupportLevel(expr: FromUTCTimestamp): SupportLevel =
-    Incompatible(Some(UTCTimestampSerde.tzParseIncompatReason))
+  override def getCompatibleNotes(): Seq[String] = Seq(
+    "In a region time zone that observes daylight saving time, such as `America/Los_Angeles`," +
+      " summer results after 2099 are off by the size of the change. See" +
+      " [#6816](https://github.com/apache/datafusion-comet/issues/6816).",
+    "A timestamp outside Chrono's calendar range, years -262143 to 262142, raises an error where" +
+      " Spark returns a value. The error can misleadingly say that the local time does not exist" +
+      " because of a gap.")
 
-  override def getIncompatibleReasons(): Seq[String] =
-    Seq(UTCTimestampSerde.tzParseIncompatReason)
+  override def getSupportLevel(expr: FromUTCTimestamp): SupportLevel =
+    UTCTimestampSerde.supportLevel(expr.right)
+
+  override def getUnsupportedReasons(): Seq[String] =
+    Seq(UTCTimestampSerde.invalidConstantTzReason)
 
   override def convert(
       expr: FromUTCTimestamp,
