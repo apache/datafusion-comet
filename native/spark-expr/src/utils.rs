@@ -189,23 +189,27 @@ pub(crate) fn resolve_local_datetime(tz: &Tz, local_datetime: NaiveDateTime) -> 
     match tz.from_local_datetime(&local_datetime) {
         LocalResult::Single(dt) => dt,
         LocalResult::Ambiguous(dt, _) => dt,
-        LocalResult::None => {
-            // Determine offset before time-change
-            let probe = local_datetime - chrono::Duration::hours(3);
-            let pre_offset = match tz.from_local_datetime(&probe) {
-                LocalResult::Single(dt) => dt.offset().fix(),
-                LocalResult::Ambiguous(dt, _) => dt.offset().fix(),
-                LocalResult::None => {
-                    // Cannot determine offset; fall back to UTC interpretation
-                    return local_datetime.and_utc().with_timezone(tz);
-                }
-            };
-            let offset_secs = pre_offset.local_minus_utc() as i64;
-
-            let utc_naive = local_datetime - chrono::Duration::seconds(offset_secs);
-            utc_naive.and_utc().with_timezone(tz)
-        }
+        LocalResult::None => resolve_gap(tz, local_datetime)
+            // Cannot determine the offset; fall back to UTC interpretation
+            .unwrap_or(local_datetime)
+            .and_utc()
+            .with_timezone(tz),
     }
+}
+
+/// Converts a local datetime inside a spring-forward gap to UTC with the offset from before the
+/// gap, as Java does. Returns `None` when the result is outside chrono's range.
+pub(crate) fn resolve_gap<T: TimeZone>(
+    tz: &T,
+    local_datetime: NaiveDateTime,
+) -> Option<NaiveDateTime> {
+    // A zone that moved across the date line skipped a whole day (e.g. Pacific/Apia), and there
+    // 3 hours back can still be inside the gap.
+    let before_gap = [3, 27].into_iter().find_map(|hours| {
+        let probe = local_datetime.checked_sub_signed(chrono::Duration::hours(hours))?;
+        tz.from_local_datetime(&probe).earliest()
+    })?;
+    local_datetime.checked_sub_offset(before_gap.offset().fix())
 }
 
 /// Takes in a Timestamp(Microsecond, None) array and a timezone id, and returns

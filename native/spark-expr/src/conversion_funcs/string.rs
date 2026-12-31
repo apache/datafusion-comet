@@ -16,6 +16,7 @@
 // under the License.
 
 use crate::conversion_funcs::trim::{trim_all, trim_all_bytes, trim_all_range, trim_java_string};
+use crate::utils::resolve_gap;
 use crate::{EvalMode, SparkError, SparkResult};
 use arrow::array::timezone::Tz;
 use arrow::array::{
@@ -1515,15 +1516,7 @@ fn parse_timestamp_to_micros<T: TimeZone>(
             // Java's ZonedDateTime.of() advances by the gap length, which is equivalent to
             //   utc = local_naive − pre_gap_offset
             LocalResult::None => {
-                let probe = local_naive - chrono::Duration::hours(3);
-                let pre_offset = match tz.from_local_datetime(&probe) {
-                    LocalResult::Single(dt) => dt.offset().fix(),
-                    LocalResult::Ambiguous(dt, _) => dt.offset().fix(),
-                    LocalResult::None => return Ok(None),
-                };
-                let offset_secs = pre_offset.local_minus_utc() as i64;
-                let utc_naive = local_naive - chrono::Duration::seconds(offset_secs);
-                Some(utc_naive.and_utc().timestamp_micros())
+                resolve_gap(tz, local_naive).map(|utc| utc.and_utc().timestamp_micros())
             }
         };
 
