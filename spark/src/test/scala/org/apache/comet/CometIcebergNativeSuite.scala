@@ -382,6 +382,10 @@ class CometIcebergNativeSuite
   private val narrowFileUnpushedPredicates =
     Seq("d > 0.1", "d < 2.0", "id > 0 OR d < 2.0", "id > 0 AND d >= 0")
 
+  // Partial pushdown keeps the first conjunct of each residual and leaves the DOUBLE range above
+  // the scan. A narrower file stores 0.1 as a FLOAT, which is not the DOUBLE 0.1.
+  private val narrowFilePartialPredicates = Seq("id > 0 AND d >= 0", "d != 0.1 AND d >= 0")
+
   // Equality is safe on a narrower file, so it stays pushed.
   private val equalityPredicates = Seq("id = 2", "d = 1.5")
 
@@ -392,9 +396,17 @@ class CometIcebergNativeSuite
     collectIcebergNativeScans(cometPlan).head.metrics("narrow_type_splits").value
   }
 
-  private def checkNarrowFileScans(table: String, predicates: Seq[String], splits: Long): Unit =
-    predicates.foreach { p =>
-      assert(narrowTypeSplits(s"SELECT * FROM $table WHERE $p") == splits, p)
+  /** Without `partialPushdown`, a residual reaches the scan only if all of it converts. */
+  private def checkNarrowFileScans(
+      table: String,
+      predicates: Seq[String],
+      splits: Long,
+      partialPushdown: Boolean = false): Unit =
+    withSQLConf(
+      CometConf.COMET_ICEBERG_PARTIAL_PUSHDOWN_ENABLED.key -> partialPushdown.toString) {
+      predicates.foreach { p =>
+        assert(narrowTypeSplits(s"SELECT * FROM $table WHERE $p") == splits, p)
+      }
     }
 
   private def withNarrowFileCatalog(f: File => Unit): Unit =
@@ -455,6 +467,8 @@ class CometIcebergNativeSuite
       spark.sql(s"INSERT INTO $table VALUES (4, 4.0), (5, 5.0)")
       checkNarrowFileScans(table, narrowFilePredicates, splits = 1)
       checkNarrowFileScans(table, equalityPredicates ++ narrowFileUnpushedPredicates, splits = 0)
+      checkNarrowFileScans(table, narrowFilePartialPredicates, splits = 1, partialPushdown = true)
+      checkNarrowFileScans(table, narrowFilePartialPredicates, splits = 0)
 
       // With the check off, the scan pushes the residual to every file.
       withSQLConf(CometConf.COMET_ICEBERG_NARROW_TYPE_CHECK_ENABLED.key -> "false") {
@@ -543,6 +557,7 @@ class CometIcebergNativeSuite
         "s IN (2, 40000)",
         "t = 2 AND s > 1")
       checkNarrowFileScans(table, narrowFilePredicates ++ narrowIntPredicates, splits = 1)
+      checkNarrowFileScans(table, narrowFilePartialPredicates, splits = 1, partialPushdown = true)
       checkNarrowFileScans(
         table,
         equalityPredicates ++ narrowFileUnpushedPredicates ++ Seq("t = 200"),
@@ -585,6 +600,7 @@ class CometIcebergNativeSuite
         table,
         narrowFilePredicates ++ Seq("t < 200", "t IN (1, 200)"),
         splits = 1)
+      checkNarrowFileScans(table, narrowFilePartialPredicates, splits = 1, partialPushdown = true)
       checkNarrowFileScans(
         table,
         equalityPredicates ++ narrowFileUnpushedPredicates ++ Seq("t = 2"),
@@ -5386,7 +5402,7 @@ class CometIcebergNativeSuite
   // Iceberg stores uuid as Parquet FIXED_LEN_BYTE_ARRAY(16), the same physical layout as decimal
   // and fixed. iceberg-rust's page-index evaluator does not support FIXED_LEN_BYTE_ARRAY, so a
   // predicate pushed over such a column fails the native scan during page-index pruning. The scan
-  // must drop the residual and stay native, leaving the filter to the post-scan CometFilter.
+  // must drop that predicate and stay native, leaving it to the post-scan CometFilter.
   // The trigger is IS NOT NULL (a unary predicate): it binds without a literal and reaches the
   // page-index read. An equality would push a string literal that iceberg-rust cannot bind to a
   // UUID field (Datum bind does not coerce), dropping the whole residual before any page probe.
@@ -5443,7 +5459,7 @@ class CometIcebergNativeSuite
   // Iceberg stores fixed[N] as Parquet FIXED_LEN_BYTE_ARRAY(N). As with uuid and decimal,
   // iceberg-rust's page-index evaluator does not support that physical type, so the IS NOT NULL
   // pushed over the fixed column (added by Iceberg for any filtered column) would fail the native
-  // scan. The residual must be dropped so the scan stays native and CometFilter enforces it.
+  // scan. That predicate must be dropped so the scan stays native and CometFilter enforces it.
   test("filter on a table with a fixed column does not fail the native scan") {
     assume(icebergAvailable, "Iceberg not available in classpath")
 
@@ -5496,7 +5512,7 @@ class CometIcebergNativeSuite
   // UTF-8 (String::from_utf8(..).unwrap()), so non-UTF-8 bounds panic the native scan. The decode
   // happens in calc_row_selection before the null-count closure runs, so even a bare IS NOT NULL
   // (added by Iceberg for any filtered column) triggers it. Binary must therefore be gated like the
-  // FIXED_LEN_BYTE_ARRAY types: the residual is dropped and CometFilter enforces the filter.
+  // FIXED_LEN_BYTE_ARRAY types: its predicates are dropped and CometFilter enforces the filter.
   test("filter on a table with a binary column does not fail the native scan") {
     assume(icebergAvailable, "Iceberg not available in classpath")
 
@@ -5536,9 +5552,153 @@ class CometIcebergNativeSuite
     }
   }
 
+  test("partial residual pushdown preserves complex filters and reduces reader work") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+
+    withHadoopCatalog("test_cat") {
+      withSQLConf(
+        CometConf.COMET_ENABLED.key -> "true",
+        CometConf.COMET_EXEC_ENABLED.key -> "true",
+        CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "true") {
+        val table = "test_cat.db.partial_residual_test"
+        // Keep split sizing fixed so repeated footer reads do not dominate the byte comparison.
+        spark.sql(s"""
+          CREATE TABLE $table (
+            id INT,
+            big BIGINT,
+            l ARRAY<INT>,
+            m MAP<STRING, INT>,
+            s STRUCT<v: INT>,
+            payload STRING
+          ) USING iceberg
+          TBLPROPERTIES (
+            'read.split.adaptive-size.enabled' = 'false',
+            'write.parquet.row-group-size-bytes' = '16384',
+            'write.parquet.compression-codec' = 'uncompressed'
+          )
+        """)
+        try {
+          spark
+            .range(10000)
+            .repartition(1)
+            .sortWithinPartitions("id")
+            .selectExpr(
+              "CASE WHEN id % 97 = 0 THEN NULL ELSE CAST(id AS INT) END AS id",
+              "id AS big",
+              "CASE WHEN id % 2 = 0 THEN array(CAST(id AS INT)) ELSE NULL END AS l",
+              "CASE WHEN id % 3 = 0 THEN map('v', CAST(id AS INT)) ELSE NULL END AS m",
+              "CASE WHEN id % 5 = 0 THEN named_struct('v', CAST(id AS INT)) ELSE NULL END AS s",
+              "repeat(sha2(CAST(id AS STRING), 256), 2) AS payload")
+            .write
+            .format("iceberg")
+            .mode("append")
+            .saveAsTable(table)
+
+          // One unpartitioned file containing several row groups: the byte savings must come
+          // from the reader, rather than Iceberg's manifest/file pruning or partition selection.
+          val files = spark.sql(s"SELECT file_path FROM $table.files").collect()
+          assert(files.length == 1, s"Expected one data file, got ${files.length}")
+          withParquetReader(files.head.getString(0)) { reader =>
+            assert(reader.getRowGroups.size > 3, "Fixture needs multiple row groups for pruning")
+          }
+
+          def checkAndGetScan(predicate: String): CometIcebergNativeScanExec = {
+            val query = s"SELECT * FROM $table WHERE $predicate"
+            val (_, plan) = checkSparkAnswer(query)
+            val scans = collectIcebergNativeScans(plan)
+            assert(scans.length == 1, s"Expected one native scan for $query:\n$plan")
+            scans.head
+          }
+
+          val fullScan = checkAndGetScan("l IS NOT NULL")
+          val fullBytes = fullScan.metrics("bytes_scanned").value
+          assert(fullBytes > 0, "Full read must report bytes")
+          assert(fullScan.metrics("output_rows").value == 10000L)
+
+          val partialScan = checkAndGetScan("l IS NOT NULL AND id BETWEEN 1000 AND 1099")
+          val partialBytes = partialScan.metrics("bytes_scanned").value
+          assert(fullScan.metrics("num_splits").value > 0L)
+          assert(partialScan.metrics("num_splits").value == fullScan.metrics("num_splits").value)
+          assert(
+            partialScan.metrics("output_rows").value < 1000L,
+            "The native reader must apply the primitive residual before the complex filter")
+          assert(
+            partialBytes * 2 < fullBytes,
+            s"Partial residual must prune reads: partial=$partialBytes, full=$fullBytes")
+
+          val enabledWholeScan = checkAndGetScan("id BETWEEN 1000 AND 1099")
+          withSQLConf(CometConf.COMET_ICEBERG_PARTIAL_PUSHDOWN_ENABLED.key -> "false") {
+            val disabledScan = checkAndGetScan("l IS NOT NULL AND id BETWEEN 1000 AND 1099")
+            assert(disabledScan.metrics("output_rows").value == 10000L)
+            assert(disabledScan.metrics("bytes_scanned").value == fullBytes)
+            // Planning commonData leaks manifest streams on Iceberg versions before 1.8.0.
+            if (icebergVersionAtLeast(1, 8)) {
+              assert(distinctResiduals(disabledScan).isEmpty)
+              assert(distinctResiduals(partialScan).size == 1)
+            }
+
+            val wholeScan = checkAndGetScan("id BETWEEN 1000 AND 1099")
+            assert(wholeScan.metrics("output_rows").value < 1000L)
+            assert(wholeScan.metrics("bytes_scanned").value * 2 < fullBytes)
+            assert(
+              wholeScan.metrics("output_rows").value ==
+                enabledWholeScan.metrics("output_rows").value)
+            if (icebergVersionAtLeast(1, 8)) {
+              val whole = distinctResiduals(wholeScan)
+              assert(whole.size == 1)
+              assert(whole == distinctResiduals(enabledWholeScan))
+            }
+          }
+
+          // A partial residual keeps equality and ranges on a BIGINT column.
+          for (predicate <- Seq("big = 1050", "big BETWEEN 1000 AND 1099")) {
+            val bytes =
+              checkAndGetScan(s"l IS NOT NULL AND $predicate").metrics("bytes_scanned").value
+            assert(
+              bytes * 2 < fullBytes,
+              s"$predicate must prune reads: partial=$bytes, full=$fullBytes")
+          }
+
+          // An OR keeps the supported side of each branch, but nothing when one branch keeps
+          // nothing. Spark simplifies `NOT (id < 2000 AND l IS NOT NULL)` to this form.
+          val orBytes =
+            checkAndGetScan("(id < 100 AND l IS NOT NULL) OR (id >= 9900 AND m IS NOT NULL)")
+              .metrics("bytes_scanned")
+              .value
+          assert(
+            orBytes * 2 < fullBytes,
+            s"OR residual must prune reads: or=$orBytes, full=$fullBytes")
+          val unprunedOrBytes =
+            checkAndGetScan("id >= 2000 OR l IS NULL").metrics("bytes_scanned").value
+          assert(
+            unprunedOrBytes == fullBytes,
+            "OR with an unsupported branch must read the whole file: " +
+              s"or=$unprunedOrBytes, full=$fullBytes")
+
+          Seq(
+            "m IS NOT NULL AND id BETWEEN 1000 AND 1099",
+            "s IS NULL AND id BETWEEN 1000 AND 1099",
+            "id >= 1000 AND (l IS NOT NULL OR m IS NULL)",
+            "id < 100 OR l IS NOT NULL",
+            "NOT ((id < 100 AND l IS NOT NULL) OR (id >= 9900 AND m IS NOT NULL))")
+            .foreach { predicate =>
+              val _ = checkAndGetScan(predicate)
+            }
+        } finally {
+          spark.sql(s"DROP TABLE $table")
+        }
+      }
+    }
+  }
+
+  /**
+   * Compares `SELECT id FROM table WHERE predicate` with Spark for each predicate, alone and
+   * after `l IS NOT NULL AND`. The array null check stays in the post-scan filter while supported
+   * conjuncts remain eligible for partial pushdown.
+   */
   private def checkResidualPredicates(table: String, predicates: Seq[String]): Unit =
-    for (predicate <- predicates) {
-      checkIcebergNativeScan(s"SELECT id FROM $table WHERE ($predicate)")
+    for (predicate <- predicates; prefix <- Seq("", "l IS NOT NULL AND ")) {
+      checkIcebergNativeScan(s"SELECT id FROM $table WHERE $prefix($predicate)")
     }
 
   test("floating-point residuals preserve signed zeros in native scans") {
@@ -5550,22 +5710,22 @@ class CometIcebergNativeSuite
         CometConf.COMET_EXEC_ENABLED.key -> "true",
         CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "true") {
         val table = "test_cat.db.floating_residual_test"
-        spark.sql(s"CREATE TABLE $table (id INT, f FLOAT, d DOUBLE) USING iceberg")
+        spark.sql(s"CREATE TABLE $table (id INT, f FLOAT, d DOUBLE, l ARRAY<INT>) USING iceberg")
         try {
           withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
             // One file containing both zeros keeps file pruning from deciding the comparison.
             // Distinct ids make a missing signed-zero row observable without comparing floats.
             spark
               .sql("""
-                SELECT id, CAST(v AS FLOAT) AS f, CAST(v AS DOUBLE) AS d
+                SELECT id, CAST(v AS FLOAT) AS f, CAST(v AS DOUBLE) AS d, l
                 FROM VALUES
-                  (1, '-0.0'),
-                  (2, '0.0'),
-                  (3, '1.0'),
-                  (4, '-1.0'),
-                  (5, NULL),
-                  (6, 'NaN')
-                AS input(id, v)
+                  (1, '-0.0', array(1)),
+                  (2, '0.0', array(1)),
+                  (3, '1.0', CAST(NULL AS ARRAY<INT>)),
+                  (4, '-1.0', array(1)),
+                  (5, NULL, array(1)),
+                  (6, 'NaN', array(1))
+                AS input(id, v, l)
               """)
               .coalesce(1)
               .write
@@ -5621,15 +5781,15 @@ class CometIcebergNativeSuite
         CometConf.COMET_EXEC_ENABLED.key -> "true",
         CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "true") {
         val table = "test_cat.db.null_safe_residual_test"
-        spark.sql(s"CREATE TABLE $table (id INT, b BOOLEAN) USING iceberg")
+        spark.sql(s"CREATE TABLE $table (id INT, b BOOLEAN, l ARRAY<INT>) USING iceberg")
         try {
           withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
             // One file keeps file pruning from deciding the comparison.
             spark
               .sql("""
                 SELECT * FROM VALUES
-                  (NULL, NULL), (1, true), (2, false)
-                AS t(id, b)
+                  (NULL, NULL, array(1)), (1, true, array(1)), (2, false, array(1))
+                AS t(id, b, l)
               """)
               .coalesce(1)
               .write
@@ -5660,18 +5820,38 @@ class CometIcebergNativeSuite
           // no such check and stays out.
           // Planning commonData leaks manifest streams on Iceberg versions before 1.8.0.
           if (icebergVersionAtLeast(1, 8)) {
-            for ((predicate, pushed) <- Seq(
-                "b = false" -> true,
-                "id != 1" -> true,
-                "id IS NOT NULL AND NOT (id <=> 1)" -> true,
-                "NOT (id <=> 1)" -> false,
-                "b IS NOT TRUE" -> false,
-                "id != 1 OR id = 2" -> false)) {
-              val (_, cometPlan) = checkSparkAnswer(s"SELECT id FROM $table WHERE $predicate")
-              val scans = collectIcebergNativeScans(cometPlan)
-              assert(scans.length == 1, s"$cometPlan")
-              assert(distinctResiduals(scans.head).size == (if (pushed) 1 else 0), s"$predicate")
+            // With partial pushdown on, the inferred null check alone would count as pushed.
+            withSQLConf(CometConf.COMET_ICEBERG_PARTIAL_PUSHDOWN_ENABLED.key -> "false") {
+              for ((predicate, pushed) <- Seq(
+                  "b = false" -> true,
+                  "id != 1" -> true,
+                  "id IS NOT NULL AND NOT (id <=> 1)" -> true,
+                  "NOT (id <=> 1)" -> false,
+                  "b IS NOT TRUE" -> false,
+                  "id != 1 OR id = 2" -> false)) {
+                val (_, cometPlan) = checkSparkAnswer(s"SELECT id FROM $table WHERE $predicate")
+                val scans = collectIcebergNativeScans(cometPlan)
+                assert(scans.length == 1, s"$cometPlan")
+                assert(
+                  distinctResiduals(scans.head).size == (if (pushed) 1 else 0),
+                  s"$predicate")
+              }
             }
+            val (_, partialPlan) =
+              checkSparkAnswer(s"SELECT id FROM $table WHERE l IS NOT NULL AND b = false")
+            val scans = collectIcebergNativeScans(partialPlan)
+            assert(scans.length == 1, s"$partialPlan")
+            val scan = scans.head
+            val residuals = distinctResiduals(scan)
+            assert(residuals.size == 1)
+            val residual = residuals.head
+            assert(residual.hasAnd, s"$residual")
+            assert(
+              Seq(residual.getAnd.getLeft, residual.getAnd.getRight).exists { child =>
+                child.hasNot && child.getNot.hasBinary && child.getNot.getBinary.getColumn == "b"
+              },
+              s"Expected the partial residual to retain NOT equality on b: $residual")
+            assert(scan.metrics("output_rows").value == 1L)
           }
         } finally {
           spark.sql(s"DROP TABLE $table")

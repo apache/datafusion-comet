@@ -911,28 +911,35 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
    *   - An exception means reflection over Iceberg's expression API did something unexpected, so
    *     no such decision was reached. It propagates instead of folding into `None`, which would
    *     make the two indistinguishable; see [[serializeResidual]].
+   *
+   * With `partialPushdown`, an AND outside a NOT that does not convert whole pushes the conjuncts
+   * that do.
    */
   def icebergExprToProto(
       icebergExpr: Any,
       output: Seq[Attribute],
-      pageIndexUnsupportedColumns: Set[String]): Option[OperatorOuterClass.IcebergPredicate] =
+      pageIndexUnsupportedColumns: Set[String],
+      partialPushdown: Boolean): Option[OperatorOuterClass.IcebergPredicate] =
     icebergExprToProto(
       icebergExpr,
       output.map(attr => attr.name -> attr).toMap,
       pageIndexUnsupportedColumns,
+      dropUnconvertedConjuncts = partialPushdown,
       underNot = false,
       parentIsAnd = false)
 
   /**
-   * `underNot` is true beneath a NOT. The native side pushes that NOT down to the leaves, so a
-   * leaf whose negation the native reader evaluates differently from Spark is declined.
-   * `parentIsAnd` is true for the child of an AND, whose `attributes` already reflect the
-   * `NOT_NULL` conjuncts of the whole chain.
+   * `dropUnconvertedConjuncts` lets an AND outside a NOT push the conjuncts that convert when the
+   * others do not. `underNot` is true beneath a NOT. The native side pushes that NOT down to the
+   * leaves, so a leaf whose negation the native reader evaluates differently from Spark is
+   * declined. `parentIsAnd` is true for the child of an AND, whose `attributes` already reflect
+   * the `NOT_NULL` conjuncts of the whole chain.
    */
   private def icebergExprToProto(
       icebergExpr: Any,
       attributes: Map[String, Attribute],
       pageIndexUnsupportedColumns: Set[String],
+      dropUnconvertedConjuncts: Boolean,
       underNot: Boolean,
       parentIsAnd: Boolean): Option[OperatorOuterClass.IcebergPredicate] = {
     val exprClass = icebergExpr.getClass
@@ -947,6 +954,7 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
         child,
         childAttributes,
         pageIndexUnsupportedColumns,
+        dropUnconvertedConjuncts,
         underNot,
         parentIsAnd)
 
@@ -1011,11 +1019,11 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
       val left = convertChild(call("left"), underNot, nonNullAttributes, parentIsAnd = true)
       val right = convertChild(call("right"), underNot, nonNullAttributes, parentIsAnd = true)
       (left, right) match {
-        // Push the residual only if it converts whole. Dropping a conjunct is safe in positive
-        // position but strengthens the predicate under a NOT (De Morgan), which would wrongly
-        // prune, and tracking polarity across arbitrary nesting is error prone. So an
-        // unconvertible conjunct elides the whole residual; the post-scan CometFilter is exact.
         case (Some(l), Some(r)) => Some(logicalPredicate(isAnd = true, l, r))
+        // Dropping a conjunct weakens the predicate, and the filter above the scan stays exact.
+        // Under a NOT it would strengthen the predicate (De Morgan) and wrongly prune, so every
+        // descendant of a NOT must convert.
+        case (l, r) if dropUnconvertedConjuncts && !underNot => l.orElse(r)
         case _ => None
       }
     } else if (exprClass.getName.endsWith(Constants.ExpressionTypes.OR)) {
@@ -1082,9 +1090,10 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
   private[operator] def serializeResidual(
       residual: Any,
       output: Seq[Attribute],
-      pageIndexUnsupportedColumns: Set[String]): Option[OperatorOuterClass.IcebergPredicate] =
+      pageIndexUnsupportedColumns: Set[String],
+      partialPushdown: Boolean): Option[OperatorOuterClass.IcebergPredicate] =
     try {
-      icebergExprToProto(residual, output, pageIndexUnsupportedColumns)
+      icebergExprToProto(residual, output, pageIndexUnsupportedColumns, partialPushdown)
     } catch {
       case e: Exception =>
         val msg = "Iceberg reflection failure: Failed to convert residual expression " +
@@ -1384,6 +1393,7 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
     // schema so a filter column projected out of the scan output is still recognized.
     val pageIndexUnsupportedColumns =
       IcebergReflection.pageIndexUnsupportedColumns(metadata.tableSchema)
+    val partialPushdown = CometConf.COMET_ICEBERG_PARTIAL_PUSHDOWN_ENABLED.get()
 
     // iceberg-rust reads every leaf of a projected column that the task schema holds. Reading with
     // the pruned task schema skips the nested fields Spark's schema pruning removed, which the
@@ -1547,7 +1557,8 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
                   serializeResidual(
                     residualMethod.invoke(task),
                     output,
-                    pageIndexUnsupportedColumns)
+                    pageIndexUnsupportedColumns,
+                    partialPushdown)
 
                 residualExprOpt.foreach { residual =>
                   taskBuilder.setResidualIdx(pools.internResidual(residual))

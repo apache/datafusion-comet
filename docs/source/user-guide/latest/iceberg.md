@@ -122,9 +122,15 @@ The native Iceberg reader supports the following features:
 
 NULL checks on struct, array, and map columns still use native scans and return correct
 results, but are not pushed into iceberg-rust, which binds accessors only for primitive fields.
-These residuals provide no row-group pruning in the native scan, nor do conjunctions containing
-them; safe partial pruning is tracked in
-[#5883](https://github.com/apache/datafusion-comet/issues/5883).
+The other supported predicates in a positive conjunction are still pushed.
+iceberg-rust uses a pushed predicate to skip row groups and pages and to filter rows during
+decode. An `OR` is pushed when each branch has something to push, which can be part of that
+branch. A `NOT` is pushed only when its whole child can be.
+
+Partial pushdown is enabled by default. Set
+`spark.comet.scan.icebergNative.partialPushdown.enabled=false` to push only conditions that
+convert in full. This can help when most rows match and reader filtering adds work without
+skipping reads. The filter above the scan evaluates the complete condition with either setting.
 
 Some predicates are left to the filter above the scan because iceberg-rust would return
 different rows than Spark:
@@ -136,9 +142,8 @@ different rows than Spark:
   adds no such check, so `id != 1 OR id = 2` is left to the filter above the scan.
 
 Iceberg still skips data files by their column bounds for these predicates, but the native scan
-does not prune row groups for them or for conjunctions containing them. Restoring range pruning
-on `FLOAT` and `DOUBLE` columns is tracked in
-[#7588](https://github.com/apache/datafusion-comet/issues/7588).
+does not prune row groups for them. Restoring range pruning on `FLOAT` and `DOUBLE` columns is
+tracked in [#7588](https://github.com/apache/datafusion-comet/issues/7588).
 
 A data file can store a narrower type than its column: `INT` values in a `BIGINT` column or `FLOAT`
 values in a `DOUBLE` column written before a type promotion, or `TINYINT`, `SMALLINT`, or `FLOAT`
