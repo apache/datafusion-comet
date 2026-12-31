@@ -366,6 +366,7 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
       classOf[AttributeReference] -> CometAttributeReference,
       classOf[BloomFilterMightContain] -> CometBloomFilterMightContain,
       classOf[CheckOverflow] -> CometCheckOverflow,
+      classOf[CheckOverflowInTableInsert] -> CometCheckOverflowInTableInsert,
       classOf[Coalesce] -> CometCoalesce,
       classOf[Invoke] -> CometInvoke,
       classOf[KnownFloatingPointNormalized] -> CometKnownFloatingPointNormalized,
@@ -1516,6 +1517,20 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
       DecimalPrecision
         .promote(expr)
         .exists(e => shared.exists(_.semanticEquals(e)) && counts(e))
+    }
+
+  /**
+   * Whether `expr` is a subexpression that can raise and that the operator's expressions share
+   * and Spark certainly eliminates, so that Spark evaluates it before the expressions that use
+   * it. In uncertain scopes, such as an aggregate's result expressions, keep the check around the
+   * cast.
+   */
+  def isSharedSubexpression(expr: Expression): Boolean =
+    sharedSubexpressions.value.exists { s =>
+      s.certain && s.raising.nonEmpty && {
+        val promoted = DecimalPrecision.promote(expr)
+        s.raising.exists(_.semanticEquals(promoted))
+      }
     }
 
   /**
