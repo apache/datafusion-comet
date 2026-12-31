@@ -91,6 +91,14 @@
 - Spark 3.5.8 (audited 2026-05-27): baseline. `UTF8String.endsWith` on `StringType`; binary form routed to `BinaryPredicate` before Comet.
 - Spark 4.0.1 (audited 2026-05-27): routes through `CollationSupport.EndsWith.exec`; semantics unchanged for `UTF8_BINARY`. Non-default collations not honoured by Comet ([#4496](https://github.com/apache/datafusion-comet/issues/4496)).
 
+## find_in_set
+
+- Spark 3.5.9 (audited 2026-12-22) returns the first 1-based match, 0 for a miss or a search string containing a comma, and NULL if either argument is NULL. Empty fields count, including a trailing empty field.
+- Spark 4.0.4 (audited 2026-12-22) adds collation-aware matching. Comet uses `SparkFindInSet` for `UTF8_BINARY` and codegen dispatch for other collations.
+- Spark 4.1.3 (audited 2026-12-22) has the same matching rules as 4.0.4.
+- Spark 4.2.0 (audited 2026-12-22) has the same matching rules as 4.0.4.
+- Spark 4.3.0 (audited 2026-12-22) has the same matching rules as 4.0.4.
+
 ## initcap
 
 - Spark 3.4.3 (audited 2026-05-27): identical to 3.5.8.

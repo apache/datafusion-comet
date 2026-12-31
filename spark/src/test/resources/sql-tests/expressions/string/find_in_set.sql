@@ -15,17 +15,31 @@
 -- specific language governing permissions and limitations
 -- under the License.
 
--- Routes find_in_set through the codegen dispatcher so behavior matches Spark exactly.
+statement
+CREATE TABLE test_find_in_set(needle STRING, items STRING) USING parquet
 
 statement
-CREATE TABLE test_find_in_set(s string) USING parquet
+INSERT INTO test_find_in_set VALUES
+  ('b', 'a,b,b'),
+  ('a', 'a,b,c'),
+  ('z', 'a,b,c'),
+  ('ab', 'abc,b,ab'),
+  ('a,b', 'a,b,c'),
+  ('a,b', 'a,b'),
+  ('A', 'a,b,c'),
+  ('b', 'a, b,c'),
+  ('', ''),
+  ('', ',a'),
+  ('', 'a,,b'),
+  ('', 'a,b,'),
+  ('日本', 'é,日本'),
+  ('NaN', '0,NaN'),
+  (NULL, 'a,b,c'),
+  ('b', NULL)
 
-statement
-INSERT INTO test_find_in_set VALUES ('b'), ('a'), ('z'), (NULL)
+query expect_native(find_in_set)
+SELECT needle, items, find_in_set(needle, items) FROM test_find_in_set
 
-query
-SELECT s, find_in_set(s, 'a,b,c') FROM test_find_in_set
-
--- literal arguments
-query
-SELECT find_in_set('b', 'a,b,c'), find_in_set('x', 'a,b,c'), find_in_set('', 'a,b,c')
+query expect_native(find_in_set)
+SELECT needle, items, find_in_set(needle, 'a,b,c'), find_in_set('b', items), find_in_set('a,b', items)
+FROM test_find_in_set
