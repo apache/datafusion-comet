@@ -95,7 +95,7 @@ pub use datetime_funcs::{
 };
 pub use error::{decimal_overflow_error, SparkError, SparkErrorWithContext, SparkResult};
 pub use hash_funcs::*;
-pub use json_funcs::{FromJson, JsonArrayLength, ToJson};
+pub use json_funcs::{FromJson, ToJson};
 pub use math_funcs::{
     abs, checked_add, checked_div, checked_mul, checked_sub, create_modulo_expr,
     create_negate_expr, create_null_if_zero_expr, decimal128_add_sub_width, spark_ceil,

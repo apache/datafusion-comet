@@ -77,6 +77,7 @@ use datafusion_spark::function::datetime::to_utc_timestamp::SparkToUtcTimestamp;
 use datafusion_spark::function::hash::crc32::SparkCrc32;
 use datafusion_spark::function::hash::sha1::SparkSha1;
 use datafusion_spark::function::hash::sha2::SparkSha2;
+use datafusion_spark::function::json::json_array_length::JsonArrayLength;
 use datafusion_spark::function::map::map_from_entries::MapFromEntries;
 use datafusion_spark::function::map::str_to_map::SparkStrToMap;
 use datafusion_spark::function::math::bin::SparkBin;
@@ -1215,6 +1216,7 @@ fn register_datafusion_spark_function(session_ctx: &SessionContext) {
     // every input reaching expressions as plain Utf8 or Binary: ScanExec and the shuffle scan
     // unpack dictionaries and the Parquet adapter casts to the required Spark type.
     session_ctx.register_udf(ScalarUDF::new_from_impl(SparkLengthFunc::default()));
+    session_ctx.register_udf(ScalarUDF::new_from_impl(JsonArrayLength::default()));
 }
 
 /// Prepares arrow arrays for output.

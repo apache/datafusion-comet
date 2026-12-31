@@ -18,7 +18,6 @@
 use crate::datetime_funcs::spark_seconds_of_time;
 use crate::hash_funcs::*;
 use crate::hll_scalar::{spark_hll_sketch_estimate, spark_hll_union};
-use crate::json_funcs::JsonArrayLength;
 use crate::map_funcs::{spark_map_sort, SparkMapFromArrays};
 use crate::math_funcs::abs::abs;
 use crate::math_funcs::checked_arithmetic::{checked_add, checked_div, checked_mul, checked_sub};
@@ -389,7 +388,6 @@ fn all_scalar_functions() -> Vec<Arc<ScalarUDF>> {
         Arc::new(ScalarUDF::new_from_impl(SparkNextDay::default())),
         Arc::new(ScalarUDF::new_from_impl(SparkSecondsToTimestamp::default())),
         Arc::new(ScalarUDF::new_from_impl(SparkSizeFunc::default())),
-        Arc::new(ScalarUDF::new_from_impl(JsonArrayLength::default())),
     ]
 }
 

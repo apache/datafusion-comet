@@ -42,7 +42,23 @@ INSERT INTO test_json_array_length VALUES
   ('["line1\nline2", "tab\tseparated", "quote\"here"]'),
   ('{"outer": [1,2,3], "inner": [[1,2],[3,4]]}'),
   ('{"arrays": {"first": [1,2], "second": [3,4,5]}}'),
-  ('[{"arr": [1,2,3]}, {"arr": [4,5]}]')
+  ('[{"arr": [1,2,3]}, {"arr": [4,5]}]'),
+  (' \t\r\n[ 1 , 2 ] '),
+  ('["é日本🎉", "\\u00e9", "\\""]'),
+  ('[1,2,3] trailing'),
+  ('[1][2,3]'),
+  ('"[1,2]"'),
+  ('1'),
+  ('null'),
+  ('['),
+  (']'),
+  ('[,1]'),
+  ('[1 2]'),
+  ('[01]'),
+  ('[NaN]'),
+  ('["\\x"]'),
+  ('["\\ud800"]'),
+  ('\ufeff[1]')
 
 query
 SELECT json_array_length(j) FROM test_json_array_length
