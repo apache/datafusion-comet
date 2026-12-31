@@ -30,6 +30,7 @@ mod bucket;
 mod temporal;
 mod truncate;
 
+pub use bucket::murmur3_32;
 pub use bucket::SparkIcebergBucket;
 pub use temporal::SparkIcebergTemporalTransform;
 pub use truncate::SparkIcebergTruncate;

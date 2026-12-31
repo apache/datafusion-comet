@@ -61,6 +61,8 @@ object IcebergReflection extends Logging {
     val TABLE = "org.apache.iceberg.Table"
     val DEFAULT_LOCATION_PROVIDER =
       "org.apache.iceberg.LocationProviders$DefaultLocationProvider"
+    val OBJECT_STORE_LOCATION_PROVIDER =
+      "org.apache.iceberg.LocationProviders$ObjectStoreLocationProvider"
     val RESOLVING_FILE_IO = "org.apache.iceberg.io.ResolvingFileIO"
     val GCS_FILE_IO = "org.apache.iceberg.gcp.gcs.GCSFileIO"
     val PARTITIONING = "org.apache.iceberg.Partitioning"
@@ -640,9 +642,7 @@ object IcebergReflection extends Logging {
     getFileIO(table).flatMap { fileIO =>
       val resolved =
         if (classNameInHierarchy(fileIO.getClass, Set(ClassNames.RESOLVING_FILE_IO))) {
-          val location = getDataLocation(table)
-            .getOrElse(
-              throw new IllegalStateException("could not resolve the table data location"))
+          val location = resolveWriteLocationLayout(table).dataLocation
           resolveFileIO(fileIO, location)
             .getOrElse(
               throw new IllegalStateException(s"could not resolve the FileIO for $location"))
@@ -1649,19 +1649,181 @@ object IcebergReflection extends Logging {
         None
     }
 
-  def getDataLocation(table: Any): Option[String] =
-    getLocationProvider(table).flatMap { provider =>
-      try {
-        val newDataLocMethod = provider.getClass.getMethod("newDataLocation", classOf[String])
-        newDataLocMethod.setAccessible(true)
-        val location = newDataLocMethod.invoke(provider, "").asInstanceOf[String]
-        Some(location.stripSuffix("/"))
-      } catch {
-        case e: Exception =>
-          logError(s"Iceberg reflection failure: Failed to get data location: ${e.getMessage}", e)
-          None
-      }
+  case class ObjectStorageLayout(includePartitionPaths: Boolean, context: Option[String])
+
+  case class WriteLocationLayout(dataLocation: String, objectStorage: Option[ObjectStorageLayout])
+
+  private[comet] final class WriteLocationLayoutException(
+      message: String,
+      cause: Throwable = null)
+      extends IllegalStateException(message, cause)
+
+  /** Resolve and verify the location layout of the instantiated provider. */
+  @throws[WriteLocationLayoutException]
+  def resolveWriteLocationLayout(table: Any): WriteLocationLayout = {
+    val provider = getLocationProvider(table).getOrElse {
+      throw new WriteLocationLayoutException(
+        "could not resolve table.locationProvider() for native write")
     }
+    val layout = readWriteLocationLayout(provider)
+    verifySerializedLocationLayout(table, layout)
+    layout.objectStorage.foreach { objectStorage =>
+      verifyObjectStorageLocations(provider, layout.dataLocation, objectStorage)
+    }
+    layout
+  }
+
+  private def readWriteLocationLayout(provider: AnyRef): WriteLocationLayout =
+    try {
+      def field(name: String): Any = {
+        val member = provider.getClass.getDeclaredField(name)
+        member.setAccessible(true)
+        member.get(provider)
+      }
+      def root(name: String): String = field(name) match {
+        case value: String if value.nonEmpty => value
+        case _ => throw new IllegalStateException(s"invalid $name")
+      }
+      provider.getClass.getName match {
+        case ClassNames.DEFAULT_LOCATION_PROVIDER =>
+          WriteLocationLayout(root("dataLocation"), None)
+        case ClassNames.OBJECT_STORE_LOCATION_PROVIDER =>
+          val includePartitions =
+            try field("includePartitionPaths").asInstanceOf[Boolean]
+            catch {
+              case e: NoSuchFieldException =>
+                throw new WriteLocationLayoutException(
+                  "object storage writes require the Iceberg 1.7+ binary entropy layout",
+                  e)
+            }
+          val context = Option(field("context")).map(_.asInstanceOf[String])
+          WriteLocationLayout(
+            root("storageLocation"),
+            Some(ObjectStorageLayout(includePartitions, context)))
+        case name =>
+          throw new WriteLocationLayoutException(
+            s"table.locationProvider() is $name, which the native write path would bypass")
+      }
+    } catch {
+      case e: WriteLocationLayoutException => throw e
+      case NonFatal(e) =>
+        throw new WriteLocationLayoutException(
+          s"could not resolve write location layout for ${provider.getClass.getName}: " +
+            s"${e.getClass.getSimpleName}: ${e.getMessage}",
+          e)
+    }
+
+  private lazy val serializableTableRebuildsProvider: Boolean = {
+    val release = """^(\d+)\.(\d+)(?:[.\-+].*)?$""".r
+    icebergVersion() match {
+      case release(major, minor) => major.toInt < 1 || (major.toInt == 1 && minor.toInt < 11)
+      case _ => true
+    }
+  }
+
+  private def verifySerializedLocationLayout(table: Any, layout: WriteLocationLayout): Unit = {
+    if (!serializableTableRebuildsProvider) return
+    val rebuilt =
+      try {
+        val location = getMethod(table.getClass, "location").invoke(table)
+        val properties = getMethod(table.getClass, "properties").invoke(table)
+        val locationsFor = getMethod(
+          loadClass("org.apache.iceberg.LocationProviders"),
+          "locationsFor",
+          classOf[String],
+          classOf[java.util.Map[_, _]])
+        readWriteLocationLayout(locationsFor.invoke(null, location, properties))
+      } catch {
+        case e: WriteLocationLayoutException =>
+          throw new WriteLocationLayoutException(
+            s"could not verify Iceberg SerializableTable write layout: ${e.getMessage}",
+            e)
+        case NonFatal(e) =>
+          throw new WriteLocationLayoutException(
+            s"could not verify Iceberg SerializableTable write layout: ${e.getClass.getSimpleName}",
+            e)
+      }
+    if (rebuilt != layout) {
+      throw new WriteLocationLayoutException(
+        "Iceberg SerializableTable rebuilds a different write location layout")
+    }
+  }
+
+  private val locationProbeText = new String(Array(0x65e5, 0x672c), 0, 2)
+
+  private lazy val locationProbeSpec: AnyRef = {
+    val partitionName = s"p /+%$locationProbeText"
+    val schemaJson = s"""{"type":"struct","schema-id":0,"fields":[
+                        |{"id":1,"name":"$partitionName","required":false,
+                        |"type":"string"}]}""".stripMargin
+    val schema = getMethod(loadClass(ClassNames.SCHEMA_PARSER), "fromJson", classOf[String])
+      .invoke(null, schemaJson)
+    val specJson = s"""{"spec-id":0,"fields":[{"name":"$partitionName","transform":"identity",
+                      |"source-id":1,"field-id":1000}]}""".stripMargin
+    getMethod(
+      loadClass(ClassNames.PARTITION_SPEC_PARSER),
+      "fromJson",
+      loadClass(ClassNames.SCHEMA),
+      classOf[String]).invoke(null, schema, specJson)
+  }
+
+  private[iceberg] def verifyObjectStorageLocations(
+      provider: AnyRef,
+      root: String,
+      layout: ObjectStorageLayout): Unit = {
+    val matches =
+      try {
+        val spec = locationProbeSpec
+        val partitionType = getMethod(spec.getClass, "partitionType")
+        val partition = loadClass("org.apache.iceberg.PartitionData")
+          .getConstructor(partitionType.getReturnType)
+          .newInstance(partitionType.invoke(spec))
+          .asInstanceOf[AnyRef]
+        getMethod(partition.getClass, "set", Integer.TYPE, classOf[Object])
+          .invoke(partition, Int.box(0), s"a/b +%$locationProbeText")
+        val unpartitioned = getMethod(provider.getClass, "newDataLocation", classOf[String])
+        val partitioned = getMethod(
+          provider.getClass,
+          "newDataLocation",
+          spec.getClass,
+          loadClass(ClassNames.STRUCT_LIKE),
+          classOf[String])
+
+        def expected(entropy: String, name: String): String = layout.context match {
+          case Some(context) => s"$root/$entropy/$context/$name"
+          case None if layout.includePartitionPaths => s"$root/$entropy/$name"
+          case None => s"$root/$entropy-$name"
+        }
+
+        // These expected values were generated with iceberg-java's ObjectStoreLocationProvider.
+        val partitionPath = "p+%2F%2B%25%E6%97%A5%E6%9C%AC=a%2Fb+%2B%25%E6%97%A5%E6%9C%AC"
+        val probes = Seq(
+          ("00001-42-attempt.parquet", "1111/1010/1101/00111110", "0011/1000/0011/01001100"),
+          (
+            s"$locationProbeText +%.parquet",
+            "0011/1111/0111/01110111",
+            "0010/1101/1111/01010110"))
+        probes.forall { case (filename, plainEntropy, partitionEntropy) =>
+          val plainPath = expected(plainEntropy, filename)
+          val partitionedPath =
+            if (layout.includePartitionPaths) {
+              expected(partitionEntropy, s"$partitionPath/$filename")
+            } else plainPath
+          unpartitioned.invoke(provider, filename) == plainPath &&
+          partitioned.invoke(provider, spec, partition, filename) == partitionedPath
+        }
+      } catch {
+        case NonFatal(e) =>
+          throw new WriteLocationLayoutException(
+            "could not verify Iceberg object storage location provider: " +
+              e.getClass.getSimpleName,
+            e)
+      }
+    if (!matches) {
+      throw new WriteLocationLayoutException(
+        "Iceberg object storage location provider parity probe failed")
+    }
+  }
 
   /**
    * Returns the top-level column names of an Iceberg `Schema`, in declared order. Used by the
