@@ -17,10 +17,11 @@
 
 //! Join keys in a form that compares in the order the inputs are sorted in.
 //!
-//! A single integer, float, decimal or temporal key is mapped to an unsigned integer that
-//! compares in the same order, and a single string or binary key is compared in place. Other
-//! keys use Arrow's row format, which encodes every column into one comparable byte string but
-//! costs an encoding pass and a copy per batch.
+//! Integer, float, decimal and temporal keys are mapped to unsigned integers that compare in the
+//! same order, and the columns of a key that take at most 128 bits together are packed into one
+//! integer, the first column in its highest bits. A single string or binary key is compared in
+//! place. Other keys use Arrow's row format, which encodes every column into one comparable byte
+//! string: a costlier pass per batch, and a `memcmp` call per comparison.
 
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -30,7 +31,7 @@ use arrow::buffer::{Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::compute::SortOptions;
 use arrow::datatypes::{ArrowNativeType, DataType};
 use arrow::row::{RowConverter, Rows, SortField};
-use datafusion::common::Result;
+use datafusion::common::{internal_err, Result};
 
 /// The order-preserving unsigned form of a primitive value.
 trait OrderedBits: ArrowNativeType {
@@ -74,10 +75,29 @@ impl OrderedBits for f64 {
     }
 }
 
+/// An integer that the columns of a key are packed into.
+trait Packed: Copy + std::ops::Shl<u32, Output = Self> + std::ops::BitOr<Output = Self> {
+    fn from_bits(bits: u128) -> Self;
+}
+
+impl Packed for u64 {
+    #[inline]
+    fn from_bits(bits: u128) -> Self {
+        bits as u64
+    }
+}
+
+impl Packed for u128 {
+    #[inline]
+    fn from_bits(bits: u128) -> Self {
+        bits
+    }
+}
+
 enum Encoding {
-    /// Primitives of at most 64 bits.
+    /// Primitives of at most 64 bits together.
     U64,
-    /// 128-bit primitives.
+    /// Primitives of at most 128 bits together.
     U128,
     /// `Utf8` and `Binary`, compared as bytes.
     Binary,
@@ -90,16 +110,26 @@ enum Encoding {
 /// any two batches compare with each other.
 pub(super) struct KeyEncoder {
     encoding: Encoding,
+    /// The bits of each column in a packed key, and whether the column sorts descending.
+    packed: Vec<(u32, bool)>,
     options: SortOptions,
 }
 
 impl KeyEncoder {
     pub fn try_new(types: Vec<DataType>, options: &[SortOptions]) -> Result<Self> {
-        let encoding = match types.as_slice() {
-            [t] if ordered_width(t) == Some(8) => Encoding::U64,
-            [t] if ordered_width(t) == Some(16) => Encoding::U128,
-            [DataType::Utf8 | DataType::Binary] => Encoding::Binary,
-            [DataType::LargeUtf8 | DataType::LargeBinary] => Encoding::LargeBinary,
+        let widths: Option<Vec<u32>> = types.iter().map(packed_bits).collect();
+        let packed: Vec<(u32, bool)> = widths
+            .iter()
+            .flatten()
+            .zip(options)
+            .map(|(w, o)| (*w, o.descending))
+            .collect();
+        let bits: Option<u32> = widths.map(|w| w.iter().sum());
+        let encoding = match (bits, types.as_slice()) {
+            (Some(bits), _) if bits <= 64 => Encoding::U64,
+            (Some(bits), _) if bits <= 128 => Encoding::U128,
+            (_, [DataType::Utf8 | DataType::Binary]) => Encoding::Binary,
+            (_, [DataType::LargeUtf8 | DataType::LargeBinary]) => Encoding::LargeBinary,
             _ => Encoding::Rows(RowConverter::new(
                 types
                     .into_iter()
@@ -110,6 +140,7 @@ impl KeyEncoder {
         };
         Ok(Self {
             encoding,
+            packed,
             options: options[0],
         })
     }
@@ -121,16 +152,9 @@ impl KeyEncoder {
                 nulls = NullBuffer::union(nulls.as_ref(), Some(&n));
             }
         }
-        let descending = self.options.descending;
         let keys = match &self.encoding {
-            Encoding::U64 => {
-                let array = &columns[0];
-                Keys::U64(Arc::new(ordered(array, descending, |v| v as u64)))
-            }
-            Encoding::U128 => {
-                let array = &columns[0];
-                Keys::U128(Arc::new(ordered(array, descending, |v| v)))
-            }
+            Encoding::U64 => Keys::U64(Arc::new(self.pack(columns)?)),
+            Encoding::U128 => Keys::U128(Arc::new(self.pack(columns)?)),
             Encoding::Binary => Keys::Binary(ByteKeys::new(&columns[0])),
             Encoding::LargeBinary => Keys::LargeBinary(ByteKeys::new(&columns[0])),
             Encoding::Rows(converter) => Keys::Rows(Arc::new(converter.convert_columns(columns)?)),
@@ -140,6 +164,23 @@ impl KeyEncoder {
             nulls,
             options: self.options,
         })
+    }
+
+    /// The key columns as one integer per row that compares as the rows sort: each column in
+    /// its sort order, the first column in the highest bits.
+    fn pack<T: Packed>(&self, columns: &[ArrayRef]) -> Result<Vec<T>> {
+        let mut packed = Vec::with_capacity(columns[0].len());
+        for (column, &(bits, descending)) in columns.iter().zip(&self.packed) {
+            // A column of another width would shift the columns before it out of place.
+            if packed_bits(column.data_type()) != Some(bits) {
+                return internal_err!(
+                    "Sort-merge join key column is {}, not the {bits}-bit type it was planned as",
+                    column.data_type()
+                );
+            }
+            pack_column(&mut packed, column, bits, descending);
+        }
+        Ok(packed)
     }
 
     /// A copy of row `i` of `keys` alone, which keeps none of their batch's memory alive.
@@ -167,44 +208,36 @@ impl KeyEncoder {
     }
 }
 
-/// Whether a single key of this type maps to an unsigned integer, and of how many bytes.
-fn ordered_width(t: &DataType) -> Option<usize> {
+/// The bits a key of this type takes in a packed key, if it maps to an unsigned integer.
+fn packed_bits(t: &DataType) -> Option<u32> {
     use DataType::*;
     match t {
-        Int8
-        | Int16
-        | Int32
-        | Int64
-        | UInt8
-        | UInt16
-        | UInt32
+        Int8 | UInt8 => Some(8),
+        Int16 | UInt16 => Some(16),
+        Int32 | UInt32 | Float32 | Date32 | Time32(_) | Decimal32(_, _) => Some(32),
+        Int64
         | UInt64
-        | Float32
         | Float64
-        | Date32
         | Date64
-        | Time32(_)
         | Time64(_)
         | Timestamp(_, _)
         | Duration(_)
-        | Decimal32(_, _)
-        | Decimal64(_, _) => Some(8),
-        Decimal128(_, _) => Some(16),
+        | Decimal64(_, _) => Some(64),
+        Decimal128(_, _) => Some(128),
         _ => None,
     }
 }
 
-fn ordered<T>(array: &ArrayRef, descending: bool, cast: impl Fn(u128) -> T) -> Vec<T>
-where
-    T: Copy + std::ops::Not<Output = T>,
-{
+/// Appends the values of `array`, a column of `bits` bits, to the packed keys: as the keys
+/// themselves if `packed` is empty, else below the bits each key already holds.
+fn pack_column<T: Packed>(packed: &mut Vec<T>, array: &ArrayRef, bits: u32, descending: bool) {
     use arrow::datatypes::*;
-    fn map<P: ArrowPrimitiveType, T: Copy + std::ops::Not<Output = T>>(
+    fn map<P: ArrowPrimitiveType, T: Packed>(
+        packed: &mut Vec<T>,
         array: &ArrayRef,
+        bits: u32,
         descending: bool,
-        cast: impl Fn(u128) -> T,
-    ) -> Vec<T>
-    where
+    ) where
         P::Native: OrderedBits,
     {
         // Timestamps, dates and decimals share the native type of the integer type they are
@@ -212,31 +245,40 @@ where
         let data = array.to_data();
         let values =
             ScalarBuffer::<P::Native>::new(data.buffers()[0].clone(), data.offset(), data.len());
-        if descending {
-            values.iter().map(|v| !cast(v.ordered_bits())).collect()
+        // Flipping every bit of the column reverses its order.
+        let flip = if descending {
+            u128::MAX >> (128 - bits)
         } else {
-            values.iter().map(|v| cast(v.ordered_bits())).collect()
+            0
+        };
+        let ordered = values.iter().map(|v| T::from_bits(v.ordered_bits() ^ flip));
+        if packed.is_empty() {
+            packed.extend(ordered);
+        } else {
+            for (key, column) in packed.iter_mut().zip(ordered) {
+                *key = (*key << bits) | column;
+            }
         }
     }
     match array.data_type() {
-        DataType::Int8 => map::<Int8Type, T>(array, descending, cast),
-        DataType::Int16 => map::<Int16Type, T>(array, descending, cast),
+        DataType::Int8 => map::<Int8Type, T>(packed, array, bits, descending),
+        DataType::Int16 => map::<Int16Type, T>(packed, array, bits, descending),
         DataType::Int32 | DataType::Date32 | DataType::Time32(_) | DataType::Decimal32(_, _) => {
-            map::<Int32Type, T>(array, descending, cast)
+            map::<Int32Type, T>(packed, array, bits, descending)
         }
         DataType::Int64
         | DataType::Date64
         | DataType::Time64(_)
         | DataType::Timestamp(_, _)
         | DataType::Duration(_)
-        | DataType::Decimal64(_, _) => map::<Int64Type, T>(array, descending, cast),
-        DataType::UInt8 => map::<UInt8Type, T>(array, descending, cast),
-        DataType::UInt16 => map::<UInt16Type, T>(array, descending, cast),
-        DataType::UInt32 => map::<UInt32Type, T>(array, descending, cast),
-        DataType::UInt64 => map::<UInt64Type, T>(array, descending, cast),
-        DataType::Float32 => map::<Float32Type, T>(array, descending, cast),
-        DataType::Float64 => map::<Float64Type, T>(array, descending, cast),
-        DataType::Decimal128(_, _) => map::<Decimal128Type, T>(array, descending, cast),
+        | DataType::Decimal64(_, _) => map::<Int64Type, T>(packed, array, bits, descending),
+        DataType::UInt8 => map::<UInt8Type, T>(packed, array, bits, descending),
+        DataType::UInt16 => map::<UInt16Type, T>(packed, array, bits, descending),
+        DataType::UInt32 => map::<UInt32Type, T>(packed, array, bits, descending),
+        DataType::UInt64 => map::<UInt64Type, T>(packed, array, bits, descending),
+        DataType::Float32 => map::<Float32Type, T>(packed, array, bits, descending),
+        DataType::Float64 => map::<Float64Type, T>(packed, array, bits, descending),
+        DataType::Decimal128(_, _) => map::<Decimal128Type, T>(packed, array, bits, descending),
         t => unreachable!("not an ordered key type: {t}"),
     }
 }
@@ -350,9 +392,16 @@ impl BatchKeys {
     // integer path made it larger.
     #[inline(always)]
     pub fn run_end(&self, start: usize, len: usize, key: &BatchKeys, j: usize) -> usize {
-        if let (Keys::U64(rows), Keys::U64(keys), None) = (&self.keys, &key.keys, &self.nulls) {
-            let k = keys[j];
-            return start + rows[start..len].iter().take_while(|&&r| r == k).count();
+        match (&self.keys, &key.keys, &self.nulls) {
+            (Keys::U64(rows), Keys::U64(keys), None) => {
+                let k = keys[j];
+                return start + rows[start..len].iter().take_while(|&&r| r == k).count();
+            }
+            (Keys::U128(rows), Keys::U128(keys), None) => {
+                let k = keys[j];
+                return start + rows[start..len].iter().take_while(|&&r| r == k).count();
+            }
+            _ => {}
         }
         let mut end = start;
         while end < len && self.eq(end, key, j) {
@@ -364,11 +413,16 @@ impl BatchKeys {
     /// The end of the run of rows from `start` that sort before row `j` of `key`.
     pub fn less_end(&self, start: usize, len: usize, key: &BatchKeys, j: usize) -> usize {
         // Integer keys are encoded in sort order, so without nulls the rows compare as they are.
-        if let (Keys::U64(rows), Keys::U64(keys), None) = (&self.keys, &key.keys, &self.nulls) {
-            if !key.is_null(j) {
+        match (&self.keys, &key.keys, &self.nulls) {
+            (Keys::U64(rows), Keys::U64(keys), None) if !key.is_null(j) => {
                 let k = keys[j];
                 return start + rows[start..len].iter().take_while(|&&r| r < k).count();
             }
+            (Keys::U128(rows), Keys::U128(keys), None) if !key.is_null(j) => {
+                let k = keys[j];
+                return start + rows[start..len].iter().take_while(|&&r| r < k).count();
+            }
+            _ => {}
         }
         let mut end = start;
         while end < len && self.cmp(end, key, j) == Ordering::Less {
@@ -410,6 +464,112 @@ mod tests {
         let rows = 0..array.len();
         rows.clone()
             .all(|i| rows.clone().all(|j| keys.cmp(i, &keys, j) == arrow(i, j)))
+    }
+
+    /// Columns that pack into one integer compare as Arrow's row format orders them, whatever
+    /// the direction of each column. Rows with a null are left out: the join never compares them.
+    #[test]
+    fn packed_columns_follow_arrow_row_order() {
+        use arrow::array::{Float32Array, Int16Array, Int8Array, UInt32Array};
+        let a: Vec<i32> = vec![i32::MIN, -1, 0, 0, 1, 1, i32::MAX, 7, 7];
+        let b: Vec<i64> = vec![5, i64::MAX, i64::MIN, 0, -1, 2, 2, 3, 3];
+        let c: Vec<i16> = vec![0, 1, -1, i16::MIN, i16::MAX, 2, 2, 9, -9];
+        let cases: Vec<Vec<ArrayRef>> = vec![
+            // 64 bits together: one integer of 64 bits.
+            vec![
+                Arc::new(Int32Array::from(a.clone())),
+                Arc::new(UInt32Array::from_iter_values(b.iter().map(|v| *v as u32))),
+            ],
+            vec![
+                Arc::new(Int8Array::from_iter_values(c.iter().map(|v| *v as i8))),
+                Arc::new(Int16Array::from(c.clone())),
+                Arc::new(Float32Array::from_iter_values(
+                    a.iter().map(|v| *v as f32 / 3.0),
+                )),
+            ],
+            // Up to 128 bits together: one integer of 128 bits.
+            vec![
+                Arc::new(Int64Array::from(b.clone())),
+                Arc::new(Int64Array::from_iter_values(a.iter().map(|v| *v as i64))),
+            ],
+            vec![
+                Arc::new(Date32Array::from(a.clone())),
+                Arc::new(TimestampMicrosecondArray::from(b.clone()).with_timezone("UTC")),
+                Arc::new(Int16Array::from(c.clone())),
+            ],
+            vec![
+                Arc::new(Int16Array::from(c)),
+                Arc::new(Float64Array::from_iter_values(
+                    b.iter().map(|v| *v as f64 / 7.0),
+                )),
+                Arc::new(Int32Array::from(a)),
+            ],
+        ];
+        for columns in &cases {
+            let types: Vec<DataType> = columns.iter().map(|c| c.data_type().clone()).collect();
+            // Every combination of directions.
+            for directions in 0..1u32 << columns.len() {
+                let options: Vec<SortOptions> = (0..columns.len())
+                    .map(|c| SortOptions {
+                        descending: directions >> c & 1 == 1,
+                        nulls_first: true,
+                    })
+                    .collect();
+                let encoder = KeyEncoder::try_new(types.clone(), &options).unwrap();
+                assert!(
+                    matches!(encoder.encoding, Encoding::U64 | Encoding::U128),
+                    "{types:?} pack"
+                );
+                let keys = encoder.encode(columns).unwrap();
+                let fields = types
+                    .iter()
+                    .zip(&options)
+                    .map(|(t, o)| SortField::new_with_options(t.clone(), *o))
+                    .collect();
+                let rows = RowConverter::new(fields)
+                    .unwrap()
+                    .convert_columns(columns)
+                    .unwrap();
+                for i in 0..rows.num_rows() {
+                    for j in 0..rows.num_rows() {
+                        assert_eq!(
+                            keys.cmp(i, &keys, j),
+                            rows.row(i).cmp(&rows.row(j)),
+                            "{types:?} {options:?} rows {i} and {j}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Keys wider than 128 bits together, or with a column that is not a fixed-width number,
+    /// keep Arrow's row format.
+    #[test]
+    fn wide_or_variable_keys_use_the_row_format() {
+        let options = [SortOptions::default(); 3];
+        for types in [
+            vec![DataType::Int64, DataType::Int64, DataType::Int8],
+            vec![DataType::Decimal128(38, 2), DataType::Int8],
+            vec![DataType::Int32, DataType::Utf8],
+            vec![DataType::Boolean],
+        ] {
+            let encoder = KeyEncoder::try_new(types.clone(), &options[..types.len()]).unwrap();
+            assert!(matches!(encoder.encoding, Encoding::Rows(_)), "{types:?}");
+        }
+    }
+
+    /// A key column of another width than planned is an error rather than a wrong key.
+    #[test]
+    fn rejects_a_packed_column_of_another_width() {
+        let types = vec![DataType::Int32, DataType::Int32];
+        let encoder = KeyEncoder::try_new(types, &[SortOptions::default(); 2]).unwrap();
+        let narrow: ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
+        let wide: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
+        assert!(encoder
+            .encode(&[Arc::clone(&narrow), Arc::clone(&narrow)])
+            .is_ok());
+        assert!(encoder.encode(&[narrow, wide]).is_err());
     }
 
     #[test]

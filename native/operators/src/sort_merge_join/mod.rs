@@ -21,7 +21,7 @@
 //! batch at a time and, for each key it finds on both sides, collects every row of the other
 //! side (the buffered side) with that key into a key group. The memory the join holds is:
 //!
-//! - the current batch of each input, with its keys in row format,
+//! - the current batch of each input and its encoded keys (see the `keys` module),
 //! - the key group, which is the only part that grows with the data and the only part that
 //!   spills: when a reservation fails, the group's batches are written to disk and read back
 //!   once per streamed batch that joins with them,

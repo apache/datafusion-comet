@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use arrow::array::{Array, BinaryArray, Int32Array, Int64Array, RecordBatch, StringArray};
 use arrow::buffer::{NullBuffer, OffsetBuffer};
-use arrow::compute::{concat_batches, SortOptions};
+use arrow::compute::{cast, concat_batches, SortOptions};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::row::{RowConverter, SortField};
 use arrow::util::display::array_value_to_string;
@@ -294,6 +294,93 @@ async fn matches_datafusion_on_random_inputs() -> Result<()> {
                 assert_eq!(sorted_rows(&actual), expected, "{label}");
                 drop(actual);
                 assert_eq!(pool.reserved(), 0, "{label}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One input of a join on two integer columns of type `key`: sorted on them, with nulls in
+/// either, as slices of one batch.
+fn integer_keys_side(
+    rng: &mut Rng,
+    prefix: &str,
+    key: &DataType,
+) -> Result<(SchemaRef, Vec<RecordBatch>)> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(format!("{prefix}_k1"), key.clone(), true),
+        Field::new(format!("{prefix}_k2"), key.clone(), true),
+        Field::new(format!("{prefix}_v"), DataType::Int64, false),
+    ]));
+    let rows = rng.below(200) as usize;
+    let mut values: Vec<(Option<i64>, Option<i64>)> = (0..rows)
+        .map(|_| {
+            let mut value = || (rng.below(10) > 0).then(|| rng.below(7) as i64 - 3);
+            (value(), value())
+        })
+        .collect();
+    // `None` sorts first, as the join expects nulls to.
+    values.sort();
+    let k1: Int64Array = values.iter().map(|v| v.0).collect();
+    let k2: Int64Array = values.iter().map(|v| v.1).collect();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            cast(&k1, key)?,
+            cast(&k2, key)?,
+            Arc::new(Int64Array::from_iter_values(0..rows as i64)),
+        ],
+    )?;
+    let mut batches = vec![];
+    let mut start = 0;
+    while start < rows {
+        let len = (1 + rng.below(20) as usize).min(rows - start);
+        batches.push(batch.slice(start, len));
+        start += len;
+    }
+    Ok((schema, batches))
+}
+
+/// Two integer key columns, which the join packs into one integer of 64 or 128 bits, with rows
+/// that have a null in either column anywhere in the inputs.
+#[tokio::test]
+async fn packed_keys_match_datafusion_on_random_inputs() -> Result<()> {
+    let options = vec![SortOptions::default(); 2];
+    for key in [DataType::Int32, DataType::Int64] {
+        for seed in 0..30u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let (left_schema, left) = integer_keys_side(&mut rng, "l", &key)?;
+            let (right_schema, right) = integer_keys_side(&mut rng, "r", &key)?;
+            let inputs = || {
+                (
+                    source(left.clone(), Arc::clone(&left_schema)),
+                    source(right.clone(), Arc::clone(&right_schema)),
+                )
+            };
+            for join_type in JOIN_TYPES {
+                let (l, r) = inputs();
+                let expected = SortMergeJoinExec::try_new(
+                    l,
+                    r,
+                    keys(2),
+                    None,
+                    join_type,
+                    options.clone(),
+                    NullEquality::NullEqualsNothing,
+                )?;
+                let expected =
+                    sorted_rows(&collect(Arc::new(expected), context(8192, None)).await?);
+                for batch_size in [1, 3, 64, 8192] {
+                    let (l, r) = inputs();
+                    let join =
+                        CometSortMergeJoinExec::try_new(l, r, keys(2), join_type, options.clone())?;
+                    let actual = collect(Arc::new(join), context(batch_size, None)).await?;
+                    assert_eq!(
+                        sorted_rows(&actual),
+                        expected,
+                        "{key} seed {seed} {join_type} batch_size {batch_size}"
+                    );
+                }
             }
         }
     }
