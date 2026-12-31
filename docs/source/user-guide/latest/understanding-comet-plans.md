@@ -189,7 +189,7 @@ from both operator counts:
   a single operator renders under, depending on whether its child already
   produces columnar data, and both are excluded.
 - Wrappers that do no work of their own: `AdaptiveSparkPlan`, `InputAdapter`,
-  `WholeStageCodegen`, query stages, and `AQEShuffleRead`.
+  `WholeStageCodegen`, query stages, `AQEShuffleRead`, and `CometParquetResult`.
 - The reuse marker `ReusedSubquery`. The subquery it points at is counted where
   that subquery is shown, so the marker itself does not add to the totals.
 - The reuse marker `ReusedExchange`. Walking the plan replaces the marker with
@@ -375,6 +375,7 @@ Rust plans, as their rows say.
 | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
 | `CometUnion`             | JVM-side union of Comet inputs. The Rust side reads each branch as a separate scan.                                                      |
 | `CometCoalesce`          | JVM-side partition coalesce.                                                                                                             |
+| `CometParquetResult`     | Enables overflow checks during `collect()` for [filtered Parquet reads](parquet.md#reads-that-differ-from-spark).                        |
 | `CometCollectLimit`      | Collect limit (`CollectLimitExec`). `collect`, `show`, and `take` take rows from its child on the JVM; other reads run Rust limit plans. |
 | `CometBroadcastExchange` | Broadcast exchange producing serialized Arrow batches that the consumer can decode.                                                      |
 | `CometSubqueryBroadcast` | Companion to `CometBroadcastExchange` for dynamic partition pruning subqueries.                                                          |

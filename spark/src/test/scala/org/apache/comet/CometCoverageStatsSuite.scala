@@ -20,7 +20,7 @@
 package org.apache.comet
 
 import org.apache.spark.sql.CometTestBase
-import org.apache.spark.sql.comet.CometSubqueryBroadcastExec
+import org.apache.spark.sql.comet.{CometParquetResultExec, CometSubqueryBroadcastExec}
 import org.apache.spark.sql.comet.execution.shuffle.CometShuffleExchangeExec
 import org.apache.spark.sql.execution.{ReusedSubqueryExec, SparkPlan, SubqueryExec, UnionExec}
 import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
@@ -70,6 +70,15 @@ class CometCoverageStatsSuite extends CometTestBase {
     assert(stats.sparkOperators == 0)
     assert(stats.cometOperators == 0)
     assert(stats.transitions == 0)
+  }
+
+  test("CometParquetResult preserves its child's coverage counts") {
+    val child = somePlan
+    val base = CometCoverageStats.forPlan(child)
+    val stats = CometCoverageStats.forPlan(CometParquetResultExec(child))
+    assert(stats.cometOperators == base.cometOperators)
+    assert(stats.sparkOperators == base.sparkOperators)
+    assert(stats.transitions == base.transitions)
   }
 
   test("CometSubqueryBroadcast is counted as an accelerated operator") {

@@ -35,7 +35,7 @@ import org.apache.spark.sql.catalyst.expressions.codegen.Block._
 import org.apache.spark.sql.catalyst.plans.physical.{IdentityBroadcastMode, Partitioning}
 import org.apache.spark.sql.comet.util.{Utils => CometUtils}
 import org.apache.spark.sql.errors.QueryExecutionErrors
-import org.apache.spark.sql.execution.{CodegenSupport, ColumnarToRowTransition, SparkPlan, SQLExecution}
+import org.apache.spark.sql.execution.{CodegenSupport, ColumnarToRowTransition, InputAdapter, SparkPlan, SQLExecution, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.BroadcastQueryStageExec
 import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
@@ -325,6 +325,14 @@ case class CometColumnarToRowExec(child: SparkPlan)
 }
 
 object CometColumnarToRowExec {
+
+  /** The input batches are reusable only when the row transition is the entire row stage. */
+  def columnarInput(plan: SparkPlan): Option[SparkPlan] = plan match {
+    case CometColumnarToRowExec(child) => Some(child)
+    case WholeStageCodegenExec(CometColumnarToRowExec(InputAdapter(child))) => Some(child)
+    case WholeStageCodegenExec(CometColumnarToRowExec(child)) => Some(child)
+    case _ => None
+  }
 
   /**
    * Converts columnar batches to rows, either through the allocation-free

@@ -368,15 +368,8 @@ case object CometPlanAdaptiveDynamicPruningFilters
    * CometNativeExec - see the comment on the final check). See issue #6008.
    */
   private def isNativeBuildSide(plan: SparkPlan): Boolean = {
-    val stripped = stripAQEPlan(plan) match {
-      case c2r: CometColumnarToRowExec => c2r.child
-      case WholeStageCodegenExec(c2r: CometColumnarToRowExec) =>
-        c2r.child match {
-          case InputAdapter(child) => child
-          case other => other
-        }
-      case other => other
-    }
+    val build = stripAQEPlan(plan)
+    val stripped = CometColumnarToRowExec.columnarInput(build).getOrElse(build)
     // Any Comet plan that produces columnar (Arrow) output is a valid CometBroadcastExchangeExec
     // child, not only CometNativeExec. CometUnionExec / CometCoalesceExec /
     // CometTakeOrderedAndProjectExec extend CometExec and are columnar, and the join's own
