@@ -124,10 +124,6 @@ name = "date_diff"
 harness = false
 
 [[bench]]
-name = "date_from_unix_date"
-harness = false
-
-[[bench]]
 name = "day_month_name"
 harness = false
 

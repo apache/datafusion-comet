@@ -15,16 +15,15 @@
 -- specific language governing permissions and limitations
 -- under the License.
 
+-- Use LocalDate to collect the full Date32 range without legacy calendar rebasing.
+-- Config: spark.sql.datetime.java8API.enabled=true
+
 statement
 CREATE TABLE test_date_from_unix_date(i int) USING parquet
 
 -- -719162 = 0001-01-01 (Spark min date), 2932896 = 9999-12-31 (Spark max date)
 statement
-INSERT INTO test_date_from_unix_date VALUES (0), (1), (-1), (18993), (-25567), (-719162), (2932896), (NULL)
+INSERT INTO test_date_from_unix_date VALUES (0), (1), (-1), (18993), (-25567), (-719162), (2932896), (-2147483648), (2147483647), (NULL)
 
 query
 SELECT date_from_unix_date(i) FROM test_date_from_unix_date
-
--- literal arguments
-query
-SELECT date_from_unix_date(0), date_from_unix_date(1), date_from_unix_date(-1), date_from_unix_date(18993), date_from_unix_date(NULL)
