@@ -1294,11 +1294,25 @@ object CometNamedLambdaVariable extends CometExpressionSerde[NamedLambdaVariable
 
 object CometSize extends CometExpressionSerde[Size] with GatedCodegenDispatchFallback {
 
-  override def getUnsupportedReasons(): Seq[String] =
-    Seq(NullGuardSupport.nondeterministicReason)
+  private val nondeterministicReason: String =
+    "With a nullable child when `NULL` must return `NULL` (`spark.sql.legacy.sizeOfNull=false`, " +
+      "ANSI mode, or `array_size`), Comet has no native implementation for a nondeterministic " +
+      "child such as `rand()` or `monotonically_increasing_id()`, because the `NULL` guard " +
+      "would evaluate it twice."
+
+  /**
+   * True when `convert` wraps `size` in a `CASE WHEN <child> IS NOT NULL` guard because the
+   * Rust-implemented `size` returns -1 for NULL while Spark must return NULL here.
+   */
+  private def needsNullGuard(expr: Size): Boolean =
+    !expr.legacySizeOfNull && expr.child.nullable
+
+  override def getUnsupportedReasons(): Seq[String] = Seq(nondeterministicReason)
 
   override def getSupportLevel(expr: Size): SupportLevel = {
-    NullGuardSupport.nondeterministicChild(Seq(expr.child)).getOrElse {
+    if (needsNullGuard(expr) && !expr.child.deterministic) {
+      Unsupported(Some(nondeterministicReason))
+    } else {
       expr.child.dataType match {
         case _: ArrayType => Compatible()
         case _: MapType => Compatible()
@@ -1317,7 +1331,7 @@ object CometSize extends CometExpressionSerde[Size] with GatedCodegenDispatchFal
     // Native size gives -1 for NULL, the legacy answer, so the NULL guard is needed only when
     // a NULL child must give NULL. The guard serializes the child twice, which would run an
     // expensive child such as a Scala UDF twice per row.
-    if (expr.legacySizeOfNull || !expr.child.nullable) {
+    if (!needsNullGuard(expr)) {
       return scalarFunctionExprToProto("size", arrayExprProto)
     }
 
