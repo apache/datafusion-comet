@@ -52,7 +52,7 @@ Spark 4.1.3 is supported with Java 17/21 and Scala 2.13.
 
 ## Spark 4.2
 
-Spark 4.2.0 is supported with Java 17 and Scala 2.13.
+Spark 4.2.1 is supported with Java 17 and Scala 2.13.
 
 ### Known Limitations
 

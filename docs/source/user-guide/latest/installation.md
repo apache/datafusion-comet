@@ -52,7 +52,7 @@ Comet requires JDK 17 or later. JDK 11 is no longer supported as of the 1.1.0 re
 | 3.5.9         | 17           | 2.12/2.13     | Nightly           | Nightly               |
 | 4.0.4         | 17/21        | 2.13          | Nightly           | Nightly               |
 | 4.1.3         | 17/21        | 2.13          | Before merge      | Before merge          |
-| 4.2.0         | 17           | 2.13          | Nightly           | Nightly               |
+| 4.2.1         | 17           | 2.13          | Nightly           | Nightly               |
 
 Note that we do not test the full matrix of supported Java and Scala versions in CI for every Spark version.
 
