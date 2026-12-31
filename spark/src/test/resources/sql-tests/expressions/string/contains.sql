@@ -19,19 +19,34 @@ statement
 CREATE TABLE test_contains(s string, sub string) USING parquet
 
 statement
-INSERT INTO test_contains VALUES ('hello world', 'world'), ('hello', ''), ('', ''), ('hello', 'xyz'), (NULL, 'a'), ('hello', NULL)
+INSERT INTO test_contains VALUES
+  ('hello world', 'world'), ('hello', ''), ('', ''), ('hello', 'xyz'),
+  ('café猫', 'é猫'), ('CAFÉ', 'é'), (NULL, 'a'), ('hello', NULL)
 
-query
+query expect_native(contains)
 SELECT contains(s, sub) FROM test_contains
 
 -- column + literal
-query
-SELECT contains(s, 'world') FROM test_contains
+query expect_native(contains)
+SELECT contains(s, 'world'), contains(s, 'é'), contains(s, '') FROM test_contains
 
 -- literal + column
-query
+query expect_native(contains)
 SELECT contains('hello world', sub) FROM test_contains
 
 -- literal + literal
 query
 SELECT contains('hello world', 'world'), contains('hello', 'xyz'), contains('', ''), contains(NULL, 'a')
+
+-- Spark lowers two binary operands to a static call to ByteArrayMethods.contains.
+statement
+CREATE TABLE test_contains_binary(b binary, sub binary) USING parquet
+
+statement
+INSERT INTO test_contains_binary VALUES
+  (X'00FF01', X'FF'), (X'0100', X'00FF'), (X'', X''), (X'FF', X'FFFF'),
+  (NULL, X'00'), (X'01', NULL)
+
+query expect_native(staticinvoke)
+SELECT contains(b, sub), contains(b, X'FF'), contains(b, X''), contains(X'00FF01', sub)
+FROM test_contains_binary
