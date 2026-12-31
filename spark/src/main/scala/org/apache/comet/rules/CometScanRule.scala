@@ -109,12 +109,6 @@ case class CometScanRule(session: SparkSession)
         transformV1Scan(fullPlan, scanExec, libhdfsSchemesOf)
 
       // data source V2
-      //
-      // NOTE: the Iceberg metadata-table bailout is NOT here either, for the same reason. It
-      // matches on a table-name suffix (`files`, `snapshots`, ...), which a contrib's own table
-      // could legitimately end with; rejecting here would decline such a scan before the contrib
-      // is ever offered it. `transformV2Scan` applies the guard right after its contrib hook
-      // declines.
       case scanExec: BatchScanExec =>
         transformV2Scan(fullPlan, scanExec)
     }
@@ -122,37 +116,6 @@ case class CometScanRule(session: SparkSession)
     plan.transform {
       case scan if isSupportedScanNode(scan) => transformScan(scan)
     }
-  }
-
-  /**
-   * Whether this V2 scan reads an Iceberg metadata table, which Comet does not support.
-   *
-   * Matches on the table-name suffix, so it is only meaningful once contribs have had their turn
-   * -- see the call site in `transformV2Scan`.
-   */
-  private def isIcebergMetadataTable(scanExec: BatchScanExec): Boolean = {
-    // List of Iceberg metadata tables:
-    // https://iceberg.apache.org/docs/latest/spark-queries/#inspecting-tables
-    val metadataTableSuffix = Set(
-      "history",
-      "metadata_log_entries",
-      "snapshots",
-      "entries",
-      "files",
-      "manifests",
-      "partitions",
-      "position_deletes",
-      "all_data_files",
-      "all_delete_files",
-      "all_entries",
-      "all_manifests")
-
-    // Match case-insensitively: metadata tables surface lowercase via the path form
-    // (...metadata.json#all_manifests) but uppercase via the catalog-identifier form
-    // (db.table.ALL_DATA_FILES), and the latter must hit this gate too rather than fall through
-    // to reflection that fails on the metadata-table class.
-    val name = scanExec.table.name().toLowerCase(Locale.ROOT)
-    metadataTableSuffix.exists(name.endsWith)
   }
 
   private def transformV1Scan(
@@ -339,14 +302,6 @@ case class CometScanRule(session: SparkSession)
     CometScanContrib.tryTransformV2(scanExec) match {
       case Some(handled) => return handled
       case None => // proceed with vanilla logic
-    }
-
-    // Iceberg metadata tables are matched by table-name suffix (`files`, `snapshots`, ...), which
-    // a contrib's own table could legitimately end with. Running the check here -- after the
-    // contrib hook has declined -- means a contrib that owns such a table still gets to claim it,
-    // while the fallback for a genuine Iceberg metadata table is unchanged.
-    if (isIcebergMetadataTable(scanExec)) {
-      return withFallbackReason(scanExec, "Iceberg Metadata tables are not supported")
     }
 
     // As in transformV1Scan: these expressions read InputFileBlockHolder, which the source's own
@@ -586,6 +541,11 @@ case class CometScanRule(session: SparkSession)
       // RewriteDataFiles (and similar maintenance actions) where the planner has already
       // staged FileScanTasks via ScanTaskSetManager.
       case _ if IcebergReflection.isIcebergScanClass(scanExec.scan.getClass.getName) =>
+        val tableOpt = IcebergReflection.getTable(scanExec.scan)
+        if (tableOpt.exists(IcebergReflection.isMetadataTable)) {
+          return withFallbackReason(scanExec, "Iceberg Metadata tables are not supported")
+        }
+
         val fallbackReasons = new ListBuffer[String]()
 
         // Native Iceberg scan requires both configs to be enabled
@@ -688,8 +648,6 @@ case class CometScanRule(session: SparkSession)
         // Extract all Iceberg metadata once using reflection.
         // If any required reflection fails, this returns None, and we fall back to Spark.
         // First get metadataLocation and catalogProperties which are needed by the factory.
-        val tableOpt = IcebergReflection.getTable(scanExec.scan)
-
         val metadataLocationOpt = tableOpt.flatMap { table =>
           IcebergReflection.getMetadataLocation(table)
         }
