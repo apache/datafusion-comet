@@ -992,24 +992,42 @@ class CometArrowWriterSuite extends AnyFunSuite with Matchers {
       largest.max(end).max(largestOffset(vector.getChildrenFromFields.asScala))
     }
 
+  /** The largest offset of an Arrow batch that holds just the rows of `input`. */
+  private def largestOffsetAlone(input: ColumnarBatch, schema: StructType): Int = {
+    val allocator = new RootAllocator(Long.MaxValue)
+    val root = VectorSchemaRoot.create(Utils.toArrowSchema(schema, "UTC"), allocator)
+    try {
+      val writer = ArrowWriter.create(root, input.numRows())
+      writer.writeColumns(input, 0, input.numRows())
+      writer.finish()
+      largestOffset(root.getFieldVectors.asScala)
+    } finally {
+      root.close()
+      allocator.close()
+    }
+  }
+
   /**
-   * Reads every batch of `newReader` and checks that together they hold the rows of `input`, each
-   * within `maxOffset`. With `full`, checks that no batch had room for one more row.
+   * Reads every batch of `newReader` and checks that together they hold the rows of `inputs`,
+   * each within `maxOffset`. With `full`, checks that no batch had room for one more row.
    */
   private def assertBatchesWithin(
       maxOffset: Int,
-      input: ColumnarBatch,
+      inputs: Seq[ColumnarBatch],
       schema: StructType,
       full: Boolean)(newReader: (RootAllocator, Schema) => ArrowReader): Unit = {
     val allocator = new RootAllocator(Long.MaxValue)
     val arrowSchema = Utils.toArrowSchema(schema, "UTC")
     val reader = newReader(allocator, arrowSchema)
+    val rows = inputs.flatMap(input => (0 until input.numRows()).map((input, _))).toIndexedSeq
 
     def withRows(start: Int, length: Int)(check: VectorSchemaRoot => Unit): Unit = {
       val root = VectorSchemaRoot.create(arrowSchema, allocator)
       try {
         val writer = ArrowWriter.create(root, length)
-        (start until start + length).foreach(i => writer.write(input.getRow(i)))
+        rows.slice(start, start + length).foreach { case (input, i) =>
+          writer.write(input.getRow(i))
+        }
         writer.finish()
         check(root)
       } finally {
@@ -1026,7 +1044,7 @@ class CometArrowWriterSuite extends AnyFunSuite with Matchers {
         length should be > 0
         largestOffset(actual.getFieldVectors.asScala) should be <= maxOffset
         withRows(start, length)(assertSameRoots(_, actual))
-        if (full && start + length < input.numRows()) {
+        if (full && start + length < rows.size) {
           withRows(start, length + 1) { root =>
             largestOffset(root.getFieldVectors.asScala) should be > maxOffset
           }
@@ -1034,7 +1052,7 @@ class CometArrowWriterSuite extends AnyFunSuite with Matchers {
         start += length
         batches += 1
       }
-      start shouldBe input.numRows()
+      start shouldBe rows.size
       batches should be > 1
     } finally {
       reader.close()
@@ -1073,12 +1091,12 @@ class CometArrowWriterSuite extends AnyFunSuite with Matchers {
             val toUnsafe = UnsafeProjection.create(schema)
             def rows = (0 until numRows).iterator.map(input.getRow(_): InternalRow)
 
-            assertBatchesWithin(maxOffset, input, schema, full = true)(
+            assertBatchesWithin(maxOffset, Seq(input), schema, full = true)(
               new RowArrowReader(_, _, rows, numRows, maxOffset = maxOffset))
             // The projection reuses its row, so a row held back must not be read past.
-            assertBatchesWithin(maxOffset, input, schema, full = true)(
+            assertBatchesWithin(maxOffset, Seq(input), schema, full = true)(
               new RowArrowReader(_, _, rows.map(toUnsafe), numRows, maxOffset = maxOffset))
-            assertBatchesWithin(maxOffset, input, schema, full = false)(
+            assertBatchesWithin(maxOffset, Seq(input), schema, full = false)(
               new SparkColumnarArrowReader(
                 _,
                 _,
@@ -1087,6 +1105,53 @@ class CometArrowWriterSuite extends AnyFunSuite with Matchers {
                 maxOffset = maxOffset))
           } finally {
             vectors.foreach(_.close())
+          }
+        }
+      }
+    }
+  }
+
+  for (offHeap <- Seq(false, true); nestedOverflows <- Seq(false, true)) {
+    test(
+      "a rejected Spark batch is dropped from every column: " +
+        s"offHeap=$offHeap, nestedOverflows=$nestedOverflows") {
+      val sizes = Seq(4, 7, 5, 9, 6, 8, 3, 9, 9, 2)
+      nestedTypes.foreach { dataType =>
+        withClue(s"$dataType: ") {
+          val rnd = new Random(dataType.hashCode)
+          val schema = new StructType()
+            .add("before", IntegerType)
+            .add("nested", dataType)
+            .add("s", StringType)
+          val vectors = sizes.map { size =>
+            schema.map { field =>
+              val v = newVector(size, field.dataType, offHeap)
+              if (field.name == "s") {
+                val bytes = Array.fill[Byte](if (nestedOverflows) 0 else 200)('x')
+                (0 until size).foreach(v.putByteArray(_, bytes))
+              } else {
+                fill(v, field.dataType, size, rnd, nullFraction = 0.2, reversed = false)
+              }
+              v
+            }
+          }
+          try {
+            val inputs = vectors.zip(sizes).map { case (columns, size) =>
+              new ColumnarBatch(columns.toArray[ColumnVector], size)
+            }
+            // Every Spark batch fits on its own, so one is only rejected when it is appended to an
+            // Arrow batch that already has rows. When `nested` rejects it, `before` has written all
+            // of it and `nested` a part. When `s` does, `nested` has written all of it too.
+            val maxOffset = inputs.map(largestOffsetAlone(_, schema)).max
+            assertBatchesWithin(maxOffset, inputs, schema, full = false)(
+              new SparkColumnarArrowReader(
+                _,
+                _,
+                inputs.iterator,
+                sizes.sum,
+                maxOffset = maxOffset))
+          } finally {
+            vectors.flatten.foreach(_.close())
           }
         }
       }

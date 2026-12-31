@@ -494,7 +494,7 @@ private[arrow] object ArrowFieldWriter {
       offsets.setInt((outStart + i + 1).toLong * BaseRepeatedValueVector.OFFSET_WIDTH, end.toInt)
       i += 1
     }
-    checkListEnd(end, maxOffset)
+    checkEnd(end, maxOffset, "elements")
     writeValidity(vector.getValidityBuffer, outStart, input, startRow, numRows)
     vector.setLastSet(outStart + numRows - 1)
     (end - base).toInt
@@ -550,7 +550,7 @@ private[arrow] object ArrowFieldWriter {
       offsets.setInt((outStart + i + 1).toLong * BaseVariableWidthVector.OFFSET_WIDTH, end.toInt)
       i += 1
     }
-    checkDataEnd(end, maxOffset)
+    checkEnd(end, maxOffset, "bytes")
     writeValidity(vector.getValidityBuffer, outStart, input, startRow, numRows)
     if (vector.getDataBuffer.capacity < end) {
       vector.reallocDataBuffer(end)
@@ -648,18 +648,10 @@ private[arrow] object ArrowFieldWriter {
     vector.setLastSet(outStart + numRows - 1)
   }
 
-  /** Rejects variable-width data ending past `maxOffset`. */
-  def checkDataEnd(end: Long, maxOffset: Int): Unit = {
+  /** Rejects data ending past `maxOffset`, where `unit` is what the offsets count. */
+  def checkEnd(end: Long, maxOffset: Int, unit: String): Unit = {
     if (end > maxOffset) {
-      throw new OversizedAllocationException(
-        s"Arrow variable-width data would exceed $maxOffset bytes")
-    }
-  }
-
-  /** Rejects the elements of a list or the entries of a map ending past `maxOffset`. */
-  def checkListEnd(end: Long, maxOffset: Int): Unit = {
-    if (end > maxOffset) {
-      throw new OversizedAllocationException(s"Arrow list data would exceed $maxOffset elements")
+      throw new OversizedAllocationException(s"Arrow vector would exceed $maxOffset $unit")
     }
   }
 
@@ -678,7 +670,7 @@ private[arrow] object ArrowFieldWriter {
 
   /** The data buffer of `vector`, grown to hold at least `end` bytes. */
   def reserveData(vector: BaseVariableWidthVector, end: Long, maxOffset: Int): ArrowBuf = {
-    checkDataEnd(end, maxOffset)
+    checkEnd(end, maxOffset, "bytes")
     if (vector.getDataBuffer.capacity < end) {
       vector.reallocDataBuffer(end)
     }
@@ -1586,15 +1578,21 @@ private[arrow] abstract class VariableWidthArrowFieldWriter(maxOffset: Int)
       throw new IllegalArgumentException(s"$kind length must be non-negative")
     }
     val end = start + length
-    checkDataEnd(end, maxOffset)
+    checkEnd(end, maxOffset, "bytes")
     end
   }
 
-  /** Rejects a value of `length` bytes if it would end past `maxOffset`. */
+  /**
+   * Rejects a value of `length` bytes if it would end past a lowered `maxOffset`. At the default,
+   * Arrow's own setters reject it before they change the vector.
+   */
   protected def checkLength(length: Int): Unit =
-    checkDataEnd(
-      valueVector.getStartOffset(valueVector.getLastSet + 1).toLong + length,
-      maxOffset)
+    if (maxOffset != Int.MaxValue) {
+      checkEnd(
+        valueVector.getStartOffset(valueVector.getLastSet + 1).toLong + length,
+        maxOffset,
+        "bytes")
+    }
 }
 
 private[arrow] class StringWriter(val valueVector: VarCharVector, maxOffset: Int = Int.MaxValue)
@@ -1759,7 +1757,7 @@ private[arrow] class ArrayWriter(
   }
 
   private def startArray(numElements: Int): Unit = {
-    ArrowFieldWriter.checkListEnd(elementWriter.count.toLong + numElements, maxOffset)
+    ArrowFieldWriter.checkEnd(elementWriter.count.toLong + numElements, maxOffset, "elements")
     valueVector.startNewValue(count)
   }
 
@@ -1994,7 +1992,7 @@ private[arrow] class MapWriter(
   }
 
   private def startMap(numEntries: Int): Unit = {
-    ArrowFieldWriter.checkListEnd(keyWriter.count.toLong + numEntries, maxOffset)
+    ArrowFieldWriter.checkEnd(keyWriter.count.toLong + numEntries, maxOffset, "elements")
     valueVector.startNewValue(count)
   }
 
