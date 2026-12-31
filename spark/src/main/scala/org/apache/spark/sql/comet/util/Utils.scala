@@ -33,6 +33,7 @@ import org.apache.arrow.vector.complex.{BaseRepeatedValueVector, ListVector, Map
 import org.apache.arrow.vector.dictionary.{Dictionary, DictionaryProvider}
 import org.apache.arrow.vector.dictionary.DictionaryProvider.MapDictionaryProvider
 import org.apache.arrow.vector.ipc.{ArrowStreamReader, ArrowStreamWriter}
+import org.apache.arrow.vector.ipc.message.ArrowFieldNode
 import org.apache.arrow.vector.types._
 import org.apache.arrow.vector.types.pojo.{ArrowType, Field, FieldType, Schema}
 import org.apache.arrow.vector.util.{OversizedAllocationException, VectorSchemaRootAppender}
@@ -750,11 +751,11 @@ object Utils extends CometTypeShim with Logging {
               else None
 
             val fieldVector = valueVector match {
-              case v: LargeVarCharVector =>
-                keep(narrowOffsets(v, ArrowType.Utf8.INSTANCE, allocator))
-              case v: LargeVarBinaryVector =>
-                keep(narrowOffsets(v, ArrowType.Binary.INSTANCE, allocator))
-              case v => getFieldVector(v, "serialize")
+              case v: BaseLargeVariableWidthVector => keep(narrowOffsets(v, allocator))
+              case v =>
+                val supported = getFieldVector(v, "serialize")
+                if (hasLargeOffsetVector(supported)) keep(narrowOffsets(supported, allocator))
+                else supported
             }
             (fieldVector, provider)
 
@@ -787,28 +788,83 @@ object Utils extends CometTypeShim with Logging {
   }
 
   /**
-   * A copy of `large` with 32-bit offsets, as a vector of `narrowType`.
+   * Whether `vector` or any descendant is a 64-bit-offset string or binary vector that must be
+   * narrowed to 32-bit offsets before writing.
+   */
+  private def hasLargeOffsetVector(vector: FieldVector): Boolean = vector match {
+    case _: BaseLargeVariableWidthVector => true
+    case _ => vector.getChildrenFromFields.asScala.exists(hasLargeOffsetVector)
+  }
+
+  private def narrowedField(field: Field): Field = {
+    val fieldType = field.getFieldType
+    val narrowType = fieldType.getType match {
+      case ArrowType.LargeUtf8.INSTANCE => ArrowType.Utf8.INSTANCE
+      case ArrowType.LargeBinary.INSTANCE => ArrowType.Binary.INSTANCE
+      case other => other
+    }
+    val narrowedFieldType =
+      if (narrowType eq fieldType.getType) {
+        fieldType
+      } else {
+        new FieldType(
+          fieldType.isNullable,
+          narrowType,
+          fieldType.getDictionary,
+          fieldType.getMetadata)
+      }
+    val children = field.getChildren.asScala.map(narrowedField).asJava
+    new Field(field.getName, narrowedFieldType, children)
+  }
+
+  /**
+   * A copy of `source` with every `LargeVarCharVector` and `LargeVarBinaryVector` -- at the top
+   * level or nested inside struct, list, or map columns -- narrowed to 32-bit offsets (`Utf8` or
+   * `Binary`), while sharing every other buffer with `source`.
    *
-   * A PyArrow UDF can hand back a `large_string` or `large_binary` column, which Comet reads but
-   * [[getFieldVector]] does not accept. The column is still `StringType` or `BinaryType`, which
-   * Comet otherwise carries as `Utf8` or `Binary`, so it is written in that form. Whatever reads
-   * the bytes back then gets the type it plans for, and the batches of one broadcast share a
-   * schema whichever offset width each arrived with: [[coalesceBroadcastBatches]] appends them to
-   * a root built from the first one's schema, and a native plan reading them takes its input
-   * stream's schema from the first one too. Only a column holding more data than 32-bit offsets
-   * can address is refused.
-   *
-   * Only top-level columns are narrowed. A `large_string` or `large_binary` child of a struct,
-   * list or map column passes [[getFieldVector]] with its parent and keeps its 64-bit offsets
-   * (#6933).
+   * A PyArrow UDF can hand back a `large_string` or `large_binary` column (directly or inside a
+   * nested column), which Comet reads but [[getFieldVector]] does not accept at the top level and
+   * which would otherwise keep 64-bit offsets when nested. The column is still `StringType` or
+   * `BinaryType`, which Comet otherwise carries as `Utf8` or `Binary`, so it is written in that
+   * form. Whatever reads the bytes back then gets the type it plans for, and the batches of one
+   * broadcast share a schema whichever offset width each arrived with:
+   * [[coalesceBroadcastBatches]] appends them to a root built from the first one's schema, and a
+   * native plan reading them takes its input stream's schema from the first one too. Only a
+   * vector holding more data than 32-bit offsets can address is refused.
    *
    * Like a materialized `ConstantColumnVector`, the copy is released when the caller clears the
-   * vectors it wrote. `large` itself stays with its owner.
+   * vectors it wrote. `source` itself stays with its owner.
    */
-  private def narrowOffsets(
+  private def narrowOffsets(source: FieldVector, allocator: BufferAllocator): FieldVector = {
+    val target = narrowedField(source.getField).createVector(allocator)
+    try {
+      populateNarrowed(source, target)
+      target
+    } catch {
+      case NonFatal(e) =>
+        target.close()
+        throw e
+    }
+  }
+
+  private def populateNarrowed(source: FieldVector, target: FieldVector): Unit =
+    (source, target) match {
+      case (large: BaseLargeVariableWidthVector, narrow: BaseVariableWidthVector) =>
+        copyNarrowedOffsets(large, narrow)
+      case _ =>
+        target.loadFieldBuffers(
+          new ArrowFieldNode(source.getValueCount.toLong, source.getNullCount.toLong),
+          source.getFieldBuffers)
+        source.getChildrenFromFields.asScala
+          .zip(target.getChildrenFromFields.asScala)
+          .foreach { case (srcChild, dstChild) =>
+            populateNarrowed(srcChild, dstChild)
+          }
+    }
+
+  private def copyNarrowedOffsets(
       large: BaseLargeVariableWidthVector,
-      narrowType: ArrowType,
-      allocator: BufferAllocator): FieldVector = {
+      narrow: BaseVariableWidthVector): Unit = {
     val numValues = large.getValueCount
     val largeOffsets = large.getOffsetBuffer
     val largeWidth = BaseLargeVariableWidthVector.OFFSET_WIDTH.toLong
@@ -822,37 +878,23 @@ object Utils extends CometTypeShim with Logging {
           "offsets can address")
     }
 
-    val fieldType = large.getField.getFieldType
-    val narrow = new Field(
-      large.getField.getName,
-      new FieldType(fieldType.isNullable, narrowType, null, fieldType.getMetadata),
-      null)
-      .createVector(allocator)
-      .asInstanceOf[BaseVariableWidthVector]
-    try {
-      narrow.allocateNew(dataLength, numValues)
-      if (numValues > 0) {
-        // An Arrow Java vector has no array offset, so validity bit i belongs to value i even when
-        // the offsets start past zero, and the bitmap is copied from bit 0.
-        val validityBytes = BitVectorHelper.getValidityBufferSizeFromCount(numValues).toLong
-        narrow.getValidityBuffer.setBytes(0, large.getValidityBuffer, 0, validityBytes)
-        val offsets = narrow.getOffsetBuffer
-        (0 to numValues).foreach { i =>
-          val offset = largeOffsets.getLong(i * largeWidth) - start
-          offsets.setInt(i.toLong * BaseVariableWidthVector.OFFSET_WIDTH, offset.toInt)
-        }
-        narrow.getDataBuffer.setBytes(0, large.getDataBuffer, start, dataLength)
+    narrow.allocateNew(dataLength, numValues)
+    if (numValues > 0) {
+      // An Arrow Java vector has no array offset, so validity bit i belongs to value i even when
+      // the offsets start past zero, and the bitmap is copied from bit 0.
+      val validityBytes = BitVectorHelper.getValidityBufferSizeFromCount(numValues).toLong
+      narrow.getValidityBuffer.setBytes(0, large.getValidityBuffer, 0, validityBytes)
+      val offsets = narrow.getOffsetBuffer
+      (0 to numValues).foreach { i =>
+        val offset = largeOffsets.getLong(i * largeWidth) - start
+        offsets.setInt(i.toLong * BaseVariableWidthVector.OFFSET_WIDTH, offset.toInt)
       }
-      // setValueCount overwrites every value after lastSet with an empty one, so mark them all
-      // as written.
-      narrow.setLastSet(numValues - 1)
-      narrow.setValueCount(numValues)
-      narrow
-    } catch {
-      case NonFatal(e) =>
-        narrow.close()
-        throw e
+      narrow.getDataBuffer.setBytes(0, large.getDataBuffer, start, dataLength)
     }
+    // setValueCount overwrites every value after lastSet with an empty one, so mark them all
+    // as written.
+    narrow.setLastSet(numValues - 1)
+    narrow.setValueCount(numValues)
   }
 
   /** Whether [[getFieldVector]] accepts this vector, without throwing to find out. */
