@@ -18,11 +18,13 @@
 use arrow::array::{
     Array, DictionaryArray, Int32Array, RecordBatch, StringArray, TimestampMicrosecondArray,
 };
+use arrow::buffer::NullBuffer;
 use arrow::datatypes::{DataType, Field, Int32Type, Schema, TimeUnit};
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use datafusion::physical_expr::expressions::{lit, Column};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion_comet_spark_expr::TimestampTruncExpr;
+use rand::{rngs::StdRng, RngExt, SeedableRng};
 use std::hint::black_box;
 use std::sync::Arc;
 
@@ -33,6 +35,7 @@ use common::{is_null, timestamp_micros_array, NULL_RATIOS, ROW_COUNTS};
 // Cover the default UTC path and non-UTC timezone resolution with identical input shapes.
 const MICROS_PER_DAY: i64 = 86_400_000_000;
 const BASE_MICROS: i64 = 1_704_067_200_123_456; // 2024-01-01T00:00:00.123456Z
+const FINE_FORMATS: [&str; 5] = ["MILLISECOND", "SECOND", "MINUTE", "HOUR", "DAY"];
 
 fn criterion_benchmark(c: &mut Criterion) {
     let mut group = c.benchmark_group("timestamp_trunc");
@@ -60,20 +63,83 @@ fn criterion_benchmark(c: &mut Criterion) {
                 timezone.to_string(),
                 true,
             );
-            for rows in ROW_COUNTS {
+            let fine = FINE_FORMATS.contains(&format);
+            for rows in ROW_COUNTS.into_iter().chain(fine.then_some(64)) {
                 for (null_ratio, tag) in NULL_RATIOS.into_iter().chain([(0.875, "dense")]) {
-                    // Keep every row in the modern range, including the largest batch. Vary
-                    // sub-day values so fine-unit truncation does actual work as well.
-                    let ts = timestamp_micros_array(rows, null_ratio, Some(timezone), |i| {
-                        BASE_MICROS
-                            + (i % 366) as i64 * MICROS_PER_DAY
-                            + (i as i64 * 1_234_567).rem_euclid(MICROS_PER_DAY)
+                    for random in [false, true].into_iter().take(if fine { 2 } else { 1 }) {
+                        // Keep every row in the modern range, including the largest batch. Vary
+                        // sub-day values so fine-unit truncation does actual work as well.
+                        let mut rng = StdRng::seed_from_u64(6717);
+                        let random_values: Vec<i64> = (0..rows)
+                            .map(|_| {
+                                rng.random_range(-2_000_000_000_000_000..2_000_000_000_000_000)
+                            })
+                            .collect();
+                        let ts = timestamp_micros_array(rows, null_ratio, Some(timezone), |i| {
+                            if random {
+                                return random_values[i];
+                            }
+                            BASE_MICROS
+                                + (i % 366) as i64 * MICROS_PER_DAY
+                                + (i as i64 * 1_234_567).rem_euclid(MICROS_PER_DAY)
+                        });
+                        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![ts]).unwrap();
+                        let distribution = if random { "/random" } else { "" };
+                        group.bench_with_input(
+                            BenchmarkId::from_parameter(format!(
+                                "{timezone}/{format}/{rows}/{tag}{distribution}"
+                            )),
+                            &batch,
+                            |b, batch| {
+                                b.iter(|| black_box(expr.evaluate(black_box(batch)).unwrap()))
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+    group.finish();
+
+    let mut group = c.benchmark_group("timestamp_trunc_boundary");
+    for rows in [64, 8_192, 65_536, 524_288] {
+        for format in FINE_FORMATS {
+            for wrap in [false, true] {
+                if wrap && !matches!(format, "SECOND" | "MILLISECOND") {
+                    continue;
+                }
+                let expr = TimestampTruncExpr::new(
+                    Arc::new(Column::new("a", 0)),
+                    lit(format),
+                    "UTC".into(),
+                    wrap,
+                );
+                for (tag, position, null) in [
+                    ("first", 0, false),
+                    ("middle", rows / 2, false),
+                    ("last", rows - 1, false),
+                    ("null_slot", rows / 2, true),
+                ] {
+                    let mut values = vec![BASE_MICROS; rows];
+                    values[position] = i64::MIN;
+                    let nulls = null.then(|| {
+                        let mut valid = vec![true; rows];
+                        valid[position] = false;
+                        NullBuffer::from(valid)
                     });
-                    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![ts]).unwrap();
+                    let input =
+                        TimestampMicrosecondArray::new(values.into(), nulls).with_timezone("UTC");
+                    let schema = Arc::new(Schema::new(vec![Field::new(
+                        "a",
+                        input.data_type().clone(),
+                        true,
+                    )]));
+                    let batch = RecordBatch::try_new(schema, vec![Arc::new(input)]).unwrap();
+                    assert_eq!(expr.evaluate(&batch).is_err(), !null && !wrap);
                     group.bench_with_input(
-                        BenchmarkId::from_parameter(format!("{timezone}/{format}/{rows}/{tag}")),
+                        BenchmarkId::from_parameter(format!("{format}/{rows}/wrap_{wrap}/{tag}")),
                         &batch,
-                        |b, batch| b.iter(|| black_box(expr.evaluate(black_box(batch)).unwrap())),
+                        |b, batch| b.iter(|| black_box(expr.evaluate(black_box(batch)))),
                     );
                 }
             }
