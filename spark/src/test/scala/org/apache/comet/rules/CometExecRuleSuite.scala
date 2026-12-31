@@ -395,6 +395,20 @@ class CometExecRuleSuite extends CometTestBase {
             }
           }
 
+          // A lower projection that does not feed the date converts, and the cap goes below it.
+          // Repeated a keeps both projections, and LIMIT skips the second row's invalid cast.
+          val stacked = sql("""
+          |SELECT make_date(y, m, 1), a + a FROM (
+          |  SELECT _1 AS y, _2 AS m, CAST(_3 AS INT) AS a FROM make_date_limit_cap
+          |) LIMIT 1
+          |""".stripMargin)
+          val (_, stackedPlan) =
+            checkSparkAnswerAndOperator(stacked, includeClasses = Seq(classOf[CometProjectExec]))
+          for (plan <- Seq(stackedPlan, applyCometExecRule(stackedPlan))) {
+            assert(countOperators(plan, classOf[CometProjectExec]) == 2, plan.treeString)
+            assert(countOperators(plan, classOf[CometLocalLimitExec]) == 1, plan.treeString)
+          }
+
           // A cap immediately below the date does not protect this lower producing projection.
           // Repeated r keeps both projections, and LIMIT skips the second row's invalid cast.
           val producer = sql("""
@@ -1407,6 +1421,46 @@ class CometExecRuleSuite extends CometTestBase {
     }
   }
 
+  test("limit caps stacked projections once, below the lowest one") {
+    withSQLConf(
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
+      SQLConf.ANSI_ENABLED.key -> "true",
+      CometConf.COMET_CONVERT_FROM_RANGE_ENABLED.key -> "true",
+      CometConf.COMET_SCALA_UDF_CODEGEN_ENABLED.key -> "true") {
+      // Each projection uses the output of the one below twice, so Spark keeps all three.
+      val query = "SELECT b + b AS c FROM (SELECT a + a AS b FROM (" +
+        "SELECT CAST(IF(id = 1, 'bad', '1') AS INT) AS a FROM range(0, 2, 1, 1)))"
+      val expected = LocalLimitExec(1, createSparkPlan(spark, query))
+        .executeCollect()
+        .map(_.getInt(0))
+        .toSeq
+      assert(expected == Seq(4))
+
+      for ((makeLimit, expectedLimits) <- Seq[((Int, SparkPlan) => SparkPlan, Int)](
+          ((n, child) => CollectLimitExec(n, child), 1),
+          ((n, child) => LocalLimitExec(n, child), 2),
+          ((n, child) => GlobalLimitExec(n, child), 1))) {
+        val result = applyCometExecRule(makeLimit(1, createSparkPlan(spark, query)))
+        assert(result.executeCollect().map(_.getInt(0)).toSeq == expected)
+        val projects = result.collect { case p: CometProjectExec => p }
+        assert(projects.size == 3, result.treeString)
+        assert(projects(0).child eq projects(1))
+        assert(projects(1).child eq projects(2))
+        assert(projects(2).child.asInstanceOf[CometLocalLimitExec].limit == 1)
+        assert(
+          result.collect { case l: CometLocalLimitExec => l }.size == expectedLimits,
+          result.treeString)
+
+        // AQE may wrap the capped projections in a newly planned limit.
+        val repeated = applyCometExecRule(makeLimit(1, projects.head))
+        val again = repeated.collectFirst { case p: CometProjectExec => p }.get
+        assert(again.nativeOp eq projects.head.nativeOp)
+        assert(again.collect { case cap: CometLocalLimitExec => cap }.size == 1)
+      }
+    }
+  }
+
   test("global limit keeps the offset prefix inside the projection input cap") {
     withSQLConf(
       SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
@@ -1454,6 +1508,16 @@ class CometExecRuleSuite extends CometTestBase {
             assert(bounded.child.isInstanceOf[CometFilterExec])
             assert(bounded.nativeOp.getChildren(0).hasFilter)
           }
+          // A computing projection above takes the cap, so Project -> Filter stays adjacent.
+          val computed =
+            ProjectExec(Seq(Alias(GreaterThan(project.output.head, Literal(0)), "p")()), project)
+          val stacked = applyCometExecRule(LocalLimitExec(1, computed)).collect {
+            case p: CometProjectExec => p
+          }
+          assert(stacked.size == 2)
+          assert(stacked.head.child.asInstanceOf[CometLocalLimitExec].child eq stacked(1))
+          assert(stacked(1).child.isInstanceOf[CometFilterExec])
+          assert(stacked(1).nativeOp.getChildren(0).hasFilter)
         }
       }
     }

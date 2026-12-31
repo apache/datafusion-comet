@@ -53,3 +53,33 @@ SELECT parsed FROM (
   SELECT IF(id = 3L, CAST('bad' AS INT), value) AS parsed
   FROM limit_projection LIMIT 4
 ) q WHERE parsed >= 0
+
+-- Spark keeps two projections when the upper one uses the lower one's cast twice. Both see the
+-- same rows.
+query expect_dispatch(cast)
+SELECT b FROM (
+  SELECT a + a AS b FROM (
+    SELECT IF(id = 1L, CAST('bad' AS INT), value) AS a FROM limit_projection
+  ) LIMIT 1
+) q WHERE b >= 0
+
+query expect_error_class(CAST_INVALID_INPUT)
+SELECT b FROM (
+  SELECT a + a AS b FROM (
+    SELECT IF(id = 1L, CAST('bad' AS INT), value) AS a FROM limit_projection
+  ) LIMIT 2
+) q WHERE b >= 0
+
+-- The upper projection only selects columns, so only the lower one can fail.
+query expect_dispatch(cast)
+SELECT a, b FROM (
+  SELECT a, a AS b FROM (
+    SELECT IF(id = 1L, CAST('bad' AS INT), value) AS a FROM limit_projection
+  ) LIMIT 1
+) q WHERE b >= 0
+
+-- The same two projections under a root LIMIT, on the collect path.
+query expect_dispatch(cast)
+SELECT a + a AS b FROM (
+  SELECT IF(id = 1L, CAST('bad' AS INT), value) AS a FROM limit_projection
+) LIMIT 1
