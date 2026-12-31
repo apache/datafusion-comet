@@ -19,72 +19,50 @@
 
 package org.apache.comet.lance
 
-import org.apache.spark.internal.Logging
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 
-import org.apache.comet.{CometConf, NativeBase}
 import org.apache.comet.CometSparkSessionExtensions.withFallbackReason
-import org.apache.comet.rules.CometScanContrib
+import org.apache.comet.ConfigEntry
+import org.apache.comet.rules.CometNativeScanContrib
 import org.apache.comet.serde.operator.CometLanceNativeScan
 
 /**
- * `CometScanContrib` implementation for Lance V2 scans.
+ * `CometNativeScanContrib` implementation for Lance V2 scans.
  *
  * The class is loaded through `ServiceLoader` from the optional lance Maven profile. The
  * connector is provided by the Spark application.
  */
-class LanceScanRuleExtension extends CometScanContrib with Logging {
+class LanceScanRuleExtension extends CometNativeScanContrib {
 
-  private val LanceScanClassName = "org.lance.spark.read.LanceScan"
+  override protected def enabledConfig: ConfigEntry[Boolean] = LanceScanConf.enabled
 
-  override def tryTransformV2(scanExec: BatchScanExec): Option[SparkPlan] = {
-    if (scanExec.scan.getClass.getName != LanceScanClassName) {
-      return None
+  override protected def scanTypeUrl(scan: BatchScanExec): Option[String] =
+    if (scan.scan.getClass.getName == "org.lance.spark.read.LanceScan") {
+      Some(CometLanceNativeScan.LanceScanTypeUrl)
+    } else {
+      None
     }
 
-    Some(tryCreateNativeScan(scanExec).getOrElse(scanExec))
-  }
-
-  private def tryCreateNativeScan(scanExec: BatchScanExec): Option[SparkPlan] = {
-    if (!LanceScanConf.enabled.get(scanExec.conf)) {
-      withFallbackReason(
-        scanExec,
-        s"Native Lance scan disabled because ${LanceScanConf.enabled.key} " +
-          "is not enabled")
-      return None
-    }
-
-    if (!CometConf.COMET_EXEC_ENABLED.get(scanExec.conf)) {
-      withFallbackReason(
-        scanExec,
-        s"Native Lance scan disabled because ${CometConf.COMET_EXEC_ENABLED.key} is not enabled")
-      return None
-    }
-
-    if (!NativeBase.isFeatureEnabled("lance-reader")) {
-      withFallbackReason(scanExec, "The loaded libcomet does not provide the native Lance reader")
-      return None
-    }
-
+  override protected def transform(scanExec: BatchScanExec): SparkPlan = {
     if (scanExec.runtimeFilters.nonEmpty) {
-      withFallbackReason(scanExec, "Native Lance scan does not support Spark runtime filters")
-      return None
+      return withFallbackReason(
+        scanExec,
+        "Native Lance scan does not support Spark runtime filters")
     }
 
     if (scanExec.keyGroupedPartitioning.nonEmpty || scanExec.outputOrdering.nonEmpty) {
-      withFallbackReason(scanExec, "Native Lance scan cannot preserve grouped or ordered output")
-      return None
+      return withFallbackReason(
+        scanExec,
+        "Native Lance scan cannot preserve grouped or ordered output")
     }
 
     CometLanceNativeScan.readPlan(scanExec) match {
       case Right(plan) =>
         val marker = LanceScanExec(scanExec, plan)
         scanExec.logicalLink.foreach(marker.setLogicalLink)
-        Some(marker)
-      case Left(reason) =>
-        withFallbackReason(scanExec, reason)
-        None
+        marker
+      case Left(reason) => withFallbackReason(scanExec, reason)
     }
   }
 }

@@ -27,7 +27,8 @@ import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
 import org.apache.spark.sql.execution.datasources.HadoopFsRelation
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 
-import org.apache.comet.{CometConf, ContribServices}
+import org.apache.comet.{CometConf, ConfigEntry, ContribServices, NativeBase}
+import org.apache.comet.CometSparkSessionExtensions.withFallbackReason
 import org.apache.comet.serde.CometOperatorSerde
 
 /**
@@ -79,6 +80,33 @@ trait CometScanContrib {
    * ownership contract above.
    */
   def tryTransformV2(scanExec: BatchScanExec): Option[SparkPlan] = None
+}
+
+/**
+ * V2 scans backed by a linked NativeScanProvider. Check for the reader before planning input
+ * partitions. A missing reader keeps the original Spark scan and its fallback reason.
+ */
+trait CometNativeScanContrib extends CometScanContrib {
+
+  /** The exact ContribScan type URL, or None for a scan owned by another connector. */
+  protected def scanTypeUrl(scan: BatchScanExec): Option[String]
+
+  protected def enabledConfig: ConfigEntry[Boolean]
+
+  protected def transform(scan: BatchScanExec): SparkPlan
+
+  final override def tryTransformV2(scanExec: BatchScanExec): Option[SparkPlan] =
+    scanTypeUrl(scanExec).map { url =>
+      if (!enabledConfig.get(scanExec.conf)) {
+        withFallbackReason(scanExec, s"${enabledConfig.key} is not enabled")
+      } else if (!CometConf.COMET_EXEC_ENABLED.get(scanExec.conf)) {
+        withFallbackReason(scanExec, s"${CometConf.COMET_EXEC_ENABLED.key} is not enabled")
+      } else if (!NativeBase.supportsNativeScan(url)) {
+        withFallbackReason(scanExec, s"The loaded libcomet has no scan provider for $url")
+      } else {
+        transform(scanExec)
+      }
+    }
 }
 
 object CometScanContrib extends Logging {
