@@ -399,6 +399,7 @@ class CometMultiStoreScanSuite extends CometTestBase with AdaptiveSparkPlanHelpe
             scan
         }
         assert(scans.size == 1, s"expected one native scan of dpp_fact:\n$plan")
+        scans.head.ensureSubqueriesResolved()
         val files = scans.head.perPartitionFilePaths.toSeq
         val allFiles = files.flatten
         assert(allFiles.forall(!_.contains("p=c")), s"p = 'c' was not pruned: $files")
