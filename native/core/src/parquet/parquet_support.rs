@@ -213,7 +213,8 @@ fn parquet_convert_array(
     to_type: &DataType,
     parquet_options: &SparkParquetOptions,
 ) -> DataFusionResult<ArrayRef> {
-    parquet_convert_array_impl(array, to_type, parquet_options, None, false).map(|(array, _)| array)
+    parquet_convert_array_impl(array, to_type, parquet_options, None, None, false)
+        .map(|(array, _)| array)
 }
 
 /// Binary sources handled by the Parquet string decoder, including dictionary values.
@@ -229,17 +230,19 @@ pub(crate) fn is_binary_string_source(data_type: &DataType) -> bool {
 // The boolean records whether any requested leaf exists in the file schema, independent
 // of the values' nullness. Spark propagates missing children through nested containers.
 // `in_map_key` is set below a map's key field, where a BINARY value read as a string keeps its
-// bytes instead of being decoded; see the `Binary` arm.
+// bytes instead of being decoded; see the `Binary` arm. `struct_ancestor_nulls` holds the nulls
+// of the enclosing structs, up to the nearest list or map; see `parquet_convert_struct_to_struct`.
 fn parquet_convert_array_impl(
     array: ArrayRef,
     to_type: &DataType,
     parquet_options: &SparkParquetOptions,
     parent_nulls: Option<&NullBuffer>,
+    struct_ancestor_nulls: Option<&NullBuffer>,
     in_map_key: bool,
 ) -> DataFusionResult<(ArrayRef, bool)> {
     use DataType::*;
     let from_type = array.data_type();
-    // Only checked millis-to-micros casts consume ancestor visibility. In particular,
+    // Only checked millis-to-micros casts consume `parent_nulls`. In particular,
     // unchanged array/map siblings must not expand a mask over their backing values.
     let checked_timestamp_overflow = parquet_options.checked_timestamp_overflow
         && has_timestamp_unit(from_type, TimeUnit::Millisecond)
@@ -258,6 +261,7 @@ fn parquet_convert_array_impl(
             to_type,
             parquet_options,
             visible.as_ref(),
+            struct_ancestor_nulls,
             in_map_key,
         ),
         (
@@ -276,6 +280,7 @@ fn parquet_convert_array_impl(
                 to_inner_type.data_type(),
                 parquet_options,
                 child_visibility.as_ref(),
+                None,
                 in_map_key,
             )?;
             if !field_overlap && parquet_options.return_null_struct_if_all_fields_missing {
@@ -404,6 +409,7 @@ fn parquet_convert_array_impl(
                 referenced_dictionary_values(dictionary)?,
                 to_type,
                 parquet_options,
+                None,
                 None,
                 in_map_key,
             )?;
@@ -563,18 +569,26 @@ pub(crate) fn match_struct_fields(
 
 /// Cast between struct types based on logic in
 /// `org.apache.spark.sql.catalyst.expressions.Cast#castStruct`.
+///
+/// A required child can hold a null that only an ancestor masks, such as the `value` of a Variant
+/// that iceberg-rust unshreds under a null parent. Arrow checks a struct's required children
+/// against that struct's own nulls, so each rebuilt struct also takes its ancestors' nulls, which
+/// hides only rows Spark already reads as NULL. Lists and maps don't pass theirs on, because
+/// their values can lie outside every slice and a required element must stay non-null.
 fn parquet_convert_struct_to_struct(
     array: &StructArray,
     from_type: &DataType,
     to_type: &DataType,
     parquet_options: &SparkParquetOptions,
     parent_nulls: Option<&NullBuffer>,
+    ancestor_nulls: Option<&NullBuffer>,
     in_map_key: bool,
 ) -> DataFusionResult<(ArrayRef, bool)> {
     match (from_type, to_type) {
         (DataType::Struct(from_fields), DataType::Struct(to_fields)) => {
             let from_indices =
                 match_struct_fields(from_fields, to_fields, parquet_options)?.into_owned();
+            let nulls_with_ancestors = NullBuffer::union(array.nulls(), ancestor_nulls);
 
             let mut field_overlap = false;
             let mut cast_fields: Vec<ArrayRef> = Vec::with_capacity(to_fields.len());
@@ -585,6 +599,7 @@ fn parquet_convert_struct_to_struct(
                         to_field.data_type(),
                         parquet_options,
                         parent_nulls,
+                        nulls_with_ancestors.as_ref(),
                         in_map_key,
                     )?;
                     cast_fields.push(converted);
@@ -605,7 +620,7 @@ fn parquet_convert_struct_to_struct(
                 if !field_overlap && parquet_options.return_null_struct_if_all_fields_missing {
                     Some(NullBuffer::new_null(array.len()))
                 } else {
-                    array.nulls().cloned()
+                    nulls_with_ancestors
                 };
 
             Ok((
@@ -647,6 +662,7 @@ fn parquet_convert_map_to_map(
                 key_field.data_type(),
                 parquet_options,
                 child_visibility.as_ref(),
+                None,
                 true,
             )?;
             let (value_array, value_overlap) = parquet_convert_array_impl(
@@ -654,6 +670,7 @@ fn parquet_convert_map_to_map(
                 value_field.data_type(),
                 parquet_options,
                 child_visibility.as_ref(),
+                None,
                 in_map_key,
             )?;
             let field_overlap = key_overlap || value_overlap;
@@ -2322,6 +2339,85 @@ mod tests {
             .map(|(url, path, _)| (url, path))
     }
 
+    /// iceberg-rust unshreds a Variant under a null parent by appending a null `value`, then
+    /// restores the Variant struct's own all-valid mask, so only an ancestor hides that null.
+    #[test]
+    fn convert_required_variant_under_null_ancestor() {
+        use crate::parquet::parquet_support::{spark_parquet_convert, SparkParquetOptions};
+        use arrow::array::{Array, ArrayRef, AsArray, BinaryArray, StructArray};
+        use arrow::buffer::NullBuffer;
+        use arrow::datatypes::{DataType, Field, Fields};
+        use datafusion::physical_plan::ColumnarValue;
+        use datafusion_comet_spark_expr::EvalMode;
+        use std::sync::Arc;
+
+        let empty_metadata: &[u8] = &[0x01, 0x00, 0x00];
+        let int8_seven: &[u8] = &[0x0C, 0x07];
+        let iceberg_variant = Fields::from(vec![
+            Field::new("metadata", DataType::Binary, false),
+            Field::new("value", DataType::Binary, true),
+        ]);
+        let spark_variant = DataType::Struct(Fields::from(vec![
+            Field::new("value", DataType::Binary, false),
+            Field::new("metadata", DataType::Binary, false),
+        ]));
+        let payload: ArrayRef = Arc::new(StructArray::new(
+            iceberg_variant,
+            vec![
+                Arc::new(BinaryArray::from(vec![empty_metadata, empty_metadata])),
+                Arc::new(BinaryArray::from(vec![Some(int8_seven), None])),
+            ],
+            None,
+        ));
+        let required_struct = |name: &str, child: ArrayRef, nulls: Option<NullBuffer>| {
+            let field = Field::new(name, child.data_type().clone(), false);
+            Arc::new(StructArray::new(
+                Fields::from(vec![field]),
+                vec![child],
+                nulls,
+            )) as ArrayRef
+        };
+        let wrap = |name: &str, child: DataType| {
+            DataType::Struct(Fields::from(vec![Field::new(name, child, false)]))
+        };
+        let null_second_row = || Some(NullBuffer::from(vec![true, false]));
+
+        // `nested.payload`, and `nested.inner.payload` with a required struct in between.
+        let cases = [
+            (
+                required_struct("payload", Arc::clone(&payload), null_second_row()),
+                wrap("payload", spark_variant.clone()),
+            ),
+            (
+                required_struct(
+                    "inner",
+                    required_struct("payload", Arc::clone(&payload), None),
+                    null_second_row(),
+                ),
+                wrap("inner", wrap("payload", spark_variant.clone())),
+            ),
+        ];
+        for (nested, to_type) in cases {
+            let converted = spark_parquet_convert(
+                ColumnarValue::Array(nested),
+                &to_type,
+                &SparkParquetOptions::new(EvalMode::Legacy, "UTC"),
+            )
+            .unwrap();
+            let ColumnarValue::Array(converted) = converted else {
+                panic!("expected an array");
+            };
+            assert!(converted.is_valid(0));
+            assert!(converted.is_null(1));
+            let mut variant = converted.as_struct().column(0).as_struct();
+            while variant.column_names() != ["value", "metadata"] {
+                variant = variant.column(0).as_struct();
+            }
+            assert!(variant.is_valid(0));
+            assert_eq!(variant.column(0).as_binary::<i32>().value(0), int8_seven);
+        }
+    }
+
     /// A conversion the schema adapter should have rejected must surface as an error, never
     /// as a mismatched child array that `StructArray::new` panics on (#5671).
     #[test]
@@ -2374,7 +2470,7 @@ mod tests {
             .collect();
 
         assert_eq!(
-            rewritten, " \"#<>?`{}",
+            rewritten, " \"#<>?^`{}",
             "the ASCII characters `url` rewrites inside a path changed; update \
              NativeWriteUtils.nativeUrlEscapedAscii and its tests to match"
         );

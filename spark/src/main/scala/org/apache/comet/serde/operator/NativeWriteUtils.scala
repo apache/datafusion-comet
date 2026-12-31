@@ -77,18 +77,18 @@ object NativeWriteUtils {
   /**
    * ASCII characters the native URL parser rewrites inside a path. Determined against the locked
    * `url` 2.5 crate by parsing `hdfs://ns/pre<c>post/output` for every printable ASCII `c` and
-   * comparing `url.path()` with the input: these nine are rewritten and the rest survive,
-   * including `%`, `[`, `\`, `]`, `^` and `|`. Control characters and DEL are handled separately
-   * in [[needsNativeUrlEscaping]] rather than listed here.
+   * comparing `url.path()` with the input: these ten are rewritten and the rest survive,
+   * including `%`, `[`, `\`, `]` and `|`. Control characters and DEL are handled separately in
+   * [[needsNativeUrlEscaping]] rather than listed here.
    *
    * `native/core/src/parquet/parquet_support.rs` has a `url_path_rewritten_characters` test that
    * fails if a `url` upgrade changes this set, so the two cannot drift apart silently.
    *
-   * `?` and `#` are the worst of the nine: they are not escaped but treated as delimiters, so the
+   * `?` and `#` are the worst of the ten: they are not escaped but treated as delimiters, so the
    * native path is *truncated* there rather than merely spelled differently.
    */
   private val nativeUrlEscapedAscii: Set[Char] =
-    Set(' ', '"', '#', '<', '>', '?', '`', '{', '}')
+    Set(' ', '"', '#', '<', '>', '?', '^', '`', '{', '}')
 
   /**
    * Whether the native URL parser would rewrite `s`, so that the name it creates on HDFS differs

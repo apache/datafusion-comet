@@ -100,8 +100,8 @@ For every gate change:
 ## 3. Output Parity with iceberg-java
 
 For a change to the native writer, the metadata rebuild, or the pin, ask what iceberg-java writes
-for the same input, and check it at the pinned Iceberg versions (1.5.2, 1.8.1, 1.10.0, 1.11.0), not
-only the latest.
+for the same input, and check it at every Iceberg version that `spark/pom.xml` and the Iceberg jobs in
+`.github/workflows/ci.yml` test, not only the latest.
 
 - [ ] **Logical content and manifest metadata match**: rows, partition values, record counts,
       metrics, spec id, sort order id. A difference here is a bug or a gate rule, never a new
@@ -124,9 +124,9 @@ only the latest.
       `iceberg_funcs/temporal.rs` that key the sort in front of a clustered write, and those follow
       iceberg-java's `DateTimeUtil`, including its pre-1970 rounding. A change that moves one of
       these transforms back to iceberg-rust, or that makes the kernels read the column's timezone
-      label, breaks that agreement. iceberg-rust's `years` and `months` follow the label
-      ([apache/iceberg-rust#3142](https://github.com/apache/iceberg-rust/issues/3142)). Ask for a
-      test in a non-UTC session for a change here. "Partition values" in the Writes section of the user-guide `iceberg.md` lists
+      label, breaks that agreement. iceberg-rust's `years` and `months` return NULL past `chrono`'s
+      calendar, and all four of its time transforms place some pre-epoch timestamps differently
+      from iceberg-java. Ask for a test in a non-UTC session for a change here. "Partition values" in the Writes section of the user-guide `iceberg.md` lists
       where iceberg-rust differs, and `timezones.md` covers how Comet labels timestamps.
 - [ ] **Partition paths use the Java renderers.** Directory names come from
       `CometLocationGenerator` / `partition_to_path` in `iceberg_partition_path.rs`, which follow
