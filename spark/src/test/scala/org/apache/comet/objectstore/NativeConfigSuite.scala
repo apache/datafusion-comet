@@ -877,7 +877,13 @@ class NativeConfigSuite extends AnyFunSuite with Matchers {
 
   test("redactLocations - shows each location in free text as displayLocation does") {
     NativeConfig.redactLocations(null) shouldBe null
-    val plain = Seq("", "no location here", "at 10:30, ratio 3:1", "a :// b", "open s3:// failed")
+    val plain = Seq(
+      "",
+      "no location here",
+      "at 10:30, ratio 3:1",
+      "a :// b",
+      "open s3:// failed",
+      "open \"s3://\", failed")
     plain.foreach(text => NativeConfig.redactLocations(text) shouldBe text)
 
     val cases = Seq(
@@ -887,7 +893,7 @@ class NativeConfigSuite extends AnyFunSuite with Matchers {
         "copy s3://***@a/k to gs://***@b/k",
       "https://host/p?sig=TOKEN" -> "https://host/p",
       "S3A://alice:SECRET@bucket/k" -> "S3A://***@bucket/k",
-      // The token runs to whitespace or a quote, so punctuation after it stays in the path.
+      // The token runs to whitespace, so punctuation after it stays in the path.
       "(s3://alice:SECRET@bucket/k), next" -> "(s3://***@bucket/k), next",
       "s3a://alice:SECRET@bucket/k: No such file" -> "s3a://***@bucket/k: No such file",
       "cannot read s3a://alice:SECRET@bucket/k." -> "cannot read s3a://***@bucket/k.",
@@ -912,7 +918,40 @@ class NativeConfigSuite extends AnyFunSuite with Matchers {
       "s3://***@bucket/my file?sig=TOKEN"
   }
 
-  test("redactLocations - a long run of scheme characters takes linear time") {
+  test("redactLocations - a quote inside a location does not end it") {
+    val inside = Seq("'", "\"", "`").flatMap { q =>
+      // `URI` accepts only the single quote.
+      def shown(parsed: String): String = if (q == "'") parsed else "s3://<unparseable>"
+      Seq(
+        s"Failed to open s3://alice:SEC${q}RET@bucket/k for read" ->
+          s"Failed to open ${shown("s3://***@bucket/k")} for read",
+        s"s3://bucket/it${q}s/m.json?sig=TOKEN" -> shown("s3://bucket/it's/m.json"),
+        s"s3://bucket/k?a=${q}b&sig=TOKEN" -> shown("s3://bucket/k"),
+        s"${q}s3://alice:SEC${q}RET@bucket/k$q" -> s"$q${shown("s3://***@bucket/k")}$q",
+        // Two locations with no whitespace between them are read as one.
+        s"${q}s3://a/k?sig=TOKEN$q,${q}s3://alice:SECRET@b/k$q" -> s"${q}s3://<unparseable>$q")
+    }
+    val closed = for (q <- Seq("'", "\"", "`"); tail <- Seq("", ",", ").", "]}:;")) yield {
+      s"read ${q}s3://alice:SECRET@bucket/k?sig=TOKEN$q$tail now" ->
+        s"read ${q}s3://***@bucket/k$q$tail now"
+    }
+    val notClosed = Seq(
+      "'s3://alice:SEC'RET@bucket/k" -> "'s3://***@bucket/k",
+      "'s3://alice:SECRET@bucket/k\"" -> "'s3://<unparseable>",
+      "\"s3://bucket/k\"?sig=TOKEN" -> "\"s3://<unparseable>",
+      "s3://alice:SECRET@bucket/k'" -> "s3://***@bucket/k'",
+      "'s3://alice:SECRET@bucket/k)." -> "'s3://***@bucket/k).")
+    for ((text, shown) <- inside ++ closed ++ notClosed) {
+      val redacted = NativeConfig.redactLocations(text)
+      withClue(s"$text: ") {
+        Seq("alice", "SEC", "RET", "TOKEN").foreach(marker => redacted should not include marker)
+        redacted shouldBe shown
+        NativeConfig.redactLocations(redacted) shouldBe redacted
+      }
+    }
+  }
+
+  test("redactLocations - long runs of scheme characters or punctuation take linear time") {
     val letters = "a" * 200000
     val digits = "1" * 200000
     failAfter(Span(30, Seconds)) {
@@ -922,6 +961,13 @@ class NativeConfigSuite extends AnyFunSuite with Matchers {
       NativeConfig.redactLocations(s"$digits://x s3://alice:SECRET@b/k") shouldBe
         s"$digits://x s3://***@b/k"
       NativeConfig.redactLocations(s"$letters://alice:SECRET@b/k") shouldBe s"$letters://***@b/k"
+      val dots = "." * 200000
+      Seq("'", "").foreach { closing =>
+        NativeConfig.redactLocations(s"'s3://alice:SECRET@b/k$closing$dots") shouldBe
+          s"'s3://***@b/k$closing$dots"
+      }
+      NativeConfig.redactLocations("'s3://alice:SECRET@b/k', " * 20000) shouldBe
+        "'s3://***@b/k', " * 20000
     }
   }
 

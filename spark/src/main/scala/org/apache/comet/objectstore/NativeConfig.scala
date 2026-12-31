@@ -207,18 +207,25 @@ object NativeConfig {
     (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
       c == '+' || c == '.' || c == '-'
 
-  // The characters that end a location in free text: whitespace as `\s` matches it, and quotes.
-  private val locationEnds = " \t\n\u000B\f\r\"'`"
+  // The characters that end a location in free text: whitespace as `\s` matches it.
+  private val locationEnds = " \t\n\u000B\f\r"
+
+  private val quotes = "\"'`"
+
+  // What may follow the closing quote of a location.
+  private val closingPunctuation = ".,:;)]}"
 
   /**
    * `text` with each `scheme://` location in it shown by [[displayLocation]], for an exception
-   * message that may quote one. A location runs to the next whitespace or quote, so a `)`, `,` or
-   * `:` after it stays in its path, and one in its user info does not end it early. Null gives
-   * null.
+   * message that may quote one. A location runs to the next whitespace, so a quote, `)`, `,` or
+   * `:` in it does not end it early, and one after it is read as part of it. The exception is a
+   * location right after a quote: when the same quote ends it, with only closing punctuation
+   * after, that quote and punctuation are copied as they are. Quoted locations with no whitespace
+   * between them are read as one. Null gives null.
    *
-   * A location holding unencoded whitespace or a quote is cut there, and the rest of it is not
-   * redacted. Text without `scheme://`, such as Hadoop's `Relative path in absolute URI: ...`,
-   * passes through, and credentials in `;` parameters are not recognized.
+   * A location holding unencoded whitespace is cut there, and the rest of it is not redacted.
+   * Text without `scheme://`, such as Hadoop's `Relative path in absolute URI: ...`, passes
+   * through, and credentials in `;` parameters are not recognized.
    */
   private[apache] def redactLocations(text: String): String = {
     var separator = if (text == null) -1 else text.indexOf("://")
@@ -238,6 +245,12 @@ object NativeConfig {
         } else {
           var end = separator + 3
           while (end < text.length && locationEnds.indexOf(text.charAt(end).toInt) < 0) end += 1
+          if (start > 0 && quotes.indexOf(text.charAt(start - 1).toInt) >= 0) {
+            // The `/` before the location's first character stops this scan.
+            var last = end - 1
+            while (closingPunctuation.indexOf(text.charAt(last).toInt) >= 0) last -= 1
+            if (text.charAt(last) == text.charAt(start - 1)) end = last
+          }
           // A bare `scheme://` names no location, so it stays as written.
           if (end > separator + 3) {
             shown.append(text, copied, start).append(displayLocation(text.substring(start, end)))
