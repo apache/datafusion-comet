@@ -167,6 +167,19 @@ files all store each column with the table's type, set
 - S3-compatible storage (AWS S3, MinIO)
 - Google Cloud Storage (`gs`) and Alibaba Cloud OSS (`oss`)
 - HDFS (`hdfs`), experimental (see [HDFS](#hdfs))
+- Azure Data Lake Storage Gen2 (`abfs`, `abfss`) reads, experimental, for tables on `HadoopFileIO`.
+  The account and container come from each file's `abfs[s]://<container>@<account>.dfs.<suffix>/...`
+  URI, so OneLake and sovereign-cloud hosts work. Authentication is what Hadoop's ABFS
+  configuration resolves for the table's account, read from the Hadoop configuration of the
+  table's own FileIO (so `spark.sql.catalog.<catalog>.hadoop.fs.azure.*` settings apply), and
+  translated to iceberg-rust's `adls.*` properties: a shared account key (`fs.azure.account.key`),
+  a fixed SAS token (`fs.azure.sas.fixed.token`) or OAuth client credentials
+  (`ClientCredsTokenProvider`). These fall back to Spark: other mechanisms (managed identity,
+  workload identity, custom token providers); an `ADLSFileIO` table whose properties use Iceberg
+  Java's own keys (`adls.sas-token.<account>`, `adls.connection-string.<account>`,
+  `adls.auth.shared-key.account.*`), which the native reader does not read; a location with a
+  password in its user info; and a scan whose data or delete files sit in another container or
+  account than the table metadata. Writes are not supported.
 
 ### REST Catalog
 

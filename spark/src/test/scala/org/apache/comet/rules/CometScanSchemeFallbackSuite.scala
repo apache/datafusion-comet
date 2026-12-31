@@ -145,7 +145,8 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
     // The lazy sets must be what the JNI probe answers, not an empty set from a load that ran
     // before the library was ready. `oss` is read-only (no `oss.*` property forwarding for
     // writes) and `memory` is write-only (a fresh in-process store per FileIO, so a read finds
-    // nothing); the Azure schemes and `gcs` have no storage factory arm at all.
+    // nothing); `abfs`/`abfss` are read-only (the write path has not been tried against ADLS
+    // Gen2); `wasb`, `wasbs` and `gcs` have no storage factory arm at all.
     assume(NativeBase.isLoaded, "Comet native library not loaded")
     val read = IcebergStorageSchemes.read
     val write = IcebergStorageSchemes.write
@@ -167,7 +168,13 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
     assert(
       !read.contains("memory"),
       s"memory must not be in the native read schemes ${read.toSeq.sorted}")
-    Seq("abfs", "abfss", "wasb", "wasbs", "gcs").foreach { scheme =>
+    Seq("abfs", "abfss").foreach { scheme =>
+      assert(read.contains(scheme), s"$scheme must be in the native read schemes ${read.toSeq}")
+      assert(
+        !write.contains(scheme),
+        s"$scheme must not be in the native write schemes ${write.toSeq.sorted}")
+    }
+    Seq("wasb", "wasbs", "gcs").foreach { scheme =>
       assert(
         !read.contains(scheme),
         s"$scheme must not be in the native read schemes ${read.toSeq.sorted}")
@@ -180,8 +187,8 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
   test("iceberg gate: builtin allowlist admitted, unbuildable schemes rejected") {
     // The Iceberg gate is the allowlist the native storage factory publishes over JNI. Narrower
     // than the Parquet gate: object_store recognizes http and the Azure schemes, but the native
-    // Iceberg storage factory has no arm for them, so reject up-front rather than fail at
-    // execution. `memory` is write-only (a fresh in-process store per FileIO holds no table), and
+    // Iceberg storage factory has no arm for http or wasb[s], so reject up-front rather than fail
+    // at execution (abfs and abfss do have one, for reads). `memory` is write-only (a fresh in-process store per FileIO holds no table), and
     // the built-in set matches verbatim because native opens a location by its raw scheme.
     Seq(
       "file:///tmp/key.parquet",
@@ -189,7 +196,9 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
       "s3a://bucket/key.parquet",
       "gs://bucket/key.parquet",
       "oss://bucket/key.parquet",
-      "hdfs://nn:8020/key.parquet").foreach { u =>
+      "hdfs://nn:8020/key.parquet",
+      "abfs://container@acct.dfs.core.windows.net/key.parquet",
+      "abfss://container@acct.dfs.core.windows.net/key.parquet").foreach { u =>
       assert(
         CometScanRule.isIcebergReadableScheme(new URI(u), Set.empty),
         s"$u must be iceberg-readable; icebergReadableSchemes has regressed")
@@ -200,8 +209,7 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
       "File:///tmp/key.parquet",
       "http://bucket.example.com/key.parquet",
       "https://bucket.example.com/key.parquet",
-      "abfs://container@acct/key.parquet",
-      "abfss://container@acct/key.parquet",
+      "ABFSS://container@acct/key.parquet",
       "wasb://container@acct/key.parquet",
       "wasbs://container@acct/key.parquet").foreach { u =>
       assert(
@@ -1090,6 +1098,50 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
         reasons.exists(_.contains("cannot authenticate to HDFS with delegation tokens")),
         s"expected the Kerberos fall-back reason for $location, got: $reasons")
     }
+  }
+
+  private def abfsReason(metadata: String, dataAuthorities: String*): Option[String] =
+    CometScanRule.abfsAuthorityReason(new URI(metadata), dataAuthorities.toSet)
+
+  private val abfsMetadata = "abfs://c@acct.dfs.core.windows.net/wh/db/t/metadata/v1.json"
+
+  test("ABFS authority gate: one container and account passes") {
+    assert(abfsReason(abfsMetadata, "c@acct.dfs.core.windows.net").isEmpty)
+    assert(abfsReason(abfsMetadata).isEmpty)
+  }
+
+  test("ABFS authority gate: a data or delete file in another container or account declines") {
+    val otherContainer = abfsReason(abfsMetadata, "d@acct.dfs.core.windows.net")
+    assert(otherContainer.exists(_.contains("'d@acct.dfs.core.windows.net'")), otherContainer)
+    val otherAccount = abfsReason(abfsMetadata, "c@other.dfs.core.windows.net")
+    assert(otherAccount.exists(_.contains("other.dfs.core.windows.net")), otherAccount)
+    // One matching and one foreign file still declines, naming only the foreign one.
+    val mixed =
+      abfsReason(abfsMetadata, "c@acct.dfs.core.windows.net", "d@acct.dfs.core.windows.net")
+    assert(
+      mixed.exists(r =>
+        r.contains("from 'd@acct") && !r.contains("'d@acct.dfs.core.windows.net', 'c@")),
+      mixed)
+  }
+
+  test("ABFS authority gate: a password in any location's user info declines, unprinted") {
+    // Hadoop reads the container as `c:pw`, iceberg-rust as `c`, so they would read different
+    // containers even though a password-stripped comparison says they match.
+    val inData = abfsReason(abfsMetadata, "c:s3cret@acct.dfs.core.windows.net")
+    val inMetadata = abfsReason(
+      "abfs://c:s3cret@acct.dfs.core.windows.net/wh/t/metadata/v1.json",
+      "c:s3cret@acct.dfs.core.windows.net")
+    for (reason <- Seq(inData, inMetadata)) {
+      assert(reason.exists(_.contains("password")), reason)
+      assert(!reason.exists(_.contains("s3cret")), reason)
+    }
+  }
+
+  test("ABFS authority gate: other storage is left to the storage-family gate") {
+    assert(abfsReason("s3://bucket/wh/t/metadata/v1.json").isEmpty)
+    assert(abfsReason("file:/tmp/wh/t/metadata/v1.json").isEmpty)
+    // An ABFS data file under non-ABFS metadata is not this gate's decision.
+    assert(abfsReason("s3://bucket/wh/t/metadata/v1.json", "c@acct.dfs.core.windows.net").isEmpty)
   }
 }
 

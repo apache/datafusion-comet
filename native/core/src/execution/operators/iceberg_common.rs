@@ -82,6 +82,7 @@ pub(crate) fn storage_factory_for(
         "memory" => Ok((Arc::new(OpenDalStorageFactory::Memory), true)),
         "gs" => Ok((Arc::new(OpenDalStorageFactory::Gcs), true)),
         "oss" => Ok((Arc::new(OpenDalStorageFactory::Oss), true)),
+        "abfs" | "abfss" => Ok((Arc::new(OpenDalStorageFactory::Azdls), true)),
         "hdfs" => Ok((Arc::new(OpenDalStorageFactory::HdfsNative), true)),
         // s3, s3a, and any opted-in s3-compliant alias (e.g. blob) route to the S3 backend. Listed
         // last so the built-in backends above stay authoritative even if one of their schemes is
@@ -360,10 +361,10 @@ fn cached_file_io(
 /// mode; the JVM read and write gates load these lists over JNI. `memory` is write-only: an OpenDAL
 /// memory backend is a fresh empty in-process store the write path assembles manifests in, so a
 /// read finds nothing. `oss` is read-only: no `oss.*` property is forwarded and no test covers it.
-/// `hdfs` is read-only: the write path has not been tested against it.
+/// `hdfs`, `abfs` and `abfss` are read-only: the write path has not been tested against them.
 pub(crate) fn builtin_storage_schemes(access_mode: AccessMode) -> &'static [&'static str] {
     match access_mode {
-        AccessMode::Read => &["file", "gs", "hdfs", "oss", "s3", "s3a"],
+        AccessMode::Read => &["abfs", "abfss", "file", "gs", "hdfs", "oss", "s3", "s3a"],
         AccessMode::Write => &["file", "memory", "gs", "s3", "s3a"],
     }
 }
@@ -1277,6 +1278,47 @@ mod tests {
         );
     }
 
+    /// The keys `CometIcebergNativeScan.abfsToIcebergAdlsProperties` derives are the ones
+    /// iceberg-rust's ADLS backend parses.
+    #[test]
+    fn adls_properties_are_parsed_by_the_real_storage() {
+        assert!(STORAGE_PROPERTY_PREFIXES.contains(&"adls."));
+        let config = StorageConfig::from_props(HashMap::from([
+            ("adls.account-name".to_string(), "myaccount".to_string()),
+            ("adls.account-key".to_string(), "a2V5".to_string()),
+            ("adls.tenant-id".to_string(), "tenant-1".to_string()),
+            ("adls.client-id".to_string(), "cid".to_string()),
+            ("adls.client-secret".to_string(), "sec".to_string()),
+            (
+                "adls.authority-host".to_string(),
+                "https://login.microsoftonline.com".to_string(),
+            ),
+            ("adls.sas-token".to_string(), "sv=1&sig=x".to_string()),
+        ]));
+        let storage = OpenDalStorageFactory::Azdls
+            .build(&config)
+            .expect("the ADLS properties the JVM derives are accepted");
+        let json = serde_json::to_value(&*storage).expect("the storage serializes");
+        let field = |name: &str| {
+            json.pointer(&format!("/Azdls/config/{name}"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            field("account_name").as_deref(),
+            Some("myaccount"),
+            "{json}"
+        );
+        assert_eq!(field("tenant_id").as_deref(), Some("tenant-1"), "{json}");
+        assert_eq!(field("client_id").as_deref(), Some("cid"), "{json}");
+        assert_eq!(
+            field("authority_host").as_deref(),
+            Some("https://login.microsoftonline.com"),
+            "{json}"
+        );
+        assert_eq!(field("sas_token").as_deref(), Some("sv=1&sig=x"), "{json}");
+    }
+
     #[test]
     fn memory_scheme_is_writable_but_not_readable() {
         // The write path assembles manifests in a fresh in-process memory store. A read against
@@ -1422,13 +1464,15 @@ mod tests {
         assert!(!builtin_storage_schemes(AccessMode::Write).contains(&"oss"));
         assert!(!builtin_storage_schemes(AccessMode::Read).contains(&"memory"));
         assert!(builtin_storage_schemes(AccessMode::Write).contains(&"memory"));
+        for scheme in ["abfs", "abfss"] {
+            assert!(builtin_storage_schemes(AccessMode::Read).contains(&scheme));
+            assert!(!builtin_storage_schemes(AccessMode::Write).contains(&scheme));
+        }
     }
 
     #[test]
     fn unlisted_schemes_are_rejected_for_both_modes() {
-        let unlisted = [
-            "viewfs", "abfs", "abfss", "wasb", "wasbs", "gcs", "http", "https", "azure",
-        ];
+        let unlisted = ["viewfs", "wasb", "wasbs", "gcs", "http", "https", "azure"];
         for mode in [AccessMode::Read, AccessMode::Write] {
             for scheme in unlisted {
                 let err = factory_result(&format!("{scheme}://bucket/path"), mode).unwrap_err();
