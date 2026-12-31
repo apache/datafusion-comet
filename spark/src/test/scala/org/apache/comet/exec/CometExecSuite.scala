@@ -35,6 +35,7 @@ import org.apache.spark.sql.catalyst.catalog.{BucketSpec, CatalogStatistics, Cat
 import org.apache.spark.sql.catalyst.expressions.{DynamicPruningExpression, Expression, ExpressionInfo, Hex, Literal}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateMode, BloomFilterAggregate, Final}
 import org.apache.spark.sql.catalyst.plans.logical.Expand
+import org.apache.spark.sql.catalyst.plans.physical.SinglePartition
 import org.apache.spark.sql.comet._
 import org.apache.spark.sql.comet.execution.shuffle.{CometColumnarShuffle, CometNativeShuffle, CometShuffleExchangeExec}
 import org.apache.spark.sql.connector.catalog.InMemoryTableCatalog
@@ -2418,6 +2419,35 @@ class CometExecSuite extends CometTestBase {
     }
   }
 
+  test("AQE broadcasts a mixed distinct aggregate after its second shuffle") {
+    withSQLConf(
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+      SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+      SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD.key -> "16384",
+      SQLConf.SHUFFLE_PARTITIONS.key -> "4",
+      CometConf.COMET_SHUFFLE_MODE.key -> "native",
+      CometConf.COMET_CONVERT_FROM_RANGE_ENABLED.key -> "true") {
+      // Each (group, distinct value) is shuffled before the 16 final groups fall below 16 KiB.
+      val df = sql("""
+          |WITH counts AS (
+          |  SELECT id % 16 AS k, count(*) AS n, count(DISTINCT id % 127) AS u
+          |  FROM range(0, 8192, 1, 4) GROUP BY id % 16
+          |)
+          |SELECT p.id, d.n, d.u
+          |FROM range(0, 16, 1, 4) p LEFT JOIN counts d ON p.id = d.k
+          |""".stripMargin)
+      val adaptive = df.queryExecution.executedPlan.asInstanceOf[AdaptiveSparkPlanExec]
+      assert(collect(adaptive.executedPlan) { case b: CometBroadcastHashJoinExec => b }.isEmpty)
+
+      checkAnswer(df, (0L until 16).map(k => Row(k, 512L, 127L)))
+
+      val finalPlan = adaptive.executedPlan
+      assert(
+        collect(finalPlan) { case b: CometBroadcastHashJoinExec => b }.size == 1,
+        finalPlan.treeString)
+    }
+  }
+
   test("CometShuffleExchangeExec logical link should be correct") {
     withTempView("v") {
       spark.sparkContext
@@ -2439,6 +2469,24 @@ class CometExecSuite extends CometTestBase {
           assert(shuffle.logicalLink.isEmpty)
         }
       }
+    }
+  }
+
+  test("Comet shuffle inherits the logical sort below a nested ordered limit") {
+    assume(isSpark40Plus, "InsertSortForLimitAndOffset requires Spark 4.0+")
+    withSQLConf(SQLConf.TOP_K_SORT_FALLBACK_THRESHOLD.key -> "0") {
+      val df =
+        sql("SELECT SUM(id) FROM (SELECT id FROM range(0, 10, 1, 2) ORDER BY id DESC LIMIT 2)")
+      val plan = df.queryExecution.executedPlan
+      val shuffle = collectFirst(plan) {
+        case s: CometShuffleExchangeExec if s.outputPartitioning == SinglePartition => s
+      }.getOrElse(fail(s"Expected a single-partition Comet shuffle:\n${plan.treeString}"))
+      val inheritedTag = SparkPlan.LOGICAL_PLAN_INHERITED_TAG
+      val logicalSort = shuffle.originalPlan
+        .getTagValue(inheritedTag)
+        .getOrElse(fail(s"Expected the shuffle to inherit the local sort:\n${plan.treeString}"))
+      assert(shuffle.getTagValue(SparkPlan.LOGICAL_PLAN_TAG).isEmpty)
+      assert(shuffle.getTagValue(inheritedTag).exists(_ eq logicalSort))
     }
   }
 
@@ -4571,6 +4619,15 @@ class CometExecSuite extends CometTestBase {
         "cast(concat('b', cast(id AS STRING), cast(x AS STRING)) AS BINARY)"),
       array("ARRAY<DOUBLE>", "cast(id AS DOUBLE) / 3 + x"),
       array("ARRAY<BOOLEAN>", "(id + x) % 3 = 0"),
+      array("ARRAY<TINYINT>", "cast(id + x AS TINYINT)"),
+      array("ARRAY<SMALLINT>", "cast(id * 100 - x AS SMALLINT)"),
+      array("ARRAY<DATE>", "date_add(DATE'2024-01-01', cast(id + x AS INT))"),
+      array(
+        "ARRAY<TIMESTAMP_NTZ>",
+        "cast(timestamp_micros(1700000000000000 + id * 1000003 + x) AS TIMESTAMP_NTZ)"),
+      // Spark keeps these decimals in int and long vectors, which Arrow widens.
+      array("ARRAY<DECIMAL(9,2)>", "cast((id * 100 + x) / 100 AS DECIMAL(9,2))"),
+      array("ARRAY<DECIMAL(18,4)>", "cast(id * 1000003 + x AS DECIMAL(18,4))"),
       array(
         "ARRAY<ARRAY<INT>>",
         "if((x + id) % 4 = 3, null, if((x + id) % 4 = 2, cast(array() AS ARRAY<INT>), " +
@@ -4734,6 +4791,167 @@ class CometExecSuite extends CometTestBase {
         val exchanges = collect(shuffled) { case s: CometShuffleExchangeExec => s }
         assert(exchanges.nonEmpty && exchanges.forall(_.shuffleType == CometNativeShuffle), name)
       }
+    }
+  }
+
+  // Boundary values in arrays whose elements are declared not null, for every scalar element
+  // type. An RDD keeps that and a Parquet table written by SQL can't;
+  // spark_to_columnar_scalar_arrays.sql covers the
+  // same values in nullable arrays through the Parquet readers.
+  test("SparkToColumnar converts non-null scalar arrays with boundary values") {
+    val maxDecimal = new java.math.BigDecimal("99999999999999999999.999999999999999999")
+    val columns: Seq[(String, DataType, Seq[Any])] = Seq(
+      ("b", BooleanType, Seq(true, false)),
+      ("i8", ByteType, Seq(Byte.MinValue, 0.toByte, Byte.MaxValue)),
+      ("i16", ShortType, Seq(Short.MinValue, 0.toShort, Short.MaxValue)),
+      ("i32", IntegerType, Seq(Int.MinValue, -1, 0, Int.MaxValue)),
+      ("i64", LongType, Seq(Long.MinValue, -1L, 0L, Long.MaxValue)),
+      (
+        "f32",
+        FloatType,
+        Seq(
+          Float.MinValue,
+          -0.0f,
+          Float.NaN,
+          Float.NegativeInfinity,
+          Float.MinPositiveValue,
+          Float.PositiveInfinity,
+          Float.MaxValue)),
+      (
+        "f64",
+        DoubleType,
+        Seq(
+          Double.MinValue,
+          -0.0,
+          Double.NaN,
+          Double.NegativeInfinity,
+          Double.MinPositiveValue,
+          Double.PositiveInfinity,
+          Double.MaxValue)),
+      (
+        "dec",
+        DecimalType(38, 18),
+        Seq(
+          maxDecimal.negate(),
+          java.math.BigDecimal.ZERO,
+          new java.math.BigDecimal("0.000000000000000001"),
+          maxDecimal)),
+      (
+        "dec9",
+        DecimalType(9, 2),
+        Seq("-9999999.99", "0.01", "9999999.99").map(new java.math.BigDecimal(_))),
+      (
+        "dec18",
+        DecimalType(18, 0),
+        Seq("-999999999999999999", "0", "999999999999999999").map(new java.math.BigDecimal(_))),
+      ("str", StringType, Seq("", "東京", "𝄞", "a\u0000b")),
+      ("bin", BinaryType, Seq(Array.emptyByteArray, Array[Byte](0, -1, 127))),
+      (
+        "d",
+        DateType,
+        Seq(
+          java.sql.Date.valueOf("0001-01-01"),
+          java.sql.Date.valueOf("1970-01-01"),
+          java.sql.Date.valueOf("9999-12-31"))),
+      (
+        "ts",
+        TimestampType,
+        Seq(
+          java.sql.Timestamp.from(java.time.Instant.parse("0001-01-01T00:00:00Z")),
+          java.sql.Timestamp.from(java.time.Instant.parse("1900-01-01T00:00:00Z")),
+          java.sql.Timestamp.from(java.time.Instant.parse("1969-12-31T23:59:59.999999Z")),
+          java.sql.Timestamp.from(java.time.Instant.parse("9999-12-31T23:59:59.999999Z")))),
+      (
+        "ntz",
+        TimestampNTZType,
+        Seq(
+          java.time.LocalDateTime.parse("0001-01-01T00:00:00"),
+          java.time.LocalDateTime.parse("1969-12-31T23:59:59.999999"),
+          java.time.LocalDateTime.parse("9999-12-31T23:59:59.999999"))))
+    val schema = StructType(
+      StructField("id", IntegerType) +:
+        columns.map { case (name, dt, _) =>
+          StructField(name, ArrayType(dt, containsNull = false))
+        } :+
+        StructField("nested", new StructType().add("xs", ArrayType(LongType, false), false)) :+
+        StructField("required", ArrayType(LongType, containsNull = false), nullable = false))
+    val values = columns.map(_._3)
+    def row(id: Int, arrays: Seq[Any], nested: Any, required: Seq[Long]): Row =
+      Row.fromSeq((id +: arrays) ++ Seq(nested, required))
+    val rows = Seq(
+      row(1, values, Row(Seq(1L, 2L)), Seq(Long.MinValue, Long.MaxValue)),
+      row(2, values.map(_ => null), null, Seq.empty),
+      row(3, values.map(_ => Seq.empty), Row(Seq.empty), Seq(0L)),
+      row(4, values.map(_.reverse), Row(Seq(-1L)), Seq.fill(2048)(7L)),
+      row(5, values.map(v => Seq.fill(5000)(v.last)), Row(Seq(9L)), Seq(1L)))
+    def query = spark
+      .createDataFrame(spark.sparkContext.parallelize(rows, 1), schema)
+      .filter("id > 0")
+      .selectExpr(
+        "*",
+        "size(i64) AS n",
+        // Read element values natively, including from the non-null fields.
+        "slice(required, 1, 2) AS r2",
+        "slice(nested.xs, 1, 1) AS x1",
+        "slice(dec, 2, 2) AS dec2",
+        "slice(f64, 1, 3) AS f3",
+        "slice(ts, 1, 2) AS ts2",
+        "slice(str, 2, 2) AS s2")
+    withSQLConf(
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      CometConf.COMET_BATCH_SIZE.key -> "2",
+      CometConf.COMET_SHUFFLE_MODE.key -> "native",
+      CometConf.COMET_CONVERT_FROM_RDD_ENABLED.key -> "true") {
+      val (_, plan) = checkSparkAnswerAndOperator(
+        query,
+        includeClasses = Seq(classOf[CometSparkToColumnarExec], classOf[CometProjectExec]))
+      assertExpressionImpl(plan, native = Seq("size", "slice"), dispatched = Seq.empty)
+      assert(
+        collect(plan) { case c: CometSparkToColumnarExec => c }
+          .exists(_.child.exists(_.isInstanceOf[RDDScanExec])),
+        plan)
+      val (_, shuffled) = checkSparkAnswerAndOperator(
+        query.repartition(2, col("id")),
+        includeClasses = Seq(classOf[CometShuffleExchangeExec]))
+      assert(
+        collect(shuffled) { case e: CometShuffleExchangeExec => e }
+          .forall(_.shuffleType == CometNativeShuffle),
+        shuffled)
+    }
+  }
+
+  test("SparkToColumnar converts non-null array elements for a broadcast build side") {
+    // "converts arrays and maps whose elements and values are not null" runs these kernels
+    // directly and after a shuffle. This covers a converted broadcast build side, including a
+    // non-null array in a struct.
+    val schema = new StructType()
+      .add("id", IntegerType)
+      .add("xs", ArrayType(IntegerType, containsNull = false))
+      .add("st", new StructType().add("ls", ArrayType(LongType, containsNull = false)))
+    val rows = (0 until 20).map(i =>
+      Row(
+        i,
+        if (i % 5 == 4) null else Seq.tabulate(i % 4)(j => i * j),
+        Row(Seq.tabulate(i % 3)(j => Long.MinValue + j))))
+    val kernels =
+      Seq("id", "slice(xs, 1, 2)", "array_insert(xs, 1, -1)", "slice(st.ls, 1, 1)")
+    withSQLConf(
+      CometConf.COMET_CONVERT_FROM_RDD_ENABLED.key -> "true",
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      val df = spark.createDataFrame(spark.sparkContext.parallelize(rows, 2), schema)
+      val fact = spark.range(0, 60).selectExpr("CAST(id % 20 AS INT) AS k")
+      val nativeKernels = Seq("slice", "array_insert")
+      val (_, joined) = checkSparkAnswerAndOperator(
+        fact.join(broadcast(df), col("k") === col("id")).selectExpr(kernels: _*))
+      assertExpressionImpl(joined, native = nativeKernels, dispatched = Seq.empty)
+      val buildSides = collect(joined) { case b: CometBroadcastExchangeExec => b }
+      assert(
+        buildSides.exists(_.exists {
+          case c: CometSparkToColumnarExec => c.exists(_.isInstanceOf[RDDScanExec])
+          case _ => false
+        }),
+        s"expected the converted RDD under the broadcast:\n$joined")
+      assert(collect(joined) { case j: CometBroadcastHashJoinExec => j }.nonEmpty, joined)
     }
   }
 

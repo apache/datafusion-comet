@@ -183,7 +183,7 @@ jobs:
                  'hive/Test/compile' 2>&1 | tee "$log"; then
               exit 0
             fi
-            if ! grep -qE 'could not retrieve sbt|ResolveException|Error downloading|download error|Connection reset' "$log"; then
+            if ! grep -qE 'could not retrieve sbt|download sbt locally|ResolveException|Error downloading|download error|Connection reset' "$log"; then
               echo "::error::sbt failed for a non-resolution reason; not retrying."
               exit 1
             fi
@@ -294,7 +294,7 @@ jobs:
             if grep -qE '^\[info\] - |Tests: succeeded|Run completed in' "$log"; then
               exit 1
             fi
-            if ! grep -qE 'could not retrieve sbt|ResolveException|Error downloading|download error|Connection reset' "$log"; then
+            if ! grep -qE 'could not retrieve sbt|download sbt locally|ResolveException|Error downloading|download error|Connection reset' "$log"; then
               echo "::error::sbt failed before any test ran, for a reason other than a download; not retrying."
               exit 1
             fi

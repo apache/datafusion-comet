@@ -120,6 +120,9 @@ jobs:
       RUSTUP_HOME: /github/home/.rustup
       # The hdfs-sys crate's build script locates a JDK.
       JAVA_HOME: /usr/lib/jvm/default-java
+      # Build jemalloc for 4 KiB pages whatever the runner's kernel uses, as the release builder does
+      # (see dev/release/comet-rm/build-comet-native-libs.sh).
+      JEMALLOC_SYS_WITH_LG_PAGE: '12'
     steps:
       - name: Install build dependencies
         run: |

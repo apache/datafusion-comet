@@ -24,7 +24,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{CollectList, Collect
 /**
  * Shim for the `ignoreNulls` flag on `CollectList` / `CollectSet`. Spark 3.5 through 4.1 have no
  * such field: these aggregates always drop null inputs, so this shim reports `true`. Spark 4.2
- * added `ignoreNulls` (settable to `false` via `RESPECT NULLS`), handled by the spark-4.2 shim.
+ * added `ignoreNulls` (settable to `false` via `RESPECT NULLS`), handled by the spark-4.2+ shim.
  */
 object CometCollectShim {
   def ignoreNulls(agg: CollectList): Boolean = true

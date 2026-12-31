@@ -67,11 +67,12 @@ pub mod parquet;
 #[cfg(debug_assertions)]
 pub mod debug;
 
-// Global allocator selection. `backend` names the allocator the feature set asks for: jemalloc
-// where it builds, otherwise mimalloc, otherwise the system allocator. The three cfgs partition
-// every feature combination, so exactly one `backend` exists and a combination matching none would
-// fail to compile. Whichever it is, it is installed wrapped in the `AccountingAllocator`, which
-// counts the bytes Rust code holds for the memory usage log and the `native_allocated` metric.
+// Global allocator selection. `backend` names the allocator the feature set asks for: mimalloc
+// when it is requested, otherwise jemalloc where it builds, otherwise the system allocator. jemalloc
+// is a default feature, so a mimalloc request has to win over it. The three cfgs partition every
+// feature combination, so exactly one `backend` exists and a combination matching none would fail
+// to compile. Whichever it is, it is installed wrapped in the `AccountingAllocator`, which counts the
+// bytes Rust code holds for the memory usage log and the `native_allocated` metric.
 
 /// jemalloc, on targets where it builds, unless mimalloc was also requested.
 #[cfg(all(
@@ -85,29 +86,19 @@ mod backend {
     pub const NAME: &str = "jemalloc";
 }
 
-/// mimalloc, unless a usable jemalloc was also requested.
-#[cfg(all(
-    feature = "mimalloc",
-    not(all(not(target_env = "msvc"), feature = "jemalloc"))
-))]
+/// mimalloc, whenever it is requested.
+#[cfg(feature = "mimalloc")]
 mod backend {
     pub type Backend = mimalloc::MiMalloc;
     pub const BACKEND: Backend = mimalloc::MiMalloc;
     pub const NAME: &str = "mimalloc";
 }
 
-/// The system allocator: the complement of the two cases above, which covers neither feature, a
-/// jemalloc request on MSVC, and both features together.
+/// The system allocator: the complement of the two cases above, which covers neither feature and a
+/// jemalloc request on MSVC.
 #[cfg(not(any(
-    all(
-        not(target_env = "msvc"),
-        feature = "jemalloc",
-        not(feature = "mimalloc")
-    ),
-    all(
-        feature = "mimalloc",
-        not(all(not(target_env = "msvc"), feature = "jemalloc"))
-    )
+    feature = "mimalloc",
+    all(not(target_env = "msvc"), feature = "jemalloc")
 )))]
 mod backend {
     pub type Backend = std::alloc::System;

@@ -27,10 +27,12 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.Partial
 import org.apache.spark.sql.comet.{CometBroadcastHashJoinExec, CometHashAggregateExec, CometSparkToColumnarExec}
 import org.apache.spark.sql.comet.execution.shuffle.{CometColumnarShuffle, CometNativeShuffle, CometShuffleExchangeExec}
 import org.apache.spark.sql.execution.{ColumnarToRowExec, ColumnarToRowTransition, SerializeFromObjectExec, SparkPlan, WholeStageCodegenExec}
-import org.apache.spark.sql.functions.{broadcast, col, max, sum}
+import org.apache.spark.sql.functions.{array_max, broadcast, col, max, size, sum}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.ArrayType
 
 import org.apache.comet.{CometConf, ExtendedExplainInfo}
+import org.apache.comet.CometSparkSessionExtensions.isSpark40Plus
 
 // Top-level, so the encoders need no outer pointer, which is the ordinary user shape.
 case class TypedDsRec(a: Int, b: String)
@@ -41,9 +43,29 @@ case class TypedDsNested(id: Int, inner: TypedDsRec, tags: Seq[String])
 
 case class TypedDsDurations(id: Int, d: Duration)
 
+case class TypedDsDurationSeqs(id: Int, ds: Seq[Duration])
+
 case class TypedDsDecimal(k: java.math.BigDecimal, v: Long)
 
 case class TypedDsDecimalDurations(k: java.math.BigDecimal, d: Duration)
+
+case class TypedDsLongs(n: Long, xs: Seq[Long])
+
+case class TypedDsPrimitiveSeqs(id: Int, xs: Seq[Int], ls: Array[Long])
+
+case class TypedDsArrays(
+    key: String,
+    strs: Seq[String],
+    optLongs: Seq[Option[Long]],
+    doubles: Seq[Double],
+    decs: Seq[java.math.BigDecimal],
+    tss: Seq[java.sql.Timestamp],
+    dates: Seq[java.sql.Date],
+    bins: Seq[Array[Byte]],
+    flags: Seq[Boolean],
+    longs: Array[Long],
+    maybe: Option[Seq[Int]],
+    inner: TypedDsLongs)
 
 /** Counts calls to a user function. Comet tests run in local mode, so tasks see this object. */
 object TypedDsCounter {
@@ -191,6 +213,112 @@ class CometTypedDatasetSuite extends CometTestBase {
     }
   }
 
+  convertTest("mapGroups emitting arrays of every scalar type feeds a native aggregate") {
+    // Off, so the operator checks see the plan that runs.
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      val maxDecimal = new java.math.BigDecimal("99999999999999999999.999999999999999999")
+      withRecs(120) { ds =>
+        val arrays = ds.groupByKey(_.b).mapGroups { (key, rows) =>
+          val as = rows.map(_.a).toSeq.sorted
+          // 0 to 3 elements, so every branch below produces a value.
+          val n = key.toInt % 4
+          TypedDsArrays(
+            key,
+            Seq.tabulate(n)(j => if (j == 1) "東京" else if (j == 2) null else s"s$j"),
+            Seq.tabulate(n)(j => if (j == 2) None else Some(Long.MinValue + as.head + j)),
+            Seq.tabulate(n)(j => if (j == 1) Double.NaN else as.head * 0.5 + j),
+            Seq.tabulate(n)(j =>
+              if (j == 0) maxDecimal else if (j == 1) null else maxDecimal.negate()),
+            Seq.tabulate(n)(j =>
+              if (j == 1) null
+              else
+                java.sql.Timestamp.from(
+                  java.time.Instant.parse(s"${1900 + key.toInt * 10}-03-10T10:30:00Z"))),
+            Seq.tabulate(n)(j =>
+              if (j == 1) null else java.sql.Date.valueOf(s"000${j + 1}-01-01")),
+            Seq.tabulate(n)(j => if (j == 1) null else Array.fill(j + 1)(as.head.toByte)),
+            as.map(_ % 2 == 0),
+            as.map(_.toLong * Int.MaxValue).toArray,
+            if (as.head % 3 == 0) None else Some(as.take(n)),
+            TypedDsLongs(as.size.toLong, as.map(a => Long.MinValue + a)))
+        }
+        val plan = checkConverted(
+          arrays
+            .groupBy(size(col("flags")).as("k"))
+            .agg(
+              sum(size(col("strs"))),
+              sum(size(col("optLongs"))),
+              sum(size(col("doubles"))),
+              max(array_max(col("longs"))),
+              sum(size(col("decs"))),
+              sum(size(col("tss"))),
+              sum(size(col("dates"))),
+              sum(size(col("bins"))),
+              sum(size(col("longs"))),
+              sum(size(col("maybe"))),
+              sum(size(col("inner.xs")))))
+        assert(nativePartialAggregates(plan).nonEmpty, plan)
+        assertExpressionImpl(plan, native = Seq("size", "array_max"), dispatched = Seq.empty)
+        // A native filter above the typed operation makes Comet convert every column, so this
+        // compares all the array values, not just their sizes.
+        checkConverted(arrays.filter(col("key").isNotNull).toDF())
+      }
+    }
+  }
+
+  convertTest(
+    "arrays of primitives, whose elements the encoder marks non-null, feed native kernels") {
+    // Off, so the operator checks see the plan that runs.
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      withRecs() { ds =>
+        val arrays = ds.map(r =>
+          TypedDsPrimitiveSeqs(
+            r.a,
+            Seq.tabulate(r.a % 4)(j => r.a * j),
+            Array.tabulate(r.a % 3)(j => Long.MaxValue - j)))
+        assert(
+          Seq("xs", "ls").forall(c =>
+            !arrays.schema(c).dataType.asInstanceOf[ArrayType].containsNull),
+          arrays.schema)
+        // "converts arrays and maps whose elements and values are not null" in CometExecSuite
+        // runs slice and array_insert over the int array. These cover the long array and the
+        // other kernels.
+        val more = Seq(
+          "id",
+          "slice(ls, 2, 1) AS ls1",
+          "array_insert(ls, 1, 0L) AS ls2",
+          "array_distinct(xs) AS d",
+          "array_remove(xs, 0) AS r",
+          "sort_array(xs, false) AS srt",
+          "array_union(xs, array(1, 2)) AS u",
+          "array_contains(xs, 0) AS c",
+          "array_append(ls, 0L) AS app",
+          "array_max(ls) AS mx",
+          "array_position(xs, 0) AS pos",
+          "flatten(array(xs, xs)) AS f")
+        val plan = checkConverted(arrays.selectExpr(more: _*))
+        // A kernel that Comet sent to the JVM codegen dispatcher would not test the native code.
+        assertExpressionImpl(
+          plan,
+          native = Seq(
+            "slice",
+            "array_insert",
+            "array_distinct",
+            "array_remove",
+            "sort_array",
+            "array_union",
+            "array_contains",
+            "array_max",
+            "array_position",
+            "flatten") ++
+            // Spark 4 rewrites array_append to array_insert, so only 3.5 reports it by name.
+            (if (isSpark40Plus) Seq.empty else Seq("array_append")),
+          dispatched = Seq.empty)
+        checkConverted(arrays.repartition(3, col("id")).selectExpr(more: _*))
+      }
+    }
+  }
+
   convertTest("nothing above the typed operation consumes Arrow, so nothing is converted") {
     withRecs() { ds =>
       val (_, plan) = checkSparkAnswer(ds.map(r => TypedDsRec(r.a + 1, r.b)).toDF())
@@ -208,6 +336,19 @@ class CometTypedDatasetSuite extends CometTestBase {
       ds.groupBy("id").agg(max(col("d"))),
       "Comet cannot convert the output of a typed Dataset operation to Arrow because it " +
         "does not support the type of these columns: d: interval day to second")
+    assert(conversions(plan).isEmpty, plan)
+  }
+
+  convertTest("an array of a type the conversion does not support is not converted") {
+    val ds = spark
+      .range(20)
+      .map(i =>
+        TypedDsDurationSeqs((i.longValue % 3).toInt, Seq(Duration.ofDays(i.longValue), null)))
+    val (_, plan) = checkSparkAnswerAndFallbackReason(
+      // The aggregate reads `ds`, or Spark would prune it from the serializer.
+      ds.groupBy("id").agg(max(size(col("ds")))),
+      "Comet cannot convert the output of a typed Dataset operation to Arrow because it " +
+        "does not support the type of these columns: ds: array<interval day to second>")
     assert(conversions(plan).isEmpty, plan)
   }
 

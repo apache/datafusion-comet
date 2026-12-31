@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-# Guards nine CI invariants that are silent when broken:
+# Guards ten CI invariants that are silent when broken:
 #
 #   1. Change-filter routing. dev/ci/compute-changes.py decides which heavy
 #      jobs run. A file that a job depends on but that no filter lists makes
@@ -80,6 +80,11 @@
 #
 #   9. Scheduled workflows. A fork that enables scheduled workflows runs them on
 #      its owner's minutes, so each one needs a guard on the repository.
+#
+#  10. Concurrency groups. `github.head_ref` is the source branch name without
+#      the fork repository or pull request number, so two open pull requests
+#      from different forks sharing a branch name land in one group and cancel
+#      each other's runs. Key on `github.event.pull_request.number` instead.
 #
 # Run from the repository root: python3 dev/ci/check-ci-config.py
 
@@ -189,6 +194,10 @@ ROUTING_CASES = [
     ),
     (["contrib/delta-spark/README.md"], set()),
     (
+        ["contrib/lance/spark/src/main/scala/org/apache/comet/lance/LanceScanRuleExtension.scala"],
+        {"build_linux", "build_linux_full", "build_linux_all_profiles"},
+    ),
+    (
         ["spark/src/test/resources/pyspark/test_pyarrow_udf.py"],
         {
             "build_linux",
@@ -197,6 +206,84 @@ ROUTING_CASES = [
             "build_macos",
             "build_macos_full",
             "pyarrow_udf",
+        },
+    ),
+    # A spark-4.2+ shim must reach spark_4_2 without triggering pre-4.2 Spark SQL jobs.
+    (
+        ["spark/src/main/spark-4.2+/org/apache/comet/shims/CometSampleShim.scala"],
+        {
+            "build_linux",
+            "build_linux_full",
+            "build_linux_all_profiles",
+            "build_macos",
+            "build_macos_full",
+            "delta_3_5",
+            "delta_4_0",
+            "delta_4_1",
+            "delta_gate",
+            "docs",
+            "iceberg_1_9",
+            "iceberg_1_10",
+            "iceberg_1_11",
+            "spark_4_2",
+        },
+    ),
+    # Moved 4.2+ PyArrow runner shims must still trigger pyarrow_udf.
+    (
+        ["spark/src/main/spark-4.2+/org/apache/spark/sql/execution/python/CometArrowPythonRunner.scala"],
+        {
+            "build_linux",
+            "build_linux_full",
+            "build_linux_all_profiles",
+            "build_macos",
+            "build_macos_full",
+            "delta_3_5",
+            "delta_4_0",
+            "delta_4_1",
+            "delta_gate",
+            "docs",
+            "iceberg_1_9",
+            "iceberg_1_10",
+            "iceberg_1_11",
+            "pyarrow_udf",
+            "spark_4_2",
+        },
+    ),
+    # A spark-4.3 shim must not trigger older Spark SQL jobs or pre-4.3 PyArrow runs.
+    (
+        ["spark/src/main/spark-4.3/org/apache/comet/shims/CometInternalRowShim.scala"],
+        {
+            "build_linux",
+            "build_linux_full",
+            "build_linux_all_profiles",
+            "build_macos",
+            "build_macos_full",
+            "delta_3_5",
+            "delta_4_0",
+            "delta_4_1",
+            "delta_gate",
+            "docs",
+            "iceberg_1_9",
+            "iceberg_1_10",
+            "iceberg_1_11",
+        },
+    ),
+    (
+        ["spark/src/main/spark-4.3/org/apache/spark/sql/comet/shims/CometPythonWorkerShim.scala"],
+        {
+            "build_linux",
+            "build_linux_full",
+            "build_linux_all_profiles",
+            "build_macos",
+            "build_macos_full",
+            "delta_3_5",
+            "delta_4_0",
+            "delta_4_1",
+            "delta_gate",
+            "docs",
+            "iceberg_1_9",
+            "iceberg_1_10",
+            "iceberg_1_11",
         },
     ),
 ]
@@ -507,10 +594,10 @@ POLICY_CASES = [
     (fork_pr(head=UPSTREAM), PR_TIER),
     (fork_pr(base="branch-1.1"), QUEUE_TIER | NIGHTLY_TIER),
     # A push to a fork's branch is the contributor's pull request tier and
-    # nothing more: not main's cache refresh or site deploy (`docs` publishes to
-    # asf-site), and not the queue's or the nightly's suites. That holds for the
-    # fork's default branch too; a push that adds nothing to upstream selects no
-    # file (see dev/ci/fork-push-changed-files.sh).
+    # nothing more: not the site deploy (`docs` publishes to asf-site), and not
+    # the queue's or the nightly's suites. That holds for the fork's default
+    # branch too, except that a sync of it, which adds no file to upstream, runs
+    # the Linux build's cache refresh (see COMPUTE_CASES below).
     ({"name": "push", "repository": FORK}, PR_TIER),
     # A pull request opened inside a fork leaves the PR tier to the branch push
     # that already ran it, so the same commit is not tested twice, but a label
@@ -519,6 +606,32 @@ POLICY_CASES = [
     (fork_pr(repository=FORK, head=FORK, labels=["run-iceberg-tests"]), ICEBERG_OPT_IN),
     # Upstream, push stays the cache refresh and the site deploy.
     ({"name": "push", "repository": UPSTREAM}, {"docs", "build_linux", "build_macos"}),
+]
+
+# compute() cases: (event, changed files, the outputs that must be true). These
+# cover what POLICY_CASES cannot, a push whose file list is empty.
+FORK_MAIN_PUSH = {"name": "push", "repository": FORK, "ref": "refs/heads/main"}
+FORK_BRANCH_PUSH = {"name": "push", "repository": FORK, "ref": "refs/heads/feature"}
+UPSTREAM_MAIN_PUSH = {"name": "push", "repository": UPSTREAM, "ref": "refs/heads/main"}
+NATIVE_SOURCE = ["native/core/src/lib.rs"]
+COMPUTE_CASES = [
+    # A sync of a fork's main adds nothing to upstream, and runs the Linux build
+    # in cache-refresh-only mode (`build_linux` without `build_linux_full`) so
+    # the fork's branches can restore its Maven and cargo caches.
+    (FORK_MAIN_PUSH, [], {"build_linux"}),
+    # A fork's main that does add something runs the PR tier, as a branch does.
+    (FORK_MAIN_PUSH, NATIVE_SOURCE, PR_TIER),
+    (FORK_BRANCH_PUSH, NATIVE_SOURCE, PR_TIER),
+    (FORK_BRANCH_PUSH, [], set()),
+    (UPSTREAM_MAIN_PUSH, NATIVE_SOURCE, {"build_linux", "build_macos"}),
+    (UPSTREAM_MAIN_PUSH, [], set()),
+    # Only a push refreshes, and only to main itself.
+    ({"name": "schedule", "repository": FORK, "ref": "refs/heads/main"}, [], set()),
+    ({"name": "push", "repository": FORK, "ref": "refs/heads/fix/main"}, [], set()),
+    # A push with a missing or empty ref never refreshes. event_from_env gives
+    # an empty one when REF is unset.
+    ({"name": "push", "repository": FORK}, [], set()),
+    ({"name": "push", "repository": FORK, "ref": ""}, [], set()),
 ]
 
 
@@ -838,6 +951,23 @@ def check_event_policy():
     return not failures
 
 
+def check_compute():
+    module = load_filters()
+    failures = []
+    for event, files, expected in COMPUTE_CASES:
+        actual = {job for job, flag in module.compute(files, event).items() if flag}
+        if actual != expected:
+            failures.append(
+                f"{event['name']} to {event.get('ref')} in {event['repository']} with files {files}: "
+                f"unexpectedly selected {sorted(actual - expected) or 'nothing'}, "
+                f"unexpectedly skipped {sorted(expected - actual) or 'nothing'} "
+                f"(see compute in dev/ci/compute-changes.py)"
+            )
+    for failure in failures:
+        print(f"compute: {failure}")
+    return not failures
+
+
 # The environment variables `event_from_env` in compute-changes.py reads, and
 # the `github` context expression ci.yml's `Compute outputs` step must set each
 # one from. A typo in an expression is as silent as a missing variable: both
@@ -850,6 +980,7 @@ EVENT_ENV_SOURCES = {
     "PR_BASE_REF": "github.event.pull_request.base.ref",
     "PR_HEAD_REPO": "github.event.pull_request.head.repo.full_name",
     "REPOSITORY": "github.repository",
+    "REF": "github.ref",
 }
 ENV_READ = re.compile(r'os\.environ\.get\("([A-Z_]+)"')
 ENV_SET = re.compile(r"^\s+([A-Z_]+):\s+\$\{\{\s*(.+?)\s*\}\}\s*$")
@@ -1595,6 +1726,126 @@ def check_cache_save_scope():
     return not failures
 
 
+TPC_WORKFLOW = WORKFLOWS / "pr_build_linux.yml"
+TPC_WORKFLOW_HASH = re.compile(
+    r"hashFiles\(\s*['\"]\.github/workflows/pr_build_linux\.yml['\"]\s*\)"
+)
+TPCDS_KIT_CHECKOUT = re.compile(
+    r"repository:[ \t]*databricks/tpcds-kit\n"
+    r"(?:[ \t]+[^\n]*\n)*?"
+    r"[ \t]+ref:[ \t]*([0-9a-f]{40})"
+)
+TPCH_CACHE_KEY = re.compile(
+    r"key:\s*tpch-sf.*-\$\{\{\s*hashFiles\("
+    r"'spark/src/test/scala/org/apache/spark/sql/GenTPCHData\.scala',\s*"
+    r"'spark/src/test/scala/org/apache/spark/sql/TPCH\.scala'\)\s*\}\}"
+)
+TPCDS_CACHE_KEY = re.compile(
+    r"key:\s*tpcds-sf.*-([0-9a-f]{12})-\$\{\{\s*hashFiles\('pom\.xml'\)\s*\}\}"
+)
+GIT_COMMIT = re.compile(r"\b[0-9a-f]{40}\b")
+GIT_CHECKOUT = re.compile(r"git checkout")
+
+
+def check_tpc_dataset_caches():
+    """The TPC datasets are keyed on a pinned generator, not on the workflow file.
+
+    Both dataset caches used `hashFiles('.github/workflows/pr_build_linux.yml')`
+    as their key, and PR #5973 left them exempt from the main-only save rule
+    because `./tpch` and `./tpcds-sf-<scale factor>` are not dependency trees. The workflow
+    file is one of the most edited files in the repository, so the key rotated
+    with every CI change, orphaning main's entry and regenerating a
+    multi-hundred-megabyte dataset -- and the dataset kept competing with the
+    ~4.1 GiB `Linux-cargo-debug` cache whose eviction costs a ~26 minute cold
+    build. Key them on the generator input and pin the generators themselves, so
+    a dataset is regenerated only when the generator or its arguments change.
+    """
+    failures = []
+    text = TPC_WORKFLOW.read_text(encoding="utf-8")
+    workflow_hash = TPC_WORKFLOW_HASH.search(text)
+    if workflow_hash:
+        failures.append(
+            f"{TPC_WORKFLOW}: `{workflow_hash.group(0)}` keys a TPC dataset on "
+            f"this workflow file, so every CI edit rotates the cache key and "
+            f"regenerates the SF=1 dataset. Key it on the pinned generator"
+        )
+    if not TPCH_CACHE_KEY.search(text):
+        failures.append(
+            f"{TPC_WORKFLOW}: the TPC-H dataset cache key is not keyed on "
+            f"`GenTPCHData.scala` and `TPCH.scala`, so a generator change would not rotate it"
+        )
+    kit = TPCDS_KIT_CHECKOUT.search(text)
+    if not kit:
+        failures.append(
+            f"{TPC_WORKFLOW}: the `databricks/tpcds-kit` checkout has no pinned "
+            f"`ref:`, so the TPC-DS dataset can change without the key rotating"
+        )
+    else:
+        key = TPCDS_CACHE_KEY.search(text)
+        if not key or key.group(1) != kit.group(1)[:12]:
+            failures.append(
+                f"{TPC_WORKFLOW}: the TPC-DS dataset cache key does not embed the "
+                f"`tpcds-kit` revision `{kit.group(1)[:12]}` and the root `pom.xml` "
+                f"hash, so a native or Spark generator bump would not rotate it"
+            )
+    for line_no, uses, step in _cache_steps(text.splitlines()):
+        if not CACHE_RW_USES.match(uses):
+            continue
+        body = "\n".join(step)
+        if "tpch" not in body and "tpcds" not in body:
+            continue
+        failures.append(
+            f"{TPC_WORKFLOW}:{line_no}: a TPC dataset cache uses "
+            f"`actions/cache@vN`, whose save runs in an implicit post step that "
+            f"no `if:` can reach. Split it into `actions/cache/restore` plus a "
+            f"main-only `actions/cache/save`"
+        )
+    for dataset in ("tpch", "tpcds"):
+        job = f"verify-benchmark-results-{dataset}"
+        block = re.search(rf"(?ms)^  {job}:\n(.*?)(?=^  [A-Za-z0-9_-]+:|\Z)", text)
+        if not block:
+            failures.append(f"{TPC_WORKFLOW}: missing dataset job `{job}`")
+            continue
+        body = block.group(1)
+        for option, variable in (
+            ("scaleFactor", "TPC_SCALE_FACTOR"),
+            ("numPartitions", "TPC_NUM_PARTITIONS"),
+        ):
+            if not re.search(rf"(?m)^      {variable}: [1-9][0-9]*$", body):
+                failures.append(f"{job}: define positive `{variable}` in job env")
+            if re.findall(rf"--{option}\s+([^\s\"]+)", body) != [f"${variable}"]:
+                failures.append(f"{job}: generator `--{option}` must use `${variable}`")
+        keys = re.findall(rf"(?m)^          key: ({dataset}-.*)$", body)
+        prefix = f"{dataset}-sf${{{{ env.TPC_SCALE_FACTOR }}}}-p${{{{ env.TPC_NUM_PARTITIONS }}}}-"
+        if len(keys) != 2 or keys[0] != keys[1] or not keys[0].startswith(prefix):
+            failures.append(
+                f"{job}: restore/save keys must match and include actual "
+                f"scale factor and partition count"
+            )
+        restore = re.search(
+            r"(?ms)^      - name: Restore TPC-[A-Z-]+ data\n(.*?)(?=^      - |\Z)", body
+        )
+        if restore and re.search(r"(?m)^          restore-keys:", restore.group(1)):
+            failures.append(
+                f"{job}: dataset restore must not fall back to different generation inputs"
+            )
+        for _, uses, step in _cache_steps(body.splitlines()):
+            step_body = "\n".join(step)
+            if CACHE_SAVE_USES.match(uses) and f"key: {dataset}-" in step_body:
+                if not CACHE_MAIN_GUARD.search(step_body):
+                    failures.append(f"{job}: dataset saves must be main-only")
+    generator = Path("spark/src/test/scala/org/apache/spark/sql/GenTPCHData.scala")
+    generator_text = generator.read_text(encoding="utf-8")
+    if not (GIT_COMMIT.search(generator_text) and GIT_CHECKOUT.search(generator_text)):
+        failures.append(
+            f"{generator}: the tpch-dbgen checkout is not pinned to a commit, so "
+            f"the TPC-H dataset can change without the cache key rotating"
+        )
+    for failure in failures:
+        print(f"tpc dataset cache: {failure}")
+    return not failures
+
+
 # Fork runs. A push to a contributor's fork runs the PR tier there (ci_fork.yml),
 # upstream skips that tier for a fork pull request (compute-changes.py), and
 # fork_ci_status.yml mirrors the fork's run onto the pull request. The pieces
@@ -1879,6 +2130,50 @@ def check_scheduled_workflows_stay_upstream():
     return not failures
 
 
+# Concurrency groups. `github.head_ref` is the source branch name without the
+# fork repository or pull request number, so two pull requests from different
+# forks sharing a branch name collide in one group and cancel each other's
+# runs. Key pull request concurrency groups on `github.event.pull_request.number`
+# instead.
+def check_concurrency_groups():
+    failures = []
+    for path in sorted(WORKFLOWS.glob("*.y*ml")):
+        concurrency_indent = group_indent = None
+        for line in path.read_text(encoding="utf-8").splitlines():
+            stripped = line.lstrip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(line) - len(stripped)
+            if concurrency_indent is not None and indent <= concurrency_indent:
+                concurrency_indent = group_indent = None
+            elif group_indent is not None and indent <= group_indent:
+                group_indent = None
+            text = re.sub(r"\s+#.*$", "", stripped)
+            value = ""
+            if concurrency_indent is None:
+                match = indent in (0, 4) and re.match(r"^concurrency:\s*(.*)$", text)
+                if not match:
+                    continue
+                value = match.group(1)
+                if not value:
+                    concurrency_indent = indent
+            elif group_indent is not None:
+                value = text
+            else:
+                match = re.match(r"^group:\s*(.*)$", text)
+                if match:
+                    group_indent = indent
+                    value = match.group(1)
+            if re.search(r"\bgithub\.head_ref\b", value):
+                failures.append(
+                    f"{path} keys its concurrency group on `github.head_ref`; "
+                    f"key on `github.event.pull_request.number` instead"
+                )
+    for failure in failures:
+        print(f"concurrency: {failure}")
+    return not failures
+
+
 def check_docs_permission_boundary():
     """Keep dependency builds away from the site publishing token."""
     path = WORKFLOWS / "docs.yaml"
@@ -1957,6 +2252,7 @@ def check_docs_permission_boundary():
 if __name__ == "__main__":
     ok = check_change_filters()
     ok = check_event_policy() and ok
+    ok = check_compute() and ok
     ok = check_event_env() and ok
     ok = check_docs_deploy_guard() and ok
     ok = check_docs_permission_boundary() and ok
@@ -1968,10 +2264,12 @@ if __name__ == "__main__":
     ok = check_label_runs_separate() and ok
     ok = check_fork_runs() and ok
     ok = check_scheduled_workflows_stay_upstream() and ok
+    ok = check_concurrency_groups() and ok
     ok = check_cache_refresh_scope() and ok
     ok = check_nightly_scope() and ok
     ok = check_nightly_base_fallback() and ok
     ok = check_cache_save_scope() and ok
+    ok = check_tpc_dataset_caches() and ok
     ok = check_local_ci_config() and ok
     if not ok:
         sys.exit(1)

@@ -26,6 +26,7 @@ import scala.collection.mutable.ListBuffer
 
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
 import org.apache.spark.sql.catalyst.expressions.{Cast, Expression, StringLPad, StringRPad}
+import org.apache.spark.sql.comet.util.Utils
 
 import org.apache.comet.expressions.{CometCast, CometEvalMode}
 import org.apache.comet.serde.{CodegenDispatchFallback, CometAggregateExpressionSerde, CometCodegenDispatch, CometExpressionSerde, Compatible, Incompatible, NativeOptInAvailable, QueryPlanSerde, Unsupported}
@@ -417,9 +418,9 @@ object GenerateDocs {
       }
       if (n.incompatibleReasons.nonEmpty) {
         val header = if (n.conditionalNativeDefault) {
-          "\nFor applicable cases that are not selected for native execution automatically," +
-            s" `$name` is evaluated in the JVM using Spark's own code-generated implementation" +
-            " (run inside the Comet pipeline) by default." +
+          "\nFor applicable cases where Comet does not select its native implementation" +
+            s" automatically, `$name` is evaluated in the JVM using Spark's own code-generated" +
+            " implementation (run inside the Comet pipeline) by default." +
             s" Set `${n.nativeOptInConfigKey}=true` to explicitly select Comet's native" +
             " implementation, which has the following differences from Spark:\n\n"
         } else if (n.nativeOptIn) {
@@ -454,9 +455,14 @@ object GenerateDocs {
     output.result()
   }
 
-  private def writeCastMatrixForMode(w: BufferedOutputStream, mode: CometEvalMode.Value): Unit = {
-    val sortedTypes = CometCast.supportedTypes.sortBy(_.typeName)
-    val typeNames = sortedTypes.map(_.typeName.replace("(10,2)", ""))
+  private[comet] def writeCastMatrixForMode(
+      w: BufferedOutputStream,
+      mode: CometEvalMode.Value): Unit = {
+    val sortedTypes = (CometCast.supportedTypes ++ Utils.defaultTimeType.toSeq).sortBy(_.typeName)
+    val typeNames = sortedTypes.map { dt =>
+      if (Utils.isTimeType(dt)) "time"
+      else dt.typeName.replace("(10,2)", "")
+    }
 
     // Collect annotations for meaningful notes
     val annotations = mutable.ListBuffer[(String, String, String)]()

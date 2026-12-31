@@ -24,7 +24,7 @@ import org.apache.spark.sql.execution.SampleExec
 /**
  * Shim for the seed that `SampleExec` samples with. Spark 3.5 through 4.1 carry it as a plain
  * `Long`. Spark 4.2 made it an `Option[Long]` resolved into a `resolvedSeed` field, handled by
- * the spark-4.2 shim.
+ * the spark-4.2+ shim.
  */
 object CometSampleShim {
   def seed(op: SampleExec): Long = op.seed

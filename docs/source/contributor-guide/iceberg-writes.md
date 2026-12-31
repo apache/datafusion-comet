@@ -46,7 +46,7 @@ criteria for turning the flag on by default are tracked in
 [#5644](https://github.com/apache/datafusion-comet/issues/5644) under the epic
 [#5649](https://github.com/apache/datafusion-comet/issues/5649).
 
-One rule runs through the whole native path: **the native writer must produce the outcome
+One rule runs through the whole native writer: **the native writer must produce the outcome
 iceberg-java would have produced, or decline.** iceberg-java is the reference for every data file,
 manifest entry, partition value and failure behaviour. Where Comet cannot show that it reproduces
 iceberg-java for some table or setting, the write falls back to iceberg-java at plan time. The
@@ -106,8 +106,8 @@ Things to know before changing this layer:
 
 On Spark 4.1+, `IcebergWriteSummaryShim` finds either Spark's `MergeRowsExec` or
 `CometMergeRowsExec` in the executed query and forwards its eight action counters to
-`BatchWrite.commit(messages, summary)`. Native instructions carry the context of each `Keep`;
-`Discard` counts a deletion and `Split` counts one update. Spark 4.2 uses last-attempt
+`BatchWrite.commit(messages, summary)`. Serialized `MergeInstruction`s carry the context of each
+`Keep`; `Discard` counts a deletion and `Split` counts one update. Spark 4.2 uses last-attempt
 accumulators, read through `IcebergSemanticMetricsShim`, so summary values come from the tasks that
 produced the committed output. Stock V2 writers still require the concrete Spark node, so
 `IcebergWriteStrategy` tags a copy of its logical MERGE query before planning and AQE. The
@@ -121,17 +121,36 @@ conversion by calling `convertToComet`. The converted node keeps the `IcebergWri
 `originalPlan`, so AQE re-plans the write from that node.
 
 `CometIcebergNativeWrite.requiresNativeChildren` is `true`. The native writer consumes Arrow
-batches from its child over FFI, so the conversion is declined unless the child is already a Comet
-native operator. This is why a write fed by a `LocalTableScanExec` (`INSERT ... VALUES`, a local
+batches from its child over FFI, so the conversion is declined unless the child is already a
+`CometNativeExec`. This is why a write fed by a `LocalTableScanExec` (`INSERT ... VALUES`, a local
 DataFrame) stays on the JVM writer unless `spark.comet.exec.localTableScan.enabled` is also set.
 
-A Comet shuffle directly under the write is the exception to the FFI path. When the child is a
+A Comet shuffle directly under the write is one exception to the FFI path. When the child is a
 sink that reads the shuffle directly (see
 [Direct Read](native_shuffle.md#direct-read-shufflescan)), `buildInputScan` takes the sink's
 `ShuffleScan` as the leaf of the write's native plan, so the shuffle blocks are decoded inside that
 plan instead of in the JVM. Under AQE this covers a write over a shuffle stage or a coalesced read
 of one. That is the plan for a repartitioned insert, and for a hash-distributed write that needs no
 sort, such as one to a partitioned table without a sort order.
+
+A native Iceberg scan under a plain write is the other exception, either directly or through
+projections that only select or rename its columns, such as the one Spark adds for
+`INSERT INTO ... SELECT *` (`CometIcebergWriteExec.scanReadByWrite`). `buildInputScan` then takes
+the child's native plan, down to its `IcebergScan`, as the input of the write's native plan, and
+`CometIcebergWriteExec` runs that plan with `CometIcebergScanWriteRDD`. Each task injects its
+partition's file tasks into the plan, as `CometExecRDD` does for a scan inside any other native
+plan, so the scan's batches reach the writer without an FFI export and import, and the child's own
+plan does not run. This covers a copy from one Iceberg table into another that needs no
+distribution, and the bin-pack file group rewrites of `rewrite_data_files`. A sort or z-order
+rewrite puts an exchange and a sort before the write, and a `ReplaceData` write, or any other
+operator between the scan and the write, also keeps the FFI path. The testing setting
+`spark.comet.write.iceberg.scanInPlan.enabled=false` keeps it for every write, to compare the two.
+
+On the native side, `IcebergWriteBuilder` marks such an input as reading nothing from the JVM.
+`IcebergWriteExec` then runs it on a Tokio task of its own behind a channel of two batches
+(DataFusion's `spawn_buffered`), and `execute_plan` keeps the write on the Spark task thread instead
+of handing it to a `BatchProducer`. The scan decodes ahead on a Tokio worker while the writer
+encodes, as it did when the scan was a plan of its own.
 
 `CometIcebergWriteExec` is row-based (it emits the commit message row) over a columnar child, so
 Spark inserts a columnar-to-row transition beneath it. `EliminateRedundantTransitions` removes that
@@ -143,7 +162,7 @@ below it and never inserts the transitions the rest of the plan needs
 
 `CometIcebergWriteExec` carries its own serialized plan (`serializedPlanOpt` serializes `nativeOp`
 on demand), so `CometExecRule` resets `firstNativeOp` at the write and lets its child start a
-separate native block.
+separate native plan.
 
 ## The Eligibility Gate
 
@@ -195,7 +214,7 @@ planned to be lifted, waiting on another project, or not planned.
 
 ## What Crosses the Boundary
 
-### JVM to native: the `IcebergWrite` proto
+### JVM to Rust: the `IcebergWrite` proto
 
 `buildIcebergWriteProto` builds an `IcebergWrite` message (`native/proto/src/proto/operator.proto`)
 on the driver. Almost all of it is the per-write `IcebergWriteCommon`:
@@ -239,11 +258,12 @@ and `_last_updated_sequence_number` to the write schema of copy-on-write DML and
 `requireNoMetadataColumns` declines any write schema with a field id in the range the spec
 reserves for metadata columns, so those writes stay on iceberg-java.
 
-### Native execution
+### Execution in Rust
 
 The planner builds `IcebergWriteExec` (`native/core/src/execution/operators/iceberg_write.rs`) over
-the scan of the child: the FFI scan of its batches, or the `ShuffleScan` of a shuffle it reads
-directly. `run_write_task` builds iceberg-rust's partitioning writer once per task, and
+the scan of the child: the FFI scan of its batches, the `ShuffleScan` of a shuffle it reads
+directly, or the `IcebergScan` of a native Iceberg scan it reads itself. `run_write_task` builds
+iceberg-rust's partitioning writer once per task, and
 `PartitionWriterBuilder` builds the rest of the stack once per partition, with that partition's
 Parquet writer properties:
 
@@ -386,7 +406,7 @@ allowlists aligned when adding storage support. Reaching
 `FileIOBuilder.with_prop` is not proof of support: the builder accepts unknown properties and the
 backend ignores them. A fallback reason must contain property names only, never values.
 
-### Native to JVM: the task payload
+### Rust to JVM: the task payload
 
 Each task emits exactly one batch with one row and two `BINARY` columns (`build_output_schema`):
 
@@ -425,8 +445,8 @@ when the JVM polls the output stream to EOF:
 
 | Phase                                                               | Owner                        | Mechanism                                                                                                                                       |
 | ------------------------------------------------------------------- | ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| Writing, closing writers, encoding the manifest, building the batch | Native                       | `TrackingLocationGenerator` records every location. `AbortOnDrop` deletes on error or plan drop and stays armed after yielding the batch.       |
-| JVM has recorded locations, before its final EOF poll               | Native + JVM task            | `WrittenFileCleanup` owns the decoded locations while `AbortOnDrop` is still armed. A failure may make both sides attempt best-effort deletion. |
+| Writing, closing writers, encoding the manifest, building the batch | Rust                         | `TrackingLocationGenerator` records every location. `AbortOnDrop` deletes on error or plan drop and stays armed after yielding the batch.       |
+| JVM has recorded locations, before its final EOF poll               | Rust + JVM task              | `WrittenFileCleanup` owns the decoded locations while `AbortOnDrop` is still armed. A failure may make both sides attempt best-effort deletion. |
 | After the JVM's EOF poll, until the task succeeds                   | JVM task                     | The EOF poll disarms `AbortOnDrop`; `WrittenFileCleanup` remains registered for the rest of the task.                                           |
 | Job failure after some tasks completed                              | Driver (`IcebergCommitExec`) | Calls `BatchWrite.abort` with the completed messages, then deletes their files through the table's `FileIO`.                                    |
 | Commit failure                                                      | Iceberg                      | `SparkWrite.abort` on the genuine `TaskCommit` messages, the same as the stock path.                                                            |
@@ -444,16 +464,17 @@ rejected something the gate admitted is a bug in the gate, even if cleanup works
 
 ## Matching iceberg-java
 
-Changes to the native path are measured against iceberg-java's output in three tiers, which are the
-same tiers the user guide's "accepted divergences" section uses:
+Changes to the native writer are measured against iceberg-java's output in three tiers, which are
+the same tiers the user guide's "accepted divergences" section uses:
 
 1. **Logical content and manifest metadata must match.** Row data, partition values, record
    counts, metrics, spec ids and sort order ids. A difference here outlives the write, because later
    readers prune on it. There are two documented exceptions, both analyzed as unable to change a
    pruning decision.
 2. **Physical file layout may differ** where no reader bases a decision on it: footer key-value
-   metadata, `created_by`, encodings, compressed bytes, row-group and file roll points, file names,
-   and fanout file order.
+   metadata, `created_by`, encodings, compressed bytes, row-group and file roll points, file names
+   and fanout file order. Which column chunks carry statistics may differ too: it changes which row
+   groups a reader skips, never a query result.
 3. **Anything else is a fallback.** If the native writer cannot match tier 1 for some table or
    setting, add a gate rule rather than documenting a new divergence.
 
@@ -463,7 +484,8 @@ observe it, not only in a code comment.
 Useful places to look when checking parity:
 
 - `CometIcebergWriteActionSuite` writes the same data through both writers into sibling tables and
-  compares rows, `readable_metrics` and partition paths.
+  compares rows, partition paths and the manifest metrics of each data file
+  (`manifestMetricsMismatches`).
 - iceberg-rust's own code, at the pinned revision. iceberg-rust makes different choices from
   iceberg-java in places that matter to the table's contents. For example, until
   [apache/iceberg-rust#3327](https://github.com/apache/iceberg-rust/pull/3327) it grouped
@@ -487,19 +509,21 @@ the writer: run the write suites and the Iceberg Spark tests. The pin policy is 
 | `CometIcebergWriteActionSuite`                                       | End-to-end writes through the split plan and the native writer: parity with iceberg-java, row-level DML, partition evolution, file order, cleanup on task and job failure, writes outgrowing the memory pool, AQE re-planning. |
 | [`CometIcebergSchedulerFailureSuite`](iceberg-scheduler-failures.md) | Manual multi-host speculation and executor-loss recovery, with scheduler evidence and a manifest-to-storage audit.                                                                                                             |
 | `CometIcebergWriteDetectionSuite`                                    | Most eligibility rules, each accepted and declined.                                                                                                                                                                            |
-| `CometIcebergSystemFunctionSuite`                                    | Native `bucket`, `truncate`, `years`/`months`/`days`/`hours`, which keep a partitioned write's hash distribution and sort native end to end.                                                                                   |
+| `CometIcebergSystemFunctionSuite`                                    | Rust-implemented `bucket`, `truncate`, `years`/`months`/`days`/`hours`, which keep a partitioned write's hash distribution and sort in Comet end to end.                                                                       |
 | `CometIcebergRewriteActionSuite`                                     | Iceberg's `rewrite_data_files` with the split plan and the native writer.                                                                                                                                                      |
 | `IcebergWriteProtoTranslationSuite`                                  | Translation of properties into `IcebergParquetWriteSettings` and the writer mode.                                                                                                                                              |
 | Rust tests in `iceberg_write.rs` and in `iceberg_partition_*.rs`     | File rolling on the 1000-row grid, fanout order, clustered input checks, cleanup guard, manifest round trip, memory reservation, partition path rendering, partition values past `chrono`'s calendar.                          |
 | Rust tests in `iceberg_dictionary.rs`                                | The per-column dictionary choice against answers recorded from parquet-mr, including columns either side of its cut-off.                                                                                                       |
 | `iceberg_dictionary_chooser` benchmark in `native/core/benches`      | The time one partition's dictionary choice takes, over primitive, struct, array, map and nested columns.                                                                                                                       |
-| `CometIcebergWriteBenchmark`                                         | Native versus iceberg-java for unpartitioned, clustered, fanout and copy-on-write delete writes. It checks each arm's plan before timing it.                                                                                   |
+| `CometIcebergWriteBenchmark`                                         | The native writer versus iceberg-java for unpartitioned, clustered, fanout and copy-on-write delete writes. It checks each arm's plan before timing it.                                                                        |
 | `CometIcebergEndToEndBenchmark`                                      | An Iceberg read, hash repartition and Iceberg write against stock Spark, over primitive, struct, array, map and nested columns. It checks each arm's plan and the rows it wrote before timing it.                              |
+| `CometIcebergCompactionBenchmark`                                    | Iceberg's `rewrite_data_files` over three tables of small files under stock Spark and with the native writer reading the native scan over FFI or in its own plan. It checks each arm's plan, read path, rows and files.        |
 
 The Comet suites run against the Iceberg version each Spark profile pins in `spark/pom.xml`: 1.8.1
 for Spark 3.5, 1.10.0 for 4.0, and 1.11.0 for 4.1. No Iceberg runtime is published
-for Spark 4.2, so the 4.2 profile builds against the 4.0 runtime and the Iceberg suites skip there
-(`icebergAvailable` is false on Spark 4.2). Only the default profile runs on every pull request.
+for Spark 4.2 or 4.3, so both profiles build against the 4.0 runtime and the Iceberg suites skip
+there (`icebergAvailable` is false on both 4.2 and 4.3; Spark 4.3 is also compile-only in Stage 1).
+Only the default profile runs on every pull request.
 Behaviour that differs between Iceberg versions, such as reflection targets, metrics conventions
 and partition path spelling, needs a test that runs on each. When you bump one of these pins, also
 re-read how Iceberg's `ParquetWriter` and `Parquet.WriteBuilder` read their Hadoop `Configuration`,
@@ -508,9 +532,10 @@ which the `parquet.*` classification test does not cover.
 When writing a native-write test:
 
 - **Assert that the native writer ran.** Every fallback is silent to the query, so a passing
-  comparison can mean both sides used iceberg-java. Use `assertNativeWriteEngages`, or collect
-  `CometIcebergWriteExec` from the captured plans. Enable the writer with `withNativeEnabled`, which
-  also turns on `localTableScan` so `INSERT ... VALUES` input is native.
+  comparison can mean both sides used iceberg-java. Use `assertNativeWriteEngages`, or
+  `assertSingleNativeCommit` when the test checks the rows another way. Enable the writer with
+  `withNativeEnabled`, which also turns on `localTableScan` so `INSERT ... VALUES` input runs in
+  Comet.
 - **Compare against iceberg-java, not against expected literals.** Write the same rows through the
   JVM writer into a sibling table and compare.
 - **Run plan-shape and transition changes with AQE off as well as on.** The suites run with AQE on

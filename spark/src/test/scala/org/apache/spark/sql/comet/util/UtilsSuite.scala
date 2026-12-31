@@ -30,6 +30,7 @@ import org.apache.arrow.vector.{BaseLargeVariableWidthVector, BitVectorHelper, F
 import org.apache.arrow.vector.complex.{ListVector, StructVector}
 import org.apache.arrow.vector.dictionary.{Dictionary, DictionaryProvider}
 import org.apache.arrow.vector.ipc.message.ArrowFieldNode
+import org.apache.arrow.vector.types.TimeUnit
 import org.apache.arrow.vector.types.pojo.{ArrowType, DictionaryEncoding, Field, FieldType}
 import org.apache.spark.SparkException
 import org.apache.spark.sql.CometTestBase
@@ -39,6 +40,7 @@ import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
 import org.apache.spark.util.io.ChunkedByteBuffer
 
 import org.apache.comet.CometArrowAllocator
+import org.apache.comet.CometSparkSessionExtensions.isSpark41Plus
 import org.apache.comet.vector.CometVector
 
 class UtilsSuite extends CometTestBase {
@@ -368,13 +370,14 @@ class UtilsSuite extends CometTestBase {
   }
 
   test("serializeBatches writes empty large-offset vectors with 32-bit offsets") {
-    // A vector that holds no values need not have an offset buffer, so none is read.
+    // A vector that holds no values need not have an offset buffer, so none is read. A freshly
+    // constructed vector has none; since Arrow 20.0.0, setValueCount(0) allocates the initial
+    // offset, so it is not called here.
     val strings = new LargeVarCharVector("s", CometArrowAllocator)
     val binaries = new LargeVarBinaryVector("b", CometArrowAllocator)
     try {
-      strings.setValueCount(0)
-      binaries.setValueCount(0)
       assert(strings.getOffsetBuffer.capacity == 0)
+      assert(binaries.getOffsetBuffer.capacity == 0)
       val batch = new ColumnarBatch(Array(cometVector(strings), cometVector(binaries)), 0)
       assert(
         roundTrip(batch) == Seq(
@@ -500,6 +503,18 @@ class UtilsSuite extends CometTestBase {
     assert(CometArrowAllocator.getAllocatedMemory == before)
   }
 
+  test("defaultTimeType matches Spark version and fromArrowType") {
+    val arrowTime = new ArrowType.Time(TimeUnit.NANOSECOND, 64)
+    if (isSpark41Plus) {
+      val dt = Utils.defaultTimeType.getOrElse(fail("Expected TimeType on Spark 4.1+"))
+      assert(Utils.isTimeType(dt))
+      assert(Utils.fromArrowType(arrowTime) == dt)
+    } else {
+      assert(Utils.defaultTimeType.isEmpty)
+      intercept[UnsupportedOperationException](Utils.fromArrowType(arrowTime))
+    }
+  }
+
   /** A dictionary-encoded index column holding the one entry of a dictionary holding `value`. */
   private def dictionaryEncoded(
       name: String,
@@ -554,7 +569,8 @@ class UtilsSuite extends CometTestBase {
     val width = BaseLargeVariableWidthVector.OFFSET_WIDTH.toLong
 
     val validity =
-      CometArrowAllocator.buffer(BitVectorHelper.getValidityBufferSize(values.length).toLong)
+      CometArrowAllocator.buffer(
+        BitVectorHelper.getValidityBufferSizeFromCount(values.length).toLong)
     val offsetBuffer = CometArrowAllocator.buffer(offsets.length * width)
     val data = CometArrowAllocator.buffer(offsets.last)
     val buffers = Seq(validity, offsetBuffer, data)

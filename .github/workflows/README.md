@@ -44,14 +44,16 @@ merge. Three jobs are still on `push`: `docs`, because it deploys to
 `pr_build_macos`, because of `actions/cache` scoping. A pull request can only restore caches saved on its
 own branch or on `main`, and the queue runs on a throwaway
 `gh-readonly-queue/*` branch whose caches are deleted with it. Without a push
-run, a `Cargo.lock` or `pom.xml` change would leave the cargo-ci, Maven and
-TPC-H/TPC-DS caches on `main` stale until the next unrelated change.
+run, a `Cargo.lock` or `pom.xml` change would leave the cargo-ci and Maven
+caches on `main` stale until the next unrelated change. The TPC-H and TPC-DS
+datasets do not depend on those files; the push run re-warms them only after
+eviction.
 
 Warming those caches is the only thing the push run is for, so on `push` the
 Linux build runs in **cache-refresh-only** mode: `build-native` and the two
 TPC-H/TPC-DS jobs, each stopping once its cache entry is written, and nothing
 else. The lints, the Rust tests, the `linux-test` matrix and the TPC query runs
-are skipped, which takes the push tier from 587 runner-minutes to about 40.
+are skipped, which takes the push tier from 587 runner-minutes to about 20.
 `linux-test-rust` writes no cache: a debug `native/target` is 4-5 GB, more than
 the rest of main's entries could leave room for (issue #6387). Three POLICY outputs express this: `build_linux`
 says whether the workflow runs at all, `build_linux_full` whether it runs the
@@ -215,11 +217,25 @@ Things that follow from that, and are easy to break:
   it tells apart by the caller's `github.workflow`, and `required_checks` skips
   itself when `Preflight` does. That starts no runner for a fork's schedule or
   for a second copy of a push, and leaves the bridge one workflow to look up. A
-  push that adds nothing to upstream `main`, such as a sync of the fork, selects
-  no build or test suite and writes to no build cache. A fork's caches are therefore cold unless a run on its `main` builds,
-  and each branch run rebuilds the native library: 59 minutes of wall time and
-  240 runner-minutes cold against 50 and 213 warm, measured 2026-10-28 on one
-  fork.
+  push to the fork's `main` that adds nothing to upstream, such as a sync, runs
+  the Linux build in cache-refresh-only mode (`compute` in `compute-changes.py`).
+  That writes the fork's `Linux-java-maven-*` and `cargo-ci` entries on `main`,
+  which has to be the fork's default branch for its other branches to restore
+  them. In a warm run of the same mode on upstream `main`
+  ([45050546538](https://github.com/apache/datafusion-comet/actions/runs/45050546538)),
+  its four Linux jobs (`Lint`, `build-native` and the two TPC jobs) took 16.5
+  minutes of job time, and about 20 with `Preflight` and `Detect changes`. A
+  cold first refresh takes longer. A fork `main` that carries its own commits
+  runs the PR tier instead, which saves those entries only when it builds, so
+  one whose own commits are docs-only stays cold. So does a `main` that is never
+  synced: each branch run downloads its Maven dependencies from Central and
+  rebuilds the native library, 59 minutes of wall time and 240 runner-minutes
+  cold against 50 and 213 warm, measured 2026-10-28 on one fork. The refresh
+  warms only the default profile's Maven dependencies. The Celeborn jobs build
+  with `-Pspark-3.5,scala-2.12,celeborn-reflection-compatibility`, so after
+  restoring that entry they still download the Spark 3.5 / Scala 2.12
+  dependency set. The other `lint-java` profiles, scalafix, and sbt, coursier
+  and Gradle still download too.
 - **Branch names compare without regard to case in Actions,** in `==`, `!=` and
   concurrency group names alike, and a fork can hold both `feature` and
   `Feature`. So a fork push has no concurrency group shared with another push: it
@@ -241,7 +257,8 @@ Things that follow from that, and are easy to break:
   that. It lists every file when it has nothing to go on (the fetch fails or
   there is no merge base), because selecting no suites then would report a green
   run for a change nobody could see. An empty diff with a merge base is a branch
-  that adds nothing to upstream, which selects nothing.
+  that adds nothing to upstream, which selects nothing but the cache refresh
+  above, and that only on the fork's `main`.
   `dev/ci/test-fork-push-changed-files.py` runs it against real repositories,
   including the stale-baseline revert and a branch whose commits only the fork's
   `main` has.
@@ -511,16 +528,29 @@ any of the paths above, and rejects a `save` that is missing the `github.ref`
 guard. `publish_snapshot.yml` is exempt in `CACHE_SAVE_SCOPE_EXEMPT`, because
 it runs from main on a schedule already.
 
-The TPC-H and TPC-DS dataset caches keep the read-write form and are out of
-scope entirely: `./tpch` and `./tpcds-sf-1` are a few hundred MB, they are not
-dependency trees, and they are keyed on this workflow file, so a pull request
-that edits it would regenerate the data on every run rather than once.
+The TPC-H and TPC-DS dataset caches also use separate restore and main-only
+save steps. Their keys include the generator (`GenTPCHData.scala` and `TPCH.scala`
+for TPC-H, the pinned `tpcds-kit` commit and root `pom.xml` hash for TPC-DS),
+scale factor and partition count. The root POM selects the Spark tests jar
+providing `GenTPCDSData` and `TPCDSTables`; hashing it conservatively invalidates
+TPC-DS on unrelated POM edits too.
+The generation arguments, keys and dataset paths use the same job environment
+values, so changing an input invalidates the dataset without unrelated workflow
+edits rotating its key. `dev/ci/check-ci-config.py` guards this coupling.
 
 A job that only ever runs on a pull request or in the queue keeps the guard
 anyway, and so never writes. That is deliberate — it restores from main's
-entry through `restore-keys` and downloads whatever else it needs, which is
-what a cold pull request already did. See the push-tier discussion above for
+entry through `restore-keys` (the TPC dataset restores require an exact key
+instead) and downloads whatever else it needs, which is what a cold pull
+request already did. See the push-tier discussion above for
 which jobs do run on main and therefore do write.
+
+Nightly-only jobs also run on `refs/heads/main`, so the `github.ref` guard
+alone does not keep them from writing. Jobs whose Maven entries only the next
+nightly would read — such as `delta_contrib_test.yml`, whose four per-profile
+Delta caches added ~7.5 GB on `main` — therefore skip saving altogether and
+restore `main`'s shared `Linux-java-maven-*` entry where compatible (issue
+#7754).
 
 ## Retrying flaky network operations
 
@@ -602,6 +632,36 @@ through either of them is covered without a step of its own; that includes
 the `java-test`, `rust-test` and `setup-spark-builder` callers. A new job that
 runs `./mvnw` without going through a setup action needs the step before its
 first Maven use.
+
+**Maven Central mirror.** `repo.maven.apache.org` answers GitHub-hosted runners
+with HTTP 429 often enough that retries alone do not save a job. Fork runs fail
+most, because the large dependency caches are written on upstream `main` only
+and a fork starts cold. `./.github/actions/maven-central-mirror`, which
+`maven-bootstrap` runs first, sends Maven Central downloads to Google's mirror
+(`maven-central.storage-download.googleapis.com`):
+
+- `MVNW_REPOURL` for the wrapper's download of Maven itself.
+- `MAVEN_ARGS=-gs <file>`: a global settings file with a `<mirror>` of
+  `central` only, so Apache snapshot and staging repositories are untouched and
+  a job's own `~/.m2/settings.xml` (`publish_snapshot`) still applies.
+- `DEFAULT_ARTIFACT_REPOSITORY` for Spark's `build/sbt` download of the sbt
+  launcher jar, and `~/.sbt/repositories` (mirror first, then Maven Central)
+  for the launcher's resolution of sbt itself. Spark's own build already lists
+  the mirror first for its dependencies.
+- `~/.gradle/init.d/maven-central-mirror.gradle` for the Iceberg jobs, which
+  points `mavenCentral()` at the mirror and puts the mirror ahead of
+  `gradlePluginPortal()`, since the portal redirects requests for artifacts it
+  does not host to `repo.maven.apache.org`.
+
+Maven has no fallback from a mirror, and neither has a redirected
+`mavenCentral()` in Gradle, so if Google's mirror is down, those jobs
+fail the same way they do on a 429 today. The mirror can trail Central by a few
+hours, which only matters for a dependency released that day.
+
+The `Lint Scala (syntactic)` job runs coursier, not Maven, so it does not use
+this action. It passes the same mirror to `coursier/setup-action` through its
+`mirrors` input, which covers the later `cs launch scalafix` too, and installs
+no apps, since the default `sbtn` resolves sbt itself.
 
 ## Job timeouts
 

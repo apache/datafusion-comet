@@ -411,15 +411,17 @@ async fn external_shuffle(
 /// Arrow's IPC writer truncates a sliced array's buffers per type — numeric and temporal values
 /// through `get_or_truncate_buffer`, byte arrays through `reencode_offsets`, list children through
 /// `get_list_array_buffers`, boolean bitmaps through `bit_slice`, and struct children because
-/// `ArrayData::slice` pushes the slice down into them. The view types are the exception: it slices
+/// `ArrayData::slice` pushes the slice down into them. The view types are one exception: it slices
 /// the views buffer but serializes every shared data buffer in full, since proving that no
-/// surviving view references a buffer is not cheap.
+/// surviving view references a buffer is not cheap. The other is a dictionary, whose whole values
+/// array it writes.
 ///
-/// [`RoundRobinStrategy::RowGroups`] is the only placement that can hand the writer a sliced
-/// array; everything else materializes a fresh batch through `interleave_record_batch`. So a view
-/// column anywhere in the schema would let a short run drag a whole batch's data buffers into the
-/// shuffle output, which is the opposite of what the strategy is for.
-fn contains_view_type(data_type: &DataType) -> bool {
+/// [`RoundRobinStrategy::RowGroups`], which records runs, hands the writer sliced arrays, and so
+/// does a row-indexed gather whose rows already sit in long runs. So a view column anywhere in the
+/// schema would let a run drag a whole batch's data buffers into the shuffle output. Positional
+/// placement falls back to hashing for such a schema (see `partitioning_for_schema`), and the row
+/// gather interleaves rather than slices, as it does for dictionaries (see `always_gathered`).
+pub(crate) fn contains_view_type(data_type: &DataType) -> bool {
     match data_type {
         DataType::Utf8View | DataType::BinaryView => true,
         DataType::List(field)
