@@ -134,6 +134,9 @@ under the License.
     <platform>darwin</platform>
     <arch>x86_64</arch>
     <comet.shade.packageName>org.apache.comet.shaded</comet.shade.packageName>
+    <!-- Bundles sharing a compatible Arrow Java version at runtime can set this to
+         org/apache/arrow/**. Run a clean build when switching relocation settings. -->
+    <comet.arrow.relocation.exclude>org/apache/arrow/c/**</comet.arrow.relocation.exclude>
     <!-- Used by some tests inherited from Spark to get project root directory -->
     <spark.test.home>${session.executionRootDirectory}</spark.test.home>
 
