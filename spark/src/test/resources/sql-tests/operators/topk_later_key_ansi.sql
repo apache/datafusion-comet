@@ -166,6 +166,23 @@ SELECT a FROM topk_nested ORDER BY a, try_cast(mt AS map<string, int>) IS NULL L
 query expect_fallback(can fail on rows that Spark's ordering skips)
 SELECT a FROM topk_nested ORDER BY a, try_cast(ast AS STRING) LIMIT 3
 
+statement
+CREATE TABLE topk_nested_cast(a int, arr array<string>, st struct<f: string>) USING parquet
+
+statement
+INSERT INTO topk_nested_cast SELECT /*+ REPARTITION(1) */ * FROM VALUES
+  (1, array('1'), named_struct('f', '1')),
+  (2, array('2'), named_struct('f', '2')),
+  (3, array('bad'), named_struct('f', 'bad')) AS t(a, arr, st)
+
+-- Array and struct casts can fail under ANSI even though a failing element only nulls the element
+-- under TRY; they must not be counted as cannotFail for a later TopK sort key
+query expect_fallback(can fail on rows that Spark's ordering skips)
+SELECT a FROM topk_nested_cast ORDER BY a, CAST(arr AS ARRAY<INT>) LIMIT 2
+
+query expect_fallback(can fail on rows that Spark's ordering skips)
+SELECT a FROM topk_nested_cast ORDER BY a, CAST(st AS STRUCT<f: INT>) LIMIT 2
+
 -- Floating-point arithmetic cannot fail even under ANSI mode
 query
 SELECT a, d FROM topk_types ORDER BY a, d * 1.1D, d + 1, d - 1, -d, abs(d) LIMIT 3

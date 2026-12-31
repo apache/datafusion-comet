@@ -29,13 +29,13 @@ import scala.util.Random
 import org.apache.hadoop.fs.Path
 import org.apache.spark.{SPARK_VERSION, SparkConf}
 import org.apache.spark.sql.{CometTestBase, DataFrame, Row, SaveMode}
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Cast, Literal}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Cast, EvalMode, Literal}
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.comet.{CometCollectLimitExec, CometGlobalLimitExec, CometLocalLimitExec, CometProjectExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.functions.{col, monotonically_increasing_id}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, BinaryType, BooleanType, ByteType, DataType, DataTypes, DateType, DecimalType, DoubleType, FloatType, IntegerType, LongType, MapType, ShortType, StringType, StructField, StructType, TimestampType}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, BooleanType, ByteType, DataType, DataTypes, DateType, DecimalType, DoubleType, FloatType, IntegerType, LongType, MapType, NumericType, ShortType, StringType, StructField, StructType, TimestampNTZType, TimestampType}
 
 import org.apache.comet.expressions.{CometCast, CometEvalMode}
 import org.apache.comet.rules.CometScanTypeChecker
@@ -2793,6 +2793,137 @@ class CometNativeCastSuite
         MapType(StringType, DoubleType)).foreach { toType =>
         castTest(input, toType)
       }
+    }
+  }
+
+  test("TRY cast of a map key that can fail is Unsupported") {
+    // https://github.com/apache/datafusion-comet/issues/5995
+    def level(from: DataType, to: DataType, mode: EvalMode.Value = EvalMode.TRY) =
+      CometCast.getSupportLevel(Cast(AttributeReference("m", from)(), to, None, mode))
+    val narrowing = (MapType(LongType, IntegerType), MapType(IntegerType, IntegerType))
+    val expected = Unsupported(Some(CometCast.tryCastNullMapKeyReason))
+    assert(level(narrowing._1, narrowing._2) == expected)
+    // Only TRY nulls a failing key. Legacy wraps and ANSI raises.
+    Seq(EvalMode.LEGACY, EvalMode.ANSI).foreach { mode =>
+      assert(level(narrowing._1, narrowing._2, mode).isInstanceOf[Compatible])
+    }
+    // A widening key cast cannot fail, and neither can these.
+    assert(
+      level(MapType(IntegerType, IntegerType), MapType(LongType, LongType))
+        .isInstanceOf[Compatible])
+    Seq(
+      BooleanType -> IntegerType,
+      IntegerType -> BooleanType,
+      TimestampType -> LongType,
+      TimestampType -> DateType,
+      DoubleType -> FloatType,
+      DecimalType(10, 2) -> FloatType,
+      DecimalType(10, 2) -> DoubleType,
+      StringType -> BinaryType,
+      ArrayType(LongType) -> ArrayType(IntegerType)).foreach { case (from, to) =>
+      assert(
+        level(MapType(from, IntegerType), MapType(to, IntegerType)).isInstanceOf[Compatible],
+        s"$from")
+    }
+    val structKey = (
+      StructType(Seq(StructField("a", LongType))),
+      StructType(Seq(StructField("a", IntegerType))))
+    assert(
+      level(MapType(structKey._1, IntegerType), MapType(structKey._2, IntegerType))
+        .isInstanceOf[Compatible])
+    // These have no native path, but are no longer refused for a null key, so they route through
+    // the codegen dispatcher; the SQL fixture pins that with expect_dispatch(try_cast).
+    Seq(BooleanType -> DecimalType(2, 0), IntegerType -> BinaryType, TimestampType -> BooleanType)
+      .foreach { case (from, to) =>
+        assert(
+          level(MapType(from, IntegerType), MapType(to, IntegerType)) ==
+            Unsupported(Some(s"Cast from $from to $to is not supported")),
+          s"$from")
+      }
+    // A value cast that can fail only becomes a null value, so the map stays native.
+    assert(
+      level(MapType(IntegerType, LongType), MapType(LongType, IntegerType))
+        .isInstanceOf[Compatible])
+    // A map inside an array key can still get a null key.
+    assert(
+      level(
+        MapType(ArrayType(MapType(LongType, IntegerType)), IntegerType),
+        MapType(ArrayType(MapType(IntegerType, IntegerType)), IntegerType)) == expected)
+    // A boolean key does not fit a decimal with no integral digits.
+    assert(
+      level(MapType(BooleanType, IntegerType), MapType(DecimalType(1, 1), IntegerType)) ==
+        expected)
+    // Date to timestamp is an upcast in Spark, but it overflows for extreme dates.
+    assert(level(MapType(DateType, IntegerType), MapType(TimestampType, IntegerType)) == expected)
+    // A map nested in an array and in a map value.
+    assert(level(ArrayType(narrowing._1), ArrayType(narrowing._2)) == expected)
+    assert(
+      level(MapType(IntegerType, narrowing._1), MapType(IntegerType, narrowing._2)) == expected)
+    // An earlier Incompatible struct field does not hide it (#6200).
+    var negScaleType: DecimalType = null
+    withSQLConf("spark.sql.legacy.allowNegativeScaleOfDecimal" -> "true") {
+      negScaleType = DecimalType(7, -2)
+    }
+    withSQLConf("spark.sql.legacy.allowNegativeScaleOfDecimal" -> "false") {
+      assert(
+        level(
+          StructType(Seq(StructField("a", negScaleType), StructField("m", narrowing._1))),
+          StructType(Seq(StructField("a", StringType), StructField("m", narrowing._2)))) ==
+          expected)
+    }
+  }
+
+  test("cannotFail keeps main's answer for existing type pairs") {
+    val numericWidening =
+      Seq(ByteType, ShortType, IntegerType, LongType, FloatType, DoubleType)
+    val integralDigits =
+      Map[DataType, Int](ByteType -> 3, ShortType -> 5, IntegerType -> 10, LongType -> 20)
+    def mainKeyCastCannotFail(from: DataType, to: DataType): Boolean =
+      (from, to) match {
+        case _ if from == to => true
+        case (f, t) if numericWidening.contains(f) && numericWidening.contains(t) =>
+          numericWidening.indexOf(f) < numericWidening.indexOf(t)
+        case (f, t: DecimalType) if integralDigits.contains(f) =>
+          t.precision - t.scale >= integralDigits(f)
+        case (f: DecimalType, t: DecimalType) =>
+          t.scale >= f.scale && t.precision - t.scale >= f.precision - f.scale
+        case (_: NumericType | BooleanType | DateType | TimestampType, StringType) => true
+        case _ => false
+      }
+    def mainCannotFail(from: DataType, to: DataType, mode: EvalMode.Value): Boolean = {
+      val hasTimestamp = Seq(from, to).exists(
+        SupportLevel.containsType(_, classOf[TimestampType], classOf[TimestampNTZType]))
+      val dateToString = SupportLevel.containsType(from, classOf[DateType]) &&
+        SupportLevel.containsType(to, classOf[StringType])
+      def atomic(dt: DataType): Boolean = dt match {
+        case _: NumericType | _: StringType | BooleanType | BinaryType | DateType => true
+        case _ => false
+      }
+      !hasTimestamp && !dateToString && (mode match {
+        case EvalMode.TRY => true
+        case EvalMode.LEGACY if atomic(from) && atomic(to) => true
+        case _ if from == StringType && to == BinaryType => true
+        case _ => mainKeyCastCannotFail(from, to)
+      })
+    }
+    val types = CometCast.supportedTypes ++ Seq(
+      ArrayType(IntegerType),
+      ArrayType(StringType),
+      ArrayType(TimestampType),
+      StructType(Seq(StructField("f", IntegerType))),
+      StructType(Seq(StructField("f", StringType))),
+      StructType(Seq(StructField("f", DateType))),
+      MapType(IntegerType, IntegerType),
+      MapType(StringType, IntegerType))
+    for {
+      from <- types
+      to <- types
+      mode <- Seq(EvalMode.LEGACY, EvalMode.ANSI, EvalMode.TRY)
+    } {
+      val cast = Cast(AttributeReference("a", from)(), to, None, mode)
+      assert(
+        CometCast.cannotFail(cast) == mainCannotFail(from, to, mode),
+        s"cannotFail($from -> $to, $mode)")
     }
   }
 
