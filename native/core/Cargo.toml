@@ -31,7 +31,8 @@ include = [
     "Cargo.toml",
 ]
 
-# this crate is used in the Spark plugin and does not contain public Rust APIs so we do not publish this crate
+# Distributions embedding the experimental Rust scan API pin a Git revision.
+# We ship the Spark plugin and do not publish this crate to crates.io.
 publish = false
 
 [dependencies]
@@ -55,6 +56,7 @@ log = "0.4"
 log4rs = "1.4.0"
 prost = "0.14.3"
 jni = { workspace = true }
+linkme = "0.3.40"
 rand = { workspace = true }
 num = { workspace = true }
 tempfile = "3.26.0"

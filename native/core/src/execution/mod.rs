@@ -17,6 +17,7 @@
 
 //! PoC of vectorization execution through JNI to Rust.
 pub mod c_udf;
+pub mod contrib_scan;
 #[cfg(feature = "delta")]
 pub mod delta_dv;
 pub mod expressions;

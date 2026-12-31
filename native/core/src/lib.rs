@@ -143,6 +143,7 @@ pub extern "system" fn Java_org_apache_comet_NativeBase_init(
         };
 
         init_logging(&path, &log_level)?;
+        execution::contrib_scan::validate(&execution::contrib_scan::SCAN_PROVIDERS)?;
 
         // Initialize the global Java VM
         let java_vm = env.get_java_vm()?;
@@ -235,6 +236,19 @@ pub fn is_feature_enabled(feature: &str) -> bool {
         "hdfs-opendal" => cfg!(feature = "hdfs-opendal"),
         _ => false, // Unknown features return false
     }
+}
+
+/// Check the same type URL that the physical planner dispatches on the executor.
+#[no_mangle]
+pub extern "system" fn Java_org_apache_comet_NativeBase_supportsNativeScan(
+    env: EnvUnowned,
+    _: JClass,
+    type_url: JString,
+) -> jni::sys::jboolean {
+    try_unwrap_or_throw(&env, |env| {
+        let url: String = type_url.try_to_string(env)?;
+        Ok(execution::contrib_scan::lookup(&url).is_some())
+    })
 }
 
 /// JNI: can object_store build a store AND an object key for this URL?
