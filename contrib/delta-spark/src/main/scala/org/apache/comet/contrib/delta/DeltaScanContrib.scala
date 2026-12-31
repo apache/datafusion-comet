@@ -19,9 +19,12 @@
 
 package org.apache.comet.contrib.delta
 
+import org.apache.hadoop.fs.Path
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.comet.CometDeltaNativeScanExec
+import org.apache.spark.sql.comet.{CometDeltaNativeScanExec, ScanRowUpperBound}
+import org.apache.spark.sql.delta.DeltaParquetFileFormat
+import org.apache.spark.sql.delta.stats.PreparedDeltaFileIndex
 import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
 import org.apache.spark.sql.execution.datasources.HadoopFsRelation
 
@@ -40,6 +43,32 @@ import org.apache.comet.rules.CometScanContrib
  * converts later; mixing it in here would convert the node a second time).
  */
 class DeltaScanContrib extends CometScanContrib with Logging {
+
+  override def rowUpperBound(relation: HadoopFsRelation, files: Seq[Path]): Option[BigInt] = {
+    if (relation.fileFormat.getClass != classOf[DeltaParquetFileFormat]) return None
+    val bound = relation.location match {
+      case index: PreparedDeltaFileIndex =>
+        val scan = index.preparedScan
+        // Delta may relist files when the live filters differ from the prepared filters.
+        // Compare the complete multiset, not just its size. Physical rows include DV deletions.
+        if (scan.version != scan.scannedSnapshot.version ||
+          !index.inputFiles.sorted.sameElements(files.map(_.toString).sorted)) {
+          None
+        } else {
+          val records = scan.files.map(_.numPhysicalRecords)
+          if (records.forall(_.exists(_ >= 0))) {
+            Some(records.iterator.flatten.map(n => BigInt(n)).sum)
+          } else {
+            // Delta can discard individual AddFile statistics after gathering scan totals.
+            scan.scanned.rows
+              .filter(n => n >= 0 && scan.scanned.files.contains(files.size.toLong))
+              .map(n => BigInt(n))
+          }
+        }
+      case _ => None
+    }
+    bound.orElse(ScanRowUpperBound.parquet(relation, files))
+  }
 
   override def tryTransformV1(
       plan: SparkPlan,
