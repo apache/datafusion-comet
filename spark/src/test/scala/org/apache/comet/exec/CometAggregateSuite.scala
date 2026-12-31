@@ -60,6 +60,81 @@ class CometAggregateSuite extends CometTestBase with AdaptiveSparkPlanHelper {
   override protected def sparkConf: SparkConf =
     super.sparkConf.set(SQLConf.ANSI_ENABLED.key, "false")
 
+  test("grouping sets share partial aggregate inputs and preserve stored nulls") {
+    val input = spark
+      .range(0, 4096, 1, 4)
+      .selectExpr(
+        "id % 4 AS region",
+        "IF(id % 7 = 0, NULL, id % 9) AS category",
+        "IF(id % 3 = 0, 'A', 'B') AS status",
+        "CAST(id % 19 AS DECIMAL(8, 2)) AS price",
+        "CAST(id % 5 AS INT) AS quantity")
+    withParquetTable(input, "events") {
+      val query =
+        """SELECT region, category, grouping_id(), sum(price * quantity), count(*),
+          |       sum(CASE WHEN status = 'A' THEN quantity END), bit_or(quantity + 1)
+          |FROM events
+          |GROUP BY GROUPING SETS ((region, category), (region), (category), ())""".stripMargin
+      for (enabled <- Seq(true, false)) {
+        withSQLConf(
+          CometConf.COMET_EXEC_AGGREGATE_GROUPING_SETS_SHARE_INPUTS_ENABLED.key ->
+            enabled.toString) {
+          val (_, plan) = checkSparkAnswerAndOperator(query)
+          val partials = collect(plan) {
+            case agg: CometBaseAggregateExec if agg.modes == Seq(Partial) => agg.nativeOp
+          }
+          assert(partials.size == 1, plan)
+          val partial = partials.head
+          assert(partial.getChildren(0).hasExpand, plan)
+          assert(partial.getHashAgg.getGroupingSetsShareInputsEnabled == enabled, plan)
+        }
+      }
+    }
+  }
+
+  test("grouping sets share partial aggregate inputs without splitting checked sums") {
+    // With a 384 KiB task limit the partial aggregate emits the detail groups
+    // before processing the subtotal. Emitting both together loses the subtotal's -1
+    // from the next partial, where MaxValue + 1 would then overflow.
+    withSQLConf(
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      SQLConf.SHUFFLE_PARTITIONS.key -> "16",
+      CometConf.COMET_EXEC_RANGE_ENABLED.key -> "true",
+      CometConf.COMET_BATCH_SIZE.key -> "8192",
+      CometConf.COMET_SHUFFLE_ENABLED.key -> "true",
+      CometConf.COMET_SHUFFLE_MODE.key -> "jvm",
+      CometConf.COMET_OFFHEAP_MEMORY_POOL_FRACTION.key -> (0.375 / 2048).toString) {
+      for ((dataType, maximum, function, ansi) <- Seq(
+          ("DECIMAL(38,0)", "9" * 38, "sum", false),
+          ("BIGINT", Long.MaxValue.toString, "try_sum", false),
+          ("BIGINT", Long.MaxValue.toString, "sum", true))) {
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi.toString) {
+          // The adjustment is zero for every row. Keep a computed argument so this
+          // also exercises sharing, even though a plain SUM(v) needs no projection.
+          val query =
+            s"""SELECT r, c, grouping_id(), $function(v + adjustment)
+               |FROM (
+               |  SELECT r, i % 4096 AS c, i DIV 8194 AS adjustment,
+               |         CASE i WHEN 8191 THEN CAST(-1 AS $dataType)
+               |                WHEN 8192 THEN CAST('$maximum' AS $dataType)
+               |                WHEN 8193 THEN CAST(1 AS $dataType)
+               |                ELSE CAST(0 AS $dataType) END AS v
+               |  FROM (SELECT id DIV 8194 AS r, id % 8194 AS i FROM range(0, 16388, 1, 2))
+               |)
+               |GROUP BY GROUPING SETS ((r, c), (r))""".stripMargin
+          val (_, plan) = checkSparkAnswerAndOperator(query)
+          val partialRows = collect(plan) {
+            case agg: CometHashAggregateExec if agg.modes == Seq(Partial) =>
+              agg.metrics("output_rows").value
+          }
+          // Each partition owns a distinct region. Its last two rows repeat detail keys
+          // 0 and 1, so they add two partial rows only if the first batch emitted early.
+          assert(partialRows == Seq(2L * (4096 + 2 + 1)), plan)
+        }
+      }
+    }
+  }
+
   // TODO: To be addressed after DF 55 migration
   ignore("grouped aggregate metrics are forwarded without fabricating global metrics") {
     val aggregateMetricNames =
