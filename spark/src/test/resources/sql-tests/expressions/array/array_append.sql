@@ -46,3 +46,11 @@ SELECT array_append(array(1, 2, 3), 4), array_append(array(), 1), array_append(c
 query
 SELECT array_append(array(map(1, 2), map(3, 4)), map(5, 6)),
        array_append(array(map(1, array(2))), map(3, array(4)))
+
+-- Spark declares the elements of map_values nullable, but the Arrow elements are non-null when the
+-- map's values are. First as the item, then inside the source array.
+query
+SELECT array_append(array(arr), map_values(map('k', coalesce(val, 0)))) FROM test_array_append
+
+query
+SELECT array_append(array_repeat(map_values(if(val > 1, map('k', coalesce(val, 0)), NULL)), 2), arr) FROM test_array_append

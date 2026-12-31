@@ -959,7 +959,7 @@ fn equal_ignoring_nullability(a: &DataType, b: &DataType) -> bool {
 
 /// Return a copy of `data_type` with every nested field marked nullable. Map key fields are left
 /// non-nullable to preserve Arrow's map invariant. Primitive types are returned unchanged.
-fn make_all_fields_nullable(data_type: &DataType) -> DataType {
+pub(super) fn make_all_fields_nullable(data_type: &DataType) -> DataType {
     fn nullable_field(field: &Field, nullable: bool) -> FieldRef {
         Arc::new(
             Field::new(

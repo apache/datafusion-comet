@@ -297,3 +297,7 @@ INSERT INTO test_array_insert_map VALUES (1), (2), (NULL)
 
 query
 SELECT array_insert(array(map(1, coalesce(id, 0))), 2, map(2, coalesce(id, 0))) FROM test_array_insert_map
+
+-- map_values returns non-null Arrow elements here, although Spark declares them nullable
+query
+SELECT array_insert(array(array(id)), 1, map_values(map('k', coalesce(id, 0)))) FROM test_array_insert_map
