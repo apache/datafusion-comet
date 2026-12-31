@@ -752,6 +752,15 @@ mod tests {
         ]));
         RecordBatch::try_new(schema, vec![left, right]).unwrap()
     }
+    /// A batch whose value `a` cannot be NULL, so that `lazy_in_list` leaves a lone candidate,
+    /// which Spark always evaluates, to the membership check here
+    fn non_null_value_batch(left: ArrayRef, right: ArrayRef) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", left.data_type().clone(), false),
+            Field::new("b", right.data_type().clone(), true),
+        ]));
+        RecordBatch::try_new(schema, vec![left, right]).unwrap()
+    }
     fn columns() -> (Arc<dyn PhysicalExpr>, Arc<dyn PhysicalExpr>) {
         (Arc::new(Column::new("a", 0)), Arc::new(Column::new("b", 1)))
     }
@@ -1131,7 +1140,7 @@ mod tests {
             Arc::new(ListArray::from_iter_primitive::<Float64Type, _, _>([Some(
                 vec![Some(-0.0)],
             )]));
-        let batch = batch(Arc::clone(&array), array);
+        let batch = non_null_value_batch(Arc::clone(&array), array);
         for volatile in [false, true] {
             let calls = Arc::new(AtomicUsize::new(0));
             let probe: Arc<dyn PhysicalExpr> = Arc::new(Probe {
@@ -1161,7 +1170,7 @@ mod tests {
             Some(vec![Some(0.0)]),
             None,
         ]));
-        let batch = batch(l, r);
+        let batch = non_null_value_batch(l, r);
         let (a, b) = columns();
         // An expression of b that returns a scalar for an empty batch
         let candidate: Arc<dyn PhysicalExpr> = Arc::new(Probe {
@@ -1186,7 +1195,7 @@ mod tests {
         let r: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Float64Type, _, _>([Some(
             vec![Some(2.0)],
         )]));
-        let batch = batch(l, r);
+        let batch = non_null_value_batch(l, r);
         let (a, b) = columns();
         let calls = Arc::new(AtomicUsize::new(0));
         let value: Arc<dyn PhysicalExpr> = Arc::new(Probe {
