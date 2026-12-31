@@ -82,6 +82,15 @@ impl PhysicalExpr for GetStructField {
         Ok(self.child.nullable(input_schema)? || self.child_field(input_schema)?.is_nullable())
     }
 
+    fn return_field(&self, input_schema: &Schema) -> DataFusionResult<Arc<Field>> {
+        Ok(Arc::new(
+            self.child_field(input_schema)?
+                .as_ref()
+                .clone()
+                .with_nullable(self.nullable(input_schema)?),
+        ))
+    }
+
     fn evaluate(&self, batch: &RecordBatch) -> DataFusionResult<ColumnarValue> {
         let child_value = self.child.evaluate(batch)?;
 
@@ -207,5 +216,23 @@ mod tests {
             !expr.nullable(&schema).unwrap(),
             "a non-nullable field of a non-nullable struct must remain non-nullable"
         );
+    }
+
+    #[test]
+    fn get_struct_field_preserves_field_metadata() {
+        let metadata = std::collections::HashMap::from([
+            ("ARROW:extension:name".to_string(), "spark.ext".to_string()),
+            ("custom_key".to_string(), "custom_val".to_string()),
+        ]);
+        let inner: Fields = Fields::from(vec![
+            Field::new("payload", DataType::Binary, false).with_metadata(metadata.clone())
+        ]);
+        let schema = Schema::new(vec![Field::new("s", DataType::Struct(inner), true)]);
+
+        let expr = GetStructField::new(Arc::new(Column::new("s", 0)), 0);
+        let return_field = expr.return_field(&schema).unwrap();
+        assert_eq!(return_field.data_type(), &DataType::Binary);
+        assert!(return_field.is_nullable());
+        assert_eq!(return_field.metadata(), &metadata);
     }
 }
