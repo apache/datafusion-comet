@@ -150,10 +150,10 @@ to protobuf and implements the partitioning logic in Rust.
 
 ### Shuffle Manager
 
-| Class                    | Location                                   | Description                                                                                                                                                     |
-| ------------------------ | ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CometShuffleManager`    | `.../shuffle/CometShuffleManager.scala`    | Extends Spark's `SortShuffleManager`. Selects Comet writers and readers for Comet handles. Spark handles all other shuffles and cleans up both kinds of output. |
-| `CometShuffleDependency` | `.../shuffle/CometShuffleDependency.scala` | Extends `ShuffleDependency`. Contains `shuffleType` (`CometColumnarShuffle` or `CometNativeShuffle`) and schema info.                                           |
+| Class                    | Location                                   | Description                                                                                                                                                                                                                                                                                          |
+| ------------------------ | ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CometShuffleManager`    | `.../shuffle/CometShuffleManager.scala`    | Extends Spark's `SortShuffleManager`. Selects Comet writers and readers for Comet handles. Spark handles all other shuffles and cleans up both kinds of output.                                                                                                                                      |
+| `CometShuffleDependency` | `.../shuffle/CometShuffleDependency.scala` | Extends `ShuffleDependency` through `ShimCometShuffleDependency`, a base class per Spark version. Contains `shuffleType` (`CometColumnarShuffle` or `CometNativeShuffle`), schema info and, on Spark 4.1 and later, the order-independent shuffle checksum settings, which native shuffle turns off. |
 
 ### Shuffle Handles
 
@@ -193,19 +193,22 @@ Selection logic in `CometShuffleManager.shouldBypassMergeSort()`:
 1. `ShuffleWriteProcessor` calls `CometShuffleManager.getWriter()`
 2. Writer receives `Iterator[Product2[K, V]]` where V is `UnsafeRow`
 3. Rows are serialized and buffered in off-heap memory pages
-4. When memory threshold or batch size is reached, the buffered rows are written. `CometDiskBlockWriter`
+4. On Spark 4.1 and later, each row also updates the dependency's order-independent checksum for its
+   partition (`updateRowChecksum()`), when the shuffle has checksums. The writer puts the aggregated value
+   into the `MapStatus` it reports to the driver (`createMapStatus()`)
+5. When memory threshold or batch size is reached, the buffered rows are written. `CometDiskBlockWriter`
    calls `SpillWriter.doSpilling()` for its partition. `CometShuffleExternalSorter` calls
    `SpillSorter.writeSortedPartitions()` once for each spill and once more for the final file, and each
    call writes every partition
-5. Native code converts the rows to Arrow arrays and writes them as Arrow IPC blocks. `doSpilling()`
+6. Native code converts the rows to Arrow arrays and writes them as Arrow IPC blocks. `doSpilling()`
    passes one partition's row addresses and sizes to `Native.writeSortedFileNative()`. `SpillSorter`
    sorts its record pointers by partition with `Native.sortRowPartitionsNative()`, a radix sort that
    uses the half of the pointer array `ShuffleInMemorySorter` keeps free as scratch space, then
    passes them, with the address of each data page, to `Native.writeSortedPartitionsNative()`. That
    call reads the rows in place, writes every partition of the spill, and returns each partition's
    length and checksum
-6. For bypass writer: partition files are concatenated into final output
-7. For sort writer: spill files are merged
+7. For bypass writer: partition files are concatenated into final output
+8. For sort writer: spill files are merged
 
 ### Read Path
 
