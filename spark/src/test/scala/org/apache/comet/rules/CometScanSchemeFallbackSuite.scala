@@ -276,7 +276,15 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
     assert(openable("s3://bucket/k.parquet"))
     assert(openable("blob://bucket/k.parquet"))
     assert(openable("file:///tmp/k.parquet"))
+    assert(openable("file:/tmp/k.parquet"))
     assert(openable("/tmp/k.parquet"))
+    // A `file` location with a host: LocalFs would open `/localhost/tmp/k.parquet` instead.
+    assert(
+      !openable("file://localhost/tmp/k.parquet"),
+      "a file location with 2 slashes falls back: native would open a different path")
+    assert(
+      !openable("file://tmp/k.parquet"),
+      "a file location with 2 slashes falls back: native would open a different path")
     // Hostless alias: openable -- the bucket is promoted from the first path segment.
     assert(
       openable("blob:///bucket/k.parquet"),
@@ -1062,6 +1070,17 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
     assert(
       reasons.exists(r => r.contains("'file'") && r.contains(mixedStorageReason)),
       s"expected the mixed-storage fall-back reason, got: $reasons")
+  }
+
+  test("iceberg scan: a local data file location with a URL host is declined") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    // iceberg-rust's LocalFs strips only `file:/`, so it would open `/localhost/...` instead.
+    val location = s"file://localhost${fakeRootDir.getAbsolutePath}/t/a.parquet"
+    val (claimed, reasons) = planIcebergScanOverHdfs(Seq(location), metadataPrefix = "")
+    assert(claimed.isEmpty, "a file:// location with a host must not be claimed")
+    assert(
+      reasons.exists(r => r.contains(location) && r.contains("with a URL host")),
+      s"expected the file-host fall-back reason, got: $reasons")
   }
 
   test("iceberg scan: S3 data files of a table whose metadata is local are declined") {
