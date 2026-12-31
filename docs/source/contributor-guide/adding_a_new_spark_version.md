@@ -74,18 +74,22 @@ properties:
   Scala patch version, so check that `org.scalameta:semanticdb-scalac_<scala.version>`
   exists at this version. Without it, `make format` and the Lint Java CI job
   cannot run scalafix on the new profile.
-- `shims.majorVerSrc`, `shims.minorPlusVerSrc`, `shims.spark42PlusVerSrc`, and
-  `shims.minorVerSrc`: the directory names the build helper plugin adds to the
-  source path. By convention the major-version directory groups shims shared
-  across the family (for example `spark-4.x`), the `spark-X.Y+` directories
-  hold shims shared from a minor version onward (set to the empty placeholder
-  `spark-none` on older profiles), and the minor-version directory holds
-  per-release shims (for example `spark-4.2`).
+- `shims.majorVerSrc`, `shims.minorPlusVerSrc`, `shims.spark42PlusVerSrc`,
+  `shims.preSpark43VerSrc`, `shims.spark4Pre43VerSrc`, and `shims.minorVerSrc`:
+  the directory names the build helper plugin adds to the source path. By
+  convention the major-version directory groups shims shared across the family
+  (for example `spark-4.x`), the `spark-X.Y+` directories hold shims shared from
+  a minor version onward (set to the empty placeholder `spark-none` on older
+  profiles), the pre-version directories (`spark-pre-4.3` for 3.5–4.2 and
+  `spark-4.0-4.2` for 4.0–4.2) hold shims shared before a breaking release (set
+  to `spark-none` on newer profiles), and the minor-version directory holds
+  per-release shims (for example `spark-4.3`).
 
 ### Lay Out the Shim Directories
 
 The build helper plugin in `spark/pom.xml` adds `src/main/${shims.majorVerSrc}`,
-`src/main/${shims.minorPlusVerSrc}`, `src/main/${shims.spark42PlusVerSrc}`, and
+`src/main/${shims.minorPlusVerSrc}`, `src/main/${shims.spark42PlusVerSrc}`,
+`src/main/${shims.preSpark43VerSrc}`, `src/main/${shims.spark4Pre43VerSrc}`, and
 `src/main/${shims.minorVerSrc}` to the compile source roots. Maven compiles all
 of a profile's active source roots together, so the roots must be disjoint (a
 class cannot be defined in more than one active root for the same profile). The
@@ -95,6 +99,9 @@ typical pattern is:
   the whole 4.x family.
 - `spark/src/main/spark-4.1+/` and `spark/src/main/spark-4.2+/` for shims
   shared from that minor release onward.
+- `spark/src/main/spark-pre-4.3/` (Spark 3.5–4.2) and
+  `spark/src/main/spark-4.0-4.2/` (Spark 4.0–4.2) for shims shared across
+  older releases before an upstream API change in 4.3.
 - `spark/src/main/spark-X.Y/org/apache/comet/shims/` for files that have to
   diverge for one specific release.
 

@@ -28,6 +28,7 @@ import org.scalactic.source.Position
 import org.scalatest.Tag
 
 import org.apache.commons.io.FileUtils
+import org.apache.spark.SparkConf
 import org.apache.spark.sql.CometTestBase
 import org.apache.spark.sql.comet.{CometNativeScanExec, CometScanExec}
 import org.apache.spark.sql.comet.execution.shuffle.CometShuffleExchangeExec
@@ -38,6 +39,16 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.comet.testing.{DataGenOptions, FuzzDataGenerator, ParquetGenerator, SchemaGenOptions}
 
 class CometFuzzTestBase extends CometTestBase with AdaptiveSparkPlanHelper {
+
+  override protected def sparkConf: SparkConf = {
+    val conf = super.sparkConf
+    if (CometSparkSessionExtensions.isSpark43Plus) {
+      // Spark 4.3.0 (SPARK-37019) reads nullable ColumnarArray elements before checking isNullAt,
+      // hitting uninitialized dictionary IDs in Spark's OffHeapColumnVector (#7920).
+      conf.set("spark.sql.columnVector.offheap.enabled", "false")
+    }
+    conf
+  }
 
   var filename: String = null
 

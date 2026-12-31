@@ -23,8 +23,6 @@
 -- The sweep tracks #6385.
 --
 -- MinSparkVersion: 4.2
--- Config: spark.comet.expression.ArrayExcept.allowIncompatible=true
--- Config: spark.comet.expression.ArrayIntersect.allowIncompatible=true
 
 statement
 CREATE TABLE fs_edge_double(id INT, c DOUBLE, neg BOOLEAN) USING parquet
@@ -86,22 +84,4 @@ query
 WITH p AS (SELECT id, IF(lneg, -l, l) AS l, IF(rneg, -r, r) AS r FROM fs_pair_float)
 SELECT id, array_union(array(l), array(r)) FROM p
 
--- array_intersect, DOUBLE
-query
-WITH p AS (SELECT id, IF(lneg, -l, l) AS l, IF(rneg, -r, r) AS r FROM fs_pair_double)
-SELECT id, array_intersect(array(l), array(r)) FROM p
-
--- array_intersect, FLOAT
-query
-WITH p AS (SELECT id, IF(lneg, -l, l) AS l, IF(rneg, -r, r) AS r FROM fs_pair_float)
-SELECT id, array_intersect(array(l), array(r)) FROM p
-
--- array_except, DOUBLE
-query
-WITH p AS (SELECT id, IF(lneg, -l, l) AS l, IF(rneg, -r, r) AS r FROM fs_pair_double)
-SELECT id, array_except(array(l), array(r)) FROM p
-
--- array_except, FLOAT
-query
-WITH p AS (SELECT id, IF(lneg, -l, l) AS l, IF(rneg, -r, r) AS r FROM fs_pair_float)
-SELECT id, array_except(array(l), array(r)) FROM p
+-- array_intersect and array_except cases live in array_intersect_except_4_2.sql (SPARK-59602, #7921).

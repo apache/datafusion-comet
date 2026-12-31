@@ -29,6 +29,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.comet.{CapturedSQLConf, CometMetricNode, NativeExecContext}
+import org.apache.spark.sql.comet.shims.ShimBlockingShuffleManager
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.types.StructType
@@ -112,7 +113,7 @@ class CometShuffleDependency[K: ClassTag, V: ClassTag, C: ClassTag](
   @transient private[shuffle] lazy val materialization
       : Option[CometCelebornShuffleMaterialization[K, V, C]] = {
     if (shuffleType == CometNativeShuffle && !useLocalShuffle && rdd.getNumPartitions > 0) {
-      rdd.context.env.shuffleManager match {
+      ShimBlockingShuffleManager.blockingShuffleManager(rdd.context.env) match {
         case manager: CometCelebornShuffleManager =>
           val instance = new CometCelebornShuffleMaterialization(this, manager)
           materializationInstance = instance

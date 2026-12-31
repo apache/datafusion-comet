@@ -19,7 +19,9 @@
 
 package org.apache.spark.sql.comet.shims
 
+import org.apache.spark.{ShuffleDependency, SparkEnv}
 import org.apache.spark.shuffle.{BlockingShuffleManager, ShuffleBlockResolver, ShuffleManager}
+import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 
 /**
  * Base type for Comet's shuffle managers. Spark 4.3 rejects a `spark.shuffle.manager` that is not
@@ -36,4 +38,16 @@ object ShimBlockingShuffleManager {
       throw new IllegalStateException(
         s"${other.getClass.getName} is not a BlockingShuffleManager, so it has no block resolver")
   }
+
+  /**
+   * The configured blocking shuffle manager, avoiding the deprecated `SparkEnv.shuffleManager`.
+   */
+  def blockingShuffleManager(env: SparkEnv): ShuffleManager = env.blockingShuffleManager
+
+  /** Routes shuffle I/O to the manager serving `dependency` (blocking or pipelined in 4.3+). */
+  def shuffleManagerFor(env: SparkEnv, dependency: ShuffleDependency[_, _, _]): ShuffleManager =
+    env.shuffleManagerFor(dependency)
+
+  /** True when Spark 4.3 marked `exchange` as a Real-Time Mode pipelined shuffle. */
+  def isPipelinedShuffle(exchange: ShuffleExchangeExec): Boolean = exchange.pipelined
 }

@@ -56,7 +56,7 @@ import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
 import org.apache.spark.storage.StorageLevel
 
 import org.apache.comet.{CometArrowAllocator, CometConf, CometKryoRegistrator, ExtendedExplainInfo}
-import org.apache.comet.CometSparkSessionExtensions.isSpark40Plus
+import org.apache.comet.CometSparkSessionExtensions.{isSpark40Plus, isSpark43Plus}
 import org.apache.comet.rules.{CometCacheBuildRule, CometCacheColumnarRule}
 import org.apache.comet.vector.{CometPlainVector, CometVector}
 
@@ -102,6 +102,12 @@ class CometInMemoryCacheSuite extends CometTestBase {
     conf.set(
       "spark.sql.cache.serializer",
       "org.apache.spark.sql.comet.execution.arrow.ArrowCachedBatchSerializer")
+    if (isSpark43Plus) {
+      // Spark 4.3 (SPARK-58210) enabled these by default, turning single-stage aggregates into
+      // Complete mode that Comet does not yet support natively (#7919).
+      conf.set("spark.sql.execution.replaceHashWithSortAgg", "false")
+      conf.set("spark.sql.execution.combineAdjacentAggregation", "false")
+    }
     conf
   }
 

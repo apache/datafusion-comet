@@ -23,6 +23,8 @@
 
 -- Config: spark.sql.ansi.enabled=true
 -- Config: spark.sql.legacy.followThreeValuedLogicInArrayExists=true
+-- Workaround for Spark 4.3.0 SPARK-37019 OffHeapColumnVector AIOOBE on nullable array<string> (#7920).
+-- Config: spark.sql.columnVector.offheap.enabled=false
 
 statement
 CREATE TABLE test_exists_lambda_ansi(id int, ints array<int>, strs array<string>) USING parquet

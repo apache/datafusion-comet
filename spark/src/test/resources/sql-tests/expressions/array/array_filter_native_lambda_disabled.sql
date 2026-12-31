@@ -18,6 +18,8 @@
 -- With the native lambda off, every lambda runs on the dispatcher.
 
 -- Config: spark.comet.exec.nativeLambda.enabled=false
+-- Workaround for Spark 4.3.0 SPARK-37019 OffHeapColumnVector AIOOBE on nullable array<string> (#7920).
+-- Config: spark.sql.columnVector.offheap.enabled=false
 
 statement
 CREATE TABLE test_filter_lambda_off(id int, strs array<string>, ints array<int>, c int) USING parquet

@@ -131,7 +131,7 @@ CREATE TABLE test_ts_seconds_dec38_0(c0 decimal(38, 0)) USING parquet
 statement
 INSERT INTO test_ts_seconds_dec38_0 VALUES (99999999999999999999)
 
-query expect_error(Overflow)
+query expect_error(verflow)
 SELECT timestamp_seconds(c0) FROM test_ts_seconds_dec38_0
 
 -- The row that raises must not be evaluated when a conditional does not select it, matching

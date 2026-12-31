@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.util.sideBySide
 import org.apache.spark.sql.comet.{CometCollectLimitExec, CometColumnarToRowExec, CometIcebergWriteExec, CometMapInBatchExec, CometNativeWriteExec, CometPlan, CometRangeExec, CometSparkToColumnarExec}
 import org.apache.spark.sql.comet.execution.shuffle.{CometColumnarShuffle, CometShuffleExchangeExec}
 import org.apache.spark.sql.comet.shims.{MapInBatchInfo, ShimCometMapInBatch}
-import org.apache.spark.sql.comet.util.Utils.containsVariantType
+import org.apache.spark.sql.comet.util.Utils.{containsTimestampNanosType, containsVariantType}
 import org.apache.spark.sql.execution.{ColumnarToRowExec, RowToColumnarExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.QueryStageExec
 import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
@@ -119,6 +119,10 @@ case class EliminateRedundantTransitions(session: SparkSession)
           withFallbackReason(
             c,
             "Comet columnar-to-row conversion does not support type VariantType")
+        } else if (containsTimestampNanosType(child.schema)) {
+          withFallbackReason(
+            c,
+            "Comet columnar-to-row conversion does not support nanosecond timestamp types")
         } else {
           val op = CometColumnarToRowExec(child)
           if (c.logicalLink.isEmpty) {
@@ -310,6 +314,12 @@ case class EliminateRedundantTransitions(session: SparkSession)
             if ((info.output ++ info.child.output).exists(attr =>
                 containsVariantType(attr.dataType))) {
               withFallbackReason(plan, "Comet Python operators do not support type VariantType")
+              None
+            } else if ((info.output ++ info.child.output).exists(attr =>
+                containsTimestampNanosType(attr.dataType))) {
+              withFallbackReason(
+                plan,
+                "Comet Python operators do not support nanosecond timestamp types")
               None
             } else {
               extractColumnarChild(info.child).map(child => (info, child))

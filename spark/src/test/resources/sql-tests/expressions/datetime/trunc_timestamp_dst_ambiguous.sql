@@ -27,7 +27,8 @@
 
 -- Config: spark.comet.expression.TruncTimestamp.allowIncompatible=true
 -- Config: spark.sql.parquet.int96RebaseModeInWrite=CORRECTED
--- ConfigMatrix: spark.sql.session.timeZone=America/Los_Angeles,America/New_York,America/Sao_Paulo,Africa/Monrovia,Asia/Aden,America/Havana,America/Toronto,America/Asuncion
+-- America/Havana lives in trunc_timestamp_dst_ambiguous_havana_4_2.sql (SPARK-56769, #7921).
+-- ConfigMatrix: spark.sql.session.timeZone=America/Los_Angeles,America/New_York,America/Sao_Paulo,Africa/Monrovia,Asia/Aden,America/Toronto,America/Asuncion
 
 statement
 CREATE TABLE test_trunc_ambiguous(ts timestamp) USING parquet
