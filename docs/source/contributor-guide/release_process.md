@@ -509,6 +509,12 @@ parent pom too, but `publish-to-maven.sh` leaves them out of the upload: `comet-
 The script closes the staging repository but does not release it. Releasing to Maven Central is a manual step
 performed only after the vote passes (see [Publishing Maven Artifacts](#publishing-maven-artifacts) below).
 
+Nexus checks the staging repository when it closes it, and it rejects a signature it cannot verify against
+`keyserver.ubuntu.com`. If a check fails, or an upload fails, the script prints the error and the staging
+repository's ID and exits without closing it. Drop that repository in the Nexus UI, fix the problem, and run the
+script again on the same local repository. Each run removes the signatures and hashes of the previous one before
+signing again.
+
 Note that the Maven artifacts are always published under the final release version (e.g. `0.13.0`), not the RC
 version — the `-rc1` / `-rc2` suffix only appears in the git tag and the source tarball in SVN. Because the script
 creates a new staging repository on each run, re-staging the same version for a subsequent RC is supported as long
