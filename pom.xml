@@ -127,6 +127,8 @@ under the License.
          reflection only). Each Spark profile pins it to its Hadoop line; override with
          -Dhadoop-azure.version to test another release. -->
     <hadoop-azure.version>3.4.2</hadoop-azure.version>
+    <!-- Overridden by each Spark profile; this default matches the default spark-4.1 profile -->
+    <iceberg.version>1.11.0</iceberg.version>
     <!-- Extra scalatest tags to exclude, comma separated, for example
          -DtagsToExclude=org.apache.comet.tags.AzureTest. -->
     <tagsToExclude></tagsToExclude>

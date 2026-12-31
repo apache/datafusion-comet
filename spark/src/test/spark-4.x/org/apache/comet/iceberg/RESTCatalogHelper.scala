@@ -44,7 +44,7 @@ trait RESTCatalogHelper {
       f: (String, org.eclipse.jetty.server.Server, File) => Unit): Unit = {
     import org.apache.iceberg.inmemory.InMemoryCatalog
     import org.apache.iceberg.CatalogProperties
-    import org.apache.iceberg.rest.{RESTCatalogAdapter, RESTCatalogServlet}
+    import org.apache.iceberg.rest.{RESTCatalogServlet, VendedCredentialsRESTCatalogAdapter}
     import org.eclipse.jetty.server.Server
     import org.eclipse.jetty.servlet.{ServletContextHandler, ServletHolder}
     import org.eclipse.jetty.server.handler.gzip.GzipHandler
@@ -57,11 +57,9 @@ trait RESTCatalogHelper {
       "in-memory",
       java.util.Map.of(CatalogProperties.WAREHOUSE_LOCATION, effectiveWarehouse))
 
-    val adapter = new RESTCatalogAdapter(backendCatalog)
-    if (vendedCredentials.nonEmpty) {
-      import scala.jdk.CollectionConverters._
-      adapter.setVendedCredentials(vendedCredentials.asJava)
-    }
+    import scala.jdk.CollectionConverters._
+    val adapter =
+      new VendedCredentialsRESTCatalogAdapter(backendCatalog, vendedCredentials.asJava)
     val servlet = new RESTCatalogServlet(adapter)
 
     val servletContext = new ServletContextHandler(ServletContextHandler.NO_SESSIONS)
