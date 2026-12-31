@@ -1100,6 +1100,7 @@ enum AggregateMode {
   Partial = 0;
   Final = 1;
   PartialMerge = 2;
+  Complete = 3;
 }
 
 message Expand {

@@ -27,7 +27,7 @@ import scala.jdk.CollectionConverters._
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Expression, SortOrder}
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateMode, Final, Partial, PartialMerge}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateMode, Complete, Final, Partial, PartialMerge}
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -409,9 +409,13 @@ case class CometExecRule(session: SparkSession, queryStagePrep: Boolean = false)
           if agg.modes == Seq(Partial) &&
             !QueryPlanSerde.allAggsSupportNativePartialToSparkFinal(agg.aggregateExpressions) =>
         restoreSparkPartial(agg, reason)
-      // Final output is ordinary SQL data; any partial below it belongs to another aggregate.
-      case agg: CometBaseAggregateExec if agg.modes.contains(Final) => agg
-      case agg: BaseAggregateExec if agg.aggregateExpressions.exists(_.mode == Final) => agg
+      // Final and Complete output is ordinary SQL data; any partial below it belongs to another
+      // aggregate.
+      case agg: CometBaseAggregateExec if agg.modes.exists(m => m == Final || m == Complete) =>
+        agg
+      case agg: BaseAggregateExec
+          if agg.aggregateExpressions.exists(e => e.mode == Final || e.mode == Complete) =>
+        agg
       case placeholder: CometSinkPlaceHolder =>
         val child = restore(placeholder.child)
         if (child eq placeholder.child) placeholder else child
