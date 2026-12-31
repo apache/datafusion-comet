@@ -70,9 +70,7 @@ The following features are not supported and cause Comet to fall back to Spark:
   `spark.sql.caseSensitive=false`. Spark's analyzer normally rejects such a schema before the scan
   is planned.
 
-Some Parquet reads return results that differ from Spark without falling back to Spark, such as
-reads of dates and timestamps written with the legacy hybrid Julian/Gregorian calendar
-([#5010](https://github.com/apache/datafusion-comet/issues/5010)).
+Some Parquet reads return results that differ from Spark without falling back to Spark.
 [Reads that differ from Spark](#reads-that-differ-from-spark) lists them, with the
 issues that track them.
 
@@ -283,13 +281,13 @@ for production, so do not turn it off to avoid an entry on this page.
 
 ### Reads that differ from Spark
 
-- **Dates and timestamps written with the legacy calendar.** Spark before 3.0, and later versions
-  with `spark.sql.parquet.datetimeRebaseModeInWrite=LEGACY`, write these values in the hybrid
-  Julian/Gregorian calendar. The native Parquet scan reads them as proleptic Gregorian, so values
-  before October 15, 1582 are wrong in projections and predicates. It ignores
-  `spark.sql.parquet.datetimeRebaseModeInRead` and the file's `org.apache.spark.legacyDateTime`
-  metadata ([#5010](https://github.com/apache/datafusion-comet/issues/5010)). The
-  [Delta scan](delta.md) rebases.
+- **Legacy-calendar timestamps written in a time zone other than UTC.** Spark before 3.0, and later
+  versions with `spark.sql.parquet.datetimeRebaseModeInWrite=LEGACY`, write dates and timestamps
+  in the hybrid Julian/Gregorian calendar. The native Parquet scan resolves each file's rebase
+  policy from its writer metadata and `spark.sql.parquet.datetimeRebaseModeInRead`, as Spark
+  does, and rebases dates exactly. Timestamps before 1900 are rebased when the file records UTC
+  as the writer's time zone; for any other zone the scan raises an error where Spark returns the
+  rebased value.
 - **INT96 timestamps inside legacy-format lists.** In scans without Parquet modular encryption
   configured, Comet returns incorrect values for INT96 timestamps outside the nanosecond range
   (roughly 1677 to 2262) in legacy lists, such as those written by Hive or by Spark with

@@ -200,8 +200,7 @@ fn plan_delta_spark_scan(
 
     // `true`: Delta data files may predate the table (e.g. converted or imported parquet) or
     // be written with LEGACY rebase modes, and only each file's own footer metadata can say so
-    // -- resolve the datetime calendar-rebase policy per file rather than inheriting
-    // NativeScan's documented no-rebase behavior (see datetime_rebase.rs). The session read
+    // -- resolve the datetime calendar-rebase policy per file (see datetime_rebase.rs). The session read
     // modes forwarded in delta_common cover files whose metadata does not decide (converted
     // non-Spark parquet); absent delta_common (defensive -- the injector always sets it)
     // degrades to empty modes, i.e. the EXCEPTION refuse-ancient posture.
