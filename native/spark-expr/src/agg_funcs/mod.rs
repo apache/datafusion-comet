@@ -41,6 +41,18 @@ mod sum_int;
 mod variance;
 mod welford;
 
+use arrow::datatypes::{DataType, FieldRef};
+use datafusion::common::{internal_err, Result};
+use std::sync::Arc;
+
+/// The item field of the `List` type an aggregate declares as its result.
+pub(crate) fn list_item(list: &DataType) -> Result<FieldRef> {
+    match list {
+        DataType::List(item) => Ok(Arc::clone(item)),
+        other => internal_err!("expected a List, got {other}"),
+    }
+}
+
 pub use approx_percentile::ApproxPercentile;
 pub use avg::Avg;
 pub use avg_decimal::AvgDecimal;
