@@ -25,6 +25,7 @@ import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
 import scala.jdk.CollectionConverters._
 import scala.util.DynamicVariable
+import scala.util.control.NonFatal
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.expressions._
@@ -1335,14 +1336,17 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
    * The subexpressions that occur more than once in the expressions of the operator being
    * serialized, as Spark's subexpression elimination finds them. Where Spark eliminates them, it
    * evaluates each for every row, before the expressions that use them: in the generated code of
-   * an aggregation always, and in a projection, such as a project or a shuffle's partitioning
-   * keys, only when `spark.sql.subexpressionElimination.enabled` is on. Other operators, such as
-   * a filter or a sort, are treated like a projection, which at worst keeps them evaluated for
-   * every row where Spark does not, or sends to Spark an expression the dispatcher could run. A
-   * dispatched expression falls back where it and Spark could evaluate one of them, or one it
-   * repeats itself, on different rows, see `skipsSharedSubexpression`. They are found on the
-   * first `canShortCircuitNulls` call for the operator (or `skipsSharedSubexpression`), so an
-   * operator without an argument to skip never runs `EquivalentExpressions`. `None` outside
+   * an aggregation always, and in a projection, such as a project, a shuffle's partitioning keys
+   * or the prefix Spark computes for a sort's first key, only when
+   * `spark.sql.subexpressionElimination.enabled` is on. A sort compares its later keys one by one
+   * and never shares among them. In a filter's or a join's condition, a join's keys or an
+   * aggregation's results, whether Spark shares depends on how it runs the operator (see
+   * `certain`), so a function that would skip a shared subexpression that can raise falls back
+   * there rather than guess. A dispatched expression falls back where it and Spark could evaluate
+   * one of them, or one it repeats itself, on different rows, see `skipsSharedSubexpression`.
+   * They are found on the first `canShortCircuitNulls` call for the operator (or
+   * `canEvaluateSkippedEagerly` or `skipsSharedSubexpression`), so an operator without an
+   * argument to skip never runs `EquivalentExpressions`. `None` outside
    * `withSharedSubexpressions`, where they are unknown. `canSkipEvaluation` counts only those
    * that can raise, see `cannotRaise`.
    */
@@ -1360,8 +1364,6 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
         Nil
       }
 
-    // The shared subexpressions that can raise. Promotion wraps decimal arithmetic in
-    // CheckOverflow, which `cannotRaise` does not list, so that arithmetic is always kept.
     lazy val raising: Seq[Expression] = common.filterNot(cannotRaise)
   }
 
@@ -1377,10 +1379,16 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
 
   /**
    * Whether evaluating `expr` on a row cannot raise, whatever the row holds. This fails closed:
-   * an expression is assumed to raise unless it is listed. Numeric arithmetic and casts between
-   * the types `plainCastType` lists raise only in the ANSI eval mode they carry, but some
-   * expressions raise in any mode, such as `element_at` with the index 0, the arithmetic of
-   * intervals and a date cast to a timestamp, so those stay out.
+   * an expression is assumed to raise unless it is listed. Casts between the types
+   * `plainCastType` lists and numeric addition, subtraction, multiplication and division raise
+   * only in the ANSI eval mode they carry. Integral division, remainder and `pmod` are kept to
+   * the LEGACY eval mode and to operands that are not decimals: on a zero divisor they raise in
+   * the TRY eval mode too, except a remainder on Spark 4, and a decimal quotient past 39 integral
+   * digits raises in every mode. A decimal overflow check raises where it does not return NULL. A
+   * cast Spark calls an up-cast raises only into a target `safeUpCastTarget` does not list, and a
+   * cast of a literal only if evaluating it does. Some expressions raise in any mode, such as
+   * `element_at` with the index 0, arithmetic that returns an interval, a date cast to a
+   * timestamp and a string `concat` past the size limit, so those stay out.
    */
   private def cannotRaise(expr: Expression): Boolean =
     !expr.exists(!nodeCannotRaise(_))
@@ -1388,23 +1396,37 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
   private def nodeCannotRaise(node: Expression): Boolean = {
     def plainArithmetic(a: BinaryExpression, mode: EvalMode.Value): Boolean =
       mode != EvalMode.ANSI && a.dataType.isInstanceOf[NumericType]
+    def legacyArithmetic(a: BinaryExpression, mode: EvalMode.Value): Boolean =
+      mode == EvalMode.LEGACY && a.dataType.isInstanceOf[NumericType] &&
+        !a.children.exists(_.dataType.isInstanceOf[DecimalType])
     node match {
       case _: Literal | _: AttributeReference | _: BoundReference | _: GetStructField => true
+      case _: CreateArray | _: CreateNamedStruct | _: Murmur3Hash | _: XxHash64 => true
       case _: BinaryComparison | _: IsNull | _: IsNotNull | _: Not | _: And | _: Or | _: In |
           _: InSet | _: IsNaN | _: Coalesce | _: If | _: CaseWhen =>
         true
       case _: Length | _: Upper | _: Lower | _: Substring | _: StartsWith | _: EndsWith |
-          _: Contains =>
+          _: Contains | _: StringTrim | _: StringTrimLeft | _: StringTrimRight =>
+        true
+      case _: Year | _: Month | _: DayOfMonth => true
+      case c: Cast if c.child.isInstanceOf[Literal] => evaluates(c)
+      // An up-cast raises in no eval mode, except into a target outside the allow-list
+      case c: Cast
+          if Cast.canUpCast(c.child.dataType, c.dataType) && safeUpCastTarget(c.dataType) =>
         true
       case c: Cast =>
         evalMode(c) != CometEvalMode.ANSI && plainCastType(c.child.dataType) &&
         plainCastType(c.dataType)
+      case c: CheckOverflow => c.nullOnOverflow
       case a: Add => plainArithmetic(a, a.evalMode)
       case a: Subtract => plainArithmetic(a, a.evalMode)
       case a: Multiply => plainArithmetic(a, a.evalMode)
       case a: Divide => plainArithmetic(a, a.evalMode)
-      case a: IntegralDivide => plainArithmetic(a, a.evalMode)
-      case a: Remainder => plainArithmetic(a, a.evalMode)
+      case a: IntegralDivide => legacyArithmetic(a, a.evalMode)
+      case a: Remainder => legacyArithmetic(a, a.evalMode)
+      case a: Pmod => legacyArithmetic(a, a.evalMode)
+      case u: UnaryMinus => !u.failOnError && u.dataType.isInstanceOf[NumericType]
+      case a: Abs => !a.failOnError && a.dataType.isInstanceOf[NumericType]
       case _ => false
     }
   }
@@ -1414,14 +1436,44 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
    * closed by listing the types that are known to be safe. Casts to or from dates, timestamps and
    * intervals are left out: some raise in every eval mode, such as a date cast to a timestamp,
    * which overflows `Math.multiplyExact` for a date past about the year 294247. Maps are left out
-   * too, since a cast key can become NULL.
+   * too, since a cast key can become NULL, and so are a CHAR or VARCHAR, whose length a cast
+   * checks.
    */
   private def plainCastType(dataType: DataType): Boolean = dataType match {
+    case _: CharType | _: VarcharType => false
     case _: NumericType | _: StringType | BooleanType | BinaryType | NullType => true
     case ArrayType(elementType, _) => plainCastType(elementType)
     case StructType(fields) => fields.forall(f => plainCastType(f.dataType))
     case _ => false
   }
+
+  /**
+   * Whether an up-cast to `dataType` cannot raise in any eval mode. This fails closed by listing
+   * the target types known to be safe. A timestamp is left out: widening a date to one overflows
+   * `Math.multiplyExact` for a date past about the year 294247. So are a CHAR or VARCHAR, whose
+   * length a cast checks.
+   */
+  private def safeUpCastTarget(dataType: DataType): Boolean = dataType match {
+    case _: CharType | _: VarcharType => false
+    case _: NumericType | _: StringType | BooleanType | BinaryType | NullType | DateType |
+        _: DayTimeIntervalType | _: YearMonthIntervalType =>
+      true
+    case ArrayType(elementType, _) => safeUpCastTarget(elementType)
+    case MapType(keyType, valueType, _) =>
+      safeUpCastTarget(keyType) && safeUpCastTarget(valueType)
+    case StructType(fields) => fields.forall(f => safeUpCastTarget(f.dataType))
+    case _ => false
+  }
+
+  /** Whether evaluating `expr`, which has no input, succeeds. */
+  private def evaluates(expr: Expression): Boolean =
+    try {
+      expr.eval()
+      true
+    } catch {
+      // Failing here, even for want of a time zone, counts as able to fail
+      case NonFatal(_) => false
+    }
 
   /**
    * Runs `f`, which serializes an operator whose expressions are `expressions`. Code that
@@ -1431,11 +1483,15 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
    * row whatever `spark.sql.subexpressionElimination.enabled` says. An aggregation that Spark
    * runs without generated code shares none when it is off, and stays eager in Comet. `certain`
    * says whether Spark shares among `expressions` however it runs the operator. It does for a
-   * project, a shuffle's keys and a TakeOrderedAndProject's list. A filter's condition, which
-   * whole-stage code evaluates without elimination through Spark 4.1, a sort's keys, a top-k
-   * ordering and a join are uncertain, as is an aggregation, whose expressions hold both its
-   * functions' inputs and its results. Nothing is certain in the NO_CODEGEN factory mode, whose
-   * interpreted projections evaluate a shared subexpression only when an expression asks for it.
+   * projection in generated code (its interpreted fallback evaluates them lazily, as before), an
+   * aggregation's function inputs, a shuffle's keys, a TakeOrderedAndProject's list and a sort's
+   * first key, whose prefix is one projection that shares within that key as a project does. A
+   * sort's later keys and a top-k ordering's keys are compared one by one and never share. A
+   * filter's or a join's condition, a join's keys and an aggregation's results are uncertain:
+   * their sharing depends on the Spark version, whole-stage codegen or the join side. Other
+   * operators, such as an expand, a generate or a window, are uncertain as a conservative
+   * default. Nothing is certain in the NO_CODEGEN factory mode, whose interpreted projections
+   * evaluate a shared subexpression only when an expression asks for it.
    */
   def withSharedSubexpressions[T](
       expressions: Seq[Expression],
@@ -1449,25 +1505,87 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
   }
 
   /**
-   * Whether native execution may skip the arguments of `expr` after the first on the rows where
-   * an earlier argument is NULL, as Spark's evaluation of a null-intolerant `BinaryExpression` or
-   * `TernaryExpression` does. Not if one of them holds a subexpression that can raise and that
-   * the operator's expressions share and Spark eliminates: Spark evaluates that for every row,
-   * and raises if it fails on a row whose array is NULL. Nor outside `withSharedSubexpressions`,
-   * where what they share is unknown.
+   * Why an expression falls back where it would skip an argument holding a shared subexpression
+   * that can raise in an operator whose sharing is uncertain (see `shortCircuitFallbackReason`).
    */
-  def canShortCircuitNulls(expr: Expression): Boolean = canSkipEvaluation(expr.children.tail)
+  val uncertainSharedSubexpressionReason: String =
+    "An argument this expression skips after a NULL argument holds a subexpression that the " +
+      "operator's other expressions share, and whether Spark evaluates it for every row " +
+      "depends on how Spark runs this operator"
+
+  /** Why an expression falls back where it can neither skip nor evaluate an argument eagerly. */
+  val failingSharedSubexpressionReason: String =
+    "An argument this expression skips after a NULL argument holds a subexpression that the " +
+      "operator's other expressions share and that can fail, which Spark evaluates for every " +
+      "row, and native execution can neither skip the argument nor evaluate all of it for " +
+      "every row"
+
+  /** The reasons a function that skips an argument after a NULL one may fall back. */
+  val sharedSubexpressionReasons: Seq[String] =
+    Seq(uncertainSharedSubexpressionReason, failingSharedSubexpressionReason)
+
+  /**
+   * Why the expression being converted falls back where neither `canShortCircuitNulls` nor
+   * `canEvaluateSkippedEagerly` holds.
+   */
+  def shortCircuitFallbackReason: String =
+    if (sharedSubexpressions.value.exists(!_.certain)) uncertainSharedSubexpressionReason
+    else failingSharedSubexpressionReason
+
+  /**
+   * The arguments of `expr` that Spark's evaluation of a null-intolerant `BinaryExpression` or
+   * `TernaryExpression` skips on a row where an earlier one is NULL: those after the first
+   * nullable argument other than the last.
+   */
+  private def skippableArguments(expr: Expression): Seq[Expression] = {
+    val firstNullable = expr.children.init.indexWhere(_.nullable)
+    if (firstNullable < 0) Nil else expr.children.drop(firstNullable + 1)
+  }
+
+  /**
+   * Whether native execution may skip the arguments of `expr` that Spark skips after a NULL one.
+   * Not if one of them holds a subexpression that can raise and that the operator's expressions
+   * share and Spark eliminates: Spark evaluates that for every row, and raises if it fails on a
+   * row whose array is NULL. Nor, unless they cannot fail, outside `withSharedSubexpressions`,
+   * where what they share is unknown. See `canEvaluateSkippedEagerly` for the other choice.
+   */
+  def canShortCircuitNulls(expr: Expression): Boolean =
+    canSkipEvaluation(skippableArguments(expr))
+
+  /**
+   * Whether native execution may instead evaluate those arguments for every row, as Spark does
+   * where everything in them that can fail lies inside a subexpression the operator's expressions
+   * share: what else they hold cannot be observed. Only where Spark's sharing is certain (see
+   * `withSharedSubexpressions`). True outside `withSharedSubexpressions`, where native execution
+   * evaluates them for every row. Where neither this nor `canShortCircuitNulls` holds, `expr`
+   * falls back to Spark.
+   */
+  def canEvaluateSkippedEagerly(expr: Expression): Boolean =
+    sharedSubexpressions.value.forall { s =>
+      s.certain &&
+      skippableArguments(expr).forall(arg => failsOnlyShared(DecimalPrecision.promote(arg), s))
+    }
+
+  /** Whether an operator's conversion has set what its expressions share. */
+  def inSharedSubexpressionScope: Boolean = sharedSubexpressions.value.isDefined
+
+  private def failsOnlyShared(expr: Expression, shared: SharedSubexpressions): Boolean =
+    shared.common.exists(_.semanticEquals(expr)) ||
+      (nodeCannotRaise(expr) && expr.children.forall(failsOnlyShared(_, shared)))
 
   /**
    * Whether native execution may leave `skippable`, expressions that Spark evaluates only for
    * some rows, unevaluated on the rows Spark skips. Not if one of them holds a subexpression that
    * can raise and that the operator's expressions share and Spark eliminates, nor outside
-   * `withSharedSubexpressions`; see `canShortCircuitNulls`. Normalize both sides with decimal
-   * promotion so callers may pass either original or already-promoted trees.
+   * `withSharedSubexpressions` unless none of them can fail; see `canShortCircuitNulls`.
+   * Normalize both sides with decimal promotion so callers may pass either original or
+   * already-promoted trees.
    */
   def canSkipEvaluation(skippable: Seq[Expression]): Boolean = {
-    // Subexpression elimination never shares a leaf, such as a column or a literal
-    skippable.forall(_.isInstanceOf[LeafExpression]) || sharedSubexpressions.value.exists { s =>
+    // Skipping what cannot fail is unobservable, and subexpression elimination never shares a
+    // leaf, such as a column or a literal
+    skippable.forall(e => e.isInstanceOf[LeafExpression] || cannotRaise(e)) ||
+    sharedSubexpressions.value.exists { s =>
       !holdsSharedSubexpression(skippable, s.raising)
     }
   }
@@ -1480,7 +1598,8 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
    * repeats for every row, and so can raise where Spark skips it. Where Spark is `certain` to
    * eliminate what the operator shares, a subexpression counts when it is only one of the two,
    * such as a repeat in a conditional branch, which Spark does not hoist. Elsewhere both count.
-   * They count whether or not they can raise. False outside `withSharedSubexpressions`.
+   * Only one that can raise counts: evaluating one that cannot on rows the other skips is
+   * unobservable. False outside `withSharedSubexpressions`.
    */
   def skipsSharedSubexpression(expr: Expression): Boolean =
     sharedSubexpressions.value.exists { s =>
@@ -1488,7 +1607,8 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
         if (SQLConf.get.subexpressionEliminationEnabled) commonSubexpressions(Seq(expr))
         else Nil
       def counts(e: Expression): Boolean =
-        !s.certain || s.common.exists(_.semanticEquals(e)) != repeated.exists(_.semanticEquals(e))
+        !cannotRaise(e) && (!s.certain ||
+          s.common.exists(_.semanticEquals(e)) != repeated.exists(_.semanticEquals(e)))
       expr.exists { node =>
         val skippable = node match {
           // the divisor is evaluated first, so only the dividend (`left`) can be skipped
@@ -1656,22 +1776,28 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
    * Has native execution evaluate the arguments of `scalarFunc`, the serialized `expr`, the way
    * Spark evaluates those of a null-intolerant `BinaryExpression` or `TernaryExpression`: each
    * argument after the first only for the rows where no earlier argument is NULL, unless
-   * `canShortCircuitNulls` rules it out. Otherwise every argument is evaluated over the whole
-   * batch, so one that can fail, such as an ANSI cast of a malformed string, fails on a row that
-   * Spark returns NULL for without evaluating it (#6613). The arguments must be in the order
-   * Spark evaluates them, and the function must return NULL wherever an argument other than the
-   * last is NULL. The native planner drops the guard when every later argument can be evaluated
-   * for any row, such as a column or a literal.
+   * `canShortCircuitNulls` rules it out. Evaluating one that can fail, such as an ANSI cast of a
+   * malformed string, over the whole batch would fail on a row that Spark returns NULL for
+   * without evaluating it (#6613). Where the skip is ruled out, every argument is evaluated over
+   * the whole batch if `canEvaluateSkippedEagerly` allows it, and otherwise `expr` falls back to
+   * Spark. The arguments must be in the order Spark evaluates them, and the function must return
+   * NULL wherever an argument other than the last is NULL. The native planner drops the guard
+   * when every later argument can be evaluated for any row, such as a column or a literal.
    */
   def withNullShortCircuit(expr: Expression, scalarFunc: Option[Expr]): Option[Expr] =
-    scalarFunc.map { proto =>
+    scalarFunc.flatMap { proto =>
       require(proto.hasScalarFunc, s"not a scalar function: $proto")
-      if (canShortCircuitNulls(expr)) {
-        proto.toBuilder
-          .setScalarFunc(proto.getScalarFunc.toBuilder.setNullShortCircuit(true))
-          .build()
+      val shortCircuit = canShortCircuitNulls(expr)
+      if (shortCircuit) {
+        Some(
+          proto.toBuilder
+            .setScalarFunc(proto.getScalarFunc.toBuilder.setNullShortCircuit(true))
+            .build())
+      } else if (canEvaluateSkippedEagerly(expr)) {
+        Some(proto)
       } else {
-        proto
+        withFallbackReason(expr, shortCircuitFallbackReason)
+        None
       }
     }
 
