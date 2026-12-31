@@ -42,7 +42,7 @@ query expect_fallback(holds a calendar interval)
 SELECT map_from_arrays(array(1.0D), array(make_interval(0, 0, 0, 0, 0, 0, s)))[1.0D]
 FROM test_interval_output_big
 
--- Native map construction compares floating-point keys by bits, so this would dispatch.
+-- The computed interval value puts this floating-point map on the dispatch path.
 query expect_fallback(holds a calendar interval)
 SELECT map_from_arrays(array(1.0D), array(make_interval(0, 0, 0, 0, 0, 0, s)))
 FROM test_interval_output_big
@@ -55,7 +55,7 @@ FROM test_interval_output_big
 query expect_dispatch(arrays_zip)
 SELECT arrays_zip(array(map(1, s))) FROM test_interval_output_big
 
--- Under LAST_WIN `map_from_arrays` has no native path for any key type, so this would dispatch.
+-- Under LAST_WIN a string-keyed `map_from_arrays` would dispatch.
 statement
 SET spark.sql.mapKeyDedupPolicy=LAST_WIN
 
