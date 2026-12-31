@@ -23,7 +23,6 @@ import org.apache.arrow.vector.{BigIntVector, ValueVector, VarBinaryVector}
 import org.apache.spark.SparkEnv
 import org.apache.spark.benchmark.Benchmark
 import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, AttributeSeq, BindReferences, Expression}
-import org.apache.spark.sql.execution.adaptive.QueryStageExec
 
 import org.apache.comet.{CometArrowAllocator, CometConf}
 import org.apache.comet.codegen.CometBatchKernelCodegen
@@ -100,14 +99,9 @@ object CometScalaUDFDispatchBenchmark extends CometBenchmarkBase {
         val df = spark.sql(query(f))
         df.noop()
         val plan = stripAQEPlan(df.queryExecution.executedPlan)
-        // A query stage is a leaf, so check the plan inside each one separately.
-        val stagePlans = collect(plan) { case s: QueryStageExec => s.plan }
-        (plan +: stagePlans)
-          .flatMap(findFirstNonCometOperator(_, classOf[QueryStageExec]))
-          .headOption
-          .foreach { op =>
-            throw new IllegalStateException(s"$label ran ${op.nodeName} in Spark:\n$plan")
-          }
+        findFirstNonCometOperator(plan).foreach { op =>
+          throw new IllegalStateException(s"$label ran ${op.nodeName} in Spark:\n$plan")
+        }
       }
   }
 
