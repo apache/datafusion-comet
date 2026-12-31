@@ -333,13 +333,17 @@ object NativeWriteUtils {
     val hasDate = output.exists(a => SupportLevel.containsType(a.dataType, classOf[DateType]))
     val hasTimestamp =
       output.exists(a => SupportLevel.containsType(a.dataType, classOf[TimestampType]))
+    val conf = SQLConf.get
     // getConf also reads the 3.x legacy alias keys. Both modes default to EXCEPTION on 3.x and
     // to CORRECTED on 4.0+.
     def isLegacy(mode: Any): Boolean = mode.toString == "LEGACY"
     val datetimeLegacy = (hasDate || hasTimestamp) &&
-      isLegacy(SQLConf.get.getConf(SQLConf.PARQUET_REBASE_MODE_IN_WRITE))
-    val int96Legacy =
-      hasTimestamp && isLegacy(SQLConf.get.getConf(SQLConf.PARQUET_INT96_REBASE_MODE_IN_WRITE))
+      isLegacy(conf.getConf(SQLConf.PARQUET_REBASE_MODE_IN_WRITE))
+    // int96RebaseModeInWrite only governs INT96 timestamps; INT64 encodings (TIMESTAMP_MICROS,
+    // TIMESTAMP_MILLIS) use datetimeRebaseModeInWrite instead.
+    val int96Legacy = hasTimestamp &&
+      conf.parquetOutputTimestampType == SQLConf.ParquetOutputTimestampType.INT96 &&
+      isLegacy(conf.getConf(SQLConf.PARQUET_INT96_REBASE_MODE_IN_WRITE))
     val legacyModeKeys =
       (if (datetimeLegacy) Seq(SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key) else Nil) ++
         (if (int96Legacy) Seq(SQLConf.PARQUET_INT96_REBASE_MODE_IN_WRITE.key) else Nil)
