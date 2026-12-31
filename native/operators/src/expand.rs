@@ -69,6 +69,11 @@ impl ExpandExec {
         }
     }
 
+    /// Expressions for each grouping set, in output column order.
+    pub fn projections(&self) -> &[Vec<Arc<dyn PhysicalExpr>>] {
+        &self.projections
+    }
+
     /// Derives the operator's output schema from *every* projection, not just the first.
     ///
     /// Each projection produces the same output columns, so their types agree except where a

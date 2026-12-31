@@ -968,6 +968,8 @@ message HashAggregate {
   bool ordered_by_grouping_keys = 9;
   // Attach this partial MIN/MAX execution's live bound to an eligible native reader.
   bool dynamic_filter_enabled = 10;
+  // The driver proved that every subset of every decimal SUM fits across all maps.
+  bool rollup_sum_safe = 12;
 }
 
 message Limit {

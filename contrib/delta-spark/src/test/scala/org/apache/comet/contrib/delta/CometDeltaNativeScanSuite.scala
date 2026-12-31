@@ -29,7 +29,7 @@ import org.apache.spark.CometListenerBusUtils
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
 import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, DynamicPruningExpression, DynamicPruningSubquery, Expression, NamedExpression, StructsToJson}
-import org.apache.spark.sql.comet.{CometDeltaNativeScanExec, CometSubqueryBroadcastExec}
+import org.apache.spark.sql.comet.{CometDeltaNativeScanExec, CometHashAggregateExec, CometSubqueryBroadcastExec}
 import org.apache.spark.sql.execution.{FileSourceScanExec, InSubqueryExec, QueryExecution, ReusedSubqueryExec, ScalarSubquery, SparkPlan, SubqueryBroadcastExec, SubqueryExec}
 import org.apache.spark.sql.execution.datasources.v2.V2TableWriteExec
 import org.apache.spark.sql.functions.{col, lit, to_json}
@@ -49,6 +49,37 @@ import org.apache.comet.serde.operator.CometNativeScan
  * and page level.
  */
 class CometDeltaNativeScanSuite extends CometDeltaTestBase {
+
+  test("hierarchical rollup uses the pinned Delta snapshot with either scan implementation") {
+    withTempPath { dir =>
+      val path = dir.getAbsolutePath
+      val data = spark
+        .range(0, 1024, 1, 4)
+        .selectExpr("id % 4 AS region", "id % 7 AS store", "cast(id as decimal(18,2)) AS v")
+      data.write.format("delta").save(path)
+      data.write.format("delta").mode("append").save(path)
+      for (native <- Seq(false, true); version <- Seq(0, 1)) {
+        withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          DeltaScanConf.COMET_DELTA_NATIVE_ENABLED.key -> native.toString,
+          CometConf.COMET_CONVERT_FROM_PARQUET_ENABLED.key -> "true",
+          CometConf.COMET_SHUFFLE_ENABLED.key -> "true",
+          CometConf.COMET_SHUFFLE_MODE.key -> "native",
+          CometConf.COMET_EXEC_AGGREGATE_HIERARCHICAL_ROLLUP_ENABLED.key -> "true") {
+          val query = s"""SELECT region, store, grouping_id(), sum(v)
+                         |FROM delta.`$path` VERSION AS OF $version WHERE region >= 0
+                         |GROUP BY ROLLUP(region, store)""".stripMargin
+          val (_, plan) = checkSparkAnswer(query)
+          val scans = collect(plan) { case s: CometDeltaNativeScanExec => s }
+          assert(scans.nonEmpty == native, plan)
+          val rows = collect(plan) { case a: CometHashAggregateExec =>
+            a.metrics.get("rollup_input_rows").map(_.value).getOrElse(0L)
+          }.sum
+          assert(rows == (version + 1) * 1024L, plan)
+        }
+      }
+    }
+  }
 
   test("plain delta table reads natively with identical results") {
     withTempPath { dir =>
