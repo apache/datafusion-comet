@@ -20,14 +20,21 @@
 package org.apache.comet.exec
 
 import org.apache.spark.SparkException
-import org.apache.spark.sql.{CometTestBase, DataFrame, Encoder, Encoders}
-import org.apache.spark.sql.comet.{CometBroadcastHashJoinExec, CometHashJoinExec}
-import org.apache.spark.sql.execution.{ProjectExec, SparkPlan}
-import org.apache.spark.sql.expressions.Aggregator
-import org.apache.spark.sql.functions.{col, first, last, max, min, udaf}
+import org.apache.spark.sql.{CometTestBase, DataFrame, Encoder, Encoders, Row}
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, Ascending, AttributeReference, Cast, Descending, GreaterThanOrEqual, Literal, MonotonicallyIncreasingID, Rand, SortOrder, SparkPartitionID}
+import org.apache.spark.sql.catalyst.expressions.objects.Invoke
+import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
+import org.apache.spark.sql.comet.{CometBroadcastHashJoinExec, CometExpandExec, CometFilterExec, CometHashJoinExec, CometProjectExec, CometTakeOrderedAndProjectExec}
+import org.apache.spark.sql.execution.{ExpandExec, FilterExec, ProjectExec, SortExec, SparkPlan, TakeOrderedAndProjectExec}
+import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
+import org.apache.spark.sql.execution.joins.ShuffledHashJoinExec
+import org.apache.spark.sql.expressions.{Aggregator, Window}
+import org.apache.spark.sql.functions.{col, desc, first, last, max, min, monotonically_increasing_id, rand, row_number, spark_partition_id, sum, udaf}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.{IntegerType, LongType, StringType}
 
 import org.apache.comet.CometConf
+import org.apache.comet.rules.CometExecRule
 
 /** The native shuffled hash join that spills its build side when it does not fit in memory. */
 class CometSpillingHashJoinSuite extends CometTestBase {
@@ -40,6 +47,15 @@ class CometSpillingHashJoinSuite extends CometTestBase {
 
   private def hashJoins(plan: SparkPlan): Seq[CometHashJoinExec] =
     collect(plan) { case join: CometHashJoinExec => join }
+
+  private def spillEnabled(plan: SparkPlan): Seq[Boolean] =
+    collect(plan) {
+      case join: CometHashJoinExec => join.nativeOp.getHashJoin.getSpillEnabled
+      case join: CometBroadcastHashJoinExec => join.nativeOp.getHashJoin.getSpillEnabled
+    }
+
+  private def spillEnabled(df: DataFrame): Seq[Boolean] =
+    spillEnabled(df.queryExecution.executedPlan)
 
   /** A metric of the hash joins in `plan`, which must have run. */
   private def metric(plan: SparkPlan, name: String): Long =
@@ -165,11 +181,6 @@ class CometSpillingHashJoinSuite extends CometTestBase {
   }
 
   test("only shuffled hash joins whose output order nothing relies on spill") {
-    def spillEnabled(df: DataFrame): Seq[Boolean] =
-      collect(df.queryExecution.executedPlan) {
-        case join: CometHashJoinExec => join.nativeOp.getHashJoin.getSpillEnabled
-        case join: CometBroadcastHashJoinExec => join.nativeOp.getHashJoin.getSpillEnabled
-      }
     withParquetTable((0 until 1000).map(i => (i % 100, i)), "a") {
       withParquetTable((0 until 1000).map(i => (i % 100, i)), "b") {
         withParquetTable((0 until 1000).map(i => (i % 100, i)), "c") {
@@ -317,6 +328,235 @@ class CometSpillingHashJoinSuite extends CometTestBase {
             "ON repeat(p._1, 128) = repeat(b._1, 128)")
         val (_, plan) = checkSparkAnswerAndOperator(df)
         assert(metric(plan, "spilled_buckets") > 0)
+      }
+    }
+  }
+
+  test("a join feeding a nondeterministic expression does not spill") {
+    import testImplicits._
+    // Compare each partition's rows in arrival order against Spark with Comet disabled.
+    def checkPartitionsMatchSpark(df: => DataFrame): SparkPlan = {
+      var expected: Seq[Seq[Row]] = Seq.empty
+      withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+        expected = df.rdd.glom().collect().map(_.toSeq).toSeq
+      }
+      val cometDf = df
+      val actual = cometDf.rdd.glom().collect().map(_.toSeq).toSeq
+      assert(actual == expected)
+      cometDf.queryExecution.executedPlan
+    }
+
+    withParquetTable((0 until 4000).map(i => (i % 50, i)), "probe_nd") {
+      withParquetTable((0 until 50 by 2).map(i => (i, i * 1000)), "build_nd") {
+        withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+          SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+          CometConf.COMET_FORCE_SHJ.key -> "true",
+          CometConf.COMET_FORCE_SHJ_MAX_BUILD_SIZE.key -> "-1",
+          CometConf.COMET_EXEC_HASH_JOIN_SPILL_ENABLED.key -> "true",
+          CometConf.COMET_EXEC_HASH_JOIN_SPILL_MAX_BUILD_BUFFER_BYTES.key -> "1") {
+          def sortedProbe(): DataFrame =
+            spark
+              .table("probe_nd")
+              .toDF("k", "v")
+              .withColumn("w", row_number().over(Window.partitionBy("k").orderBy("v")))
+              .filter($"w" > 0)
+
+          def joined(): DataFrame =
+            sortedProbe().join(spark.table("build_nd").toDF("k", "rv"), Seq("k"))
+
+          val byId = checkPartitionsMatchSpark(
+            joined()
+              .select($"k", $"v", $"rv", $"w", monotonically_increasing_id().as("id"))
+              .sortWithinPartitions("id"))
+          assert(spillEnabled(byId) == Seq(false))
+
+          val (_, filterAggPlan) =
+            checkSparkAnswer(joined().filter(rand(7L) < 0.5).agg(sum("v")))
+          assert(spillEnabled(filterAggPlan) == Seq(false))
+
+          val (_, detPlan) = checkSparkAnswer(
+            joined()
+              .select($"k", ($"v" + $"rv").as("v1"))
+              .rollup($"k")
+              .agg(sum("v1")))
+          assert(detPlan.exists {
+            case e: CometExpandExec =>
+              e.child match {
+                case p: CometProjectExec => p.child.isInstanceOf[CometHashJoinExec]
+                case _ => false
+              }
+            case _ => false
+          })
+          assert(spillEnabled(detPlan) == Seq(true))
+          assert(metric(detPlan, "spilled_buckets") > 0)
+
+          def partIdQuery(): DataFrame =
+            joined()
+              .withColumn("pid", spark_partition_id() + 1)
+              .sortWithinPartitions(desc("v"))
+          checkPartitionsMatchSpark(partIdQuery())
+          val (_, partIdPlan) = checkSparkAnswer(partIdQuery())
+          assert(spillEnabled(partIdPlan) == Seq(true))
+          assert(metric(partIdPlan, "spilled_buckets") > 0)
+
+          def topKQuery(): DataFrame =
+            joined()
+              .orderBy(desc("v"))
+              .withColumn("id", monotonically_increasing_id())
+              .limit(10)
+          checkPartitionsMatchSpark(topKQuery())
+          val (_, topKPlan) = checkSparkAnswer(topKQuery())
+          assert(topKPlan.exists {
+            case _: CometTakeOrderedAndProjectExec | _: TakeOrderedAndProjectExec => true
+            case _ => false
+          })
+          assert(spillEnabled(topKPlan) == Seq(true))
+          assert(metric(topKPlan, "spilled_buckets") > 0)
+        }
+      }
+    }
+  }
+
+  test(
+    "order-dependent nondeterministic expressions, spark_partition_id, and top-k spill rules") {
+    withParquetTable((0 until 100).map(i => (i % 20, i)), "a") {
+      withParquetTable((0 until 100).map(i => (i % 20, i)), "b") {
+        withParquetTable((0 until 100).map(i => (i % 20, i)), "c") {
+          withSQLConf(
+            shuffledHashJoins ++ Seq(
+              SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+              CometConf.COMET_EXEC_HASH_JOIN_SPILL_ENABLED.key -> "true"): _*) {
+            val df = sql(
+              "SELECT /*+ MERGE(a, b), SHUFFLE_HASH(c) */ * FROM a JOIN b ON a._1 = b._1 " +
+                "JOIN c ON a._1 = c._1")
+            val orderedJoin = hashJoins(df.queryExecution.executedPlan).head.originalPlan
+              .asInstanceOf[ShuffledHashJoinExec]
+            assert(orderedJoin.outputOrdering.nonEmpty)
+
+            val detFilterPlan = CometExecRule(spark).apply(
+              SortExec(
+                Seq(SortOrder(orderedJoin.output.head, Ascending)),
+                global = false,
+                FilterExec(GreaterThanOrEqual(orderedJoin.output.head, Literal(0)), orderedJoin)))
+            assert(detFilterPlan.exists {
+              case f: CometFilterExec => f.child.isInstanceOf[CometHashJoinExec]
+              case _ => false
+            })
+            assert(spillEnabled(detFilterPlan) == Seq(true))
+
+            val idAttr = AttributeReference("id", LongType, nullable = false)()
+            val nondetExpandPlan = CometExecRule(spark).apply(SortExec(
+              Seq(SortOrder(idAttr, Ascending)),
+              global = false,
+              ExpandExec(
+                Seq(Seq(orderedJoin.output.head, MonotonicallyIncreasingID())),
+                Seq(orderedJoin.output.head, idAttr),
+                orderedJoin)))
+            assert(spillEnabled(nondetExpandPlan) == Seq(false))
+
+            // Expression tree walk catches nondeterministic children when top-level
+            // `deterministic` is true (Invoke checks arguments, not targetObject).
+            val invokeExpr = Invoke(Rand(7L), "toString", StringType)
+            assert(invokeExpr.deterministic)
+            val invokeAlias = Alias(invokeExpr, "r")()
+            val invokePlan = CometExecRule(spark).apply(
+              SortExec(
+                Seq(SortOrder(invokeAlias.toAttribute, Ascending)),
+                global = false,
+                ProjectExec(Seq(orderedJoin.output.head, invokeAlias), orderedJoin)))
+            assert(spillEnabled(invokePlan) == Seq(false))
+
+            // SparkPartitionID passes order reliance through rather than ending it, so at the
+            // root of a plan it still disables spilling.
+            val partIdAlias = Alias(SparkPartitionID(), "pid")()
+            val partIdRootPlan = CometExecRule(spark).apply(
+              ProjectExec(Seq(orderedJoin.output.head, partIdAlias), orderedJoin))
+            assert(spillEnabled(partIdRootPlan) == Seq(false))
+
+            val mixedAlias =
+              Alias(Add(SparkPartitionID(), Cast(Rand(7L), IntegerType)), "mixed")()
+            val mixedPartIdPlan = CometExecRule(spark).apply(
+              SortExec(
+                Seq(SortOrder(mixedAlias.toAttribute, Ascending)),
+                global = false,
+                ProjectExec(Seq(orderedJoin.output.head, mixedAlias), orderedJoin)))
+            assert(spillEnabled(mixedPartIdPlan) == Seq(false))
+
+            val detInvokePartIdAlias =
+              Alias(Invoke(SparkPartitionID(), "toString", StringType), "s")()
+            val detInvokePartIdPlan = CometExecRule(spark).apply(
+              SortExec(
+                Seq(SortOrder(detInvokePartIdAlias.toAttribute, Ascending)),
+                global = false,
+                ProjectExec(Seq(orderedJoin.output.head, detInvokePartIdAlias), orderedJoin)))
+            assert(spillEnabled(detInvokePartIdPlan) == Seq(true))
+
+            val nondetInvokePartIdAlias = Alias(
+              Invoke(SparkPartitionID(), "toString", StringType, isDeterministic = false),
+              "ns")()
+            val nondetInvokePartIdPlan = CometExecRule(spark).apply(SortExec(
+              Seq(SortOrder(nondetInvokePartIdAlias.toAttribute, Ascending)),
+              global = false,
+              ProjectExec(Seq(orderedJoin.output.head, nondetInvokePartIdAlias), orderedJoin)))
+            assert(spillEnabled(nondetInvokePartIdPlan) == Seq(false))
+
+            // Spark's PullOutNondeterministic moves rand() into a Project in SQL queries, so
+            // construct plans with a nondeterministic expression directly on an order-ending
+            // operator (SortExec or ShuffleExchangeExec) to pin its precedence.
+            val nondetSortPlan = CometExecRule(spark).apply(
+              SortExec(Seq(SortOrder(Rand(1L), Ascending)), global = false, orderedJoin))
+            assert(spillEnabled(nondetSortPlan) == Seq(false))
+
+            val emptySortPlan =
+              CometExecRule(spark).apply(SortExec(Nil, global = false, orderedJoin))
+            assert(spillEnabled(emptySortPlan) == Seq(false))
+
+            val detExchangePlan = CometExecRule(spark).apply(
+              ShuffleExchangeExec(HashPartitioning(Seq(orderedJoin.output.head), 2), orderedJoin))
+            assert(spillEnabled(detExchangePlan) == Seq(true))
+
+            val nondetExchangePlan = CometExecRule(spark).apply(
+              ShuffleExchangeExec(HashPartitioning(Seq(Rand(1L)), 2), orderedJoin))
+            assert(spillEnabled(nondetExchangePlan) == Seq(false))
+
+            val nondetProjList =
+              Seq(orderedJoin.output.head, Alias(MonotonicallyIncreasingID(), "id")())
+            val unsatisfiedOrder = Seq(SortOrder(orderedJoin.output.head, Descending))
+            val topKBase =
+              TakeOrderedAndProjectExec(10, unsatisfiedOrder, nondetProjList, orderedJoin)
+            assert(spillEnabled(CometExecRule(spark).apply(topKBase)) == Seq(true))
+
+            val cometTopKAllowed = CometTakeOrderedAndProjectExec(
+              topKBase,
+              topKBase.output,
+              10,
+              0,
+              unsatisfiedOrder,
+              nondetProjList,
+              orderedJoin)
+            assert(spillEnabled(CometExecRule(spark).apply(cometTopKAllowed)) == Seq(true))
+
+            val topKSatisfied = TakeOrderedAndProjectExec(
+              10,
+              orderedJoin.outputOrdering,
+              orderedJoin.output,
+              orderedJoin)
+            assert(spillEnabled(CometExecRule(spark).apply(topKSatisfied)) == Seq(false))
+
+            val topKEmptySort =
+              TakeOrderedAndProjectExec(10, Nil, orderedJoin.output, orderedJoin)
+            assert(spillEnabled(CometExecRule(spark).apply(topKEmptySort)) == Seq(false))
+
+            val topKNondetSort = TakeOrderedAndProjectExec(
+              10,
+              Seq(SortOrder(Rand(1L), Ascending)),
+              orderedJoin.output,
+              orderedJoin)
+            assert(spillEnabled(CometExecRule(spark).apply(topKNondetSort)) == Seq(false))
+          }
+        }
       }
     }
   }
