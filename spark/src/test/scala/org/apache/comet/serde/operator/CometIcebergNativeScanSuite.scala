@@ -21,21 +21,28 @@ package org.apache.comet.serde.operator
 
 import java.io.File
 import java.lang.reflect.InvocationTargetException
+import java.math.{BigDecimal, BigInteger}
 import java.net.URI
 import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicInteger
+
+import scala.jdk.CollectionConverters._
 
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileStatus, Path, RawLocalFileSystem}
-import org.apache.iceberg.{DeleteFile, FileContent}
-import org.apache.iceberg.expressions.{Expression, Expressions}
+import org.apache.iceberg.{DeleteFile, FileContent, Schema}
+import org.apache.iceberg.expressions.{Expression, Expressions, Not}
+import org.apache.iceberg.types.Types
 import org.apache.spark.sql.catalyst.expressions.AttributeReference
-import org.apache.spark.sql.types.{ArrayType, DoubleType, FloatType, IntegerType, MapType, StringType, StructType}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, DecimalType, DoubleType, FloatType, IntegerType, MapType, StringType, StructType}
+
+import com.google.protobuf.ByteString
 
 import org.apache.comet.iceberg.IcebergReflection
+import org.apache.comet.serde.OperatorOuterClass.{IcebergLiteral, IcebergPredicate, IcebergPredicateOperator}
 
 /** Unit tests for Iceberg native-scan serde helpers that do not require a Spark session. */
 class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
@@ -66,6 +73,220 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
 
   private def serialize(residual: Any) =
     CometIcebergNativeScan.serializeResidual(residual, intColumn, Set.empty)
+
+  // Bypass the page-index column gate to test the literal contract independently of enabling
+  // decimal pushdown. Going through the residual entry point also catches a conversion failure
+  // incorrectly being reported as a fatal reflection error.
+  private def serializeDecimal(
+      residual: Expression,
+      decimalType: DecimalType = DecimalType(10, 2)): Option[IcebergPredicate] =
+    CometIcebergNativeScan.serializeResidual(
+      residual,
+      Seq(AttributeReference("amount", decimalType)(), AttributeReference("id", IntegerType)()),
+      Set.empty)
+
+  private def decimalEqual(value: String): Expression =
+    Expressions.equal("amount", new BigDecimal(value))
+
+  // Expressions.not(not(child)) returns child, so use the constructor to test a double NOT
+  // that actually reaches the converter rather than a positive expression simplified by Iceberg.
+  private def notWithoutSimplification(child: Expression): Expression = {
+    val constructor = classOf[Not].getDeclaredConstructor(classOf[Expression])
+    constructor.setAccessible(true)
+    constructor.newInstance(child)
+  }
+
+  test("page-index gate allows decimal predicates and retains uuid fixed and binary") {
+    val schema = new Schema(
+      Types.NestedField.optional(1, "decimal_int", Types.DecimalType.of(9, 2)),
+      Types.NestedField.optional(2, "decimal_long", Types.DecimalType.of(18, 2)),
+      Types.NestedField.optional(3, "decimal_fixed", Types.DecimalType.of(38, 2)),
+      Types.NestedField.optional(4, "uuid", Types.UUIDType.get()),
+      Types.NestedField.optional(5, "fixed", Types.FixedType.ofLength(16)),
+      Types.NestedField.optional(6, "binary", Types.BinaryType.get()))
+    val gated = IcebergReflection.pageIndexUnsupportedColumns(schema)
+    gated shouldBe Set("uuid", "fixed", "binary")
+    for ((name, precision) <- Seq(
+        ("decimal_int", 9),
+        ("decimal_long", 18),
+        ("decimal_fixed", 38))) {
+      val output = Seq(AttributeReference(name, DecimalType(precision, 2))())
+      val equal = CometIcebergNativeScan
+        .serializeResidual(Expressions.equal(name, new BigDecimal("123.45")), output, gated)
+        .getOrElse(fail(s"expected decimal pushdown for $name"))
+      equal.getBinary.getColumn shouldBe name
+      assertDecimalLiteral(equal.getBinary.getValue, precision, 2, "12345")
+      for (expression <- Seq(Expressions.isNull(name), Expressions.notNull(name))) {
+        CometIcebergNativeScan.serializeResidual(expression, output, gated).nonEmpty shouldBe true
+      }
+    }
+    for ((name, dataType) <- Seq(
+        ("uuid", StringType),
+        ("fixed", BinaryType),
+        ("binary", BinaryType));
+      expression <- Seq(Expressions.isNull(name), Expressions.notNull(name))) {
+      val output = Seq(AttributeReference(name, dataType)())
+      CometIcebergNativeScan.serializeResidual(expression, output, gated).isEmpty shouldBe true
+    }
+  }
+
+  private def assertDecimalLiteral(
+      literal: IcebergLiteral,
+      precision: Int,
+      scale: Int,
+      unscaled: String): Unit = {
+    literal.getIsNull shouldBe false
+    literal.hasDecimalVal shouldBe true
+    val decimal = literal.getDecimalVal
+    decimal.getPrecision shouldBe precision
+    decimal.getScale shouldBe scale
+    decimal.getUnscaled shouldBe ByteString.copyFrom(new BigInteger(unscaled).toByteArray)
+  }
+
+  for (precision <- Seq(9, 18, 38)) {
+    for ((description, value, unscaled) <- Seq(
+        ("same scale", "123.45", "12345"),
+        ("trailing zero removal", "123.450", "12345"),
+        ("scale expansion", "123.4", "12340"),
+        ("negative value", "-123.45", "-12345"),
+        ("zero", "0.000", "0"),
+        ("negative literal scale", "1E+2", "10000"))) {
+      test(s"decimal($precision,2) residual literal preserves $description exactly") {
+        val predicate = serializeDecimal(decimalEqual(value), DecimalType(precision, 2))
+          .getOrElse(fail(s"expected decimal pushdown for $value"))
+        predicate.hasBinary shouldBe true
+        predicate.getBinary.getColumn shouldBe "amount"
+        predicate.getBinary.getOp shouldBe IcebergPredicateOperator.Eq
+        assertDecimalLiteral(predicate.getBinary.getValue, precision, 2, unscaled)
+      }
+    }
+
+    for (sign <- Seq("", "-")) {
+      test(s"decimal($precision,2) residual literal preserves the ${sign}precision boundary") {
+        // At precision 38 these are actual 38-digit coefficients, beyond rust_decimal's old
+        // 28-digit limit, rather than small values in a wide declared column.
+        val value = sign + "9" * (precision - 2) + ".99"
+        val predicate = serializeDecimal(decimalEqual(value), DecimalType(precision, 2))
+          .getOrElse(fail(s"expected decimal pushdown for $value"))
+        assertDecimalLiteral(predicate.getBinary.getValue, precision, 2, sign + "9" * precision)
+      }
+    }
+  }
+
+  test("decimal residual literal uses signed big-endian two's-complement bytes") {
+    for ((value, bytes) <- Seq(
+        ("1.28", Array[Byte](0, -128)),
+        ("-1.29", Array[Byte](-1, 127)),
+        ("-0.01", Array[Byte](-1)))) {
+      val predicate = serializeDecimal(decimalEqual(value))
+        .getOrElse(fail(s"expected decimal pushdown for $value"))
+      predicate.getBinary.getValue.getDecimalVal.getUnscaled shouldBe ByteString.copyFrom(bytes)
+    }
+  }
+
+  test("decimal residual literals requiring rounding are declined without an exception") {
+    for (value <- Seq("123.456", "-123.456", "0.001", "-0.001")) {
+      withClue(s"literal $value: ") {
+        serializeDecimal(decimalEqual(value)).isEmpty shouldBe true
+      }
+    }
+  }
+
+  test("decimal residual literals exceeding column precision after rescaling are declined") {
+    for (value <- Seq("10", "-10", "10.00", "-10.00")) {
+      withClue(s"literal $value: ") {
+        serializeDecimal(decimalEqual(value), DecimalType(3, 2)).isEmpty shouldBe true
+      }
+    }
+  }
+
+  test("decimal residual null checks remain unary predicates") {
+    for ((expression, op) <- Seq(
+        (Expressions.isNull("amount"), IcebergPredicateOperator.IsNull),
+        (Expressions.notNull("amount"), IcebergPredicateOperator.NotNull))) {
+      val predicate = serializeDecimal(expression).getOrElse(fail("expected unary pushdown"))
+      predicate.hasUnary shouldBe true
+      predicate.getUnary.getColumn shouldBe "amount"
+      predicate.getUnary.getOp shouldBe op
+    }
+  }
+
+  test("decimal residual IN preserves every literal at the column precision and scale") {
+    val expression = Expressions.in(
+      "amount",
+      new BigDecimal("1.0"),
+      new BigDecimal("-5.000"),
+      new BigDecimal("999999999999999999999999999999999999.99"))
+    val predicate = serializeDecimal(expression, DecimalType(38, 2))
+      .getOrElse(fail("expected decimal IN pushdown"))
+    predicate.hasSet shouldBe true
+    predicate.getSet.getColumn shouldBe "amount"
+    predicate.getSet.getOp shouldBe IcebergPredicateOperator.In
+    val literals = predicate.getSet.getValuesList.asScala.toSeq
+    literals.size shouldBe 3
+    literals.foreach { literal =>
+      literal.hasDecimalVal shouldBe true
+      literal.getDecimalVal.getPrecision shouldBe 38
+      literal.getDecimalVal.getScale shouldBe 2
+    }
+    literals
+      .map(l => new BigInteger(l.getDecimalVal.getUnscaled.toByteArray).toString)
+      .toSet shouldBe
+      Set("100", "-500", "99999999999999999999999999999999999999")
+  }
+
+  test("decimal residual IN declines the entire set if any literal requires rounding") {
+    for (values <- Seq(Seq("1.00", "5.001"), Seq("5.001", "1.00"))) {
+      val expression = Expressions.in("amount", values.map(new BigDecimal(_)): _*)
+      serializeDecimal(expression).isEmpty shouldBe true
+    }
+  }
+
+  test("a complete AND residual preserves both decimal comparisons") {
+    val lower = Expressions.greaterThanOrEqual("amount", new BigDecimal("-0.10"))
+    val upper = Expressions.lessThan("amount", new BigDecimal("0.10"))
+    val actual = serializeDecimal(Expressions.and(lower, upper)).get
+    actual.hasAnd shouldBe true
+    Some(actual.getAnd.getLeft) shouldBe serializeDecimal(lower)
+    Some(actual.getAnd.getRight) shouldBe serializeDecimal(upper)
+  }
+
+  test("logical Iceberg residuals require every child to convert") {
+    val output = Seq(
+      AttributeReference("id", IntegerType, nullable = false)(),
+      AttributeReference("f", FloatType)())
+    def serialize(expression: Expression): Option[IcebergPredicate] =
+      CometIcebergNativeScan.serializeResidual(expression, output, Set.empty)
+
+    val keep = Expressions.equal("id", Integer.valueOf(7))
+    val other = Expressions.equal("id", Integer.valueOf(8))
+    val decline = Expressions.greaterThan("f", java.lang.Float.valueOf(1.5f))
+    val declineToo = Expressions.lessThan("f", java.lang.Float.valueOf(2.5f))
+    val mixedAnd = Expressions.and(keep, decline)
+    val mixedOr = Expressions.or(keep, decline)
+    val doubleNot =
+      (child: Expression) => notWithoutSimplification(notWithoutSimplification(child))
+
+    val kept = serialize(keep)
+    kept.nonEmpty shouldBe true
+    for ((expression, expected) <- Seq(
+        decline -> false,
+        Expressions.and(keep, other) -> true,
+        Expressions.or(keep, other) -> true,
+        mixedAnd -> false,
+        Expressions.and(decline, keep) -> false,
+        Expressions.and(decline, declineToo) -> false,
+        mixedOr -> false,
+        Expressions.or(decline, keep) -> false,
+        Expressions.not(mixedAnd) -> false,
+        Expressions.not(mixedOr) -> false,
+        doubleNot(mixedAnd) -> false,
+        doubleNot(keep) -> true)) {
+      withClue(s"$expression: ") {
+        serialize(expression).nonEmpty shouldBe expected
+      }
+    }
+  }
 
   private def causes(t: Throwable): Iterator[Throwable] =
     Iterator.iterate(t)(_.getCause).takeWhile(_ != null)

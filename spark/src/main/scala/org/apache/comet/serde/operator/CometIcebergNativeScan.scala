@@ -19,7 +19,7 @@
 
 package org.apache.comet.serde.operator
 
-import java.math.BigDecimal
+import java.math.{BigDecimal, RoundingMode}
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.{Base64, UUID}
@@ -1180,8 +1180,8 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
    * Builds a predicate literal from its Iceberg value and the column's Spark type. Returns None
    * for null (IS NULL is a separate op), for Spark types that cannot be mapped safely to an
    * IcebergLiteral, and for float literals the native reader compares differently from Spark.
-   * Columns backed by Parquet FIXED_LEN_BYTE_ARRAY (decimal/uuid/fixed) or BYTE_ARRAY (binary)
-   * are dropped earlier by the column gate in icebergExprToProto and never reach here.
+   * Decimal literals must fit the column's precision and scale exactly. UUID, fixed and binary
+   * columns are dropped earlier by the column gate in icebergExprToProto.
    */
   private def predicateLiteralToProto(
       sparkType: DataType,
@@ -1213,6 +1213,22 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
           return None
         }
         builder.setDoubleVal(double)
+      case decimalType: DecimalType =>
+        val decimal =
+          try {
+            value.asInstanceOf[BigDecimal].setScale(decimalType.scale, RoundingMode.UNNECESSARY)
+          } catch {
+            case _: ArithmeticException => return None
+          }
+        if (decimal.precision() > decimalType.precision) {
+          return None
+        }
+        builder.setDecimalVal(
+          OperatorOuterClass.IcebergDecimal
+            .newBuilder()
+            .setUnscaled(ByteString.copyFrom(decimal.unscaledValue().toByteArray))
+            .setPrecision(decimalType.precision)
+            .setScale(decimalType.scale))
       case _: DateType => builder.setDateVal(value.asInstanceOf[java.lang.Number].intValue())
       case _: StringType => builder.setStringVal(value.toString)
       case _: TimestampType =>
