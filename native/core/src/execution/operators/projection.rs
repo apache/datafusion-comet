@@ -19,10 +19,14 @@
 
 use std::sync::Arc;
 
+use datafusion::common::Result;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
 use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder};
+use datafusion::physical_plan::joins::SortMergeJoinExec;
 use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion_comet_operators::CometSortMergeJoinExec;
 use datafusion_comet_proto::spark_operator::Operator;
 use jni::objects::{Global, JObject};
 
@@ -65,19 +69,16 @@ impl OperatorBuilder for ProjectionBuilder {
             .collect();
 
         let mut exprs = ProjectionExprs::from(exprs?);
-        if let Some(filter) = child.native_plan.downcast_ref::<FilterExec>() {
-            if exprs.iter().all(|expr| expr.expr.is::<Column>()) {
-                let indices = exprs.column_indices();
-                if indices.len() < child.schema().fields().len() {
-                    // Filter each required output column once, then restore its order and aliases.
-                    // Keep both native plans so Spark metrics describe the executed work.
-                    let mapping = ProjectionExprs::from_indices(&indices, &child.schema());
-                    exprs = exprs.try_map_exprs(|expr| mapping.project_expr(&expr))?;
-                    let filter = FilterExecBuilder::from(filter)
-                        .apply_projection(Some(indices))?
-                        .build()?;
-                    Arc::make_mut(&mut child).native_plan = Arc::new(filter);
-                }
+        let indices = exprs.column_indices();
+        if indices.len() < child.schema().fields().len() {
+            let bare_columns = exprs.iter().all(|expr| expr.expr.is::<Column>());
+            if let Some(pruned) = pruned_child(&child.native_plan, bare_columns, &indices)? {
+                // The child emits each column the projection reads once, and the projection
+                // restores their order and aliases. Keep both native plans so Spark metrics
+                // describe the executed work.
+                let mapping = ProjectionExprs::from_indices(&indices, &child.schema());
+                exprs = exprs.try_map_exprs(|expr| mapping.project_expr(&expr))?;
+                Arc::make_mut(&mut child).native_plan = pruned;
             }
         }
         let projection = Arc::new(ProjectionExec::try_new(
@@ -100,4 +101,37 @@ impl OperatorBuilder for ProjectionBuilder {
 
         Ok((scans, shuffle_scans, spark_plan))
     }
+}
+
+/// `plan` outputting only its columns at `indices`, when it can drop the others itself, so that
+/// the projection above reads the columns it needs from their new positions. A filter and
+/// DataFusion's join do so only under a projection of `bare_columns`. Each operator's projection
+/// indices address its own output, which an existing projection would change.
+fn pruned_child(
+    plan: &Arc<dyn ExecutionPlan>,
+    bare_columns: bool,
+    indices: &[usize],
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    if let Some(filter) = plan.downcast_ref::<FilterExec>() {
+        if bare_columns {
+            let filter = FilterExecBuilder::from(filter)
+                .apply_projection(Some(indices.to_vec()))?
+                .build()?;
+            return Ok(Some(Arc::new(filter)));
+        }
+    } else if let Some(join) = plan.downcast_ref::<SortMergeJoinExec>() {
+        if bare_columns && join.projection.is_none() {
+            return Ok(Some(Arc::new(
+                join.with_projection(Some(indices.to_vec()))?,
+            )));
+        }
+    } else if let Some(join) = plan.downcast_ref::<CometSortMergeJoinExec>() {
+        // The join then materializes and holds only the columns the projection reads.
+        if join.projection().is_none() {
+            return Ok(Some(Arc::new(
+                join.with_projection(Some(indices.to_vec()))?,
+            )));
+        }
+    }
+    Ok(None)
 }

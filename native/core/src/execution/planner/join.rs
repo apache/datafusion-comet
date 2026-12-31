@@ -47,8 +47,8 @@ use datafusion::{
     },
 };
 use datafusion_comet_operators::{
-    CometFilterExec, CometProjectionExec, MembershipKeyReductionExec, SortInputCoalesceExec,
-    SortMergeFallback, SpillingHashJoinConfig, SpillingHashJoinExec,
+    CometFilterExec, CometProjectionExec, CometSortMergeJoinExec, MembershipKeyReductionExec,
+    SortInputCoalesceExec, SortMergeFallback, SpillingHashJoinConfig, SpillingHashJoinExec,
 };
 use datafusion_comet_proto::{
     spark_expression::Expr,
@@ -380,30 +380,47 @@ impl OperatorBuilder for SortMergeJoinBuilder {
             _ => {}
         }
 
-        let left_schema = left.schema();
-        let right_schema = right.schema();
-        let join_on = join_params
-            .join_on
-            .into_iter()
-            .map(|(l, r)| {
-                Ok((
-                    strip_timestamp_tz(l, left_schema.as_ref())?,
-                    strip_timestamp_tz(r, right_schema.as_ref())?,
-                ))
-            })
-            .collect::<Result<Vec<_>, ExecutionError>>()?;
-
-        let join = Arc::new(SortMergeJoinExec::try_new(
-            Arc::clone(&left),
-            Arc::clone(&right),
-            join_on,
-            join_params.join_filter,
-            join_params.join_type,
-            sort_options,
-            // null doesn't equal to null in Spark join key. If the join key is
-            // `EqualNullSafe`, Spark will rewrite it during planning.
-            NullEquality::NullEqualsNothing,
-        )?);
+        // The serde asks for Comet's operator only for joins it supports, so a join it cannot
+        // build fails here rather than running DataFusion's operator unnoticed.
+        let join: Arc<dyn ExecutionPlan> = if join.comet_impl {
+            // The operator compares timestamps with a time zone as they are, and reports its key
+            // order on these expressions, so they stay the ones Spark names: a window partitioned
+            // by a key looks that order up by the key's expression.
+            Arc::new(
+                CometSortMergeJoinExec::try_new(
+                    Arc::clone(&left),
+                    Arc::clone(&right),
+                    join_params.join_on,
+                    join_params.join_type,
+                    sort_options,
+                )?
+                .with_filter(join_params.join_filter)?,
+            )
+        } else {
+            let left_schema = left.schema();
+            let right_schema = right.schema();
+            let join_on = join_params
+                .join_on
+                .into_iter()
+                .map(|(l, r)| {
+                    Ok((
+                        strip_timestamp_tz(l, left_schema.as_ref())?,
+                        strip_timestamp_tz(r, right_schema.as_ref())?,
+                    ))
+                })
+                .collect::<Result<Vec<_>, ExecutionError>>()?;
+            Arc::new(SortMergeJoinExec::try_new(
+                Arc::clone(&left),
+                Arc::clone(&right),
+                join_on,
+                join_params.join_filter,
+                join_params.join_type,
+                sort_options,
+                // null doesn't equal to null in Spark join key. If the join key is
+                // `EqualNullSafe`, Spark will rewrite it during planning.
+                NullEquality::NullEqualsNothing,
+            )?)
+        };
 
         Ok((
             scans,

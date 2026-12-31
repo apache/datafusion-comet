@@ -35,6 +35,9 @@
 -- Config: spark.comet.batchSize=16
 -- Decides whether the scan hands the join a plain or a dictionary-backed binary array.
 -- ConfigMatrix: parquet.enable.dictionary=false,true
+-- Comet's own sort-merge join compares binary keys with its own key encodings rather than
+-- DataFusion's comparator.
+-- ConfigMatrix: spark.comet.exec.sortMergeJoin.cometImpl.enabled=false,true
 
 -- ============================================================
 -- Setup

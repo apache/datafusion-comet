@@ -1985,8 +1985,7 @@ dependencies = [
 [[package]]
 name = "datafusion"
 version = "56.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06a7f104eef9c70fa4df82d76763bd763b7e80cda5c6511d8e6776d7d679041b"
+source = "git+https://github.com/comphead/arrow-datafusion?branch=smj-27278-56.1#956fca5779b7ace5d5b8bb6a6e2e5148af2ad105"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -2034,8 +2033,7 @@ dependencies = [
 [[package]]
 name = "datafusion-catalog"
 version = "56.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf49b9b00d3c94583972c1aaf0c5b2e62059a1b8694ad9ec72ab1ebd7d497c00"
+source = "git+https://github.com/comphead/arrow-datafusion?branch=smj-27278-56.1#956fca5779b7ace5d5b8bb6a6e2e5148af2ad105"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2059,8 +2057,7 @@ dependencies = [
 [[package]]
 name = "datafusion-catalog-listing"
 version = "56.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "354ee8723d5838a8a5e4bf92ff72b18966c5d964c98c8e32009be8b6593e23b6"
+source = "git+https://github.com/comphead/arrow-datafusion?branch=smj-27278-56.1#956fca5779b7ace5d5b8bb6a6e2e5148af2ad105"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2281,8 +2278,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common"
 version = "56.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5769c89c44b81bf9c151ed42c7579dbd0f5252af1f2b5db09950a2e92f917174"
+source = "git+https://github.com/comphead/arrow-datafusion?branch=smj-27278-56.1#956fca5779b7ace5d5b8bb6a6e2e5148af2ad105"
 dependencies = [
  "arrow",
  "arrow-ipc",
@@ -2308,8 +2304,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common-runtime"
 version = "56.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c2979dbd7225f3d48b00ff5e729ae08a3c6183a28cb418057cd86dd5b22e7f0"
+source = "git+https://github.com/comphead/arrow-datafusion?branch=smj-27278-56.1#956fca5779b7ace5d5b8bb6a6e2e5148af2ad105"
 dependencies = [
  "futures",
  "log",
@@ -2319,8 +2314,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource"
 version = "56.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "466ec5f2764e1690a6536a4c592aae078bfe2acf63448f0a0b3281cc65ae75c0"
+source = "git+https://github.com/comphead/arrow-datafusion?branch=smj-27278-56.1#956fca5779b7ace5d5b8bb6a6e2e5148af2ad105"
 dependencies = [
  "arrow",
  "async-compression",
@@ -2356,8 +2350,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-arrow"
 version = "56.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c9db7efe9304a6ec417c35fbbed00e9a2f84ca5150f69e150122e8c56ae1c6d"
+source = "git+https://github.com/comphead/arrow-datafusion?branch=smj-27278-56.1#956fca5779b7ace5d5b8bb6a6e2e5148af2ad105"
 dependencies = [
  "arrow",
  "arrow-ipc",
@@ -2380,8 +2373,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-csv"
 version = "56.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bfe43ea0cf112f2c66b5812ab05ed7c12472ea56208f2816b6fcbca9387ec309"
+source = "git+https://github.com/comphead/arrow-datafusion?branch=smj-27278-56.1#956fca5779b7ace5d5b8bb6a6e2e5148af2ad105"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2406,8 +2398,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-json"
 version = "56.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "195fb57c56fdc274c6656c32d3246ab08f48b42ed205fc0198f146fd2de9a8b9"
+source = "git+https://github.com/comphead/arrow-datafusion?branch=smj-27278-56.1#956fca5779b7ace5d5b8bb6a6e2e5148af2ad105"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2429,8 +2420,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-parquet"
 version = "56.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "816ce4cfbb72abebbfd8f70d99ed7ca240e2774f51526d8200184dc9fb019ec5"
+source = "git+https://github.com/comphead/arrow-datafusion?branch=smj-27278-56.1#956fca5779b7ace5d5b8bb6a6e2e5148af2ad105"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -2461,14 +2451,12 @@ dependencies = [
 [[package]]
 name = "datafusion-doc"
 version = "56.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5e8e5f4c0c38606fd39fa47d4bc14f3cd6f2a149f6fd1b7b30907ed754d1d0d1"
+source = "git+https://github.com/comphead/arrow-datafusion?branch=smj-27278-56.1#956fca5779b7ace5d5b8bb6a6e2e5148af2ad105"
 
 [[package]]
 name = "datafusion-execution"
 version = "56.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "923ccfb8aec067b1c0bb4bea0ee6104af0ecf2a2ec28f1025a5dcf0a408744d7"
+source = "git+https://github.com/comphead/arrow-datafusion?branch=smj-27278-56.1#956fca5779b7ace5d5b8bb6a6e2e5148af2ad105"
 dependencies = [
  "arrow",
  "arrow-buffer",
@@ -2494,8 +2482,7 @@ dependencies = [
 [[package]]
 name = "datafusion-expr"
 version = "56.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6dfe88c9bfc30396f6770727d63da2e5b94403577dfe2feb4c98151dccd7c68"
+source = "git+https://github.com/comphead/arrow-datafusion?branch=smj-27278-56.1#956fca5779b7ace5d5b8bb6a6e2e5148af2ad105"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -2517,8 +2504,7 @@ dependencies = [
 [[package]]
 name = "datafusion-expr-common"
 version = "56.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a132e995773953ed7e80f25a7011c366a6b9129f6e0130c5eea1bcd64bebfc7"
+source = "git+https://github.com/comphead/arrow-datafusion?branch=smj-27278-56.1#956fca5779b7ace5d5b8bb6a6e2e5148af2ad105"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2529,8 +2515,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions"
 version = "56.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8fce709cf5857456334fec2f24689b1c79c401b756f8877df530458a871026d"
+source = "git+https://github.com/comphead/arrow-datafusion?branch=smj-27278-56.1#956fca5779b7ace5d5b8bb6a6e2e5148af2ad105"
 dependencies = [
  "arrow",
  "arrow-buffer",
@@ -2562,8 +2547,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-aggregate"
 version = "56.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "15e38c07f2e6168104ba29cdea72b31e4eb5bca56e675c9c884b208068b29eed"
+source = "git+https://github.com/comphead/arrow-datafusion?branch=smj-27278-56.1#956fca5779b7ace5d5b8bb6a6e2e5148af2ad105"
 dependencies = [
  "arrow",
  "arrow-select",
@@ -2585,8 +2569,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-aggregate-common"
 version = "56.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "79ef5df4354a151b9db04a2cc3117d44287b70ac63312a05615136f3cf2d79f6"
+source = "git+https://github.com/comphead/arrow-datafusion?branch=smj-27278-56.1#956fca5779b7ace5d5b8bb6a6e2e5148af2ad105"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2597,8 +2580,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-nested"
 version = "56.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f8bc6c47c32c28997885ff2220ef4c834351189e90b4fb8d8a5584622a5f847"
+source = "git+https://github.com/comphead/arrow-datafusion?branch=smj-27278-56.1#956fca5779b7ace5d5b8bb6a6e2e5148af2ad105"
 dependencies = [
  "arrow",
  "arrow-ord",
@@ -2622,8 +2604,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-table"
 version = "56.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73df821b076ef8afc014d22eb69b29982addc2593ceed6e151d25171fec4b342"
+source = "git+https://github.com/comphead/arrow-datafusion?branch=smj-27278-56.1#956fca5779b7ace5d5b8bb6a6e2e5148af2ad105"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2638,8 +2619,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-window"
 version = "56.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8c660e544213c393c67281eec28a81cceccc22f8fb97e6177368e9f1d003479f"
+source = "git+https://github.com/comphead/arrow-datafusion?branch=smj-27278-56.1#956fca5779b7ace5d5b8bb6a6e2e5148af2ad105"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2655,8 +2635,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-window-common"
 version = "56.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f3342e31a6680c1c2ad9cff68beaf32f296f665bdc0ec86fe7a1f6b23e853ed"
+source = "git+https://github.com/comphead/arrow-datafusion?branch=smj-27278-56.1#956fca5779b7ace5d5b8bb6a6e2e5148af2ad105"
 dependencies = [
  "datafusion-common",
  "datafusion-physical-expr-common",
@@ -2665,8 +2644,7 @@ dependencies = [
 [[package]]
 name = "datafusion-macros"
 version = "56.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64e8025aef1c98bdbeca5735cccac6ce67cad95ff95c0c9dda11a9fce65bc37a"
+source = "git+https://github.com/comphead/arrow-datafusion?branch=smj-27278-56.1#956fca5779b7ace5d5b8bb6a6e2e5148af2ad105"
 dependencies = [
  "datafusion-doc",
  "quote",
@@ -2676,8 +2654,7 @@ dependencies = [
 [[package]]
 name = "datafusion-optimizer"
 version = "56.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8d7939012509fb49d3dbbc4dadca37c63c6378b7a1dcc2dc76319317eeafe438"
+source = "git+https://github.com/comphead/arrow-datafusion?branch=smj-27278-56.1#956fca5779b7ace5d5b8bb6a6e2e5148af2ad105"
 dependencies = [
  "arrow",
  "chrono",
@@ -2695,8 +2672,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr"
 version = "56.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad9ead40e235bea9abc59b71bd6dd2f55201aa072135c5f7915b8cd25946c013"
+source = "git+https://github.com/comphead/arrow-datafusion?branch=smj-27278-56.1#956fca5779b7ace5d5b8bb6a6e2e5148af2ad105"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -2718,8 +2694,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr-adapter"
 version = "56.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5157360734530d6632c0a1ae6fd9957d41d2dacdfed72acc30bba4032811f7e4"
+source = "git+https://github.com/comphead/arrow-datafusion?branch=smj-27278-56.1#956fca5779b7ace5d5b8bb6a6e2e5148af2ad105"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2733,8 +2708,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr-common"
 version = "56.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b9eec2ebe218338afdb7c7b760a19ec25e43c2eaafa7b8152c30a12c7b604c0"
+source = "git+https://github.com/comphead/arrow-datafusion?branch=smj-27278-56.1#956fca5779b7ace5d5b8bb6a6e2e5148af2ad105"
 dependencies = [
  "arrow",
  "chrono",
@@ -2751,8 +2725,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-optimizer"
 version = "56.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b9b98298521f15d855f003051cfba53027c69b7e828a5efa844fd5b90cfdd1f"
+source = "git+https://github.com/comphead/arrow-datafusion?branch=smj-27278-56.1#956fca5779b7ace5d5b8bb6a6e2e5148af2ad105"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2771,8 +2744,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-plan"
 version = "56.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae54dc6d5ff91d16de799a1a7fb5e0b021ea294a56bbf2491c5ce22418ccb314"
+source = "git+https://github.com/comphead/arrow-datafusion?branch=smj-27278-56.1#956fca5779b7ace5d5b8bb6a6e2e5148af2ad105"
 dependencies = [
  "arrow",
  "arrow-data",
@@ -2809,8 +2781,7 @@ dependencies = [
 [[package]]
 name = "datafusion-pruning"
 version = "56.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "630a378e961f2b004b47557ebf4b236af07786819879a66c14aff6895a98f3e2"
+source = "git+https://github.com/comphead/arrow-datafusion?branch=smj-27278-56.1#956fca5779b7ace5d5b8bb6a6e2e5148af2ad105"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2825,8 +2796,7 @@ dependencies = [
 [[package]]
 name = "datafusion-session"
 version = "56.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef4775c0b33a8d38fb720f08c92348c47b52126cbf9f6a6b0370a4e084177438"
+source = "git+https://github.com/comphead/arrow-datafusion?branch=smj-27278-56.1#956fca5779b7ace5d5b8bb6a6e2e5148af2ad105"
 dependencies = [
  "arrow-schema",
  "async-trait",
@@ -2876,8 +2846,7 @@ dependencies = [
 [[package]]
 name = "datafusion-sql"
 version = "56.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1bff7cace26ed9ce18bbc30896da9ecb48f1d225af5bd8a6c7a6c604c562174"
+source = "git+https://github.com/comphead/arrow-datafusion?branch=smj-27278-56.1#956fca5779b7ace5d5b8bb6a6e2e5148af2ad105"
 dependencies = [
  "arrow",
  "arrow-schema",
