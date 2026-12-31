@@ -327,6 +327,13 @@ trait ShimSparkErrorConverter {
             params("groupCount").toString.toInt,
             params("groupIndex").toString.toInt))
 
+      case "BitPositionOutOfRange" =>
+        Some(
+          QueryExecutionErrors.bitPositionRangeError(
+            "bit_get",
+            params("position").toString.toInt,
+            params("bitWidth").toString.toInt))
+
       case "InvalidUrl" =>
         Some(
           QueryExecutionErrors.invalidUrlError(
