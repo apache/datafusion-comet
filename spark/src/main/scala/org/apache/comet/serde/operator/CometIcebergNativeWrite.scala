@@ -78,7 +78,6 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
     val ParquetPageVersionDefault: String = "v1"
     val ParquetShredVariants: String = "write.parquet.shred-variants"
     val ParquetVariantBufferSize: String = "write.parquet.variant-inference-buffer-size"
-    val ParquetEnableDictionary: String = "parquet.enable.dictionary"
   }
 
   private val EncryptionPropertyPrefix = "encryption."
@@ -399,8 +398,9 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
   // reads the zstd level and worker count, Hadoop's codecs read `zlib.compress.level` and
   // `compression.brotli.quality`, and `io.compression.codec.zstd.level` only keys Iceberg's codec
   // cache. Any other `parquet.*` key, including one parquet-mr does not declare, changes nothing.
-  // `parquet.enable.dictionary` is read from the table and write properties only and has its own
-  // rule. CometIcebergWriteActionSuite classifies the keys parquet-mr's ParquetOutputFormat and
+  // The Iceberg table property `parquet.enable.dictionary` is translated into
+  // `IcebergParquetWriteSettings`. iceberg-java ignores this key in Hadoop configuration.
+  // CometIcebergWriteActionSuite classifies the keys parquet-mr's ParquetOutputFormat and
   // ZstandardCodec declare, fails on a new one, and checks that iceberg-java writes the same bytes
   // with the inert ones set. A key read anywhere else is checked by hand on an Iceberg bump.
   private val UnsupportedParquetMrKeys: Set[String] = Set("parquet.columnindex.truncate.length")
@@ -568,9 +568,6 @@ object CometIcebergNativeWrite extends CometOperatorSerde[IcebergWriteExec] {
     requireNativeSupportedCompressionLevel,
     requireLoadableBrotliCodec,
     requireOnlyVettedParquetWriteProperties,
-    requirePropertyAbsent(
-      PropertyKeys.ParquetEnableDictionary,
-      "dictionary override unsupported"),
     requireNoUnsupportedParquetMrProperties,
     requireRecognizedTableFileIO,
     requirePlaintextEncryptionManager,

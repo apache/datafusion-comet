@@ -1693,4 +1693,30 @@ mod tests {
             .choose(&[batch])
             .dictionary_enabled(&ColumnPath::from("id")));
     }
+
+    #[test]
+    fn disabled_chooser_has_no_choices_and_returns_base() {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("category", DataType::Utf8, false),
+        ]));
+        let base = properties(20_000, 1024 * 1024, 2 * 1024 * 1024)
+            .into_builder()
+            .set_dictionary_enabled(false)
+            .build();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1; 200])),
+                Arc::new(StringArray::from(vec!["repeat"; 200])),
+            ],
+        )
+        .unwrap();
+
+        let chooser = DictionaryChooser::try_new(base, &schema).unwrap();
+        assert!(!chooser.wants_more(0, 0));
+        let chosen = chooser.choose(&[batch]);
+        assert!(!chosen.dictionary_enabled(&ColumnPath::from("id")));
+        assert!(!chosen.dictionary_enabled(&ColumnPath::from("category")));
+    }
 }
