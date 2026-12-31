@@ -17,9 +17,9 @@
 
 use crate::shuffle_writer::contains_view_type;
 use arrow::array::{cast::AsArray, Array, ArrayRef, BooleanArray, RecordBatch};
-use arrow::buffer::{BooleanBuffer, NullBuffer};
+use arrow::buffer::{BooleanBuffer, NullBuffer, OffsetBuffer};
 use arrow::compute::{concat_batches, interleave, interleave_record_batch};
-use arrow::datatypes::{DataType, Schema};
+use arrow::datatypes::{ArrowNativeType, DataType, Schema};
 use arrow::error::ArrowError;
 #[cfg(test)]
 use datafusion::common::utils::proxy::VecAllocExt;
@@ -90,13 +90,69 @@ impl PartitionIndices {
     }
 }
 
+// Compaction can bring several large slices into one flush, including the input
+// whose reservation failed. Leave headroom below the signed 32-bit IPC limit.
+#[derive(Clone, Copy)]
+struct BatchSize {
+    rows: usize,
+    payload_limit: Option<usize>,
+}
+
+impl BatchSize {
+    fn new(batches: &[RecordBatch], rows: usize) -> Self {
+        const TARGET: usize = 1 << 30;
+        // Each row is placed once. Only inspect selected rows if the whole flush
+        // could exceed the target.
+        let bytes = batches
+            .iter()
+            .map(|b| payload(b, 0, b.num_rows()))
+            .sum::<usize>();
+        Self {
+            rows,
+            payload_limit: (bytes > TARGET).then_some(TARGET),
+        }
+    }
+
+    fn limit(self, batches: &[&RecordBatch], indices: impl Iterator<Item = (u32, u32)>) -> usize {
+        let Some(mut remaining) = self.payload_limit else {
+            return self.rows;
+        };
+        for (i, (batch, row)) in indices.take(self.rows).enumerate() {
+            let bytes = payload(batches[batch as usize], row as usize, row as usize + 1);
+            if bytes > remaining {
+                // A single oversized value cannot be split.
+                return i.max(1);
+            }
+            remaining -= bytes;
+        }
+        self.rows
+    }
+}
+
+fn payload(batch: &RecordBatch, start: usize, end: usize) -> usize {
+    fn bytes<T: ArrowNativeType>(o: &OffsetBuffer<T>, start: usize, end: usize) -> usize {
+        o[end].as_usize() - o[start].as_usize()
+    }
+    batch
+        .columns()
+        .iter()
+        .map(|col| match col.data_type() {
+            DataType::Utf8 => bytes(col.as_string::<i32>().offsets(), start, end),
+            DataType::Binary => bytes(col.as_binary::<i32>().offsets(), start, end),
+            DataType::LargeUtf8 => bytes(col.as_string::<i64>().offsets(), start, end),
+            DataType::LargeBinary => bytes(col.as_binary::<i64>().offsets(), start, end),
+            _ => 0,
+        })
+        .sum()
+}
+
 /// A helper struct to produce shuffled batches.
 /// This struct takes ownership of the buffered batches and partition indices from the
 /// ShuffleRepartitioner, and provides an iterator over the batches in the specified partitions.
 pub(super) struct PartitionedBatchesProducer {
     buffered_batches: Vec<RecordBatch>,
     partition_indices: PartitionIndices,
-    batch_size: usize,
+    batch_size: BatchSize,
     // Every partition borrows the same immutable schema. Check it once per flush.
     has_boolean_columns: bool,
     /// Whether rows are gathered even when they sit in long runs (see `always_gathered`).
@@ -121,8 +177,8 @@ impl PartitionedBatchesProducer {
             .is_some_and(|batch| always_gathered(batch.schema_ref()));
         Self {
             partition_indices: indices,
+            batch_size: BatchSize::new(&buffered_batches, batch_size),
             buffered_batches,
-            batch_size,
             has_boolean_columns,
             always_gather,
         }
@@ -199,7 +255,7 @@ pub(crate) struct RowIterator<'a> {
     has_boolean_columns: bool,
     always_gather: bool,
     record_batches: &'a [&'a RecordBatch],
-    batch_size: usize,
+    batch_size: BatchSize,
     indices: &'a [(u32, u32)],
     /// Scratch for the current chunk's indices widened to what `interleave_record_batch`
     /// expects. Reused across chunks so each partition costs one small allocation
@@ -216,7 +272,7 @@ impl<'a> RowIterator<'a> {
     fn new(
         indices: &'a [(u32, u32)],
         record_batches: &'a [&'a RecordBatch],
-        batch_size: usize,
+        batch_size: BatchSize,
         interleave_time: &'a Time,
         has_boolean_columns: bool,
         always_gather: bool,
@@ -241,7 +297,7 @@ impl<'a> RowIterator<'a> {
             record_batches,
             batch_size,
             indices,
-            chunk_scratch: Vec::with_capacity(batch_size.min(indices.len())),
+            chunk_scratch: Vec::with_capacity(batch_size.rows.min(indices.len())),
             slice_scratch: vec![],
             pos: 0,
             interleave_time,
@@ -257,9 +313,13 @@ impl Iterator for RowIterator<'_> {
             return None;
         }
 
-        let indices_end = std::cmp::min(self.pos + self.batch_size, self.indices.len());
-        let chunk = &self.indices[self.pos..indices_end];
         let mut timer = self.interleave_time.timer();
+        let rows = self.batch_size.limit(
+            self.record_batches,
+            self.indices[self.pos..].iter().copied(),
+        );
+        let indices_end = std::cmp::min(self.pos + rows, self.indices.len());
+        let chunk = &self.indices[self.pos..indices_end];
         let result = if !self.always_gather && has_long_runs(chunk) {
             self.slice_scratch.clear();
             self.slice_scratch.extend(contiguous_runs(chunk).map(|run| {
@@ -415,7 +475,7 @@ fn has_long_contiguous_run(indices: &[(usize, usize)]) -> bool {
 /// Produces a partition's output by copying contiguous runs of rows.
 pub(crate) struct RunIterator<'a> {
     record_batches: &'a [&'a RecordBatch],
-    batch_size: usize,
+    batch_size: BatchSize,
     runs: &'a [BufferedRun],
     /// Scratch for the slices making up the current output chunk.
     chunk_scratch: Vec<RecordBatch>,
@@ -430,14 +490,14 @@ impl<'a> RunIterator<'a> {
     fn new(
         runs: &'a [BufferedRun],
         record_batches: &'a [&'a RecordBatch],
-        batch_size: usize,
+        batch_size: BatchSize,
         interleave_time: &'a Time,
     ) -> Self {
         Self {
             record_batches,
             batch_size,
             runs,
-            chunk_scratch: Vec::with_capacity(runs.len().min(batch_size)),
+            chunk_scratch: Vec::with_capacity(runs.len().min(batch_size.rows)),
             pos: 0,
             consumed: 0,
             interleave_time,
@@ -454,17 +514,19 @@ impl Iterator for RunIterator<'_> {
         }
         let mut timer = self.interleave_time.timer();
 
-        // Zero-copy path: the next run is an entire buffered batch of exactly `batch_size` rows,
-        // so it is already the chunk the copying path below would build, and can be handed
-        // straight through. This is the case a group as large as the batch size is chosen to
-        // hit. A buffered batch is never longer than `batch_size`, since `insert_batch` slices
-        // its input to that, so both paths emit the same chunk sizes.
+        let indices = self.runs[self.pos..]
+            .iter()
+            .flat_map(|run| (run.start..run.start + run.len).map(move |row| (run.batch, row)))
+            .skip(self.consumed as usize);
+        let batch_size = self.batch_size.limit(self.record_batches, indices);
+
+        // Pass through a whole source batch only when it fits the current chunk.
         if self.consumed == 0 {
             let run = self.runs[self.pos];
             let source = self.record_batches[run.batch as usize];
             if run.start == 0
                 && run.len as usize == source.num_rows()
-                && run.len as usize == self.batch_size
+                && run.len as usize == batch_size
             {
                 self.pos += 1;
                 timer.stop();
@@ -472,16 +534,13 @@ impl Iterator for RunIterator<'_> {
             }
         }
 
-        // Otherwise accumulate whole runs until the chunk is full, splitting the run that
-        // straddles the boundary, so that every chunk but a partition's last is `batch_size` rows
-        // however long the runs happen to be.
         self.chunk_scratch.clear();
         let mut rows = 0usize;
-        while self.pos < self.runs.len() && rows < self.batch_size {
+        while self.pos < self.runs.len() && rows < batch_size {
             let run = self.runs[self.pos];
             let source = self.record_batches[run.batch as usize];
             let available = (run.len - self.consumed) as usize;
-            let take = available.min(self.batch_size - rows);
+            let take = available.min(batch_size - rows);
             self.chunk_scratch
                 .push(source.slice((run.start + self.consumed) as usize, take));
             rows += take;
@@ -527,6 +586,67 @@ mod tests {
                 .unwrap()
             })
             .collect()
+    }
+
+    #[test]
+    fn limit_only_chunks_that_exceed_the_payload_target() {
+        use arrow::array::BinaryArray;
+
+        let data = BinaryArray::from(vec![&b"skip"[..], b"12345", b"ab", b"c", b"d"]);
+        let batch = RecordBatch::try_from_iter([("b", Arc::new(data) as ArrayRef)])
+            .unwrap()
+            .slice(1, 4);
+        // A small target exercises the same boundaries without allocating GiB.
+        for indices in [
+            PartitionIndices::Rows(vec![
+                vec![(0, 0), (0, 1), (0, 2), (0, 3)],
+                vec![(1, 1), (1, 2), (1, 3)],
+            ]),
+            PartitionIndices::Runs(vec![
+                vec![BufferedRun {
+                    batch: 0,
+                    start: 0,
+                    len: 4,
+                }],
+                vec![BufferedRun {
+                    batch: 1,
+                    start: 1,
+                    len: 3,
+                }],
+            ]),
+        ] {
+            let mut producer = PartitionedBatchesProducer::new(vec![batch.clone(); 2], indices, 4);
+            producer.batch_size.payload_limit = Some(4);
+            let refs = producer.batch_refs();
+            let time = Time::default();
+            let collect = |p| {
+                producer
+                    .produce(&refs, p, &time)
+                    .collect::<datafusion::common::Result<Vec<_>>>()
+                    .unwrap()
+            };
+            assert_eq!(collect(0), vec![batch.slice(0, 1), batch.slice(1, 3)]);
+            assert_eq!(collect(1), vec![batch.slice(1, 3)]);
+        }
+    }
+
+    #[test]
+    fn check_combined_payload_across_sliced_columns() {
+        use arrow::array::BinaryArray;
+        let value = vec![42u8; 512 * 1024];
+        let parent = BinaryArray::from(vec![value.as_slice(), value.as_slice(), &[]]);
+        let col = Arc::new(parent) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("a", col.clone()), ("b", col)])
+            .unwrap()
+            .slice(1, 2);
+        let batches = vec![batch; 2160];
+        assert!(BatchSize::new(&batches[..1024], 8192)
+            .payload_limit
+            .is_none());
+        let refs = batches.iter().collect::<Vec<_>>();
+        let size = BatchSize::new(&batches, 8192);
+        assert_eq!(size.limit(&refs, (0..2160).map(|i| (i, 0))), 1024);
+        assert_eq!(size.limit(&refs, (0..2160).map(|i| (i, 1))), 8192);
     }
 
     #[test]
