@@ -1006,6 +1006,34 @@ class NativeConfigSuite extends AnyFunSuite with Matchers {
     copy.getCause.getCause shouldBe null
   }
 
+  test("redactedThrowable - leaves out a message, cause or stack trace it cannot read") {
+    def unreadable: Nothing = throw new IllegalStateException("unreadable")
+    val root = new IllegalStateException("root")
+    val noMessage = new IllegalStateException("top", root) {
+      override def getMessage: String = unreadable
+    }
+    val noCause = new IllegalStateException("top", root) {
+      override def getCause: Throwable = unreadable
+    }
+    val noTrace = new IllegalStateException("top", root) {
+      override def getStackTrace: Array[StackTraceElement] = unreadable
+    }
+    val nullTrace = new IllegalStateException("top", root) {
+      override def getStackTrace: Array[StackTraceElement] = null
+    }
+    val rootCopy = Some("java.lang.IllegalStateException: root")
+    for ((top, message, cause, hasTrace) <- Seq(
+        (noMessage, "", rootCopy, true),
+        (noCause, ": top", None, true),
+        (noTrace, ": top", rootCopy, false),
+        (nullTrace, ": top", rootCopy, false))) {
+      val copy = NativeConfig.redactedThrowable(top)
+      copy.getMessage shouldBe top.getClass.getName + message
+      Option(copy.getCause).map(_.getMessage) shouldBe cause
+      copy.getStackTrace.nonEmpty shouldBe hasTrace
+    }
+  }
+
   test("extractScanObjectStoreOptions - files in one container keep the first file's options") {
     val hadoopConf = new Configuration()
     hadoopConf.set("fs.azure.account.key.accta.dfs.core.windows.net", "a2V5LWE=")

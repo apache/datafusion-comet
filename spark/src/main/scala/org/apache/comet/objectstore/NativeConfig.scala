@@ -269,7 +269,8 @@ object NativeConfig {
    * A copy of `e` for a log or a rethrow. Each exception down the cause chain keeps its class
    * name and stack trace and shows its message through [[redactLocations]]. The chain stops at a
    * cause already copied, or after `MaxRedactedCauses` exceptions. Suppressed exceptions are not
-   * copied, since their messages could quote a location.
+   * copied, since their messages could quote a location. A message, cause or stack trace that
+   * cannot be read is left out.
    */
   private[apache] def redactedThrowable(e: Throwable): Throwable = {
     val seen = java.util.Collections.newSetFromMap(
@@ -277,13 +278,15 @@ object NativeConfig {
     def copy(t: Throwable, depth: Int): Throwable = {
       seen.add(t)
       val name = t.getClass.getName
-      val message = Option(t.getMessage).fold(name)(m => s"$name: ${redactLocations(m)}")
-      val cause = Option(t.getCause)
+      val message = Try(Option(t.getMessage).map(redactLocations)).toOption.flatten
+        .fold(name)(m => s"$name: $m")
+      val cause = Option(Try(t.getCause).getOrElse(null))
         .filter(c => depth < MaxRedactedCauses && !seen.contains(c))
         .map(copy(_, depth + 1))
         .orNull
       val redacted = new RuntimeException(message, cause)
-      redacted.setStackTrace(t.getStackTrace)
+      // `setStackTrace` also rejects null.
+      Try(redacted.setStackTrace(t.getStackTrace)).getOrElse(redacted.setStackTrace(Array.empty))
       redacted
     }
     copy(e, 1)
