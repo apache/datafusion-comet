@@ -97,6 +97,13 @@ impl AggregateUDFImpl for MaxMinBy {
         Ok(arg_types[0].clone())
     }
 
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        Ok(Arc::new(
+            Field::new(self.name(), arg_fields[0].data_type().clone(), true)
+                .with_metadata(arg_fields[0].metadata().clone()),
+        ))
+    }
+
     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
         let value_type = acc_args.exprs[0].data_type(acc_args.schema)?;
         let ordering_type = acc_args.exprs[1].data_type(acc_args.schema)?;
@@ -448,7 +455,12 @@ impl GroupsAccumulator for MaxMinByGroupsAccumulator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::{AsArray, Float32Array, Float64Array, Int32Array, Int64Array, StringArray};
+    use arrow::array::{
+        AsArray, BinaryArray, Float32Array, Float64Array, Int32Array, Int64Array, StringArray,
+        StructArray,
+    };
+    use arrow::datatypes::Fields;
+    use std::collections::HashMap;
 
     fn max_by_acc(value_type: DataType, ordering_type: DataType) -> MaxMinByAccumulator {
         MaxMinByAccumulator::try_new(value_type, ordering_type, true).unwrap()
@@ -456,6 +468,65 @@ mod tests {
 
     fn min_by_acc(value_type: DataType, ordering_type: DataType) -> MaxMinByAccumulator {
         MaxMinByAccumulator::try_new(value_type, ordering_type, false).unwrap()
+    }
+
+    #[test]
+    fn return_field_keeps_value_metadata() {
+        let tag = HashMap::from([(
+            "ARROW:extension:name".to_string(),
+            "geoarrow.wkb".to_string(),
+        )]);
+        let value = Arc::new(Field::new("g", DataType::Binary, false).with_metadata(tag.clone()));
+        let ordering = Arc::new(Field::new("o", DataType::Int32, true));
+        for (udf, name) in [
+            (MaxMinBy::new_max_by(), "max_by"),
+            (MaxMinBy::new_min_by(), "min_by"),
+        ] {
+            let field = udf
+                .return_field(&[Arc::clone(&value), Arc::clone(&ordering)])
+                .unwrap();
+            assert_eq!(field.name(), name);
+            assert_eq!(field.data_type(), &DataType::Binary);
+            assert!(field.is_nullable());
+            assert_eq!(field.metadata(), &tag);
+        }
+    }
+
+    #[test]
+    fn struct_value_keeps_nested_metadata() {
+        let fields = Fields::from(vec![Field::new("g", DataType::Binary, true).with_metadata(
+            HashMap::from([(
+                "ARROW:extension:name".to_string(),
+                "geoarrow.wkb".to_string(),
+            )]),
+        )]);
+        let value_type = DataType::Struct(fields.clone());
+        let field = MaxMinBy::new_max_by()
+            .return_field(&[
+                Arc::new(Field::new("v", value_type.clone(), true)),
+                Arc::new(Field::new("o", DataType::Int32, true)),
+            ])
+            .unwrap();
+        assert_eq!(field.data_type(), &value_type);
+
+        let values: ArrayRef = Arc::new(StructArray::new(
+            fields,
+            vec![Arc::new(BinaryArray::from_vec(vec![b"a", b"b"]))],
+            None,
+        ));
+        let ordering: ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
+        let mut acc = max_by_acc(value_type.clone(), DataType::Int32);
+        acc.update_batch(&[Arc::clone(&values), Arc::clone(&ordering)])
+            .unwrap();
+        let result = acc.evaluate().unwrap().to_array().unwrap();
+        assert_eq!(result.data_type(), &value_type);
+
+        let mut acc =
+            MaxMinByGroupsAccumulator::try_new(value_type.clone(), DataType::Int32, true).unwrap();
+        acc.update_batch(&[values, ordering], &[0, 0], None, 1)
+            .unwrap();
+        let result = acc.evaluate(EmitTo::All).unwrap();
+        assert_eq!(result.data_type(), &value_type);
     }
 
     #[test]
