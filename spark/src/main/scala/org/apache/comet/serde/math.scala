@@ -19,7 +19,7 @@
 
 package org.apache.comet.serde
 
-import org.apache.spark.sql.catalyst.expressions.{Abs, Add, Atan2, Attribute, BRound, Ceil, CheckOverflow, Conv, Expression, Floor, Greatest, Hex, Hypot, Least, Literal, Log, Log10, Log1p, Log2, Logarithm, NaNvl, Pmod, Pow, Signum, Sqrt, UnaryLogExpression, UnaryPositive, Unhex, WidthBucket}
+import org.apache.spark.sql.catalyst.expressions.{Abs, Add, Atan2, Attribute, BRound, CaseWhen, Cast, Ceil, CheckOverflow, Conv, Expression, Floor, Greatest, Hex, Hypot, IsNaN, Least, Literal, Log, Log10, Log1p, Log2, Logarithm, NaNvl, Pmod, Pow, Signum, Sqrt, UnaryLogExpression, UnaryPositive, Unhex, WidthBucket}
 import org.apache.spark.sql.types.{DecimalType, DoubleType, NumericType}
 
 import org.apache.comet.serde.QueryPlanSerde.{exprToProtoInternal, scalarFunctionExprToProto, scalarFunctionExprToProtoWithReturnType, serializeDataType}
@@ -288,7 +288,47 @@ object CometCheckOverflow extends CometExpressionSerde[CheckOverflow] {
 
 object CometHypot extends CometCodegenDispatch[Hypot]
 
-object CometNaNvl extends CometCodegenDispatch[NaNvl]
+/**
+ * `nanvl(a, b)` lowers to `CASE WHEN isnan(a) THEN b ELSE a END`, the rewrite that
+ * datafusion-spark's `SparkNanvl` makes in `simplify()`. Comet plans physical expressions
+ * directly and never calls `simplify()`, so it builds the `CASE` itself. `CASE` evaluates `b`
+ * only for the rows where `a` is NaN, as Spark does, unless `b` is cheap and cannot fail, such as
+ * a column, when it may evaluate `b` for every row with the same result. So a `b` that is costly
+ * or can raise an error is safe.
+ *
+ * The rewrite references `a` twice, so it is used only when `a` is a column or literal, possibly
+ * under a cast. A nondeterministic `b` such as `rand()` also keeps the codegen dispatcher,
+ * because Spark draws its values only for the rows it evaluates.
+ */
+object CometNaNvl extends CometExpressionSerde[NaNvl] with CodegenDispatchFallback {
+
+  private val unsupportedReason: String =
+    "A first argument that is not a column or literal, or a nondeterministic second argument"
+
+  override def getUnsupportedReasons(): Seq[String] = Seq(unsupportedReason)
+
+  /** A literal or column read, possibly under a cast that cannot fail: free to repeat. */
+  private def isRepeatable(expr: Expression): Boolean = expr match {
+    case c: Cast => EvaluationOrder.isUnobservable(c.child) && QueryPlanSerde.cannotFail(c)
+    case e => EvaluationOrder.isUnobservable(e)
+  }
+
+  override def getSupportLevel(expr: NaNvl): SupportLevel =
+    if (isRepeatable(expr.left) && expr.right.deterministic) Compatible()
+    else Unsupported(Some(unsupportedReason))
+
+  override def convert(
+      expr: NaNvl,
+      inputs: Seq[Attribute],
+      binding: Boolean): Option[ExprOuterClass.Expr] =
+    exprToProtoInternal(
+      CaseWhen(Seq((IsNaN(expr.left), expr.right)), Some(expr.left)),
+      inputs,
+      binding)
+      // If Comet cannot convert `b`, run the whole `nanvl` through the codegen dispatcher rather
+      // than fall back to Spark.
+      .orElse(CometScalaUDF.emitJvmCodegenDispatch(expr, inputs, binding))
+}
 
 object CometBRound extends CometCodegenDispatch[BRound]
 

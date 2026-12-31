@@ -370,8 +370,8 @@ class CometCodegenSuite
   }
 
   test("explain.codegen.enabled surfaces routed expressions in COMET-INFO") {
-    // With the opt-in flag on, `hypot` and `nanvl` (both `CometCodegenDispatch`) roll up
-    // into one `[COMET-INFO: JVM codegen dispatcher: hypot, nanvl]` line on the
+    // With the opt-in flag on, `hypot` and `pmod` (both `CometCodegenDispatch`) roll up
+    // into one `[COMET-INFO: JVM codegen dispatcher: hypot, pmod]` line on the
     // `CometProject`. With the flag off (default), no such line appears.
     withTable("t") {
       sql("CREATE TABLE t (a DOUBLE, b DOUBLE) USING parquet")
@@ -383,7 +383,7 @@ class CometCodegenSuite
         CometConf.COMET_EXEC_PROJECT_ENABLED.key -> "true",
         CometConf.COMET_EXTENDED_EXPLAIN_FORMAT.key ->
           CometConf.COMET_EXTENDED_EXPLAIN_FORMAT_VERBOSE) {
-        val df = sql("SELECT hypot(a, b), nanvl(a, b) FROM t")
+        val df = sql("SELECT hypot(a, b), pmod(a, b) FROM t")
         checkSparkAnswerAndOperator(df)
         val explain =
           new ExtendedExplainInfo().generateExtendedInfo(df.queryExecution.executedPlan)
@@ -392,7 +392,7 @@ class CometCodegenSuite
           s"expected a [COMET-INFO: segment, got:\n$explain")
         // Names appear alphabetically via `.distinct.sorted` in rollUpInfoMessages.
         assert(
-          dispatchedNames(explain).containsSlice(Seq("hypot", "nanvl")),
+          dispatchedNames(explain).containsSlice(Seq("hypot", "pmod")),
           s"expected combined codegen-dispatch info, got:\n$explain")
       }
 
@@ -402,7 +402,7 @@ class CometCodegenSuite
         CometConf.COMET_EXEC_PROJECT_ENABLED.key -> "true",
         CometConf.COMET_EXTENDED_EXPLAIN_FORMAT.key ->
           CometConf.COMET_EXTENDED_EXPLAIN_FORMAT_VERBOSE) {
-        val df = sql("SELECT hypot(a, b), nanvl(a, b) FROM t")
+        val df = sql("SELECT hypot(a, b), pmod(a, b) FROM t")
         checkSparkAnswerAndOperator(df)
         val explain =
           new ExtendedExplainInfo().generateExtendedInfo(df.queryExecution.executedPlan)
@@ -557,7 +557,7 @@ class CometCodegenSuite
   }
 
   test("expression coverage stats split native from codegen-dispatch expressions") {
-    // `abs` and `sqrt` lower to native DataFusion expressions; `hypot` and `nanvl` are
+    // `abs` and `sqrt` lower to native DataFusion expressions; `hypot` and `pmod` are
     // `CometCodegenDispatch` and so run Spark's own codegen inside the Comet pipeline. The
     // coverage stats and the accessors report the two groups separately, and they do so
     // regardless of `explain.codegen.enabled` (which only controls the `[COMET-INFO:` line).
@@ -569,13 +569,13 @@ class CometCodegenSuite
         CometConf.COMET_EXPLAIN_CODEGEN_ENABLED.key -> "false",
         CometConf.COMET_EXTENDED_EXPLAIN_FORMAT.key ->
           CometConf.COMET_EXTENDED_EXPLAIN_FORMAT_VERBOSE) {
-        val df = sql("SELECT abs(a), sqrt(b), hypot(a, b), nanvl(a, b) FROM t")
+        val df = sql("SELECT abs(a), sqrt(b), hypot(a, b), pmod(a, b) FROM t")
         checkSparkAnswerAndOperator(df)
         val plan = df.queryExecution.executedPlan
         val info = new ExtendedExplainInfo()
 
         assert(info.getNativeExpressions(plan) === Seq("abs", "sqrt"))
-        assert(info.getCodegenDispatchExpressions(plan) === Seq("hypot", "nanvl"))
+        assert(info.getCodegenDispatchExpressions(plan) === Seq("hypot", "pmod"))
 
         val explain = info.generateExtendedInfo(plan)
         assert(
