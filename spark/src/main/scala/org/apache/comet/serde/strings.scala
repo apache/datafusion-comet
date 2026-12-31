@@ -416,7 +416,6 @@ object CometConcatWs extends CometExpressionSerde[ConcatWs] with CodegenDispatch
     case Some(Literal(null, _)) => Compatible()
     case _ if expr.children.forall(_.foldable) =>
       // Preserve the existing ConstantFolding/codegen behavior for foldable expressions.
-      // Non-foldable runtime scalars are handled by the native adapter.
       Unsupported(Some("all arguments are foldable"))
     case _ => Compatible()
   }
