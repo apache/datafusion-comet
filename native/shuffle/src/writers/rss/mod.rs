@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+mod batch_buffer;
 pub(crate) mod rss_partition_writer;
 
 #[cfg(test)]
@@ -28,9 +29,10 @@ pub(crate) mod tests {
     };
     use arrow::buffer::OffsetBuffer;
     use arrow::compute::cast;
-    use arrow::datatypes::{DataType, Field, Int32Type, Schema};
+    use arrow::datatypes::{DataType, Field, Int32Type, Int8Type, Schema};
     use arrow::record_batch::RecordBatch;
     use datafusion::common::{DataFusionError, Result};
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
     use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, Time};
     use datafusion_comet_jni_bridge::errors::CometError;
     use datafusion_comet_jni_bridge::ShufflePartitionPusher;
@@ -581,6 +583,197 @@ pub(crate) mod tests {
         let frames = pusher.frames();
         assert_eq!(frames.len(), 1);
         assert_eq!(decode_frame(&frames[0].1), batch);
+    }
+
+    fn decoded_frames(pusher: &RecordingPusher) -> Vec<(i32, RecordBatch)> {
+        pusher
+            .frames()
+            .iter()
+            .map(|(pid, frame)| (*pid, decode_frame(frame)))
+            .collect()
+    }
+
+    fn values_in(batch: &RecordBatch) -> Vec<i32> {
+        batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap()
+            .values()
+            .to_vec()
+    }
+
+    fn frame_shapes(frames: &[(i32, RecordBatch)]) -> Vec<(i32, usize)> {
+        frames
+            .iter()
+            .map(|(pid, batch)| (*pid, batch.num_rows()))
+            .collect()
+    }
+
+    #[test]
+    fn staged_rows_leave_in_order_when_full_overflowing_or_finished() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024));
+        let batch = sample_batch(0, 17);
+        let pusher = Arc::new(RecordingPusher::default());
+        let mut writer = writer(&batch, CompressionCodec::None, pusher.clone(), 1, 64 * 1024)
+            .with_batch_buffer(batch.schema_ref(), 4, &pool);
+        let metrics = metrics();
+        // 2+2 fills a frame; 1 leaves ahead of a full 4; 2 leaves when 3 overflows it, and the 3
+        // starts the next frame instead of being sent alone.
+        for (start, rows) in [(0, 2), (2, 2), (4, 1), (5, 4), (9, 2), (11, 3)] {
+            write_batches(&mut writer, 0, vec![batch.slice(start, rows)], &metrics).unwrap();
+        }
+        finish_partition(&mut writer, 0, vec![batch.slice(14, 3)], &metrics).unwrap();
+        writer.finish_all(&metrics).unwrap();
+
+        let frames = decoded_frames(&pusher);
+        assert_eq!(
+            frame_shapes(&frames),
+            [(0, 4), (0, 1), (0, 4), (0, 2), (0, 3), (0, 3)]
+        );
+        let batches: Vec<_> = frames.into_iter().map(|(_, batch)| batch).collect();
+        assert_eq!(
+            arrow::compute::concat_batches(batch.schema_ref(), &batches).unwrap(),
+            batch
+        );
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[test]
+    fn a_refused_reservation_releases_every_partitions_staged_rows() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024));
+        let other = MemoryConsumer::new("other operator").register(&pool);
+        let batch = sample_batch(0, 7);
+        let pusher = Arc::new(RecordingPusher::default());
+        let mut writer = writer(&batch, CompressionCodec::None, pusher.clone(), 2, 64 * 1024)
+            .with_batch_buffer(batch.schema_ref(), 4, &pool);
+        let metrics = metrics();
+        write_batches(&mut writer, 1, vec![batch.slice(2, 2)], &metrics).unwrap();
+        write_batches(&mut writer, 0, vec![batch.slice(0, 2)], &metrics).unwrap();
+        other.try_grow(64 * 1024 - pool.reserved()).unwrap();
+
+        write_batches(&mut writer, 0, vec![batch.slice(4, 1)], &metrics).unwrap();
+        assert_eq!(
+            frame_shapes(&decoded_frames(&pusher)),
+            [(0, 2), (1, 2), (0, 1)]
+        );
+        assert_eq!(pool.reserved(), other.size());
+
+        other.free();
+        finish_partition(&mut writer, 0, vec![batch.slice(5, 2)], &metrics).unwrap();
+        finish_partition(&mut writer, 1, vec![], &metrics).unwrap();
+        writer.finish_all(&metrics).unwrap();
+        let frames = decoded_frames(&pusher);
+        assert_eq!(frame_shapes(&frames[3..]), [(0, 2)]);
+        let values = |pid| {
+            let batches: Vec<_> = frames
+                .iter()
+                .filter(|(p, _)| *p == pid)
+                .map(|(_, batch)| batch.clone())
+                .collect();
+            values_in(&arrow::compute::concat_batches(batch.schema_ref(), &batches).unwrap())
+        };
+        assert_eq!(values(0), [0, 1, 4, 5, 6]);
+        assert_eq!(values(1), [2, 3]);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[test]
+    fn nested_columns_are_staged_into_one_frame() {
+        let batches: Vec<_> = (0..3)
+            .map(|part| {
+                let lists = ListArray::from_iter_primitive::<Int32Type, _, _>([
+                    Some(vec![Some(part), None]),
+                    None,
+                ]);
+                let ids: ArrayRef = Arc::new(Int32Array::from(vec![part, part + 10]));
+                let names: ArrayRef = Arc::new(StringArray::from(vec![Some("a"), None]));
+                let structs = StructArray::from(vec![
+                    (Arc::new(Field::new("id", DataType::Int32, true)), ids),
+                    (Arc::new(Field::new("name", DataType::Utf8, true)), names),
+                ]);
+                RecordBatch::try_from_iter([
+                    ("list", Arc::new(lists) as ArrayRef),
+                    ("struct", Arc::new(structs) as ArrayRef),
+                ])
+                .unwrap()
+            })
+            .collect();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let pusher = Arc::new(RecordingPusher::default());
+        let mut writer = writer(
+            &batches[0],
+            CompressionCodec::None,
+            pusher.clone(),
+            1,
+            1024 * 1024,
+        )
+        .with_batch_buffer(batches[0].schema_ref(), 8192, &pool);
+        let metrics = metrics();
+        write_batches(&mut writer, 0, batches[..2].to_vec(), &metrics).unwrap();
+        finish_partition(&mut writer, 0, batches[2..].to_vec(), &metrics).unwrap();
+
+        let frames = decoded_frames(&pusher);
+        assert_eq!(frame_shapes(&frames), [(0, 6)]);
+        assert_eq!(
+            frames[0].1,
+            arrow::compute::concat_batches(batches[0].schema_ref(), &batches).unwrap()
+        );
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[test]
+    fn a_failed_flush_drops_other_partitions_and_their_reservations() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024));
+        let batch = sample_batch(0, 2);
+        let mut writer = writer(
+            &batch,
+            CompressionCodec::None,
+            Arc::new(FailingPusher),
+            2,
+            64 * 1024,
+        )
+        .with_batch_buffer(batch.schema_ref(), 4, &pool);
+        let metrics = metrics();
+        for pid in [1, 0] {
+            write_batches(&mut writer, pid, vec![batch.clone()], &metrics).unwrap();
+        }
+        let error = finish_partition(&mut writer, 0, vec![], &metrics).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("remote shuffle callback rejected the frame"));
+        assert_eq!(pool.reserved(), 0);
+        assert!(writer.finish_all(&metrics).is_err());
+    }
+
+    #[test]
+    fn coalescing_does_not_merge_dictionaries_that_would_overflow_their_keys() {
+        let batches: Vec<_> = (0..2)
+            .map(|part| {
+                let strings: Vec<_> = (0..100).map(|i| format!("{part}/{i}")).collect();
+                let values: DictionaryArray<Int8Type> =
+                    strings.iter().map(String::as_str).collect();
+                RecordBatch::try_from_iter([("d", Arc::new(values) as ArrayRef)]).unwrap()
+            })
+            .collect();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let pusher = Arc::new(RecordingPusher::default());
+        let mut writer = writer(
+            &batches[0],
+            CompressionCodec::None,
+            pusher.clone(),
+            1,
+            1024 * 1024,
+        )
+        .with_batch_buffer(batches[0].schema_ref(), 8192, &pool);
+        write_batches(&mut writer, 0, batches.clone(), &metrics()).unwrap();
+        let decoded: Vec<_> = pusher
+            .frames()
+            .iter()
+            .map(|(_, f)| decode_frame(f))
+            .collect();
+        assert_eq!(decoded, batches);
+        assert_eq!(pool.reserved(), 0);
     }
 
     #[test]

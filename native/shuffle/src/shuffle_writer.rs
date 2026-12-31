@@ -372,7 +372,12 @@ async fn external_shuffle(
                 pusher,
                 partitioning.partition_count(),
                 max_frame_size,
-            )?;
+            )?
+            .with_batch_buffer(
+                &schema,
+                context.session_config().batch_size(),
+                context.memory_pool(),
+            );
 
             create_repartitioner(
                 writer,
