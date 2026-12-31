@@ -303,3 +303,20 @@ class CometCodegenDispatch[T <: Expression] extends CometExpressionSerde[T] {
   override def convert(expr: T, inputs: Seq[Attribute], binding: Boolean): Option[Expr] =
     CometScalaUDF.emitJvmCodegenDispatch(expr, inputs, binding)
 }
+
+/**
+ * A [[CometCodegenDispatch]] that falls back to Spark when an argument it can skip holds a
+ * subexpression the operator shares, which Spark evaluates for every row.
+ */
+class CometGatedCodegenDispatch[T <: Expression] extends CometCodegenDispatch[T] {
+  override def convert(expr: T, inputs: Seq[Attribute], binding: Boolean): Option[Expr] =
+    SharedSubexpressionArgument.declineReason(expr) match {
+      case Some(reason) =>
+        withFallbackReason(
+          expr,
+          s"${CometExplainInfo.exprDisplayName(expr)}: codegen dispatch: $reason")
+        None
+      case None =>
+        CometScalaUDF.emitJvmCodegenDispatch(expr, inputs, binding)
+    }
+}

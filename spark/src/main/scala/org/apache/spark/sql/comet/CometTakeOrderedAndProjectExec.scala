@@ -53,21 +53,22 @@ object CometTakeOrderedAndProjectExec extends CometSink[TakeOrderedAndProjectExe
     if (unsupportedProjection.isDefined) {
       return Unsupported(Some(s"unsupported projection: ${unsupportedProjection.get}"))
     }
+    val laterKeyReason = laterSortKeyThatCanFail(op.sortOrder).map(s =>
+      s"sort key ${s.child.sql} can fail on rows that Spark's ordering skips")
     // The same scope as `topKNativePlan`
     val unsupportedSortOrder = withSharedSubexpressions(Seq.empty, certain = false) {
       op.sortOrder.find(s => exprToProto(s, op.child.output).isEmpty)
     }
     if (unsupportedSortOrder.isDefined) {
-      return Unsupported(Some(s"unsupported sort order: ${unsupportedSortOrder.get}"))
+      // An Extract* under SortOrder also fails serialization, which would hide the TopK reason.
+      // Unsupported, not Incompatible, so allowIncompatible cannot run an unserializable key.
+      return Unsupported(
+        laterKeyReason.orElse(Some(s"unsupported sort order: ${unsupportedSortOrder.get}")))
     }
     if (!supportedSortType(op, op.sortOrder)) {
       return Unsupported(Some("unsupported data type in sort order"))
     }
-    laterSortKeyThatCanFail(op.sortOrder).foreach { s =>
-      return Incompatible(
-        Some(s"sort key ${s.child.sql} can fail on rows that Spark's ordering skips"))
-    }
-    Compatible()
+    laterKeyReason.map(r => Incompatible(Some(r))).getOrElse(Compatible())
   }
 
   override def createExec(

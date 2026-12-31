@@ -292,6 +292,18 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
       classOf[DateFromUnixDate] -> CometDateFromUnixDate,
       classOf[Days] -> CometDays,
       classOf[DivideDTInterval] -> CometDivideDTInterval,
+      classOf[ExtractANSIIntervalDays] -> CometExtractANSIIntervalDays,
+      classOf[ExtractANSIIntervalHours] -> CometExtractANSIIntervalHours,
+      classOf[ExtractANSIIntervalMinutes] -> CometExtractANSIIntervalMinutes,
+      classOf[ExtractANSIIntervalMonths] -> CometExtractANSIIntervalMonths,
+      classOf[ExtractANSIIntervalSeconds] -> CometExtractANSIIntervalSeconds,
+      classOf[ExtractANSIIntervalYears] -> CometExtractANSIIntervalYears,
+      classOf[ExtractIntervalDays] -> CometExtractIntervalDays,
+      classOf[ExtractIntervalHours] -> CometExtractIntervalHours,
+      classOf[ExtractIntervalMinutes] -> CometExtractIntervalMinutes,
+      classOf[ExtractIntervalMonths] -> CometExtractIntervalMonths,
+      classOf[ExtractIntervalSeconds] -> CometExtractIntervalSeconds,
+      classOf[ExtractIntervalYears] -> CometExtractIntervalYears,
       classOf[Hours] -> CometHours,
       classOf[DateSub] -> CometDateSub,
       classOf[UnixDate] -> CometUnixDate,
@@ -1473,6 +1485,16 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
   }
 
   /**
+   * Whether `expr` is a shared subexpression that can raise, so Spark's elimination evaluates it
+   * for every row before the expressions that use it.
+   */
+  def isSharedRaisingSubexpression(expr: Expression): Boolean =
+    sharedSubexpressions.value.exists { s =>
+      val promoted = DecimalPrecision.promote(expr)
+      s.raising.exists(_.semanticEquals(promoted))
+    }
+
+  /**
    * Whether a node of `expr` can skip a child holding a subexpression that Spark and the
    * dispatcher may evaluate on different rows. Spark evaluates one the operator's expressions
    * share for every row, but the dispatcher, compiling `expr` alone, can skip it and so miss an
@@ -1648,6 +1670,12 @@ object QueryPlanSerde extends Logging with CometExprShim with CometTypeShim {
       case a: ArrayInsert => !constantWhere(a.posExpr)(_ != 0)
       // sequence raises for bounds that do not match the step in every mode
       case s: Sequence => !s.children.forall(_.foldable)
+      // IntervalUtils.getDays folds micros into days with Math.addExact in every mode
+      case _: ExtractIntervalDays => true
+      // casting to an ANSI interval can overflow in every mode
+      case c: Cast =>
+        c.dataType.isInstanceOf[DayTimeIntervalType] ||
+        c.dataType.isInstanceOf[YearMonthIntervalType]
       case _ => false
     }.isDefined
   }
