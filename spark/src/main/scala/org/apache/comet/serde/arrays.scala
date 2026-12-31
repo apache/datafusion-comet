@@ -773,8 +773,15 @@ object CometArrayUnion extends CometExpressionSerde[ArrayUnion] {
       expr: ArrayUnion,
       inputs: Seq[Attribute],
       binding: Boolean): Option[ExprOuterClass.Expr] = {
-    val leftArrayExprProto = exprToProtoInternal(expr.children.head, inputs, binding)
-    val rightArrayExprProto = exprToProtoInternal(expr.children(1), inputs, binding)
+    // Native array_union takes its output type from the first operand and needs both operands to
+    // have one Arrow type, nullability included. Casting both to a fully nullable type prevents
+    // nulls from reaching a non-nullable element field and only changes metadata.
+    val left = expr.children.head
+    val right = expr.children(1)
+    val common = deepNullable(left.dataType)
+    def widen(e: Expression): Expression = if (e.dataType == common) e else Cast(e, common)
+    val leftArrayExprProto = exprToProtoInternal(widen(left), inputs, binding)
+    val rightArrayExprProto = exprToProtoInternal(widen(right), inputs, binding)
 
     val arraysUnionScalarExpr =
       scalarFunctionExprToProto(
