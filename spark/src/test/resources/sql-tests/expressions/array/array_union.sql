@@ -227,3 +227,30 @@ SELECT array_union(array(NULL, 99), b) FROM test_array_union
 -- conditional (CASE WHEN) arrays
 query
 SELECT array_union(CASE WHEN a IS NOT NULL THEN a ELSE array(0) END, b) FROM test_array_union
+
+-- sequence() declares its elements not null, and array() with a NULL or a column does not.
+-- The native function takes its result type from its first operand and needs both operands to
+-- share one type, so these mix the two in both orders.
+statement
+CREATE TABLE test_array_union_nullability(n int, v int) USING parquet
+
+statement
+INSERT INTO test_array_union_nullability VALUES (1, 1), (3, NULL), (0, 2), (NULL, 3)
+
+query expect_native(array_union)
+SELECT n, array_union(sequence(1, n), array(v, 2, NULL)), array_union(array(v, 2, NULL), sequence(1, n)) FROM test_array_union_nullability
+
+query expect_native(array_union)
+SELECT n, array_union(sequence(1, n), array()), array_union(array(), sequence(1, n)) FROM test_array_union_nullability
+
+query expect_native(array_union)
+SELECT n, array_union(transform(sequence(1, n), x -> sequence(1, x)), array(array(1), array(v, NULL), CAST(NULL AS ARRAY<INT>))), array_union(array(array(1), array(v, NULL), CAST(NULL AS ARRAY<INT>)), transform(sequence(1, n), x -> sequence(1, x))) FROM test_array_union_nullability
+
+-- Struct fields declared not null on one side and nullable on the other.
+query expect_native(array_union)
+SELECT n, array_union(transform(sequence(1, n), x -> named_struct('a', x)), array(named_struct('a', v), named_struct('a', 2), NULL)), array_union(array(named_struct('a', v), named_struct('a', 2), NULL), transform(sequence(1, n), x -> named_struct('a', x))) FROM test_array_union_nullability
+
+-- A non-null sibling through coalesce, so a native consumer sees the nullable result next to an
+-- array whose elements are declared not null.
+query expect_native(array_union)
+SELECT n, coalesce(array_union(sequence(1, n), sequence(1, 2)), sequence(1, n)), coalesce(array_union(sequence(1, n), array(v, 2, NULL)), sequence(1, n)) FROM test_array_union_nullability
