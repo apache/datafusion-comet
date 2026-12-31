@@ -37,8 +37,8 @@ use crate::{
     SparkArraySetOp, SparkArraySlice, SparkArraySort, SparkArraysOverlap, SparkContains,
     SparkDateDiff, SparkDateFromUnixDate, SparkDateTrunc, SparkDayOfWeek, SparkFlatten,
     SparkFloatArrayContains, SparkIcebergBucket, SparkIcebergTemporalTransform,
-    SparkIcebergTruncate, SparkMakeDate, SparkMakeInterval, SparkMakeTime, SparkMapExtract,
-    SparkNextDay, SparkSecondsToTimestamp, SparkSizeFunc, SparkSortArray, SparkWeekDay,
+    SparkIcebergTruncate, SparkMakeDate, SparkMakeInterval, SparkMapExtract, SparkNextDay,
+    SparkSecondsToTimestamp, SparkSizeFunc, SparkSortArray, SparkWeekDay,
 };
 use arrow::datatypes::DataType;
 use datafusion::common::{DataFusionError, Result as DataFusionResult};
@@ -320,10 +320,6 @@ pub fn create_comet_physical_fun_with_eval_mode(
             let func = Arc::new(crate::string_funcs::spark_levenshtein);
             make_comet_scalar_udf!("levenshtein", func, without data_type)
         }
-        // Spark 4.1+ serde always sets fail_on_error=true (always-throw semantics).
-        // SparkMakeTime already throws on invalid input, so accept the flag here rather
-        // than falling through to the registry fail-closed path.
-        "make_time" => Ok(Arc::new(ScalarUDF::new_from_impl(SparkMakeTime::new()))),
         // Floats need Spark's float ordering, and arrays and structs also Spark's ordering of the
         // nulls inside them. Other types keep DataFusion's `greatest` and `least` from the
         // registry.
@@ -381,7 +377,6 @@ fn all_scalar_functions() -> Vec<Arc<ScalarUDF>> {
             SparkIcebergTemporalTransform::hours(),
         )),
         Arc::new(ScalarUDF::new_from_impl(SparkMakeDate::default())),
-        Arc::new(ScalarUDF::new_from_impl(SparkMakeTime::default())),
         // Overrides datafusion-functions-nested' `map_extract` with a vectorized lookup that
         // returns the value itself rather than a one-element list (#5795). It carries the same
         // `element_at` alias so both registry entries the override replaces point here.

@@ -144,10 +144,6 @@ name = "make_date"
 harness = false
 
 [[bench]]
-name = "make_time"
-harness = false
-
-[[bench]]
 name = "make_interval"
 harness = false
 

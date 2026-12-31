@@ -63,7 +63,7 @@ trait CometExprShim extends Spark4xCometExprShim {
             s.dataType.isInstanceOf[TimeType] =>
         val childExprs = s.arguments.map(exprToProtoInternal(_, inputs, binding))
         val optExpr =
-          scalarFunctionExprToProtoWithReturnType("make_time", s.dataType, true, childExprs: _*)
+          scalarFunctionExprToProtoWithReturnType("make_time", s.dataType, false, childExprs: _*)
         optExpr
 
       // Spark 4.1 and 4.2 EXTRACT(SECOND FROM TIME) return Decimal(8,6), even for TIME(p < 6).

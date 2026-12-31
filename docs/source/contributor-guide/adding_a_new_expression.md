@@ -116,7 +116,7 @@ Follow these rules when wiring scalar expressions:
   must also have a dedicated match arm in
   `create_comet_physical_fun_with_eval_mode` that actually consumes the flag;
   it must not fall through to registry lookup. Existing Rust consumers
-  include `make_decimal`, `make_date`, `make_time`, and `next_day`.
+  include `make_decimal`, `make_date`, and `next_day`.
 
 #### When to set the return type explicitly
 
