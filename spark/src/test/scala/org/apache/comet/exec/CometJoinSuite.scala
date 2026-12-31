@@ -4148,8 +4148,11 @@ class CometJoinSuite extends CometTestBase {
     // The upper join's streamed side is the lower join in the same native plan, whose probe input
     // is a window rather than a scan, so Comet cannot check that the lower join keeps its order
     // and declares none for the upper join. Nothing above relies on the order, so the upper join
-    // spills. The lower join keeps its sorted streamed order and does not spill.
-    withSQLConf(spillingForcedShjConf: _*) {
+    // spills. The lower join keeps its sorted streamed order and does not spill. A sort
+    // aggregate would rely on the order, so replaceHashWithSortAgg is off (SPARK-58210 turned it
+    // on by default).
+    withSQLConf(
+      spillingForcedShjConf :+ (SQLConf.REPLACE_HASH_WITH_SORT_AGG_ENABLED.key -> "false"): _*) {
       withSortedProbeAndEvenBuild { (probe, build) =>
         val df = probe()
           .join(build(), Seq("k"), "left_outer")
