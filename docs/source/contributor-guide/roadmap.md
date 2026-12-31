@@ -139,13 +139,14 @@ enabled by default ([#1625]).
 ## Iceberg Table Writes
 
 Comet can write Iceberg tables in Rust, controlled by one setting, `spark.comet.write.iceberg.enabled`, which is
-off by default. Comet splits Spark's Iceberg V2 write operator into separate writer and committer operators, so the
+on by default. Comet splits Spark's Iceberg V2 write operator into separate writer and committer operators, so the
 query feeding the write becomes visible to AQE and to Comet's columnar rules ([#4658]), and delegates each task's
 Parquet write to `iceberg-rust` when the write passes an eligibility check ([#5361]); writes that don't pass keep
 Iceberg Java's writer. Merge-on-read writes keep Spark's write operator until the native writer can write them
 ([#6240]). The remaining work toward the original goal of [#4322], an ETL job that runs end to end in native code,
-is tracked in [#5649]: correctness fixes, failure handling that matches Iceberg Java, broader coverage, and enabling
-the setting by default ([#5644]). See [Iceberg Writes](iceberg-writes.md) for how the write path works.
+is tracked in [#5649]: correctness fixes, failure handling that matches Iceberg Java, broader coverage, and the
+evidence for keeping the setting on by default ([#5644]). See [Iceberg Writes](iceberg-writes.md) for how the write
+path works.
 
 [#4322]: https://github.com/apache/datafusion-comet/issues/4322
 [#4658]: https://github.com/apache/datafusion-comet/pull/4658

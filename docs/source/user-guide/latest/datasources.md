@@ -29,8 +29,8 @@ issues.
 
 ### Apache Iceberg
 
-Comet accelerates Iceberg scans of Parquet files and can write the data files of eligible Iceberg
-writes in Rust, an opt-in feature. See the [Iceberg](iceberg.md) page for more information.
+Comet accelerates Iceberg scans of Parquet files and, by default, writes the data files of eligible
+Iceberg writes in Rust. See the [Iceberg](iceberg.md) page for more information.
 
 ### CSV
 
