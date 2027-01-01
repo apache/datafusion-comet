@@ -2568,6 +2568,38 @@ mod filtered_merge {
             assert!(err.to_lowercase().contains("zero"), "{err}");
         }
     }
+
+    #[test]
+    fn merge_filter_stops_at_a_sort_over_native_parquet() {
+        let (_file, scan) = parquet_probe(vec![2, 1], &Arc::new(SessionContext::new()), 2);
+        let attaches_filter = |source: Arc<dyn ExecutionPlan>| {
+            let key = || Arc::new(Column::new("key", 0)) as Arc<dyn PhysicalExpr>;
+            let streamed = SortExec::new(
+                LexOrdering::from([PhysicalSortExpr::new_default(key())]),
+                source,
+            );
+            let join = SortMergeJoinExec::try_new(
+                Arc::new(streamed),
+                Arc::new(UnorderedInputExec::new(sorted())),
+                vec![(key(), key())],
+                None,
+                JoinType::Inner,
+                vec![Default::default()],
+                NullEquality::NullEqualsNothing,
+            )
+            .unwrap();
+            let plan = Arc::new(join) as Arc<dyn ExecutionPlan>;
+            let predicate = Arc::new(DynamicFilterPhysicalExpr::new(vec![key()], lit(true)));
+            let filtered =
+                place_early_filter(&plan, predicate, &ExecutionPlanMetricsSet::new(), true)
+                    .unwrap();
+            !Arc::ptr_eq(&plan, &filtered)
+        };
+        let memory = memory_exec(vec![RecordBatch::new_empty(scan.schema())]);
+        assert!(attaches_filter(memory));
+        assert!(!attaches_filter(scan));
+    }
+
     #[test]
     fn respects_merge_boundaries() {
         let safe = || Some(residual(false, false));

@@ -166,14 +166,14 @@ FROM merge_sales l JOIN merge_stock r ON l.k = r.k AND r.qty > l.qty
 JOIN merge_dim d ON l.k = d.k
 GROUP BY r.qty, d.z
 
--- Pre-sort filtering must stay off under both root and subquery limits.
--- Dropping c = 9 before the sort would pack c = 5 into the first batch of 3
--- and trigger DIVIDE_BY_ZERO before LIMIT 1 stops.
+-- Use one file so the first batch contains a match. If c = 9 arrived alone
+-- first, the filter would keep it to preserve a nonempty stream.
 statement
 CREATE TABLE lim_sales(k INT, c INT, qty INT) USING parquet
 
 statement
-INSERT INTO lim_sales VALUES (1, 1, 1), (1, 9, 1), (2, 2, 1), (3, 5, 1)
+INSERT INTO lim_sales SELECT /*+ COALESCE(1) */ * FROM VALUES
+  (1, 1, 1), (1, 9, 1), (2, 2, 1), (3, 5, 1) AS t(k, c, qty)
 
 statement
 CREATE TABLE lim_stock(k INT, qty INT) USING parquet
@@ -187,12 +187,22 @@ CREATE TABLE lim_dim(c INT) USING parquet
 statement
 INSERT INTO lim_dim VALUES (1), (2), (5)
 
+statement
+CREATE TABLE lim_quotient(v BIGINT) USING parquet
+
+statement
+INSERT INTO lim_quotient VALUES (25), (33)
+
+-- The join key must be evaluated before LIMIT 1. Dropping c = 9 before the
+-- merge sort would pull c = 5 into the first batch and raise DIVIDE_BY_ZERO.
 query
-SELECT /*+ MERGE(l, r) BROADCAST(d) */ 100 DIV (5 - l.c)
+SELECT /*+ MERGE(l, r) BROADCAST(d, e) */ e.v
 FROM lim_sales l JOIN lim_stock r ON l.k = r.k AND r.qty < l.qty
 JOIN lim_dim d ON l.c = d.c
+JOIN lim_quotient e ON 100 DIV (5 - l.c) = e.v
 LIMIT 1
 
+-- Check Spark result parity for a subquery limit below a shuffle.
 query
 SELECT v, COUNT(*) FROM (
   SELECT /*+ MERGE(l, r) BROADCAST(d) */ 100 DIV (5 - l.c) AS v
