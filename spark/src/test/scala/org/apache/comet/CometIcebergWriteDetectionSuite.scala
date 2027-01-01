@@ -1819,25 +1819,45 @@ class CometIcebergWriteDetectionSuite extends CometTestBase with CometIcebergTes
     }
   }
 
-  test("a failed data location lookup is logged without the location's secrets") {
-    val appender = new LogAppender("failed data location lookup")
-    var location: Option[String] = Some("unset")
-    withLogAppender(appender, Seq("org.apache.comet"), Some(Level.ERROR)) {
-      location = IcebergReflection.getDataLocation(new UnplaceableTable)
-    }
-    assert(location.isEmpty, location)
+  /**
+   * Asserts that `lookup` finds nothing and logs `failure`, and that no secret is in what it
+   * logs. Returns the exceptions logged, each cause included.
+   */
+  private def assertLookupFailureLogged(lookup: => Option[Any], failure: String): Seq[String] = {
+    val appender = new LogAppender("failed Iceberg lookup")
+    var found: Option[Any] = Some("unset")
+    withLogAppender(appender, Seq("org.apache.comet"), Some(Level.ERROR)) { found = lookup }
+    assert(found.isEmpty, found)
     val events = appender.loggingEvents.toSeq
     val logged = events.map(_.getMessage.getFormattedMessage)
-    val failure = "Iceberg reflection failure: Failed to get data location: " +
-      "cannot place a file under s3://***@b/t"
-    assert(logged.contains(failure), logged)
+    assert(logged.contains(s"Iceberg reflection failure: $failure"), logged)
     val thrown = events.flatMap { event =>
       Iterator.iterate(event.getThrown)(_.getCause).takeWhile(_ != null).map(_.toString)
     }
-    assert(thrown.exists(_.contains("cannot place a file under s3://***@b/t")), thrown)
     for (text <- logged ++ thrown; marker <- Seq("alice", "SECRET", "TOKEN")) {
       assert(!text.contains(marker), text)
     }
+    thrown
+  }
+
+  test("a failed data location lookup is logged without the location's secrets") {
+    val thrown = assertLookupFailureLogged(
+      IcebergReflection.getDataLocation(new UnplaceableTable),
+      "Failed to get data location: cannot place s3://***@b/t/")
+    assert(thrown.exists(_.contains("cannot place s3://***@b/t/")), thrown)
+  }
+
+  test("a failed LocationProvider lookup is logged without the location's secrets") {
+    val thrown = assertLookupFailureLogged(
+      IcebergReflection.getLocationProvider(new UnlocatableTable),
+      "Failed to get LocationProvider from table: no provider for s3://***@b/t")
+    assert(thrown.exists(_.contains("no provider for s3://***@b/t")), thrown)
+  }
+
+  test("a failed metadata location lookup is logged without the location's secrets") {
+    assertLookupFailureLogged(
+      IcebergReflection.getMetadataLocation(new UnlocatableTable),
+      "Failed to get metadata location: no metadata for s3://***@b/t")
   }
 
   test("CometIcebergWrite's plan string hides data location secrets") {
@@ -2707,5 +2727,17 @@ private class UnplaceableTable {
 
 private class UnplaceableTableProvider {
   def newDataLocation(filename: String): String =
-    throw new IllegalStateException("cannot place a file under s3://alice:SECRET@b/t?sig=TOKEN")
+    throw new IllegalStateException(s"cannot place s3://alice:SECRET@b/t/$filename?sig=TOKEN")
+}
+
+/**
+ * A table, its own operations and metadata, whose lookups fail with a location in the message.
+ */
+private class UnlocatableTable {
+  def operations(): UnlocatableTable = this
+  def current(): UnlocatableTable = this
+  def metadataFileLocation(): String =
+    throw new IllegalStateException("no metadata for s3://alice:SECRET@b/t?sig=TOKEN")
+  def locationProvider(): AnyRef =
+    throw new IllegalStateException("no provider for s3://alice:SECRET@b/t?sig=TOKEN")
 }

@@ -25,14 +25,16 @@ import java.net.URI
 import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicInteger
 
+import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
 
+import org.scalatest.PrivateMethodTester
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileStatus, FsServerDefaults, Path, RawLocalFileSystem}
-import org.apache.iceberg.{DeleteFile, FileContent}
+import org.apache.iceberg.{ContentFile, DeleteFile, FileContent}
 import org.apache.iceberg.expressions.{Expression, Expressions}
 import org.apache.logging.log4j.{Level, LogManager}
 import org.apache.logging.log4j.core.{LogEvent, Logger => CoreLogger}
@@ -42,9 +44,10 @@ import org.apache.spark.sql.catalyst.expressions.AttributeReference
 import org.apache.spark.sql.types.{ArrayType, DoubleType, FloatType, IntegerType, MapType, StringType, StructType}
 
 import org.apache.comet.iceberg.IcebergReflection
+import org.apache.comet.serde.OperatorOuterClass
 
 /** Unit tests for Iceberg native-scan serde helpers that do not require a Spark session. */
-class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
+class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers with PrivateMethodTester {
 
   test("complex type null residuals are not serialized") {
     // Container predicates stay in the post-scan filter, not the native residual pool.
@@ -100,6 +103,19 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
     }
   }
 
+  /** A task, and its own partition spec and type, whose lists fail the same way when read. */
+  class LocationReadingTask {
+    private def unreadable: java.util.List[AnyRef] = new java.util.AbstractList[AnyRef] {
+      override def size(): Int =
+        throw new IllegalStateException("cannot read s3://alice:SECRET@bucket/t?sig=TOKEN")
+      override def get(index: Int): AnyRef = null
+    }
+    def deletes(): java.util.List[AnyRef] = unreadable
+    def spec(): AnyRef = this
+    def partitionType(): AnyRef = this
+    def fields(): java.util.List[AnyRef] = unreadable
+  }
+
   // Serde keeps its two ways of not pushing a residual apart. A reflection failure fails the
   // query: serde runs after CometScanRule has committed the scan to native execution, so there
   // is no fallback left. A residual the converter declines on purpose is left to the post-scan
@@ -128,6 +144,60 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
     for (message <- messages; marker <- Seq("alice", "SECRET", "TOKEN")) {
       message should not include marker
     }
+  }
+
+  /**
+   * Asserts that `serialize` raises `failure` with the location it could not read, in its message
+   * and its cause, and logs it, all without the location's secrets. Returns what it logged.
+   */
+  private def assertRaisedWithoutSecrets(failure: String)(serialize: => Any): Seq[String] = {
+    val shown = "cannot read s3://***@bucket/t"
+    var thrown: RuntimeException = null
+    val logged = captured(Level.ERROR) { thrown = intercept[RuntimeException](serialize) }
+    val message = s"Iceberg reflection failure: $failure: $shown"
+    thrown.getMessage shouldBe message
+    val messages = causes(thrown).map(t => String.valueOf(t.getMessage)).toList
+    assert(messages.drop(1).exists(_.contains(shown)), messages)
+    assert(logged.exists(_.startsWith(message)), logged)
+    for (text <- messages ++ logged; marker <- Seq("alice", "SECRET", "TOKEN")) {
+      text should not include marker
+    }
+    logged
+  }
+
+  test("a delete file failure that quotes a location is raised without its secrets") {
+    val task = new LocationReadingTask
+    val extractDeleteFilesList =
+      PrivateMethod[Seq[(String, OperatorOuterClass.IcebergDeleteFile)]](
+        Symbol("extractDeleteFilesList"))
+    assertRaisedWithoutSecrets("Failed to extract deletes from FileScanTask") {
+      CometIcebergNativeScan invokePrivate extractDeleteFilesList(
+        task,
+        classOf[ContentFile[_]],
+        task.getClass,
+        classOf[DeleteFile])
+    }
+  }
+
+  test("a partition data failure that quotes a location is raised without its secrets") {
+    val task = new LocationReadingTask
+    val serializePartitionData = PrivateMethod[Unit](Symbol("serializePartitionData"))
+    val logged =
+      assertRaisedWithoutSecrets("Failed to extract partition data from FileScanTask") {
+        CometIcebergNativeScan invokePrivate serializePartitionData(
+          task,
+          task.getClass,
+          task.getClass,
+          OperatorOuterClass.IcebergFileScanTask.newBuilder(),
+          OperatorOuterClass.IcebergScanCommon.newBuilder(),
+          mutable.HashMap.empty[String, Int],
+          OperatorOuterClass.IcebergScanCommon.newBuilder(),
+          mutable.HashMap.empty[String, Int])
+      }
+    // The exception is logged too, not only its message.
+    assert(
+      logged.exists(_.contains("java.lang.IllegalStateException: cannot read s3://***@bucket/t")),
+      logged)
   }
 
   test("residuals the converter declines are still dropped rather than raised") {
@@ -649,10 +719,10 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
   }
 
   /**
-   * The WARN messages CometIcebergNativeScan logs while `f` runs, each followed by the exceptions
-   * of the throwable it logs, one per line.
+   * The messages CometIcebergNativeScan logs at `level` while `f` runs, each followed by the
+   * exceptions of the throwable it logs, one per line.
    */
-  private def capturedWarnings(f: => Unit): Seq[String] = {
+  private def captured(level: Level)(f: => Unit): Seq[String] = {
     val logger = LogManager
       .getLogger(CometIcebergNativeScan.getClass.getName.stripSuffix("$"))
       .asInstanceOf[CoreLogger]
@@ -660,7 +730,7 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
     val appender =
       new AbstractAppender("CometIcebergNativeScan", null, null, false, Property.EMPTY_ARRAY) {
         override def append(event: LogEvent): Unit = messages.synchronized {
-          if (event.getLevel == Level.WARN) {
+          if (event.getLevel == level) {
             messages += (event.getMessage.getFormattedMessage +:
               causes(event.getThrown).map(_.toString).toList).mkString("\n")
           }
@@ -669,7 +739,7 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
     appender.start()
     val originalLevel = logger.getLevel
     logger.addAppender(appender)
-    logger.setLevel(Level.WARN)
+    logger.setLevel(level)
     try f
     finally {
       logger.removeAppender(appender)
@@ -701,7 +771,7 @@ class CometIcebergNativeScanSuite extends AnyFunSuite with Matchers {
       maxEntries = 0)
     // With no key provider configured, the probe asks the NameNode, which fails here.
     var unreadable: Option[String] = None
-    val warnings = capturedWarnings {
+    val warnings = captured(Level.WARN) {
       unreadable = CometIcebergNativeScan.hdfsEncryptionZoneFallback(
         unkeyed,
         dirs,

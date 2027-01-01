@@ -32,7 +32,9 @@ import org.apache.hadoop.fs.Path
 import org.apache.iceberg.{DataFiles, FileFormat}
 import org.apache.iceberg.data.IcebergGenerics
 import org.apache.iceberg.expressions.Expressions
+import org.apache.iceberg.hadoop.HadoopFileIO
 import org.apache.iceberg.spark.Spark3Util
+import org.apache.logging.log4j.Level
 import org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.parquet.hadoop.util.HadoopInputFile
 import org.apache.spark.{CometListenerBusUtils, SparkEnv}
@@ -9713,4 +9715,56 @@ class CometIcebergNativeSuite
       }
     }
   }
+
+  test("an Iceberg scan whose FileIO properties cannot be read is logged without secrets") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+
+    withTempIcebergDir { warehouseDir =>
+      withSQLConf(
+        "spark.sql.catalog.props_cat" -> "org.apache.iceberg.spark.SparkCatalog",
+        "spark.sql.catalog.props_cat.type" -> "hadoop",
+        "spark.sql.catalog.props_cat.warehouse" -> warehouseDir.getAbsolutePath,
+        "spark.sql.catalog.props_cat.io-impl" -> classOf[UnreadablePropertiesFileIO].getName,
+        CometConf.COMET_ENABLED.key -> "true",
+        CometConf.COMET_EXEC_ENABLED.key -> "true",
+        CometConf.COMET_ICEBERG_NATIVE_ENABLED.key -> "true") {
+        val table = "props_cat.db.unreadable_properties"
+        spark.sql(s"CREATE TABLE $table (id INT) USING iceberg")
+        withSQLConf(CometConf.COMET_ENABLED.key -> "false") {
+          spark.sql(s"INSERT INTO $table VALUES (1)")
+        }
+        val appender = new LogAppender("unreadable FileIO properties")
+        var reasons = Seq.empty[String]
+        withLogAppender(appender, Seq("org.apache.comet"), Some(Level.ERROR)) {
+          reasons = scanRuleFallbackReasons(s"SELECT * FROM $table")
+        }
+        assert(reasons.contains("Failed to extract Iceberg metadata via reflection"), reasons)
+        val shown = "cannot read s3://***@bucket/t"
+        val events = appender.loggingEvents.toSeq
+        val logged = events.map(_.getMessage.getFormattedMessage)
+        assert(
+          logged.contains(s"Failed to extract catalog properties from Iceberg scan: $shown"),
+          logged)
+        val thrown = events.flatMap { event =>
+          Iterator.iterate(event.getThrown)(_.getCause).takeWhile(_ != null).map(_.toString)
+        }
+        assert(thrown.exists(_.contains(shown)), thrown)
+        for (text <- logged ++ thrown; marker <- Seq("alice", "SECRET", "TOKEN")) {
+          assert(!text.contains(marker), text)
+        }
+      }
+    }
+  }
+}
+
+/**
+ * A FileIO whose properties fail with a location in the message when they are listed. Iceberg
+ * looks up single keys while it plans the scan, which still works.
+ */
+class UnreadablePropertiesFileIO extends HadoopFileIO {
+  override def properties(): java.util.Map[String, String] =
+    new java.util.HashMap[String, String] {
+      override def entrySet(): java.util.Set[java.util.Map.Entry[String, String]] =
+        throw new IllegalStateException("cannot read s3://alice:SECRET@bucket/t?sig=TOKEN")
+    }
 }
