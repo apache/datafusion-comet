@@ -288,64 +288,55 @@ fn spark_read_side_padding_scalar<T: OffsetSizeTrait>(
 
 fn pad_strings<'a, T: OffsetSizeTrait, I: ExactSizeIterator<Item = Option<&'a str>> + Clone>(
     strings: I,
-    mut padder: Padder<'_>,
+    padder: Padder<'_>,
     live_rows: usize,
     input_bytes: Option<usize>,
     pad_type: ColumnarValue,
 ) -> Result<ArrayRef, DataFusionError> {
-    let num_rows = strings.len();
     match pad_type {
         ColumnarValue::Array(array_int) => {
             let lengths = array_int.as_primitive::<Int32Type>();
             let mut total_length = 0usize;
             let mut max_length = 0usize;
-            let mut live_bytes = 0usize;
-            for (string, length) in strings.clone().zip(lengths) {
-                if let (Some(string), Some(length)) = (string, length.filter(|&n| n >= 0)) {
-                    let length = length as usize;
-                    total_length = total_length.saturating_add(length);
-                    max_length = max_length.max(length);
-                    live_bytes = live_bytes.saturating_add(string.len());
-                }
+            let mut add_length = |length: i32| {
+                let length = length.max(0) as usize;
+                total_length = total_length.saturating_add(length);
+                max_length = max_length.max(length);
+            };
+            if lengths.null_count() == 0 {
+                lengths.values().iter().copied().for_each(&mut add_length);
+            } else {
+                lengths.iter().flatten().for_each(add_length);
             }
-            let mut builder = GenericStringBuilder::<T>::with_capacity(
-                num_rows,
-                capped_string_capacity(
-                    padder.capacity(Some(live_bytes), Some(total_length)),
-                    INITIAL_STRING_CAPACITY,
-                ),
-            );
-            padder.pad.prepare(max_length);
-            for (string, length) in strings.zip(lengths) {
-                match (string, length) {
-                    (Some(string), Some(length)) => {
-                        if length >= 0 {
-                            padder.append(&mut builder, string, length as usize)?;
-                        } else {
-                            builder.append_value("");
-                        }
+            let target = total_length.min(live_rows.saturating_mul(max_length));
+            let mut bound = padder.capacity(input_bytes, Some(target));
+            // A large bound can come from lengths paired with null strings or from bytes in
+            // rows that will produce null or empty values.
+            if bound.is_none_or(|bytes| bytes > INITIAL_STRING_CAPACITY)
+                && (live_rows < strings.len() || lengths.null_count() != 0 || !padder.truncate)
+            {
+                total_length = 0;
+                max_length = 0;
+                let mut live_bytes = 0usize;
+                for (string, length) in strings.clone().zip(lengths) {
+                    if let (Some(string), Some(length)) = (string, length.filter(|&n| n >= 0)) {
+                        let length = length as usize;
+                        total_length = total_length.saturating_add(length);
+                        max_length = max_length.max(length);
+                        live_bytes = live_bytes.saturating_add(string.len());
                     }
-                    // Padding is null-intolerant in both the string and length.
-                    _ => builder.append_null(),
                 }
+                bound = padder.capacity(Some(live_bytes), Some(total_length));
             }
-            Ok(Arc::new(builder.finish()))
+            let max_length = if live_rows == 0 { 0 } else { max_length };
+            padder.finish::<T>(strings.zip(lengths), bound, max_length)
         }
         ColumnarValue::Scalar(length) => {
-            let length = i32::try_from(length)?.max(0) as usize;
-            let estimate = padder.capacity(input_bytes, live_rows.checked_mul(length));
-            let mut builder = GenericStringBuilder::<T>::with_capacity(
-                num_rows,
-                capped_string_capacity(estimate, INITIAL_STRING_CAPACITY),
-            );
-            padder.pad.prepare(if live_rows == 0 { 0 } else { length });
-            for string in strings {
-                match string {
-                    Some(string) => padder.append(&mut builder, string, length)?,
-                    None => builder.append_null(),
-                }
-            }
-            Ok(Arc::new(builder.finish()))
+            let length = i32::try_from(length)?.max(0);
+            let bound = padder.capacity(input_bytes, live_rows.checked_mul(length as usize));
+            let max_length = if live_rows == 0 { 0 } else { length as usize };
+            let rows = strings.map(|string| (string, Some(length)));
+            padder.finish::<T>(rows, bound, max_length)
         }
     }
 }
@@ -483,8 +474,58 @@ impl<'a> Padder<'a> {
         }
     }
 
+    fn finish<'b, T: OffsetSizeTrait>(
+        mut self,
+        rows: impl ExactSizeIterator<Item = (Option<&'b str>, Option<i32>)>,
+        bound: Option<usize>,
+        max_length: usize,
+    ) -> Result<ArrayRef, DataFusionError> {
+        let mut builder = GenericStringBuilder::<T>::with_capacity(
+            rows.len(),
+            capped_string_capacity(bound, INITIAL_STRING_CAPACITY),
+        );
+        self.pad.prepare(max_length);
+        if bound.is_some_and(|bytes| bytes <= T::MAX_OFFSET) {
+            if self.ascii && self.truncate {
+                self.append_rows::<T, false, true>(&mut builder, rows)?;
+            } else {
+                self.append_rows::<T, false, false>(&mut builder, rows)?;
+            }
+        } else {
+            self.append_rows::<T, true, false>(&mut builder, rows)?;
+        }
+        Ok(Arc::new(builder.finish()))
+    }
+
+    fn append_rows<
+        'b,
+        T: OffsetSizeTrait,
+        const CHECK_OFFSETS: bool,
+        const ASCII_TRUNCATE: bool,
+    >(
+        &self,
+        builder: &mut GenericStringBuilder<T>,
+        rows: impl Iterator<Item = (Option<&'b str>, Option<i32>)>,
+    ) -> Result<(), DataFusionError> {
+        for (string, length) in rows {
+            match (string, length) {
+                (Some(string), Some(length)) if length >= 0 => {
+                    self.append::<T, CHECK_OFFSETS, ASCII_TRUNCATE>(
+                        builder,
+                        string,
+                        length as usize,
+                    )?;
+                }
+                (Some(_), Some(_)) => builder.append_value(""),
+                // Padding is null-intolerant in both the string and length.
+                _ => builder.append_null(),
+            }
+        }
+        Ok(())
+    }
+
     #[inline]
-    fn append<T: OffsetSizeTrait>(
+    fn append<T: OffsetSizeTrait, const CHECK_OFFSETS: bool, const ASCII_TRUNCATE: bool>(
         &self,
         builder: &mut GenericStringBuilder<T>,
         string: &str,
@@ -492,16 +533,15 @@ impl<'a> Padder<'a> {
     ) -> Result<(), DataFusionError> {
         // Spark's UTF8String uses char count, not grapheme count
         // https://stackoverflow.com/a/46290728
-        let char_len = if self.ascii {
+        let ascii = ASCII_TRUNCATE || self.ascii;
+        let char_len = if ascii {
             string.len()
         } else {
             string.chars().count()
         };
-        let remaining = T::MAX_OFFSET - builder.values_slice().len();
-
         if length <= char_len {
-            let retained = if self.truncate {
-                let idx = if self.ascii {
+            let retained = if ASCII_TRUNCATE || self.truncate {
+                let idx = if ascii {
                     length
                 } else {
                     string
@@ -514,8 +554,12 @@ impl<'a> Padder<'a> {
             } else {
                 string
             };
-            if retained.len() > remaining {
-                return Err(padding_offset_error(T::MAX_OFFSET));
+            if CHECK_OFFSETS {
+                check_padding_offset(
+                    Some(retained.len()),
+                    builder.values_slice().len(),
+                    T::MAX_OFFSET,
+                )?;
             }
             builder.append_value(retained);
             return Ok(());
@@ -523,15 +567,13 @@ impl<'a> Padder<'a> {
 
         let padding_chars = length - char_len;
         let padding = self.pad.prefix(padding_chars);
-        let padding_bytes = match padding {
-            Some(padding) => Some(padding.len()),
-            None => self.pad.byte_len(padding_chars),
-        };
-        if padding_bytes
-            .and_then(|bytes| bytes.checked_add(string.len()))
-            .is_none_or(|bytes| bytes > remaining)
-        {
-            return Err(padding_offset_error(T::MAX_OFFSET));
+        if CHECK_OFFSETS {
+            let padding_bytes = match padding {
+                Some(padding) => Some(padding.len()),
+                None => self.pad.byte_len(padding_chars),
+            };
+            let value_bytes = padding_bytes.and_then(|bytes| bytes.checked_add(string.len()));
+            check_padding_offset(value_bytes, builder.values_slice().len(), T::MAX_OFFSET)?;
         }
         if let Some(padding) = padding {
             let (first, last) = if self.is_left_pad {
@@ -553,10 +595,22 @@ impl<'a> Padder<'a> {
     }
 }
 
-fn padding_offset_error(limit: usize) -> DataFusionError {
-    DataFusionError::Execution(format!(
-        "string padding batch output exceeds {limit} bytes. Reduce spark.comet.batchSize"
-    ))
+fn check_padding_offset(
+    value_bytes: Option<usize>,
+    written: usize,
+    limit: usize,
+) -> Result<(), DataFusionError> {
+    let Some(value_bytes) = value_bytes.filter(|&bytes| bytes <= limit) else {
+        return Err(DataFusionError::Execution(format!(
+            "padded string value exceeds {limit} bytes. Reduce the padding length for that value"
+        )));
+    };
+    if value_bytes > limit - written {
+        return Err(DataFusionError::Execution(format!(
+            "string padding batch output exceeds {limit} bytes. Reduce spark.comet.batchSize"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -629,9 +683,21 @@ mod tests {
         for lengths in [len_scalar(length), len_array(&[Some(length)])] {
             for left in [true, false] {
                 let error = pad(&input, true, lengths.clone(), "🙂", left).unwrap_err();
-                assert!(error.to_string().contains("padding batch output exceeds"));
+                let message = error.to_string();
+                assert!(message.contains("padded string value exceeds"));
+                assert!(!message.contains("spark.comet.batchSize"));
             }
         }
+    }
+
+    #[test]
+    fn padding_recommends_a_smaller_batch_when_individual_values_fit() {
+        let input = StringArray::from(vec!["123456789", "abc"]);
+        let lengths = len_array(&[Some(9), Some(1 << 29)]);
+        let error = pad(&input, true, lengths, "🙂", false).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("padding batch output exceeds"));
+        assert!(message.contains("spark.comet.batchSize"));
     }
 
     #[test]
