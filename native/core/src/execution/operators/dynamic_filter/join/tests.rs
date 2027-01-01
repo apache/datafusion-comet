@@ -2010,6 +2010,7 @@ fn early_filter_stops_at_intermediate_join_fetch() {
 
 mod filtered_merge {
     use super::*;
+    use crate::execution::operators::UnorderedInputExec;
     use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
     use datafusion::physical_plan::joins::{utils::JoinFilter, SortMergeJoinExec};
     use datafusion::physical_plan::sorts::sort::SortExec;
@@ -2062,6 +2063,11 @@ mod filtered_merge {
         right: Arc<dyn ExecutionPlan>,
         filter: Option<JoinFilter>,
     ) -> SortMergeJoinExec {
+        let right = if kind == JoinType::Inner {
+            Arc::new(UnorderedInputExec::new(right))
+        } else {
+            right
+        };
         let right_key = Arc::new(Column::new(right.schema().field(0).name(), 0));
         SortMergeJoinExec::try_new(
             sorted(),
@@ -2280,6 +2286,35 @@ mod filtered_merge {
             )
             .await;
         }
+    }
+
+    #[test]
+    fn merge_filters_preserve_hidden_buffered_order() {
+        let plan = Arc::new(merge(
+            JoinType::Inner,
+            sorted(),
+            Some(residual(false, false)),
+        )) as Arc<dyn ExecutionPlan>;
+        let predicate = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::new(Column::new("payload", 0))],
+            lit(true),
+        ));
+        let filtered =
+            place_early_filter(&plan, predicate, &ExecutionPlanMetricsSet::new(), true).unwrap();
+        let join = filtered.downcast_ref::<SortMergeJoinExec>().unwrap();
+        let streamed = join.left().downcast_ref::<SortExec>().unwrap();
+        let producer = streamed
+            .input()
+            .downcast_ref::<DynamicFilterExec>()
+            .expect("key filter should sit below the streamed sort");
+        assert!(producer.merge_bound.is_some());
+
+        assert!(join.right().is::<UnorderedInputExec>());
+        assert!(join.right().output_ordering().is_none());
+        let buffered = join.right().children()[0];
+        assert!(buffered.output_ordering().is_some());
+        let sort = buffered.downcast_ref::<SortExec>().unwrap();
+        assert!(sort.input().is::<DynamicFilterExec>());
     }
 
     #[tokio::test]
@@ -2784,7 +2819,7 @@ mod filtered_merge {
         let (right_coalescer, right_sort) = coalesced_sort(right_keys);
         let smj = SortMergeJoinExec::try_new(
             left_sort,
-            right_sort,
+            Arc::new(UnorderedInputExec::new(right_sort)),
             vec![(key(), key())],
             Some(residual(false, false)),
             JoinType::Inner,
@@ -2862,8 +2897,8 @@ mod filtered_merge {
             left_top_filter.children()[0].is::<DynamicFilterExec>(),
             "stacked outer filter should also sit below left coalescer"
         );
-        let right_coalescer_plan = filtered_smj
-            .right()
+        assert!(filtered_smj.right().is::<UnorderedInputExec>());
+        let right_coalescer_plan = filtered_smj.right().children()[0]
             .downcast_ref::<SortExec>()
             .unwrap()
             .input()

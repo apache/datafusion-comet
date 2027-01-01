@@ -27,7 +27,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use crate::execution::operators::{ScanExec, ShuffleScanExec};
+use crate::execution::operators::{ScanExec, ShuffleScanExec, UnorderedInputExec};
 use arrow::array::AsArray;
 use arrow::compute::{max, min};
 use arrow::datatypes::{DataType, Int32Type, Int64Type};
@@ -202,7 +202,7 @@ fn merge_probe(join: &SortMergeJoinExec, output: usize) -> Option<(&SortExec, us
         return None;
     };
     let left_sort = join.left().downcast_ref::<SortExec>()?;
-    let right_sort = join.right().downcast_ref::<SortExec>()?;
+    let right_sort = UnorderedInputExec::unwrap_input(join.right()).downcast_ref::<SortExec>()?;
     let mut bound = None;
     for (sort, key, probe) in [(left_sort, left, true), (right_sort, right, false)] {
         let mut input = SortInputCoalesceExec::unwrap_input(sort.input());
@@ -351,7 +351,8 @@ fn place(
                 if let Some(bound) = &merge_bound {
                     let bound_pred = Arc::clone(&bound.predicate);
                     let bound_metrics = metrics.clone();
-                    filtered.right = wrap_sort_input(join.right(), |inner| {
+                    let buffered_sort = UnorderedInputExec::unwrap_input(join.right());
+                    let filtered_sort = wrap_sort_input(buffered_sort, |inner| {
                         Arc::new(DynamicFilterExec::new(
                             inner,
                             bound_pred,
@@ -359,6 +360,11 @@ fn place(
                             "dynamic_filter_merge",
                         ))
                     })?;
+                    filtered.right = if join.right().is::<UnorderedInputExec>() {
+                        Arc::new(UnorderedInputExec::new(filtered_sort))
+                    } else {
+                        filtered_sort
+                    };
                 }
                 let consumer_metrics = metrics.clone();
                 filtered.left = wrap_sort_input(join.left(), |inner| {
