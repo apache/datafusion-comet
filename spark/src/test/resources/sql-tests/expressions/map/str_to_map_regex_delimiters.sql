@@ -41,10 +41,17 @@ SELECT str_to_map(s, ' +', '[:=]') FROM test_str_to_map_regex
 query expect_dispatch(str_to_map)
 SELECT str_to_map(s, pair_delim, key_value_delim) FROM test_str_to_map_regex
 
--- an unescaped metacharacter splits between all characters, which repeats the key '1'
-query expect_error(DUPLICATED_MAP_KEY)
-SELECT str_to_map(concat(s, '1'), '|', ':') FROM test_str_to_map_regex
+-- an empty delimiter splits between all characters
+query expect_dispatch(str_to_map)
+SELECT str_to_map(s, ',', '') FROM test_str_to_map_regex
+
+-- an unescaped metacharacter also splits between all characters, which repeats the empty key
+query expect_error_class(DUPLICATED_MAP_KEY)
+SELECT str_to_map(s, '|', ':') FROM test_str_to_map_regex
 
 -- plain text delimiters still run natively
 query expect_native(str_to_map)
 SELECT str_to_map(s, ',', ':') FROM test_str_to_map_regex
+
+query expect_native(str_to_map)
+SELECT str_to_map(s, ', ', ']}') FROM test_str_to_map_regex

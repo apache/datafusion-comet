@@ -291,16 +291,19 @@ object CometStrToMap
     "`str_to_map` does not support non-UTF8_BINARY collations on the input string or delimiters."
 
   // Spark splits on both delimiters as Java regular expressions, while the native kernel searches
-  // for them as plain text. The two agree when a delimiter has none of these characters.
+  // for them as plain text. The two split alike when a delimiter is not empty and has none of these
+  // characters. Spark splits on an empty delimiter between all characters.
   private val regexMetaCharacters = "\\^$.|?*+()[{"
 
   private val regexDelimiterReason =
     "Spark treats the delimiters of `str_to_map` as regular expressions. A delimiter that is " +
-      "not a literal, or that has a regular expression metacharacter, may split differently."
+      "not a literal, is empty, or has a regular expression metacharacter may split differently."
 
   private def isPlainText(delimiter: Expression): Boolean = delimiter match {
     case Literal(null, _) => true
-    case Literal(value, _: StringType) => !value.toString.exists(regexMetaCharacters.contains(_))
+    case Literal(value, _: StringType) =>
+      val delim = value.toString
+      delim.nonEmpty && !delim.exists(regexMetaCharacters.contains(_))
     case _ => false
   }
 
