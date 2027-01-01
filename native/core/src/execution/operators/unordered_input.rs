@@ -62,6 +62,11 @@ impl UnorderedInputExec {
         ));
         Self { input, cache }
     }
+
+    pub(super) fn unwrap_input(plan: &Arc<dyn ExecutionPlan>) -> &Arc<dyn ExecutionPlan> {
+        plan.downcast_ref::<Self>()
+            .map_or(plan, |wrapper| &wrapper.input)
+    }
 }
 
 impl DisplayAs for UnorderedInputExec {

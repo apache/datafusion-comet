@@ -611,7 +611,15 @@ object CometMetricNode {
       "dynamic_filter_early_rows_bypassed" ->
         SQLMetrics.createMetric(sc, "Rows bypassing inactive or unselective early filtering"),
       "dynamic_filter_early_eval_time" ->
-        SQLMetrics.createNanoTimingMetric(sc, "Time evaluating the early join runtime filter"))
+        SQLMetrics.createNanoTimingMetric(sc, "Time evaluating the early join runtime filter"),
+      "dynamic_filter_merge_rows_evaluated" ->
+        SQLMetrics.createMetric(sc, "Buffered sort-merge rows evaluated by the merge bound"),
+      "dynamic_filter_merge_rows_pruned" ->
+        SQLMetrics.createMetric(sc, "Buffered sort-merge rows rejected before sorting"),
+      "dynamic_filter_merge_rows_bypassed" ->
+        SQLMetrics.createMetric(sc, "Buffered sort-merge rows bypassing an inactive merge bound"),
+      "dynamic_filter_merge_eval_time" ->
+        SQLMetrics.createNanoTimingMetric(sc, "Time evaluating the sort-merge bound filter"))
   }
 
   /**

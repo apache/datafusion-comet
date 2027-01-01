@@ -115,12 +115,9 @@ async fn assert_timestamp_overflow_preserved(nested: bool) {
             scan,
             PartitionMode::Partitioned,
         );
-        let plan = PhysicalPlanner::apply_join_dynamic_filter(
-            Arc::new(join),
-            enabled,
-            session.copied_config().options(),
-        )
-        .unwrap();
+        let plan = PhysicalPlanner::default()
+            .apply_join_dynamic_filter(Arc::new(join), enabled, session.copied_config().options())
+            .unwrap();
         let error = collect(plan, session.task_ctx())
             .await
             .expect_err("join runtime filtering must preserve the projected timestamp error");

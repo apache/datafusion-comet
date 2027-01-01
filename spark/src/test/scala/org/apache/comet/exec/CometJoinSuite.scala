@@ -564,6 +564,48 @@ class CometJoinSuite extends CometTestBase {
     }
   }
 
+  test("join dynamic filter prunes both inputs of a sort-merge join below a native shuffle") {
+    withSQLConf(
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+      SQLConf.JOIN_REORDER_ENABLED.key -> "false",
+      SQLConf.SHUFFLE_PARTITIONS.key -> "1",
+      CometConf.COMET_BATCH_SIZE.key -> "4") {
+      val sales = (0 until 20).map(i => (i, (i % 6 + 1).toLong))
+      val stock = (0 until 20).flatMap(i => Seq((i, 1), (i, 100)))
+      val dim = Seq((3, 10), (4, 11))
+      withParquetTable(sales, "smj_df_sales") {
+        withParquetTable(stock, "smj_df_stock") {
+          withParquetTable(dim, "smj_df_dim") {
+            val query =
+              """SELECT qty, z, COUNT(*)
+                |FROM (
+                |  SELECT /*+ MERGE(l, r) BROADCAST(d) */ l._1 AS k, r._2 AS qty, d._2 AS z
+                |  FROM smj_df_sales l
+                |  JOIN smj_df_stock r ON l._1 = r._1 AND r._2 < l._2
+                |  JOIN smj_df_dim d ON l._1 = d._1
+                |)
+                |GROUP BY qty, z""".stripMargin
+            for (enabled <- Seq(false, true)) {
+              withSQLConf(
+                CometConf.COMET_EXEC_JOIN_DYNAMIC_FILTER_ENABLED.key -> enabled.toString) {
+                val (_, plan) = checkSparkAnswerAndOperator(
+                  sql(query),
+                  Seq(classOf[CometBroadcastHashJoinExec], classOf[CometSortMergeJoinExec]))
+                val joins = collect(plan) { case join: CometBroadcastHashJoinExec => join }
+                assert(joins.size == 1, s"Expected one native broadcast join:\n$plan")
+                if (enabled) {
+                  assert(joins.head.metrics("dynamic_filter_early_rows_pruned").value > 0L)
+                  assert(joins.head.metrics("dynamic_filter_merge_rows_pruned").value > 0L)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   test("join dynamic filter prunes a projected Parquet reader through null-check conjunctions") {
     withTempPath { probePath =>
       withSQLConf(
