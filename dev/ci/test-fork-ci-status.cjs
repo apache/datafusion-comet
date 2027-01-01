@@ -83,10 +83,13 @@ const page = (nodes, truncated = false) => ({ pageInfo: { hasNextPage: truncated
 const prNode = ({
   number = 10, updated = now, suites = [suite()], checks = [], cross = true, base = 'main',
   headRef = 'feature', headOid = sha, suitesTruncated = false, checksTruncated = false,
+  checkSuitesTruncated = false,
 } = {}) => ({
   number, updatedAt: new Date(updated).toISOString(), headRefOid: sha, isCrossRepository: cross,
   baseRefName: base, headRepository: { nameWithOwner: 'contributor/datafusion-comet' },
-  statusCheckRollup: { commit: { oid: sha, checkSuites: page([{ checkRuns: page(checks, checksTruncated) }]) } },
+  statusCheckRollup: { commit: {
+    oid: sha, checkSuites: page([{ checkRuns: page(checks, checksTruncated) }], checkSuitesTruncated),
+  } },
   headRef: headRef && { name: headRef, target: { oid: headOid, checkSuites: page(suites, suitesTruncated) } },
 });
 
@@ -353,13 +356,17 @@ test('a scheduled pass mirrors the newest push run of ci_fork.yml on the PR bran
   assert.equal(none.writes[0].conclusion, 'neutral');
 });
 test('a moved, gone, same-repository or release PR is skipped', async () => {
-  const { writes, calls } = await sweep({ nodes: [
+  const staleRollup = prNode({ number: 15 });
+  staleRollup.statusCheckRollup.commit.oid = 'b'.repeat(40);
+  const { writes, calls, failures, infos } = await sweep({ nodes: [
     prNode({ headOid: 'b'.repeat(40), checks: [forkCheck()] }), prNode({ number: 11, cross: false }),
     prNode({ number: 12, base: 'branch-1.0' }),
     prNode({ number: 13, headRef: null, checks: [forkCheck({ number: 13 })] }),
     { ...prNode({ number: 14, checks: [forkCheck({ number: 14 })] }), headRepository: null },
+    staleRollup,
   ] });
-  assert.deepEqual(writes, []);
+  assert.deepEqual([writes, failures], [[], []]);
+  assert.ok(infos.some((line) => /: 6 PRs checked, 6 skipped,/.test(line)), infos.join('\n'));
   assert.ok(onlyGraphql(calls));
 });
 test('truncated fork suites, or a suite without its run or file, use the per-PR path', async () => {
@@ -382,16 +389,19 @@ test('a GraphQL error syncs the PRs that resolved and keeps paging, or ends the 
   assert.deepEqual(callsOf(calls, 'graphql').map(([, params]) => params.cursor), [null, '25']);
   assert.deepEqual(writes.map((item) => item.external_id), prs(25).slice(1).map((item) => 'comet-fork-ci:' + item.number));
   assert.deepEqual(failures, ['#?: GraphQL failure\n#1000: GraphQL failure']);
-  for (const path of [undefined, ['repository', 'pullRequests'], ['repository', 'pullRequests', 'nodes']]) {
-    const graphqlError = (data) => ({ data: path && data, errors: path && [{ path }] });
+  for (const errors of [undefined, [{}], [{ path: ['repository', 'pullRequests'] }],
+    [{ path: ['repository', 'pullRequests', 'nodes'] }]]) {
+    const graphqlError = (data) => ({ data: errors && data, errors });
     const result = await sweep({ graphqlError, node: {} });
     assert.deepEqual([result.writes, result.failures], [[], ['PR page: GraphQL failure']]);
   }
 });
 test('truncated upstream checks fail that PR and the pass still syncs the others', async () => {
-  const { writes, failures } = await sweep({ nodes: [prNode({ number: 20, checksTruncated: true }), prNode()] });
-  assert.deepEqual(writes.map((item) => item.external_id), ['comet-fork-ci:10']);
-  assert.deepEqual(failures, ['#20: the head commit has more CI (fork) checks than a page holds']);
+  for (const truncated of [{ checksTruncated: true }, { checkSuitesTruncated: true }]) {
+    const { writes, failures } = await sweep({ nodes: [prNode({ number: 20, ...truncated }), prNode()] });
+    assert.deepEqual(writes.map((item) => item.external_id), ['comet-fork-ci:10']);
+    assert.deepEqual(failures, ['#20: the head commit has more CI (fork) checks than a page holds']);
+  }
 });
 test('pages are read with cursors, and a quick pass stops at the first older PR', async () => {
   const all = await sweep({ nodes: prs(60) });
@@ -427,6 +437,11 @@ test('a found run creates a check when the commit has only another PR\'s', async
   const { writes } = await sweep({ node: { checks, suites: [suite(1, { status: 'IN_PROGRESS' })] } });
   const fields = ({ method, name, head_sha, external_id, status }) => [method, name, head_sha, external_id, status];
   assert.deepEqual(writes.map(fields), [['create', 'CI (fork)', sha, 'comet-fork-ci:10', 'in_progress']]);
+});
+test('a head commit without any checks gets its check created', async () => {
+  const { writes, failures } = await sweep({ nodes: [{ ...prNode(), statusCheckRollup: null }] });
+  assert.deepEqual(writes.map((item) => [item.method, item.head_sha, item.conclusion]), [['create', sha, 'success']]);
+  assert.deepEqual(failures, []);
 });
 
 test('a PR from a branch called main, the default branch included, is mirrored', async () => {
