@@ -17,7 +17,7 @@
 
 use crate::nondetermenistic_funcs::internal::StatefulSeedValueGenerator;
 use crate::nondetermenistic_funcs::rand::XorShiftRandom;
-use crate::utils::{capped_string_capacity, INITIAL_STRING_CAPACITY};
+use crate::utils::INITIAL_STRING_CAPACITY;
 use arrow::array::{new_empty_array, OffsetSizeTrait, RecordBatch, StringBuilder};
 use arrow::datatypes::{DataType, Schema};
 use datafusion::common::{exec_err, Result};
@@ -74,7 +74,16 @@ impl RandStrExpr {
                 self.length
             );
         }
-        let capacity = capped_string_capacity(num_rows.checked_mul(self.length), cap);
+        let Some(output_bytes) = num_rows
+            .checked_mul(self.length)
+            .filter(|&bytes| bytes <= i32::MAX_OFFSET)
+        else {
+            return exec_err!(
+                "randstr batch output exceeds {} bytes. Reduce spark.comet.batchSize",
+                i32::MAX_OFFSET
+            );
+        };
+        let capacity = output_bytes.min(cap);
 
         let mut state = self.state_holder.lock().unwrap();
         let rng = state.get_or_insert_with(|| XorShiftRandom::from_init_seed(self.seed));
@@ -289,6 +298,21 @@ mod tests {
         let error = expr.evaluate(&empty_batch(1)).unwrap_err();
         assert!(error.to_string().contains("cannot fit in a Utf8 field"));
         assert!(expr.state_holder.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn oversized_batch_is_rejected_without_changing_rng_state() {
+        let expr = RandStrExpr::new(1 << 18, 42);
+        let batch = empty_batch(8192);
+        let error = expr.evaluate(&batch).unwrap_err();
+        assert!(error.to_string().contains("batch output exceeds"));
+        assert!(expr.state_holder.lock().unwrap().is_none());
+
+        let small_batch = empty_batch(1);
+        let mut rows = collect_strs(&expr, &small_batch);
+        assert!(expr.evaluate(&batch).is_err());
+        rows.extend(collect_strs(&expr, &small_batch));
+        assert_eq!(rows, eval_strs(1 << 18, 42, 2));
     }
 
     #[test]

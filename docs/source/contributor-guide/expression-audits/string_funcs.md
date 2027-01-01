@@ -135,9 +135,9 @@
 
 ## lpad
 
-- Allocation ([PR #7746](https://github.com/apache/datafusion-comet/pull/7746)). String padding, Base64, `randstr`, and binary-to-string casts that build strings cap their initial values-buffer reservation at 8 MiB. They reserve row metadata by row count and grow the values buffer as they write. Padding also reuses bounded chunks of its pattern. Buffer growth can still fail to allocate memory. If Arrow reaches an offset overflow, Comet's JNI execution path turns the panic into a task failure.
+- Allocation ([PR #7746](https://github.com/apache/datafusion-comet/pull/7746)). String padding, Base64, `randstr`, and binary-to-string casts that build strings cap their initial values-buffer reservation at 8 MiB. They reserve row metadata by row count and grow the values buffer as they write. Padding also reuses bounded chunks of its pattern. The kernels return an error if the output exceeds Arrow's offset limit. Buffer growth can still fail to allocate memory.
 
-  Benchmarks used Apple arm64, macOS 27.2.1, Rust 1.97.1, Arrow 60.1.0, DataFusion 56.0.0, and the Cargo release profile with thin LTO. Each batch contains 8,192 rows. The main column uses the kernel sources from `1c0eb0b8` with the same lockfile and harness. The PR baseline uses `e85e22ca`. Each result averages the medians of two process runs with reversed variant order. The padding harness used 20 Criterion samples, a 250 ms warmup, and a 650 ms measurement target.
+  The reservation benchmarks below cover the initial 8 MiB implementation (`a68f2d86`). Benchmarks used Apple arm64, macOS 27.2.1, Rust 1.97.1, Arrow 60.1.0, DataFusion 56.0.0, and the Cargo release profile with thin LTO. Each batch contains 8,192 rows. The main column uses the kernel sources from `1c0eb0b8` with the same lockfile and harness. The PR baseline uses `e85e22ca`. Each result averages the medians of two process runs with reversed variant order. The padding harness used 20 Criterion samples, a 250 ms warmup, and a 650 ms measurement target.
 
   Padding time in microseconds per batch from `native/spark-expr/benches/padding.rs`.
 
@@ -168,6 +168,8 @@
   | Binary cast to Base64 |    5,595,136 | 1220.8 / 11,184,816 | 1253.2 / 5,625,172 | 1482.7 / 8,388,608 |                 1171.4 / 5,625,172 |
 
   The 1 MiB prototype grew the values buffer in several long UTF-8 and Base64 cases. The 8 MiB cap reduced that growth in the measured cases and kept the sparse padding allocation at 32 KiB. Default short padding still took 4.7 µs longer per batch than `e85e22ca` in the paired measurements.
+
+  After adding offset checks and pairing target lengths with non-null strings, a fresh paired run of 15 padding cases against `a68f2d86` measured changes from −1.1% to +3.7%. Default `lpad` took 87.13 → 86.16 µs per batch, and `lpad` with a length column took 83.13 → 83.63 µs. Long UTF-8 truncation with dense nulls had the largest increase at 106.70 → 110.63 µs.
 
 - Spark 3.4.3 (audited 2026-05-27): identical to 3.5.8.
 - Spark 3.5.8 (audited 2026-05-27): baseline. `StringLPad(str, len, pad) -> StringType`; `len <= 0` returns the empty string, empty `pad` returns `str` unchanged, NULL inputs propagate. Comet serde requires `str` to be a column and `pad` to be a literal; otherwise falls back.

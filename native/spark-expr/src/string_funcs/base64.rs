@@ -50,12 +50,14 @@ pub fn spark_base64(args: &[ColumnarValue]) -> Result<ColumnarValue, DataFusionE
                 array.as_binary::<i32>(),
                 chunk,
                 INITIAL_STRING_CAPACITY,
-            )))),
+                i32::MAX_OFFSET,
+            )?))),
             DataType::LargeBinary => Ok(ColumnarValue::Array(Arc::new(encode_array(
                 array.as_binary::<i64>(),
                 chunk,
                 INITIAL_STRING_CAPACITY,
-            )))),
+                i32::MAX_OFFSET,
+            )?))),
             other => exec_err!("base64 expects a binary argument, got {other}"),
         },
         ColumnarValue::Scalar(ScalarValue::Binary(value))
@@ -124,40 +126,40 @@ fn encode_into<W: Write>(
     Ok(())
 }
 
-/// Sizes the output buffer using an O(1) estimate and an initial capacity cap.
+/// Computes an O(1) upper bound for the encoded output.
 ///
 /// Each row pads independently, so the encoded total is `sum ceil(len_i / 3) * 4`, which cannot be
 /// derived from the input's total byte count alone: N rows of one byte each encode to `4N`, not to
 /// `base64_encoded_len(N)`. Since `sum ceil(x_i) <= ceil(sum x_i) + (N - 1)`, adding `4 * (N - 1)`
 /// to the whole-input encoding turns the estimate into a true upper bound while staying O(1) — no
-/// pass over the offsets. It over-reserves by at most 4 bytes per row, which matters only for
-/// arrays of very short values, where the buffer is small in absolute terms anyway.
-fn encoded_capacity<O: OffsetSizeTrait>(
+/// pass over the offsets. Bytes hidden by null slots can make the bound looser.
+fn encoded_upper_bound<O: OffsetSizeTrait>(
     array: &GenericBinaryArray<O>,
     chunk: bool,
-    cap: usize,
-) -> usize {
+) -> Option<usize> {
     if array.null_count() == array.len() {
-        return 0;
+        return Some(0);
     }
 
     let offsets = array.value_offsets();
     let visible_bytes = (offsets[array.len()] - offsets[0]).as_usize();
     if visible_bytes == 0 {
-        return 0;
+        return Some(0);
     }
-    let estimate = base64_encoded_len(visible_bytes, true)
+    base64_encoded_len(visible_bytes, true)
         .and_then(|len| len.checked_add(array.len().saturating_sub(1).checked_mul(4)?))
-        .and_then(|len| if chunk { chunked_len(len) } else { Some(len) });
-    capped_string_capacity(estimate, cap)
+        .and_then(|len| if chunk { chunked_len(len) } else { Some(len) })
 }
 
 fn encode_array<O: OffsetSizeTrait>(
     array: &GenericBinaryArray<O>,
     chunk: bool,
     cap: usize,
-) -> StringArray {
-    let capacity = encoded_capacity(array, chunk, cap);
+    offset_limit: usize,
+) -> Result<StringArray, DataFusionError> {
+    let bound = encoded_upper_bound(array, chunk);
+    let needs_offset_checks = bound.is_none_or(|len| len > offset_limit);
+    let capacity = capped_string_capacity(bound, cap.min(offset_limit));
     let mut builder = GenericStringBuilder::<i32>::with_capacity(array.len(), capacity);
     // Reused across rows, so a batch pays no per-row allocation.
     let mut scratch = String::new();
@@ -166,11 +168,20 @@ fn encode_array<O: OffsetSizeTrait>(
             builder.append_null();
             continue;
         }
-        encode_into(array.value(i), chunk, &mut scratch, &mut builder).expect(INFALLIBLE_SINK);
+        let bytes = array.value(i);
+        if needs_offset_checks {
+            let remaining = offset_limit - builder.values_slice().len();
+            if encoded_len(bytes.len(), chunk).is_none_or(|len| len > remaining) {
+                return exec_err!(
+                    "base64 batch output exceeds {offset_limit} bytes. Reduce spark.comet.batchSize"
+                );
+            }
+        }
+        encode_into(bytes, chunk, &mut scratch, &mut builder).expect(INFALLIBLE_SINK);
         // Finalizes the value written through `fmt::Write` above.
         builder.append_value("");
     }
-    builder.finish()
+    Ok(builder.finish())
 }
 
 fn encode(bytes: &[u8], chunk: bool) -> Result<String, DataFusionError> {
@@ -255,7 +266,7 @@ mod tests {
     }
 
     #[test]
-    fn encoded_capacity_is_an_upper_bound() {
+    fn estimate_is_an_upper_bound() {
         // Regression test for the capacity estimate: rows pad independently, so an estimate
         // derived from the summed input bytes alone under-reserves by ~3x for many tiny rows.
         let shapes: Vec<Vec<usize>> = vec![
@@ -275,7 +286,7 @@ mod tests {
                 let actual: usize = (0..input.len())
                     .map(|i| encode(input.value(i), chunk).len())
                     .sum();
-                let estimated = encoded_capacity(&input, chunk, usize::MAX);
+                let estimated = encoded_upper_bound(&input, chunk).unwrap();
                 assert!(
                     estimated >= actual,
                     "shape {shape:?}, chunk={chunk}: estimate {estimated} < actual {actual}"
@@ -291,7 +302,8 @@ mod tests {
         let values: Vec<Option<&[u8]>> = (0..100).map(|_| Some(&b"a"[..])).collect();
         let input = BinaryArray::from(values);
         for chunk in [false, true] {
-            let out = encode_array(&input, chunk, INITIAL_STRING_CAPACITY);
+            let out =
+                encode_array(&input, chunk, INITIAL_STRING_CAPACITY, i32::MAX_OFFSET).unwrap();
             assert_eq!(out.len(), 100);
             for i in 0..out.len() {
                 assert_eq!(out.value(i), "YQ==");
@@ -313,7 +325,7 @@ mod tests {
             None,
             Some(&c120[..]), // wraps twice
         ]);
-        let out = encode_array(&input, true, INITIAL_STRING_CAPACITY);
+        let out = encode_array(&input, true, INITIAL_STRING_CAPACITY, i32::MAX_OFFSET).unwrap();
         assert_eq!(out.len(), 6);
         assert_eq!(out.value(0), "");
         assert!(out.is_null(1));
@@ -327,7 +339,7 @@ mod tests {
     fn encode_array_large_binary_unchunked() {
         // Exercises the LargeBinaryArray (i64 offsets) instantiation of the generic.
         let input = LargeBinaryArray::from(vec![None, Some(&b"abc"[..]), Some(&b"hi!"[..])]);
-        let out = encode_array(&input, false, INITIAL_STRING_CAPACITY);
+        let out = encode_array(&input, false, INITIAL_STRING_CAPACITY, i32::MAX_OFFSET).unwrap();
         assert_eq!(out.len(), 3);
         assert!(out.is_null(0));
         assert_eq!(out.value(1), "YWJj");
@@ -387,15 +399,15 @@ mod tests {
             Some(NullBuffer::from(vec![false, true, false])),
         );
         for chunk in [false, true] {
-            let out = encode_array(&input, chunk, 4);
+            let out = encode_array(&input, chunk, 4, i32::MAX_OFFSET).unwrap();
             assert_eq!(out, StringArray::from(vec![None, Some("YWFh"), None]));
             let slice = input.slice(1, 1);
             assert_eq!(
-                encode_array(&slice, chunk, 4),
+                encode_array(&slice, chunk, 4, i32::MAX_OFFSET).unwrap(),
                 StringArray::from(vec!["YWFh"])
             );
             for null_slice in [input.slice(0, 1), input.slice(0, 0)] {
-                let out = encode_array(&null_slice, chunk, 0);
+                let out = encode_array(&null_slice, chunk, 0, i32::MAX_OFFSET).unwrap();
                 assert_eq!(out.len(), null_slice.len());
                 assert_eq!(out.null_count(), null_slice.len());
                 assert!(out.value_data().is_empty());
@@ -412,10 +424,31 @@ mod tests {
     #[test]
     fn array_grows_past_the_initial_cap() {
         let input = BinaryArray::from(vec![[b'a'; 58].as_slice(); 2]);
-        assert_eq!(encoded_capacity(&input, true, 8), 8);
-        let out = encode_array(&input, true, 8);
+        let out = encode_array(&input, true, 8, i32::MAX_OFFSET).unwrap();
         assert_eq!(out, StringArray::from(vec![encode(&[b'a'; 58], true); 2]));
         let bytes = out.value_data().len();
         assert!((bytes..=2 * bytes).contains(&out.values().capacity()));
+    }
+
+    #[test]
+    fn array_checks_the_remaining_offset_budget_including_mime_wrapping() {
+        fn check<O: OffsetSizeTrait>() {
+            let value = [b'x'; 58];
+            let input = GenericBinaryArray::<O>::from_iter([
+                Some(value.as_slice()),
+                None,
+                Some(value.as_slice()),
+            ]);
+            for (chunk, row_bytes) in [(false, 80), (true, 82)] {
+                let limit = 2 * row_bytes;
+                let output = encode_array(&input, chunk, 4, limit).unwrap();
+                assert_eq!(output.values().len(), limit);
+                assert!(output.is_null(1));
+                let error = encode_array(&input, chunk, 4, limit - 1).unwrap_err();
+                assert!(error.to_string().contains("base64 batch output exceeds"));
+            }
+        }
+        check::<i32>();
+        check::<i64>();
     }
 }

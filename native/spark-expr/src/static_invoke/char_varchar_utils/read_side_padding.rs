@@ -286,7 +286,7 @@ fn spark_read_side_padding_scalar<T: OffsetSizeTrait>(
     }
 }
 
-fn pad_strings<'a, T: OffsetSizeTrait, I: ExactSizeIterator<Item = Option<&'a str>>>(
+fn pad_strings<'a, T: OffsetSizeTrait, I: ExactSizeIterator<Item = Option<&'a str>> + Clone>(
     strings: I,
     mut padder: Padder<'_>,
     live_rows: usize,
@@ -299,27 +299,28 @@ fn pad_strings<'a, T: OffsetSizeTrait, I: ExactSizeIterator<Item = Option<&'a st
             let lengths = array_int.as_primitive::<Int32Type>();
             let mut total_length = 0usize;
             let mut max_length = 0usize;
-            for length in lengths.iter().flatten() {
-                let length = length.max(0) as usize;
-                total_length = total_length.saturating_add(length);
-                max_length = max_length.max(length);
+            let mut live_bytes = 0usize;
+            for (string, length) in strings.clone().zip(lengths) {
+                if let (Some(string), Some(length)) = (string, length.filter(|&n| n >= 0)) {
+                    let length = length as usize;
+                    total_length = total_length.saturating_add(length);
+                    max_length = max_length.max(length);
+                    live_bytes = live_bytes.saturating_add(string.len());
+                }
             }
-            let target = total_length.min(live_rows.saturating_mul(max_length));
             let mut builder = GenericStringBuilder::<T>::with_capacity(
                 num_rows,
                 capped_string_capacity(
-                    padder.capacity(input_bytes, Some(target)),
+                    padder.capacity(Some(live_bytes), Some(total_length)),
                     INITIAL_STRING_CAPACITY,
                 ),
             );
-            padder
-                .pad
-                .prepare(if live_rows == 0 { 0 } else { max_length });
+            padder.pad.prepare(max_length);
             for (string, length) in strings.zip(lengths) {
                 match (string, length) {
                     (Some(string), Some(length)) => {
                         if length >= 0 {
-                            padder.append(&mut builder, string, length as usize);
+                            padder.append(&mut builder, string, length as usize)?;
                         } else {
                             builder.append_value("");
                         }
@@ -340,7 +341,7 @@ fn pad_strings<'a, T: OffsetSizeTrait, I: ExactSizeIterator<Item = Option<&'a st
             padder.pad.prepare(if live_rows == 0 { 0 } else { length });
             for string in strings {
                 match string {
-                    Some(string) => padder.append(&mut builder, string, length),
+                    Some(string) => padder.append(&mut builder, string, length)?,
                     None => builder.append_null(),
                 }
             }
@@ -416,6 +417,16 @@ impl<'a> PadPattern<'a> {
         Some(&self.chunk()[..bytes])
     }
 
+    fn byte_len(&self, chars: usize) -> Option<usize> {
+        let pattern_chars = self.char_offsets.len() - 1;
+        if self.pattern.len() == pattern_chars {
+            return Some(if pattern_chars == 0 { 0 } else { chars });
+        }
+        (chars / pattern_chars)
+            .checked_mul(self.pattern.len())?
+            .checked_add(self.char_offsets[chars % pattern_chars])
+    }
+
     fn write_chunks(&self, out: &mut impl Write, mut chars: usize) {
         // The caller uses this path only for a nonempty pattern and padding longer than a chunk.
         let chunk = self.chunk();
@@ -478,7 +489,7 @@ impl<'a> Padder<'a> {
         builder: &mut GenericStringBuilder<T>,
         string: &str,
         length: usize,
-    ) {
+    ) -> Result<(), DataFusionError> {
         // Spark's UTF8String uses char count, not grapheme count
         // https://stackoverflow.com/a/46290728
         let char_len = if self.ascii {
@@ -486,9 +497,10 @@ impl<'a> Padder<'a> {
         } else {
             string.chars().count()
         };
+        let remaining = T::MAX_OFFSET - builder.values_slice().len();
 
         if length <= char_len {
-            if self.truncate {
+            let retained = if self.truncate {
                 let idx = if self.ascii {
                     length
                 } else {
@@ -498,15 +510,30 @@ impl<'a> Padder<'a> {
                         .map(|(i, _)| i)
                         .unwrap_or(string.len())
                 };
-                builder.append_value(&string[..idx]);
+                &string[..idx]
             } else {
-                builder.append_value(string);
+                string
+            };
+            if retained.len() > remaining {
+                return Err(padding_offset_error(T::MAX_OFFSET));
             }
-            return;
+            builder.append_value(retained);
+            return Ok(());
         }
 
         let padding_chars = length - char_len;
-        if let Some(padding) = self.pad.prefix(padding_chars) {
+        let padding = self.pad.prefix(padding_chars);
+        let padding_bytes = match padding {
+            Some(padding) => Some(padding.len()),
+            None => self.pad.byte_len(padding_chars),
+        };
+        if padding_bytes
+            .and_then(|bytes| bytes.checked_add(string.len()))
+            .is_none_or(|bytes| bytes > remaining)
+        {
+            return Err(padding_offset_error(T::MAX_OFFSET));
+        }
+        if let Some(padding) = padding {
             let (first, last) = if self.is_left_pad {
                 (padding, string)
             } else {
@@ -522,7 +549,14 @@ impl<'a> Padder<'a> {
             self.pad.write_chunks(builder, padding_chars);
             builder.append_value("");
         }
+        Ok(())
     }
+}
+
+fn padding_offset_error(limit: usize) -> DataFusionError {
+    DataFusionError::Execution(format!(
+        "string padding batch output exceeds {limit} bytes. Reduce spark.comet.batchSize"
+    ))
 }
 
 #[cfg(test)]
@@ -568,6 +602,36 @@ mod tests {
         }
         check::<i32>();
         check::<i64>();
+    }
+
+    #[test]
+    fn padding_estimate_ignores_large_lengths_on_null_strings() {
+        let input = StringArray::from(vec![Some("x"), None]);
+        for truncate in [true, false] {
+            let output = pad(
+                &input,
+                truncate,
+                len_array(&[Some(1), Some(10_000_000)]),
+                "🙂",
+                false,
+            )
+            .unwrap();
+            let output = output.as_string::<i32>();
+            assert_eq!(output, &input);
+            assert!(output.values().capacity() <= 64);
+        }
+    }
+
+    #[test]
+    fn padding_rejects_oversized_utf8_output_before_writing_chunks() {
+        let input = StringArray::from(vec!["🙂"]);
+        let length = 1 << 29;
+        for lengths in [len_scalar(length), len_array(&[Some(length)])] {
+            for left in [true, false] {
+                let error = pad(&input, true, lengths.clone(), "🙂", left).unwrap_err();
+                assert!(error.to_string().contains("padding batch output exceeds"));
+            }
+        }
     }
 
     #[test]
