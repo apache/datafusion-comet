@@ -19,7 +19,7 @@
 
 package org.apache.comet.iceberg
 
-import java.lang.reflect.Modifier
+import java.lang.reflect.{Modifier, Proxy}
 import java.util.Collections
 
 import org.scalatest.funsuite.AnyFunSuite
@@ -30,6 +30,7 @@ import org.apache.iceberg.DataFiles
 import org.apache.iceberg.PartitionSpec
 import org.apache.iceberg.PartitionSpecParser
 import org.apache.iceberg.Schema
+import org.apache.iceberg.Table
 import org.apache.iceberg.TableMetadata
 import org.apache.iceberg.io.FileIO
 import org.apache.iceberg.types.Types
@@ -462,6 +463,16 @@ class IcebergReflectionSuite extends AnyFunSuite {
   /** Mimics a position-delete file: the accessor is declared and returns null, not a failure. */
   class NullEqualityIdsFile {
     def equalityFieldIds(): java.util.List[Integer] = null
+  }
+
+  test("validateUnifiedPartitionType reports a failure without the location's secrets") {
+    // Every call on this table fails with a location in the message.
+    val table = Proxy.newProxyInstance(
+      classOf[Table].getClassLoader,
+      Array[Class[_]](classOf[Table]),
+      (_, _, _) => throw new IllegalStateException("cannot read s3://alice:SECRET@b/t?sig=TOKEN"))
+    val reason = IcebergReflection.validateUnifiedPartitionType(table)
+    assert(reason.contains("cannot read s3://***@b/t"), reason)
   }
 
   /** equalityFieldIds() is declared but the call itself fails. */

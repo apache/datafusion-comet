@@ -29,6 +29,7 @@ import org.apache.spark.sql.execution.datasources.v2.V2CommandExec
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 
 import org.apache.comet.iceberg.{DeltaCommand, IcebergDriverMetricsShim, IcebergReflection}
+import org.apache.comet.objectstore.NativeConfig
 
 /**
  * Driver-side committer for Comet's split-operator Iceberg V2 write.
@@ -96,7 +97,7 @@ case class IcebergCommitExec(
         logError(
           s"Iceberg write job failed; aborting with ${completed.length} completed task " +
             "message(s)",
-          cause)
+          NativeConfig.redactedThrowable(cause))
         // The BatchWrite contract expects a job-level abort. Iceberg's own `SparkWrite.abort`
         // only deletes files after a cleanable *commit* failure and skips cleanup otherwise, so
         // the files of tasks that completed before the job failed would stay behind even though
@@ -117,7 +118,9 @@ case class IcebergCommitExec(
       IcebergWriteSummaryShim.commit(batchWrite, messages, child, command)
     } catch {
       case cause: Throwable =>
-        logError(s"Iceberg commit failed; aborting ${messages.length} task message(s)", cause)
+        logError(
+          s"Iceberg commit failed; aborting ${messages.length} task message(s)",
+          NativeConfig.redactedThrowable(cause))
         throw abortAfter(messages, cause)
     }
 

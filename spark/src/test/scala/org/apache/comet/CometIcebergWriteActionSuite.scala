@@ -38,6 +38,9 @@ import org.json4s.jackson.JsonMethods.parse
 
 import org.apache.hadoop.fs.{Path => HadoopPath}
 import org.apache.iceberg.{Table => IcebergTable}
+import org.apache.iceberg.exceptions.CommitStateUnknownException
+import org.apache.logging.log4j.Level
+import org.apache.logging.log4j.core.LogEvent
 import org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.parquet.hadoop.metadata.ParquetMetadata
 import org.apache.parquet.hadoop.util.HadoopInputFile
@@ -5269,6 +5272,56 @@ class CometIcebergWriteActionSuite
     }
   }
 
+  test("deleteFilesQuietly logs a failed delete without the location's secrets") {
+    val appender = new LogAppender("failed delete warning")
+    var deleted = -1
+    withLogAppender(appender, Seq("org.apache.comet"), Some(Level.WARN)) {
+      deleted = IcebergReflection.deleteFilesQuietly(
+        new FailingDeleteFileIO,
+        Seq("s3://alice:SECRET@bucket/data/f.parquet?sig=TOKEN", null),
+        "test")
+    }
+    assert(deleted == 0)
+    val events = appender.loggingEvents.toSeq
+    val warnings = events.map(_.getMessage.getFormattedMessage)
+    assert(
+      warnings.contains("Failed to delete data file s3://***@bucket/data/f.parquet (test)"),
+      warnings)
+    assert(warnings.contains("Failed to delete data file null (test)"), warnings)
+    // The logged exception chain quotes the location too.
+    val thrown = events.flatMap { event =>
+      Iterator.iterate(event.getThrown)(_.getCause).takeWhile(_ != null).map(_.toString)
+    }
+    assert(thrown.exists(_.contains("delete refused for s3://***@bucket/data/f.parquet")), thrown)
+    for (text <- warnings ++ thrown; marker <- Seq("alice", "SECRET", "TOKEN")) {
+      assert(!text.contains(marker), text)
+    }
+  }
+
+  test("deleteFilesQuietly logs a failed bulk delete without the location's secrets") {
+    val appender = new LogAppender("failed bulk delete warning")
+    var deleted = -1
+    withLogAppender(appender, Seq("org.apache.comet"), Some(Level.WARN)) {
+      deleted = IcebergReflection.deleteFilesQuietly(
+        new FailingBulkDeleteFileIO,
+        Seq("s3://alice:SECRET@bucket/data/f.parquet?sig=TOKEN"),
+        "test")
+    }
+    assert(deleted == 0)
+    val events = appender.loggingEvents.toSeq
+    val warnings = events.map(_.getMessage.getFormattedMessage)
+    assert(warnings.contains("Bulk delete of 1 data file(s) failed (test)"), warnings)
+    val thrown = events.flatMap { event =>
+      Iterator.iterate(event.getThrown)(_.getCause).takeWhile(_ != null).map(_.toString)
+    }
+    assert(
+      thrown.exists(_.contains("bulk delete refused for s3://***@bucket/data/f.parquet")),
+      thrown)
+    for (text <- thrown; marker <- Seq("alice", "SECRET", "TOKEN")) {
+      assert(!text.contains(marker), text)
+    }
+  }
+
   // The gap this closes: the locations the cleanup listener works from come off the native
   // payload's own locations column, not out of the manifest, so a failure decoding that manifest
   // -- the step the locations would otherwise have to be recovered from -- is still covered.
@@ -5691,6 +5744,33 @@ class CometIcebergWriteActionSuite
       assert(commits == 1 && aborts == 1)
       assert(!Files.exists(gates.toPath.resolve("committed")))
     }
+  }
+
+  test("a failed commit is logged without the location's secrets and thrown as it is") {
+    // The message of a CommitStateUnknownException quotes the message of its cause.
+    val failure = new CommitStateUnknownException(
+      new RuntimeException("commit refused for s3://alice:SECRET@bucket/t?sig=TOKEN"))
+    val (thrown, logged) = failWrite(FailingLeafExec(failTask = false), failure)
+    assert(thrown eq failure)
+    assertLogged(logged, "commit refused for s3://***@bucket/t")
+  }
+
+  test("a failed write job is logged without the location's secrets and thrown as it is") {
+    val message = "write refused for s3://alice:SECRET@bucket/t?sig=TOKEN"
+    val (thrown, logged) = failWrite(
+      FailingLeafExec(failTask = true, message),
+      new RuntimeException("commit must not run after a failed job"))
+    // Spark's job failure quotes the message of the task's exception, which is its cause.
+    assert(thrown.isInstanceOf[SparkException] && thrown.getMessage.contains(message))
+    assertLogged(logged, "write refused for s3://***@bucket/t")
+  }
+
+  test("a commit failure whose message cannot be read still aborts and is thrown as it is") {
+    val failure = new RuntimeException {
+      override def getMessage: String = throw new IllegalStateException("unreadable")
+    }
+    val (thrown, _) = failWrite(FailingLeafExec(failTask = false), failure)
+    assert(thrown eq failure)
   }
 
   Seq("release-native", "release-all").foreach { release =>
@@ -6574,6 +6654,43 @@ class CometIcebergWriteActionSuite
     cause
   }
 
+  /**
+   * Runs an [[IcebergCommitExec]] over `child` whose commit throws `commitFailure`, and asserts
+   * that it aborts once. Returns what it threw and the one event it logged at ERROR.
+   */
+  private def failWrite(child: SparkPlan, commitFailure: Throwable): (Throwable, LogEvent) = {
+    var aborts = 0
+    val batchWrite = new BatchWrite {
+      override def createBatchWriterFactory(info: PhysicalWriteInfo): DataWriterFactory =
+        throw new UnsupportedOperationException
+      override def commit(messages: Array[WriterCommitMessage]): Unit = throw commitFailure
+      override def abort(messages: Array[WriterCommitMessage]): Unit = { aborts += 1 }
+    }
+    val exec = IcebergCommitExec(batchWrite, new Write {}, () => (), child)
+    val appender = new LogAppender("failed write error")
+    var thrown: Throwable = null
+    withLogAppender(appender, Seq(classOf[IcebergCommitExec].getName), Some(Level.ERROR)) {
+      thrown = intercept[Throwable](exec.executeCollect())
+    }
+    assert(aborts == 1)
+    val errors = appender.loggingEvents.filter(_.getLevel == Level.ERROR)
+    assert(errors.size == 1)
+    (thrown, errors.head)
+  }
+
+  /**
+   * Asserts that `event` logs an exception and its cause, both saying `expected`, and nothing of
+   * the credentials or query of `s3://alice:SECRET@bucket/t?sig=TOKEN`.
+   */
+  private def assertLogged(event: LogEvent, expected: String): Unit = {
+    val thrown = exceptionChain(event.getThrown).map(_.toString)
+    assert(thrown.size == 2 && thrown.forall(_.contains(expected)), thrown)
+    for (text <- event.getMessage.getFormattedMessage +: thrown;
+      marker <- Seq("alice", "SECRET", "TOKEN")) {
+      assert(!text.contains(marker), text)
+    }
+  }
+
   private def exceptionChain(t: Throwable): Seq[Throwable] = {
     val chain = mutable.Buffer.empty[Throwable]
     var current = t
@@ -6716,17 +6833,19 @@ private object JobAbortGate {
 }
 
 /**
- * A leaf whose single task fails when `failTask` is set, and which otherwise produces no
- * partitions, so an [[IcebergCommitExec]] above it goes straight to its commit.
+ * A leaf whose single task fails with `message` when `failTask` is set, and which otherwise
+ * produces no partitions, so an [[IcebergCommitExec]] above it goes straight to its commit.
  */
-private case class FailingLeafExec(failTask: Boolean) extends LeafExecNode {
+private case class FailingLeafExec(failTask: Boolean, message: String = "injected job failure")
+    extends LeafExecNode {
   override def output: Seq[Attribute] = Nil
 
   override protected def doExecute(): RDD[InternalRow] =
     if (failTask) {
+      val taskMessage = message
       sparkContext
         .parallelize(Seq(0), 1)
-        .map[InternalRow](_ => throw new RuntimeException("injected job failure"))
+        .map[InternalRow](_ => throw new RuntimeException(taskMessage))
     } else {
       sparkContext.emptyRDD[InternalRow]
     }
@@ -6765,6 +6884,18 @@ private[comet] object ShuffleReadProbe extends IcebergSchedulerTestProbe {
   override def afterHandoff(locations: Seq[String]): Unit = {}
   override def accepted(partition: Int, locations: Seq[String]): Unit = {}
   override def committed(): Unit = {}
+}
+
+/** A FileIO, as reflection sees one, whose every delete fails with the location quoted. */
+private class FailingDeleteFileIO {
+  def deleteFile(location: String): Unit =
+    throw new IllegalStateException(s"delete refused for $location")
+}
+
+/** A FileIO, as reflection sees one, whose bulk delete fails with the first location quoted. */
+private class FailingBulkDeleteFileIO {
+  def deleteFiles(locations: java.lang.Iterable[String]): Unit =
+    throw new IllegalStateException(s"bulk delete refused for ${locations.iterator().next()}")
 }
 
 /**

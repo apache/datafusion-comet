@@ -29,6 +29,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
 
 import org.apache.comet.CometConf
+import org.apache.comet.objectstore.NativeConfig
 import org.apache.comet.util.ClassLoaders
 
 /**
@@ -574,7 +575,8 @@ object IcebergReflection extends Logging {
           }
           logError(
             "Iceberg reflection failure: Failed to resolve the FileIO delegate for " +
-              s"$location: $cause")
+              s"${NativeConfig.displayLocation(location)}: " +
+              NativeConfig.redactLocations(s"$cause"))
           None
       }
     }
@@ -645,7 +647,8 @@ object IcebergReflection extends Logging {
               throw new IllegalStateException("could not resolve the table data location"))
           resolveFileIO(fileIO, location)
             .getOrElse(
-              throw new IllegalStateException(s"could not resolve the FileIO for $location"))
+              throw new IllegalStateException(
+                s"could not resolve the FileIO for ${NativeConfig.displayLocation(location)}"))
         } else {
           fileIO
         }
@@ -961,9 +964,9 @@ object IcebergReflection extends Logging {
       // A conflict surfaces as the ValidationException thrown by partitionType(), wrapped by
       // reflection in InvocationTargetException; unwrap it for a meaningful reason.
       case e: java.lang.reflect.InvocationTargetException =>
-        Some(Option(e.getCause).getOrElse(e).getMessage)
+        Some(NativeConfig.redactLocations(Option(e.getCause).getOrElse(e).getMessage))
       case e: Exception =>
-        Some(e.getMessage)
+        Some(NativeConfig.redactLocations(e.getMessage))
     }
   }
 
@@ -1029,7 +1032,8 @@ object IcebergReflection extends Logging {
       } catch {
         case e: Exception =>
           logError(
-            s"Iceberg reflection failure: Failed to get metadata location: ${e.getMessage}")
+            "Iceberg reflection failure: Failed to get metadata location: " +
+              redactedCauseMessage(e))
           None
       }
     }
@@ -1644,8 +1648,8 @@ object IcebergReflection extends Logging {
       case e: Exception =>
         logError(
           "Iceberg reflection failure: Failed to get LocationProvider from table: " +
-            s"${e.getMessage}",
-          e)
+            redactedCauseMessage(e),
+          NativeConfig.redactedThrowable(e))
         None
     }
 
@@ -1658,10 +1662,25 @@ object IcebergReflection extends Logging {
         Some(location.stripSuffix("/"))
       } catch {
         case e: Exception =>
-          logError(s"Iceberg reflection failure: Failed to get data location: ${e.getMessage}", e)
+          logError(
+            "Iceberg reflection failure: Failed to get data location: " +
+              redactedCauseMessage(e),
+            NativeConfig.redactedThrowable(e))
           None
       }
     }
+
+  /**
+   * The message of what a reflective call threw, not of the InvocationTargetException around it,
+   * shown through `NativeConfig.redactLocations`, since a custom catalog may quote a location.
+   */
+  private def redactedCauseMessage(e: Exception): String = {
+    val cause = e match {
+      case ite: java.lang.reflect.InvocationTargetException => Option(ite.getCause).getOrElse(ite)
+      case other => other
+    }
+    NativeConfig.redactLocations(cause.getMessage)
+  }
 
   /**
    * Returns the top-level column names of an Iceberg `Schema`, in declared order. Used by the
@@ -1915,7 +1934,7 @@ object IcebergReflection extends Logging {
       case NonFatal(e) =>
         Some(
           s"executor-side Iceberg reflection did not resolve: ${e.getClass.getSimpleName}: " +
-            s"${e.getMessage}")
+            NativeConfig.redactLocations(e.getMessage))
     }
 
   /**
@@ -2038,7 +2057,9 @@ object IcebergReflection extends Logging {
           locations.size
         } catch {
           case NonFatal(e) =>
-            logWarning(s"Bulk delete of ${locations.size} data file(s) failed ($context)", e)
+            logWarning(
+              s"Bulk delete of ${locations.size} data file(s) failed ($context)",
+              NativeConfig.redactedThrowable(e))
             0
         }
       case None =>
@@ -2055,7 +2076,10 @@ object IcebergReflection extends Logging {
                 true
               } catch {
                 case NonFatal(e) =>
-                  logWarning(s"Failed to delete data file $location ($context)", e)
+                  val shown = Option(location).map(NativeConfig.displayLocation).orNull
+                  logWarning(
+                    s"Failed to delete data file $shown ($context)",
+                    NativeConfig.redactedThrowable(e))
                   false
               }
             }
