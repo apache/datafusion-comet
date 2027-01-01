@@ -415,7 +415,7 @@ Spark uses for code generation. Enabled by default via
 | `map_from_entries` | ✅ | Hybrid | BinaryType keys/values, `FLOAT` or `DOUBLE` keys and `spark.sql.mapKeyDedupPolicy=LAST_WIN` route through the JVM codegen dispatcher ([details](compatibility/expressions/map.md)) |
 | `map_keys` | ✅ | Native |  |
 | `map_values` | ✅ | Native |  |
-| `str_to_map` | ✅ | Hybrid |  |
+| `str_to_map` | ✅ | Hybrid | Routes through the JVM codegen dispatcher by default; the incompatible native implementation is opt-in via allowIncompatible ([details](compatibility/expressions/map.md)) |
 | `try_element_at` | ✅ | — | Lowers to `element_at` |
 
 ---

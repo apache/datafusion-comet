@@ -17,6 +17,7 @@
 
 -- Config: spark.comet.exec.explode.enabled=true
 -- Config: spark.comet.batchSize=4
+-- Config: spark.comet.expression.StringToMap.allowIncompatible=true
 
 statement
 CREATE TABLE explode_maps(id int, m map<string, int>) USING parquet

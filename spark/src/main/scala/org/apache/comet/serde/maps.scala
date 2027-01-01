@@ -290,8 +290,17 @@ object CometStrToMap
   private val collationReason =
     "`str_to_map` does not support non-UTF8_BINARY collations on the input string or delimiters."
 
+  // The native kernel drops empty pairs, while Spark keeps each as an empty key with a NULL
+  // value. Whether an input contains an empty pair is unknown at planning time, so every
+  // `str_to_map` routes through the JVM codegen dispatcher by default. The kernel fix is open
+  // upstream as apache/datafusion-spark#505 (issue apache/datafusion-spark#503); once the pinned
+  // `datafusion-spark` includes it, this branch can return `Compatible` again.
+  private val emptyPairReason =
+    "Comet's native `str_to_map` drops empty pairs, which Spark keeps as an empty key with a " +
+      "`NULL` value."
+
   override def getIncompatibleReasons(): Seq[String] =
-    Seq(legacyTruncateReason, collationReason)
+    Seq(emptyPairReason, legacyTruncateReason, collationReason)
 
   override def getSupportLevel(expr: StringToMap): SupportLevel = {
     if (SQLConf.get.getConfString(legacyTruncateConfig, "false").toBoolean) {
@@ -299,7 +308,7 @@ object CometStrToMap
     } else if (expr.children.exists(child => hasNonDefaultStringCollation(child.dataType))) {
       Incompatible(Some(collationReason))
     } else {
-      Compatible(None)
+      Incompatible(Some(emptyPairReason))
     }
   }
 }
