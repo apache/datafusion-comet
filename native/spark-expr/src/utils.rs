@@ -38,6 +38,20 @@ use arrow::{
 };
 use chrono::{DateTime, LocalResult, NaiveDateTime, Offset, TimeZone};
 
+pub(crate) const INITIAL_STRING_CAPACITY: usize = 8 * 1024 * 1024;
+
+pub(crate) fn capped_string_capacity(estimate: Option<usize>, cap: usize) -> usize {
+    estimate.unwrap_or(cap).min(cap)
+}
+
+#[cfg(test)]
+#[test]
+fn initial_string_capacity_caps_large_and_overflowing_estimates() {
+    assert_eq!(capped_string_capacity(Some(3), 8), 3);
+    assert_eq!(capped_string_capacity(Some(12), 8), 8);
+    assert_eq!(capped_string_capacity(usize::MAX.checked_mul(2), 8), 8);
+}
+
 /// Preprocesses input arrays to add timezone information from Spark to Arrow array datatype or
 /// to apply timezone offset.
 //

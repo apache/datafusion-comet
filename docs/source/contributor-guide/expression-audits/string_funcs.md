@@ -135,6 +135,12 @@
 
 ## lpad
 
+- Allocation ([PR #7746](https://github.com/apache/datafusion-comet/pull/7746)). String padding, Base64, `randstr`, and binary-to-string casts that build strings cap their initial values-buffer reservation at 8 MiB. They reserve row metadata by row count and grow the values buffer as they write. Padding also reuses bounded chunks of its pattern. The kernels return an error if the output exceeds Arrow's offset limit. Buffer growth can still fail to allocate memory.
+
+  Padding with a length column estimates the output from the target lengths and the input byte span. It skips lengths paired with null strings by walking the string validity bitmap. If the estimate would exceed the reservation cap, padding can refine the input byte span by pairing strings and lengths. A bound within the offset limit lets padding skip per-row offset checks. The error suggests a shorter padding length when one value is too large and a smaller batch when the combined output is too large.
+
+  The 8 MiB cap lets accurate estimates reserve more space up front and reduces buffer growth. In a MIME Base64 probe with 512-byte inputs, the 1 MiB prototype grew its values buffer to 8 MiB. The 8 MiB version retained about 5.5 MiB. Both caps retained 32 KiB in a padding batch with one non-null value and 8,191 nulls.
+
 - Spark 3.4.3 (audited 2026-05-27): identical to 3.5.8.
 - Spark 3.5.8 (audited 2026-05-27): baseline. `StringLPad(str, len, pad) -> StringType`; `len <= 0` returns the empty string, empty `pad` returns `str` unchanged, NULL inputs propagate. Comet serde requires `str` to be a column and `pad` to be a literal; otherwise falls back.
 - Spark 4.0.1 (audited 2026-05-27): `NullIntolerant` trait replaced by `override def nullIntolerant: Boolean = true`; `inputTypes` widened to `StringTypeWithCollation(supportsTrimCollation = true)`. Semantics unchanged for `UTF8_BINARY`. Non-default collations not honoured by Comet ([#4496](https://github.com/apache/datafusion-comet/issues/4496)).
@@ -206,6 +212,7 @@
 
 ## rpad
 
+- Allocation follows the initial reservation and direct write strategy described under [`lpad`](#lpad). The `native/spark-expr/benches/padding.rs` benchmarks cover both expressions.
 - Spark 3.4.3 (audited 2026-05-27): identical to 3.5.8.
 - Spark 3.5.8 (audited 2026-05-27): baseline. `StringRPad(str, len, pad) -> StringType`; same edge-case behaviour as `lpad` (negative len, empty pad, NULL propagation). Comet serde requires column `str` and literal `pad`.
 - Spark 4.0.1 (audited 2026-05-27): same evolution as `lpad`; default-pad literal type tightened; semantics unchanged for `UTF8_BINARY`. Non-default collations not honoured by Comet ([#4496](https://github.com/apache/datafusion-comet/issues/4496)).

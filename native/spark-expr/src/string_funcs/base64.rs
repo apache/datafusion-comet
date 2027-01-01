@@ -23,9 +23,11 @@ use arrow::array::{
 };
 use arrow::datatypes::DataType;
 use base64::prelude::BASE64_STANDARD;
-use base64::Engine;
+use base64::{encoded_len as base64_encoded_len, Engine};
 use datafusion::common::{exec_err, DataFusionError, ScalarValue};
 use datafusion::physical_plan::ColumnarValue;
+
+use crate::utils::{capped_string_capacity, INITIAL_STRING_CAPACITY};
 
 /// Spark `base64(bin)`: encodes a binary value as a padded base64 string.
 ///
@@ -47,16 +49,23 @@ pub fn spark_base64(args: &[ColumnarValue]) -> Result<ColumnarValue, DataFusionE
             DataType::Binary => Ok(ColumnarValue::Array(Arc::new(encode_array(
                 array.as_binary::<i32>(),
                 chunk,
-            )))),
+                INITIAL_STRING_CAPACITY,
+                i32::MAX_OFFSET,
+            )?))),
             DataType::LargeBinary => Ok(ColumnarValue::Array(Arc::new(encode_array(
                 array.as_binary::<i64>(),
                 chunk,
-            )))),
+                INITIAL_STRING_CAPACITY,
+                i32::MAX_OFFSET,
+            )?))),
             other => exec_err!("base64 expects a binary argument, got {other}"),
         },
         ColumnarValue::Scalar(ScalarValue::Binary(value))
         | ColumnarValue::Scalar(ScalarValue::LargeBinary(value)) => {
-            let encoded = value.as_ref().map(|bytes| encode(bytes, chunk));
+            let encoded = value
+                .as_ref()
+                .map(|bytes| encode(bytes, chunk))
+                .transpose()?;
             Ok(ColumnarValue::Scalar(ScalarValue::Utf8(encoded)))
         }
         ColumnarValue::Scalar(other) => {
@@ -70,78 +79,88 @@ const LINE_LEN: usize = 76;
 /// Panic message for the `fmt::Write` sinks used here; neither can actually fail.
 const INFALLIBLE_SINK: &str = "writing base64 to an in-memory buffer cannot fail";
 
-/// Length of the padded base64 encoding of `n` input bytes.
-fn base64_encoded_len(n: usize) -> usize {
-    n.div_ceil(3) * 4
-}
-
 /// Length after CRLF wrapping if `encoded_len` bytes are chunked at `LINE_LEN` chars per line.
-fn chunked_len(encoded_len: usize) -> usize {
+fn chunked_len(encoded_len: usize) -> Option<usize> {
     if encoded_len == 0 {
-        0
+        Some(0)
     } else {
-        encoded_len + ((encoded_len - 1) / LINE_LEN) * 2
+        encoded_len.checked_add(((encoded_len - 1) / LINE_LEN).checked_mul(2)?)
     }
 }
 
-/// Encodes `bytes` as base64 into `out`, wrapping at `LINE_LEN` when `chunk` is true.
-///
-/// `scratch` receives the unwrapped encoding from a single bulk `encode_string` call. Both
-/// `scratch` and `out` are owned by the caller and reused across rows, so encoding a batch performs
-/// no per-row heap allocation. Because `out` is a `fmt::Write` sink, the array path can pass the
-/// output builder directly and have the wrapped result land in its value buffer, rather than
-/// staging each row in a second buffer and copying it in.
-///
-/// An alternative is to skip `scratch` entirely and encode line-sized windows straight into `out`:
-/// MIME wrapping is aligned to base64's block structure, so 57 input bytes encode to exactly
-/// `LINE_LEN` chars with no padding, and only the final window can carry padding. That is correct
-/// and allocation-free, but measurably slower — the per-call overhead of many small `encode_string`
-/// calls exceeds the cost of one bulk encode plus the copy out. See the benchmark discussion on
-/// <https://github.com/apache/datafusion-comet/pull/4885>.
+fn encoded_len(n: usize, chunk: bool) -> Option<usize> {
+    let len = base64_encoded_len(n, true)?;
+    if chunk {
+        chunked_len(len)
+    } else {
+        Some(len)
+    }
+}
+
+// 57 input bytes make a complete MIME line without padding.
+const MIME_BLOCK_BYTES: usize = LINE_LEN / 4 * 3 * 128;
+
 fn encode_into<W: Write>(
     bytes: &[u8],
     chunk: bool,
     scratch: &mut String,
     out: &mut W,
 ) -> fmt::Result {
-    scratch.clear();
-    BASE64_STANDARD.encode_string(bytes, scratch);
-    if !chunk || scratch.len() <= LINE_LEN {
-        return out.write_str(scratch);
-    }
-    let mut offset = 0;
-    while offset < scratch.len() {
-        if offset > 0 {
+    for (block_index, block) in bytes.chunks(MIME_BLOCK_BYTES).enumerate() {
+        scratch.clear();
+        BASE64_STANDARD.encode_string(block, scratch);
+        if chunk && block_index != 0 {
             out.write_str("\r\n")?;
         }
-        let end = (offset + LINE_LEN).min(scratch.len());
-        out.write_str(&scratch[offset..end])?;
-        offset = end;
+        if !chunk || scratch.len() <= LINE_LEN {
+            out.write_str(scratch)?;
+            continue;
+        }
+        for offset in (0..scratch.len()).step_by(LINE_LEN) {
+            if offset != 0 {
+                out.write_str("\r\n")?;
+            }
+            out.write_str(&scratch[offset..(offset + LINE_LEN).min(scratch.len())])?;
+        }
     }
     Ok(())
 }
 
-/// O(1) upper bound on the total encoded length of `array`, for sizing the output value buffer.
+/// Computes an O(1) upper bound for the encoded output.
 ///
 /// Each row pads independently, so the encoded total is `sum ceil(len_i / 3) * 4`, which cannot be
 /// derived from the input's total byte count alone: N rows of one byte each encode to `4N`, not to
 /// `base64_encoded_len(N)`. Since `sum ceil(x_i) <= ceil(sum x_i) + (N - 1)`, adding `4 * (N - 1)`
 /// to the whole-input encoding turns the estimate into a true upper bound while staying O(1) — no
-/// pass over the offsets. It over-reserves by at most 4 bytes per row, which matters only for
-/// arrays of very short values, where the buffer is small in absolute terms anyway.
-fn encoded_capacity<O: OffsetSizeTrait>(array: &GenericBinaryArray<O>, chunk: bool) -> usize {
-    let encoded_total =
-        base64_encoded_len(array.value_data().len()) + 4 * array.len().saturating_sub(1);
-    if chunk {
-        chunked_len(encoded_total)
-    } else {
-        encoded_total
+/// pass over the offsets. Bytes hidden by null slots can make the bound looser.
+fn encoded_upper_bound<O: OffsetSizeTrait>(
+    array: &GenericBinaryArray<O>,
+    chunk: bool,
+) -> Option<usize> {
+    if array.null_count() == array.len() {
+        return Some(0);
     }
+
+    let offsets = array.value_offsets();
+    let visible_bytes = (offsets[array.len()] - offsets[0]).as_usize();
+    if visible_bytes == 0 {
+        return Some(0);
+    }
+    base64_encoded_len(visible_bytes, true)
+        .and_then(|len| len.checked_add(array.len().saturating_sub(1).checked_mul(4)?))
+        .and_then(|len| if chunk { chunked_len(len) } else { Some(len) })
 }
 
-fn encode_array<O: OffsetSizeTrait>(array: &GenericBinaryArray<O>, chunk: bool) -> StringArray {
-    let mut builder =
-        GenericStringBuilder::<i32>::with_capacity(array.len(), encoded_capacity(array, chunk));
+fn encode_array<O: OffsetSizeTrait>(
+    array: &GenericBinaryArray<O>,
+    chunk: bool,
+    cap: usize,
+    offset_limit: usize,
+) -> Result<StringArray, DataFusionError> {
+    let bound = encoded_upper_bound(array, chunk);
+    let needs_offset_checks = bound.is_none_or(|len| len > offset_limit);
+    let capacity = capped_string_capacity(bound, cap.min(offset_limit));
+    let mut builder = GenericStringBuilder::<i32>::with_capacity(array.len(), capacity);
     // Reused across rows, so a batch pays no per-row allocation.
     let mut scratch = String::new();
     for i in 0..array.len() {
@@ -149,24 +168,41 @@ fn encode_array<O: OffsetSizeTrait>(array: &GenericBinaryArray<O>, chunk: bool) 
             builder.append_null();
             continue;
         }
-        encode_into(array.value(i), chunk, &mut scratch, &mut builder).expect(INFALLIBLE_SINK);
+        let bytes = array.value(i);
+        if needs_offset_checks {
+            let remaining = offset_limit - builder.values_slice().len();
+            if encoded_len(bytes.len(), chunk).is_none_or(|len| len > remaining) {
+                return exec_err!(
+                    "base64 batch output exceeds {offset_limit} bytes. Reduce spark.comet.batchSize"
+                );
+            }
+        }
+        encode_into(bytes, chunk, &mut scratch, &mut builder).expect(INFALLIBLE_SINK);
         // Finalizes the value written through `fmt::Write` above.
         builder.append_value("");
     }
-    builder.finish()
+    Ok(builder.finish())
 }
 
-fn encode(bytes: &[u8], chunk: bool) -> String {
+fn encode(bytes: &[u8], chunk: bool) -> Result<String, DataFusionError> {
+    let Some(len) = encoded_len(bytes.len(), chunk).filter(|&len| len <= i32::MAX_OFFSET) else {
+        return exec_err!("base64 value cannot fit in a Utf8 field");
+    };
     let mut scratch = String::new();
-    let mut out = String::new();
+    let mut out = String::with_capacity(len.min(INITIAL_STRING_CAPACITY));
     encode_into(bytes, chunk, &mut scratch, &mut out).expect(INFALLIBLE_SINK);
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use arrow::array::{BinaryArray, LargeBinaryArray};
+    use arrow::buffer::{Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
+
+    fn encode(bytes: &[u8], chunk: bool) -> String {
+        super::encode(bytes, chunk).unwrap()
+    }
 
     #[test]
     fn unchunked_is_a_single_line() {
@@ -230,7 +266,7 @@ mod tests {
     }
 
     #[test]
-    fn encoded_capacity_is_an_upper_bound() {
+    fn estimate_is_an_upper_bound() {
         // Regression test for the capacity estimate: rows pad independently, so an estimate
         // derived from the summed input bytes alone under-reserves by ~3x for many tiny rows.
         let shapes: Vec<Vec<usize>> = vec![
@@ -250,7 +286,7 @@ mod tests {
                 let actual: usize = (0..input.len())
                     .map(|i| encode(input.value(i), chunk).len())
                     .sum();
-                let estimated = encoded_capacity(&input, chunk);
+                let estimated = encoded_upper_bound(&input, chunk).unwrap();
                 assert!(
                     estimated >= actual,
                     "shape {shape:?}, chunk={chunk}: estimate {estimated} < actual {actual}"
@@ -266,7 +302,8 @@ mod tests {
         let values: Vec<Option<&[u8]>> = (0..100).map(|_| Some(&b"a"[..])).collect();
         let input = BinaryArray::from(values);
         for chunk in [false, true] {
-            let out = encode_array(&input, chunk);
+            let out =
+                encode_array(&input, chunk, INITIAL_STRING_CAPACITY, i32::MAX_OFFSET).unwrap();
             assert_eq!(out.len(), 100);
             for i in 0..out.len() {
                 assert_eq!(out.value(i), "YQ==");
@@ -288,7 +325,7 @@ mod tests {
             None,
             Some(&c120[..]), // wraps twice
         ]);
-        let out = encode_array(&input, true);
+        let out = encode_array(&input, true, INITIAL_STRING_CAPACITY, i32::MAX_OFFSET).unwrap();
         assert_eq!(out.len(), 6);
         assert_eq!(out.value(0), "");
         assert!(out.is_null(1));
@@ -302,10 +339,116 @@ mod tests {
     fn encode_array_large_binary_unchunked() {
         // Exercises the LargeBinaryArray (i64 offsets) instantiation of the generic.
         let input = LargeBinaryArray::from(vec![None, Some(&b"abc"[..]), Some(&b"hi!"[..])]);
-        let out = encode_array(&input, false);
+        let out = encode_array(&input, false, INITIAL_STRING_CAPACITY, i32::MAX_OFFSET).unwrap();
         assert_eq!(out.len(), 3);
         assert!(out.is_null(0));
         assert_eq!(out.value(1), "YWJj");
         assert_eq!(out.value(2), BASE64_STANDARD.encode(b"hi!"));
+    }
+
+    #[test]
+    fn scalar_binary_and_large_binary_preserve_mime_wrapping_and_nulls() {
+        let bytes = vec![b'a'; 58];
+        for chunk in [false, true] {
+            let flag = ColumnarValue::Scalar(ScalarValue::Boolean(Some(chunk)));
+            for value in [
+                ScalarValue::Binary(Some(bytes.clone())),
+                ScalarValue::LargeBinary(Some(bytes.clone())),
+                ScalarValue::Binary(None),
+                ScalarValue::LargeBinary(None),
+            ] {
+                let expected = (!value.is_null()).then(|| encode(&bytes, chunk));
+                let args = [ColumnarValue::Scalar(value), flag.clone()];
+                assert!(matches!(
+                    spark_base64(&args).unwrap(),
+                    ColumnarValue::Scalar(ScalarValue::Utf8(actual)) if actual == expected
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn overflowing_estimate_uses_the_initial_cap() {
+        assert_eq!(capped_string_capacity(encoded_len(usize::MAX, true), 8), 8);
+        assert_eq!(chunked_len(usize::MAX), None);
+    }
+
+    #[test]
+    fn block_boundaries_preserve_wrapping_and_padding() {
+        let bytes = vec![b'a'; 2 * MIME_BLOCK_BYTES + 1];
+        let unwrapped = BASE64_STANDARD.encode(&bytes);
+        let wrapped = (0..unwrapped.len())
+            .step_by(LINE_LEN)
+            .map(|offset| &unwrapped[offset..(offset + LINE_LEN).min(unwrapped.len())])
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        assert_eq!(encode(&bytes, false), unwrapped);
+        assert_eq!(encode(&bytes, true), wrapped);
+    }
+
+    fn assert_visible_output_size<O: OffsetSizeTrait>() {
+        let offsets = OffsetBuffer::new(ScalarBuffer::from(vec![
+            O::usize_as(0),
+            O::usize_as(99),
+            O::usize_as(102),
+            O::usize_as(201),
+        ]));
+        let input = GenericBinaryArray::<O>::new(
+            offsets,
+            Buffer::from(vec![b'a'; 201]),
+            Some(NullBuffer::from(vec![false, true, false])),
+        );
+        for chunk in [false, true] {
+            let out = encode_array(&input, chunk, 4, i32::MAX_OFFSET).unwrap();
+            assert_eq!(out, StringArray::from(vec![None, Some("YWFh"), None]));
+            let slice = input.slice(1, 1);
+            assert_eq!(
+                encode_array(&slice, chunk, 4, i32::MAX_OFFSET).unwrap(),
+                StringArray::from(vec!["YWFh"])
+            );
+            for null_slice in [input.slice(0, 1), input.slice(0, 0)] {
+                let out = encode_array(&null_slice, chunk, 0, i32::MAX_OFFSET).unwrap();
+                assert_eq!(out.len(), null_slice.len());
+                assert_eq!(out.null_count(), null_slice.len());
+                assert!(out.value_data().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn null_spans_and_slices_do_not_count_hidden_bytes() {
+        assert_visible_output_size::<i32>();
+        assert_visible_output_size::<i64>();
+    }
+
+    #[test]
+    fn array_grows_past_the_initial_cap() {
+        let input = BinaryArray::from(vec![[b'a'; 58].as_slice(); 2]);
+        let out = encode_array(&input, true, 8, i32::MAX_OFFSET).unwrap();
+        assert_eq!(out, StringArray::from(vec![encode(&[b'a'; 58], true); 2]));
+        let bytes = out.value_data().len();
+        assert!((bytes..=2 * bytes).contains(&out.values().capacity()));
+    }
+
+    #[test]
+    fn array_checks_the_remaining_offset_budget_including_mime_wrapping() {
+        fn check<O: OffsetSizeTrait>() {
+            let value = [b'x'; 58];
+            let input = GenericBinaryArray::<O>::from_iter([
+                Some(value.as_slice()),
+                None,
+                Some(value.as_slice()),
+            ]);
+            for (chunk, row_bytes) in [(false, 80), (true, 82)] {
+                let limit = 2 * row_bytes;
+                let output = encode_array(&input, chunk, 4, limit).unwrap();
+                assert_eq!(output.values().len(), limit);
+                assert!(output.is_null(1));
+                let error = encode_array(&input, chunk, 4, limit - 1).unwrap_err();
+                assert!(error.to_string().contains("base64 batch output exceeds"));
+            }
+        }
+        check::<i32>();
+        check::<i64>();
     }
 }
