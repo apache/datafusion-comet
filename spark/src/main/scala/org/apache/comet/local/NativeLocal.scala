@@ -47,6 +47,7 @@ private[local] class NativeLocal extends NativeBase {
       memoryPoolType: String,
       memoryLimit: Long,
       offHeapSize: Long,
+      acquireChunkSize: Long,
       taskAttemptId: Long,
       taskCpus: Long,
       readAheadBytes: Long): Long

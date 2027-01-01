@@ -154,6 +154,7 @@ class CometExecIterator(
       memoryConfig.memoryPoolType,
       memoryConfig.memoryLimit,
       memoryConfig.offHeapSize,
+      memoryConfig.acquireChunkSize,
       taskAttemptId,
       taskCPUs,
       keyUnwrapper,
@@ -852,17 +853,18 @@ object CometExecIterator extends Logging {
    *
    * The footprint is the memory Comet holds outside the JVM heap that Spark does not account for,
    * `allocated + jvmArrow.allocatedByJvm - reserved`, plus `sparkOffHeapUsed`, everything in use
-   * in Spark's off-heap pool, which includes Comet's reservations as well as Spark's own off-heap
-   * execution and storage memory. The JVM's Arrow memory is added before the reservations are
-   * subtracted, because a native operator that holds on to a batch the JVM allocated, such as a
-   * sort buffering its input, reserves it: those bytes are in `reserved` and in the JVM figure
-   * but not in `allocated`, and are counted once. Neither `reserved` nor `sparkOffHeapUsed`
-   * includes memory that a pool recorded beyond what Spark granted it, so that memory is counted
-   * as untracked; see [[Native.getMemoryUsage]]. Comparing the sum rather than the untracked part
-   * against the overhead alone counts the part of `spark.memory.offHeap.size` that nothing has
-   * acquired at that moment, which untracked memory can occupy until Spark hands it out. The
-   * limit also has to hold the JVM's own non-heap memory, so by the time the footprint exceeds it
-   * the executor has likely outgrown its container.
+   * in Spark's off-heap pool, which includes Comet's reservations (and any unused chunks kept
+   * when `spark.comet.exec.memoryPool.acquireChunkSize` is above 0) as well as Spark's own
+   * off-heap execution and storage memory. The JVM's Arrow memory is added before the
+   * reservations are subtracted, because a native operator that holds on to a batch the JVM
+   * allocated, such as a sort buffering its input, reserves it: those bytes are in `reserved` and
+   * in the JVM figure but not in `allocated`, and are counted once. Neither `reserved` nor
+   * `sparkOffHeapUsed` includes memory that a pool recorded beyond what Spark granted it, so that
+   * memory is counted as untracked; see [[Native.getMemoryUsage]]. Comparing the sum rather than
+   * the untracked part against the overhead alone counts the part of `spark.memory.offHeap.size`
+   * that nothing has acquired at that moment, which untracked memory can occupy until Spark hands
+   * it out. The limit also has to hold the JVM's own non-heap memory, so by the time the
+   * footprint exceeds it the executor has likely outgrown its container.
    */
   def nativeMemoryLimitWarning(
       usage: Array[Long],
@@ -942,18 +944,25 @@ object CometExecIterator extends Logging {
       val memoryFraction = CometConf.COMET_OFFHEAP_MEMORY_POOL_FRACTION.get()
       val memoryLimit = (offHeapSize * memoryFraction).toLong
       val memoryPoolType = COMET_OFFHEAP_MEMORY_POOL_TYPE.get()
+      val acquireChunkSize = CometConf.COMET_OFFHEAP_MEMORY_POOL_ACQUIRE_CHUNK_SIZE.get()
       logDebug(
         s"memoryPoolType=$memoryPoolType, " +
           s"offHeapSize=${toMB(offHeapSize)}, " +
           s"memoryFraction=$memoryFraction, " +
-          s"memoryLimit=${toMB(memoryLimit)}")
-      MemoryConfig(offHeapMode, memoryPoolType, memoryLimit, offHeapSize)
+          s"memoryLimit=${toMB(memoryLimit)}, " +
+          s"acquireChunkSize=$acquireChunkSize")
+      MemoryConfig(offHeapMode, memoryPoolType, memoryLimit, offHeapSize, acquireChunkSize)
     } else {
       // On-heap mode exists only so that the Spark SQL tests can run against Comet without
       // changing Spark's memory configuration, and native memory cannot be charged to Spark's
       // on-heap pool, so nothing is accounted. See the memory management contributor guide.
       logDebug("on-heap mode: native memory is unbounded and unaccounted")
-      MemoryConfig(offHeapMode, memoryPoolType = "unbounded", memoryLimit = 0, offHeapSize = 0)
+      MemoryConfig(
+        offHeapMode,
+        memoryPoolType = "unbounded",
+        memoryLimit = 0,
+        offHeapSize = 0,
+        acquireChunkSize = 0)
     }
   }
 
@@ -1036,4 +1045,5 @@ case class MemoryConfig(
     offHeapMode: Boolean,
     memoryPoolType: String,
     memoryLimit: Long,
-    offHeapSize: Long)
+    offHeapSize: Long,
+    acquireChunkSize: Long)

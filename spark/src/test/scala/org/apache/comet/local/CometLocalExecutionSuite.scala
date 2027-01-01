@@ -539,6 +539,7 @@ object CometLocalExecutionSuite {
       memory.memoryPoolType,
       memory.memoryLimit,
       memory.offHeapSize,
+      memory.acquireChunkSize,
       context.taskAttemptId(),
       1L,
       Long.MaxValue)
