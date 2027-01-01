@@ -150,9 +150,12 @@ fn worker_panic_is_an_error_not_successful_eof() {
         runtime.handle(),
     )
     .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // The panic hook runs before the panic can be caught and sent to the reader.
+    // Formatting its captured backtrace can take seconds on a loaded machine.
+    // This deadline only guards against a hang.
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        assert!(Instant::now() < deadline);
+        assert!(Instant::now() < deadline, "the worker panic never arrived");
         match query.poll(Duration::from_millis(20)) {
             Err(error) => {
                 assert!(error.to_string().contains("panic"));
