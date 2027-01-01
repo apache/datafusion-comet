@@ -22,6 +22,7 @@
 -- https://github.com/apache/spark/blob/v4.0.0/sql/catalyst/src/test/scala/org/apache/spark/sql/catalyst/expressions/ComplexTypeSuite.scala#L525-L618
 
 -- ConfigMatrix: parquet.enable.dictionary=false,true
+-- ConfigMatrix: spark.comet.expression.StringToMap.allowIncompatible=false,true
 
 statement
 CREATE TABLE test_str_to_map(

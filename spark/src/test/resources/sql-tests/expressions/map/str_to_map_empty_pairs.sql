@@ -25,7 +25,7 @@ SELECT str_to_map('a:1,,b:2')
 query
 SELECT str_to_map('a:1,b:2,')
 
-query expect_error(DUPLICATED_MAP_KEY)
+query expect_error_class(DUPLICATED_MAP_KEY)
 SELECT str_to_map(',')
 
 statement
