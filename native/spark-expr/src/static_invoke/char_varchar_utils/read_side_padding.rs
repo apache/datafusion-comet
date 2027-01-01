@@ -21,6 +21,7 @@ use arrow::array::cast::as_dictionary_array;
 use arrow::array::types::Int32Type;
 use arrow::array::{make_array, new_null_array, Array, AsArray, DictionaryArray};
 use arrow::array::{ArrayRef, OffsetSizeTrait};
+use arrow::buffer::NullBuffer;
 use arrow::datatypes::DataType;
 use datafusion::common::{cast::as_generic_string_array, DataFusionError, ScalarValue};
 use datafusion::physical_plan::ColumnarValue;
@@ -246,6 +247,7 @@ fn spark_read_side_padding_internal<T: OffsetSizeTrait>(
         string_array.iter(),
         Padder::new(pad_string, string_array.is_ascii(), truncate, is_left_pad),
         string_array.len() - string_array.null_count(),
+        string_array.nulls(),
         Some(
             (string_array.value_offsets()[string_array.len()] - string_array.value_offsets()[0])
                 .as_usize(),
@@ -274,6 +276,7 @@ fn spark_read_side_padding_scalar<T: OffsetSizeTrait>(
             is_left_pad,
         ),
         value.map_or(0, |_| num_rows.unwrap_or(1)),
+        None,
         value.map_or(0, str::len).checked_mul(num_rows.unwrap_or(1)),
         pad_type.clone(),
     )?;
@@ -290,6 +293,7 @@ fn pad_strings<'a, T: OffsetSizeTrait, I: ExactSizeIterator<Item = Option<&'a st
     strings: I,
     padder: Padder<'_>,
     live_rows: usize,
+    string_nulls: Option<&NullBuffer>,
     input_bytes: Option<usize>,
     pad_type: ColumnarValue,
 ) -> Result<ArrayRef, DataFusionError> {
@@ -303,17 +307,35 @@ fn pad_strings<'a, T: OffsetSizeTrait, I: ExactSizeIterator<Item = Option<&'a st
                 total_length = total_length.saturating_add(length);
                 max_length = max_length.max(length);
             };
-            if lengths.null_count() == 0 {
-                lengths.values().iter().copied().for_each(&mut add_length);
-            } else {
-                lengths.iter().flatten().for_each(add_length);
+            let lengths_have_nulls = lengths.null_count() != 0;
+            if live_rows != 0 {
+                if let Some(nulls) = string_nulls.filter(|nulls| nulls.null_count() != 0) {
+                    let values = lengths.values();
+                    for i in nulls.valid_indices() {
+                        let Some(&length) = values.get(i) else {
+                            break;
+                        };
+                        if !lengths_have_nulls || lengths.is_valid(i) {
+                            add_length(length);
+                        }
+                    }
+                } else if lengths_have_nulls {
+                    lengths
+                        .iter()
+                        .take(strings.len())
+                        .flatten()
+                        .for_each(add_length);
+                } else {
+                    lengths.values()[..lengths.len().min(strings.len())]
+                        .iter()
+                        .copied()
+                        .for_each(add_length);
+                }
             }
-            let target = total_length.min(live_rows.saturating_mul(max_length));
-            let mut bound = padder.capacity(input_bytes, Some(target));
-            // A large bound can come from lengths paired with null strings or from bytes in
-            // rows that will produce null or empty values.
+            let mut bound = padder.capacity(input_bytes, Some(total_length));
+            // The input byte span can include bytes from rows that produce null or empty values.
             if bound.is_none_or(|bytes| bytes > INITIAL_STRING_CAPACITY)
-                && (live_rows < strings.len() || lengths.null_count() != 0 || !padder.truncate)
+                && (live_rows < strings.len() || lengths_have_nulls || !padder.truncate)
             {
                 total_length = 0;
                 max_length = 0;
@@ -660,19 +682,22 @@ mod tests {
 
     #[test]
     fn padding_estimate_ignores_large_lengths_on_null_strings() {
-        let input = StringArray::from(vec![Some("x"), None]);
-        for truncate in [true, false] {
-            let output = pad(
-                &input,
-                truncate,
-                len_array(&[Some(1), Some(10_000_000)]),
-                "🙂",
-                false,
-            )
-            .unwrap();
-            let output = output.as_string::<i32>();
-            assert_eq!(output, &input);
-            assert!(output.values().capacity() <= 64);
+        let input = StringArray::from(vec![Some("prefix"), Some("x"), None, Some("y")]);
+        for large_length in [1 << 20, 1 << 21, 10_000_000] {
+            for truncate in [true, false] {
+                for lengths in [
+                    vec![Some(1), Some(large_length)],
+                    vec![Some(1), Some(large_length), None],
+                ] {
+                    let input = input.slice(1, lengths.len());
+                    let output = pad(&input, truncate, len_array(&lengths), "🙂", false).unwrap();
+                    let output = output.as_string::<i32>();
+                    assert_eq!(output.value(0), "x");
+                    assert_eq!(output.null_count(), lengths.len() - 1);
+                    assert_eq!(output.values().len(), 1);
+                    assert!(output.values().capacity() <= 64);
+                }
+            }
         }
     }
 
