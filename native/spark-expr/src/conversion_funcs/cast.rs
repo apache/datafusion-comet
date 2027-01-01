@@ -39,7 +39,8 @@ use crate::conversion_funcs::temporal::{
 };
 use crate::conversion_funcs::utils::spark_cast_postprocess;
 use crate::utils::{
-    array_with_timezone, cast_timestamp_to_ntz, checked_output_size, timestamp_ntz_to_timestamp,
+    array_with_timezone, capped_string_capacity, cast_timestamp_to_ntz, timestamp_ntz_to_timestamp,
+    INITIAL_STRING_CAPACITY,
 };
 use crate::EvalMode::Legacy;
 use crate::{cast_whole_num_to_binary, BinaryOutputStyle};
@@ -64,8 +65,8 @@ use arrow::{
     record_batch::RecordBatch,
     util::display::FormatOptions,
 };
+use base64::display::Base64Display;
 use base64::prelude::BASE64_STANDARD_NO_PAD;
-use base64::Engine;
 use datafusion::common::{internal_err, DataFusionError, Result as DataFusionResult, ScalarValue};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::ColumnarValue;
@@ -922,64 +923,6 @@ fn write_bracketed<W: Write>(
     out.write_char(']')
 }
 
-struct StringOutputSize {
-    size: Option<usize>,
-    limit: usize,
-}
-
-impl Write for StringOutputSize {
-    fn write_str(&mut self, value: &str) -> std::fmt::Result {
-        self.add(Some(value.len()))
-    }
-}
-
-impl StringOutputSize {
-    fn add(&mut self, bytes: Option<usize>) -> std::fmt::Result {
-        self.size = self.size.and_then(|n| n.checked_add(bytes?));
-        match self.size {
-            Some(n) if n <= self.limit => Ok(()),
-            _ => Err(std::fmt::Error),
-        }
-    }
-}
-
-fn binary_string_output_size<O: OffsetSizeTrait>(
-    input: &GenericByteArray<GenericBinaryType<O>>,
-    style: Option<BinaryOutputStyle>,
-    limit: usize,
-) -> DataFusionResult<usize> {
-    let mut size = StringOutputSize {
-        size: Some(0),
-        limit,
-    };
-    for value in input.iter().flatten() {
-        let result = match style {
-            None | Some(BinaryOutputStyle::Utf8) => write_utf8_spark_lossy(value, &mut size),
-            Some(BinaryOutputStyle::Basic) => write_bracketed(&mut size, value, ", ", write_i8),
-            Some(BinaryOutputStyle::Base64) => {
-                size.add((value.len() / 3).checked_mul(4).and_then(|n| {
-                    n.checked_add(if value.len() % 3 == 0 {
-                        0
-                    } else {
-                        value.len() % 3 + 1
-                    })
-                }))
-            }
-            Some(BinaryOutputStyle::Hex) => size.add(value.len().checked_mul(2)),
-            Some(BinaryOutputStyle::HexDiscrete) => size.add(
-                value
-                    .len()
-                    .checked_mul(3)
-                    .and_then(|n| n.checked_add(if value.is_empty() { 2 } else { 1 })),
-            ),
-        };
-        if result.is_err() {
-            break;
-        }
-    }
-    checked_output_size("binary-to-string cast", size.size, limit)
-}
-
 /// Casts a binary array to a string array. Without a binary output style, or with the `UTF8`
 /// style, the bytes are decoded the way the JVM's `new String(bytes, UTF_8)` does, replacing each
 /// ill-formed sequence with U+FFFD. Spark's `Cast` keeps the bytes, so the strings match what
@@ -995,19 +938,6 @@ fn binary_string_output_size<O: OffsetSizeTrait>(
 fn cast_binary_to_string<O: OffsetSizeTrait>(
     array: &dyn Array,
     spark_cast_options: &SparkCastOptions,
-) -> Result<ArrayRef, ArrowError> {
-    let limit = if O::IS_LARGE {
-        i64::MAX as usize
-    } else {
-        i32::MAX as usize
-    };
-    cast_binary_to_string_with_limit::<O>(array, spark_cast_options, limit)
-}
-
-fn cast_binary_to_string_with_limit<O: OffsetSizeTrait>(
-    array: &dyn Array,
-    spark_cast_options: &SparkCastOptions,
-    limit: usize,
 ) -> Result<ArrayRef, ArrowError> {
     let input = array
         .as_any()
@@ -1045,14 +975,10 @@ fn cast_binary_to_string_with_limit<O: OffsetSizeTrait>(
         match std::str::from_utf8(&data[start..end]) {
             Ok(valid) => {
                 // An offset splits a code point only if it points at a continuation byte.
-                // The span check only matters for the smaller limits injected by tests;
-                // production binary offsets already enforce the corresponding string limit.
-                if end - start <= limit
-                    && offsets.iter().all(|offset| {
-                        let offset = offset.as_usize();
-                        offset == end || !matches!(data[offset], 0x80..=0xBF)
-                    })
-                {
+                if offsets.iter().all(|offset| {
+                    let offset = offset.as_usize();
+                    offset == end || !matches!(data[offset], 0x80..=0xBF)
+                }) {
                     // Reuse a buffer only when the reader owns it and the rows fill at least
                     // half of its allocation. A slice of a large array shares the whole
                     // allocation, and memory accounting such as a sort's charges all of it to
@@ -1099,40 +1025,30 @@ fn cast_binary_to_string_with_limit<O: OffsetSizeTrait>(
     }
 
     let style = spark_cast_options.binary_output_style;
-    let upper = match style {
-        None | Some(BinaryOutputStyle::Utf8) => live_bytes.checked_mul(3),
+    let estimate = match style {
+        None | Some(BinaryOutputStyle::Utf8) => {
+            if checked {
+                let prefix = valid_prefix.len();
+                live_bytes
+                    .saturating_sub(prefix)
+                    .checked_mul(3)
+                    .and_then(|suffix| prefix.checked_add(suffix))
+            } else {
+                Some(live_bytes)
+            }
+        }
         Some(BinaryOutputStyle::Basic) => live_bytes
             .checked_mul(6)
             .and_then(|n| n.checked_add(num_rows.checked_mul(2)?)),
-        Some(BinaryOutputStyle::Base64) => live_bytes
-            .div_ceil(3)
-            .checked_mul(4)
+        Some(BinaryOutputStyle::Base64) => base64::encoded_len(live_bytes, true)
             .and_then(|n| n.checked_add(num_rows.saturating_sub(1).checked_mul(4)?)),
         Some(BinaryOutputStyle::Hex) => live_bytes.checked_mul(2),
         Some(BinaryOutputStyle::HexDiscrete) => live_bytes
             .checked_mul(3)
             .and_then(|n| n.checked_add(num_rows.checked_mul(2)?)),
     };
-    let capacity = if let Some(upper) = upper.filter(|&n| n <= limit) {
-        // Keep the existing tight reservation for a mostly valid UTF-8 batch. The separate
-        // upper bound also covers rows whose offsets split a code point in the valid prefix.
-        if utf8_style {
-            if checked {
-                valid_prefix.len() + 3 * live_bytes.saturating_sub(valid_prefix.len())
-            } else {
-                live_bytes
-            }
-        } else {
-            upper
-        }
-    } else {
-        binary_string_output_size(input, style, limit)
-            .map_err(|e| ArrowError::ComputeError(e.to_string()))?
-    };
-
+    let capacity = capped_string_capacity(estimate, INITIAL_STRING_CAPACITY);
     let mut builder = GenericStringBuilder::<O>::with_capacity(num_rows, capacity);
-    // Base64 is the only style that cannot encode straight into the builder.
-    let mut base64_buffer = String::new();
     for (value, range) in input.iter().zip(offsets.windows(2)) {
         let Some(value) = value else {
             // The previous iteration always finalized its row with `append_value("")`, so no
@@ -1173,9 +1089,11 @@ fn cast_binary_to_string_with_limit<O: OffsetSizeTrait>(
             }
             Some(BinaryOutputStyle::Basic) => write_bracketed(&mut builder, value, ", ", write_i8),
             Some(BinaryOutputStyle::Base64) => {
-                base64_buffer.clear();
-                BASE64_STANDARD_NO_PAD.encode_string(value, &mut base64_buffer);
-                builder.write_str(&base64_buffer)
+                write!(
+                    &mut builder,
+                    "{}",
+                    Base64Display::new(value, &BASE64_STANDARD_NO_PAD)
+                )
             }
             Some(BinaryOutputStyle::Hex) => value
                 .iter()
@@ -1219,66 +1137,19 @@ mod tests {
     use arrow::datatypes::{Field, Fields, Int32Type, TimestampMicrosecondType};
     use datafusion_comet_common::decode_utf8_spark_lossy;
 
-    fn check_binary_cast_limits<O: OffsetSizeTrait>() {
-        let input = GenericByteArray::<GenericBinaryType<O>>::from(vec![
-            Some(&[0xff, 0x80][..]),
-            None,
-            Some(&b"a"[..]),
-            Some(&b""[..]),
-        ]);
-        for style in [
-            None,
-            Some(BinaryOutputStyle::Utf8),
-            Some(BinaryOutputStyle::Basic),
-            Some(BinaryOutputStyle::Base64),
-            Some(BinaryOutputStyle::Hex),
-            Some(BinaryOutputStyle::HexDiscrete),
-        ] {
-            let mut options = SparkCastOptions::new(EvalMode::Legacy, "UTC");
-            options.binary_output_style = style;
-            let expected = cast_binary_to_string::<O>(&input, &options).unwrap();
-            let size = expected.as_string::<O>().value_data().len();
-            let error =
-                cast_binary_to_string_with_limit::<O>(&input, &options, size - 1).unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains("binary-to-string cast output size"),
-                "{error}"
-            );
-            assert!(error.to_string().contains("reduce spark.comet.batchSize"));
-            let actual = cast_binary_to_string_with_limit::<O>(&input, &options, size).unwrap();
-            assert_eq!(actual.as_ref(), expected.as_ref());
-        }
-    }
-
     #[test]
-    fn binary_cast_checks_each_style_at_the_exact_batch_limit() {
-        check_binary_cast_limits::<i32>();
-        check_binary_cast_limits::<i64>();
-        let mut size = StringOutputSize {
-            size: Some(usize::MAX),
-            limit: usize::MAX,
-        };
-        assert!(size.write_str("a").is_err());
-        assert_eq!(size.size, None);
-    }
-
-    #[test]
-    fn binary_cast_limit_handles_surrogates_and_split_code_points() {
+    fn binary_cast_handles_surrogates_and_split_code_points() {
         let options = SparkCastOptions::new(EvalMode::Legacy, "UTC");
         let input = BinaryArray::from(vec![&[0xed, 0xa0, 0x80][..]]);
-        let out = cast_binary_to_string_with_limit::<i32>(&input, &options, 3).unwrap();
+        let out = cast_binary_to_string::<i32>(&input, &options).unwrap();
         assert_eq!(out.as_string::<i32>().value(0), "\u{fffd}");
-        assert!(cast_binary_to_string_with_limit::<i32>(&input, &options, 2).is_err());
         // The whole buffer validates, but each row needs a replacement character.
         let input = BinaryArray::new(
             OffsetBuffer::new(vec![0, 1, 2].into()),
             Buffer::from("é".as_bytes()),
             None,
         );
-        assert!(cast_binary_to_string_with_limit::<i32>(&input, &options, 5).is_err());
-        let out = cast_binary_to_string_with_limit::<i32>(&input, &options, 6).unwrap();
+        let out = cast_binary_to_string::<i32>(&input, &options).unwrap();
         assert_eq!(
             out.as_string::<i32>(),
             &StringArray::from(vec!["\u{fffd}", "\u{fffd}"])
@@ -1286,7 +1157,7 @@ mod tests {
     }
 
     #[test]
-    fn binary_cast_limit_ignores_hidden_bytes_and_counts_base64_per_row() {
+    fn binary_cast_ignores_hidden_bytes_for_all_styles() {
         let input = BinaryArray::new(
             OffsetBuffer::new(vec![0, 64, 65, 66].into()),
             Buffer::from(vec![b'a'; 66]),
@@ -1304,13 +1175,11 @@ mod tests {
             options.binary_output_style = style;
             let visible = input.slice(1, 2);
             let expected = cast_binary_to_string::<i32>(&visible, &options).unwrap();
-            let size = expected.as_string::<i32>().value_data().len();
-            let out = cast_binary_to_string_with_limit::<i32>(&input, &options, size).unwrap();
+            let out = cast_binary_to_string::<i32>(&input, &options).unwrap();
             assert!(out.is_null(0));
             assert_eq!(out.slice(1, 2).as_ref(), expected.as_ref());
-            assert!(cast_binary_to_string_with_limit::<i32>(&input, &options, size - 1).is_err());
             for null in [input.slice(0, 1), input.slice(0, 0)] {
-                let out = cast_binary_to_string_with_limit::<i32>(&null, &options, 0).unwrap();
+                let out = cast_binary_to_string::<i32>(&null, &options).unwrap();
                 assert!(out.as_string::<i32>().value_data().is_empty());
             }
         }
@@ -1431,7 +1300,7 @@ mod tests {
     }
 
     #[test]
-    fn utf8_cast_checks_decoded_row_lengths_against_offset_limit() {
+    fn utf8_cast_decodes_each_row_independently() {
         // C2 A2 spans two rows, each requiring a replacement. The surrogate in
         // the last row decodes to one replacement, for nine bytes in total.
         let input = BinaryArray::from_opt_vec(vec![
@@ -1441,7 +1310,7 @@ mod tests {
             Some(&[0xED, 0xA0, 0x80]),
         ]);
         let options = SparkCastOptions::new(EvalMode::Legacy, "UTC");
-        let output = cast_binary_to_string_with_limit::<i32>(&input, &options, 9).unwrap();
+        let output = cast_binary_to_string::<i32>(&input, &options).unwrap();
         assert_eq!(
             output.as_string::<i32>(),
             &StringArray::from(vec![
@@ -1451,11 +1320,6 @@ mod tests {
                 Some("\u{fffd}"),
             ])
         );
-        let error = cast_binary_to_string_with_limit::<i32>(&input, &options, 8).unwrap_err();
-        assert!(matches!(
-            error,
-            ArrowError::ComputeError(message) if message.contains("binary-to-string cast output size")
-        ));
     }
 
     #[test]
@@ -1674,7 +1538,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cast_binary_to_string_null_prefix_does_not_double_capacity() {
+    fn test_cast_binary_to_string_null_prefix_retains_a_small_buffer() {
         use arrow::buffer::{Buffer, NullBuffer};
 
         let mut bytes = vec![b'a'; 8195];
@@ -1690,7 +1554,7 @@ mod tests {
         assert!(strings.is_null(0));
         assert_eq!(strings.value(1), format!("{}\u{fffd}", "a".repeat(8191)));
         assert_eq!(strings.values().len(), 8194);
-        assert!(strings.values().capacity() < 8194 + 128);
+        assert!(strings.values().capacity() <= 9 * 1024);
     }
 
     #[test]

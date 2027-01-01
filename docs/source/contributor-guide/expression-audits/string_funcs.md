@@ -135,7 +135,40 @@
 
 ## lpad
 
-- Performance (tuned 2026-12-01): conservative byte bounds with an exact preflight only near the offset limit, a saturating length sum, and direct write loops. Long UTF-8 padding with sparse nulls takes 61.9% less time than main snapshot `1c0eb0b8`. [PR #7746](https://github.com/apache/datafusion-comet/pull/7746) records the full `native/spark-expr/benches/padding.rs` benchmark matrix.
+- Allocation ([PR #7746](https://github.com/apache/datafusion-comet/pull/7746)). String padding, Base64, `randstr`, and binary-to-string casts that build strings cap their initial values-buffer reservation at 8 MiB. They reserve row metadata by row count and grow the values buffer as they write. Padding also reuses bounded chunks of its pattern. Buffer growth can still fail to allocate memory. If Arrow reaches an offset overflow, Comet's JNI execution path turns the panic into a task failure.
+
+  Benchmarks used Apple arm64, macOS 27.2.1, Rust 1.97.1, Arrow 60.1.0, DataFusion 56.0.0, and the Cargo release profile with thin LTO. Each batch contains 8,192 rows. The main column uses the kernel sources from `1c0eb0b8` with the same lockfile and harness. The PR baseline uses `e85e22ca`. Each result averages the medians of two process runs with reversed variant order. The padding harness used 20 Criterion samples, a 250 ms warmup, and a 650 ms measurement target.
+
+  Padding time in microseconds per batch from `native/spark-expr/benches/padding.rs`.
+
+  | Case                                    | Main `1c0eb0b8` | PR `e85e22ca` | 1 MiB prototype | 8 MiB with short-padding fast path |
+  | --------------------------------------- | --------------: | ------------: | --------------: | ---------------------------------: |
+  | `spark_lpad: default padding`           |            67.8 |          70.6 |            83.8 |                               75.3 |
+  | `ascii/long/dense_nulls/pad_column`     |           121.4 |         142.9 |           143.0 |                              127.3 |
+  | `ascii/long/dense_nulls/pad_scalar`     |            98.7 |         117.4 |           117.9 |                              100.0 |
+  | `ascii/long/no_nulls/pad_column`        |           225.4 |         262.1 |           261.5 |                              231.6 |
+  | `ascii/long/no_nulls/pad_scalar`        |           179.8 |         217.5 |           212.5 |                              184.4 |
+  | `ascii/long/sparse_nulls/pad_column`    |           211.9 |         252.4 |           249.2 |                              217.5 |
+  | `ascii/long/sparse_nulls/pad_scalar`    |           175.5 |         209.4 |           210.7 |                              180.0 |
+  | `utf8/long/dense_nulls/pad_column`      |           380.5 |         338.2 |           270.2 |                              238.3 |
+  | `utf8/long/dense_nulls/pad_scalar`      |           345.8 |         297.2 |           231.3 |                              197.4 |
+  | `utf8/long/dense_nulls/truncate_scalar` |           110.3 |         106.9 |           104.8 |                              107.5 |
+  | `utf8/long/no_nulls/pad_column`         |           718.7 |         635.3 |           757.1 |                              439.7 |
+  | `utf8/long/no_nulls/pad_scalar`         |           658.5 |         564.5 |           689.4 |                              364.1 |
+  | `utf8/long/sparse_nulls/pad_column`     |           666.5 |         600.2 |           702.3 |                              414.4 |
+  | `utf8/long/sparse_nulls/pad_scalar`     |           604.7 |         533.1 |           638.8 |                              348.8 |
+
+  The probes report microseconds per batch and retained values-buffer bytes. The sparse padding input contains one `x` and 8,191 nulls, padded to 8,192 characters with `🙂`. The Base64 probes use 512-byte values, and `randstr` produces 160-byte values.
+
+  | Case                  | Output bytes |     Main `1c0eb0b8` |      PR `e85e22ca` |    1 MiB prototype | 8 MiB with short-padding fast path |
+  | --------------------- | -----------: | ------------------: | -----------------: | -----------------: | ---------------------------------: |
+  | Sparse UTF-8 padding  |       32,765 |   20.1 / 67,108,864 |      24.1 / 32,765 |      20.8 / 32,768 |                      19.8 / 32,768 |
+  | MIME Base64           |    5,734,400 |  1393.4 / 5,773,202 | 1382.6 / 5,773,202 | 1747.5 / 8,388,608 |                 1372.3 / 5,773,202 |
+  | `randstr`             |    1,310,720 |  2276.4 / 1,310,720 | 2274.7 / 1,310,720 | 2289.6 / 2,097,152 |                 2272.6 / 1,310,720 |
+  | Binary cast to Base64 |    5,595,136 | 1220.8 / 11,184,816 | 1253.2 / 5,625,172 | 1482.7 / 8,388,608 |                 1171.4 / 5,625,172 |
+
+  The 1 MiB prototype grew the values buffer in several long UTF-8 and Base64 cases. The 8 MiB cap reduced that growth in the measured cases and kept the sparse padding allocation at 32 KiB. Default short padding still took 4.7 µs longer per batch than `e85e22ca` in the paired measurements.
+
 - Spark 3.4.3 (audited 2026-05-27): identical to 3.5.8.
 - Spark 3.5.8 (audited 2026-05-27): baseline. `StringLPad(str, len, pad) -> StringType`; `len <= 0` returns the empty string, empty `pad` returns `str` unchanged, NULL inputs propagate. Comet serde requires `str` to be a column and `pad` to be a literal; otherwise falls back.
 - Spark 4.0.1 (audited 2026-05-27): `NullIntolerant` trait replaced by `override def nullIntolerant: Boolean = true`; `inputTypes` widened to `StringTypeWithCollation(supportsTrimCollation = true)`. Semantics unchanged for `UTF8_BINARY`. Non-default collations not honoured by Comet ([#4496](https://github.com/apache/datafusion-comet/issues/4496)).
@@ -207,7 +240,7 @@
 
 ## rpad
 
-- Performance (tuned 2026-12-01): shares the guarded allocation and direct write loops described under `lpad`. The 71-case `native/spark-expr/benches/padding.rs` benchmark matrix includes the existing `rpad` cases. [PR #7746](https://github.com/apache/datafusion-comet/pull/7746)
+- Allocation follows the initial reservation and direct write strategy described under [`lpad`](#lpad). The `native/spark-expr/benches/padding.rs` benchmarks cover both expressions.
 - Spark 3.4.3 (audited 2026-05-27): identical to 3.5.8.
 - Spark 3.5.8 (audited 2026-05-27): baseline. `StringRPad(str, len, pad) -> StringType`; same edge-case behaviour as `lpad` (negative len, empty pad, NULL propagation). Comet serde requires column `str` and literal `pad`.
 - Spark 4.0.1 (audited 2026-05-27): same evolution as `lpad`; default-pad literal type tightened; semantics unchanged for `UTF8_BINARY`. Non-default collations not honoured by Comet ([#4496](https://github.com/apache/datafusion-comet/issues/4496)).

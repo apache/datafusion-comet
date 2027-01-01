@@ -120,7 +120,12 @@ fn decode_long_or_non_ascii_utf8_spark_lossy(bytes: &[u8]) -> Cow<'_, str> {
 pub fn write_utf8_spark_lossy(bytes: &[u8], out: &mut impl std::fmt::Write) -> std::fmt::Result {
     match std::str::from_utf8(bytes) {
         Ok(valid) => out.write_str(valid),
-        Err(_) => decode_utf8_spark_lossy_chars(bytes, |c| out.write_char(c)),
+        Err(error) => {
+            let (prefix, remainder) = bytes.split_at(error.valid_up_to());
+            // SAFETY: from_utf8 verified every byte in the prefix.
+            out.write_str(unsafe { std::str::from_utf8_unchecked(prefix) })?;
+            decode_utf8_spark_lossy_chars(remainder, |c| out.write_char(c))
+        }
     }
 }
 

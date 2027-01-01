@@ -17,13 +17,13 @@
 
 use crate::nondetermenistic_funcs::internal::StatefulSeedValueGenerator;
 use crate::nondetermenistic_funcs::rand::XorShiftRandom;
-use crate::utils::checked_output_size;
-use arrow::array::{new_empty_array, RecordBatch, StringBuilder};
+use crate::utils::{capped_string_capacity, INITIAL_STRING_CAPACITY};
+use arrow::array::{new_empty_array, OffsetSizeTrait, RecordBatch, StringBuilder};
 use arrow::datatypes::{DataType, Schema};
-use datafusion::common::Result;
+use datafusion::common::{exec_err, Result};
 use datafusion::logical_expr::ColumnarValue;
 use datafusion::physical_expr::PhysicalExpr;
-use std::fmt::{Display, Formatter};
+use std::fmt::{Display, Formatter, Write};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
@@ -63,25 +63,40 @@ impl RandStrExpr {
         }
     }
 
-    fn evaluate_with_limit(&self, batch: &RecordBatch, limit: usize) -> Result<ColumnarValue> {
+    fn evaluate_with_capacity_cap(&self, batch: &RecordBatch, cap: usize) -> Result<ColumnarValue> {
         let num_rows = batch.num_rows();
         if num_rows == 0 {
             return Ok(ColumnarValue::Array(new_empty_array(&DataType::Utf8)));
         }
-        let capacity =
-            checked_output_size("randstr batch", num_rows.checked_mul(self.length), limit)?;
+        if self.length > i32::MAX_OFFSET {
+            return exec_err!(
+                "randstr value of {} bytes cannot fit in a Utf8 field",
+                self.length
+            );
+        }
+        let capacity = capped_string_capacity(num_rows.checked_mul(self.length), cap);
 
         let mut state = self.state_holder.lock().unwrap();
         let rng = state.get_or_insert_with(|| XorShiftRandom::from_init_seed(self.seed));
 
         let mut builder = StringBuilder::with_capacity(num_rows, capacity);
-        let mut buf = String::with_capacity(self.length);
+        // Each draw produces one ASCII byte, so the row is generated in one pass.
+        let chunk_len = self.length.min(cap.max(1));
+        let mut buf = String::with_capacity(chunk_len);
         for _ in 0..num_rows {
-            buf.clear();
-            for _ in 0..self.length {
-                buf.push(next_rand_char(rng) as char);
+            let mut remaining = self.length;
+            while remaining != 0 {
+                let len = remaining.min(chunk_len);
+                buf.clear();
+                for _ in 0..len {
+                    buf.push(next_rand_char(rng) as char);
+                }
+                builder
+                    .write_str(&buf)
+                    .expect("writing to a string builder cannot fail");
+                remaining -= len;
             }
-            builder.append_value(&buf);
+            builder.append_value("");
         }
         Ok(ColumnarValue::Array(Arc::new(builder.finish())))
     }
@@ -118,7 +133,7 @@ impl PhysicalExpr for RandStrExpr {
     }
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
-        self.evaluate_with_limit(batch, i32::MAX as usize)
+        self.evaluate_with_capacity_cap(batch, INITIAL_STRING_CAPACITY)
     }
 
     fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
@@ -256,16 +271,6 @@ mod tests {
     }
 
     #[test]
-    fn oversized_output_is_rejected_before_rng_initialization() {
-        for (length, rows) in [(i32::MAX as usize + 1, 1), (1 << 30, 2)] {
-            let expr = RandStrExpr::new(length, 42);
-            let err = expr.evaluate(&empty_batch(rows)).unwrap_err();
-            assert!(err.to_string().contains("exceeds 2147483647 bytes"));
-            assert!(expr.state_holder.lock().unwrap().is_none());
-        }
-    }
-
-    #[test]
     fn empty_batch_with_huge_length_does_not_initialize_rng() {
         let expr = RandStrExpr::new(usize::MAX, 42);
         let result = expr
@@ -279,27 +284,24 @@ mod tests {
     }
 
     #[test]
-    fn size_arithmetic_overflow_is_an_error() {
-        let expr = RandStrExpr::new(2, 42);
-        let err = expr.evaluate(&empty_batch(usize::MAX)).unwrap_err();
-        assert!(err.to_string().contains("arithmetic overflow"));
+    fn oversized_value_is_rejected_before_initializing_rng() {
+        let expr = RandStrExpr::new(i32::MAX_OFFSET + 1, 42);
+        let error = expr.evaluate(&empty_batch(1)).unwrap_err();
+        assert!(error.to_string().contains("cannot fit in a Utf8 field"));
         assert!(expr.state_holder.lock().unwrap().is_none());
     }
 
     #[test]
-    fn small_limit_failure_preserves_rng_sequence() {
+    fn small_capacity_cap_preserves_rng_sequence() {
         let expr = RandStrExpr::new(6, 7);
         let batch = empty_batch(2);
-        assert!(expr.evaluate_with_limit(&batch, 11).is_err());
-
-        let first = expr.evaluate_with_limit(&batch, 12).unwrap();
+        let first = expr.evaluate_with_capacity_cap(&batch, 4).unwrap();
         let first = first.into_array(2).unwrap();
         let first = first.as_any().downcast_ref::<StringArray>().unwrap();
         let mut values = (0..2)
             .map(|i| first.value(i).to_string())
             .collect::<Vec<_>>();
 
-        assert!(expr.evaluate_with_limit(&empty_batch(3), 17).is_err());
         values.extend(collect_strs(&expr, &batch));
         assert_eq!(values, eval_strs(6, 7, 4));
     }
