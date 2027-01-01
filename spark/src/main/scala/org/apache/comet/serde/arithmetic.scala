@@ -84,7 +84,7 @@ trait MathBase {
   //
   // Add and Subtract stay native. The planner bypasses Arrow when precision - scale exceeds
   // i8, and the wide kernel uses BigInt when alignment or rescaling can exceed i256 (#7810).
-  // Remainder still uses Arrow's rem kernel even after widening to Decimal256 (#7865).
+  // Remainder uses Arrow's rem kernel, so `CometRemainder` falls back where it would fail (#7865).
   private[comet] val negScaleDecimalArithmeticReason: String =
     "Decimal division with negative scale is not supported natively"
 
@@ -353,8 +353,26 @@ object CometIntegralDivide extends CometExpressionSerde[IntegralDivide] with Mat
 
 object CometRemainder extends CometExpressionSerde[Remainder] with MathBase {
 
+  private[comet] val extremeDecimalScaleReason: String =
+    "Decimal remainder when an operand has more than 127 integer digits or the aligned " +
+      "operands need more than 76 digits, which requires " +
+      "spark.sql.legacy.allowNegativeScaleOfDecimal=true"
+
+  override def getUnsupportedReasons(): Seq[String] = Seq(extremeDecimalScaleReason)
+
+  // Arrow's decimal `rem` computes `precision - scale` in i8 and its alignment factor with
+  // `pow_wrapping`, so past these limits it panics or returns a wrong remainder (#7865).
+  private def exceedsArrowRemLimits(l: DecimalType, r: DecimalType): Boolean = {
+    val integerDigits = math.max(l.precision - l.scale, r.precision - r.scale)
+    integerDigits > Byte.MaxValue || integerDigits + math.max(l.scale, r.scale) > 76
+  }
+
   override def getSupportLevel(expr: Remainder): SupportLevel =
-    mathDataTypeSupportLevel(expr.left.dataType)
+    (expr.left.dataType, expr.right.dataType) match {
+      case (l: DecimalType, r: DecimalType) if exceedsArrowRemLimits(l, r) =>
+        Unsupported(Some(extremeDecimalScaleReason))
+      case _ => mathDataTypeSupportLevel(expr.left.dataType)
+    }
 
   override def convert(
       expr: Remainder,
