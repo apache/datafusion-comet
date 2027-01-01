@@ -21,7 +21,7 @@
 //! arbitrary expressions in place, and never propagates into an intermediate
 //! hash-join build side. For an eligible inner sort-merge join, it can filter
 //! the streamed input before its sort and publish that input's end-of-stream
-//! upper bound to filter the buffered input before its sort. The downstream
+//! bound to filter the buffered input before its sort. The downstream
 //! join remains the authority for matching rows.
 
 use std::any::Any;
@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 use crate::execution::operators::{ScanExec, ShuffleScanExec};
 use arrow::array::AsArray;
-use arrow::compute::max;
+use arrow::compute::{max, min};
 use arrow::datatypes::{DataType, Int32Type, Int64Type};
 use datafusion::common::{internal_err, JoinSide, JoinType, NullEquality, Result};
 use datafusion::datasource::memory::MemorySourceConfig;
@@ -81,6 +81,8 @@ fn remap(
 #[derive(Clone, Debug)]
 pub(super) struct MergeBound {
     index: usize,
+    op: Operator,
+    buffered_is_int32: bool,
     predicate: Arc<DynamicFilterPhysicalExpr>,
 }
 
@@ -93,18 +95,22 @@ impl MergeBound {
         }
         let filter = join.filter().as_ref()?;
         let cmp = filter.expression().downcast_ref::<BinaryExpr>()?;
-        // merge_probe has checked the strict comparison and any widening casts.
-        let source = |expr: &Arc<dyn PhysicalExpr>, side| {
+        // Normalize to buffered OP streamed, using the join filter's column mapping.
+        let source = |expr: &Arc<dyn PhysicalExpr>| {
             let raw = expr.downcast_ref::<Cast>().map_or(expr, |c| &c.child);
             let col = raw.downcast_ref::<Column>()?;
-            let field = filter.column_indices().get(col.index())?;
-            (field.side == side).then_some(field.index)
+            filter.column_indices().get(col.index())
         };
-        let index = source(cmp.right(), JoinSide::Left)?;
-        let right = source(cmp.left(), JoinSide::Right)?;
+        let lhs = source(cmp.left())?;
+        let rhs = source(cmp.right())?;
+        let (index, right, op) = match (lhs.side, rhs.side) {
+            (JoinSide::Right, JoinSide::Left) => (rhs.index, lhs.index, *cmp.op()),
+            (JoinSide::Left, JoinSide::Right) => (lhs.index, rhs.index, cmp.op().swap()?),
+            _ => return None,
+        };
         let schema = join.right().schema();
         let field = schema.fields().get(right)?;
-        if field.data_type() != &DataType::Int32
+        if !matches!(field.data_type(), DataType::Int32 | DataType::Int64)
             || !matches!(
                 join.left().schema().fields().get(index)?.data_type(),
                 DataType::Int32 | DataType::Int64
@@ -115,43 +121,78 @@ impl MergeBound {
         let column = Arc::new(Column::new(field.name(), right));
         Some(Self {
             index,
+            op,
+            buffered_is_int32: field.data_type() == &DataType::Int32,
             predicate: Arc::new(DynamicFilterPhysicalExpr::new(vec![column], lit(true))),
         })
     }
 
     pub(super) fn track(&self, mut input: SendableRecordBatchStream) -> SendableRecordBatchStream {
         let schema = input.schema();
-        let Self { index, predicate } = self.clone();
+        let Self {
+            index,
+            op,
+            buffered_is_int32,
+            predicate,
+        } = self.clone();
+        let upper = matches!(op, Operator::Lt | Operator::LtEq);
         let stream = async_try_stream(move |mut out| async move {
-            let mut upper = None;
+            let mut limit = None;
             while let Some(batch) = input.try_next().await? {
                 let values = batch.column(index);
-                let batch_max = match values.data_type() {
-                    DataType::Int32 => max(values.as_primitive::<Int32Type>()).map(i64::from),
-                    DataType::Int64 => max(values.as_primitive::<Int64Type>()),
+                let extreme = match (values.data_type(), upper) {
+                    (DataType::Int32, true) => {
+                        max(values.as_primitive::<Int32Type>()).map(i64::from)
+                    }
+                    (DataType::Int32, false) => {
+                        min(values.as_primitive::<Int32Type>()).map(i64::from)
+                    }
+                    (DataType::Int64, true) => max(values.as_primitive::<Int64Type>()),
+                    (DataType::Int64, false) => min(values.as_primitive::<Int64Type>()),
                     _ => return internal_err!("Unexpected merge bound type"),
                 };
-                upper = upper.max(batch_max);
+                if let Some(value) = extreme {
+                    let previous = limit.unwrap_or(value);
+                    limit = Some(if upper {
+                        value.max(previous)
+                    } else {
+                        value.min(previous)
+                    });
+                }
                 out.emit(batch).await;
             }
-            // A later batch could raise the maximum. Keep TRUE until clean EOF,
+            // A later batch could loosen the bound. Keep TRUE until clean EOF,
             // including when the probe is cancelled or the input fails.
-            if let Some(limit) = upper.and_then(|v| i32::try_from(v).ok()) {
-                predicate.update(Arc::new(BinaryExpr::new(
-                    Arc::clone(predicate.children()[0]),
-                    Operator::Lt,
-                    lit(limit),
-                )))?;
-            }
-            Ok(())
+            let Some(limit) = limit else { return Ok(()) };
+            let literal = if buffered_is_int32 {
+                match i32::try_from(limit) {
+                    Ok(value) => lit(value),
+                    // Outside the INT range either every non-null value or none can match.
+                    Err(_) => {
+                        let all_match = if upper {
+                            limit > i64::from(i32::MAX)
+                        } else {
+                            limit < i64::from(i32::MIN)
+                        };
+                        return predicate.update(lit(all_match));
+                    }
+                }
+            } else {
+                lit(limit)
+            };
+            predicate.update(Arc::new(BinaryExpr::new(
+                Arc::clone(predicate.children()[0]),
+                op,
+                literal,
+            )))
         });
         Box::pin(RecordBatchStreamAdapter::new(schema, stream))
     }
 }
 
 // Filtering before the merge can suppress evaluation of a residual, or end
-// the other input early. Admit only a total comparison over sorted inputs
-// with no user expressions left to evaluate.
+// the other input early. Any residual must be a total comparison, and both
+// inputs must have no user expressions left to evaluate.
 fn merge_probe(join: &SortMergeJoinExec, output: usize) -> Option<(&SortExec, usize)> {
     if join.join_type() != JoinType::Inner || join.null_equality != NullEquality::NullEqualsNothing
     {
@@ -203,26 +244,30 @@ fn merge_probe(join: &SortMergeJoinExec, output: usize) -> Option<(&SortExec, us
             return None;
         }
     }
-    let filter = join.filter().as_ref()?;
-    let cmp = filter.expression().downcast_ref::<BinaryExpr>()?;
-    if *cmp.op() != Operator::Lt {
-        return None;
-    }
-    let schema = filter.schema();
-    for expr in [cmp.left(), cmp.right()] {
-        if let Some(cast) = expr.downcast_ref::<Cast>() {
-            if cast.data_type != DataType::Int64
-                || !cast.child.is::<Column>()
-                || cast.child.data_type(schema).ok()? != DataType::Int32
-            {
-                return None;
-            }
-        } else if !expr.is::<Column>() || !expr.data_type(schema).ok()?.is_signed_integer() {
+    if let Some(filter) = join.filter() {
+        let cmp = filter.expression().downcast_ref::<BinaryExpr>()?;
+        if !matches!(
+            cmp.op(),
+            Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
+        ) {
             return None;
         }
-    }
-    if cmp.left().data_type(schema).ok()? != cmp.right().data_type(schema).ok()? {
-        return None;
+        let schema = filter.schema();
+        for expr in [cmp.left(), cmp.right()] {
+            if let Some(cast) = expr.downcast_ref::<Cast>() {
+                if cast.data_type != DataType::Int64
+                    || !cast.child.is::<Column>()
+                    || cast.child.data_type(schema).ok()? != DataType::Int32
+                {
+                    return None;
+                }
+            } else if !expr.is::<Column>() || !expr.data_type(schema).ok()?.is_signed_integer() {
+                return None;
+            }
+        }
+        if cmp.left().data_type(schema).ok()? != cmp.right().data_type(schema).ok()? {
+            return None;
+        }
     }
     let index = match &join.projection {
         Some(cols) => *cols.get(output)?,

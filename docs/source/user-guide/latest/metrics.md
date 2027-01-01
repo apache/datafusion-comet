@@ -161,7 +161,7 @@ eligibility and reader restrictions.
 | `dynamic_filter_early_rows_pruned`     | Rows rejected there before the intermediate join does its probe work.                                         |
 | `dynamic_filter_early_rows_bypassed`   | Rows passed through while early filtering is inactive or has stopped after two nonempty all-matching batches. |
 | `dynamic_filter_early_eval_time`       | Time evaluating that early filter.                                                                            |
-| `dynamic_filter_merge_rows_evaluated`  | Buffered rows of an intermediate sort-merge join evaluated by the streamed-side upper bound.                  |
+| `dynamic_filter_merge_rows_evaluated`  | Buffered rows of an intermediate sort-merge join checked against the streamed minimum or maximum.             |
 | `dynamic_filter_merge_rows_pruned`     | Buffered sort-merge rows rejected before sorting.                                                             |
 | `dynamic_filter_merge_rows_bypassed`   | Buffered sort-merge rows passed through while the merge bound is inactive.                                    |
 | `dynamic_filter_merge_eval_time`       | Time evaluating that sort-merge bound filter.                                                                 |

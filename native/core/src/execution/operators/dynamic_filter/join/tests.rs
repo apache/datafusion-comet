@@ -2073,7 +2073,7 @@ mod filtered_merge {
             NullEquality::NullEqualsNothing,
         )
         .unwrap()
-        .with_projection(Some(vec![1, 3]))
+        .with_projection((kind == JoinType::Inner).then_some(vec![1, 3]))
         .unwrap()
     }
     fn wrap(join: HashJoinExec) -> Arc<dyn ExecutionPlan> {
@@ -2087,56 +2087,71 @@ mod filtered_merge {
     fn quantities(values: ArrayRef) -> Arc<dyn ExecutionPlan> {
         let keys = Arc::new(Int32Array::from(vec![1; values.len()])) as ArrayRef;
         let batch = RecordBatch::try_from_iter([("item", keys), ("quantity", values)]).unwrap();
+        let split = batch.num_rows().min(2);
         Arc::new(SortExec::new(
             LexOrdering::from([PhysicalSortExpr::new_default(Arc::new(Column::new(
                 "item", 0,
             )))]),
             memory_exec(vec![
-                batch.slice(0, 2),
-                batch.slice(2, batch.num_rows() - 2),
+                batch.slice(0, split),
+                batch.slice(split, batch.num_rows() - split),
             ]),
         ))
     }
 
-    #[tokio::test]
-    async fn buffered_sort_uses_only_the_complete_widened_quantity_bound() {
+    // Expected rows pruned for buffered <, <=, >, >= streamed. None means no bound.
+    async fn check_bounds(
+        streamed: ArrayRef,
+        buffered: ArrayRef,
+        expected_pruning: Option<[usize; 4]>,
+    ) {
+        let [lt, le, gt, ge] = expected_pruning.map_or([None; 4], |counts| counts.map(Some));
         let ctx = SessionContext::new();
-        for (last, sorted_rows, matches) in [
-            (Some(4_i64), 3, 6),
-            (Some(i64::from(i32::MAX) + 1), 5, 8),
-            (None, 5, 0),
+        let column = |name, index, values: &ArrayRef| -> Arc<dyn PhysicalExpr> {
+            let col = Arc::new(Column::new(name, index));
+            if streamed.data_type() != buffered.data_type()
+                && values.data_type() == &DataType::Int32
+            {
+                Arc::new(Cast::new(
+                    col,
+                    DataType::Int64,
+                    SparkCastOptions::new_without_timezone(EvalMode::Ansi),
+                    None,
+                    None,
+                ))
+            } else {
+                col
+            }
+        };
+        let sales = column("sales", 0, &streamed);
+        let stock = column("stock", 1, &buffered);
+        for (op, reversed, pruned) in [
+            (Operator::Lt, false, lt),
+            (Operator::LtEq, false, le),
+            (Operator::Gt, false, gt),
+            (Operator::GtEq, false, ge),
+            (Operator::Gt, true, lt),
+            (Operator::GtEq, true, le),
+            (Operator::Lt, true, gt),
+            (Operator::LtEq, true, ge),
         ] {
-            let first = last.map(|_| 1);
-            let left = quantities(Arc::new(Int64Array::from(vec![first, None, last, last])));
-            let right = quantities(Arc::new(Int32Array::from(vec![
-                Some(1),
-                Some(3),
-                Some(4),
-                None,
-                Some(3),
-            ])));
-            let inv = Arc::new(Cast::new(
-                Arc::new(Column::new("inventory", 1)),
-                DataType::Int64,
-                SparkCastOptions::new_without_timezone(EvalMode::Ansi),
-                None,
-                None,
-            ));
+            let (lhs, rhs) = if reversed {
+                (&sales, &stock)
+            } else {
+                (&stock, &sales)
+            };
             let filter = JoinFilter::new(
-                Arc::new(BinaryExpr::new(
-                    inv,
-                    Operator::Lt,
-                    Arc::new(Column::new("sales", 0)),
-                )),
+                Arc::new(BinaryExpr::new(Arc::clone(lhs), op, Arc::clone(rhs))),
                 JoinFilter::build_column_indices(vec![1], vec![1]),
                 Arc::new(Schema::new(vec![
-                    Field::new("sales", DataType::Int64, true),
-                    Field::new("inventory", DataType::Int32, true),
+                    Field::new("sales", streamed.data_type().clone(), true),
+                    Field::new("stock", buffered.data_type().clone(), true),
                 ])),
             );
             let key = || Arc::new(Column::new("item", 0)) as Arc<dyn PhysicalExpr>;
+            let right = quantities(Arc::clone(&buffered));
             let join = SortMergeJoinExec::try_new(
-                left,
+                quantities(Arc::clone(&streamed)),
                 Arc::clone(&right),
                 vec![(key(), key())],
                 Some(filter),
@@ -2157,21 +2172,113 @@ mod filtered_merge {
             )
             .await
             .unwrap();
-            assert_eq!(row_count(&expected), matches);
             let wrapped = wrap(outer);
             let result = collect(Arc::clone(&wrapped), ctx.task_ctx()).await.unwrap();
             assert_eq!(
                 batches_to_sort_string(&result),
-                batches_to_sort_string(&expected)
+                batches_to_sort_string(&expected),
+                "{lhs} {op} {rhs}"
             );
             assert_eq!(
-                right.metrics().unwrap().output_rows(),
-                Some(5 + sorted_rows)
+                wrapped
+                    .metrics()
+                    .unwrap()
+                    .sum_by_name("dynamic_filter_merge_rows_pruned")
+                    .map(|m| m.as_usize()),
+                pruned,
+                "{lhs} {op} {rhs}, streamed {streamed:?}, buffered {buffered:?}"
             );
-            assert_eq!(
-                metric(&wrapped, "dynamic_filter_merge_rows_pruned"),
-                5 - sorted_rows
-            );
+            if !streamed.is_empty() {
+                assert!(metric(&wrapped, "dynamic_filter_early_rows_evaluated") > 0);
+                // The unfiltered run also contributes to the shared sort metrics.
+                assert_eq!(
+                    right.metrics().unwrap().output_rows(),
+                    Some(2 * buffered.len() - pruned.unwrap_or(0))
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn merge_bounds_use_complete_extrema_in_either_operand_order() {
+        // Both extrema arrive in the second batch. Include equality at each end.
+        let sales = Int32Array::from(vec![Some(0), None, Some(-2), Some(2), Some(2)]);
+        let stock = Int32Array::from(vec![
+            None,
+            Some(-3),
+            Some(-2),
+            Some(1),
+            Some(2),
+            Some(3),
+            Some(4),
+        ]);
+        for left in [DataType::Int32, DataType::Int64] {
+            for right in [DataType::Int32, DataType::Int64] {
+                check_bounds(
+                    cast(&sales, &left).unwrap(),
+                    cast(&stock, &right).unwrap(),
+                    Some([4, 3, 3, 2]),
+                )
+                .await;
+            }
+        }
+        // A total SMALLINT comparison permits the key filter alone.
+        check_bounds(
+            cast(&sales, &DataType::Int16).unwrap(),
+            cast(&stock, &DataType::Int16).unwrap(),
+            None,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn merge_bounds_respect_integer_limits() {
+        let ints = || {
+            Arc::new(Int32Array::from(vec![
+                Some(i32::MIN),
+                Some(0),
+                Some(i32::MAX),
+                None,
+            ])) as ArrayRef
+        };
+        let longs = || {
+            Arc::new(Int64Array::from(vec![
+                Some(i64::MIN),
+                Some(0),
+                Some(i64::MAX),
+                None,
+            ])) as ArrayRef
+        };
+        for (value, buffered, pruned) in [
+            (i64::MIN, longs(), [4, 3, 2, 1]),
+            (i64::MAX, longs(), [2, 1, 4, 3]),
+            (i64::from(i32::MIN), ints(), [4, 3, 2, 1]),
+            (i64::from(i32::MAX), ints(), [2, 1, 4, 3]),
+            (i64::MIN, ints(), [4, 4, 0, 0]),
+            (i64::MAX, ints(), [0, 0, 4, 4]),
+            (i64::from(i32::MIN) - 1, ints(), [4, 4, 0, 0]),
+            (i64::from(i32::MAX) + 1, ints(), [0, 0, 4, 4]),
+        ] {
+            for values in [vec![Some(value), None, None], vec![None, None, Some(value)]] {
+                check_bounds(
+                    Arc::new(Int64Array::from(values)),
+                    Arc::clone(&buffered),
+                    Some(pruned),
+                )
+                .await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn no_merge_bound_without_a_non_null_streamed_value() {
+        for len in [0, 3] {
+            check_bounds(
+                Arc::new(Int64Array::from(vec![None; len])),
+                Arc::new(Int32Array::from(vec![1, 2, 3])),
+                Some([0; 4]),
+            )
+            .await;
         }
     }
 
@@ -2224,6 +2331,11 @@ mod filtered_merge {
         while second.try_next().await.unwrap().is_some() {}
         assert_eq!(row_count(&collect(b, ctx.task_ctx()).await.unwrap()), 4);
 
+        let (mut cancelled, right, _) = runtime(2);
+        assert!(cancelled.try_next().await.unwrap().is_some());
+        drop(cancelled);
+        assert_eq!(row_count(&collect(right, ctx.task_ctx()).await.unwrap()), 5);
+
         let (mut failed, right, predicate) = runtime(2);
         assert!(failed.try_next().await.unwrap().is_some());
         predicate.update(lit(1i32)).unwrap();
@@ -2232,27 +2344,21 @@ mod filtered_merge {
     }
 
     #[tokio::test]
-    async fn reversed_comparison_does_not_apply_an_upper_bound() {
+    async fn residual_free_merge_filters_only_the_streamed_sort() {
         let ctx = SessionContext::new();
-        let filter = residual(false, false);
-        let reversed = JoinFilter::new(
-            Arc::new(BinaryExpr::new(
-                Arc::new(Column::new("l", 0)),
-                Operator::Lt,
-                Arc::new(Column::new("r", 1)),
-            )),
-            filter.column_indices().to_vec(),
-            Arc::clone(filter.schema()),
-        );
         let right = sorted();
-        let join = merge(JoinType::Inner, Arc::clone(&right), Some(reversed));
-        let dim = input(vec![Some(0)], &DataType::Int32, 0);
+        let join = merge(JoinType::Inner, Arc::clone(&right), None);
+        let dim = input(vec![Some(0), Some(0), None], &DataType::Int32, 0);
         let wrapped = wrap(chain_join(dim, Arc::new(join), 0, 0));
-        assert_eq!(
-            row_count(&collect(wrapped, ctx.task_ctx()).await.unwrap()),
-            2
-        );
+        let result = collect(Arc::clone(&wrapped), ctx.task_ctx()).await.unwrap();
+        assert_eq!(row_count(&result), 6);
+        assert_eq!(metric(&wrapped, "dynamic_filter_early_rows_pruned"), 4);
         assert_eq!(right.metrics().unwrap().output_rows(), Some(5));
+        assert!(wrapped
+            .metrics()
+            .unwrap()
+            .sum_by_name("dynamic_filter_merge_rows_evaluated")
+            .is_none());
     }
 
     #[tokio::test]
@@ -2354,7 +2460,12 @@ mod filtered_merge {
     #[tokio::test]
     async fn disjoint_domain_preserves_buffered_scan_errors() {
         let ctx = SessionContext::new();
-        for enabled in [false, true] {
+        for (enabled, filter) in [
+            (false, None),
+            (true, None),
+            (false, Some(residual(false, false))),
+            (true, Some(residual(false, false))),
+        ] {
             use crate::execution::operators::{scan::InputBatch, ScanExec};
             use crate::execution::planner::TEST_EXEC_CONTEXT_ID;
             use arrow::array::TimestampMicrosecondArray;
@@ -2386,7 +2497,7 @@ mod filtered_merge {
                 Arc::new(scan),
             ));
 
-            let plan = Arc::new(merge(JoinType::Inner, right, Some(residual(false, false))));
+            let plan = Arc::new(merge(JoinType::Inner, right, filter));
             let outer = chain_join(input(vec![Some(99)], &DataType::Int32, 0), plan, 0, 0);
             let tested: Arc<dyn ExecutionPlan> = if enabled {
                 wrap(outer)
@@ -2452,19 +2563,7 @@ mod filtered_merge {
         null_safe.null_equality = NullEquality::NullEqualsNull;
         let mut multiple = merge(JoinType::Inner, sorted(), safe());
         multiple.on.push(multiple.on[0].clone());
-        for (join, index) in [
-            (null_safe, 0),
-            (multiple, 0),
-            (merge(JoinType::Inner, passthrough, safe()), 0),
-            (merge(JoinType::Inner, sorted(), safe()), 1),
-            (merge(JoinType::Left, sorted(), safe()), 0),
-            (merge(JoinType::Inner, sorted(), None), 0),
-            (merge(JoinType::Inner, limited, safe()), 0),
-            (
-                merge(JoinType::Inner, sorted(), Some(residual(false, true))),
-                0,
-            ),
-        ] {
+        let rejected = |join, index| {
             let plan = Arc::new(join) as Arc<dyn ExecutionPlan>;
             let pred = Arc::new(DynamicFilterPhysicalExpr::new(
                 vec![Arc::new(Column::new("payload", index))],
@@ -2473,11 +2572,38 @@ mod filtered_merge {
             let result =
                 place_early_filter(&plan, pred, &ExecutionPlanMetricsSet::new(), true).unwrap();
             assert!(Arc::ptr_eq(&plan, &result));
+        };
+        for kind in [
+            JoinType::Left,
+            JoinType::Right,
+            JoinType::Full,
+            JoinType::LeftSemi,
+            JoinType::LeftAnti,
+            JoinType::RightSemi,
+            JoinType::RightAnti,
+            JoinType::LeftMark,
+            JoinType::RightMark,
+        ] {
+            rejected(merge(kind, sorted(), safe()), 0);
+            rejected(merge(kind, sorted(), None), 0);
+        }
+        for (join, index) in [
+            (null_safe, 0),
+            (multiple, 0),
+            (merge(JoinType::Inner, passthrough, safe()), 0),
+            (merge(JoinType::Inner, sorted(), safe()), 1),
+            (merge(JoinType::Inner, limited, safe()), 0),
+            (
+                merge(JoinType::Inner, sorted(), Some(residual(false, true))),
+                0,
+            ),
+        ] {
+            rejected(join, index);
         }
     }
 
     #[test]
-    fn rejects_residuals_other_than_a_strict_integer_comparison() {
+    fn rejects_residuals_other_than_an_integer_inequality() {
         let l = Arc::new(Column::new("l", 0)) as Arc<dyn PhysicalExpr>;
         let r = Arc::new(Column::new("r", 1)) as Arc<dyn PhysicalExpr>;
         let to_double = |e: &Arc<dyn PhysicalExpr>| -> Arc<dyn PhysicalExpr> {
@@ -2517,7 +2643,7 @@ mod filtered_merge {
         for expression in [
             Arc::new(BinaryExpr::new(
                 Arc::clone(&r),
-                Operator::LtEq,
+                Operator::Eq,
                 Arc::clone(&l),
             )) as Arc<dyn PhysicalExpr>,
             Arc::new(BinaryExpr::new(

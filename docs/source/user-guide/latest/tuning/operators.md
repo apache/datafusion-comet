@@ -181,16 +181,25 @@ Placement follows direct probe-side columns through ordinary inner hash joins al
 eligible for runtime filtering (a single signed-integer key),
 column-only projections, and direct column null checks above the first intermediate join.
 After crossing a hash join, the early consumer stays above inferred null checks so null
-keys do not prevent adaptive bypass. Below a native shuffle write (`CometExchange`), when the
-hash join has no residual condition and there is no intervening limit, sample, or another
-sort-merge join above it, the filter can also cross an inner sort-merge join with one
-signed-integer key and a strict `<` condition (not `>`) between signed integer columns of the
-same type, or `INT` widened to `BIGINT`. Both of that join's sorts must read directly from a
-shuffle read or JVM-fed scan (a native Parquet scan directly under a sort does not qualify).
-The hash join's key filter runs before the streamed input's blocking sort, and when that
-condition compares an `INT` buffered column `<` an `INT` or `BIGINT` streamed column, the
-streamed input's end-of-stream maximum also filters the buffered input before its sort
-(`dynamic_filter_merge_*` metrics).
+keys do not prevent adaptive bypass.
+
+Below a native shuffle write (`CometExchange`), a hash join with no residual condition can
+also filter the streamed input of an inner sort-merge join before its sort. An intervening
+limit, sample, or enclosing sort-merge join blocks this optimization. The merge join must
+have one signed-integer equality key. Both sorts must be blocking and read from a shuffle
+read or JVM-fed scan, optionally through an input coalescer. A native Parquet scan directly
+under a sort does not qualify.
+
+The merge join can have no residual condition or a single `<`, `<=`, `>`, or `>=` comparison
+between signed integer columns of the same type, including `INT` widened to `BIGINT`.
+Without a residual, only the streamed input gets a filter. When the comparison uses one
+`INT` or `BIGINT` column from each input, Comet can also filter the buffered input before
+its sort (`dynamic_filter_merge_*` metrics). With the buffered column on the left, `<` and
+`<=` use the streamed maximum, and `>` and `>=` use the streamed minimum. Either operand
+order works. For example, `streamed >= buffered` and `buffered <= streamed` both keep
+buffered values at or below the streamed maximum. Comet applies the bound only after it
+has read the entire streamed input and seen at least one non-null comparison value.
+
 Placement stops at computed expressions, other predicates, limits, unsupported joins, and
 execution boundaries. These early filters operate on decoded batches; they do not introduce
 additional Parquet pruning or skip schema conversions. Each intermediate join retains its

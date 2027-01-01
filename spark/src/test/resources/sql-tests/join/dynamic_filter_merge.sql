@@ -33,7 +33,7 @@ statement
 CREATE TABLE merge_stock(k INT, qty INT) USING parquet
 
 statement
-INSERT INTO merge_stock VALUES (2, 1), (3, 3), (4, 5), (4, 9), (5, 4), (NULL, 0)
+INSERT INTO merge_stock VALUES (2, 1), (3, 3), (4, 5), (4, 9), (5, 4), (5, 6), (NULL, 0)
 
 statement
 CREATE TABLE merge_dim(k INT, z INT) USING parquet
@@ -53,6 +53,85 @@ FROM (
 )
 GROUP BY qty, z
 
+-- Join the dimension on the preserved key so unmatched rows remain visible.
+query
+SELECT /*+ MERGE(l, r) BROADCAST(d) */ l.qty, r.qty, d.z, COUNT(*)
+FROM merge_sales l LEFT OUTER JOIN merge_stock r ON l.k = r.k AND r.qty < l.qty
+JOIN merge_dim d ON l.k = d.k
+GROUP BY l.qty, r.qty, d.z
+
+query
+SELECT /*+ MERGE(l, r) BROADCAST(d) */ l.qty, r.qty, d.z, COUNT(*)
+FROM merge_sales l RIGHT OUTER JOIN merge_stock r ON l.k = r.k AND r.qty < l.qty
+JOIN merge_dim d ON r.k = d.k
+GROUP BY l.qty, r.qty, d.z
+
+query
+SELECT /*+ MERGE(l, r) BROADCAST(d) */ l.qty, r.qty, d.z, COUNT(*)
+FROM merge_sales l FULL OUTER JOIN merge_stock r ON l.k = r.k AND r.qty < l.qty
+JOIN merge_dim d ON COALESCE(l.k, r.k) = d.k
+GROUP BY l.qty, r.qty, d.z
+
+query
+SELECT /*+ MERGE(l, r) BROADCAST(d) */ l.qty, d.z, COUNT(*)
+FROM merge_sales l LEFT SEMI JOIN merge_stock r ON l.k = r.k AND r.qty < l.qty
+JOIN merge_dim d ON l.k = d.k
+GROUP BY l.qty, d.z
+
+query
+SELECT /*+ BROADCAST(d) */ a.qty, d.z, COUNT(*)
+FROM (
+  SELECT l.k, l.qty FROM merge_sales l
+  WHERE NOT EXISTS (SELECT /*+ MERGE(r) */ 1 FROM merge_stock r WHERE l.k = r.k AND r.qty < l.qty)
+) a
+JOIN merge_dim d ON a.k = d.k
+GROUP BY a.qty, d.z
+
+query
+SELECT /*+ MERGE(l, r) BROADCAST(d) */ r.qty, d.z, COUNT(*)
+FROM merge_sales l JOIN merge_stock r ON l.k = r.k
+JOIN merge_dim d ON l.k = d.k
+GROUP BY r.qty, d.z
+
+query
+SELECT /*+ MERGE(l, r) BROADCAST(d) */ r.qty, d.z, COUNT(*)
+FROM merge_sales l JOIN merge_stock r ON l.k = r.k AND l.qty > r.qty
+JOIN merge_dim d ON l.k = d.k
+GROUP BY r.qty, d.z
+
+-- Stock (5, 6) equals the streamed maximum and must survive both inclusive forms.
+query
+SELECT /*+ MERGE(l, r) BROADCAST(d) */ r.qty, d.z, COUNT(*)
+FROM merge_sales l JOIN merge_stock r ON l.k = r.k AND r.qty <= l.qty
+JOIN merge_dim d ON l.k = d.k
+GROUP BY r.qty, d.z
+
+query
+SELECT /*+ MERGE(l, r) BROADCAST(d) */ r.qty, d.z, COUNT(*)
+FROM merge_sales l JOIN merge_stock r ON l.k = r.k AND l.qty >= r.qty
+JOIN merge_dim d ON l.k = d.k
+GROUP BY r.qty, d.z
+
+query
+SELECT /*+ MERGE(l, r) BROADCAST(d) */ r.qty, d.z, COUNT(*)
+FROM merge_sales l JOIN merge_stock r ON l.k = r.k AND l.qty < r.qty
+JOIN merge_dim d ON l.k = d.k
+GROUP BY r.qty, d.z
+
+-- Stream INT quantities and buffer BIGINT quantities.
+query
+SELECT /*+ MERGE(l, r) BROADCAST(d) */ r.qty, d.z, COUNT(*)
+FROM merge_stock l JOIN merge_sales r ON l.k = r.k AND r.qty >= l.qty
+JOIN merge_dim d ON l.k = d.k
+GROUP BY r.qty, d.z
+
+-- The dimension z values are disjoint from the sales keys.
+query
+SELECT /*+ MERGE(l, r) BROADCAST(d) */ r.qty, d.k, COUNT(*)
+FROM merge_sales l JOIN merge_stock r ON l.k = r.k AND r.qty < l.qty
+JOIN merge_dim d ON l.k = d.z
+GROUP BY r.qty, d.k
+
 query expect_error_class(DIVIDE_BY_ZERO)
 SELECT z, COUNT(*)
 FROM (
@@ -70,6 +149,22 @@ FROM (
   JOIN merge_dim d ON l.k = d.k
 )
 GROUP BY v
+
+-- Neither streamed extreme fits in the buffered INT column.
+statement
+INSERT INTO merge_sales VALUES (3, 2147483648L), (5, -2147483649L)
+
+query
+SELECT /*+ MERGE(l, r) BROADCAST(d) */ r.qty, d.z, COUNT(*)
+FROM merge_sales l JOIN merge_stock r ON l.k = r.k AND r.qty < l.qty
+JOIN merge_dim d ON l.k = d.k
+GROUP BY r.qty, d.z
+
+query
+SELECT /*+ MERGE(l, r) BROADCAST(d) */ r.qty, d.z, COUNT(*)
+FROM merge_sales l JOIN merge_stock r ON l.k = r.k AND r.qty > l.qty
+JOIN merge_dim d ON l.k = d.k
+GROUP BY r.qty, d.z
 
 -- Pre-sort filtering must stay off under both root and subquery limits.
 -- Dropping c = 9 before the sort would pack c = 5 into the first batch of 3
