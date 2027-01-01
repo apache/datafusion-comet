@@ -29,6 +29,8 @@ import org.apache.comet.CometRuntimeException;
 
 /** A helper class to execute scalar subqueries and retrieve subquery results from native code. */
 public class CometScalarSubquery {
+  private record SubqueryKey(long planId, long id) {}
+
   /**
    * A map from (planId, subqueryId) to the corresponding ScalarSubquery. We cannot simply use
    * `subqueryId` because same query plan may be executed multiple times in same executor (i.e., JVM
@@ -36,19 +38,20 @@ public class CometScalarSubquery {
    * execution, the second execution will fail to find the ScalarSubquery if the native code is
    * still running.
    */
-  private static final SubqueryMap<ScalarSubquery> subqueryMap = new SubqueryMap<>();
+  private static final ConcurrentHashMap<SubqueryKey, ScalarSubquery> subqueryMap =
+      new ConcurrentHashMap<>();
 
   public static void setSubquery(long planId, ScalarSubquery subquery) {
-    subqueryMap.put(planId, subquery.exprId().id(), subquery);
+    subqueryMap.put(new SubqueryKey(planId, subquery.exprId().id()), subquery);
   }
 
   public static void removeSubquery(long planId, ScalarSubquery subquery) {
-    subqueryMap.remove(planId, subquery.exprId().id());
+    subqueryMap.remove(new SubqueryKey(planId, subquery.exprId().id()));
   }
 
   /** Retrieve the result of subquery. */
   private static Object getSubquery(long planId, long id) {
-    ScalarSubquery subquery = subqueryMap.get(planId, id);
+    ScalarSubquery subquery = subqueryMap.get(new SubqueryKey(planId, id));
     if (subquery == null) {
       throw new CometRuntimeException("Subquery " + id + " not found for plan " + planId + ".");
     }
@@ -109,34 +112,5 @@ public class CometScalarSubquery {
   /** Get the result of a subquery as a binary. Called from native code. */
   public static byte[] getBinary(long planId, long id) {
     return (byte[]) getSubquery(planId, id);
-  }
-
-  /**
-   * Native code reads this map without a lock while tasks add and remove their subqueries, so both
-   * levels are concurrent maps. Writes keep the lock so that the emptiness check and the plan
-   * removal in remove stay atomic with put.
-   */
-  static final class SubqueryMap<V> {
-    private final ConcurrentHashMap<Long, ConcurrentHashMap<Long, V>> plans =
-        new ConcurrentHashMap<>();
-
-    synchronized void put(long planId, long id, V value) {
-      plans.computeIfAbsent(planId, k -> new ConcurrentHashMap<>()).put(id, value);
-    }
-
-    synchronized void remove(long planId, long id) {
-      ConcurrentHashMap<Long, V> subqueries = plans.get(planId);
-      if (subqueries != null) {
-        subqueries.remove(id);
-        if (subqueries.isEmpty()) {
-          plans.remove(planId);
-        }
-      }
-    }
-
-    V get(long planId, long id) {
-      ConcurrentHashMap<Long, V> subqueries = plans.get(planId);
-      return subqueries == null ? null : subqueries.get(id);
-    }
   }
 }

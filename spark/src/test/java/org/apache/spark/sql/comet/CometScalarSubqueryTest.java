@@ -19,12 +19,7 @@
 
 package org.apache.spark.sql.comet;
 
-import java.util.ArrayList;
-import java.util.List;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
-import java.util.concurrent.atomic.LongAdder;
 
 import org.junit.Test;
 
@@ -34,10 +29,7 @@ import org.apache.spark.sql.execution.ScalarSubquery;
 import org.apache.comet.CometRuntimeException;
 
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertNull;
-import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
-import static org.junit.Assert.assertTrue;
 
 public class CometScalarSubqueryTest {
 
@@ -47,90 +39,18 @@ public class CometScalarSubqueryTest {
     ScalarSubquery registered = new ScalarSubquery(null, new ExprId(10L, UUID.randomUUID()));
     CometScalarSubquery.setSubquery(planId, registered);
     try {
-      CometRuntimeException missingId =
-          assertThrows(CometRuntimeException.class, () -> CometScalarSubquery.isNull(planId, 11L));
-      assertEquals("Subquery 11 not found for plan " + planId + ".", missingId.getMessage());
+      assertNotFound(planId, 11L);
+      assertNotFound(planId - 1, 10L);
     } finally {
       CometScalarSubquery.removeSubquery(planId, registered);
     }
 
-    CometRuntimeException afterRemove =
-        assertThrows(CometRuntimeException.class, () -> CometScalarSubquery.isNull(planId, 10L));
-    assertEquals("Subquery 10 not found for plan " + planId + ".", afterRemove.getMessage());
+    assertNotFound(planId, 10L);
   }
 
-  @Test
-  public void removeKeepsOtherSubqueriesOfThePlan() {
-    CometScalarSubquery.SubqueryMap<String> map = new CometScalarSubquery.SubqueryMap<>();
-    map.put(1, 10, "a");
-    map.put(1, 11, "b");
-
-    map.remove(1, 10);
-    assertNull(map.get(1, 10));
-    assertEquals("b", map.get(1, 11));
-
-    map.remove(1, 11);
-    assertNull(map.get(1, 11));
-    assertNull(map.get(2, 10));
-  }
-
-  /** The outer map resizes while it grows, so each round starts from a fresh map. */
-  @Test(timeout = 60000)
-  public void readsFindARegisteredPlanWhileOtherPlansComeAndGo() throws Exception {
-    long plan = 1;
-    long id = 7;
-    Object subquery = new Object();
-    AtomicReference<CometScalarSubquery.SubqueryMap<Object>> current = new AtomicReference<>();
-    AtomicBoolean stop = new AtomicBoolean();
-    LongAdder reads = new LongAdder();
-    LongAdder failed = new LongAdder();
-
-    List<Thread> readers = new ArrayList<>();
-    for (int r = 0; r < 8; r++) {
-      Thread reader =
-          new Thread(
-              () -> {
-                while (!stop.get()) {
-                  CometScalarSubquery.SubqueryMap<Object> map = current.get();
-                  if (map == null) {
-                    continue;
-                  }
-                  try {
-                    if (map.get(plan, id) != subquery) {
-                      failed.increment();
-                    }
-                  } catch (RuntimeException e) {
-                    failed.increment();
-                  }
-                  reads.increment();
-                }
-              });
-      reader.setDaemon(true);
-      reader.start();
-      readers.add(reader);
-    }
-
-    try {
-      for (int round = 0; round < 10000; round++) {
-        CometScalarSubquery.SubqueryMap<Object> map = new CometScalarSubquery.SubqueryMap<>();
-        map.put(plan, id, subquery);
-        current.set(map);
-        for (long other = 100; other < 164; other++) {
-          map.put(other, id, subquery);
-        }
-        for (long other = 100; other < 164; other++) {
-          map.remove(other, id);
-        }
-        assertSame(subquery, map.get(plan, id));
-      }
-    } finally {
-      stop.set(true);
-      for (Thread reader : readers) {
-        reader.join();
-      }
-    }
-
-    assertTrue(reads.sum() > 0);
-    assertEquals("reads that missed the registered plan or threw", 0, failed.sum());
+  private static void assertNotFound(long planId, long id) {
+    CometRuntimeException error =
+        assertThrows(CometRuntimeException.class, () -> CometScalarSubquery.isNull(planId, id));
+    assertEquals("Subquery " + id + " not found for plan " + planId + ".", error.getMessage());
   }
 }
