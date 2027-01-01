@@ -28,6 +28,7 @@ import java.util.concurrent.ConcurrentHashMap
 import scala.collection.mutable
 import scala.collection.mutable.ListBuffer
 import scala.jdk.CollectionConverters._
+import scala.util.Try
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.spark.internal.Logging
@@ -668,7 +669,7 @@ case class CometScanRule(session: SparkSession)
           } catch {
             case e: Exception =>
               fallbackReasons += "Iceberg reflection failure: Could not validate " +
-                s"FileScanTasks: ${e.getMessage}"
+                s"FileScanTasks: ${NativeConfig.redactLocations(e.getMessage)}"
               return withFallbackReasons(scanExec, fallbackReasons.toSet)
           }
 
@@ -677,8 +678,9 @@ case class CometScanRule(session: SparkSession)
         // NOT the metadata bucket. When data/delete files span multiple S3 buckets, one FileIO
         // cannot carry each bucket's per-bucket endpoint/credentials, so fall back.
         if (taskValidation.dataFileBuckets.size > 1) {
+          val buckets = taskValidation.dataFileBuckets.toSeq.sorted.map(CometScanRule.displayHost)
           fallbackReasons += "Iceberg scan reads data/delete files across multiple S3 buckets " +
-            s"(${taskValidation.dataFileBuckets.toSeq.sorted.mkString(", ")}); Comet's native " +
+            s"(${buckets.mkString(", ")}); Comet's native " +
             "reader uses a single object-store configuration per scan and cannot apply " +
             "per-bucket S3 settings to each"
           return withFallbackReasons(scanExec, fallbackReasons.toSet)
@@ -692,6 +694,14 @@ case class CometScanRule(session: SparkSession)
 
         val metadataLocationOpt = tableOpt.flatMap { table =>
           IcebergReflection.getMetadataLocation(table)
+        }
+
+        metadataLocationOpt match {
+          case Some(location) if Try(new java.net.URI(location)).isFailure =>
+            fallbackReasons += "Iceberg metadata location " +
+              s"${NativeConfig.displayLocation(location)} is not a valid URI"
+            return withFallbackReasons(scanExec, fallbackReasons.toSet)
+          case _ =>
         }
 
         val metadataOpt = metadataLocationOpt.flatMap { metadataLocation =>
@@ -791,7 +801,8 @@ case class CometScanRule(session: SparkSession)
           } catch {
             case e: Exception =>
               logError(
-                s"Failed to extract catalog properties from Iceberg scan: ${e.getMessage}",
+                "Failed to extract catalog properties from Iceberg scan: " +
+                  NativeConfig.redactLocations(e.getMessage),
                 e)
               None
           }
@@ -920,7 +931,7 @@ case class CometScanRule(session: SparkSession)
             } catch {
               case e: Exception =>
                 fallbackReasons += "Iceberg reflection failure: could not verify V3 default " +
-                  s"values: ${e.getMessage}"
+                  s"values: ${NativeConfig.redactLocations(e.getMessage)}"
                 false
             }
           }
@@ -989,7 +1000,7 @@ case class CometScanRule(session: SparkSession)
           } catch {
             case e: Exception =>
               fallbackReasons += "Iceberg reflection failure: could not verify column " +
-                s"types: ${e.getMessage}"
+                s"types: ${NativeConfig.redactLocations(e.getMessage)}"
               false
           }
 
@@ -1027,7 +1038,7 @@ case class CometScanRule(session: SparkSession)
           } catch {
             case e: Exception =>
               fallbackReasons += "Iceberg reflection failure: could not compare nested fields " +
-                s"with the table's schema history: ${e.getMessage}"
+                "with the table's schema history: " + NativeConfig.redactLocations(e.getMessage)
               false
           }
 
@@ -1047,7 +1058,7 @@ case class CometScanRule(session: SparkSession)
           } catch {
             case e: Exception =>
               fallbackReasons += "Iceberg reflection failure: could not verify encryption key " +
-                s"length: ${e.getMessage}"
+                s"length: ${NativeConfig.redactLocations(e.getMessage)}"
               false
           }
 
@@ -1068,8 +1079,9 @@ case class CometScanRule(session: SparkSession)
         val allLocationsOpenable = taskValidation.hostlessLocation match {
           case Some(loc) =>
             fallbackReasons += "Iceberg scan references a data/delete file location without a " +
-              s"URL host ('$loc'); Comet's native Iceberg reader opens files by their raw " +
-              "location and cannot promote a bucket from the path"
+              s"URL host ('${NativeConfig.displayLocation(loc)}'); Comet's native Iceberg " +
+              "reader opens files by their raw location and cannot promote a bucket from " +
+              "the path"
             false
           case None => true
         }
@@ -1088,7 +1100,9 @@ case class CometScanRule(session: SparkSession)
           val undeclared = CometIcebergNativeScan.undeclaredHdfsNameservice(
             taskValidation.hdfsAuthorities,
             metadata.catalogProperties)
-          undeclared.foreach { ns =>
+          undeclared.foreach { authority =>
+            val ns =
+              CometScanRule.displayHost(authority.substring(authority.lastIndexOf('@') + 1))
             fallbackReasons += s"Iceberg scan reads HDFS authority '$ns', which has no port and " +
               "which the Hadoop configuration does not declare as a nameservice " +
               s"(dfs.ha.namenodes.$ns, and a host:port dfs.namenode.rpc-address.$ns.<id> for " +
@@ -1300,7 +1314,7 @@ case class CometScanRule(session: SparkSession)
               // Reflection failure means we cannot verify safety - must fall back
               hasUnsupportedDeletes = true
               fallbackReasons += "Iceberg reflection failure: Could not verify delete file " +
-                s"types for safety: ${e.getMessage}"
+                s"types for safety: ${NativeConfig.redactLocations(e.getMessage)}"
           }
 
           !hasUnsupportedDeletes
@@ -1663,7 +1677,7 @@ object CometScanRule extends Logging {
         root.scheme.isDefined && !root.isLibhdfs && !root.isAlias &&
           !objectStoreAcceptsPath(root.uri))
       .map(root =>
-        s"$scanName cannot open path '${root.uri}': object_store " +
+        s"$scanName cannot open path '${NativeConfig.displayPath(root.uri)}': object_store " +
           "rejects it (e.g. an unsupported character in the path)")
   }
 
@@ -1749,6 +1763,13 @@ object CometScanRule extends Logging {
     (scheme.exists(s3CompliantSchemes.contains) &&
       NativeConfig.bucketForUri(uri, s3CompliantSchemes).isDefined)
   }
+
+  /**
+   * A bucket or portless HDFS host for a message. Neither holds a `:`, so one inside it means the
+   * authority ended at a `/`, `?` or `#` in a password, and `host` holds the start of it.
+   */
+  private def displayHost(host: String): String =
+    if (host.stripSuffix(":").contains(':')) "<unparseable>" else host
 
   /**
    * Single-pass validation of Iceberg FileScanTasks.

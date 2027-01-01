@@ -58,6 +58,7 @@ import com.google.protobuf.CodedOutputStream
 
 import org.apache.comet.{CometConf, CometExecIterator, CometExplainInfo, CometRuntimeException, ConfigEntry, ContribServices}
 import org.apache.comet.CometSparkSessionExtensions.{isCometShuffleEnabled, withFallbackReason, withFallbackReasons}
+import org.apache.comet.objectstore.NativeConfig
 import org.apache.comet.parquet.{CometParquetUtils, HadoopFileOutput}
 import org.apache.comet.rules.CometExecRule
 import org.apache.comet.serde.{CometCollectBuffer, CometOperatorSerde, Compatible, OperatorOuterClass, QueryContextInterner, SupportLevel, Unsupported}
@@ -347,6 +348,19 @@ private[comet] object PlanDataInjector extends Logging {
    */
   private[comet] def withPlanId(key: String, planId: Int): String = s"$key#$planId"
 
+  // The hash and plan id that end a key.
+  private val keyTail = "(?:_-?[0-9]+)?(?:#[0-9]+)?\\z".r
+
+  /**
+   * `key` for a message, with the secrets of a location in it redacted. The hash and plan id
+   * stay, since they tell two scans of one table apart. A key without a hash may keep digits that
+   * end its location.
+   */
+  private[comet] def displayKey(key: String): String = {
+    val tail = keyTail.findFirstIn(key).getOrElse("")
+    NativeConfig.redactLocations(key.stripSuffix(tail)) + tail
+  }
+
   private def injectPlanData(
       op: Operator,
       commonByKey: Map[String, Array[Byte]],
@@ -365,7 +379,8 @@ private[comet] object PlanDataInjector extends Logging {
                   val prepared = prepareShared(injector, key, commonBytes, preparedCommons)
                   injector.inject(op, prepared, partitionBytes)
                 case _ =>
-                  throw new CometRuntimeException(s"Missing planning data for key: $key")
+                  throw new CometRuntimeException(
+                    s"Missing planning data for key: ${displayKey(key)}")
               }
             case None => op
           }
@@ -536,7 +551,8 @@ private[comet] object PlanDataInjector extends Logging {
           case Some(existing) if same(existing, value) => acc
           case Some(_) =>
             throw new CometRuntimeException(
-              s"Two scans in one native plan have different planning data under key $key")
+              "Two scans in one native plan have different planning data under key " +
+                displayKey(key))
         }
       }
     }
@@ -902,7 +918,9 @@ private[comet] case class NativeExecContext(
   require(
     perPartitionByKey.values.forall(_.length == numPartitions),
     s"All per-partition arrays must have length $numPartitions, but found: " +
-      perPartitionByKey.map { case (key, arr) => s"$key -> ${arr.length}" }.mkString(", "))
+      perPartitionByKey
+        .map { case (key, arr) => s"${PlanDataInjector.displayKey(key)} -> ${arr.length}" }
+        .mkString(", "))
 }
 
 /**

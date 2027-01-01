@@ -908,6 +908,39 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
       s"expected the nameservice fall-back reason, got: $reasons")
   }
 
+  test("iceberg scan: the undeclared nameservice reason hides user info") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    // The `/` in the second password ends the authority early.
+    Seq(
+      ("alice:SECRET@ns1", "hdfs://alice:SECRET@ns1", "ns1"),
+      ("alice:SEC", "hdfs://alice:SEC/RET@ns1", "<unparseable>")).foreach {
+      case (authority, root, shown) =>
+        val (claimed, reasons) = planIcebergScanOverHdfs(
+          Seq(s"$root/warehouse/db/t/a.parquet"),
+          Seq("dfs.nameservices" -> authority))
+        assert(claimed.isEmpty, "an undeclared nameservice must not be claimed natively")
+        val reason = reasons.find(_.contains(undeclaredReason)).getOrElse(fail(s"got: $reasons"))
+        assert(reason.contains(s"HDFS authority '$shown'"), reason)
+        assert(reason.contains(s"dfs.namenode.rpc-address.$shown.<id>"), reason)
+        Seq("alice", "SEC").foreach(marker => assert(!reason.contains(marker), reason))
+    }
+  }
+
+  test("iceberg scan: the multiple buckets reason hides a password cut at a slash") {
+    assume(icebergAvailable, "Iceberg not available in classpath")
+    // The bucket of the first file is read as `alice:12`, since `:34` looks like a port.
+    val (claimed, reasons) = planIcebergScanOverHdfs(
+      Seq(
+        "s3://alice:12:34/x@bucket/a.parquet",
+        "s3://alice:SEC/RET@bucket/b.parquet",
+        "s3://user:SECRET@other/c.parquet"))
+    assert(claimed.isEmpty, "files in several buckets must not be claimed natively")
+    val reason =
+      reasons.find(_.contains("multiple S3 buckets")).getOrElse(fail(s"got: $reasons"))
+    assert(reason.contains("(<unparseable>, <unparseable>, other)"), reason)
+    Seq("alice", "12", "SEC").foreach(marker => assert(!reason.contains(marker), reason))
+  }
+
   test("iceberg scan: a portless plain HDFS host is claimed on Hadoop's default port") {
     assume(icebergAvailable, "Iceberg not available in classpath")
     // iceberg-rust has no default NameNode port, so `hdfs://nn.example.com/...` would be a

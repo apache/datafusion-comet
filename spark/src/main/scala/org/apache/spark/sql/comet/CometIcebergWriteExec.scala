@@ -39,6 +39,7 @@ import com.google.protobuf.CodedOutputStream
 
 import org.apache.comet.{CometExecIterator, CometShuffleBlockIterator}
 import org.apache.comet.iceberg.IcebergReflection
+import org.apache.comet.objectstore.NativeConfig
 import org.apache.comet.serde.OperatorOuterClass.Operator
 
 /**
@@ -129,7 +130,9 @@ case class CometIcebergWriteExec(
   // CometIcebergNativeScanExec: emit output plus a short human-readable descriptor instead.
   override def stringArgs: Iterator[Any] = {
     val common = nativeOp.getIcebergWrite.getCommon
-    Iterator(output, s"${common.getDataLocation}, ${common.getWriterMode}")
+    Iterator(
+      output,
+      s"${NativeConfig.displayLocation(common.getDataLocation)}, ${common.getWriterMode}")
   }
 
   // Names mirror Spark's stock `BatchWriteHelper` metrics (`numFiles` / `numOutputRows` /
@@ -587,7 +590,9 @@ private class CometIcebergScanWriteRDD(
   require(
     perPartitionByKey.values.forall(_.length == numPartitions),
     s"The scan's file tasks must cover its $numPartitions partitions, got " +
-      perPartitionByKey.map { case (key, data) => s"$key -> ${data.length}" }.mkString(", "))
+      perPartitionByKey
+        .map { case (key, data) => s"${PlanDataInjector.displayKey(key)} -> ${data.length}" }
+        .mkString(", "))
 
   // The plan is the same for every task, so tasks share its parsed form (see `parseBasePlan`).
   private val basePlan = CometExec.serializeNativePlan(nativeOp)

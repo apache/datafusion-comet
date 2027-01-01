@@ -36,6 +36,7 @@ import org.apache.spark.util.AccumulatorV2
 import com.google.common.base.Objects
 
 import org.apache.comet.iceberg.CometIcebergNativeScanMetadata
+import org.apache.comet.objectstore.NativeConfig
 import org.apache.comet.serde.OperatorOuterClass.Operator
 import org.apache.comet.serde.operator.CometIcebergNativeScan
 
@@ -360,14 +361,21 @@ case class CometIcebergNativeScanExec(
     // Use metadata task count to avoid triggering serializedPartitionData during planning
     val hasMeta = nativeIcebergScanMetadata != null && nativeIcebergScanMetadata.tasks != null
     val taskCount = if (hasMeta) nativeIcebergScanMetadata.tasks.size() else 0
-    val scanDesc = if (originalPlan != null) originalPlan.scan.description() else "canonicalized"
+    // Iceberg describes a table loaded by path by its location. URLs in pushed filters are shown
+    // the same way.
+    val scanDesc =
+      if (originalPlan != null) NativeConfig.redactLocations(originalPlan.scan.description())
+      else "canonicalized"
     // Include runtime filters (DPP) in string representation
     val runtimeFiltersStr = if (runtimeFilters.nonEmpty) {
       s", runtimeFilters=${runtimeFilters.mkString("[", ", ", "]")}"
     } else {
       ""
     }
-    Iterator(output, s"$metadataLocation, $scanDesc$runtimeFiltersStr", taskCount)
+    Iterator(
+      output,
+      s"${NativeConfig.displayLocation(metadataLocation)}, $scanDesc$runtimeFiltersStr",
+      taskCount)
   }
 
   /**
