@@ -108,6 +108,9 @@ size is a small fraction of the task's share. After Spark grants less than asked
 until whole grants add up to a chunk, and once a task's pool has given back everything it took, any kept bytes go back
 to Spark.
 
+Try 8 MiB as a starting point, but keep the chunk size well below one task's share of the off-heap pool to
+reduce the risk of forcing other consumers to spill.
+
 ## Configuring Executor Memory Overhead
 
 Enabling off-heap memory is not sufficient on its own. The cluster manager sizes the executor

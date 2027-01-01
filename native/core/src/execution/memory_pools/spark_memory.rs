@@ -965,6 +965,33 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_grant_includes_the_kept_bytes() {
+        let fake = FakeSpark::with(100);
+        let spark = SparkMemory::with_manager(Box::new(chunked(&fake, 100)), 0);
+        // 20 lent and 80 kept, and Spark has nothing left.
+        assert_eq!(spark.try_acquire(20).unwrap(), Ok(()));
+        assert_eq!(fake.held(), 100);
+        assert_eq!(
+            spark.try_acquire(200).unwrap(),
+            Err(Refusal {
+                overcommit: 0,
+                granted: 80
+            })
+        );
+        assert_eq!(fake.held(), 20);
+    }
+
+    #[test]
+    fn grow_uses_the_kept_bytes_before_overcommitting() {
+        let fake = FakeSpark::with(100);
+        let spark = SparkMemory::with_manager(Box::new(chunked(&fake, 100)), 0);
+        assert_eq!(spark.try_acquire(20).unwrap(), Ok(()));
+        spark.acquire(200);
+        assert_eq!(spark.overcommit(), 120);
+        assert_eq!(fake.held(), 100);
+    }
+
+    #[test]
     fn concurrent_changes_through_chunks_hand_spark_back_exactly_what_it_granted() {
         concurrent_changes_through_chunks(1 << 20);
     }
