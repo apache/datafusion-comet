@@ -19,7 +19,7 @@
 
 package org.apache.spark.sql.comet;
 
-import java.util.HashMap;
+import java.util.concurrent.ConcurrentHashMap;
 
 import org.apache.spark.sql.execution.ScalarSubquery;
 import org.apache.spark.sql.types.Decimal;
@@ -29,6 +29,8 @@ import org.apache.comet.CometRuntimeException;
 
 /** A helper class to execute scalar subqueries and retrieve subquery results from native code. */
 public class CometScalarSubquery {
+  private record SubqueryKey(long planId, long id) {}
+
   /**
    * A map from (planId, subqueryId) to the corresponding ScalarSubquery. We cannot simply use
    * `subqueryId` because same query plan may be executed multiple times in same executor (i.e., JVM
@@ -36,33 +38,25 @@ public class CometScalarSubquery {
    * execution, the second execution will fail to find the ScalarSubquery if the native code is
    * still running.
    */
-  private static final HashMap<Long, HashMap<Long, ScalarSubquery>> subqueryMap = new HashMap<>();
+  private static final ConcurrentHashMap<SubqueryKey, ScalarSubquery> subqueryMap =
+      new ConcurrentHashMap<>();
 
-  public static synchronized void setSubquery(long planId, ScalarSubquery subquery) {
-    if (!subqueryMap.containsKey(planId)) {
-      subqueryMap.put(planId, new HashMap<>());
-    }
-
-    subqueryMap.get(planId).put(subquery.exprId().id(), subquery);
+  public static void setSubquery(long planId, ScalarSubquery subquery) {
+    subqueryMap.put(new SubqueryKey(planId, subquery.exprId().id()), subquery);
   }
 
-  public static synchronized void removeSubquery(long planId, ScalarSubquery subquery) {
-    if (subqueryMap.containsKey(planId)) {
-      subqueryMap.get(planId).remove(subquery.exprId().id());
-
-      if (subqueryMap.get(planId).isEmpty()) {
-        subqueryMap.remove(planId);
-      }
-    }
+  public static void removeSubquery(long planId, ScalarSubquery subquery) {
+    subqueryMap.remove(new SubqueryKey(planId, subquery.exprId().id()));
   }
 
   /** Retrieve the result of subquery. */
-  private static Object getSubquery(Long planId, Long id) {
-    if (!subqueryMap.containsKey(planId)) {
+  private static Object getSubquery(long planId, long id) {
+    ScalarSubquery subquery = subqueryMap.get(new SubqueryKey(planId, id));
+    if (subquery == null) {
       throw new CometRuntimeException("Subquery " + id + " not found for plan " + planId + ".");
     }
 
-    return subqueryMap.get(planId).get(id).eval(null);
+    return subquery.eval(null);
   }
 
   /** Check if the result of a subquery is null. Called from native code. */

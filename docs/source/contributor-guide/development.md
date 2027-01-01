@@ -103,8 +103,8 @@ blocked there hands its other tasks to another thread, and they keep running, in
 would release the memory.
 
 **Scalar subqueries call into the JVM.** `Subquery::evaluate()` calls static methods on
-`CometScalarSubquery` via JNI. These use a static `HashMap`, not thread-locals, so they are
-safe from any thread.
+`CometScalarSubquery` via JNI. A static `ConcurrentHashMap` lets any thread look up a subquery by
+iterator ID and subquery ID while other tasks register or remove their own subqueries.
 
 **Parquet encryption calls into the JVM.** `CometKeyRetriever::retrieve_key()` calls the JVM
 to unwrap decryption keys during Parquet reads. It uses a stored `GlobalRef` and a cached
@@ -155,7 +155,8 @@ static TASK_SHARED_MEMORY_POOLS: Lazy<Mutex<HashMap<i64, PerTaskMemoryPool>>> = 
 **Java:** `static` fields, especially mutable collections:
 
 ```java
-private static final HashMap<Long, HashMap<Long, ScalarSubquery>> subqueryMap = new HashMap<>();
+private static final ConcurrentHashMap<SubqueryKey, ScalarSubquery> subqueryMap =
+    new ConcurrentHashMap<>();
 ```
 
 **Scala:** `object` declarations (companion objects are JVM singletons) holding mutable state:
