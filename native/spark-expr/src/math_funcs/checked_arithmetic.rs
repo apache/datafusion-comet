@@ -32,6 +32,7 @@ use datafusion::common::DataFusionError;
 use datafusion::common::ScalarValue;
 use datafusion::physical_plan::ColumnarValue;
 use std::collections::TryReserveError;
+use std::ops::BitOr;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,35 +106,59 @@ where
     checked_binary(left, right, |l, r| l.div_checked(r))
 }
 
+/// A per-row overflow flag that can be combined across rows with `|`.
+///
+/// The default value means no overflow. Signed integers use their own sign bit,
+/// so LLVM doesn't narrow a vector of flags to one byte per row on every
+/// iteration.
+trait OverflowFlag: Copy + Default + BitOr<Output = Self> {
+    fn is_set(self) -> bool;
+}
+
+impl OverflowFlag for bool {
+    #[inline]
+    fn is_set(self) -> bool {
+        self
+    }
+}
+
 /// Wrapping `+`, `-` and `*` that also report whether they overflowed, written
 /// so that LLVM vectorizes a loop over them. This mirrors the private
-/// `OverflowingOp` that apache/arrow-rs#12058 adds to arrow-arith.
+/// `OverflowingOp` in arrow-arith (apache/arrow-rs#12058, apache/arrow-rs#12866).
 ///
-/// The signed `overflowing_add` and `overflowing_sub` lower to
-/// `llvm.sadd.with.overflow` and `llvm.ssub.with.overflow`, which LLVM doesn't
-/// vectorize, so the impls test the sign bits instead.
-trait OverflowingOp: Sized {
-    fn add_overflowing(self, rhs: Self) -> (Self, bool);
-    fn sub_overflowing(self, rhs: Self) -> (Self, bool);
+/// LLVM versions before 23 don't vectorize a loop over the signed
+/// `overflowing_add` or `overflowing_sub`, so the impls compare the wrapping
+/// result with the left operand.
+trait OverflowingOp: OverflowFlag {
+    fn add_overflowing(self, rhs: Self) -> (Self, Self);
+    fn sub_overflowing(self, rhs: Self) -> (Self, Self);
     fn mul_overflowing(self, rhs: Self) -> (Self, bool);
 }
 
 macro_rules! signed_overflowing_op {
     ($($t:ty $(=> $wide:ty)?),*) => {$(
+        impl OverflowFlag for $t {
+            #[inline]
+            fn is_set(self) -> bool {
+                self < 0
+            }
+        }
+
         impl OverflowingOp for $t {
             #[inline]
-            fn add_overflowing(self, rhs: Self) -> (Self, bool) {
+            fn add_overflowing(self, rhs: Self) -> (Self, Self) {
                 let sum = self.wrapping_add(rhs);
-                // Overflow iff both operands have the same sign and `sum` has the other.
-                (sum, (self ^ sum) & (rhs ^ sum) < 0)
+                // Without overflow, `sum < self` iff `rhs` is negative. Inverting
+                // `rhs` when `sum < self` sets the sign bit iff the two disagree.
+                (sum, if sum < self { !rhs } else { rhs })
             }
 
             #[inline]
-            fn sub_overflowing(self, rhs: Self) -> (Self, bool) {
+            fn sub_overflowing(self, rhs: Self) -> (Self, Self) {
                 let difference = self.wrapping_sub(rhs);
-                // Overflow iff the operands have different signs and `difference`
-                // doesn't have the sign of `self`.
-                (difference, (self ^ rhs) & (self ^ difference) < 0)
+                // As in `add_overflowing`, but without overflow `difference > self`
+                // iff `rhs` is negative.
+                (difference, if difference > self { !rhs } else { rhs })
             }
 
             #[inline]
@@ -212,7 +237,7 @@ where
 /// branching on overflow, and makes every row that overflowed null.
 ///
 /// `l_s` and `r_s` say whether each side is a scalar, held as a one-row array.
-fn overflowing_op<T, F>(
+fn overflowing_op<T, F, Flag>(
     l: &PrimitiveArray<T>,
     l_s: bool,
     r: &PrimitiveArray<T>,
@@ -221,8 +246,8 @@ fn overflowing_op<T, F>(
 ) -> Result<PrimitiveArray<T>, DataFusionError>
 where
     T: ArrowPrimitiveType,
-    T::Native: OverflowingOp,
-    F: Fn(T::Native, T::Native) -> (T::Native, bool),
+    F: Fn(T::Native, T::Native) -> (T::Native, Flag),
+    Flag: OverflowFlag,
 {
     match (l_s, r_s) {
         (true, true) | (false, false) => {
@@ -237,14 +262,14 @@ where
             let values = collect_overflowing(pairs.map(|(&l, &r)| op(l, r)))?;
             let nulls = NullBuffer::union(l.nulls(), r.nulls());
             let (l, r) = (l.values(), r.values());
-            Ok(null_overflows(values, nulls, |i| op(l[i], r[i]).1))
+            Ok(null_overflows(values, nulls, |i| op(l[i], r[i]).1.is_set()))
         }
         (true, false) => match (l.null_count() == 0).then(|| l.value(0)) {
             None => Ok(PrimitiveArray::new_null(r.len())),
             Some(l) => {
                 let values = collect_overflowing(r.values().iter().map(|&r| op(l, r)))?;
                 let (nulls, r) = (r.nulls().cloned(), r.values());
-                Ok(null_overflows(values, nulls, |i| op(l, r[i]).1))
+                Ok(null_overflows(values, nulls, |i| op(l, r[i]).1.is_set()))
             }
         },
         (false, true) => match (r.null_count() == 0).then(|| r.value(0)) {
@@ -252,7 +277,7 @@ where
             Some(r) => {
                 let values = collect_overflowing(l.values().iter().map(|&l| op(l, r)))?;
                 let (nulls, l) = (l.nulls().cloned(), l.values());
-                Ok(null_overflows(values, nulls, |i| op(l[i], r).1))
+                Ok(null_overflows(values, nulls, |i| op(l[i], r).1.is_set()))
             }
         },
     }
@@ -296,17 +321,17 @@ fn memory_error(e: TryReserveError) -> DataFusionError {
 /// every instance here keeps the flag in a register with `extend` in release
 /// builds for `neoverse-n1` and `x86-64-v3`. All but `i64` `mul` vectorize.
 #[inline(never)]
-fn collect_overflowing<N>(
-    iter: impl ExactSizeIterator<Item = (N, bool)>,
+fn collect_overflowing<N, Flag: OverflowFlag>(
+    iter: impl ExactSizeIterator<Item = (N, Flag)>,
 ) -> Result<(Vec<N>, bool), DataFusionError> {
     let mut values = Vec::new();
     values.try_reserve_exact(iter.len()).map_err(memory_error)?;
-    let mut overflow = false;
+    let mut overflow = Flag::default();
     values.extend(iter.map(|(value, overflowed)| {
-        overflow |= overflowed;
+        overflow = overflow | overflowed;
         value
     }));
-    Ok((values, overflow))
+    Ok((values, overflow.is_set()))
 }
 
 fn integer_type_name(data_type: &DataType) -> Result<&'static str, DataFusionError> {
