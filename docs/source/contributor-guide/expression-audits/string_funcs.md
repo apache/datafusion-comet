@@ -139,51 +139,7 @@
 
   Padding with a length column estimates the output from the target lengths and the input byte span. It skips lengths paired with null strings by walking the string validity bitmap. If the estimate would exceed the reservation cap, padding can refine the input byte span by pairing strings and lengths. A bound within the offset limit lets padding skip per-row offset checks. The error suggests a shorter padding length when one value is too large and a smaller batch when the combined output is too large.
 
-  The reservation benchmarks below cover the initial 8 MiB implementation (`a68f2d86`). Benchmarks used Apple arm64, macOS 27.2.1, Rust 1.97.1, Arrow 60.1.0, DataFusion 56.0.0, and the Cargo release profile with thin LTO. Each batch contains 8,192 rows. The main column uses the kernel sources from `1c0eb0b8` with the same lockfile and harness. The PR baseline uses `e85e22ca`. Each result averages the medians of two process runs with reversed variant order. The padding harness used 20 Criterion samples, a 250 ms warmup, and a 650 ms measurement target.
-
-  Padding time in microseconds per batch from `native/spark-expr/benches/padding.rs`.
-
-  | Case                                    | Main `1c0eb0b8` | PR `e85e22ca` | 1 MiB prototype | 8 MiB with short-padding fast path |
-  | --------------------------------------- | --------------: | ------------: | --------------: | ---------------------------------: |
-  | `spark_lpad: default padding`           |            67.8 |          70.6 |            83.8 |                               75.3 |
-  | `ascii/long/dense_nulls/pad_column`     |           121.4 |         142.9 |           143.0 |                              127.3 |
-  | `ascii/long/dense_nulls/pad_scalar`     |            98.7 |         117.4 |           117.9 |                              100.0 |
-  | `ascii/long/no_nulls/pad_column`        |           225.4 |         262.1 |           261.5 |                              231.6 |
-  | `ascii/long/no_nulls/pad_scalar`        |           179.8 |         217.5 |           212.5 |                              184.4 |
-  | `ascii/long/sparse_nulls/pad_column`    |           211.9 |         252.4 |           249.2 |                              217.5 |
-  | `ascii/long/sparse_nulls/pad_scalar`    |           175.5 |         209.4 |           210.7 |                              180.0 |
-  | `utf8/long/dense_nulls/pad_column`      |           380.5 |         338.2 |           270.2 |                              238.3 |
-  | `utf8/long/dense_nulls/pad_scalar`      |           345.8 |         297.2 |           231.3 |                              197.4 |
-  | `utf8/long/dense_nulls/truncate_scalar` |           110.3 |         106.9 |           104.8 |                              107.5 |
-  | `utf8/long/no_nulls/pad_column`         |           718.7 |         635.3 |           757.1 |                              439.7 |
-  | `utf8/long/no_nulls/pad_scalar`         |           658.5 |         564.5 |           689.4 |                              364.1 |
-  | `utf8/long/sparse_nulls/pad_column`     |           666.5 |         600.2 |           702.3 |                              414.4 |
-  | `utf8/long/sparse_nulls/pad_scalar`     |           604.7 |         533.1 |           638.8 |                              348.8 |
-
-  The probes report microseconds per batch and retained values-buffer bytes. The sparse padding input contains one `x` and 8,191 nulls, padded to 8,192 characters with `🙂`. The Base64 probes use 512-byte values, and `randstr` produces 160-byte values.
-
-  | Case                  | Output bytes |     Main `1c0eb0b8` |      PR `e85e22ca` |    1 MiB prototype | 8 MiB with short-padding fast path |
-  | --------------------- | -----------: | ------------------: | -----------------: | -----------------: | ---------------------------------: |
-  | Sparse UTF-8 padding  |       32,765 |   20.1 / 67,108,864 |      24.1 / 32,765 |      20.8 / 32,768 |                      19.8 / 32,768 |
-  | MIME Base64           |    5,734,400 |  1393.4 / 5,773,202 | 1382.6 / 5,773,202 | 1747.5 / 8,388,608 |                 1372.3 / 5,773,202 |
-  | `randstr`             |    1,310,720 |  2276.4 / 1,310,720 | 2274.7 / 1,310,720 | 2289.6 / 2,097,152 |                 2272.6 / 1,310,720 |
-  | Binary cast to Base64 |    5,595,136 | 1220.8 / 11,184,816 | 1253.2 / 5,625,172 | 1482.7 / 8,388,608 |                 1171.4 / 5,625,172 |
-
-  The 1 MiB prototype grew the values buffer in several long UTF-8 and Base64 cases. The 8 MiB cap reduced that growth in the measured cases and kept the sparse padding allocation at 32 KiB. Default short padding still took 4.7 µs longer per batch than `e85e22ca` in the paired measurements.
-
-  After adding offset checks and pairing target lengths with non-null strings, a fresh paired run of 15 padding cases against `a68f2d86` measured changes from −1.1% to +3.7%. Default `lpad` took 87.13 → 86.16 µs per batch, and `lpad` with a length column took 83.13 → 83.63 µs. Long UTF-8 truncation with dense nulls had the largest increase at 106.70 → 110.63 µs.
-
-  The follow-up benchmark covered 16 padding cases. Timings average the medians of two runs in reversed order, with 20 samples, a 200 ms warmup, and a 450 ms measurement target. Short ASCII truncation with a length column took the following times in microseconds per batch.
-
-  | Nulls  | Before offset checks (`a68f2d86`) | With offset checks (`2eb95ea5`) | With the batch bound fast path |
-  | ------ | ---------------------------------: | -------------------------------: | -----------------------------: |
-  | None   |                              82.04 |                            85.90 |                          79.53 |
-  | Sparse |                              67.42 |                            78.00 |                          69.35 |
-  | Dense  |                              55.53 |                            57.78 |                          50.09 |
-
-  Compared with `2eb95ea5`, default `lpad` took 81.94 → 65.90 µs. Long UTF-8 padding with a scalar length and sparse nulls had the largest measured increase at 326.98 → 335.62 µs (+2.6%).
-
-  Filtering target lengths through the validity bitmap was measured in 13 paired cases against `b1493cdf`, using the same sampling settings. Median changes ranged from −2.2% to +2.8%. Short ASCII truncation with a length column changed by +1.3% with no nulls, +0.4% with sparse nulls, and −2.2% with dense nulls.
+  The 8 MiB cap lets accurate estimates reserve more space up front and reduces buffer growth. In a MIME Base64 probe with 512-byte inputs, the 1 MiB prototype grew its values buffer to 8 MiB. The 8 MiB version retained about 5.5 MiB. Both caps retained 32 KiB in a padding batch with one non-null value and 8,191 nulls.
 
 - Spark 3.4.3 (audited 2026-05-27): identical to 3.5.8.
 - Spark 3.5.8 (audited 2026-05-27): baseline. `StringLPad(str, len, pad) -> StringType`; `len <= 0` returns the empty string, empty `pad` returns `str` unchanged, NULL inputs propagate. Comet serde requires `str` to be a column and `pad` to be a literal; otherwise falls back.
