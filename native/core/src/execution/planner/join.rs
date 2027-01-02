@@ -64,6 +64,7 @@ use crate::{
     execution::{
         operators::{
             DynamicFilterJoinExec, ExecutionError, ScanExec, ShuffleScanExec, SortedInputExec,
+            UnorderedInputExec,
         },
         spark_plan::SparkPlan,
     },
@@ -365,8 +366,19 @@ impl OperatorBuilder for SortMergeJoinBuilder {
         } else {
             None
         };
-        let left = Arc::clone(&join_params.left.native_plan);
-        let right = Arc::clone(&join_params.right.native_plan);
+        let mut left = Arc::clone(&join_params.left.native_plan);
+        let mut right = Arc::clone(&join_params.right.native_plan);
+
+        // DataFusion reports this join as ordered by the streamed side's order followed by the
+        // other side's, which streamed rows that tie on their order break; see
+        // `UnorderedInputExec`.
+        match join_params.join_type {
+            DFJoinType::Inner | DFJoinType::Left => {
+                right = Arc::new(UnorderedInputExec::new(right));
+            }
+            DFJoinType::Right => left = Arc::new(UnorderedInputExec::new(left)),
+            _ => {}
+        }
 
         let left_schema = left.schema();
         let right_schema = right.schema();

@@ -35,7 +35,7 @@ import org.apache.spark.sql.internal.SQLConf.SESSION_LOCAL_TIMEZONE
 import org.apache.spark.sql.types._
 
 import org.apache.comet.CometSparkSessionExtensions.{isSpark40Plus, isSpark41Plus, isSpark42Plus}
-import org.apache.comet.serde.{CometAdd, CometDivide, CometIntegralDivide, CometMultiply, CometRemainder, CometSubtract, Compatible, Unsupported}
+import org.apache.comet.serde.{CometAdd, CometDivide, CometIntegralDivide, CometMultiply, CometRemainder, CometSubtract, Compatible, SupportLevel, Unsupported}
 import org.apache.comet.testing.{DataGenOptions, FuzzDataGenerator}
 
 class CometExpressionSuite extends CometTestBase with AdaptiveSparkPlanHelper {
@@ -1806,6 +1806,50 @@ class CometExpressionSuite extends CometTestBase with AdaptiveSparkPlanHelper {
           if (isSpark40Plus) "NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION"
           else "NUMERIC_VALUE_OUT_OF_RANGE"
         checkSparkError(input.select(coarse + fine), overflow)
+      }
+    }
+  }
+
+  test("remainder falls back where Arrow's rem would panic or wrap at extreme scales") {
+    // #7865: Arrow computes precision - scale in i8 and the alignment factor with pow_wrapping.
+    withSQLConf("spark.sql.legacy.allowNegativeScaleOfDecimal" -> "true") {
+      def level(l: DecimalType, r: DecimalType): SupportLevel =
+        CometRemainder.getSupportLevel(
+          Remainder(AttributeReference("l", l)(), AttributeReference("r", r)()))
+      val unsupported = Unsupported(Some(CometRemainder.extremeDecimalScaleReason))
+      Seq(
+        // 128 integer digits, though the aligned width is only 3.
+        (DecimalType(3, -125), DecimalType(3, -125), unsupported),
+        (DecimalType(3, -124), DecimalType(3, -124), Compatible()),
+        // Aligned width 77 vs 76, in both operand orders.
+        (DecimalType(1, -76), DecimalType(1, 0), unsupported),
+        (DecimalType(1, 0), DecimalType(1, -76), unsupported),
+        (DecimalType(1, -75), DecimalType(1, 0), Compatible()),
+        // Mixed scales: the existing Decimal256 path stays native up to width 76.
+        (DecimalType(38, -38), DecimalType(38, 38), unsupported),
+        (DecimalType(38, 0), DecimalType(38, 38), Compatible())).foreach {
+        case (l, r, expected) => assert(level(l, r) == expected, s"$l % $r")
+      }
+    }
+  }
+
+  test("remainder at extreme negative scales matches Spark") {
+    withSQLConf(
+      "spark.sql.legacy.allowNegativeScaleOfDecimal" -> "true",
+      CometConf.COMET_EXEC_LOCAL_TABLE_SCAN_ENABLED.key -> "true",
+      SQLConf.OPTIMIZER_EXCLUDED_RULES.key ->
+        "org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation") {
+      // Columns on both sides, so PushFoldableIntoBranches cannot fold the remainder away.
+      def rem(rows: Seq[(String, String)], l: DecimalType, r: DecimalType): DataFrame =
+        rows.toDF("a", "b").select(col("a").cast(l) % col("b").cast(r))
+      val t = DecimalType(3, -125)
+      val u = DecimalType(1, -77)
+      val one = DecimalType(1, 0)
+      Seq(
+        rem(Seq(("3E+125", "2E+125"), ("0", "2E+125")), t, t),
+        rem(Seq(("1E+77", "5"), ("0", "5")), u, one),
+        rem(Seq(("5", "1E+77"), ("0", "1E+77")), one, u)).foreach { df =>
+        checkSparkAnswerAndFallbackReason(df, CometRemainder.extremeDecimalScaleReason)
       }
     }
   }
