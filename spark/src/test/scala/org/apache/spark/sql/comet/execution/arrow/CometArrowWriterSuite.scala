@@ -1199,6 +1199,27 @@ class CometArrowWriterSuite extends AnyFunSuite with Matchers {
     }
   }
 
+  test("a Spark batch too large for one Arrow batch is split into slices of one size") {
+    val values = Seq.tabulate(8)(i => s"row$i")
+    val strings = new OnHeapColumnVector(values.size, StringType)
+    values.zipWithIndex.foreach { case (s, i) => strings.putByteArray(i, s.getBytes) }
+    val input = new ColumnarBatch(Array[ColumnVector](strings), values.size)
+    val allocator = new RootAllocator(Long.MaxValue)
+    val reader = new SparkColumnarArrowReader(
+      allocator,
+      Utils.toArrowSchema(stringSchema, "UTC"),
+      Iterator.single(input),
+      maxRecordsPerBatch = 100,
+      maxOffset = 8)
+    try {
+      readStrings(reader) shouldBe ((values.grouped(2).toSeq, None))
+    } finally {
+      reader.close()
+      strings.close()
+      allocator.close()
+    }
+  }
+
   test("a row past the largest offset on its own still fails, after the rows before it") {
     val values = Seq("a", "b", "too long", "c")
     val strings = new OnHeapColumnVector(values.size, StringType)

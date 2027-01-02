@@ -48,6 +48,8 @@ private[comet] class SparkColumnarArrowReader(
 
   private var current: ColumnarBatch = _
   private var rowsConsumedInCurrent: Int = 0
+  // How many rows of `current` fit in an Arrow batch, once a larger slice of it did not.
+  private var maxSliceOfCurrent: Int = Int.MaxValue
   private var currentInputFilePath: String = _
   private var currentInputFileStart: Long = -1L
   private var currentInputFileLength: Long = -1L
@@ -70,6 +72,7 @@ private[comet] class SparkColumnarArrowReader(
       }
       current = source.next()
       rowsConsumedInCurrent = 0
+      maxSliceOfCurrent = Int.MaxValue
       currentInputFilePath = InputFileBlockHolder.getInputFilePath.toString
       currentInputFileStart = InputFileBlockHolder.getStartOffset
       currentInputFileLength = InputFileBlockHolder.getLength
@@ -112,7 +115,11 @@ private[comet] class SparkColumnarArrowReader(
     var more = true
     while (more) {
       val rows = math.min(batchSize - rowsProduced, current.numRows() - rowsConsumedInCurrent)
-      val written = writer.tryWriteColumns(current, rowsConsumedInCurrent, rows)
+      val slice = math.min(rows, maxSliceOfCurrent)
+      val written = writer.tryWriteColumns(current, rowsConsumedInCurrent, slice)
+      if (written > 0 && written < slice) {
+        maxSliceOfCurrent = written
+      }
       rowsConsumedInCurrent += written
       rowsProduced += written
       more = written == rows && rowsProduced < batchSize && {
