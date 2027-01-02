@@ -50,32 +50,31 @@ object CometArrowConverters extends Logging {
    * Convert an iterator of Spark `InternalRow`s into an iterator of Arrow `ColumnarBatch`es.
    *
    * Each call to `next()` allocates a fresh `VectorSchemaRoot`, writes up to `maxRecordsPerBatch`
-   * rows into it, and emits a `ColumnarBatch` wrapping that root. The consumer must close every
-   * emitted batch.
+   * rows into it, or fewer if a column's offsets would otherwise pass `maxOffset`, and emits a
+   * `ColumnarBatch` wrapping that root. The consumer must close every emitted batch.
    */
   def rowToArrowBatchIter(
       rowIter: Iterator[InternalRow],
       schema: StructType,
       maxRecordsPerBatch: Int,
       timeZoneId: String,
-      allocator: BufferAllocator): Iterator[ColumnarBatch] = {
+      allocator: BufferAllocator,
+      maxOffset: Int = Int.MaxValue): Iterator[ColumnarBatch] = {
     require(maxRecordsPerBatch > 0, "Maximum records per batch must be positive")
     val arrowSchema: Schema = Utils.toArrowSchema(schema, timeZoneId)
 
+    val rows = new RowSource(rowIter)
+
     new Iterator[ColumnarBatch] {
-      override def hasNext: Boolean = rowIter.hasNext
+      override def hasNext: Boolean = rows.hasNext
 
       override def next(): ColumnarBatch = {
         val root = VectorSchemaRoot.create(arrowSchema, allocator)
         // Same ownership rule as columnarBatchToArrowBatch: the caller only owns the batch that
         // rootAsBatch returns, so a throw from writing a row has to release the root here.
         closingRootOnFailure(root) {
-          val writer = ArrowWriter.create(root, maxRecordsPerBatch)
-          var rowCount = 0
-          while (rowIter.hasNext && rowCount < maxRecordsPerBatch) {
-            writer.write(rowIter.next())
-            rowCount += 1
-          }
+          val writer = ArrowWriter.create(root, maxRecordsPerBatch, maxOffset)
+          rows.writeTo(writer, maxRecordsPerBatch)
           writer.finish()
           NativeUtil.rootAsBatch(root)
         }

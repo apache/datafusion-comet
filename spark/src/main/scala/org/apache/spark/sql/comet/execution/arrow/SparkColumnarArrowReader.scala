@@ -34,18 +34,22 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
  * implementations aren't Arrow buffers, so this reader necessarily copies element values into
  * Arrow format. Each Spark batch is copied before the next is requested, since producers reuse
  * them, and batches are not combined across input-file boundaries, since Spark evaluates
- * `input_file_*` expressions from the current [[InputFileBlockHolder]].
+ * `input_file_*` expressions from the current [[InputFileBlockHolder]]. A batch also ends early
+ * if a column's offsets would otherwise pass `maxOffset`, the largest Arrow can address.
  */
 private[comet] class SparkColumnarArrowReader(
     allocator: BufferAllocator,
     arrowSchema: Schema,
     source: Iterator[ColumnarBatch],
     maxRecordsPerBatch: Int,
-    onConversionNs: Long => Unit = _ => ())
+    onConversionNs: Long => Unit = _ => (),
+    maxOffset: Int = Int.MaxValue)
     extends ArrowReader(allocator) {
 
   private var current: ColumnarBatch = _
   private var rowsConsumedInCurrent: Int = 0
+  // How many rows of `current` fit in an Arrow batch, once a larger slice of it did not.
+  private var maxSliceOfCurrent: Int = Int.MaxValue
   private var currentInputFilePath: String = _
   private var currentInputFileStart: Long = -1L
   private var currentInputFileLength: Long = -1L
@@ -68,6 +72,7 @@ private[comet] class SparkColumnarArrowReader(
       }
       current = source.next()
       rowsConsumedInCurrent = 0
+      maxSliceOfCurrent = Int.MaxValue
       currentInputFilePath = InputFileBlockHolder.getInputFilePath.toString
       currentInputFileStart = InputFileBlockHolder.getStartOffset
       currentInputFileLength = InputFileBlockHolder.getLength
@@ -105,15 +110,19 @@ private[comet] class SparkColumnarArrowReader(
     // Pulling the next source batch is the producer's time, not conversion time.
     var conversionNs = 0L
     var startNs = System.nanoTime()
-    val writer = ArrowWriter.create(getVectorSchemaRoot, batchSize)
+    val writer = ArrowWriter.create(getVectorSchemaRoot, batchSize, maxOffset)
     var rowsProduced = 0
     var more = true
     while (more) {
       val rows = math.min(batchSize - rowsProduced, current.numRows() - rowsConsumedInCurrent)
-      writer.writeColumns(current, rowsConsumedInCurrent, rows)
-      rowsConsumedInCurrent += rows
-      rowsProduced += rows
-      more = rowsProduced < batchSize && {
+      val slice = math.min(rows, maxSliceOfCurrent)
+      val written = writer.tryWriteColumns(current, rowsConsumedInCurrent, slice)
+      if (written > 0 && written < slice) {
+        maxSliceOfCurrent = written
+      }
+      rowsConsumedInCurrent += written
+      rowsProduced += written
+      more = written == rows && rowsProduced < batchSize && {
         conversionNs += System.nanoTime() - startNs
         val advanced = advanceToNonEmptyBatch()
         startNs = System.nanoTime()

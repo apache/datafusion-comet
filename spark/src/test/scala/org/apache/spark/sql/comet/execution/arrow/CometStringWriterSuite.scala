@@ -351,7 +351,7 @@ class CometStringWriterSuite extends AnyFunSuite with Matchers {
   }
 
   test("unsafe row string offset overflow throws before anything changes or is allocated") {
-    // Unlike Arrow's setters, the unsafe paths check before growing the offsets.
+    // The unsafe paths check a value before growing the offsets.
     val nearlyFull = Int.MaxValue - 5
     val value = unsafeRow(UTF8String.fromBytes(Array[Byte](1, 2, 3, 4, 5, 6)))
     Seq[VarCharVector => Int](_ => 1, _.getValueCapacity).foreach { index =>
