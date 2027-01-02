@@ -1759,6 +1759,7 @@ private[arrow] class ArrayWriter(
   private def startArray(numElements: Int): Unit = {
     ArrowFieldWriter.checkEnd(elementWriter.count.toLong + numElements, maxOffset, "elements")
     valueVector.startNewValue(count)
+    ()
   }
 
   private def writeElements(array: UnsafeArrayData): Unit = {
@@ -1994,6 +1995,7 @@ private[arrow] class MapWriter(
   private def startMap(numEntries: Int): Unit = {
     ArrowFieldWriter.checkEnd(keyWriter.count.toLong + numEntries, maxOffset, "elements")
     valueVector.startNewValue(count)
+    ()
   }
 
   private def writeEntries(map: UnsafeMapData): Unit = {
